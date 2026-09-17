@@ -14,11 +14,13 @@ use allocative::Allocative;
 use buck2_build_api_derive::internal_provider;
 use buck2_core::execution_types::execution_group::ExecutionGroup;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
+use buck2_error::BuckErrorContext;
 use buck2_error::buck2_error;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::execution_group::StarlarkExecutionGroupView;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
 use buck2_test_api::data::TestListingEntry;
+use buck2_test_api::data::TestListingPresetResult;
 use buck2_test_api::data::TestResultEntry;
 use buck2_test_api::data::TestStatus;
 use either::Either;
@@ -162,8 +164,10 @@ pub struct InternalRunnerTestInfo<'v> {
     /// ```python
     /// def parse_test_listing(listing_content: str) -> list[dict[str, ...]]:
     ///     """Returns list of dicts with keys:
-    ///         "name": str       — human-readable display name
-    ///         "filter": str     — argument to select this test for execution
+    ///         "name": str              — human-readable display name
+    ///         "filter": str            — argument to select this test for execution
+    ///         "status": str | None     — "SKIP" to report the test as skipped without running it
+    ///         "message": str | None    — reason reported with `status`; requires `status`
     ///     """
     /// ```
     parse_test_listing: ValueOf<
@@ -335,9 +339,17 @@ impl<'v> InternalRunnerTestInfo<'v> {
                         }
                     };
 
+                    let name = get_required_str("name")?;
+                    let preset_result = parse_listing_preset_result(
+                        dict.get_str("status"),
+                        dict.get_str("message"),
+                    )
+                    .with_buck_error_context(|| format!("In listing entry `{}`", name))?;
+
                     Ok(TestListingEntry {
-                        name: get_required_str("name")?,
+                        name,
                         filter: get_required_str("filter")?,
+                        preset_result,
                     })
                 })
                 .collect()
@@ -388,26 +400,7 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 .map(|item| {
                     let dict = item?.try_get()?;
 
-                    let get_opt_str = |key: &str| -> buck2_error::Result<Option<String>> {
-                        match dict.get_str(key) {
-                            Some(v) => {
-                                if v.is_none() {
-                                    Ok(None)
-                                } else {
-                                    let s = v.unpack_str().ok_or_else(|| {
-                                        buck2_error!(
-                                            buck2_error::ErrorTag::Input,
-                                            "`{}` must be a string, got: `{}`",
-                                            key,
-                                            v
-                                        )
-                                    })?;
-                                    Ok(Some(s.to_owned()))
-                                }
-                            }
-                            None => Ok(None),
-                        }
-                    };
+                    let get_opt_str = |key: &str| unpack_opt_str(key, dict.get_str(key));
 
                     let get_required_str = |key: &str| -> buck2_error::Result<String> {
                         get_opt_str(key)?.ok_or_else(|| {
@@ -468,6 +461,46 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 })
                 .collect()
         })
+    }
+}
+
+fn unpack_opt_str(key: &str, value: Option<Value<'_>>) -> buck2_error::Result<Option<String>> {
+    let Some(value) = value.filter(|value| !value.is_none()) else {
+        return Ok(None);
+    };
+    let s = value.unpack_str().ok_or_else(|| {
+        buck2_error!(
+            buck2_error::ErrorTag::Input,
+            "`{}` must be a string, got: `{}`",
+            key,
+            value
+        )
+    })?;
+    Ok(Some(s.to_owned()))
+}
+
+fn parse_listing_preset_result(
+    status: Option<Value<'_>>,
+    message: Option<Value<'_>>,
+) -> buck2_error::Result<Option<TestListingPresetResult>> {
+    match (
+        unpack_opt_str("status", status)?,
+        unpack_opt_str("message", message)?,
+    ) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(buck2_error!(
+            buck2_error::ErrorTag::Input,
+            "parse_test_listing dict has `message` but no `status`"
+        )),
+        (Some(status), message) if status == "SKIP" => Ok(Some(TestListingPresetResult {
+            status: TestStatus::SKIP,
+            message,
+        })),
+        (Some(status), _) => Err(buck2_error!(
+            buck2_error::ErrorTag::Input,
+            "parse_test_listing may only set `status` to `SKIP`, got: `{}`",
+            status
+        )),
     }
 }
 

@@ -10,8 +10,10 @@
 
 use buck2_client_ctx::client_ctx::StartInProcessDaemon;
 use buck2_client_ctx::daemon::client::BuckdLifecycleLock;
+use buck2_client_ctx::daemon::client::acquire_daemonless_slot;
 use buck2_client_ctx::daemon::client::connect::buckd_connect_timeout;
 use buck2_client_ctx::daemon::client::connect::buckd_startup_init_timeout;
+use buck2_client_ctx::daemon::client::connect::runs_under_daemon_in;
 use buck2_client_ctx::daemon::client::kill::kill_command_impl;
 use buck2_client_ctx::startup_deadline::StartupDeadline;
 use buck2_common::init::DaemonStartupConfig;
@@ -38,6 +40,18 @@ pub fn start_in_process_daemon(
             // With no daemon recorded there is nothing to replace, and `kill` would only report
             // that on every invocation.
             let daemon_dir = paths.daemon_dir()?;
+            // Checked before the slot: inside an action of a `--no-buckd` build, its own build
+            // holds the slot, so waiting for it would hang.
+            if runs_under_daemon_in(&daemon_dir).await? {
+                return Err(buck2_error!(
+                    buck2_error::ErrorTag::Input,
+                    "`--no-buckd` cannot be used inside a build action of the same isolation dir: it would kill or wait on the daemon running that action"
+                ));
+            }
+            // Serialize per daemon dir, to avoid killing a concurrent invocation's build.
+            // Leaked, so the flock lives until this process exits or execs.
+            std::mem::forget(acquire_daemonless_slot(&daemon_dir).await?);
+
             let lifecycle_lock = BuckdLifecycleLock::lock_with_timeout(
                 daemon_dir,
                 StartupDeadline::duration_from_now(buckd_connect_timeout()?)?,

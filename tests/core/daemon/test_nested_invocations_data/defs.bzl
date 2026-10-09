@@ -100,10 +100,41 @@ nested_daemon_dir = rule(
     },
 )
 
+def _no_buckd_impl(ctx):
+    out = ctx.actions.declare_output("out.txt", has_content_based_path = False)
+
+    cmd = cmd_args(
+        ctx.attrs.buck2_path,
+        ["--isolation-dir", ctx.attrs.isolation_dir] if ctx.attrs.isolation_dir else [],
+        "build",
+        "--no-buckd",
+        "root//:trivial",
+        "-c",
+        "nested.buck2_path=" + ctx.attrs.buck2_path,
+        "--out",
+        out.as_output(),
+    )
+    ctx.actions.run(
+        cmd,
+        env = {"SANDCASTLE_ID": ""},
+        local_only = True,
+        category = "run",
+    )
+    return [DefaultInfo(default_output = out)]
+
 normal_nested_invocation = rule(
     impl = _normal_impl,
     attrs = {
         "buck2_path": attrs.string(),
+    },
+)
+
+no_buckd_nested_invocation = rule(
+    impl = _no_buckd_impl,
+    attrs = {
+        "buck2_path": attrs.string(),
+        # Runs the nested invocation in this isolation dir rather than the outer one.
+        "isolation_dir": attrs.string(default = ""),
     },
 )
 

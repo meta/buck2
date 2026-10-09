@@ -3,6 +3,7 @@ load(
     "nested_daemon_dir",
     "nested_other_isolation_dir",
     "nested_unreachable_daemon",
+    "no_buckd_nested_invocation",
     "normal_nested_invocation",
     "platforms_without_network",
     "slow_build",
@@ -39,3 +40,14 @@ nested_other_isolation_dir(
 slow_build(name = "slow")
 
 platforms_without_network(name = "platforms_without_network")
+
+no_buckd_nested_invocation(
+    name = "nested_no_buckd",
+    buck2_path = read_root_config("nested", "buck2_path"),
+)
+
+no_buckd_nested_invocation(
+    name = "nested_no_buckd_other_isolation",
+    buck2_path = read_root_config("nested", "buck2_path"),
+    isolation_dir = "other",
+)

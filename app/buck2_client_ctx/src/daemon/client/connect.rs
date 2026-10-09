@@ -1461,6 +1461,20 @@ pub async fn establish_connection_existing(
         .await
 }
 
+/// Whether this process is a build action's command run by the daemon in `daemon_dir`. Replacing
+/// that daemon would kill the action's own build, or wait for it to finish. Decided from the
+/// daemon's record alone, as an action without network access cannot reach the daemon.
+pub fn runs_under_daemon_in(daemon_dir: &DaemonDir) -> buck2_error::Result<bool> {
+    Ok(
+        BuckdProcessInfo::load_if_exists(daemon_dir)?.is_some_and(|record| {
+            is_record_of_parent_daemon(
+                get_possibly_nested_invocation_daemon_uuid().as_deref(),
+                &record.info,
+            )
+        }),
+    )
+}
+
 /// The status of the daemon in `daemon_dir`, for a command that reports on daemons it does not
 /// run anything in: asked once and within `timeout`, without following the daemon's logs.
 pub async fn existing_daemon_status(

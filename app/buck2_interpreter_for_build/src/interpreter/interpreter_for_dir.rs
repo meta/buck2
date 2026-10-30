@@ -38,6 +38,7 @@ use buck2_interpreter::file_type::StarlarkFileType;
 use buck2_interpreter::import_paths::ImplicitImportPaths;
 use buck2_interpreter::parse_import::RelativeImports;
 use buck2_interpreter::parse_import::parse_import;
+use buck2_interpreter::parse_import::strip_format_hint;
 use buck2_interpreter::paths::module::OwnedStarlarkModulePath;
 use buck2_interpreter::paths::module::StarlarkModulePath;
 use buck2_interpreter::paths::package::PackageFilePath;
@@ -184,13 +185,14 @@ impl LoadResolver for InterpreterLoadResolver {
         path: &str,
         location: Option<&FileSpan>,
     ) -> buck2_error::Result<OwnedStarlarkModulePath> {
+        let (path_str, format_hint) = strip_format_hint(path)?;
         let relative_import_option = RelativeImports::Allow {
             current_dir_with_allowed_relative: &self.config.current_dir_with_allowed_relative_dirs,
         };
         let path = parse_import(
             self.config.cell_info.cell_alias_resolver(),
             relative_import_option,
-            path,
+            path_str,
         )?;
 
         // check for bxl files first before checking for prelude.
@@ -232,7 +234,9 @@ impl LoadResolver for InterpreterLoadResolver {
             }
         }
 
-        Ok(OwnedStarlarkModulePath::for_import(ImportPath::new(path)?))
+        Ok(OwnedStarlarkModulePath::for_import(
+            ImportPath::new_with_format_hint(path, format_hint)?,
+        ))
     }
 }
 

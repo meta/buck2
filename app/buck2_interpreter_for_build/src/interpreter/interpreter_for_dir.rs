@@ -177,6 +177,14 @@ enum LoadResolutionError {
         wanted: CellPath,
         location: String,
     },
+    #[error(
+        "`load(\"{path}?as={format}\", ...)` is not allowed: the `?as=` format override may only be used on files matching a glob in `buck2.load_as_allowlist`. Add a filename glob such as `{file_name}` or `*` (all files) to that buckconfig to permit it."
+    )]
+    FormatOverrideNotAllowed {
+        path: CellPath,
+        format: &'static str,
+        file_name: String,
+    },
 }
 
 impl LoadResolver for InterpreterLoadResolver {
@@ -234,9 +242,33 @@ impl LoadResolver for InterpreterLoadResolver {
             }
         }
 
-        Ok(OwnedStarlarkModulePath::for_import(
-            ImportPath::new_with_format_hint(path, format_hint)?,
-        ))
+        let import_path = ImportPath::new_with_format_hint(path, format_hint)?;
+
+        // A format override needs `buck2.load_as_allowlist` permission. Asking the
+        // constructed path rather than the load string means a hint that
+        // normalized away (`:a.toml?as=toml`) needs none: it is the plain load.
+        if let Some(format) = import_path.format_override() {
+            let file_name = import_path
+                .path()
+                .path()
+                .file_name()
+                .map_or("", |f| f.as_str());
+            if !self
+                .config
+                .global_state
+                .load_as_allowlist
+                .is_allowed(file_name)
+            {
+                return Err(LoadResolutionError::FormatOverrideNotAllowed {
+                    path: *import_path.path(),
+                    format: format.as_str(),
+                    file_name: file_name.to_owned(),
+                }
+                .into());
+            }
+        }
+
+        Ok(OwnedStarlarkModulePath::for_import(import_path))
     }
 }
 

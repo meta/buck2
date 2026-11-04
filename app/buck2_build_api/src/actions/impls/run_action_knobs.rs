@@ -57,6 +57,11 @@ pub struct RunActionKnobs {
     /// Record the action graph in the event log, from the request's `--log-action-graph` or
     /// `event_log.action_graph`.
     pub log_action_graph: bool,
+
+    /// Keep the stdout of successful commands in the `ActionExecutionEnd` event (and so in the
+    /// event log and the console), from the request's `-v stdout` or `event_log.success_stdout`.
+    /// By default only the stdout of failed commands is kept.
+    pub keep_action_stdout: bool,
 }
 
 pub trait HasRunActionKnobs {

@@ -38,4 +38,14 @@ pub struct EventLog {
         overridable_in(CommandLine, LocalSettings)
     )]
     written_by_daemon: Option<bool>,
+    /// Whether the log keeps the stdout of actions that succeed, for
+    /// `buck2 log show`. The stdout of failed actions is always kept. Only
+    /// actions that run during the command are affected, and actions run by
+    /// persistent workers have no stdout to keep.
+    #[setting(
+        internal_default = false,
+        oss_default = false,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    success_stdout: Option<bool>,
 }

@@ -23,6 +23,8 @@ def http_archive_impl(ctx: AnalysisContext) -> list[Provider]:
     # remotely, unless we can defer them. We'll be able to defer if we provide
     # a digest that the daemon's digest config natively supports.
     digest_config = ctx.actions.digest_config()
+
+    # A sha512 cannot name a CAS digest, so a download with only a sha512 stays local.
     prefer_local = True
     if ctx.attrs.sha1 != None and digest_config.allows_sha1():
         prefer_local = False
@@ -41,6 +43,7 @@ def http_archive_impl(ctx: AnalysisContext) -> list[Provider]:
         vpnless_url = vpnless_url,
         sha1 = ctx.attrs.sha1,
         sha256 = ctx.attrs.sha256,
+        sha512 = ctx.attrs.sha512,
         size_bytes = ctx.attrs.size_bytes,
         has_content_based_path = ctx.attrs.has_content_based_path,
     )
@@ -109,6 +112,7 @@ http_archive = prelude_rule(
         # @unsorted-dict-items
         remote_common.urls_arg()
         | remote_common.sha256_arg()
+        | remote_common.sha512_arg()
         | remote_common.unarchive_args()
         | {
             "sha1": attrs.option(
@@ -116,19 +120,16 @@ http_archive = prelude_rule(
                 default = None,
                 doc = """
                 The [`SHA-1`](//wikipedia.org/wiki/SHA-1) hash of the file at the URL, in hexadecimal. The
-                download fails if the file has another hash. At least one of `sha1` and `sha256` must be
-                set, and both are checked if both are set.
+                download fails if the file has another hash. At least one of `sha1`, `sha256` and `sha512`
+                must be set, and every one that is set is checked.
             """,
             ),
             "size_bytes": attrs.option(
                 attrs.int(),
                 default = None,
                 doc = """
-                The size in bytes of the file at the URL. It is checked only when Buck2 can use a checksum
-                of this rule as the digest of the file: `sha1` if the `digest.algorithms` Buck setting
-                includes SHA-1, otherwise `sha256` if it includes SHA-256. Unset, the setting is SHA-256 in
-                open-source builds and SHA-1 in Meta-internal builds. The download then fails if the file
-                has another size, and Buck2 does not ask the server for the size.
+                The size in bytes of the file at the URL. The download fails if the file has another size.
+                When it is set, Buck2 does not ask the server for the size.
             """,
             ),
         }

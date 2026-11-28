@@ -137,6 +137,9 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         name = "__rustc_shim" if arch == None else "__rustc_shim_{}".format(arch),
         cmd = cmd_args(compiler, sysroot_args, relative_to = cwd),
         language = ctx.attrs._exec_os_type[OsLookup].script,
+        # Build scripts pass the toolchain's `rustc_flags` back to this rustc in
+        # `CARGO_ENCODED_RUSTFLAGS`, and those flags may need unstable functionality.
+        env = {"RUSTC_BOOTSTRAP": "1"} if toolchain_info.nightly_features else {},
     )
 
     return cmd_args(shim, hidden = shim)

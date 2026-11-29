@@ -41,9 +41,8 @@ fn write_buckconfig_log_url(buck: &Buck, value: &str) -> anyhow::Result<()> {
     append_to_buckconfig(buck, &format!("\n[buck2]\nlog_url = {value}\n"))
 }
 
-fn write_home_local_settings(buck: &Buck, settings: &str) -> anyhow::Result<()> {
-    let home = buck.settings_home_dir();
-    std::fs::write(home.join(".bucksettings.local.toml"), settings)?;
+fn write_repo_local_settings(buck: &Buck, settings: &str) -> anyhow::Result<()> {
+    std::fs::write(buck.cwd().join(".bucksettings.local.toml"), settings)?;
     Ok(())
 }
 
@@ -94,12 +93,12 @@ async fn test_log_url_fallback_to_buckconfig(buck: &Buck) -> anyhow::Result<()> 
 }
 
 #[buck_test]
-async fn test_home_local_settings_override_repo(buck: &Buck) -> anyhow::Result<()> {
+async fn test_repo_local_settings_override_repo(buck: &Buck) -> anyhow::Result<()> {
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
         "[log_download]\nlog_use_manifold = false\n",
     )?;
-    write_home_local_settings(buck, "[log_download]\nlog_use_manifold = true\n")?;
+    write_repo_local_settings(buck, "[log_download]\nlog_use_manifold = true\n")?;
 
     buck.server(&[]).await?;
     assert_eq!(log_download_method(buck).await?, "Manifold");
@@ -107,13 +106,12 @@ async fn test_home_local_settings_override_repo(buck: &Buck) -> anyhow::Result<(
 }
 
 #[buck_test]
-async fn test_repo_local_settings_override_repo_and_home_local(buck: &Buck) -> anyhow::Result<()> {
+async fn test_repo_local_settings_override_repo_and_buckconfig(buck: &Buck) -> anyhow::Result<()> {
     write_buckconfig_log_use_manifold(buck, false)?;
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
         "[log_download]\nlog_url = \"repo_root\"\n",
     )?;
-    write_home_local_settings(buck, "[log_download]\nlog_url = \"home_local\"\n")?;
     std::fs::write(
         buck.cwd().join(".bucksettings.local.toml"),
         "[log_download]\nlog_url = \"repo_local\"\n",
@@ -129,10 +127,9 @@ async fn test_repo_local_settings_override_repo_and_home_local(buck: &Buck) -> a
 
 #[buck_test]
 async fn test_cli_settings_override_local(buck: &Buck) -> anyhow::Result<()> {
-    write_home_local_settings(buck, "[log_download]\nlog_use_manifold = true\n")?;
     std::fs::write(
         buck.cwd().join(".bucksettings.local.toml"),
-        "[log_download]\nlog_url = \"repo_local\"\n",
+        "[log_download]\nlog_use_manifold = true\nlog_url = \"repo_local\"\n",
     )?;
 
     buck.server(&[]).await?;

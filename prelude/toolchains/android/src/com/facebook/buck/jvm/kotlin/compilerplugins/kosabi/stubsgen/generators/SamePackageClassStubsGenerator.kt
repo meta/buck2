@@ -17,8 +17,12 @@ import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.PlainKTBuiltInTypes
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.PlainKTJavaTypeAlias
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.PlainKTStdlibTypes
+import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtFile
+import org.jetbrains.kotlin.psi.KtSuperTypeListEntry
 import org.jetbrains.kotlin.psi.KtUserType
+import org.jetbrains.kotlin.psi.psiUtil.collectDescendantsOfType
+import org.jetbrains.kotlin.psi.psiUtil.containingClassOrObject
 import org.jetbrains.kotlin.psi.psiUtil.getChildOfType
 
 // Generate stubs for all unknown classes that are not declared from the module, nor from imported
@@ -60,13 +64,51 @@ class SamePackageClassStubsGenerator : StubsGenerator {
         context.fullQualifierTypes.filter {
           it.pkg.isEmpty() && it.member == null && it.names.size > 1
         }
+    // A nested name (`Event` of `Message.Event`) resolves by its simple name only inside its outer,
+    // inside subclasses of its outer, and through an import of the name or of its outer's members
+    // (`import sse.Message.*`); spelling `Message.Event` does not make a plain `Event` resolve.
+    // Known in every file, the name would hide a same-named type of another package, which then
+    // gets no stub. So a nested name counts only in the file that declares it, in files that
+    // declare a subclass of its outer or star-import its outer's members, and in the files that
+    // spell its qualifier.
+    val outersByNestedName: Map<String, Set<String>> =
+        buildMap<String, MutableSet<String>> {
+          for (type in context.declaredTypes + context.fullQualifierTypes) {
+            type.names.zipWithNext { outer, nested -> getOrPut(nested) { mutableSetOf() } += outer }
+          }
+        }
+    val qualifiedNestedNamesByFile: Map<KtFile, Set<String>> =
+        context.fullQualifierTypesByFile.mapValues { (_, qualifiers) ->
+          qualifiers.flatMapTo(mutableSetOf()) { it.names.drop(1) }
+        }
+    val nestedNamesDeclaredIn = mutableMapOf<KtFile, Set<String>>()
+    val superTypeNamesIn = mutableMapOf<KtFile, Set<String>>()
+    fun nestedNameResolvesIn(file: KtFile, name: String): Boolean {
+      val outers = outersByNestedName[name] ?: return false
+      val declared =
+          nestedNamesDeclaredIn.getOrPut(file) {
+            file
+                .collectDescendantsOfType<KtClassOrObject>()
+                .filter { it.containingClassOrObject != null }
+                .mapNotNullTo(mutableSetOf()) { it.name }
+          }
+      if (name in declared) return true
+      val superTypes =
+          superTypeNamesIn.getOrPut(file) {
+            file.collectDescendantsOfType<KtSuperTypeListEntry>().mapNotNullTo(mutableSetOf()) {
+              (it.typeReference?.typeElement as? KtUserType)?.referencedName
+            }
+          }
+      return outers.any { it in superTypes } ||
+          file.importDirectives.any { directive ->
+            directive.isAllUnder && directive.importedFqName?.shortName()?.asString() in outers
+          }
+    }
     allKnownSymbols.addAll(
-        (context.declaredTypes +
-                generatedTypesInModulePackage +
-                (context.fullQualifierTypes - nestedSamePackageQualifiers.toSet()))
-            .flatMap { it.segments + it.names },
+        (context.declaredTypes + (context.fullQualifierTypes - nestedSamePackageQualifiers.toSet()))
+            .flatMap { it.pkg + it.names.take(1) + listOfNotNull(it.member) },
     )
-    allKnownSymbols.addAll(nestedSamePackageQualifiers.flatMap { it.names.drop(1) })
+    allKnownSymbols.addAll(generatedTypesInModulePackage.flatMap { it.segments + it.names })
 
     // Alias & type parameter names
     allKnownSymbols.addAll(context.typeAliasSymbol + context.importAlias + context.parameterNames)
@@ -84,6 +126,8 @@ class SamePackageClassStubsGenerator : StubsGenerator {
     val importedSymbols = context.importedTypes.flatMapTo(mutableSetOf()) { it.segments + it.names }
     fun isKnownIn(file: KtFile, name: String): Boolean =
         name in allKnownSymbols ||
+            name in qualifiedNestedNamesByFile[file].orEmpty() ||
+            nestedNameResolvesIn(file, name) ||
             (name in importedSymbols && name !in context.aliasHiddenNamesByFile[file].orEmpty())
 
     // A stub belongs to the package of the file that uses the type: the module's files can span

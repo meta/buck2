@@ -2674,7 +2674,7 @@ async fn test_canonical_input_paged_analysis(
     // The page-in below needs the page-out to evict, which the default
     // `eviction_policy`, `on_memory_pressure`, does not.
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         concat!(
             "[hydration]\n",
             "enable_paging = true\n",

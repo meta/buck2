@@ -933,13 +933,13 @@ class InlineBodyKeepability(
    * interfaces, and, in the body (see [Visitor]), local classes and functions, anonymous objects
    * with a delegated supertype, local classes numbered after an earlier same-named declaration,
    * `when` over an enum and `entries` of a library enum (classes generated next to the caller),
-   * callable references to declarations the ABI does not carry, non-Kotlin annotations (compiler
-   * plugins rewrite annotated code), reads of own `const val`s whose value did not survive
-   * (unresolvable initializers) and own inline properties, calls to own inline functions that are
-   * not kept, and own declarations the ABI does not carry with the same signature (private ones,
-   * and protected ones reached through a synthetic accessor). Default argument values are checked
-   * by the same visitor as ordinary body expressions instead (safe ones are kept with real values;
-   * the backend emits the `$default` bridge from them).
+   * callable references to declarations the ABI does not carry, non-Kotlin annotations other than
+   * opt-in markers (compiler plugins rewrite annotated code), reads of own `const val`s whose value
+   * did not survive (unresolvable initializers), uses of own inline properties and calls to own
+   * inline functions that are not kept, and own declarations the ABI does not carry with the same
+   * signature (private ones, and protected ones reached through a synthetic accessor). Default
+   * argument values are checked by the same visitor as ordinary body expressions instead (safe ones
+   * are kept with real values; the backend emits the `$default` bridge from them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null

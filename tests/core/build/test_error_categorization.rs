@@ -652,7 +652,13 @@ async fn test_daemon_killed(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> 
 
     let record = InvocationRecord::read(&record)?;
     let error = record.single_error();
-    assert_eq!(error["category_key"], "DAEMON_DISCONNECT");
+    // Only macOS tells the client what the daemon died of.
+    let category_key = if cfg!(target_os = "macos") {
+        "DAEMON_DISCONNECT:SERVER_SIGKILL"
+    } else {
+        "DAEMON_DISCONNECT"
+    };
+    assert_eq!(error["category_key"], category_key);
     assert_eq!(error["category"], "ENVIRONMENT");
     Ok(())
 }

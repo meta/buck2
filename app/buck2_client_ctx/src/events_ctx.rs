@@ -207,7 +207,20 @@ impl<'a> DaemonEventsCtx<'a> {
                             .tag(ErrorTag::ClientGrpcStream)
                             .tag(ErrorTag::DaemonOomKilled)
                     } else {
-                        Err(e)
+                        let mut error: buck2_error::Result<ControlFlow<Box<CommandResult>, ()>> =
+                            Err(e);
+                        if self.inner.daemon_was_sigkilled().await {
+                            error = error
+                                .buck_error_context(
+                                    "Buck2 daemon was killed with SIGKILL. `buck2 kill` of an \
+                                    unresponsive daemon, `buck2 killall` and `kill -9` do that. \
+                                    macOS can also kill a process that way when it runs out of \
+                                    swap",
+                                )
+                                .tag(ErrorTag::ServerSigkill);
+                        }
+                        // Tools outside Buck2 recognize a lost daemon by this sentence.
+                        error
                             .buck_error_context("Buck daemon event bus encountered an error, the root cause (if available) is displayed above this message.")
                             .tag(ErrorTag::ClientGrpcStream)
                     };
@@ -573,6 +586,21 @@ impl EventsCtx {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(crate) async fn daemon_oom_reason(&self) -> buck2_error::Result<Option<String>> {
         Ok(None)
+    }
+
+    /// Whether the daemon was killed with `SIGKILL` and nothing more is known about why. Only
+    /// macOS tells.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn daemon_was_sigkilled(&self) -> bool {
+        match &self.daemon_exit_monitor {
+            Some(monitor) => monitor.was_sigkilled().await,
+            None => false,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) async fn daemon_was_sigkilled(&self) -> bool {
+        false
     }
 
     async fn handle_tailer_stderr(&mut self, stderr: &[u8]) -> buck2_error::Result<()> {

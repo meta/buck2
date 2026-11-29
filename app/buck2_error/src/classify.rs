@@ -458,6 +458,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::Environment => rank!(environment).hidden(),
         ErrorTag::Tier0 => rank!(tier0).hidden(),
         // Daemon disconnected with nothing in stderr, likely SIGKILLed.
+        // How a daemon was lost, which says less than any tag about why.
+        ErrorTag::ServerSigkill => rank!(environment),
         ErrorTag::DaemonDisconnect => rank!(environment),
         // Could not determine the BuckVersion
         ErrorTag::BuckVersionError => rank!(tier0),
@@ -664,7 +666,17 @@ mod tests {
         assert_eq!(
             Some(ErrorTag::ServerPanicked),
             best_tag([ErrorTag::ServerPanicked, ErrorTag::WatchmanTimeout])
-        )
+        );
+        for explained in [ErrorTag::ServerMemoryPressure, ErrorTag::ServerPanicked] {
+            assert_eq!(
+                Some(explained),
+                best_tag([ErrorTag::ServerSigkill, explained])
+            );
+        }
+        assert_eq!(
+            Some(ErrorTag::ServerSigkill),
+            best_tag([ErrorTag::ServerSigkill, ErrorTag::DaemonDisconnect])
+        );
     }
 
     #[test]

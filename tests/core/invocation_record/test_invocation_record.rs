@@ -98,10 +98,13 @@ async fn test_has_no_command_result(buck: &Buck) -> anyhow::Result<()> {
         *record
     );
 
-    golden(
-        &sanitize_stderr(&result.stderr),
-        "fixtures/test_has_no_command_result.golden.txt",
-    );
+    // Only macOS tells the client what the daemon died of.
+    let golden_file = if cfg!(target_os = "macos") {
+        "fixtures/test_has_no_command_result.macos.golden.txt"
+    } else {
+        "fixtures/test_has_no_command_result.golden.txt"
+    };
+    golden(&sanitize_stderr(&result.stderr), golden_file);
     Ok(())
 }
 

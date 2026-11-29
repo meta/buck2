@@ -134,6 +134,8 @@ enum ErrorTag {
   // Server received SIGBUS for an address in its own executable's loaded
   // segments
   SERVER_SIGBUS_EXECUTABLE = 405;
+  // Server was killed with SIGKILL
+  SERVER_SIGKILL = 406;
   // Server disconnect with no error but memory pressure was detected.
   SERVER_MEMORY_PRESSURE = 401;
   DAEMON_OOM_KILLED = 404;

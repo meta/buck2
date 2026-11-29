@@ -8,10 +8,11 @@
  * above-listed licenses.
  */
 
-//! When macOS memory management kills the daemon, the client says so.
+//! When macOS kills the daemon to reclaim memory, the client says what it knows of it.
 //!
 //! macOS only: there a test can start a process under a memory limit that the kernel enforces
-//! with a memory kill, without any privilege.
+//! with a memory kill, without any privilege, and the kernel tells the client how the daemon
+//! died.
 
 use std::ffi::CString;
 use std::ffi::OsStr;
@@ -256,5 +257,44 @@ async fn test_client_reports_daemon_killed_over_its_memory_limit(
         libc::WIFSIGNALED(wait_status) && libc::WTERMSIG(wait_status) == libc::SIGKILL,
         "The kernel should have killed the daemon, wait status {wait_status:#x}"
     );
+    Ok(())
+}
+
+/// What the kernel does to the daemon when swap runs out looks like this to the client: a
+/// `SIGKILL` that nothing accounts for.
+#[buck_test]
+async fn test_client_reports_daemon_killed_with_sigkill(buck: &Buck) -> anyhow::Result<()> {
+    buck.targets(&["//:"]).await?;
+    let pid = status(buck).await?["process_info"]["pid"]
+        .as_i64()
+        .context("No `process_info.pid` in the daemon's status")?;
+
+    let client = buck.targets(&["//slow:"]).spawn();
+    let loading = async {
+        loop {
+            if !status(buck).await?["active_commands"]
+                .as_array()
+                .context("No `active_commands` in the daemon's status")?
+                .is_empty()
+            {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), loading)
+        .await
+        .context("The daemon never took the command")??;
+    // SAFETY: Signals the daemon this test started.
+    assert_eq!(
+        unsafe { libc::kill(libc::pid_t::try_from(pid)?, libc::SIGKILL) },
+        0
+    );
+
+    let output = client.wait().await.expect_failure();
+    // Not the exit code of an OOM kill: anyone can send a `SIGKILL`.
+    output.assert_exit_code(ExitCode::InfraError);
+    output.assert_stderr_matches("Buck daemon event bus encountered an error");
+    output.assert_stderr_matches("Buck2 daemon was killed with SIGKILL");
     Ok(())
 }

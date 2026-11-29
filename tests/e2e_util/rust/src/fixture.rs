@@ -396,6 +396,9 @@ impl BuckTest {
             set("BUCK2_TEST_DISABLE_DAEMON_CGROUP", "true");
         }
         set("BUCK2_TEST_SKIP_DEFAULT_EXTERNAL_CONFIG", "true");
+        // Isolated settings defaults with no home settings and no rollout
+        // cache. The previous home override stays until the version bump.
+        set("BUCK2_TEST_E2E_DEFAULTS", "true");
         // The buck2 running this test exports its own daemon to the test's environment; the
         // clients a test runs are not run by that daemon's actions and must not be nested in it.
         env.remove(OsStr::new("BUCK2_DAEMON_UUID"));

@@ -119,3 +119,16 @@ pub use target_platforms::TargetPlatforms;
 pub use test::Test;
 pub use write_actions::WriteActionCacheMode;
 pub use write_actions::WriteActions;
+
+/// Selects the e2e-test defaults of settings that declare them, and isolates
+/// the command from the user's home settings and the rollout cache. Set by
+/// the e2e test harness; testing-only.
+pub const E2E_TEST_DEFAULTS_ENV_VAR: &str = "BUCK2_TEST_E2E_DEFAULTS";
+
+/// Whether the e2e-test settings defaults apply. Infallible so the settings
+/// accessors can consult it; the parser registers and validates the same
+/// variable with `buck2_env!`.
+pub fn e2e_test_defaults_enabled() -> bool {
+    std::env::var(E2E_TEST_DEFAULTS_ENV_VAR)
+        .is_ok_and(|value| matches!(value.to_lowercase().as_str(), "1" | "true"))
+}

@@ -79,6 +79,11 @@ pub struct SettingKeyMetadata {
     pub internal_default: fn() -> Option<Value>,
     /// The same for open source builds.
     pub oss_default: fn() -> Option<Value>,
+    /// The value an unset key takes under `$BUCK2_TEST_E2E_DEFAULTS` in
+    /// Meta-internal builds, as JSON. `None` keeps the usual default.
+    pub e2e_test_default: fn() -> Option<Value>,
+    /// The same for open source builds under `$BUCK2_TEST_E2E_DEFAULTS`.
+    pub oss_e2e_test_default: fn() -> Option<Value>,
     /// Read, before the defaults apply, when no layer set the key.
     pub buckconfig_fallback: Option<BuckconfigFallback>,
 }
@@ -121,6 +126,8 @@ impl SettingKeyMetadata {
             overridable_in,
             internal_default: unset,
             oss_default: unset,
+            e2e_test_default: unset,
+            oss_e2e_test_default: unset,
             buckconfig_fallback: None,
         }
     }

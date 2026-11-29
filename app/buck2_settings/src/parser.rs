@@ -525,9 +525,22 @@ pub fn resolve_settings(
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
     let repo_root = project_fs.root().as_abs_path();
-    let home_dir = buck2_env!("BUCK2_TEST_SETTINGS_HOME_DIR", applicability = testing)?
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir);
+    // Under the harness variable the command takes no home settings and no
+    // rollout cache; with no home, both are skipped below. The previous
+    // override stays until the version bump carries the new variable to every
+    // binary the tests execute.
+    let e2e_defaults = buck2_env!(
+        crate::E2E_TEST_DEFAULTS_ENV_VAR,
+        bool,
+        applicability = testing
+    )?;
+    let home_dir = if e2e_defaults {
+        None
+    } else {
+        buck2_env!("BUCK2_TEST_SETTINGS_HOME_DIR", applicability = testing)?
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+    };
     let home_dir = home_dir.map(AbsPathBuf::new).transpose()?;
     resolve_settings_with_home(repo_root, home_dir.as_deref(), settings_args)
 }

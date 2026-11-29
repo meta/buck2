@@ -14,6 +14,7 @@ package com.facebook
 
 import org.jetbrains.kotlin.backend.common.actualizer.IrActualizedResult
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.jvm.JvmBackendExtension
 import org.jetbrains.kotlin.backend.jvm.JvmIrCodegenFactory
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.extensionsStorage
@@ -106,6 +107,10 @@ fun createProjectEnvironmentCompat(
 fun generateCodeFromIrCompat(
     irInput: ModuleCompilerIrBackendInputCompat,
     environment: ModuleCompilerEnvironmentCompat,
+    backendExtension: JvmBackendExtension = FirJvmBackendExtension(
+        irInput.components,
+        irInput.irActualizedResult?.actualizedExpectDeclarations?.extractFirDeclarations(),
+    ),
 ): GenerationState {
   replaceErrorTypesForMetadata(irInput.irModuleFragment)
   val generationState = GenerationState(
@@ -125,10 +130,7 @@ fun generateCodeFromIrCompat(
           irInput.symbolTable,
           irInput.components.irProviders,
           debuggerExtensions = null,
-          FirJvmBackendExtension(
-              irInput.components,
-              irInput.irActualizedResult?.actualizedExpectDeclarations?.extractFirDeclarations(),
-          ),
+          backendExtension,
           irInput.pluginContext,
       )
   val codegenFactory = JvmIrCodegenFactory(irInput.configuration)

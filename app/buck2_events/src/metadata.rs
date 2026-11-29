@@ -278,6 +278,11 @@ pub fn system_fingerprint() -> Option<String> {
 /// a devserver whose file names no template. The file is read once per process: a devserver keeps
 /// its template until it is provisioned again.
 pub fn fog_template() -> Option<String> {
+    if let Ok(Some(template)) =
+        buck2_core::buck2_env!("BUCK2_TEST_FOG_TEMPLATE", applicability = testing)
+    {
+        return (!template.is_empty()).then(|| template.to_owned());
+    }
     #[cfg(fbcode_build)]
     {
         static FOG_TEMPLATE: OnceLock<Option<String>> = OnceLock::new();

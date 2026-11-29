@@ -294,11 +294,19 @@ impl BuckdServerInitPreferences {
         let Self {
             enable_trace_io,
             reject_materializer_state,
-            daemon_startup_config,
+            mut daemon_startup_config,
             daemon_originating_cgroup,
             in_process,
             ..
         } = self;
+        let hydration = &mut daemon_startup_config.startup_options.hydration;
+        if hydration.as_ref().is_some_and(|h| !h.page_on_remote_volume)
+            && buck2_data::FogVolumeType::from_template(fog_template().as_deref())
+                == Some(buck2_data::FogVolumeType::Remote)
+        {
+            tracing::info!("Paging disabled: Fog template indicates a remote root volume");
+            *hydration = None;
+        }
         (
             TenantStateInitPreferences {
                 enable_trace_io,

@@ -2678,6 +2678,7 @@ async fn test_canonical_input_paged_analysis(
         concat!(
             "[hydration]\n",
             "enable_paging = true\n",
+            "page_on_remote_volume = true\n",
             "page_out_on_idle = true\n",
             "page_out_min_free_disk_gb = 0\n",
             "eviction_policy = \"on_idle\"\n",

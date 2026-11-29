@@ -988,6 +988,69 @@ async fn test_idle_page_out_disabled_after_error(buck: &Buck) -> anyhow::Result<
     Ok(())
 }
 
+/// Whether a daemon that does not page on a remote volume pages, by the idle page-out the cold
+/// build schedules or does not.
+async fn page_out_started_not_paging_on_a_remote_volume(buck: &Buck) -> anyhow::Result<Value> {
+    hydration_settings(buck, &[("page_on_remote_volume", Bool(false))])?;
+    write_src(buck, "content-0\n")?;
+    let result = build(buck).await?;
+    assert_eq!(output(&result)?, "content-0\n");
+    page_out_started(&result)
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_xlarge_bm")],
+)]
+async fn test_pages_on_a_local_volume(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_STARTED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_medium_rv_largedisk")],
+)]
+async fn test_does_not_page_on_a_remote_volume(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_DISABLED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "")],
+)]
+async fn test_pages_without_a_fog_template(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_STARTED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_medium_rv_largedisk")],
+)]
+async fn test_pages_on_a_remote_volume_when_set_to(buck: &Buck) -> anyhow::Result<()> {
+    // The fixture turns `page_on_remote_volume` on.
+    hydration_settings(buck, &[])?;
+    write_src(buck, "content-0\n")?;
+    let result = build(buck).await?;
+    assert_eq!(page_out_started(&result)?, PAGE_OUT_STARTED_STARTED);
+    Ok(())
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_page_out_triggered_only_when_values_computed(buck: &Buck) -> anyhow::Result<()> {
     hydration_settings(buck, &[])?;

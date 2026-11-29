@@ -53,6 +53,14 @@ pub struct Hydration {
         overridable_in(CommandLine, LocalSettings)
     )]
     enable_paging: Option<bool>,
+    /// Allow paging on devservers whose Fog template indicates that their root disk is a
+    /// network volume. Without a template, this setting does not restrict paging.
+    #[setting(
+        internal_default = false,
+        oss_default = true,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    page_on_remote_volume: Option<bool>,
     /// Whether values read back from disk (registered actions, analysis
     /// results and, in Meta-internal builds, Starlark fields) are decoded
     /// when they are first used, instead of all at once.
@@ -147,6 +155,7 @@ mod tests {
     fn test_default_hydration_settings() {
         let hydration = BuckSettings::empty().daemon.hydration;
         assert!(!hydration.enable_paging());
+        assert_eq!(hydration.page_on_remote_volume(), !cfg!(fbcode_build));
         assert!(hydration.defer_field_reads());
         assert!(!hydration.page_out_on_idle());
         assert_eq!(hydration.page_out_min_free_disk_gb(), 100);
@@ -174,10 +183,11 @@ mod tests {
     #[test]
     fn test_hydration_settings() -> buck2_error::Result<()> {
         let settings = resolve_setting_flags(vec![table(
-            "[hydration]\nenable_paging = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false",
+            "[hydration]\nenable_paging = true\npage_on_remote_volume = true\ndefer_field_reads = true\npage_out_on_idle = false\npage_out_on_idle_isolation_dir_scope = \"non_default\"\npage_out_min_free_disk_gb = 0\npage_out_policy = \"once_per_key\"\neviction_policy = \"on_idle\"\npagable_storage_backend = \"sled\"\nkey_read_ahead = false",
         )])?;
         let hydration = &settings.daemon.hydration;
         assert!(hydration.enable_paging());
+        assert!(hydration.page_on_remote_volume());
         assert!(hydration.defer_field_reads());
         assert!(!hydration.page_out_on_idle());
         assert_eq!(hydration.page_out_min_free_disk_gb(), 0);

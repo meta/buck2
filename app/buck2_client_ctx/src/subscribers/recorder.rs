@@ -1270,18 +1270,10 @@ impl InvocationRecorder {
             system_total_memory_bytes: self.system_info.system_total_memory_bytes,
             container_memory_limit_bytes: self.system_info.container_memory_limit_bytes,
             fog_template: self.system_info.fog_template.clone(),
-            fog_volume_type: self.system_info.fog_template.as_deref().and_then(|name| {
-                let name = name.trim();
-                if name.is_empty() {
-                    return None;
-                }
-                let volume = if name.ends_with("_rv") || name.contains("_rv_") {
-                    buck2_data::FogVolumeType::Remote
-                } else {
-                    buck2_data::FogVolumeType::Local
-                };
-                Some(i32::from(volume))
-            }),
+            fog_volume_type: buck2_data::FogVolumeType::from_template(
+                self.system_info.fog_template.as_deref(),
+            )
+            .map(i32::from),
             file_watcher_stats: self.file_watcher_stats.take(),
             file_watcher_duration_ms: self.file_watcher_duration.and_then(duration_as_millis),
             time_to_last_action_execution_end_ms: self

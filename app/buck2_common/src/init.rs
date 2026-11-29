@@ -446,6 +446,8 @@ pub enum LogDownloadMethod {
 /// setup.
 #[derive(Allocative, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HydrationConfig {
+    /// Whether to allow paging when the Fog template indicates a remote root volume.
+    pub page_on_remote_volume: bool,
     /// On-disk backend for pagable storage.
     pub pagable_storage_backend: PagableStorageBackend,
     /// Automatically page the graph out to disk when the daemon goes idle.
@@ -468,6 +470,7 @@ impl HydrationConfig {
             return None;
         }
         Some(Self {
+            page_on_remote_volume: hydration.page_on_remote_volume(),
             pagable_storage_backend: hydration.pagable_storage_backend(),
             page_out_on_idle,
             page_out_min_free_disk_gb: hydration.page_out_min_free_disk_gb(),

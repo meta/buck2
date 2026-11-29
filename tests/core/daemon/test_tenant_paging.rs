@@ -137,6 +137,7 @@ async fn tenant_paging_storage_lifetime(
         buck.settings_home_dir().join(".bucksettings.local.toml"),
         "[hydration]\n\
          enable_paging = true\n\
+         page_on_remote_volume = true\n\
          page_out_on_idle = false\n\
          page_out_policy = \"once_per_key\"\n\
          eviction_policy = \"on_idle\"\n",

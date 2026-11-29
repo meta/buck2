@@ -160,7 +160,7 @@ mod tests {
                 overridable_in: &[OverrideSource::CommandLine, OverrideSource::LocalSettings],
                 internal_default: text,
                 oss_default: text,
-                e2e_test_default: unset,
+                internal_e2e_test_default: unset,
                 oss_e2e_test_default: unset,
                 buckconfig_fallback: None,
             },
@@ -171,7 +171,7 @@ mod tests {
                 overridable_in: &[],
                 internal_default: on,
                 oss_default: off,
-                e2e_test_default: unset,
+                internal_e2e_test_default: unset,
                 oss_e2e_test_default: unset,
                 buckconfig_fallback: Some(BuckconfigFallback {
                     key: "buck2.upload",
@@ -185,7 +185,7 @@ mod tests {
                 overridable_in: &[OverrideSource::LocalSettings],
                 internal_default: unset,
                 oss_default: unset,
-                e2e_test_default: unset,
+                internal_e2e_test_default: unset,
                 oss_e2e_test_default: unset,
                 buckconfig_fallback: Some(BuckconfigFallback {
                     key: "buck2.url",

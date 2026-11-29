@@ -59,6 +59,7 @@ import org.jetbrains.kotlin.fir.types.ConeKotlinType
 import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
+import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
@@ -233,6 +234,7 @@ internal class InlineBodyStage : AbiGenStage {
               },
               null,
           )
+          buildLocalClassFakeOverrides(restoredIrFunctions, pluginContext)
           resolveFakeOverrideSymbols(restoredIrFunctions)
           // Module-scope bodies can carry calls whose callee is an unbound fake override
           // (inherited member): nothing downstream can resolve the owner and the JVM
@@ -264,6 +266,82 @@ internal class InlineBodyStage : AbiGenStage {
           )
         }
       }
+
+  /**
+   * Restored bodies are converted after fir2ir built the fake overrides of the module's classes, so
+   * an anonymous object of a kept body has none, and a call to one of its inherited members cannot
+   * be resolved. Builds them as fir2ir does (`Fir2IrPipeline.buildFakeOverrides`), each object
+   * before the objects nested in it. Reflective like [resolveFakeOverrideSymbols]; an object it
+   * cannot handle is left to the backend, which fails loud.
+   */
+  private fun buildLocalClassFakeOverrides(
+      functions: Collection<IrSimpleFunction>,
+      pluginContext: IrPluginContext,
+  ) {
+    val localClasses = mutableListOf<IrClass>()
+    for (function in functions) {
+      function.body?.acceptChildren(
+          object : IrElementVisitorVoidCompat() {
+            override fun visitElement(element: IrElement) {
+              if (element is IrClass) localClasses += element
+              element.acceptChildren(this, null)
+            }
+          },
+          null,
+      )
+    }
+    if (localClasses.isEmpty()) return
+    reflectiveOrNull {
+      val storage =
+          Fir2IrPluginContext::class.java.declaredField("c").get(pluginContext)
+              as Fir2IrComponentsStorage
+      // A constructor this compiler version does not have leaves the objects to the backend, as a
+      // missing class does (`firstOrNull`: `single` would throw past [reflectiveOrNull]).
+      val delegatedStrategyConstructor =
+          Class.forName("org.jetbrains.kotlin.fir.backend.Fir2IrDelegatedMembersGenerationStrategy")
+              .constructors
+              .firstOrNull { it.parameterCount == 5 } ?: return
+      // No delegation info: the keepability check rejects objects with delegated supertypes.
+      val delegatedStrategy =
+          delegatedStrategyConstructor.newInstance(
+              pluginContext.irFactory,
+              pluginContext.irBuiltIns,
+              storage.extensions,
+              emptyMap<Any, Any>(),
+              null,
+          )
+      // JVM: generic clashes from one supertype are allowed, and published API overrides from
+      // other modules are not.
+      val strategyConstructor =
+          Class.forName("org.jetbrains.kotlin.fir.backend.Fir2IrFakeOverrideStrategy")
+              .constructors
+              .firstOrNull { it.parameterCount == 3 } ?: return
+      val strategy = strategyConstructor.newInstance(true, true, delegatedStrategy)
+      val typeSystem =
+          Class.forName("org.jetbrains.kotlin.backend.jvm.JvmIrTypeSystemContext")
+              .getConstructor(IrBuiltIns::class.java)
+              .newInstance(pluginContext.irBuiltIns)
+      val builderClass = Class.forName("org.jetbrains.kotlin.ir.overrides.IrFakeOverrideBuilder")
+      val builderConstructor =
+          builderClass.constructors.firstOrNull { it.parameterCount == 3 } ?: return
+      val builder =
+          builderConstructor.newInstance(
+              typeSystem,
+              strategy,
+              storage.extensions.externalOverridabilityConditions,
+          )
+      val build =
+          builderClass.getMethod(
+              "buildFakeOverridesForClass",
+              IrClass::class.java,
+              Boolean::class.javaPrimitiveType,
+          )
+      for (irClass in localClasses) build.invoke(builder, irClass, false)
+      strategy.javaClass.methods
+          .firstOrNull { it.name == "clearFakeOverrideFields" }
+          ?.invoke(strategy)
+    }
+  }
 
   /**
    * Restored bodies are converted after fir2ir resolved its special fake-override symbols, so a
@@ -1141,3 +1219,25 @@ internal fun reportCompilerInternalsFailure(messageCollector: MessageCollector, 
           "k2-jvm-abi-gen must be updated for this compiler.",
   )
 }
+
+/**
+ * Runs [block], a reflective use of compiler internals that differ across compiler versions: null
+ * when this version lacks or reshapes what [block] uses (a missing class or member, a member of the
+ * same arity with other parameter types or another result type, or a member that links against what
+ * is missing). Any other error that a member [block] invokes throws is rethrown: it is a real
+ * failure, not a version difference.
+ */
+inline fun <T> reflectiveOrNull(block: () -> T): T? =
+    try {
+      block()
+    } catch (e: InvocationTargetException) {
+      if (e.targetException is LinkageError) null else throw e.targetException
+    } catch (_: ReflectiveOperationException) {
+      null
+    } catch (_: LinkageError) {
+      null
+    } catch (_: IllegalArgumentException) {
+      null
+    } catch (_: ClassCastException) {
+      null
+    }

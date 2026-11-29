@@ -27,6 +27,7 @@ import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataKey
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataRegistry
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
+import org.jetbrains.kotlin.fir.declarations.FirField
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
@@ -929,16 +930,16 @@ class InlineBodyKeepability(
 
   /**
    * Shapes that the ABI cannot carry as one plain method body: members of value classes or
-   * interfaces, and, in the body (see [Visitor]), anonymous objects and local declarations, local
-   * classes numbered after an earlier same-named declaration, `when` over an enum and `entries` of
-   * a library enum (classes generated next to the caller), callable references to declarations the
-   * ABI does not carry, non-Kotlin annotations (compiler plugins rewrite annotated code), reads of
-   * own `const val`s whose value did not survive (unresolvable initializers) and own inline
-   * properties, calls to own inline functions that are not kept, and own declarations the ABI does
-   * not carry with the same signature (private ones, and protected ones reached through a synthetic
-   * accessor). Default argument values are checked by the same visitor as ordinary body expressions
-   * instead (safe ones are kept with real values; the backend emits the `$default` bridge from
-   * them).
+   * interfaces, and, in the body (see [Visitor]), local classes and functions, anonymous objects
+   * with a delegated supertype, local classes numbered after an earlier same-named declaration,
+   * `when` over an enum and `entries` of a library enum (classes generated next to the caller),
+   * callable references to declarations the ABI does not carry, non-Kotlin annotations (compiler
+   * plugins rewrite annotated code), reads of own `const val`s whose value did not survive
+   * (unresolvable initializers) and own inline properties, calls to own inline functions that are
+   * not kept, and own declarations the ABI does not carry with the same signature (private ones,
+   * and protected ones reached through a synthetic accessor). Default argument values are checked
+   * by the same visitor as ordinary body expressions instead (safe ones are kept with real values;
+   * the backend emits the `$default` bridge from them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null
@@ -998,8 +999,8 @@ class InlineBodyKeepability(
   }
 
   private fun isAllowedClass(classId: ClassId): Boolean {
-    // Anonymous objects and local classes are part of the body; with lowerableOnly they are
-    // rejected.
+    // Anonymous objects and local classes are part of the body; with lowerableOnly, local classes
+    // are rejected where they are declared and anonymous objects are checked member by member.
     if (classId.isLocal) return true
     val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
     if (symbol.origin.fromSource || isOwnDeclaration(symbol, session)) {
@@ -1135,6 +1136,8 @@ class InlineBodyKeepability(
       val callableId = callable.callableId ?: return false
       // `when`, `try`, `!!` and `?:` resolve through synthetic calls that generate no call.
       if (callableId.packageName == SYNTHETIC_PACKAGE) return true
+      // A member of an anonymous object of this body; its own contents are visited in place.
+      if (callable.isMemberOfLocalClass()) return true
       if (callable.origin.fromSource || isOwnDeclaration(callable, session)) {
         return isOwn(callable, callable.origin)
       }
@@ -1146,7 +1149,13 @@ class InlineBodyKeepability(
 
     private fun isLowerable(element: FirElement): Boolean =
         when (element) {
-          is FirAnonymousObject,
+          // Anonymous objects are lowered like lambdas: the backend emits the object's class next
+          // to the inline function from the same IR as the full compile, and the visitor checks
+          // the object's members with the same rules as the body.
+          is FirAnonymousObject -> true
+          // A delegated supertype's `$$delegate` field: its members need the module's delegation
+          // info, which kept bodies are not converted with.
+          is FirField -> false
           is FirRegularClass,
           is FirTypeAlias -> false
           // Lambdas generate a synthetic class in the ABI jar, which is self-contained: the
@@ -1164,7 +1173,9 @@ class InlineBodyKeepability(
                     isLowerableCallee(it.unwrapFakeOverrides()) &&
                     !hasComposeSignature(it.unwrapFakeOverrides())
               }
-          is FirFunction -> element === function
+          is FirPropertyAccessor ->
+              element === function || element.propertySymbol.isMemberOfLocalClass()
+          is FirFunction -> element === function || element.symbol.isMemberOfLocalClass()
           is FirAnnotation ->
               annotationFqn(element)?.let { isKeepableAnnotation(it, pluginTriggerAnnotations) } ==
                   true || isOptInMarker(element)
@@ -1175,6 +1186,11 @@ class InlineBodyKeepability(
               }
           else -> true
         }
+
+    // Only anonymous objects of the body reach here as local classes: local classes and local
+    // functions are rejected where they are declared, and a local type cannot leave its body.
+    private fun FirCallableSymbol<*>.isMemberOfLocalClass(): Boolean =
+        callableId?.classId?.isLocal == true
 
     private fun hasComposeSignature(callable: FirCallableSymbol<*>): Boolean {
       val declaration = callable.fir
@@ -1226,7 +1242,7 @@ class InlineBodyKeepability(
       }
       return when (element) {
         is FirCallableReferenceAccess -> "not lowerable: callable reference"
-        is FirAnonymousObject -> "not lowerable: anonymous object"
+        is FirField -> "not lowerable: anonymous object with a delegated supertype"
         is FirRegularClass -> "not lowerable: local class"
         is FirWhenExpression ->
             if (isWhenOverEnum(element)) "not lowerable: when over enum"
@@ -1244,6 +1260,8 @@ class InlineBodyKeepability(
 
     private fun isLowerableCallee(callable: FirCallableSymbol<*>): Boolean {
       val callableId = callable.callableId ?: return true
+      // Members of an anonymous object of this body are emitted with the object's class.
+      if (callable.isMemberOfLocalClass()) return true
       if (
           callable is FirValueParameterSymbol || (callable as? FirPropertySymbol)?.isLocal == true
       ) {

@@ -45,8 +45,11 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
         buck.cwd().join(".bucksettings.toml"),
         "[analysis]\nrecord_requested_anon_targets = false\n",
     )?;
-    let home_local = buck.settings_home_dir().join(".bucksettings.local.toml");
-    std::fs::write(&home_local, "[log_download]\nlog_url = \"https://home/\"\n")?;
+    let repo_local = buck.cwd().join(".bucksettings.local.toml");
+    std::fs::write(
+        &repo_local,
+        "[log_download]\nlog_url = \"https://repo-local/\"\n",
+    )?;
     std::fs::File::options()
         .append(true)
         .open(buck.cwd().join(".buckconfig"))?
@@ -85,11 +88,11 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
     assert_eq!(anon["internal_default"], true);
 
     let log_url = entries["log_download.log_url"];
-    assert_eq!(log_url["value"], "https://home/");
+    assert_eq!(log_url["value"], "https://repo-local/");
     assert_eq!(log_url["origin"]["kind"], "local");
     assert_eq!(
         log_url["origin"]["path"],
-        home_local.to_string_lossy().as_ref()
+        repo_local.to_string_lossy().as_ref()
     );
 
     let enabled = entries["agent_materialization.enabled"];

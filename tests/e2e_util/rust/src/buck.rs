@@ -205,14 +205,6 @@ impl Buck {
         self.cwd = cwd.into();
     }
 
-    /// The directory buck2 keeps its user settings in for this test.
-    pub fn settings_home_dir(&self) -> PathBuf {
-        PathBuf::from(
-            self.env_var("BUCK2_TEST_SETTINGS_HOME_DIR")
-                .expect("the test fixture sets `BUCK2_TEST_SETTINGS_HOME_DIR`"),
-        )
-    }
-
     /// The buck2 executable commands run.
     pub fn executable(&self) -> &Path {
         &self.executable

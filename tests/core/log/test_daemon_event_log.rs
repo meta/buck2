@@ -142,7 +142,7 @@ async fn test_daemon_writes_the_event_log_of_debug_allocative(
     tmp_path: &Path,
 ) -> anyhow::Result<()> {
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         "[event_log]\nwritten_by_daemon = true\n",
     )?;
     // The command needs a daemon that is running.

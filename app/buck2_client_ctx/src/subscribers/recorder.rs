@@ -1270,6 +1270,18 @@ impl InvocationRecorder {
             system_total_memory_bytes: self.system_info.system_total_memory_bytes,
             container_memory_limit_bytes: self.system_info.container_memory_limit_bytes,
             fog_template: self.system_info.fog_template.clone(),
+            fog_volume_type: self.system_info.fog_template.as_deref().and_then(|name| {
+                let name = name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let volume = if name.ends_with("_rv") || name.contains("_rv_") {
+                    buck2_data::FogVolumeType::Remote
+                } else {
+                    buck2_data::FogVolumeType::Local
+                };
+                Some(i32::from(volume))
+            }),
             file_watcher_stats: self.file_watcher_stats.take(),
             file_watcher_duration_ms: self.file_watcher_duration.and_then(duration_as_millis),
             time_to_last_action_execution_end_ms: self
@@ -3372,6 +3384,34 @@ mod tests {
 
         let record = record_after_system_info(buck2_data::SystemInfo::default()).await;
         assert_eq!(record.fog_template, None);
+    }
+
+    #[tokio::test]
+    async fn test_fog_volume_type() {
+        use buck2_data::FogVolumeType::Local;
+        use buck2_data::FogVolumeType::Remote;
+
+        for (template, expected) in [
+            (Some("dev7_xlarge_2tb_rv"), Some(Remote)),
+            (Some("dev7_medium_rv_largedisk"), Some(Remote)),
+            (Some("t1_twshared_rv"), Some(Remote)),
+            (Some("rv_e2e_t2_100g"), Some(Local)),
+            (Some("dev7_xlarge_bm"), Some(Local)),
+            (Some("dev7_rvtest"), Some(Local)),
+            (None, None),
+            (Some(""), None),
+        ] {
+            let record = record_after_system_info(buck2_data::SystemInfo {
+                fog_template: template.map(str::to_owned),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(
+                record.fog_volume_type,
+                expected.map(i32::from),
+                "{template:?}"
+            );
+        }
     }
 
     /// With no local cache lookups between the snapshots there is no average: the field is

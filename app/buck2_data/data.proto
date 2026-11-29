@@ -3698,6 +3698,9 @@ message InvocationRecord {
   optional uint64 container_memory_limit_bytes = 776;
   // See `SystemInfo.fog_template`.
   optional string fog_template = 780;
+  // VM root disk backing inferred from the Fog template name, not a probe of
+  // the filesystem containing buck-out. Absent when the template is unknown.
+  optional FogVolumeType fog_volume_type = 782;
   // Information of file changes provided by file watcher
   FileWatcherStats file_watcher_stats = 47;
   // How long did we spend querying the file watcher
@@ -4547,6 +4550,12 @@ message InstallFinished {
   // Which installer implementation ran this install, as it named itself at the
   // handshake. Absent when the install never reached an installer.
   optional string installer_name = 4;
+}
+
+enum FogVolumeType {
+  FOG_VOLUME_TYPE_UNKNOWN = 0;
+  FOG_VOLUME_TYPE_LOCAL = 1;
+  FOG_VOLUME_TYPE_REMOTE = 2;
 }
 
 message SystemInfo {

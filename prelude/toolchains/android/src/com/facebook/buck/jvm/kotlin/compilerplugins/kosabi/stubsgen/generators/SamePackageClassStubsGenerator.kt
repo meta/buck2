@@ -130,6 +130,12 @@ class SamePackageClassStubsGenerator : StubsGenerator {
             nestedNameResolvesIn(file, name) ||
             (name in importedSymbols && name !in context.aliasHiddenNamesByFile[file].orEmpty())
 
+    // A classpath that carries the platform's own classes (android.jar) answers for its JDK
+    // packages; the compiler's JDK can have classes that the target platform lacks.
+    val classpathHasPlatform by lazy {
+      context.kotlinClasspathDeclarations.isProvided(listOf("java", "lang"), "Object")
+    }
+
     // A stub belongs to the package of the file that uses the type: the module's files can span
     // packages (examples, generated sources), and the first file's package is the wrong owner for
     // any other file's same-package usages.
@@ -170,7 +176,7 @@ class SamePackageClassStubsGenerator : StubsGenerator {
                               directive.importedFqName?.let { fqName ->
                                 val starPkg = fqName.pathSegments().map { it.asString() }
                                 context.kotlinClasspathDeclarations.isProvided(starPkg, name) ||
-                                    isJdkClass(starPkg, name)
+                                    (!classpathHasPlatform && isJdkClass(starPkg, name))
                               } == true
                         }
                       }
@@ -214,9 +220,8 @@ class SamePackageClassStubsGenerator : StubsGenerator {
 }
 
 // The JDK is not on the stubsgen classpath of a JVM compilation (kotlinc reads it from the JDK
-// home),
-// so its classes are looked up in the compiler's own JDK. The platform class loader sees the JDK
-// modules only, not the compiler's classpath.
+// home), so when the classpath has no platform classes its classes are looked up in the compiler's
+// own JDK. The platform class loader sees the JDK modules only, not the compiler's classpath.
 private fun isJdkClass(pkgSegments: List<String>, name: String): Boolean =
     pkgSegments.isNotEmpty() &&
         ClassLoader.getPlatformClassLoader()

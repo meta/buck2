@@ -37,6 +37,7 @@ import org.jetbrains.kotlin.fir.backend.Fir2IrConfiguration
 import org.jetbrains.kotlin.fir.backend.Fir2IrConversionScope
 import org.jetbrains.kotlin.fir.backend.Fir2IrDeclarationStorage
 import org.jetbrains.kotlin.fir.backend.Fir2IrPluginContext
+import org.jetbrains.kotlin.fir.backend.Fir2IrSymbolsMappingForLazyClasses
 import org.jetbrains.kotlin.fir.backend.Fir2IrVisitor
 import org.jetbrains.kotlin.fir.backend.FirMetadataSource
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
@@ -762,6 +763,7 @@ internal class InlineBodyStage : AbiGenStage {
         Fir2IrComponentsStorage::class.java.declaredField("conversionScope").get(storage)
             as Fir2IrConversionScope
     val skipBodies = Fir2IrConfiguration::class.java.declaredField("skipBodies")
+    val remapperEnabled = remapperEnabledField()
     val parents =
         generateSequence(irFunction.parent) { (it as? IrDeclaration)?.parent }.toList().asReversed()
     return withParents(scope, parents, 0) {
@@ -769,8 +771,11 @@ internal class InlineBodyStage : AbiGenStage {
         scope.withFunction(irFunction) {
           val declarations = storage.declarationStorage
           val configuration = storage.configuration
+          val remapping = storage.symbolsMappingForLazyClasses
+          val remapped = remapperEnabled.getBoolean(remapping)
           val skipped = skipBodies.getBoolean(configuration)
           skipBodies.setBoolean(configuration, false)
+          remapperEnabled.setBoolean(remapping, false)
           try {
             declarations.enterScope(irFunction.symbol)
             Fir2IrDeclarationStorage::class
@@ -814,6 +819,7 @@ internal class InlineBodyStage : AbiGenStage {
             ok
           } finally {
             skipBodies.setBoolean(configuration, skipped)
+            remapperEnabled.setBoolean(remapping, remapped)
             declarations.leaveScope(irFunction.symbol)
           }
         }
@@ -958,6 +964,7 @@ internal class InlineBodyStage : AbiGenStage {
         Fir2IrComponentsStorage::class.java.declaredField("conversionScope").get(storage)
             as Fir2IrConversionScope
     val skipBodies = Fir2IrConfiguration::class.java.declaredField("skipBodies")
+    val remapperEnabled = remapperEnabledField()
     val firBody = firFunction.body ?: error("no FIR body")
     val parents =
         generateSequence(irFunction.parent) { (it as? IrDeclaration)?.parent }.toList().asReversed()
@@ -967,8 +974,11 @@ internal class InlineBodyStage : AbiGenStage {
           val declarations = storage.declarationStorage
           // Lambdas in the body are converted through the member generator, which reads skipBodies.
           val configuration = storage.configuration
+          val remapping = storage.symbolsMappingForLazyClasses
+          val remapped = remapperEnabled.getBoolean(remapping)
           val skipped = skipBodies.getBoolean(configuration)
           skipBodies.setBoolean(configuration, false)
+          remapperEnabled.setBoolean(remapping, false)
           try {
             declarations.enterScope(irFunction.symbol)
             Fir2IrDeclarationStorage::class
@@ -987,6 +997,7 @@ internal class InlineBodyStage : AbiGenStage {
             body
           } finally {
             skipBodies.setBoolean(configuration, skipped)
+            remapperEnabled.setBoolean(remapping, remapped)
             declarations.leaveScope(irFunction.symbol)
           }
         }
@@ -1138,6 +1149,19 @@ internal class InlineBodyStage : AbiGenStage {
       null
     }
   }
+
+  /**
+   * fir2ir converts every body before it builds the fake overrides and turns on its lazy-class
+   * symbol remapper; restored bodies are converted after that. With the remapper on, the
+   * declaration storage returns a fake-override property that it already cached as the built fake
+   * override, but it finds getters and backing fields by the symbol it cached, so every read of an
+   * inherited member property after the first one in the module converts to an error expression
+   * ("No getter or backing field found"). The conversion of restored bodies and defaults turns the
+   * remapper off, as fir2ir's own conversion runs, and [resolveFakeOverrideSymbols] binds the
+   * fake-override symbols afterwards.
+   */
+  private fun remapperEnabledField() =
+      Fir2IrSymbolsMappingForLazyClasses::class.java.declaredField("isRemapperEnabled")
 
   private fun Class<*>.declaredField(name: String) =
       getDeclaredField(name).apply { isAccessible = true }

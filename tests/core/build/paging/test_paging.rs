@@ -175,7 +175,7 @@ use Setting::Bool;
 use Setting::Str;
 
 fn hydration_settings(buck: &Buck, settings: &[(&str, Setting)]) -> anyhow::Result<()> {
-    // Written to the home `.bucksettings.local.toml`, which outranks the
+    // Written to the repo-local `.bucksettings.local.toml`, which outranks the
     // fixture's repo `.bucksettings.toml` (`enable_paging`, `page_out_on_idle`,
     // `page_out_min_free_disk_gb`) key by key.
     //
@@ -199,7 +199,7 @@ fn hydration_settings(buck: &Buck, settings: &[(&str, Setting)]) -> anyhow::Resu
         });
     }
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         lines.join("\n") + "\n",
     )?;
     Ok(())

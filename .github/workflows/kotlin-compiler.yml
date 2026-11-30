@@ -1,0 +1,75 @@
+name: Kotlin compiler example
+# Builds the Kotlin compiler from JetBrains' sources with `examples/kotlin_compiler`,
+# with class ABIs and with source-only ABIs, and compiles and runs a program with it.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'examples/kotlin_compiler/**'
+      - 'prelude/java/**'
+      - 'prelude/jvm/**'
+      - 'prelude/kotlin/**'
+      - 'prelude/toolchains/android/src/com/facebook/buck/jvm/**'
+      - 'prelude/toolchains/demo.bzl'
+      - 'prelude/toolchains/java.bzl'
+      - '.github/workflows/kotlin-compiler.yml'
+  pull_request:
+    paths:
+      - 'examples/kotlin_compiler/**'
+      - 'prelude/java/**'
+      - 'prelude/jvm/**'
+      - 'prelude/kotlin/**'
+      - 'prelude/toolchains/android/src/com/facebook/buck/jvm/**'
+      - 'prelude/toolchains/demo.bzl'
+      - 'prelude/toolchains/java.bzl'
+      - '.github/workflows/kotlin-compiler.yml'
+  schedule:
+    - cron: '0 5 * * 1'
+  workflow_dispatch: # allows manual triggering
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kotlin-compiler-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux-kotlin-compiler:
+    runs-on: ${{ github.repository_owner == 'meta' && '16-core-ubuntu' || 'ubuntu-latest' }}
+    timeout-minutes: 150
+    steps:
+    - uses: actions/checkout@v6
+    - uses: ./.github/actions/setup_rust_toolchain
+    - uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: ./.github/actions/build_release
+    # The tag of the sources that `model.json` and `pins.json` describe.
+    - name: Get the Kotlin sources
+      run: |-
+        version=$(python3 -c 'import json; print(json.load(open("examples/kotlin_compiler/model.json"))["kotlin"])')
+        mkdir "$RUNNER_TEMP/kotlin-compiler"
+        git clone --depth 1 --branch "v$version" https://github.com/JetBrains/kotlin.git "$RUNNER_TEMP/kotlin-compiler/kotlin"
+      shell: bash
+    - name: Build the compiler and run a program it compiles
+      working-directory: ${{ runner.temp }}/kotlin-compiler
+      run: |-
+        buck2="$RUNNER_TEMP/artifacts/buck2"
+        echo 'fun main() = println("Hello, world!")' > hello.kt
+        for abi in class kosabi; do
+          echo "::group::$abi ABIs"
+          python3 "$GITHUB_WORKSPACE/examples/kotlin_compiler/gen_buck.py" --abi "$abi"
+          "$buck2" build //:kotlinc -v 2
+          kotlinc=$("$buck2" build //:kotlinc --show-full-output | cut -d' ' -f2)
+          stdlib=$("$buck2" build //third-party:kotlin-stdlib --show-full-output | cut -d' ' -f2)
+          java -jar "$kotlinc" hello.kt -d "out-$abi" -no-stdlib -no-reflect -cp "$stdlib"
+          test "$(java -cp "out-$abi:$stdlib" HelloKt)" = "Hello, world!"
+          echo "::endgroup::"
+        done
+      shell: bash

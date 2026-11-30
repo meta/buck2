@@ -29,6 +29,10 @@ modules takes 46 seconds instead of 65, and a rebuild after an edit to one
 module 3 seconds instead of 18. The worker then holds 8 to 9.5 GiB until it has
 been idle for 15 minutes. Buck2 releases before the setting ignore it.
 
+The [Kotlin compiler example](../../.github/workflows/kotlin-compiler.yml)
+workflow builds this example every week and on changes to the JVM rules, with
+class and with source-only ABIs, and runs a program the compiler compiles.
+
 ## Requirements
 
 - JDK 21 or later, with `java` and `javac` on `PATH`

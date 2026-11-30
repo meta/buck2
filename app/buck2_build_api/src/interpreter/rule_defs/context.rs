@@ -79,13 +79,6 @@ pub struct PromisesRun {
     pub requested_anon_targets: Vec<BaseDeferredKey>,
 }
 
-impl PromisesRun {
-    /// Whether at least one promise batch was resolved.
-    pub fn resolved_any(&self) -> bool {
-        self.split_instants.is_some()
-    }
-}
-
 impl<'v> AnalysisActions<'v> {
     pub fn state(&self) -> buck2_error::Result<RefMut<'_, AnalysisRegistry<'v>>> {
         let state = self

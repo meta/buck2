@@ -539,13 +539,6 @@ impl FrozenProviderCollectionValue {
         self.as_ref().add_heap_ref(heap)
     }
 
-    pub fn add_frozen_heap_ref<'v>(
-        &self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.as_ref().add_frozen_heap_ref(heap)
-    }
-
     pub fn lookup_inner<'f>(
         &'f self,
         label: &ConfiguredProvidersLabel,
@@ -604,13 +597,6 @@ impl<'f> FrozenProviderCollectionValueRef<'f> {
 
     pub fn add_heap_ref<'v>(self, heap: Heap<'v>) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
         self.inner.add_to_heap(heap)
-    }
-
-    pub fn add_frozen_heap_ref<'v>(
-        self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.inner.add_to_frozen_heap(heap)
     }
 
     pub fn lookup_inner(

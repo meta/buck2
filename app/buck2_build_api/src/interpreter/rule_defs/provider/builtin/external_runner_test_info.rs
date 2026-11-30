@@ -38,7 +38,6 @@ use crate as buck2_build_api;
 use crate::analysis::extra_v::AnalysisExtraValue;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArgLike;
 use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
-use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
 use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use crate::interpreter::rule_defs::command_executor_config::StarlarkCommandExecutorConfig;
 use crate::interpreter::rule_defs::provider::builtin::worker_info::WorkerInfo;
@@ -241,16 +240,6 @@ impl<'v> TestCommandMember<'v> {
             return Self::Literal(s);
         }
         Self::Arglike(arg.get())
-    }
-
-    pub fn add_to_command_line(
-        &self,
-        fmt: &mut CommandLineBuilder<'v, '_>,
-    ) -> buck2_error::Result<()> {
-        match self {
-            Self::Literal(literal) => literal.add_to_command_line(fmt),
-            Self::Arglike(arglike) => arglike.add_to_command_line(fmt),
-        }
     }
 }
 

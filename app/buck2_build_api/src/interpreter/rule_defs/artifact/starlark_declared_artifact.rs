@@ -116,10 +116,6 @@ impl<'v> StarlarkDeclaredArtifact<'v> {
             associated_artifacts: merged,
         }
     }
-
-    pub fn has_content_based_path(&self) -> bool {
-        self.artifact.has_content_based_path()
-    }
 }
 
 impl<'v> StarlarkArtifactLike<'v> for StarlarkDeclaredArtifact<'v> {

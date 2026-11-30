@@ -30,6 +30,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.backend.Fir2IrComponentsStorage
@@ -65,6 +66,8 @@ import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationParent
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithVisibility
+import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrProperty
@@ -73,6 +76,7 @@ import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrErrorExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
@@ -1265,3 +1269,50 @@ inline fun <T> reflectiveOrNull(block: () -> T): T? =
     } catch (_: ClassCastException) {
       null
     }
+
+/**
+ * The private top-level functions and properties that [keptBodies] (with their parameter defaults)
+ * call or read. The backend reaches them through synthetic `access$` accessors that it generates in
+ * the file facade, and it moves only the declarations still in their file into the facade, so the
+ * IR stripper keeps these, with stub bodies; a private class member needs no such exemption.
+ */
+internal fun privateFileMembersReachedFrom(
+    keptBodies: Collection<IrSimpleFunction>,
+): Set<IrDeclaration> {
+  val reached: MutableSet<IrDeclaration> = Collections.newSetFromMap(IdentityHashMap())
+  fun add(declaration: IrDeclaration?) {
+    if (
+        declaration is IrDeclarationWithVisibility &&
+            declaration.visibility == DescriptorVisibilities.PRIVATE &&
+            declaration.parent is IrFile
+    ) {
+      reached += declaration
+    }
+  }
+  val visitor =
+      object : IrElementVisitorVoidCompat() {
+        override fun visitElement(element: IrElement) {
+          // An unbound owner (a fake override, which 2.4 binds lazily) is never a top-level one.
+          when (element) {
+            is IrCall ->
+                runCatching {
+                      element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
+                    }
+                    .getOrNull()
+                    ?.let(::add)
+            is IrFieldAccessExpression ->
+                runCatching {
+                      element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
+                    }
+                    .getOrNull()
+                    ?.let(::add)
+          }
+          element.acceptChildren(this, null)
+        }
+      }
+  for (function in keptBodies) {
+    function.body?.accept(visitor, null)
+    function.compatValueParameters.forEach { it.defaultValue?.accept(visitor, null) }
+  }
+  return reached
+}

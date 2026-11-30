@@ -251,6 +251,7 @@ internal class NonAbiDeclarationsStrippingIrExtension(
             repairLog,
             keptInlineBodies,
             collectMustKeepPrivateClassNames(moduleFragment),
+            privateFileMembersReachedFrom(keptInlineBodies),
         ),
         null,
     )
@@ -265,6 +266,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
     private val mustKeepPrivateClassNames: Set<String>,
+    private val privateFileMembersReachedFromKeptBodies: Set<IrDeclaration>,
 ) : IrElementTransformerVoidCompat() {
 
   override fun visitFile(declaration: IrFile): IrFile {
@@ -694,6 +696,9 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
         if (declaration.hasJvmStaticOrJvmField()) return@removeAll false
         return@removeAll true
       }
+
+      // A kept inline body reaches it through a synthetic accessor in the file facade.
+      if (declaration in privateFileMembersReachedFromKeptBodies) return@removeAll false
 
       // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
       // stub.

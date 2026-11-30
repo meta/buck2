@@ -1408,11 +1408,10 @@ class InlineBodyKeepability(
       // owner from the member's declaration, as in the full compile. The class ABI drops the
       // accessors and the private members, so consumers only need the accessor's descriptor in the
       // body to match. A member of a private class that is not declared private needs no accessor,
-      // and the ABI drops it: it stays rejected. So does a private top-level declaration, which
-      // the IR stripper drops before the backend moves it into the file facade.
+      // and the ABI drops it: it stays rejected.
       val throughAccessor =
           status != null &&
-              ((status.visibility == Visibilities.Private && callableId.classId != null) ||
+              (status.visibility == Visibilities.Private ||
                   (status.visibility == Visibilities.Protected &&
                       (function.status as? FirResolvedDeclarationStatus)?.visibility !=
                           Visibilities.Protected))

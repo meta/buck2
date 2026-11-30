@@ -1078,6 +1078,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "buck2_bes"
+version = "0.1.0"
+dependencies = [
+ "bazel_bep_proto",
+ "buck2_data",
+ "buck2_hash",
+ "chrono",
+ "flate2",
+ "prost",
+ "prost-types",
+ "serde_json",
+]
+
+[[package]]
 name = "buck2_build_api"
 version = "0.1.0"
 dependencies = [
@@ -3853,6 +3867,7 @@ checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
  "num-traits",
+ "serde",
  "windows-link",
 ]
 

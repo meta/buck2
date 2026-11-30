@@ -504,8 +504,8 @@ class Ksp2Step(
      *
      * KSP2 needs jdkHome to resolve JDK types (java.lang.AutoCloseable, etc.) for JVM targets.
      * Android targets use android.jar instead and do not need jdkHome — returns null when
-     * javaBinary is absent so callers can skip setting jdkHome (KSP2 defaults to
-     * System.getProperty("java.home")).
+     * javaBinary is absent so callers can skip setting jdkHome. Without jdkHome, KSP2 resolves no
+     * JDK types: `KSPJvmConfig.Builder` leaves it null.
      *
      * Similar to compile_kotlin.py's _get_jdk_home() which uses jdk_locator, this invokes the java
      * binary with -XshowSettings:properties to discover java.home at action time. The java binary

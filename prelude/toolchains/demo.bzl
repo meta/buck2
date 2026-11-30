@@ -188,6 +188,9 @@ def system_demo_toolchains():
 
     kotlincd_toolchain(
         name = "kotlin",
+        # KSP resolves JDK types, such as `java.lang.String` in Java class files, from this JDK.
+        # Android targets resolve them from `android.jar`.
+        java_binary_for_kotlincd = ":java_tool",
         visibility = ["PUBLIC"],
     )
 

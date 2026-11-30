@@ -12,6 +12,7 @@ package driver
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
@@ -162,6 +163,26 @@ func TestCgoPathRewrites(t *testing.T) {
 			requireNoError(t, err)
 			requireEqual(t, true, maps.Equal(tc.want, got))
 		})
+	}
+}
+
+func TestQueryBXLRejectsConflictingCgoRewrites(t *testing.T) {
+	dir := t.TempDir()
+	generated := filepath.Join(dir, "cgo_file.cgo1.go")
+	response := packages.DriverResponse{
+		Packages: []*packages.Package{
+			{ID: "one", GoFiles: []string{"/one/cgo_file.go"}, CompiledGoFiles: []string{generated}},
+			{ID: "two", GoFiles: []string{"/two/cgo_file.go"}, CompiledGoFiles: []string{generated}},
+		},
+	}
+	data, err := json.Marshal(response)
+	requireNoError(t, err)
+	path := filepath.Join(dir, "response.json")
+	requireNoError(t, os.WriteFile(path, data, 0644))
+	bucker := &buckShell{cmder: &mockCommander{output: []byte(path + "\n")}}
+	_, err = queryBXL(t.Context(), &packages.DriverRequest{}, bucker, []string{"//:cgo"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "conflicting CGo path rewrites") {
+		t.Fatalf("Expected conflicting rewrites error, got %v", err)
 	}
 }
 

@@ -13,7 +13,7 @@ load(
     "CGoBuildContext",  # @Unused used as type
     "build_cgo",
 )
-load(":compile.bzl", "get_inherited_compile_pkgs", "infer_package_root")
+load(":compile.bzl", "GoPkgCompileInfo", "get_inherited_compile_pkgs", "infer_package_root")
 load(
     ":coverage.bzl",
     "GoCoverageMode",  # @Unused used as type
@@ -118,6 +118,7 @@ def declare_package_build(
         GoPackageInfo(
             build_out = out_x,
             cgo_gen_dir = cgo_gen_dir,
+            deps = {d[GoPackageInfo].pkg_import_path: d[GoPackageInfo] for d in deps if GoPkgCompileInfo in d and GoPackageInfo in d},
             pkg_import_path = pkg_import_path,
             go_list_value = go_list_value,
             srcs = srcs,

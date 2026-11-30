@@ -96,8 +96,9 @@ func queryBXL(
 			return nil, err
 		}
 		for generatedFile, sourceFile := range pkgRewrites {
-			if _, ok := rewrites[generatedFile]; ok {
-				return nil, fmt.Errorf("duplicate CGo path rewrite for %q", generatedFile)
+			// Content-based artifacts can be shared by multiple configured packages.
+			if previous, ok := rewrites[generatedFile]; ok && previous != sourceFile {
+				return nil, fmt.Errorf("conflicting CGo path rewrites for %q: %q and %q", generatedFile, previous, sourceFile)
 			}
 			rewrites[generatedFile] = sourceFile
 		}

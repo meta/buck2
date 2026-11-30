@@ -376,10 +376,6 @@ impl Span {
         self.send(data.into());
     }
 
-    pub fn span_id(&self) -> SpanId {
-        self.span_id
-    }
-
     pub fn wrap_future<End, Fut, R>(self, fut: Fut) -> impl Future<Output = R>
     where
         End: Into<span_end_event::Data>,

@@ -2279,7 +2279,6 @@ dependencies = [
  "jiff",
  "pin-project",
  "prost",
- "prost-types",
  "regex",
  "serde",
  "serde_json",

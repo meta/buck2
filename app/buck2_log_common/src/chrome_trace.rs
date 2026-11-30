@@ -2158,15 +2158,6 @@ impl ChromeTraceWriter {
 }
 
 impl ChromeTraceCommand {
-    pub fn exec(
-        self,
-        matches: BuckArgMatches<'_>,
-        ctx: ClientCommandContext<'_>,
-        events_ctx: &mut EventsCtx,
-    ) -> ExitResult {
-        ctx.exec(self, matches, events_ctx)
-    }
-
     async fn load_events(
         log_path: EventLogPathBuf,
     ) -> buck2_error::Result<(

@@ -46,8 +46,4 @@ impl TestState {
 
         Ok(())
     }
-
-    pub fn not_executed(&self) -> u64 {
-        self.skipped + self.omitted
-    }
 }

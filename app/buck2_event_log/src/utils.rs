@@ -243,17 +243,6 @@ pub mod timestamp {
             .or_else(|| parse_as_unixtime_nanoseconds(time))
             .ok_or(EventLogErrors::InvalidTimestamp(time.to_owned()).into())
     }
-
-    pub fn to_protobuf_timestamp(t: Timestamp) -> prost_types::Timestamp {
-        // Explicit floor division: protobuf wants nanos in [0, 1e9) with the seconds
-        // rounded down, which is not the convention of `Timestamp`'s accessors for
-        // pre-epoch values.
-        let nanos_total = t.as_nanosecond();
-        prost_types::Timestamp {
-            seconds: nanos_total.div_euclid(1_000_000_000) as i64,
-            nanos: nanos_total.rem_euclid(1_000_000_000) as i32,
-        }
-    }
 }
 
 #[cfg(test)]

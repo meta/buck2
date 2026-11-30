@@ -10,7 +10,6 @@
 
 use std::fmt;
 
-use buck2_data::Snapshot;
 use superconsole::DrawMode;
 use superconsole::Line;
 use superconsole::Lines;
@@ -102,10 +101,6 @@ impl ReState {
         if self.first_snapshot.is_none() {
             self.first_snapshot = Some(snapshot.clone());
         }
-    }
-
-    pub fn first_snapshot(&self) -> &Option<Snapshot> {
-        &self.first_snapshot
     }
 
     /// Returns [`None`] until snapshots exist, and for commands that have moved no bytes.

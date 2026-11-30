@@ -16,7 +16,6 @@ rust_library(
         "fbsource//third-party/rust:jiff",
         "fbsource//third-party/rust:pin-project",
         "fbsource//third-party/rust:prost",
-        "fbsource//third-party/rust:prost-types",
         "fbsource//third-party/rust:regex",
         "fbsource//third-party/rust:serde",
         "fbsource//third-party/rust:serde_json",

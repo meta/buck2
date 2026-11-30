@@ -10,10 +10,10 @@
 # file specific flags to compile with.
 CxxSrcWithFlags = record(
     file = field(Artifact),
-    flags = field(list[[ResolvedStringWithMacros, str]], []),
+    flags = field(list[ResolvedStringWithMacros | str], []),
     # If we have multiple source entries with same files but different flags,
     # specify an index so we can differentiate them. Otherwise, use None.
-    index = field([int, None], None),
+    index = field(int | None, None),
     is_header = field(bool, False),
 )
 

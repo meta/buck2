@@ -24,16 +24,16 @@ _BuildTargetPatternKind = enum(
 
 BuildTargetPattern = record(
     kind = field(_BuildTargetPatternKind),
-    cell = field([str, None], None),
+    cell = field(str | None, None),
     path = field(str),
-    name = field([str, None], None),
+    name = field(str | None, None),
     matches = field(typing.Callable),
     as_string = field(typing.Callable),
 )
 
 BuildTargetPatternParseResult = record(
-    build_target_pattern = field([BuildTargetPattern, None], None),
-    error = field([str, None], default = None),
+    build_target_pattern = field(BuildTargetPattern | None, None),
+    error = field(str | None, default = None),
 )
 
 def try_parse_build_target_pattern(pattern: str) -> BuildTargetPatternParseResult:

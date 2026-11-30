@@ -9,7 +9,7 @@
 def cxx_attrs_use_fbcc_rust_wrapper(attrs: struct) -> bool:
     return attrs.use_fbcc_rust_wrapper if hasattr(attrs, "use_fbcc_rust_wrapper") else False
 
-def cxx_attrs_get_allow_cache_upload(attrs: struct, default: [None, bool] = None) -> bool:
+def cxx_attrs_get_allow_cache_upload(attrs: struct, default: bool | None = None) -> bool:
     default_value = default if default != None else False
     if not hasattr(attrs, "allow_cache_upload"):
         return default_value

@@ -115,7 +115,9 @@ def buck_java_library(name, **kwargs):
     kwargs = _set_versioned_java_srcs(**kwargs)
     return fb_native.java_library(name = name, **kwargs)
 
-SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1"]
+# `-XX:TieredStopAtLevel=1` alone lowers the default code cache from 240 MB to 48 MB, which the
+# Kotlin compiler fills on a large module and then fails with `Out of space in CodeCache`.
+SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-XX:ReservedCodeCacheSize=240m"]
 
 def buck_java_binary(name, **kwargs):
     kwargs = _add_labels(**kwargs)

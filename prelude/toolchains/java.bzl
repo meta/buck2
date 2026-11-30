@@ -25,7 +25,7 @@ def _default_output(dep):
 
 # The same as `SHORT_LIVED_JVM_ARGS` in `toolchains/android/tools/build_rules.bzl`, for the tools
 # this toolchain runs once per target.
-_SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1"]
+_SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-XX:ReservedCodeCacheSize=240m"]
 
 _CP_SNAPSHOT_GENERATOR = "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/buildtools/snapshot:cp_snapshot_generator"
 _JAVACD_WORKER = "prelude//toolchains/android/src/com/facebook/buck/jvm/java/stepsbuilder/javacd/worker:javacd_grpc_worker_tool"

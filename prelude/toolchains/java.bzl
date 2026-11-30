@@ -207,6 +207,7 @@ def _java_toolchain_impl(ctx):
             dep_files = DepFiles(ctx.attrs.dep_files),
             fat_jar_main_class_lib = _default_output(ctx.attrs.fat_jar_main_class_lib),
             compiler_class_to_source_map = ctx.attrs.compiler_class_to_source_map,
+            consumer_proguard_rules_extractor = ctx.attrs.consumer_proguard_rules_extractor,
             gen_class_to_source_map = ctx.attrs.gen_class_to_source_map,
             gen_class_to_source_map_include_sourceless_compiled_packages = ctx.attrs.gen_class_to_source_map_include_sourceless_compiled_packages,
             gen_class_to_source_map_debuginfo = None,
@@ -256,6 +257,10 @@ _java_toolchain = rule(
         ),
         "compiler_class_to_source_map": attrs.exec_dep(
             default = "prelude//java/tools:compiler_class_to_source_map",
+            providers = [RunInfo],
+        ),
+        "consumer_proguard_rules_extractor": attrs.exec_dep(
+            default = "prelude//java/tools:extract_proguard_rules",
             providers = [RunInfo],
         ),
         "cp_snapshot_generator": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),

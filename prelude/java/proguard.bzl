@@ -14,6 +14,7 @@ load(
 load("@prelude//java:java_toolchain.bzl", "JavaToolchainInfo")
 load("@prelude//java/utils:java_more_utils.bzl", "get_path_separator_for_exec_os")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
+load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 
 ProguardOutput = record(
@@ -159,6 +160,27 @@ def get_proguard_output(
     if ctx.attrs.proguard_config:
         proguard_configs.append(ctx.attrs.proguard_config)
     proguard_configs.extend(additional_proguard_configs)
+
+    # A prebuilt jar's consumer rules are already its `proguard_config`.
+    consumer_proguard_rules_extractor = ctx.attrs._java_toolchain[JavaToolchainInfo].consumer_proguard_rules_extractor
+    library_jars = [packaging_dep.jar for packaging_dep in java_packaging_deps if packaging_dep.jar and not packaging_dep.is_prebuilt_jar]
+    if consumer_proguard_rules_extractor and library_jars:
+        library_consumer_rules = ctx.actions.declare_output("proguard/library_consumer_rules.pro", has_content_based_path = True)
+        ctx.actions.run(
+            cmd_args(
+                consumer_proguard_rules_extractor[RunInfo],
+                at_argfile(
+                    actions = ctx.actions,
+                    name = "proguard/library_jars.args",
+                    args = cmd_args([cmd_args("--jar", jar) for jar in library_jars]),
+                ),
+                "--output",
+                library_consumer_rules.as_output(),
+            ),
+            category = "extract_consumer_proguard_rules",
+            identifier = "libraries",
+        )
+        proguard_configs.append(library_consumer_rules)
 
     # Packaged annotations can carry the compile-only `@CompileTimeRead` marker; ProGuard must
     # resolve it without packaging it.

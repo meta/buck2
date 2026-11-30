@@ -34,6 +34,9 @@ JavaToolchainInfo = provider(
         # have deps.
         "compile_time_read_marker": provider_field(Dependency | None, default = None),
         "compiler_class_to_source_map": provider_field(typing.Any, default = None),
+        # Tool that extracts the ProGuard consumer rules in the jars of source libraries, such as
+        # those annotation processors generate, so that ProGuard applies them. Unset: none.
+        "consumer_proguard_rules_extractor": provider_field(typing.Any, default = None),
         "cp_snapshot_generator": provider_field(typing.Any, default = None),
         "dep_files": provider_field(typing.Any, default = None),
         "fat_jar": provider_field(typing.Any, default = None),

@@ -16,14 +16,17 @@ import zipfile
 from extract_proguard_rules import extract
 
 
-def _extract(entries: dict[str, bytes]) -> str:
+def _extract(*jars: dict[str, bytes]) -> str:
     with tempfile.TemporaryDirectory() as d:
-        jar = pathlib.Path(d) / "lib.jar"
+        paths = []
+        for i, entries in enumerate(jars):
+            jar = pathlib.Path(d) / f"lib{i}.jar"
+            with zipfile.ZipFile(jar, "w") as zf:
+                for name, content in entries.items():
+                    zf.writestr(name, content)
+            paths.append(str(jar))
         out = pathlib.Path(d) / "rules.pro"
-        with zipfile.ZipFile(jar, "w") as zf:
-            for name, content in entries.items():
-                zf.writestr(name, content)
-        extract(str(jar), str(out))
+        extract(paths, str(out))
         return out.read_text()
 
 
@@ -60,3 +63,15 @@ class ExtractProguardRulesTest(unittest.TestCase):
 
     def test_no_rules(self):
         self.assertEqual(_extract({"com/example/Foo.class": b""}), "")
+
+    def test_layout_is_chosen_per_jar(self):
+        rules = _extract(
+            {"META-INF/proguard/first.pro": b"-dontwarn first.**"},
+            {
+                "META-INF/proguard/legacy.pro": b"-dontwarn legacy.**",
+                "META-INF/com.android.tools/proguard/second.pro": b"-dontwarn second.**",
+            },
+            {"com/example/Foo.class": b""},
+        )
+        self.assertLess(rules.index("first"), rules.index("second"))
+        self.assertNotIn("legacy", rules)

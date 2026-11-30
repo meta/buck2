@@ -742,6 +742,8 @@ def _restamp_executable(ctx: AnalysisContext, exe: Artifact, build_info_json: Ar
         ),
         category = "stamp_build_info",
         identifier = "restamp_python_exe",
+        local_only = True,
+        allow_cache_upload = False,
     )
     return stamped
 

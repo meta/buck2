@@ -1744,7 +1744,9 @@ def _compute_common_args(
         split_debuginfo_flags,
         compile_ctx.sysroot_args,
         _panic_flags(toolchain_info),
-        ["-Zsanitizer={}".format(toolchain_info.sanitizer.value)] if toolchain_info.sanitizer else [],
+        # A proc macro runs inside rustc, so sanitizing it has no effect, and
+        # rustc rejects `-Zsanitizer` for proc-macro crates since 1.100.
+        ["-Zsanitizer={}".format(toolchain_info.sanitizer.value)] if toolchain_info.sanitizer and crate_type != CrateType("proc-macro") else [],
         ["-Cprofile-generate={}".format(toolchain_info.pgo_generate_dir), "-Zno-profiler-runtime"]
         if toolchain_info.pgo_generate_dir and toolchain_info.explicit_sysroot_deps and toolchain_info.explicit_sysroot_deps.core
         else [],

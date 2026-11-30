@@ -303,9 +303,22 @@ _java_toolchain = rule(
 
 def java_test_toolchain(name, **kwargs):
     kwargs["test_runner_library_jar"] = "prelude//toolchains/android/src/com/facebook/buck/testrunner:testrunner-bin-fixed"
-    kwargs["junit_test_runner_main_class_args"] = ["com.facebook.buck.jvm.java.runner.FileClassPathRunner", "com.facebook.buck.testrunner.JUnitMain"]
-    kwargs["junit5_test_runner_main_class_args"] = ["com.facebook.buck.jvm.java.runner.FileClassPathRunner", "com.facebook.buck.testrunner.JupiterMain"]
-    kwargs["testng_test_runner_main_class_args"] = ["com.facebook.buck.jvm.java.runner.FileClassPathRunner", "com.facebook.buck.testrunner.TestNGMain"]
+    # buck2's own test runner reads only the exit code, so a failed test case has to set it.
+    kwargs["junit_test_runner_main_class_args"] = [
+        "com.facebook.buck.jvm.java.runner.FileClassPathRunner",
+        "com.facebook.buck.testrunner.JUnitMain",
+        "--exit-code-on-test-failure",
+    ]
+    kwargs["junit5_test_runner_main_class_args"] = [
+        "com.facebook.buck.jvm.java.runner.FileClassPathRunner",
+        "com.facebook.buck.testrunner.JupiterMain",
+        "--exit-code-on-test-failure",
+    ]
+    kwargs["testng_test_runner_main_class_args"] = [
+        "com.facebook.buck.jvm.java.runner.FileClassPathRunner",
+        "com.facebook.buck.testrunner.TestNGMain",
+        "--exit-code-on-test-failure",
+    ]
     kwargs["list_class_names"] = "prelude//java/tools:list_class_names"
 
     _java_test_toolchain_rule(name = name, **kwargs)

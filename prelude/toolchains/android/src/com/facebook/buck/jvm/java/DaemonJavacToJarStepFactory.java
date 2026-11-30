@@ -57,7 +57,7 @@ public class DaemonJavacToJarStepFactory extends BaseJavacToJarStepFactory {
     // (3) Tha compile API must be JSR 199.
     boolean isSpoolingToJarEnabled =
         AbiGenerationModeUtils.isNotClassAbi(compilerParameters.getAbiGenerationMode())
-            || resolvedJavac instanceof Jsr199Javac.ResolvedJsr199Javac;
+            || resolvedJavac instanceof JdkProvidedInMemoryJavac;
 
     if (isSpoolingToJarEnabled) {
       steps.add(

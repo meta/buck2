@@ -53,9 +53,9 @@ public class Jsr199JavacTest {
 
   @Test
   public void testJavacCommand() {
-    Jsr199Javac.ResolvedJsr199Javac firstOrder = createTestStep();
-    Jsr199Javac.ResolvedJsr199Javac warn = createTestStep();
-    Jsr199Javac.ResolvedJsr199Javac transitive = createTestStep();
+    JdkProvidedInMemoryJavac firstOrder = createTestStep();
+    JdkProvidedInMemoryJavac warn = createTestStep();
+    JdkProvidedInMemoryJavac transitive = createTestStep();
 
     assertEquals(
         String.format(
@@ -415,8 +415,8 @@ public class Jsr199JavacTest {
     }
   }
 
-  private Jsr199Javac.ResolvedJsr199Javac createTestStep() {
-    return JdkProvidedInMemoryJavac.createJsr199Javac();
+  private JdkProvidedInMemoryJavac createTestStep() {
+    return new JdkProvidedInMemoryJavac();
   }
 
   private ImmutableList.Builder<String> getArgs() {

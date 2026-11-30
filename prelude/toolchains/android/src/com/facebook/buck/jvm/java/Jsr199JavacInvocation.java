@@ -65,7 +65,7 @@ import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
 import org.jspecify.annotations.Nullable;
 
-/** Jsr199Javac invocation object created during java compilation. */
+/** JSR-199 javac invocation object created during java compilation. */
 @Nullsafe(Nullsafe.Mode.LOCAL)
 class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
 

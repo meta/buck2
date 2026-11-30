@@ -52,7 +52,6 @@ buck_kotlin_library(
         "JavacLanguageLevelOptions.kt",
         "JavacPluginParams.kt",
         "JdkProvidedInMemoryJavac.java",
-        "Jsr199Javac.java",
         "Jsr199JavacInvocation.java",
         "ListenableFileManager.java",
         "OptionsConsumer.java",

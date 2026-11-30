@@ -19,7 +19,7 @@ import com.facebook.buck.core.filesystems.RelPath;
 import com.facebook.buck.jvm.cd.command.BaseJarCommand;
 import com.facebook.buck.jvm.cd.serialization.java.JarParametersSerializer;
 import com.facebook.buck.jvm.cd.serialization.java.ResolvedJavacOptionsSerializer;
-import com.facebook.buck.jvm.java.Jsr199Javac.ResolvedJsr199Javac;
+import com.facebook.buck.jvm.java.JdkProvidedInMemoryJavac;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.Map;
@@ -46,7 +46,7 @@ public class CompilerCommandDefaultsTest {
     assertEquals(RelPath.get("dep.jar"), command.getCompileTimeClasspathPaths().get(0));
     assertTrue(command.getJarToJarDirMap().isEmpty());
     assertEquals(RelPath.get("buck-out/v2"), command.getBuckOut());
-    assertTrue(command.getResolvedJavac() instanceof ResolvedJsr199Javac);
+    assertTrue(command.getResolvedJavac() instanceof JdkProvidedInMemoryJavac);
     assertTrue(command.getResolvedJavacOptions().getDebug());
   }
 

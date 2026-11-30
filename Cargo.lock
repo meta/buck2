@@ -1083,6 +1083,7 @@ version = "0.1.0"
 dependencies = [
  "bazel_bep_proto",
  "bes_grpc_proto",
+ "buck2_cli_proto",
  "buck2_data",
  "buck2_error",
  "buck2_hash",
@@ -1103,6 +1104,7 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

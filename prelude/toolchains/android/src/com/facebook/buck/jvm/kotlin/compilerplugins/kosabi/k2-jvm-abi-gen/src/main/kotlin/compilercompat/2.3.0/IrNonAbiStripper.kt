@@ -284,12 +284,10 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // dangle. Internal supertypes are kept because source-only ABI is consumed within the same
     // module, where internal types are accessible. Stripping them would cause Java consumers
     // to see "incompatible types" errors when a public class implements an internal interface.
-    // Members materialize from a wider set (areMembersAbsentFromAbi): a kept private interface
-    // stays a supertype, but the shell the ABI keeps carries none of its members.
     val supertypesWithoutAbiMembers =
         declaration.superTypes.filter { superType ->
           val superClass = superType.classOrNull?.owner ?: return@filter false
-          areMembersAbsentFromAbi(superClass)
+          isClassAbsentFromAbi(superClass)
         }
 
     declaration.superTypes =
@@ -325,14 +323,13 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       if (!decl.isFakeOverride) continue
       if (!decl.visibility.isPublicAPI) continue
 
-      // Materialize only when the ABI drops the declaring class's members: the class is gone, or
-      // it is a kept private interface shell. If the class survives with its members -- any
-      // nested private class does -- the fake override still resolves, and emitting a body here
-      // would add a method the library jar does not have.
+      // Materialize only when the ABI drops the declaring class. If the class survives -- a kept
+      // private interface does, with its members -- the fake override still resolves, and
+      // emitting a body here would add a method the library jar does not have.
       val shouldMaterialize =
           decl.overriddenSymbols.any { overriddenSymbol ->
             val overriddenParent = overriddenSymbol.owner.parent as? IrClass
-            overriddenParent != null && areMembersAbsentFromAbi(overriddenParent)
+            overriddenParent != null && isClassAbsentFromAbi(overriddenParent)
           }
 
       if (shouldMaterialize) {
@@ -436,26 +433,6 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       if (outer == null) {
         return current.visibility == DescriptorVisibilities.PRIVATE &&
             !mustKeepPrivateClassNames.contains(current.kotlinFqName.asString())
-      }
-      current = outer
-    }
-  }
-
-  // True when implementers must materialize fake overrides of this class's members: the class is
-  // absent from the ABI, or it is an interface under a private top-level class. A kept private
-  // interface stays a supertype, but the shell the ABI keeps carries none of its members.
-  private fun areMembersAbsentFromAbi(irClass: IrClass): Boolean {
-    if (isClassAbsentFromAbi(irClass)) {
-      return true
-    }
-    if (irClass.kind != ClassKind.INTERFACE) {
-      return false
-    }
-    var current: IrClass = irClass
-    while (true) {
-      val outer = current.parent as? IrClass
-      if (outer == null) {
-        return current.visibility == DescriptorVisibilities.PRIVATE
       }
       current = outer
     }
@@ -644,13 +621,15 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // drops them (keeping the shell); effective visibility drops them here too. Value,
     // enum, enum-entry and annotation classes keep the old behavior: backend lowerings
     // read their members (value-class lowering crashes once its fake-override equals is
-    // gone), and enum-entry overrides stay reachable through the enum type.
+    // gone), and enum-entry overrides stay reachable through the enum type. Interfaces keep
+    // their members too, as in the class ABI: implementers inherit them from the interface.
     val ownerIsPrivateNestedClass =
         this is IrClass &&
             parent is IrClass &&
             (visibility == DescriptorVisibilities.PRIVATE ||
                 visibility == DescriptorVisibilities.LOCAL) &&
             inlineClassRepresentation == null &&
+            kind != ClassKind.INTERFACE &&
             kind != ClassKind.ENUM_CLASS &&
             kind != ClassKind.ENUM_ENTRY &&
             kind != ClassKind.ANNOTATION_CLASS
@@ -660,7 +639,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // class: its members are unreachable through the private owner, and keeping them leaks
     // `error/NonExistentClass` references into the ABI when their types don't resolve on
     // the ABI classpath. Nested classes still survive via the nested-class rule above, so
-    // the shell and its nests stay while the members go.
+    // the shell and its nests stay while the members go. Interfaces are exempt, as above.
     val ownerIsKeptPrivateShell =
         this is IrClass &&
             parent !is IrClass &&
@@ -668,6 +647,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
                 visibility == DescriptorVisibilities.LOCAL) &&
             isMustKeepPrivateClass() &&
             inlineClassRepresentation == null &&
+            kind != ClassKind.INTERFACE &&
             kind != ClassKind.ENUM_CLASS &&
             kind != ClassKind.ENUM_ENTRY &&
             kind != ClassKind.ANNOTATION_CLASS
@@ -828,22 +808,6 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
           parameter.defaultValue = defaults[index]
         }
       }
-    }
-    // Members of a kept-but-dropped interface cannot carry implementations: the JVM
-    // backend moves interface bodies to DefaultImpls and crashes on the emptied
-    // method. Abstract them; no consumer can implement the private interface anyway.
-    val ownerClass = declaration.parent as? IrClass
-    if (
-        ownerClass != null &&
-            ownerClass.kind == ClassKind.INTERFACE &&
-            ownerClass.isPrivateOrLocal() &&
-            mustKeepPrivateClassNames.contains(ownerClass.kotlinFqName.asString()) &&
-            !declaration.isFakeOverride &&
-            declaration.modality != Modality.ABSTRACT
-    ) {
-      declaration.modality = Modality.ABSTRACT
-      declaration.body = null
-      return super.visitSimpleFunction(declaration)
     }
     if (!declaration.origin.isSynthetic) {
       if (declaration.modality == Modality.ABSTRACT || declaration.isFakeOverride) {

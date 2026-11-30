@@ -1660,9 +1660,12 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     }
 
     // Assertion 4: no supertype survived that the ABI jar will not contain a class file for.
-    // Nested private classes are kept in the ABI, so only a top-level private supertype dangles.
+    // Nested private classes are kept in the ABI, so only a top-level private supertype dangles,
+    // and only one that stripping removed from its file: a kept private class stays.
     // Unlike the checks above this one is verifiable from the module itself, so it is checked
     // directly rather than trusted.
+    val keptTopLevelClasses =
+        moduleFragment.files.flatMapTo(HashSet()) { it.declarations.filterIsInstance<IrClass>() }
     val leakedSupertypes = mutableListOf<String>()
     moduleFragment.accept(
         object : IrElementVisitorVoidCompat() {
@@ -1678,7 +1681,8 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               if (
                   superClass.parent !is IrClass &&
                       superClass.visibility ==
-                          org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE
+                          org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE &&
+                      superClass !in keptTopLevelClasses
               ) {
                 leakedSupertypes.add(
                     "${declaration.kotlinFqName.asString()} -> ${superClass.kotlinFqName.asString()}",

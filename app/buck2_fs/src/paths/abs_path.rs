@@ -275,22 +275,6 @@ impl AbsPathBuf {
             .map_err(|x| AbsPathError::PathCannotBeConvertedToUtf8(x).into())
     }
 
-    pub fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-
-    pub fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional)
-    }
-
-    pub fn shrink_to_fit(&mut self) {
-        self.0.shrink_to_fit()
-    }
-
-    pub fn shrink_to(&mut self, min_capacity: usize) {
-        self.0.shrink_to(min_capacity)
-    }
-
     pub fn push<P: AsRef<Path>>(&mut self, path: P) {
         self.0.push(path);
         assert!(self.0.is_absolute());

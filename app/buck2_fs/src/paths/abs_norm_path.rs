@@ -591,34 +591,6 @@ impl AbsNormPathBuf {
         AbsNormPathBuf::try_from(s)
     }
 
-    /// Creates a new 'AbsPathBuf' with a given capacity used to create the internal
-    /// 'String'. See 'with_capacity' defined on 'PathBuf'
-    pub fn with_capacity<P: AsRef<AbsNormPath>>(cap: usize, base: P) -> Self {
-        let mut path = PathBuf::with_capacity(cap);
-        path.push(base.as_ref());
-        AbsNormPathBuf(AbsPathBuf::try_from(path).unwrap())
-    }
-
-    /// Returns the capacity of the underlying 'PathBuf'
-    pub fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-
-    /// Invokes 'reserve' on the underlying 'PathBuf'
-    pub fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional)
-    }
-
-    /// Invokes 'shrink_to_fit' on the underlying 'PathBuf'
-    pub fn shrink_to_fit(&mut self) {
-        self.0.shrink_to_fit()
-    }
-
-    /// Invokes 'shrink_to' on the underlying 'PathBuf'
-    pub fn shrink_to(&mut self, min_capacity: usize) {
-        self.0.shrink_to(min_capacity)
-    }
-
     /// Pushes a `ForwardRelativePath` to the existing buffer
     /// ```
     /// use std::path::PathBuf;

@@ -398,32 +398,6 @@ impl CellRelativePathBuf {
         CellRelativePath::testing_new(s).to_owned()
     }
 
-    /// Creates a new 'CellRelativePathBuf' with a given capacity used to create the internal
-    /// 'String'. See 'with_capacity' defined on 'ForwardRelativePathBuf'
-    pub fn with_capacity(cap: usize) -> Self {
-        Self(ForwardRelativePathBuf::with_capacity(cap))
-    }
-
-    /// Returns the capacity of the underlying 'ForwardRelativePathBuf'
-    pub fn capacity(&self) -> usize {
-        self.0.capacity()
-    }
-
-    /// Invokes 'reserve' on the underlying 'ForwardRelativePathBuf'
-    pub fn reserve(&mut self, additional: usize) {
-        self.0.reserve(additional)
-    }
-
-    /// Invokes 'shrink_to_fit' on the underlying 'ForwardRelativePathBuf'
-    pub fn shrink_to_fit(&mut self) {
-        self.0.shrink_to_fit()
-    }
-
-    /// Invokes 'shrink_to' on the underlying 'String'
-    pub fn shrink_to(&mut self, min_capacity: usize) {
-        self.0.shrink_to(min_capacity)
-    }
-
     /// Pushes a `ForwardRelativePath` to the existing buffer
     pub fn push<P: AsRef<ForwardRelativePath>>(&mut self, path: P) {
         self.0.push(path)

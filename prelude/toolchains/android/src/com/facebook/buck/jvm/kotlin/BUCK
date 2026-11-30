@@ -40,8 +40,6 @@ buck_kotlin_library(
         # TODO(sergei): util/json is a source of [ObjectMapper] that is very heavy for class loading
         "prelude//toolchains/android/src/com/facebook/buck/util/json:json",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/cd/command/kotlin:language-version",
-        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/abtesting:abtesting",
-        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/abtesting/ksic:ksic",
         "prelude//toolchains/android/src/com/facebook/buck/core/filesystems:filesystems",
         "prelude//toolchains/android/third-party:asm",
     ],

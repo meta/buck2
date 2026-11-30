@@ -24,8 +24,6 @@ buck_kotlin_test(
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java/abi/source/api:api",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java/classes:classes",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin:steps",
-        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/abtesting:abtesting",
-        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/abtesting/ksic:ksic",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/buildtools:buildtools",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics:analytics",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/kotlinc:kotlinc",

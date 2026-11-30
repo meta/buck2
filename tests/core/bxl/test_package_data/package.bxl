@@ -223,3 +223,55 @@ read_package_visibility_intersection = bxl_main(
     impl = _read_package_visibility_intersection_impl,
     cli_args = {},
 )
+
+def _lazy_read_strings(ctx):
+    for package_path, key, expected in [
+        ("root//", "test.key", "root_value"),
+        ("root//sub_dir", "test.key", "inner_value"),
+        ("root//sub_dir/nested", "test.key", "inner_value"),
+        ("root//", "test.non_exist_key", None),
+    ]:
+        asserts.equals(ctx.lazy.read_package_value(package_path, key).resolve(), expected)
+    value = ctx.lazy.read_package_value("root//", "test.native").resolve()
+    asserts.equals(type(value), "struct")
+    asserts.equals(value.name, "kept")
+    asserts.equals(type(value.values), "tuple")
+    asserts.equals(value.values, (1, 2))
+
+lazy_read_strings = bxl_main(impl = _lazy_read_strings, cli_args = {})
+
+def _lazy_read_package_path(ctx):
+    package_path = ctx.unconfigured_targets("root//:dummy").label.package_path
+    asserts.equals(ctx.lazy.read_package_value(package_path, "test.key").resolve(), "root_value")
+
+lazy_read_package_path = bxl_main(impl = _lazy_read_package_path, cli_args = {})
+
+def _lazy_create(ctx):
+    operation = ctx.lazy.read_package_value("root//broken", "test.key")
+    asserts.equals(type(operation), "bxl.Lazy")
+
+lazy_create = bxl_main(impl = _lazy_create, cli_args = {})
+
+def _lazy_read_uncaught(ctx):
+    ctx.lazy.read_package_value("root//broken", "test.key").resolve()
+
+lazy_read_uncaught = bxl_main(impl = _lazy_read_uncaught, cli_args = {})
+
+def _lazy_mixed_batch(ctx):
+    requests = [
+        ("root//", "test.key"),
+        ("root//broken", "test.key"),
+        ("root//", "test.non_exist_key"),
+        ("root//broken_parent/child", "test.key"),
+        ("root//sub_dir", "test.dict"),
+    ]
+    results = ctx.lazy.join_all([ctx.lazy.read_package_value(package, key).catch() for package, key in requests]).resolve()
+    asserts.equals(results[0].unwrap(), "root_value")
+    asserts.true(not results[1].is_ok())
+    asserts.true("broken leaf PACKAGE" in results[1].unwrap_err().message)
+    asserts.equals(results[2].unwrap(), None)
+    asserts.true(not results[3].is_ok())
+    asserts.true("broken parent PACKAGE" in results[3].unwrap_err().message)
+    asserts.equals(results[4].unwrap(), {"name": "inner_dict", "value": 100})
+
+lazy_mixed_batch = bxl_main(impl = _lazy_mixed_batch, cli_args = {})

@@ -12,6 +12,7 @@ use allocative::Allocative;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_dynamic_actions::dynamic_value::StarlarkDynamicValue;
+use buck2_node::metadata::key::MetadataKeyRef;
 use derivative::Derivative;
 use derive_more::Display;
 use dupe::Dupe;
@@ -34,6 +35,7 @@ use starlark::values::string::StarlarkStr;
 
 use crate::bxl::starlark_defs::artifacts::LazyBuildArtifact;
 use crate::bxl::starlark_defs::context::BxlContext;
+use crate::bxl::starlark_defs::functions::PackagePathArg;
 use crate::bxl::starlark_defs::lazy_ctx::lazy_uquery_ctx::StarlarkLazyUqueryCtx;
 use crate::bxl::starlark_defs::providers_expr::ConfiguredProvidersLabelArg;
 use crate::bxl::starlark_defs::target_list_expr::ConfiguredTargetNodeArg;
@@ -98,6 +100,37 @@ impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {}
 /// Available as [`bxl.Context.lazy`](../Context#contextlazy).
 #[starlark_module]
 fn lazy_ctx_methods(builder: &mut MethodsBuilder) {
+    /// Read PACKAGE metadata lazily, including inherited values.
+    ///
+    /// Accepts a `PackagePath` or a cell-qualified string, as in
+    /// `bxl.read_package_value()`. Missing keys resolve to `None`. Evaluates
+    /// PACKAGE files without loading BUCK files or configuring targets.
+    ///
+    /// Use `.catch()` to capture errors in the PACKAGE or its ancestors:
+    /// ```python
+    /// def _impl(ctx):
+    ///     result = ctx.lazy.read_package_value("root//project", "test.key").catch().resolve()
+    ///     if result.is_ok():
+    ///         ctx.output.print(result.unwrap())
+    ///     else:
+    ///         ctx.output.print(result.unwrap_err().message)
+    /// ```
+    fn read_package_value<'v>(
+        #[starlark(this)] this: &'v StarlarkLazyCtx<'v>,
+        #[starlark(require = pos)] package_path: PackagePathArg<'v>,
+        #[starlark(require = pos)] key: &str,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
+        let package = package_path.pkg(this.ctx.cell_alias_resolver())?;
+        let key = MetadataKeyRef::new(key)
+            .map_err(buck2_error::Error::from)?
+            .to_owned();
+        Ok(ValueOf::alloc(
+            heap,
+            StarlarkLazy::new_read_package_value(package, key),
+        ))
+    }
+
     /// Join two lazy operations into a single operation that can be evaluated.
     ///
     /// Example:

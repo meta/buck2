@@ -18,11 +18,13 @@ use buck2_core::package::PackageLabel;
 use buck2_core::pattern::parse_package::parse_package;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
 use buck2_interpreter_for_build::interpreter::package_file_calculation::EvalPackageFile;
+use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_interpreter_for_build::super_package::package_value::SuperPackageValuesImpl;
 use buck2_node::metadata::key::MetadataKeyRef;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_node::super_package::SuperPackage;
+use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::environment::GlobalsBuilder;
@@ -301,7 +303,10 @@ pub(crate) enum PackagePathArg<'v> {
 }
 
 impl<'v> PackagePathArg<'v> {
-    fn pkg(&self, cell_alias_resolver: &CellAliasResolver) -> buck2_error::Result<PackageLabel> {
+    pub(crate) fn pkg(
+        &self,
+        cell_alias_resolver: &CellAliasResolver,
+    ) -> buck2_error::Result<PackageLabel> {
         match self {
             PackagePathArg::PackagePath(package_path) => Ok(package_path.pkg().dupe()),
             PackagePathArg::Str(pkg_str) => {
@@ -310,6 +315,19 @@ impl<'v> PackagePathArg<'v> {
             }
         }
     }
+}
+
+pub(crate) async fn read_package_value_impl(
+    dice: &mut DiceComputations<'_>,
+    package: PackageLabel,
+    key: &MetadataKeyRef,
+) -> buck2_error::Result<Option<OwnedFrozenStarlarkPackageValue>> {
+    let super_package = dice.eval_package_file(package).await?;
+    Ok(
+        SuperPackageValuesImpl::get(&**super_package.package_values())?
+            .get_package_value(key)
+            .cloned(),
+    )
 }
 
 /// Resolve `package_path` and evaluate its `PACKAGE` file, returning the merged
@@ -359,17 +377,12 @@ pub(crate) fn register_read_package_value_function(builder: &mut GlobalsBuilder)
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let metadata_key = MetadataKeyRef::new(key).map_err(buck2_error::Error::from)?;
-
-        let super_package = read_super_package(package_path, eval)?;
-
-        // Use this instead of `get_package_value_json()`` to get the native Starlark value directly,
-        // rather than converting the Starlark value to JSON first
-        match SuperPackageValuesImpl::get(&**super_package.package_values())?
-            .get_package_value(metadata_key)
-        {
-            Some(value) => Ok(value.add_to_heap(eval.heap())),
-            None => Ok(Value::new_none()),
-        }
+        let bxl_eval_extra = BxlEvalExtra::from_context(eval)?;
+        let package = package_path.pkg(bxl_eval_extra.core.cell_alias_resolver())?;
+        let value = bxl_eval_extra.dice.via(|dice| {
+            async { read_package_value_impl(dice, package, metadata_key).await }.boxed_local()
+        })?;
+        Ok(value.map_or_else(Value::new_none, |value| value.add_to_heap(eval.heap())))
     }
 }
 

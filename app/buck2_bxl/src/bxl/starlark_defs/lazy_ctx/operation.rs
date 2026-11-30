@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::borrow::Borrow;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -20,6 +21,7 @@ use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::paths::CellRelativePath;
 use buck2_core::configuration::compatibility::MaybeCompatible;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
+use buck2_core::package::PackageLabel;
 use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern_type::TargetPatternExtra;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
@@ -28,8 +30,10 @@ use buck2_dynamic_actions::deferred::resolve_dynamic_value;
 use buck2_dynamic_actions::resolved_dynamic_value::StarlarkResolvedDynamicValue;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
+use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_node::load_patterns::MissingTargetBehavior;
 use buck2_node::load_patterns::load_patterns;
+use buck2_node::metadata::key::MetadataKey;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
@@ -60,6 +64,7 @@ use crate::bxl::starlark_defs::analysis_result::StarlarkAnalysisResult;
 use crate::bxl::starlark_defs::artifacts::LazyBuildArtifact;
 use crate::bxl::starlark_defs::context::BxlContextCoreData;
 use crate::bxl::starlark_defs::eval_extra::BxlEvalExtra;
+use crate::bxl::starlark_defs::functions::read_package_value_impl;
 use crate::bxl::starlark_defs::lazy_ctx::operation::uquery::LazyUqueryOperation;
 use crate::bxl::starlark_defs::lazy_ctx::operation::uquery::LazyUqueryResult;
 use crate::bxl::starlark_defs::nodes::unconfigured::StarlarkTargetNode;
@@ -75,6 +80,7 @@ pub(crate) mod uquery;
 
 #[derive(Derivative, Debug, Allocative)]
 enum LazyOperation {
+    ReadPackageValue(PackageLabel, MetadataKey),
     Analysis(ConfiguredProvidersLabel),
     ConfiguredTargetNode {
         arg: OwnedConfiguredTargetNodeArg,
@@ -95,6 +101,7 @@ enum LazyOperation {
 }
 
 enum LazyResult {
+    PackageValue(Option<OwnedFrozenStarlarkPackageValue>),
     Analysis(StarlarkAnalysisResult),
     ConfiguredTargetNode(SingleOrCompatibleConfiguredTargets),
     UnconfiguredTargetNode(Either<StarlarkTargetNode, StarlarkTargetSet<TargetNode>>),
@@ -120,6 +127,9 @@ impl LazyResult {
         bxl_eval_extra: &BxlEvalExtra,
     ) -> buck2_error::Result<Value<'v>> {
         match self {
+            LazyResult::PackageValue(value) => {
+                Ok(value.map_or_else(Value::new_none, |value| value.add_to_heap(heap)))
+            }
             LazyResult::Analysis(analysis_res) => Ok(heap.alloc(analysis_res).to_value()),
             LazyResult::ConfiguredTargetNode(res) => res.into_value(heap, bxl_eval_extra),
             LazyResult::UnconfiguredTargetNode(node) => Ok(match node {
@@ -184,6 +194,9 @@ impl LazyOperation {
         core_data: &BxlContextCoreData,
     ) -> buck2_error::Result<LazyResult> {
         match self {
+            LazyOperation::ReadPackageValue(package, key) => Ok(LazyResult::PackageValue(
+                read_package_value_impl(dice, package.dupe(), key.borrow()).await?,
+            )),
             LazyOperation::Analysis(label) => {
                 Ok(LazyResult::Analysis(analysis(dice, label).await?))
             }
@@ -317,6 +330,12 @@ pub(crate) struct StarlarkLazy {
 starlark_simple_value!(StarlarkLazy);
 
 impl StarlarkLazy {
+    pub(crate) fn new_read_package_value(package: PackageLabel, key: MetadataKey) -> Self {
+        Self {
+            lazy: Arc::new(LazyOperation::ReadPackageValue(package, key)),
+        }
+    }
+
     pub(crate) fn new_analysis(label: ConfiguredProvidersLabel) -> Self {
         Self {
             lazy: Arc::new(LazyOperation::Analysis(label)),

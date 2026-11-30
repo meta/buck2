@@ -8,7 +8,16 @@
  * above-listed licenses.
  */
 
+use std::fs;
+
 use buck2_e2e::prelude::*;
+
+fn write_package(buck: &Buck, directory: &str, contents: &str) -> anyhow::Result<()> {
+    let directory = buck.cwd().join(directory);
+    fs::create_dir_all(&directory)?;
+    fs::write(directory.join("PACKAGE"), contents)?;
+    Ok(())
+}
 
 #[buck_test]
 async fn test_get_package_path(buck: &Buck) -> anyhow::Result<()> {
@@ -74,5 +83,47 @@ async fn test_read_package_within_view_cap(buck: &Buck) -> anyhow::Result<()> {
 async fn test_read_package_visibility_intersection(buck: &Buck) -> anyhow::Result<()> {
     buck.bxl(&["//package.bxl:read_package_visibility_intersection"])
         .await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lazy_read_package_path(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//package.bxl:lazy_read_package_path"]).await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lazy_read_without_buck_file(buck: &Buck) -> anyhow::Result<()> {
+    fs::write(
+        buck.cwd().join("TARGETS.fixture"),
+        "fail('BUCK must not be loaded')",
+    )?;
+    buck.bxl(&["//package.bxl:lazy_read_strings"]).await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lazy_creation_defers_evaluation(buck: &Buck) -> anyhow::Result<()> {
+    write_package(buck, "broken", "fail('broken leaf PACKAGE')")?;
+    buck.bxl(&["//package.bxl:lazy_create"]).await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lazy_package_error_propagates(buck: &Buck) -> anyhow::Result<()> {
+    write_package(buck, "broken", "fail('broken leaf PACKAGE')")?;
+    buck.bxl(&["//package.bxl:lazy_read_uncaught"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("broken leaf PACKAGE");
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lazy_mixed_package_reads(buck: &Buck) -> anyhow::Result<()> {
+    write_package(buck, "broken", "fail('broken leaf PACKAGE')")?;
+    write_package(buck, "broken_parent", "fail('broken parent PACKAGE')")?;
+    fs::create_dir_all(buck.cwd().join("broken_parent/child"))?;
+    buck.bxl(&["//package.bxl:lazy_mixed_batch"]).await?;
     Ok(())
 }

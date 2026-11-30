@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 
@@ -99,6 +100,13 @@ func query(ctx context.Context, req *packages.DriverRequest, bucker Bucker, plat
 		resp.Packages = append(resp.Packages, stdPackages...)
 	}
 
+	// The two std queries above can return the same package: a std package that a Buck
+	// package imports is added as a dependency, and again when an explicit pattern such as
+	// "std" also asks for it. The driver protocol requires each package ID once, and
+	// golang.org/x/tools/go/packages rejects a response with duplicates.
+	resp.Roots = dropRepeatedIDs(resp.Roots, func(id string) string { return id })
+	resp.Packages = dropRepeatedIDs(resp.Packages, func(pkg *packages.Package) string { return pkg.ID })
+
 	// fallback to `go list` if we don't have any roots
 	// this will allow us to resolve non-buck targets
 	if len(resp.Roots) == 0 {
@@ -106,6 +114,21 @@ func query(ctx context.Context, req *packages.DriverRequest, bucker Bucker, plat
 	}
 
 	return resp, nil
+}
+
+// dropRepeatedIDs keeps the first item for each ID, in their original order, and reuses the
+// slice's backing array. It does not sort: slices.Sort + slices.Compact would reorder the
+// roots and, for packages, could keep a later copy. go/packages fails a driver response
+// that repeats an ID ("driver response contained duplicate packages for ID"); see
+// https://go.dev/issue/63822.
+func dropRepeatedIDs[T any](items []T, id func(T) string) []T {
+	seen := make(map[string]bool, len(items))
+	return slices.DeleteFunc(items, func(item T) bool {
+		key := id(item)
+		repeated := seen[key]
+		seen[key] = true
+		return repeated
+	})
 }
 
 func readDriverRequest() (*packages.DriverRequest, error) {

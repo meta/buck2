@@ -85,19 +85,12 @@ internal fun collectMustKeepPrivateClassNames(moduleFragment: IrModuleFragment):
   }
   // JVM-public nests of a private class stay referenceable (Kotlin cannot name them,
   // but same-package Java can, loudly at compile time): keep the outer as a shell, as
-  // jvm-abi-gen does. Only top-level outers need listing; nested owners survive
-  // structurally, and nest members follow the normal visibility rules.
+  // jvm-abi-gen does. A nest is JVM-public at any depth, also under a private nested
+  // class. Only top-level outers need listing; nested owners survive structurally, and
+  // nest members follow the normal visibility rules.
   moduleFragment.files.forEach { file ->
     file.declarations.filterIsInstance<IrClass>().forEach { outer ->
-      if (!outer.isDroppedVisibility()) return@forEach
-      val hasPublicNest =
-          outer.declarations.filterIsInstance<IrClass>().any { nest ->
-            val visibility = (nest as? IrDeclarationWithVisibility)?.visibility
-            visibility != DescriptorVisibilities.PRIVATE &&
-                visibility != DescriptorVisibilities.PRIVATE_TO_THIS &&
-                visibility != DescriptorVisibilities.LOCAL
-          }
-      if (hasPublicNest) keep.addWithOuters(outer)
+      if (outer.isDroppedVisibility() && outer.hasJvmPublicNest()) keep.addWithOuters(outer)
     }
   }
   // A kept private class keeps its own annotations and, when sealed, its subclasses;
@@ -264,6 +257,11 @@ private fun scanAnnotations(
     )
   }
 }
+
+private fun IrClass.hasJvmPublicNest(): Boolean =
+    declarations.filterIsInstance<IrClass>().any { nest ->
+      !nest.isDroppedVisibility() || nest.hasJvmPublicNest()
+    }
 
 private fun IrClass.isDroppedVisibility(): Boolean {
   val visibility = (this as? IrDeclarationWithVisibility)?.visibility

@@ -15,7 +15,6 @@ use remote_execution as RE;
 use crate::digest_config::DigestConfig;
 use crate::execute::action_digest::ActionDigest;
 use crate::execute::blobs::ActionBlobs;
-use crate::execute::paths_with_digest::PathsWithDigestBlobData;
 
 #[derive(Clone)]
 pub struct ActionDigestAndBlobs {
@@ -36,10 +35,6 @@ impl ActionDigestAndBlobsBuilder {
             digest_config,
             blobs: ActionBlobs::new(digest_config),
         }
-    }
-
-    pub fn add_paths(&mut self, digest: TrackedFileDigest, paths: PathsWithDigestBlobData) {
-        self.blobs.add_blob(digest, paths.0);
     }
 
     pub fn add_command(&mut self, command: &RE::Command) -> TrackedFileDigest {

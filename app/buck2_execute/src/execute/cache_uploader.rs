@@ -73,16 +73,6 @@ impl DepFileCacheUploadOutcome {
         Self::Attempted(outcome)
     }
 
-    pub fn outcome(&self) -> Option<&CacheUploadOutcome> {
-        match self {
-            Self::NoDepFileBundle
-            | Self::UnsupportedExecutionKind
-            | Self::LocalUploadNotAllowed
-            | Self::LocalInPlaceOfRemote => None,
-            Self::Attempted(outcome) => Some(outcome),
-        }
-    }
-
     pub fn uploaded(&self) -> bool {
         match self {
             Self::NoDepFileBundle

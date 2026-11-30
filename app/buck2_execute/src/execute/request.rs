@@ -542,10 +542,6 @@ impl CommandExecutionRequest {
         self.prefetch_lossy_stderr
     }
 
-    pub fn outputs_cleanup(&self) -> bool {
-        self.outputs_cleanup
-    }
-
     pub fn all_args(&self) -> impl Iterator<Item = &String> {
         self.exe.iter().chain(self.args.iter())
     }
@@ -829,26 +825,6 @@ impl CommandExecutionOutputRef<'_> {
         match self {
             Self::BuildArtifact { path, output_type } => Ok(ResolvedCommandExecutionOutput {
                 path: fs.resolve_build(path, content_hash)?,
-                create: OutputCreationBehavior::Parent,
-                output_type: *output_type,
-            }),
-            Self::TestPath { path, create } => Ok(ResolvedCommandExecutionOutput {
-                path: fs.buck_out_path_resolver().resolve_test(path),
-                create: *create,
-                output_type: OutputType::FileOrDirectory,
-            }),
-        }
-    }
-
-    /// Same as `resolve`, but the underlying output path that is returned uses the
-    /// configuration hash regardless of whether the output is content-based or not.
-    pub fn resolve_configuration_hash_path(
-        &self,
-        fs: &ArtifactFs,
-    ) -> buck2_error::Result<ResolvedCommandExecutionOutput> {
-        match self {
-            Self::BuildArtifact { path, output_type } => Ok(ResolvedCommandExecutionOutput {
-                path: fs.resolve_build_configuration_hash_path(path)?,
                 create: OutputCreationBehavior::Parent,
                 output_type: *output_type,
             }),

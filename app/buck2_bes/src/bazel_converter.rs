@@ -7597,3 +7597,6 @@ fn first_metadata(
             .cloned()
     })
 }
+
+#[cfg(test)]
+mod tests;

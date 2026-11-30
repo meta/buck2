@@ -78,6 +78,12 @@ prelude.python_bootstrap_binary(
     visibility = ["PUBLIC"],
 )
 
+prelude.python_library(
+    name = "combine_native_library_dirs_lib",
+    srcs = ["combine_native_library_dirs.py"],
+    visibility = ["PUBLIC"],
+)
+
 prelude.python_bootstrap_binary(
     name = "filter_prebuilt_native_library_dir",
     main = "filter_prebuilt_native_library_dir.py",

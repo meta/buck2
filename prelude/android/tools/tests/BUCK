@@ -47,6 +47,14 @@ prelude.python_test(
 )
 
 prelude.python_test(
+    name = "test_combine_native_library_dirs",
+    srcs = ["test_combine_native_library_dirs.py"],
+    deps = [
+        "prelude//android/tools:combine_native_library_dirs_lib",
+    ],
+)
+
+prelude.python_test(
     name = "test_duplicate_class_checker",
     srcs = ["test_duplicate_class_checker.py"],
     deps = [

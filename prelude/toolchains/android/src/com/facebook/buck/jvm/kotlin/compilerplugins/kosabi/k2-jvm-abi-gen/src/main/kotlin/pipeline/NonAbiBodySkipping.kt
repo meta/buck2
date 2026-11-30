@@ -13,7 +13,9 @@
 
 package com.facebook
 
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadEnumWhens
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadLocalClasses
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasEnumWhenShapes
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalClassShapes
 import org.jetbrains.kotlin.builtins.StandardNames
 import org.jetbrains.kotlin.fir.FirElement
@@ -115,6 +117,7 @@ private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
           }
       is FirAnonymousInitializer ->
           if (declaration.body.isUnresolved()) {
+            if (hasEnumWhenShapes(declaration.body!!)) declaration.emptiedBodyHadEnumWhens = true
             declaration.replaceBody(buildEmptyExpressionBlock())
           }
       else -> {}
@@ -153,6 +156,9 @@ private fun FirFunction.emptyUnresolvedBody() {
     // The JVM backend numbers local classes per enclosing name, so a kept inline body's local
     // classes depend on those of an earlier same-named declaration (see InlineBodyKeepability).
     if (hasLocalClassShapes(body!!)) emptiedBodyHadLocalClasses = true
+    // A kept inline body's `when` over an enum shares the class's `$WhenMappings` tables with the
+    // `when`s of every other body of the class (see InlineBodyKeepability).
+    if (hasEnumWhenShapes(body)) emptiedBodyHadEnumWhens = true
     replaceBody(buildEmptyExpressionBlock())
   }
 }

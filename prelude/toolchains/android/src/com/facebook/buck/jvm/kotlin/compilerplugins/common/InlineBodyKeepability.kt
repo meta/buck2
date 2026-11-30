@@ -22,11 +22,14 @@ import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
+import org.jetbrains.kotlin.fir.declarations.FirAnonymousInitializer
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousObject
+import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataKey
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataRegistry
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
+import org.jetbrains.kotlin.fir.declarations.FirEnumEntry
 import org.jetbrains.kotlin.fir.declarations.FirField
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
@@ -44,6 +47,7 @@ import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
+import org.jetbrains.kotlin.fir.expressions.FirEqualityOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirErrorExpression
 import org.jetbrains.kotlin.fir.expressions.FirExpression
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
@@ -99,6 +103,8 @@ import org.jetbrains.kotlin.name.FqName
 
 private object EmptiedBodyHadLocalClassesKey : FirDeclarationDataKey()
 
+private object EmptiedBodyHadEnumWhensKey : FirDeclarationDataKey()
+
 /**
  * Set on a declaration whose unresolved body the ABI pipeline emptied when that body had local
  * classes (see [hasLocalClassShapes]), which keepability can no longer see in the body itself.
@@ -124,6 +130,66 @@ fun hasLocalClassShapes(element: FirElement): Boolean {
                   element is FirCallableReferenceAccess ||
                   (element is FirRegularClass && element.symbol.classId.isLocal) ||
                   (element is FirDeclaration && element.emptiedBodyHadLocalClasses == true)
+          ) {
+            found = true
+            return
+          }
+          element.acceptChildren(this)
+        }
+      },
+  )
+  return found
+}
+
+/**
+ * Set on a declaration whose unresolved body the ABI pipeline emptied when that body had a `when`
+ * that may read a `$WhenMappings` table (see [hasEnumWhenShapes]), which keepability can no longer
+ * see in the body itself.
+ */
+var FirDeclaration.emptiedBodyHadEnumWhens: Boolean? by
+    FirDeclarationDataRegistry.data(EmptiedBodyHadEnumWhensKey)
+
+/**
+ * Whether [element] may have a `when` that the JVM backend lowers to a lookup in the
+ * `$WhenMappings` class of its enclosing class: a `when` with a subject and a branch that compares
+ * the subject with something other than a non-null literal. A comparison with an enum entry is one,
+ * and so is `null` for an enum subject. Unresolved code cannot tell an enum subject or entry from
+ * other values, so this over-approximates. Includes bodies emptied before body resolution. Works on
+ * raw and on resolved FIR.
+ */
+fun hasEnumWhenShapes(element: FirElement): Boolean {
+  var found = false
+  element.accept(
+      object : FirVisitorVoid() {
+        override fun visitElement(element: FirElement) {
+          if (found) return
+          if (
+              (element is FirWhenExpression &&
+                  element.subjectVariable != null &&
+                  element.branches.any { comparesWithNonLiteral(it.condition) }) ||
+                  (element is FirDeclaration && element.emptiedBodyHadEnumWhens == true)
+          ) {
+            found = true
+            return
+          }
+          element.acceptChildren(this)
+        }
+      },
+  )
+  return found
+}
+
+private fun comparesWithNonLiteral(condition: FirExpression): Boolean {
+  var found = false
+  condition.accept(
+      object : FirVisitorVoid() {
+        override fun visitElement(element: FirElement) {
+          if (found) return
+          if (
+              element is FirEqualityOperatorCall &&
+                  element.argumentList.arguments.none {
+                    it is FirLiteralExpression && it.value != null
+                  }
           ) {
             found = true
             return
@@ -932,14 +998,16 @@ class InlineBodyKeepability(
    * Shapes that the ABI cannot carry as one plain method body: members of value classes or
    * interfaces, and, in the body (see [Visitor]), local classes and functions, anonymous objects
    * with a delegated supertype, local classes numbered after an earlier same-named declaration,
-   * `when` over an enum and `entries` of a library enum (classes generated next to the caller),
-   * callable references to declarations the ABI does not carry, non-Kotlin annotations other than
-   * opt-in markers (compiler plugins rewrite annotated code), reads of own `const val`s whose value
-   * did not survive (unresolvable initializers), uses of own inline properties and calls to own
-   * inline functions that are not kept, and own declarations the ABI does not carry with the same
-   * signature (private ones, and protected ones reached through a synthetic accessor). Default
-   * argument values are checked by the same visitor as ordinary body expressions instead (safe ones
-   * are kept with real values; the backend emits the `$default` bridge from them).
+   * `when` over an enum in a class whose other bodies the ABI does not keep have one too (see
+   * [whenMappingsRejectReason]), `entries` of a library enum (a class generated next to the
+   * caller), callable references to declarations the ABI does not carry, non-Kotlin annotations
+   * other than opt-in markers (compiler plugins rewrite annotated code), reads of own `const val`s
+   * whose value did not survive (unresolvable initializers), uses of own inline properties and
+   * calls to own inline functions that are not kept, and own declarations the ABI does not carry
+   * with the same signature (private ones, and protected ones reached through a synthetic
+   * accessor). Default argument values are checked by the same visitor as ordinary body expressions
+   * instead (safe ones are kept with real values; the backend emits the `$default` bridge from
+   * them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null
@@ -961,6 +1029,61 @@ class InlineBodyKeepability(
 
   private val FirElement.coneTypeOrNull: ConeKotlinType?
     get() = (this as? FirResolvedTypeRef)?.coneType
+
+  /**
+   * The JVM backend lowers a `when` over an enum to a lookup in a `$EnumSwitchMapping$N` table of
+   * the `$WhenMappings` class nested in the enclosing class (the file facade for a top-level
+   * function), and a consumer in another module that inlines the body copies that table from the
+   * dependency's class. One `$WhenMappings` class serves every `when` of the class: the backend
+   * numbers the tables by enum and the cases of each table by entry, in the order it meets them.
+   * The source-only ABI lowers only kept bodies, so its tables and case numbers match the full
+   * compile only when no other body of the class has such a `when`. Nested named classes have their
+   * own `$WhenMappings` class.
+   */
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun whenMappingsRejectReason(function: FirFunction): String? {
+    val symbol = (function as? FirPropertyAccessor)?.propertySymbol ?: function.symbol
+    val classId = symbol.callableId?.classId
+    val declarations =
+        if (classId != null) regularClass(classId)?.declarations
+        else session.firProvider.getFirCallableContainerFile(symbol)?.declarations
+    if (declarations == null) return "not lowerable: when over enum outside a known class"
+    fun isKept(other: FirFunction) = other === function || (isCandidate(other) && isKeepable(other))
+    for (declaration in declarations) {
+      val unkept =
+          when (declaration) {
+            // Members of a class and top-level classes are never local.
+            is FirRegularClass,
+            is FirTypeAlias -> false
+            is FirProperty ->
+                listOfNotNull(declaration.initializer, declaration.delegate).any {
+                  hasEnumWhenShapes(it)
+                } ||
+                    listOfNotNull(declaration.getter, declaration.setter).any {
+                      hasEnumWhenShapes(it) && !isKept(it)
+                    }
+            is FirFunction -> hasEnumWhenShapes(declaration) && !isKept(declaration)
+            else -> hasEnumWhenShapes(declaration)
+          }
+      if (unkept) {
+        return "not lowerable: when over enum; `${displayName(declaration)}`, whose body the " +
+            "source-only ABI does not keep, shares its `\$WhenMappings` class"
+      }
+    }
+    return null
+  }
+
+  private fun displayName(declaration: FirDeclaration): String =
+      when (declaration) {
+        is FirConstructor -> "constructor"
+        is FirAnonymousInitializer -> "init"
+        is FirEnumEntry -> declaration.name.asString()
+        is FirProperty -> declaration.name.asString()
+        is FirFunction ->
+            (declaration.symbol as? FirNamedFunctionSymbol)?.name?.asString()
+                ?: declaration::class.simpleName.orEmpty()
+        else -> declaration::class.simpleName.orEmpty()
+      }
 
   private val ConeKotlinType.classId: ClassId?
     get() =
@@ -1092,6 +1215,7 @@ class InlineBodyKeepability(
     var keepable = true
     // First failing element, for diagnostics.
     var rejectDetail: String? = null
+    private val whenMappingsReject by lazy { whenMappingsRejectReason(function) }
 
     override fun visitElement(element: FirElement) {
       if (!keepable) return
@@ -1179,7 +1303,7 @@ class InlineBodyKeepability(
           is FirAnnotation ->
               annotationFqn(element)?.let { isKeepableAnnotation(it, pluginTriggerAnnotations) } ==
                   true || isOptInMarker(element)
-          is FirWhenExpression -> !isWhenOverEnum(element)
+          is FirWhenExpression -> !isWhenOverEnum(element) || whenMappingsReject == null
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
                 it !is FirCallableSymbol<*> || isLowerableCallee(it.unwrapFakeOverrides())
@@ -1245,13 +1369,13 @@ class InlineBodyKeepability(
         is FirField -> "not lowerable: anonymous object with a delegated supertype"
         is FirRegularClass -> "not lowerable: local class"
         is FirWhenExpression ->
-            if (isWhenOverEnum(element)) "not lowerable: when over enum"
-            else "not keepable: FirWhenExpression"
+            (if (isWhenOverEnum(element)) whenMappingsReject else null)
+                ?: "not keepable: FirWhenExpression"
         else -> "not keepable: ${element::class.simpleName}"
       }
     }
 
-    // Codegen reads a `$WhenMappings` class that it generates next to the caller.
+    // Codegen reads a `$WhenMappings` table that it generates next to the enclosing class.
     private fun isWhenOverEnum(expression: FirWhenExpression): Boolean {
       val subject = expression.subjectVariable?.returnTypeRef?.coneTypeOrNull ?: return false
       val kind = regularClass(subject.classId ?: return false)?.classKind

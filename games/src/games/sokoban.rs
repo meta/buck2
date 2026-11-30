@@ -488,15 +488,6 @@ pub fn solve_from_levels(levels: &[Vec<String>], level_index: usize) -> Option<S
         .map(|moves| format_solution(&level.boxes, &moves))
 }
 
-/// Solve a level from raw strings.
-pub fn solve_level_str(strings: &[&str]) -> Option<String> {
-    let level = Level::parse(strings);
-    let solver = Solver::new(&level);
-    solver
-        .solve(level.player, &level.boxes)
-        .map(|moves| format_solution(&level.boxes, &moves))
-}
-
 impl Level {
     fn parse<S: AsRef<str>>(strings: &[S]) -> Self {
         let mut cells = [[Cell::Empty; MAX_WIDTH]; MAX_HEIGHT];

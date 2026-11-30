@@ -5,8 +5,6 @@ load(":transition.bzl", "buck2_client_transition_alias")
 
 oncall("build_infra")
 
-prelude = native
-
 # Opt-in allocation-site fragmentation profiler (facebook/mem_frag). Enable with
 # `-c buck2_dev.memfrag=true`; off by default so normal builds are unaffected.
 _memfrag = read_config("buck2_dev", "memfrag", "") == "true"
@@ -97,13 +95,30 @@ rust_library(
     }),
 )
 
-_BUCK2_BIN_RUSTC_FLAGS = (["--cfg=buck2_memfrag"] if _memfrag else []) + select({
-    ":buck2_client_only_setting[build]": ["--cfg=client_only"],
-    "DEFAULT": [],
-})
-
-_BUCK2_BIN_DEPS = (
-    [
+buck_rust_binary(
+    name = "buck2-bin",
+    srcs = ["bin/buck2.rs"],
+    allow_cache_upload = True,
+    crate = "buck2",
+    crate_root = "bin/buck2.rs",
+    env = {
+        # This is only set for release builds.
+        "BUCK2_RELEASE_TIMESTAMP": read_config("buck", "release_timestamp", ""),
+        # This config value is set by the upload script, and controls the output of `--version`. We
+        # would like to use build info for this, but it is unfortunately not reliably available, see
+        # T140147872.
+        "BUCK2_SET_EXPLICIT_VERSION": read_config("buck", "set_explicit_version", ""),
+        # This config value is set by the upload script, and controls the output of `--internal-version` on windows
+        "BUCK2_WIN_INTERNAL_VERSION": read_config("buck", "win_internal_version", ""),
+    },
+    # @oss-disable[end= ]: pgo = "//buck2/facebook/pgo:pgo",
+    rustc_flags = (["--cfg=buck2_memfrag"] if _memfrag else [])
+    + select({
+        ":buck2_client_only_setting[build]": ["--cfg=client_only"],
+        "DEFAULT": [],
+    }),
+    unittests = False,
+    deps = [
         "fbsource//third-party/rust:tracing",
         "//buck2/app/buck2:buck2",
         "//buck2/app/buck2_build_info:buck2_build_info",
@@ -157,44 +172,10 @@ _BUCK2_BIN_DEPS = (
         ]
         if _memfrag
         else []
-    )
-)
-
-_BUCK2_BIN_ATTRS = {
-    "allow_cache_upload": True,
-    "crate": "buck2",
-    "crate_root": "bin/buck2.rs",
-    "env": {
-        # This is only set for release builds.
-        "BUCK2_RELEASE_TIMESTAMP": read_config("buck", "release_timestamp", ""),
-        # This config value is set by the upload script, and controls the output of `--version`. We
-        # would like to use build info for this, but it is unfortunately not reliably available, see
-        # T140147872.
-        "BUCK2_SET_EXPLICIT_VERSION": read_config("buck", "set_explicit_version", ""),
-        # This config value is set by the upload script, and controls the output of `--internal-version` on windows
-        "BUCK2_WIN_INTERNAL_VERSION": read_config("buck", "win_internal_version", ""),
-    },
-    # @oss-disable[end= ]: "pgo": "//buck2/facebook/pgo:pgo",
-    "srcs": ["bin/buck2.rs"],
-    "unittests": False,
-}
-
-buck_rust_binary(
-    name = "buck2-bin",
-    srcs = _BUCK2_BIN_ATTRS["srcs"],
-    allow_cache_upload = _BUCK2_BIN_ATTRS["allow_cache_upload"],
-    crate = _BUCK2_BIN_ATTRS["crate"],
-    crate_root = _BUCK2_BIN_ATTRS["crate_root"],
-    env = _BUCK2_BIN_ATTRS["env"],
-    # @oss-disable[end= ]: pgo = _BUCK2_BIN_ATTRS["pgo"],
-    rustc_flags = _BUCK2_BIN_RUSTC_FLAGS,
-    unittests = _BUCK2_BIN_ATTRS["unittests"],
-    deps = _BUCK2_BIN_DEPS,
+    ),
 )
 
 platform_utils = None # @oss-enable
-
-_dtp = platform_utils.get_cxx_platform_for_base_path(prelude.package_name()).target_platform if platform_utils else None
 
 constraint(
     name = "buck2_client_only_setting",
@@ -209,6 +190,6 @@ constraint(
 buck2_client_transition_alias(
     name = "buck2_client-bin",
     actual = ":buck2-bin",
-    default_target_platform = _dtp,
+    default_target_platform = platform_utils.get_cxx_platform_for_base_path(package_name()).target_platform if platform_utils else None,
     visibility = ["PUBLIC"],
 )

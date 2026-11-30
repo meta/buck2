@@ -1649,19 +1649,20 @@ pub fn lex_exactly_one_identifier(s: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use num_bigint::BigInt;
-    use num_traits::Num;
-
     use crate::codemap::CodeMap;
     use crate::dialect::Dialect;
-    use crate::lexer::BIG_INT_SPLIT_DIGITS;
     use crate::lexer::Lexer;
-    use crate::lexer::TokenInt;
     use crate::lexer::lex_exactly_one_identifier;
 
+    #[cfg(not(miri))]
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn test_token_int_from_str_radix_long() {
+        use num_bigint::BigInt;
+        use num_traits::Num;
+
+        use crate::lexer::BIG_INT_SPLIT_DIGITS;
+        use crate::lexer::TokenInt;
+
         // Lengths on either side of where the digits are split, in bases that get split.
         let n = BIG_INT_SPLIT_DIGITS;
         let mut seed = 1u64;

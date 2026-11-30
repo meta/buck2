@@ -1589,10 +1589,13 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // policy is set. INFO never fails a build under `-Werror`, and the KOSABI_ prefix keeps the
     // lines greppable. Each reference names the import it resolves through, so tooling can map it
     // to the target that provides it; the compiler has no view of the build graph, so no target
-    // is named or guessed here. Diagnostic builds opt into WARNING via
-    // `kosabi.uncomputed_applier_severity=warning`, which surfaces the lines in stderr.
+    // is named or guessed here. Diagnostic builds opt into ERROR via
+    // `kosabi.uncomputed_applier_severity=error`: lines emit only when an applier is
+    // uncomputed, so the diagnostic fails iff there is something to fix. WARNING does not
+    // surface lines through buck on a successful build and exists only for unit-test shape.
     val applierSeverity =
-        if (uncomputedApplierSeverity == "warning") CompilerMessageSeverity.WARNING
+        if (uncomputedApplierSeverity == "error") CompilerMessageSeverity.ERROR
+        else if (uncomputedApplierSeverity == "warning") CompilerMessageSeverity.WARNING
         else CompilerMessageSeverity.INFO
     for (entry in repairLog.uncomputedAppliers) {
       val refs =
@@ -1608,6 +1611,19 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               "reference to this target's `source_only_abi_deps`, or write the applier " +
               "explicitly.",
       )
+    }
+
+    // A repair that threw must fail the driver-only diagnostic: with policy OFF the Assertion-3
+    // reports below never run, so without this a diagnostic that swallowed an inference failure
+    // succeeds exactly like a clean target. Real builds keep today's silence (see Assertion 3).
+    if (policy == AbiRepairPolicy.OFF && uncomputedApplierSeverity == "error") {
+      for (failure in repairLog.failedRepairs) {
+        messageCollector.report(
+            CompilerMessageSeverity.ERROR,
+            "Kosabi ABI validation: repair of `${failure.owner}` failed and was previously " +
+                "swallowed: ${failure.detail}. The emitted ABI cannot be trusted.",
+        )
+      }
     }
 
     if (policy == AbiRepairPolicy.OFF) return

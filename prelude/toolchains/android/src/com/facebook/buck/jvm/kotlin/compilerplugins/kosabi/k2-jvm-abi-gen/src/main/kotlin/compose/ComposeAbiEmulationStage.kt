@@ -46,6 +46,8 @@ internal class ComposeAbiEmulationStage : AbiGenStage {
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
+    // Kotlin 2.5 disables inference (ComposeInferenceCompat): nothing is recorded, so an empty
+    // diagnostic there proves nothing. Documented, not fixed, here.
     if (!COMPOSE_APPLIER_INFERENCE_SUPPORTED) return
     val output = analysisResults.outputs.lastOrNull() ?: return
     val files = analysisResults.outputs.flatMap { module -> module.fir }

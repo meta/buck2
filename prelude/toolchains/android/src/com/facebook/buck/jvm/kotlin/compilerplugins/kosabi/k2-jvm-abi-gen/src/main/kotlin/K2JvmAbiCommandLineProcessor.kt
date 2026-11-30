@@ -113,11 +113,12 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
 
     val UNCOMPUTED_APPLIER_SEVERITY_OPTION: CliOption = CliOption(
         "uncomputedApplierSeverity",
-        "info|warning",
+        "info|warning|error",
         "Severity for KOSABI_UNCOMPUTED_APPLIER diagnostics. Default is info: the lines " +
-            "stay out of build output. `warning` surfaces them for diagnostic builds " +
-            "whose stderr is parsed; never pass it on real builds, where `-Werror` " +
-            "would fail the compile.",
+            "stay out of build output. `error` is for diagnostic builds whose stderr is " +
+            "parsed: the warning level does not surface lines through buck on success, " +
+            "so the driver fails the diagnostic compile iff an applier is uncomputed. " +
+            "Never pass either on real builds.",
         false,
     )
   }
@@ -173,9 +174,9 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.PRESERVE_DECLARATION_ORDER, value != "false")
       UNCOMPUTED_APPLIER_SEVERITY_OPTION -> {
         val severity = value.lowercase()
-        if (severity != "info" && severity != "warning") {
+        if (severity != "info" && severity != "warning" && severity != "error") {
           throw CliOptionProcessingException(
-              "Unknown uncomputedApplierSeverity: $value (expected info|warning)",
+              "Unknown uncomputedApplierSeverity: $value (expected info|warning|error)",
           )
         }
         configuration.put(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY, severity)

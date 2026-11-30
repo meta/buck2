@@ -151,7 +151,7 @@ message DaemonEventLogRequest {
 
 message ClientContext {
   optional uint64 tenant_generation = 1001;
-  reserved 5, 21;
+  reserved 5, 21, 32;
   // `AbsNormPath`.
   string working_dir = 1;
   repeated ConfigOverride config_overrides = 3;
@@ -245,11 +245,6 @@ message ClientContext {
 
   // The client's `CODING_AGENT_METADATA`, inherited by its local tests.
   optional string coding_agent_metadata = 31;
-
-  // The command's opaque event forwarding keys, from
-  // `BUCK2_EVENT_FORWARDING_KEY` and `--event-forwarding-key`. The daemon
-  // gives them to the event forwarding helper that Buck settings name.
-  repeated string event_forwarding_keys = 32;
 }
 
 message TargetsRequest {

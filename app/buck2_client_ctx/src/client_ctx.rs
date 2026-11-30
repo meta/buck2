@@ -82,7 +82,6 @@ pub struct ClientCommandContext<'a> {
     pub(crate) client_metadata: Vec<ClientMetadata>,
     pub(crate) isolation: FileNameBuf,
     agent_invocation_info: AgentInvocationInfo,
-    event_forwarding_keys: Vec<String>,
     /// Set if the daemon writes the event log of the command, and the client none. Set when
     /// the command is run: until then it is not known whether the command has an event log.
     pub(crate) daemon_event_log: Option<DaemonEventLog>,
@@ -146,7 +145,6 @@ impl<'a> ClientCommandContext<'a> {
         client_metadata: Vec<ClientMetadata>,
         isolation: FileNameBuf,
         agent_invocation_info: AgentInvocationInfo,
-        event_forwarding_keys: Vec<String>,
     ) -> Self {
         ClientCommandContext {
             init,
@@ -164,7 +162,6 @@ impl<'a> ClientCommandContext<'a> {
             client_metadata,
             isolation,
             agent_invocation_info,
-            event_forwarding_keys,
             daemon_event_log: None,
         }
     }
@@ -472,7 +469,6 @@ impl<'a> ClientCommandContext<'a> {
             }),
             dice_settings: None,
             coding_agent_metadata: coding_agent_metadata_env()?.map(str::to_owned),
-            event_forwarding_keys: self.event_forwarding_keys.clone(),
         })
     }
 

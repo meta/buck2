@@ -113,7 +113,12 @@ def maybe_create_class_to_source_map_debuginfo(actions: AnalysisActions, name: s
     return output
 
 def merge_class_to_source_map_from_jar(
-    actions: AnalysisActions, name: str, java_toolchain: JavaToolchainInfo, relative_to: [CellRoot, None], deps: list[JavaClassToSourceMapInfo]
+    actions: AnalysisActions,
+    name: str,
+    java_toolchain: JavaToolchainInfo,
+    relative_to: [CellRoot, None],
+    deps: list[JavaClassToSourceMapInfo],
+    jar_paths: Artifact | None = None,
 ) -> Artifact:
     output = actions.declare_output(name, has_content_based_path = True)
 
@@ -130,6 +135,7 @@ def merge_class_to_source_map_from_jar(
         cmd_args(output.as_output(), format = "--output={}"),
         cmd_args(relative_to, format = "--relative-to={}") if relative_to != None else [],
         ["--mappings", mappings_file],
+        ["--jar-paths", jar_paths] if jar_paths != None else [],
         hidden = class_to_source_files,
     )
     actions.run(cmd, category = "merge_class_to_srcs_map")

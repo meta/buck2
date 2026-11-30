@@ -25,6 +25,7 @@ use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::mem;
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::slice;
 
@@ -90,26 +91,26 @@ impl<'v> Debug for Array<'v> {
 // for pagable serialization via inventory::submit!.
 unsafe impl StaticValueRegistered for Array<'static> {}
 
-/// `Array` is not `Sync`, so wrap it into this struct to store it in static variable.
-/// Empty `Array` is logically `Sync`.
-///
-/// Padded so that `len` and `capacity`, which every empty mutable list reads, are on a different
-/// cache line from the slot a first element would take: an append to an empty list can ask for
-/// that slot's line before its capacity check resolves, which takes the line from every reader.
-/// `_first_slot` is that slot, so that its line is part of this static whatever the pointer
-/// size.
-#[repr(C, align(128))]
-pub(crate) struct ValueEmptyArray {
-    _before: [u8; 112],
-    array: AllocStaticSimple<Array<'static>>,
-    _first_slot: [u8; 8],
-}
-unsafe impl Sync for ValueEmptyArray {}
+type EmptyArray = AllocStaticSimple<Array<'static>>;
 
-pub(crate) static VALUE_EMPTY_ARRAY: ValueEmptyArray = ValueEmptyArray {
-    _before: [0; 112],
-    array: AllocStaticSimple::alloc(unsafe { Array::new(0, 0) }),
-    _first_slot: [0; 8],
+/// The array that every empty list points at.
+///
+/// It holds an [`EmptyArray`] as bytes, because of where that puts it. `Array` has interior
+/// mutability, and a static of such a type is placed in writable memory. Nothing writes to the
+/// empty array, but an append that predicts "there is room" starts on its stores before the
+/// capacity check resolves, and asking for a cache line in order to write to it takes the line
+/// from every core that is reading `len` and `capacity`. That costs percents of the daemon's
+/// CPU time on hosts with many cores, more or fewer depending on where the linker puts code.
+/// Bytes have no interior mutability, so this static is in read-only memory, where this was
+/// measured not to happen.
+#[repr(C, align(8))]
+pub(crate) struct ValueEmptyArray([MaybeUninit<u8>; mem::size_of::<EmptyArray>()]);
+
+const _: () = assert!(mem::align_of::<ValueEmptyArray>() >= mem::align_of::<EmptyArray>());
+
+pub(crate) static VALUE_EMPTY_ARRAY: ValueEmptyArray = unsafe {
+    // SAFETY: Any bytes are valid `MaybeUninit<u8>`s, and the two types have the same size.
+    mem::transmute::<EmptyArray, ValueEmptyArray>(AllocStaticSimple::alloc(Array::new(0, 0)))
 };
 
 // Manual registration for pagable serialization (can't use macro due to wrapper struct)
@@ -117,13 +118,20 @@ inventory::submit! {
     crate::__derive_refs::StaticValueEntry::new(
         file!(),
         line!(),
-        || VALUE_EMPTY_ARRAY.array.unpack().to_value()
+        || VALUE_EMPTY_ARRAY.get().unpack().to_value()
     )
 }
 
 impl ValueEmptyArray {
+    fn get(&'static self) -> &'static EmptyArray {
+        // SAFETY: The static holds an `EmptyArray` and is aligned for one. Nothing writes to
+        // the empty array (see `Array::is_statically_allocated`), which is what makes a shared
+        // reference to it sound from any thread, `Array` not being `Sync`.
+        unsafe { &*(self as *const ValueEmptyArray as *const EmptyArray) }
+    }
+
     pub(crate) fn unpack<'v>(&'static self) -> ValueTyped<'v, Array<'v>> {
-        self.array.at()
+        self.get().at()
     }
 }
 
@@ -367,29 +375,30 @@ impl<'v> Serialize for Array<'v> {
 
 #[cfg(test)]
 mod tests {
-    use std::mem;
-
     use crate::values::Heap;
     use crate::values::Value;
-    use crate::values::types::array::VALUE_EMPTY_ARRAY;
-    use crate::values::types::array::ValueEmptyArray;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn empty_array_cache_lines() {
-        const LINE: usize = 128;
-        let array = VALUE_EMPTY_ARRAY.array.as_payload();
-        let block = &VALUE_EMPTY_ARRAY as *const ValueEmptyArray as usize;
-        let len = array.len.get() as usize;
-        let capacity = &array.capacity as *const u32 as usize;
-        let first_element = array.content.as_ptr() as usize;
+    fn empty_array_is_in_read_only_memory() {
+        use crate::values::types::array::VALUE_EMPTY_ARRAY;
+        use crate::values::types::array::ValueEmptyArray;
 
-        assert_eq!(block % LINE, 0);
-        assert_eq!(len / LINE, block / LINE);
-        assert_eq!(capacity / LINE, block / LINE);
-        assert_eq!(first_element / LINE, block / LINE + 1);
-        assert!(
-            first_element + mem::size_of::<Value>() <= block + mem::size_of::<ValueEmptyArray>()
-        );
+        let block = &VALUE_EMPTY_ARRAY as *const ValueEmptyArray as usize;
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let permissions = maps
+            .lines()
+            .find_map(|line| {
+                let (range, rest) = line.split_once(' ')?;
+                let (start, end) = range.split_once('-')?;
+                let start = usize::from_str_radix(start, 16).ok()?;
+                let end = usize::from_str_radix(end, 16).ok()?;
+                (start..end)
+                    .contains(&block)
+                    .then(|| rest.split(' ').next().unwrap())
+            })
+            .unwrap();
+        assert!(!permissions.contains('w'), "{permissions}");
     }
 
     #[test]

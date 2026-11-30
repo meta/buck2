@@ -19,8 +19,6 @@ use buck2_client_ctx::daemon::client::connect::connect_buckd;
 use buck2_client_ctx::daemon::client::connect::existing_daemon_status;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::subscribers::stdout_stderr_forwarder::StdoutStderrForwarder;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 use buck2_common::daemon_dir::DaemonDir;
 use buck2_core::soft_error;
 use buck2_error::conversion::from_any_with_tag;
@@ -117,10 +115,6 @@ impl StatusCommand {
 
             Ok(())
         })
-    }
-
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
     }
 }
 

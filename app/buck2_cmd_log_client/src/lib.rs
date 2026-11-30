@@ -15,8 +15,6 @@ use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::common::BuckArgMatches;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 use buck2_log_common::chrome_trace::ChromeTraceCommand;
 use dupe::Dupe;
 
@@ -182,10 +180,6 @@ impl LogCommand {
             #[cfg(fbcode_build)]
             Self::Trailcam(cmd) => ctx.exec(cmd, matches, events_ctx),
         }
-    }
-
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
     }
 
     pub fn command_name(&self) -> &'static str {

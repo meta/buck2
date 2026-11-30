@@ -17,8 +17,6 @@ use buck2_client_ctx::common::ui::CommonConsoleOptions;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::final_console::FinalConsole;
 use buck2_client_ctx::path_arg::PathArg;
-use buck2_common::argv::Argv;
-use buck2_common::argv::SanitizedArgv;
 use buck2_error::BuckErrorContext;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
@@ -70,10 +68,6 @@ impl InitCommand {
                 buck2_error!(ErrorTag::Tier0, "{:?}", e).into()
             }
         }
-    }
-
-    pub fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
-        argv.no_need_to_sanitize()
     }
 }
 

@@ -27,7 +27,7 @@ import java.util.Objects;
 
 /**
  * Reads and writes JSON objects whose values are arrays of strings, such as {@code {"a.jar":
- * ["A.class"]}}. {@link #write} writes the same bytes as {@link ObjectMappers#WRITER} for such a
+ * ["A.class"]}}. {@link #write} writes the same bytes as {@code ObjectMappers.WRITER} for such a
  * map, but neither method loads jackson-databind, which costs hundreds of classes in every one-shot
  * compiler daemon JVM.
  */

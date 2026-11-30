@@ -92,7 +92,7 @@ buck_kotlin_library(
         "prelude//toolchains/android/src/com/facebook/buck/util:process_executor",
         "prelude//toolchains/android/src/com/facebook/buck/util:util",
         "prelude//toolchains/android/src/com/facebook/buck/util/function:function",
-        "prelude//toolchains/android/src/com/facebook/buck/util/json:json",
+        "prelude//toolchains/android/src/com/facebook/buck/util/json:string_list_maps",
         "prelude//toolchains/android/src/com/facebook/buck/util/unarchive:unarchive",
         "prelude//toolchains/android/src/com/facebook/buck/util/zip:zip",
         "prelude//toolchains/android/third-party:asm",
@@ -100,7 +100,6 @@ buck_kotlin_library(
         "prelude//toolchains/android/third-party:infer-annotations",
         "prelude//toolchains/android/third-party:jackson-annotations",
         "prelude//toolchains/android/third-party:jackson-core",
-        "prelude//toolchains/android/third-party:jackson-databind",
         "prelude//toolchains/android/third-party:jspecify",
     ],
     exported_deps = [
@@ -174,7 +173,6 @@ buck_kotlin_library(
         "prelude//toolchains/android/third-party:guava",
         "prelude//toolchains/android/third-party:infer-annotations",
         "prelude//toolchains/android/third-party:jackson-annotations",
-        "prelude//toolchains/android/third-party:jackson-databind",
         "prelude//toolchains/android/third-party:jspecify",
     ],
     exported_deps = [

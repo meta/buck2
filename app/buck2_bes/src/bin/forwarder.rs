@@ -26,6 +26,8 @@
 //! - `BUCK2_BES_HEADERS`: request headers, one `NAME=VALUE` per line, with `$VAR` and `${VAR}`
 //!   expanded from the environment. A header that names an unset variable turns BES off, as
 //!   `[bes] header` does.
+//! - `BUCK2_BES_TLS_CA_CERTS`: a PEM file of the certificates a `grpcs://` server's chain must
+//!   lead to, relative to the project root. Unset, the system's roots.
 //! - `BUCK2_BES_EVENT_FORMAT`: `bazel` (the default) or `buck`.
 //! - `BUCK2_BES_FORWARDER_LOG_DIR`: where the helper writes one summary per command, by default
 //!   `buck-out/v2/log/bes-forwarder` under the project root, the helper's working directory.
@@ -49,6 +51,7 @@ use std::time::Instant;
 use buck2_bes::bes_client::BesClient;
 use buck2_bes::bes_client::BesConfig;
 use buck2_bes::bes_client::BesEventFormat;
+use buck2_bes::bes_client::BesTls;
 use buck2_bes::bes_client::Message;
 use buck2_bes::drain::DrainScope;
 use buck2_bes::env::expand_bes_config_env_vars_reporting;
@@ -67,6 +70,7 @@ struct Settings {
     headers: Vec<(String, String)>,
     missing_vars: Vec<String>,
     event_format: BesEventFormat,
+    tls_ca_certs: Option<String>,
     log_dir: PathBuf,
     tee_dir: Option<PathBuf>,
 }
@@ -103,6 +107,9 @@ fn settings() -> Result<Settings, String> {
         }
         _ => BesEventFormat::Bazel,
     };
+    let tls_ca_certs = std::env::var("BUCK2_BES_TLS_CA_CERTS")
+        .ok()
+        .filter(|p| !p.trim().is_empty());
     let log_dir = std::env::var_os("BUCK2_BES_FORWARDER_LOG_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("buck-out/v2/log/bes-forwarder"));
@@ -112,6 +119,7 @@ fn settings() -> Result<Settings, String> {
         headers,
         missing_vars,
         event_format,
+        tls_ca_certs,
         log_dir,
         tee_dir,
     })
@@ -243,6 +251,10 @@ fn run(summary: &mut Summary, settings: &Settings) -> Result<(), String> {
                 bes_headers: settings.headers.clone(),
                 build_metadata,
                 event_format: settings.event_format,
+                bes_tls: BesTls {
+                    ca_certs: settings.tls_ca_certs.clone(),
+                    client_cert: None,
+                },
                 // The CAS the artifacts would go to is the RE client's, which the helper does
                 // not have; see DESIGN.md.
                 bazel_artifact_upload: false,

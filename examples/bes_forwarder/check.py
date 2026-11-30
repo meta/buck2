@@ -13,12 +13,14 @@ Build Event Service, and check what the helper received and what reached the ser
 
 The Python running this needs `grpcio` and `grpcio-tools`. It writes this project's
 `.bucksettings.toml`, which turns event forwarding on for commands whose client sees
-`BES_FORWARD` set, links the helper into the project, and starts `fake_bes_server.py`.
-The daemon starts helpers with its own environment, so the commands run with the helper's
-settings in theirs and the first of them starts the daemon.
+`BES_FORWARD` set, links the helper into the project, starts `fake_bes_server.py`, and adds a
+`[bes]` section naming that server to this project's `.buckconfig`, which the helper reads.
+No `BUCK2_BES_*` setting reaches the helper.
 
 - a build that succeeds, one that fails and a test run each reach the helper with the header,
   the events and the result, and stream a complete invocation to the server;
+- a `-c` on the command line reaches the helper's settings, and `-c bes.backend=` turns the
+  stream off with one line in the helper's log;
 - a command whose client does not set `BES_FORWARD` starts no helper;
 - what the helper saved of its input is a log `buck2 log show` reads.
 """
@@ -105,28 +107,40 @@ def main() -> None:
     server = Server(work, "fwd")
     summaries = work / "summaries"
     tee = work / "tee"
-    env = dict(os.environ)
-    env["BUCK2_BES_BACKEND"] = f"grpc://127.0.0.1:{server.port}"
+    buckconfig = HERE / ".buckconfig"
+    original = buckconfig.read_text()
+    buckconfig.write_text(
+        original
+        + "\n[bes]\n"
+        + f"  backend = grpc://127.0.0.1:{server.port}\n"
+        + "  event_format = bazel\n"
+        + "  results_url = http://from-buckconfig/invocation/\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BUCK2_BES_")}
     env["BUCK2_BES_FORWARDER_LOG_DIR"] = str(summaries)
     env["BUCK2_BES_FORWARDER_TEE"] = str(tee)
     check = ForwardedCheck(os.path.abspath(args.buck2), work, env)
     check.kill()
     try:
-        rc, build_ok = check.run_with(True, "build", "//:ok")
+        rc, build_ok = check.run_with(
+            True, "build", "//:ok", "-c", "bes.results_url=http://from-c/invocation/")
         check.expect(rc == 0, "`buck2 build //:ok` succeeds")
+        rc, off = check.run_with(True, "build", "//:ok", "-c", "bes.backend=")
+        check.expect(rc == 0, "`buck2 build //:ok -c bes.backend=` succeeds")
         rc, build_fail = check.run_with(True, "build", "//:fail")
         check.expect(rc != 0, "`buck2 build //:fail` fails")
         rc, test = check.run_with(True, "test", "//:test_pass", "//:test_fail")
         check.expect(rc != 0, "`buck2 test` fails, as `//:test_fail` does")
         rc, control = check.run_with(False, "build", "//:ok")
         check.expect(rc == 0, "the untriggered `buck2 build //:ok` succeeds")
-        for build_id in (build_ok, build_fail, test):
+        for build_id in (build_ok, off, build_fail, test):
             check.expect(wait_for(summaries / f"{build_id}.json", 120),
                          f"the helper for {build_id} wrote its summary")
         time.sleep(2)
     finally:
         check.kill()
         server.stop()
+        buckconfig.write_text(original)
 
     def summary(build_id: str) -> dict:
         path = summaries / f"{build_id}.json"
@@ -163,6 +177,25 @@ def main() -> None:
     statuses = {row["label"]: row["test_status"] for row in stream if row.get("bazel_id") == "test_result"}
     check.expect(statuses.get("//:test_pass") == "PASSED", f"`//:test_pass` is PASSED (results: {statuses})")
     check.expect(statuses.get("//:test_fail") == "FAILED", "`//:test_fail` is FAILED")
+
+    print("The -c on the first build:")
+    s = summary(build_ok)
+    check.expect("bes.results_url=http://from-c/invocation/" in s.get("config_args", []),
+                 f"the helper applied it ({s.get('config_args')})")
+    check.expect(s.get("results_url") == f"http://from-c/invocation/{build_ok}",
+                 f"it won over the .buckconfig's results_url ({s.get('results_url')})")
+    check.expect(s.get("bes") == f"grpc://127.0.0.1:{server.port}",
+                 f"the backend came from the .buckconfig ({s.get('bes')})")
+
+    print("A build with -c bes.backend= :")
+    s = summary(off)
+    check.expect(str(s.get("bes", "")).startswith("BES off:"), f"the helper sent nothing ({s.get('bes')})")
+    log_lines = (summaries / f"{off}.log").read_text().splitlines() if (summaries / f"{off}.log").exists() else []
+    check.expect(len(log_lines) == 1 and log_lines[0] == s.get("bes"),
+                 f"its log holds that one line ({log_lines})")
+    check.expect(not server.stream(off), "the server received nothing for it")
+    check.expect(s.get("events", 0) > 0 and s.get("result") is not None,
+                 "the helper still read the events and the result")
 
     print("A command whose client does not set BES_FORWARD:")
     check.expect(not (summaries / f"{control}.json").exists(), "no helper ran for it")

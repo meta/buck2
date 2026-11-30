@@ -89,7 +89,7 @@ def build_junit_test(
 
     packaging_deps = get_all_java_packaging_deps_tset(ctx, java_packaging_infos = [tests_java_packaging_info])
     flat_jar_paths = None
-    if "flatten_test_classpath" in labels and "keep_test_classpath_layout" not in labels:
+    if _flatten_test_classpath(ctx, labels):
         classpath, flat_jar_paths = _flat_classpath(ctx, packaging_deps, [java_test_toolchain.test_runner_library_jar], extra_classpath_entries)
     else:
         classpath = (
@@ -219,6 +219,25 @@ def build_junit_test(
         supports_test_execution_caching = ctx.attrs.supports_test_execution_caching,
     )
     return test_info
+
+_FLATTEN_PERCENT_LABEL = "flatten_test_classpath_target_percent="
+
+def _flatten_test_classpath(ctx: AnalysisContext, labels: list[str]) -> bool:
+    if "flatten_test_classpath" not in labels or "keep_test_classpath_layout" in labels:
+        return False
+    for label in labels:
+        if label.startswith(_FLATTEN_PERCENT_LABEL):
+            return _in_flat_classpath_arm(str(ctx.label.raw_target()), int(label[len(_FLATTEN_PERCENT_LABEL) :]))
+    return True
+
+def _in_flat_classpath_arm(qualified_name: str, percent: int) -> bool:
+    """
+    Whether the test `qualified_name` (`cell//path:name`) gets the flat classpath when only `percent` percent of
+    targets do. The split is stable across builds and hosts, so each target keeps one action digest and its test
+    result cache. Same bucket as `in_aot_cache_arm`: Starlark's `hash` of a string is Java's `String.hashCode` and
+    `%` is floored, so offline the arm is `Math.floorMod(name.hashCode(), 100) < percent`.
+    """
+    return hash(qualified_name) % 100 < percent
 
 def _flat_classpath(
     ctx: AnalysisContext, packaging_deps: TransitiveSet | None, leading_entries: list[Artifact], extra_classpath_entries: list[Artifact]

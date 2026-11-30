@@ -290,11 +290,6 @@ impl CellResolver {
         self.0.root_cell
     }
 
-    pub fn root_cell_instance(&self) -> &CellInstance {
-        self.get(self.root_cell())
-            .expect("Should have had a root cell")
-    }
-
     pub fn root_cell_cell_alias_resolver(&self) -> &CellAliasResolver {
         &self.0.root_cell_alias_resolver
     }

@@ -473,17 +473,6 @@ impl ConfigurationDataData {
     pub fn get_constraint_value(&self, key: &ConstraintKey) -> Option<&ConstraintValue> {
         self.constraints.get(key)
     }
-
-    /// merges this into other, with values in other taking precedence
-    pub fn merge(&self, mut other: ConfigurationDataData) -> Self {
-        for (k, v) in &self.constraints {
-            other
-                .constraints
-                .entry(k.dupe())
-                .or_insert_with(|| v.dupe());
-        }
-        other
-    }
 }
 
 #[derive(

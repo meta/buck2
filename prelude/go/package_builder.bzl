@@ -159,6 +159,7 @@ def _build_package_action_impl(
 
     result = build_package(
         actions = actions,
+        cgo_gen_dir = cgo_gen_dir,
         target_label = target_label,
         go_toolchain = go_toolchain,
         cgo_build_context = cgo_build_context,
@@ -179,7 +180,6 @@ def _build_package_action_impl(
     )
 
     actions.write(test_go_files_argsfile, cmd_args((go_list.test_go_files if config.with_tests else []), ""))
-    actions.copy_dir(cgo_gen_dir, result.cgo_gen_dir)
 
     actions.copy_file(out_x, result.x_file)
     actions.copy_file(out_a, result.a_file)
@@ -272,7 +272,6 @@ BuildPackageResult = record(
     x_file = field(Artifact),
     a_file_shared = field(Artifact),
     x_file_shared = field(Artifact),
-    cgo_gen_dir = field(Artifact),
 )
 
 # Packages with forward declarations resolved at runtime.
@@ -292,6 +291,7 @@ _incomplete_pkgs_allow_list = set([
 
 def build_package(
     actions: AnalysisActions,
+    cgo_gen_dir: OutputArtifact,
     target_label: Label,
     go_toolchain: GoToolchainInfo,
     cgo_build_context: CGoBuildContext | None,
@@ -330,8 +330,9 @@ def build_package(
             s_files = []
 
     # Generate CGO and C sources.
-    transformed_cgo_files, cgo_o_files, cgo_gen_dir = build_cgo(
+    transformed_cgo_files, cgo_o_files = build_cgo(
         actions = actions,
+        gen_dir = cgo_gen_dir,
         target_label = target_label,
         go_toolchain_info = go_toolchain,
         cgo_build_context = cgo_build_context,
@@ -387,6 +388,8 @@ def build_package(
             pkg_import_path = params.pkg_import_path,
             main = params.main,
             go_srcs = go_files_to_compile,
+            cgo_srcs = covered_cgo_files,
+            cgo_gen_dir = cgo_gen_dir,
             srcs_argsfile = srcs_argsfile,
             importcfg = importcfg,
             compiler_flags = params.compiler_flags,
@@ -417,7 +420,6 @@ def build_package(
         x_file = non_shared_x,
         a_file_shared = shared_a,
         x_file_shared = shared_x,
-        cgo_gen_dir = cgo_gen_dir,
     )
 
 # Keep in sync with https://github.com/golang/go/blob/go1.26.0/src/cmd/go/internal/test/test.go#L941
@@ -442,6 +444,8 @@ def _compile(
     pkg_import_path: str,
     main: bool,
     go_srcs: list[Artifact],
+    cgo_srcs: list[Artifact],
+    cgo_gen_dir: OutputArtifact,
     srcs_argsfile: Artifact | None,
     importcfg: Artifact,
     compiler_flags: list[str],
@@ -467,6 +471,11 @@ def _compile(
 
     asmhdr = actions.declare_output("__asmhdr__{}/go_asm.h".format(build_variant_id), has_content_based_path = True) if gen_asmhdr else None
 
+    trimpath = cmd_args("%cwd%", delimiter = ";")
+    if go_toolchain.version and go_toolchain.version.minor < 27:
+        # Before Go 1.27, the compiler resolves //line paths against cwd.
+        trimpath.add([cmd_args(cmd_args(src, relative_to = cgo_gen_dir), src, delimiter = "=>") for src in cgo_srcs])
+
     compile_cmd = cmd_args(
         [
             go_toolchain.go_wrapper,
@@ -477,7 +486,7 @@ def _compile(
             "-buildid=",
             "-nolocalimports",
             "-pack",
-            ["-trimpath", "%cwd%"],
+            ["-trimpath", trimpath],
             ["-p", "main" if main else pkg_import_path],
             ["-importcfg", importcfg],
             ["-o", out_x.as_output()],

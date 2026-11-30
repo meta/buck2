@@ -16,9 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"os"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -54,43 +52,6 @@ func (s shellCommander) Exec(ctx context.Context, name string, args ...string) (
 		return nil, fmt.Errorf("failed to execute command '%v', %w", cmd.Args, err)
 	}
 	return data, nil
-}
-
-var lineRe = regexp.MustCompile(`//line\s+(.+):1:1`)
-
-// fixRePath replaces CGo line directives with the absolute source path reported
-// by go/packages.
-func fixRePath(file, absSrcPath string) error {
-	content, err := os.ReadFile(file)
-	if err != nil {
-		return err
-	}
-
-	buf := new(bytes.Buffer)
-
-	scanner := bufio.NewScanner(bytes.NewReader(content))
-	for scanner.Scan() {
-		origLine := scanner.Text()
-		matches := lineRe.FindStringSubmatch(origLine)
-		if len(matches) == 2 {
-			srcPath := matches[1]
-			slog.Debug("fixing CGo source path", "file", file, "old", srcPath, "new", absSrcPath)
-			fmt.Fprintf(buf, "//line %s:1:1\n", absSrcPath)
-		} else {
-			buf.WriteString(origLine)
-			buf.WriteString("\n")
-		}
-	}
-	if err = scanner.Err(); err != nil {
-		return err
-	}
-	dst, err := os.OpenFile(file, os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	_, err = io.Copy(dst, buf)
-	return err
 }
 
 func (b *buckShell) run(ctx context.Context, args []string) ([]byte, error) {

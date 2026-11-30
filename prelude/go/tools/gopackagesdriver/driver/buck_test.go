@@ -13,11 +13,9 @@ package driver
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -73,107 +71,17 @@ func TestBuckRoot(t *testing.T) {
 	requireEqual(t, "/data/users/user1/fbcode", root)
 }
 
-func TestFixRePathTruncatesFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "generated.go")
-	original := "//line ../../../../long/path/to/source.go:1:1\npackage example\n"
-	requireNoError(t, os.WriteFile(path, []byte(original), 0644))
-
-	requireNoError(t, fixRePath(path, "/src/source.go"))
-
-	got, err := os.ReadFile(path)
-	requireNoError(t, err)
-	want := "//line /src/source.go:1:1\npackage example\n"
-	requireEqual(t, want, string(got))
-}
-
-func TestCgoPathRewrites(t *testing.T) {
-	testCases := []struct {
-		name    string
-		pkg     *packages.Package
-		want    map[string]string
-		wantErr string
-	}{
-		{
-			name: "checked-in CGo source",
-			pkg: &packages.Package{
-				ID:              "cgo",
-				GoFiles:         []string{"/repo/plain.go", "/repo/cgo_file.go"},
-				CompiledGoFiles: []string{"/buck-out/cgo_gen/cgo_file.cgo1.go"},
-			},
-			want: map[string]string{
-				"/buck-out/cgo_gen/cgo_file.cgo1.go": "/repo/cgo_file.go",
-			},
-		},
-		{
-			name: "generated SWIG source",
-			pkg: &packages.Package{
-				ID:              "swig",
-				GoFiles:         []string{"/buck-out/swig/out/swig_lib.go"},
-				CompiledGoFiles: []string{"/buck-out/cgo_gen/swig_lib.cgo1.go"},
-			},
-			want: map[string]string{
-				"/buck-out/cgo_gen/swig_lib.cgo1.go": "/buck-out/swig/out/swig_lib.go",
-			},
-		},
-		{
-			name: "ignore CGo types file",
-			pkg: &packages.Package{
-				ID:              "cgo",
-				CompiledGoFiles: []string{"/buck-out/cgo_gen/_cgo_gotypes.go"},
-			},
-		},
-		{
-			name: "missing source",
-			pkg: &packages.Package{
-				ID:              "cgo",
-				GoFiles:         []string{"/repo/other.go"},
-				CompiledGoFiles: []string{"/buck-out/cgo_gen/cgo_file.cgo1.go"},
-			},
-			wantErr: "found 0",
-		},
-		{
-			name: "ambiguous source",
-			pkg: &packages.Package{
-				ID:              "cgo",
-				GoFiles:         []string{"/repo/one/cgo_file.go", "/repo/two/cgo_file.go"},
-				CompiledGoFiles: []string{"/buck-out/cgo_gen/cgo_file.cgo1.go"},
-			},
-			wantErr: "found 2",
-		},
-		{
-			name: "relative source",
-			pkg: &packages.Package{
-				ID:              "cgo",
-				GoFiles:         []string{"cgo_file.go"},
-				CompiledGoFiles: []string{"/buck-out/cgo_gen/cgo_file.cgo1.go"},
-			},
-			wantErr: "is not absolute",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := cgoPathRewrites(tc.pkg)
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("Expected error containing %q, got %v", tc.wantErr, err)
-				}
-				return
-			}
-			requireNoError(t, err)
-			requireEqual(t, true, maps.Equal(tc.want, got))
-		})
-	}
-}
-
-func TestQueryBXLRejectsConflictingCgoRewrites(t *testing.T) {
+func TestQueryBXLLeavesCgoFilesUnchanged(t *testing.T) {
 	dir := t.TempDir()
 	generated := filepath.Join(dir, "cgo_file.cgo1.go")
+	content := "//line ../../source.go:1:1\npackage example\nconst marker = \"//line marker.go:1:1\"\n"
+	requireNoError(t, os.WriteFile(generated, []byte(content), 0644))
 	response := packages.DriverResponse{
-		Packages: []*packages.Package{
-			{ID: "one", GoFiles: []string{"/one/cgo_file.go"}, CompiledGoFiles: []string{generated}},
-			{ID: "two", GoFiles: []string{"/two/cgo_file.go"}, CompiledGoFiles: []string{generated}},
-		},
+		Packages: []*packages.Package{{
+			ID:              "cgo",
+			GoFiles:         []string{"/repo/cgo_file.go"},
+			CompiledGoFiles: []string{generated},
+		}},
 	}
 	data, err := json.Marshal(response)
 	requireNoError(t, err)
@@ -181,9 +89,10 @@ func TestQueryBXLRejectsConflictingCgoRewrites(t *testing.T) {
 	requireNoError(t, os.WriteFile(path, data, 0644))
 	bucker := &buckShell{cmder: &mockCommander{output: []byte(path + "\n")}}
 	_, err = queryBXL(t.Context(), &packages.DriverRequest{}, bucker, []string{"//:cgo"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "conflicting CGo path rewrites") {
-		t.Fatalf("Expected conflicting rewrites error, got %v", err)
-	}
+	requireNoError(t, err)
+	got, err := os.ReadFile(generated)
+	requireNoError(t, err)
+	requireEqual(t, content, string(got))
 }
 
 func TestBuildBXLArgsRequestsGoFilesForCompiledGoFiles(t *testing.T) {

@@ -1004,10 +1004,12 @@ class InlineBodyKeepability(
    * other than opt-in markers (compiler plugins rewrite annotated code), reads of own `const val`s
    * whose value did not survive (unresolvable initializers), uses of own inline properties and
    * calls to own inline functions that are not kept, and own declarations the ABI does not carry
-   * with the same signature (private ones, and protected ones reached through a synthetic
-   * accessor). Default argument values are checked by the same visitor as ordinary body expressions
-   * instead (safe ones are kept with real values; the backend emits the `$default` bridge from
-   * them).
+   * with the same signature: members of private classes, private constructors and `const val`s, and
+   * private inline callees, whose bodies are not kept. Other private and protected functions and
+   * properties are lowerable: the kept body reaches them through a synthetic accessor that the
+   * backend generates as in the full compile. Default argument values are checked by the same
+   * visitor as ordinary body expressions instead (safe ones are kept with real values; the backend
+   * emits the `$default` bridge from them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null
@@ -1294,7 +1296,7 @@ class InlineBodyKeepability(
           is FirCallableReferenceAccess ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
                 it is FirCallableSymbol<*> &&
-                    isLowerableCallee(it.unwrapFakeOverrides()) &&
+                    isLowerableCallee(it.unwrapFakeOverrides(), throughAccessorAllowed = false) &&
                     !hasComposeSignature(it.unwrapFakeOverrides())
               }
           is FirPropertyAccessor ->
@@ -1382,7 +1384,10 @@ class InlineBodyKeepability(
       return kind == null || kind == ClassKind.ENUM_CLASS
     }
 
-    private fun isLowerableCallee(callable: FirCallableSymbol<*>): Boolean {
+    private fun isLowerableCallee(
+        callable: FirCallableSymbol<*>,
+        throughAccessorAllowed: Boolean = true,
+    ): Boolean {
       val callableId = callable.callableId ?: return true
       // Members of an anonymous object of this body are emitted with the object's class.
       if (callable.isMemberOfLocalClass()) return true
@@ -1397,15 +1402,24 @@ class InlineBodyKeepability(
         return callableId.asSingleFqName() != ENUM_ENTRIES_FUNCTION &&
             !(callable is FirPropertySymbol && callableId.callableName.asString() == "entries")
       }
-      // The ABI drops private declarations, and callers reach a protected member through a
-      // synthetic accessor unless the inline function is itself protected.
       val status = (callable.fir as? FirMemberDeclaration)?.status as? FirResolvedDeclarationStatus
-      if (status == null || status.effectiveVisibility.privateApi) return false
-      if (
-          status.visibility == Visibilities.Protected &&
-              (function.status as? FirResolvedDeclarationStatus)?.visibility !=
-                  Visibilities.Protected
-      ) {
+      // The kept body calls a private member, and a protected one unless the inline function is
+      // itself protected, through a synthetic `access$` accessor that the backend generates in the
+      // owner from the member's declaration, as in the full compile. The class ABI drops the
+      // accessors and the private members, so consumers only need the accessor's descriptor in the
+      // body to match. A member of a private class that is not declared private needs no accessor,
+      // and the ABI drops it: it stays rejected. So does a private top-level declaration, which
+      // the IR stripper drops before the backend moves it into the file facade.
+      val throughAccessor =
+          status != null &&
+              ((status.visibility == Visibilities.Private && callableId.classId != null) ||
+                  (status.visibility == Visibilities.Protected &&
+                      (function.status as? FirResolvedDeclarationStatus)?.visibility !=
+                          Visibilities.Protected))
+      if (status == null || (status.effectiveVisibility.privateApi && !throughAccessor)) {
+        return false
+      }
+      if (throughAccessor && (!throughAccessorAllowed || !isAccessorReproducible(callable))) {
         return false
       }
       return when (callable) {
@@ -1417,6 +1431,25 @@ class InlineBodyKeepability(
         is FirNamedFunctionSymbol -> !callable.fir.isInline || isKeepable(callable.fir)
         else -> true
       }
+    }
+
+    // A synthetic accessor's descriptor erases the member's own signature, which the body's
+    // expressions do not all show (a parameter's declared type, a type parameter's bound), so each
+    // of those types must resolve as the body's own types do. Not handled: constructors, reached
+    // through a synthetic constructor that the class ABI keeps, and `const val`s, whose reads the
+    // backend folds instead.
+    private fun isAccessorReproducible(callable: FirCallableSymbol<*>): Boolean {
+      if (callable !is FirNamedFunctionSymbol && callable !is FirPropertySymbol) return false
+      if (callable is FirPropertySymbol && callable.fir.isConst) return false
+      val declaration = callable.fir
+      val types = buildList {
+        add(declaration.returnTypeRef)
+        declaration.receiverParameter?.typeRef?.let(::add)
+        declaration.contextParameters.forEach { add(it.returnTypeRef) }
+        (declaration as? FirFunction)?.valueParameters?.forEach { add(it.returnTypeRef) }
+        declaration.typeParameters.forEach { parameter -> addAll(parameter.symbol.resolvedBounds) }
+      }
+      return types.all { it is FirResolvedTypeRef && isAllowedType(it.coneType) }
     }
 
     // A same-module `const val` read is keepable only when the constant survives into the ABI

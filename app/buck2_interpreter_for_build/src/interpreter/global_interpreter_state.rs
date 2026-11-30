@@ -86,10 +86,6 @@ impl GlobalInterpreterState {
         })
     }
 
-    pub fn configuror(&self) -> &Arc<BuildInterpreterConfiguror> {
-        &self.configuror
-    }
-
     pub fn globals(&self) -> &Globals {
         &self.global_env
     }

@@ -16,7 +16,6 @@ use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellResolver;
 use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
-use buck2_core::package::PackageLabel;
 use buck2_core::pattern::pattern::InferTargetNames;
 use buck2_interpreter::build_context::STARLARK_PATH_FROM_BUILD_CONTEXT;
 use buck2_interpreter::file_type::StarlarkFileType;
@@ -49,8 +48,6 @@ enum BuildContextError {
     NotPackageFile(String, StarlarkFileType),
     #[error("Expecting package file context, but current file context is {0:?}")]
     NotPackageFileNoFunction(StarlarkFileType),
-    #[error("Package can only be fetched from a build file")]
-    PackageOnlyFromBuildFile,
     #[error(
         "Base path is only defined for build file or PACKAGE file; current file context is {0:?}"
     )]
@@ -216,13 +213,6 @@ impl<'a> BuildContext<'a> {
 
     pub fn cell_resolver(&self) -> &CellResolver {
         self.cell_info.cell_resolver()
-    }
-
-    pub fn require_package(&self) -> buck2_error::Result<PackageLabel> {
-        match &self.additional {
-            PerFileTypeContext::Build(module) => Ok(module.buildfile_path().package()),
-            _ => Err(BuildContextError::PackageOnlyFromBuildFile.into()),
-        }
     }
 
     pub fn starlark_path(&self) -> StarlarkPath<'_> {

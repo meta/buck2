@@ -18,7 +18,6 @@ use buck2_core::pattern::pattern::TargetLabelWithExtra;
 use buck2_core::pattern::pattern_type::ConfigurationPredicate;
 use buck2_core::pattern::pattern_type::ConfiguredTargetPatternExtra;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
-use buck2_core::provider::label::ProvidersLabel;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_node::configured_universe::CqueryUniverse;
@@ -107,21 +106,6 @@ impl TargetResolutionConfig {
                 Ok(universe.get_target_label(label))
             }
         }
-    }
-
-    pub async fn get_configured_provider_label(
-        &self,
-        ctx: &mut DiceComputations<'_>,
-        label: &ProvidersLabel,
-    ) -> buck2_error::Result<Vec<ConfiguredProvidersLabel>> {
-        Ok(self
-            .get_configured_target(ctx, label.target(), None)
-            .await?
-            .into_iter()
-            .map(|configured_target_label| {
-                ConfiguredProvidersLabel::new(configured_target_label, label.name().clone())
-            })
-            .collect::<Vec<_>>())
     }
 
     pub async fn get_configured_provider_label_with_modifiers(

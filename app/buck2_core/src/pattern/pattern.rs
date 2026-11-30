@@ -220,10 +220,6 @@ impl TargetLabelWithExtra<TargetPatternExtra> {
 }
 
 impl TargetLabelWithExtra<ProvidersPatternExtra> {
-    pub fn into_providers_label(self) -> ProvidersLabel {
-        ProvidersLabel::new(self.target_label, self.extra.providers)
-    }
-
     pub fn into_providers_label_with_modifiers(self) -> ProvidersLabelWithModifiers {
         ProvidersLabelWithModifiers {
             providers_label: ProvidersLabel::new(self.target_label, self.extra.providers),

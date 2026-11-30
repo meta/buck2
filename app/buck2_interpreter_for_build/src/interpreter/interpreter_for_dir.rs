@@ -124,10 +124,6 @@ impl ParseData {
         Ok(Self(ast, Arc::new(loads)))
     }
 
-    pub fn ast(&self) -> &AstModule {
-        &self.0
-    }
-
     pub fn imports(&self) -> &Arc<Vec<(Option<FileSpan>, OwnedStarlarkModulePath)>> {
         &self.1
     }

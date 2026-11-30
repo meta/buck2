@@ -174,6 +174,7 @@ mod tests {
             working_dir: "/tmp".to_owned(),
             trace_id: Some(TraceId::null().to_string()),
             start_time: None,
+            client_metadata: Vec::new(),
         };
 
         let mut raw = Vec::new();

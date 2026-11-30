@@ -25,6 +25,7 @@ use buck2_cli_proto::ClientContext;
 use buck2_cli_proto::CommandResult;
 use buck2_common::invocation_paths::TenantPaths;
 use buck2_core::fs::project::ProjectRoot;
+use buck2_data::ClientMetadata;
 use buck2_events::BuckEvent;
 use buck2_settings::EventForwarding;
 use buck2_util::late_binding::LateBinding;
@@ -62,8 +63,9 @@ pub struct StartedCommand<'a> {
     /// The client's working directory.
     pub working_dir: &'a str,
     pub project_root: &'a ProjectRoot,
-    /// The opaque event forwarding keys the client sent with the command.
-    pub event_forwarding_keys: &'a [String],
+    /// The command's client metadata, in the order the client sent it: for a key with several
+    /// entries, the last one wins.
+    pub client_metadata: &'a [ClientMetadata],
     /// The daemon's `event_forwarding` Buck settings.
     pub event_forwarding_settings: &'a EventForwarding,
     pub start_time: SystemTime,
@@ -90,7 +92,7 @@ impl ObservedCommand {
             sanitized_argv: &client_ctx.sanitized_argv,
             working_dir: &client_ctx.working_dir,
             project_root: paths.project_root(),
-            event_forwarding_keys: &client_ctx.event_forwarding_keys,
+            client_metadata: &client_ctx.client_metadata,
             event_forwarding_settings,
             start_time: SystemTime::now(),
         })))

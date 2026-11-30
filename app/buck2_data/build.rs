@@ -284,6 +284,10 @@ fn main() -> io::Result<()> {
             "#[serde(default)]",
         )
         .field_attribute(
+            "buck.data.Invocation.client_metadata",
+            "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]",
+        )
+        .field_attribute(
             "buck.data.CommandExecutionMetadata.wall_time",
             "#[serde(rename = \"wall_time_us\", with = \"::buck2_proto_serde::serialize_duration_as_micros\")]",
         )

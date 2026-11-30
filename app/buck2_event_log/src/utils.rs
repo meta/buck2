@@ -185,6 +185,8 @@ impl Invocation {
             working_dir: self.working_dir.clone(),
             trace_id: Some(self.trace_id.to_string()),
             start_time: self.start_time.map(Into::into),
+            // Only event forwarding fills it, on the header it writes.
+            client_metadata: Vec::new(),
         }
     }
 

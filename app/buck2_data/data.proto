@@ -3512,6 +3512,9 @@ message Invocation {
   string working_dir = 2;
   optional string trace_id = 3;
   google.protobuf.Timestamp start_time = 4;
+  // The command's client metadata, in the order the client sent it. Only the
+  // logs that event forwarding writes fill it.
+  repeated ClientMetadata client_metadata = 12;
 }
 
 message RecordEvent {

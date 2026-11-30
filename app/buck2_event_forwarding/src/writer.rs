@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-//! Starts the helper for each command that carries event forwarding keys, and writes the
+//! Starts the helper for each command whose client metadata starts event forwarding, and writes the
 //! command's event log to it, off the command's path.
 
 use std::collections::VecDeque;
@@ -51,11 +51,12 @@ const RUN_AFTER_CLOSE: Duration = Duration::from_secs(300);
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 /// The most bytes of events written together, in one batch.
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
-/// The most helpers that run at once. A keyed command that starts past it gets none.
+/// The most helpers that run at once. A command that starts past it gets none.
 const MAX_HELPERS: usize = 16;
 
-/// Starts the helper that the daemon's `event_forwarding` settings name for each command with
-/// event forwarding keys, and writes it the command's event log.
+/// Starts the helper that the daemon's `event_forwarding` settings name for each command whose
+/// client metadata has a non-blank value for one of the settings' trigger keys, and writes it the
+/// command's event log.
 pub(crate) struct EventForwarder(Arc<Shared>);
 
 struct Shared {
@@ -76,11 +77,19 @@ impl EventForwarder {
 
 impl CommandLifecycleObserver for EventForwarder {
     fn command_started(&self, command: &StartedCommand<'_>) -> Option<Box<dyn CommandObserver>> {
-        if command.event_forwarding_keys.is_empty() {
-            return None;
-        }
         let settings = command.event_forwarding_settings;
         if !settings.enabled() {
+            return None;
+        }
+        // For a key with several entries, the last one wins.
+        let triggered = settings.trigger_client_metadata().iter().any(|key| {
+            command
+                .client_metadata
+                .iter()
+                .rfind(|metadata| metadata.key == *key)
+                .is_some_and(|metadata| !metadata.value.trim().is_empty())
+        });
+        if !triggered {
             return None;
         }
         let helper = settings.helper().filter(|helper| !helper.is_empty())?;
@@ -90,7 +99,6 @@ impl CommandLifecycleObserver for EventForwarder {
         let run = Run {
             program: working_dir.join(helper),
             working_dir,
-            keys: command.event_forwarding_keys.join(","),
             header: encode::header(command),
         };
         let (items_tx, items_rx) = mpsc::unbounded_channel();
@@ -136,19 +144,17 @@ impl Drop for RunSlot {
 struct Run {
     program: AbsPathBuf,
     working_dir: AbsPathBuf,
-    /// The command's event forwarding keys, separated by commas.
-    keys: String,
     /// The event log's header, written first.
     header: Vec<u8>,
 }
 
-/// What a keyed command hands its forwarder, in order: its events, then its result.
+/// What a forwarded command hands its forwarder, in order: its events, then its result.
 enum Item {
     Event(Vec<u8>),
     Result(Vec<u8>),
 }
 
-/// Hands a keyed command's events and result to its forwarder. Dropping it, as the command ends
+/// Hands a forwarded command's events and result to its forwarder. Dropping it, as the command ends
 /// or stops without a result, tells the forwarder that the command is over.
 struct Forwarding {
     items: mpsc::UnboundedSender<Item>,
@@ -284,13 +290,8 @@ fn take(
 async fn launch(shared: &Arc<Shared>, run: &Run) -> Option<Helper> {
     let launched = {
         let shared = shared.dupe();
-        let (program, working_dir, keys) = (
-            run.program.clone(),
-            run.working_dir.clone(),
-            run.keys.clone(),
-        );
-        tokio::task::spawn_blocking(move || shared.launcher.launch(&program, &working_dir, &keys))
-            .await
+        let (program, working_dir) = (run.program.clone(), run.working_dir.clone());
+        tokio::task::spawn_blocking(move || shared.launcher.launch(&program, &working_dir)).await
     };
     match launched {
         Ok(Ok(helper)) => Some(helper),
@@ -434,7 +435,7 @@ mod tests {
     use super::*;
     use crate::helper::HelperProcess;
 
-    const KEY: &str = "8b6f2c1e-5d4a-4c3b-9a2e-1f0d7c6b5a49";
+    const SESSION: &str = "8b6f2c1e-5d4a-4c3b-9a2e-1f0d7c6b5a49";
     const STARTED_UNIX_MS: u64 = 1792164531000;
     /// About the size of an operating system pipe's buffer.
     const ROOMY_PIPE: usize = 64 * 1024;
@@ -458,12 +459,7 @@ mod tests {
     }
 
     impl LaunchHelper for FakeLauncher {
-        fn launch(
-            &self,
-            program: &AbsPath,
-            working_dir: &AbsPath,
-            keys: &str,
-        ) -> io::Result<Helper> {
+        fn launch(&self, program: &AbsPath, working_dir: &AbsPath) -> io::Result<Helper> {
             let launch = self.launches.lock().pop_front();
             let capacity = match launch {
                 None => ROOMY_PIPE,
@@ -482,7 +478,6 @@ mod tests {
                 .send(FakeHelper {
                     program: program.to_owned(),
                     working_dir: working_dir.to_owned(),
-                    keys: keys.to_owned(),
                     output: Some(ZstdDecoder::new(BufReader::new(output))),
                     exit: exit.dupe(),
                     writes_after_exit: writes_after_exit.dupe(),
@@ -574,7 +569,6 @@ mod tests {
     struct FakeHelper {
         program: AbsPathBuf,
         working_dir: AbsPathBuf,
-        keys: String,
         /// What the helper reads, decompressed; `None` once the helper exited.
         output: Option<ZstdDecoder<BufReader<DuplexStream>>>,
         exit: Arc<watch::Sender<Option<Exit>>>,
@@ -707,7 +701,7 @@ mod tests {
         argv: Vec<String>,
         working_dir: String,
         project_root: ProjectRoot,
-        keys: Vec<String>,
+        client_metadata: Vec<buck2_data::ClientMetadata>,
         settings: EventForwarding,
     }
 
@@ -725,8 +719,10 @@ mod tests {
                 project_root: ProjectRoot::new_unchecked(AbsNormPathBuf::unchecked_new(
                     PathBuf::from(root),
                 )),
-                keys: vec![KEY.to_owned()],
-                settings: settings(r#"{"enabled": true, "helper": "tools/helper"}"#),
+                client_metadata: vec![metadata("session", SESSION)],
+                settings: settings(
+                    r#"{"enabled": true, "helper": "tools/helper", "trigger_client_metadata": ["session"]}"#,
+                ),
             }
         }
 
@@ -736,7 +732,7 @@ mod tests {
                 sanitized_argv: &self.argv,
                 working_dir: &self.working_dir,
                 project_root: &self.project_root,
-                event_forwarding_keys: &self.keys,
+                client_metadata: &self.client_metadata,
                 event_forwarding_settings: &self.settings,
                 start_time: start_time(),
             })
@@ -753,6 +749,13 @@ mod tests {
 
     fn settings(json: &str) -> EventForwarding {
         serde_json::from_str(json).unwrap()
+    }
+
+    fn metadata(key: &str, value: &str) -> buck2_data::ClientMetadata {
+        buck2_data::ClientMetadata {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        }
     }
 
     fn build_result() -> CommandResult {
@@ -781,13 +784,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_unkeyed_command_starts_no_helper() {
+    async fn a_command_without_a_trigger_value_starts_no_helper() {
         let mut harness = Harness::new();
-        let command = TestCommand {
-            keys: Vec::new(),
-            ..TestCommand::new()
-        };
-        assert!(command.start(&harness).is_none());
+        for client_metadata in [
+            vec![],
+            vec![metadata("id", "agent")],
+            vec![metadata("session", " ")],
+            // The last entry for a key wins.
+            vec![metadata("session", SESSION), metadata("session", "")],
+        ] {
+            let command = TestCommand {
+                client_metadata,
+                ..TestCommand::new()
+            };
+            assert!(command.start(&harness).is_none());
+        }
         tokio::task::yield_now().await;
         assert_eq!(harness.helpers_started(), 0);
     }
@@ -796,10 +807,12 @@ mod tests {
     async fn event_forwarding_off_starts_no_helper() {
         let mut harness = Harness::new();
         for json in [
-            r#"{}"#,
-            r#"{"enabled": false, "helper": "tools/helper"}"#,
-            r#"{"enabled": true}"#,
-            r#"{"enabled": true, "helper": ""}"#,
+            r#"{"trigger_client_metadata": ["session"]}"#,
+            r#"{"enabled": false, "helper": "tools/helper", "trigger_client_metadata": ["session"]}"#,
+            r#"{"enabled": true, "trigger_client_metadata": ["session"]}"#,
+            r#"{"enabled": true, "helper": "", "trigger_client_metadata": ["session"]}"#,
+            r#"{"enabled": true, "helper": "tools/helper"}"#,
+            r#"{"enabled": true, "helper": "tools/helper", "trigger_client_metadata": []}"#,
         ] {
             let command = TestCommand {
                 settings: settings(json),
@@ -812,10 +825,17 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_keyed_command_starts_one_helper_at_its_start() {
+    async fn a_triggered_command_starts_one_helper_at_its_start() {
         let mut harness = Harness::new();
         let command = TestCommand {
-            keys: vec![KEY.to_owned(), "second".to_owned()],
+            client_metadata: vec![
+                metadata("session", "older"),
+                metadata("id", "agent"),
+                metadata("session", SESSION),
+            ],
+            settings: settings(
+                r#"{"enabled": true, "helper": "tools/helper", "trigger_client_metadata": ["other", "session"]}"#,
+            ),
             ..TestCommand::new()
         };
         let _observer = command.start(&harness).unwrap();
@@ -824,15 +844,10 @@ mod tests {
         // The header comes before the command ends.
         let header = helper.header().await;
         assert_eq!(
-            (
-                helper.program.clone(),
-                helper.working_dir.clone(),
-                helper.keys.as_str()
-            ),
+            (helper.program.clone(), helper.working_dir.clone()),
             (
                 command.helper_path(),
-                command.project_root.root().as_abs_path().to_owned(),
-                format!("{KEY},second").as_str()
+                command.project_root.root().as_abs_path().to_owned()
             )
         );
         assert_eq!(
@@ -843,6 +858,8 @@ mod tests {
                 working_dir: command.working_dir.clone(),
                 trace_id: Some(command.trace_id.to_string()),
                 start_time: Some(start_time().into()),
+                // All of the command's client metadata, in order.
+                client_metadata: command.client_metadata.clone(),
             }
         );
         assert_eq!(harness.helpers_started(), 0);

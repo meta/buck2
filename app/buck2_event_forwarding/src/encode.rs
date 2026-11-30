@@ -18,6 +18,7 @@ use buck2_event_log::write::StreamValueForWrite;
 use buck2_events::BuckEvent;
 use buck2_server::command_observer::StartedCommand;
 use dupe::Dupe;
+use prost::Message;
 use tokio::io::AsyncWrite;
 
 /// Compresses what is written to `input` into one zstd frame.
@@ -25,20 +26,18 @@ pub(crate) fn compressed<W: AsyncWrite>(input: W) -> ZstdEncoder<W> {
     ZstdEncoder::with_quality(input, Level::Default)
 }
 
-/// The log's header.
+/// The log's header, which holds the command's client metadata.
 pub(crate) fn header(command: &StartedCommand<'_>) -> Vec<u8> {
-    let invocation = Invocation {
+    let mut header = Invocation {
         command_line_args: command.sanitized_argv.to_vec(),
         expanded_command_line_args: Vec::new(),
         working_dir: command.working_dir.to_owned(),
         trace_id: command.trace_id.dupe(),
         start_time: Some(command.start_time),
-    };
-    let mut buf = Vec::new();
-    invocation
-        .encode_for_protobuf_log(&mut buf)
-        .expect("encoding into a `Vec` should not fail");
-    buf
+    }
+    .to_proto();
+    header.client_metadata = command.client_metadata.to_vec();
+    header.encode_length_delimited_to_vec()
 }
 
 pub(crate) fn event(event: &BuckEvent) -> Vec<u8> {
@@ -95,7 +94,7 @@ mod tests {
             sanitized_argv: &argv,
             working_dir: WORKING_DIR,
             project_root: &project_root,
-            event_forwarding_keys: &["key".to_owned()],
+            client_metadata: &[],
             event_forwarding_settings: &EventForwarding::default(),
             start_time: start_time(),
         })

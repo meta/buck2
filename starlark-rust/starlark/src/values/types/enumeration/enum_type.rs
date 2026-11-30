@@ -458,6 +458,7 @@ fn enum_type_methods(builder: &mut MethodsBuilder) {
 #[cfg(test)]
 mod tests {
     use crate::assert;
+    use crate::assert::Assert;
 
     #[test]
     fn test_enum_type_as_type_pass() {
@@ -507,6 +508,50 @@ def g(x: Season):
     f(x)
 "#,
             r#"Expected type `Color` but got `Season`"#,
+        );
+    }
+
+    /// Two enum types that one function makes, at one call of `enum`.
+    #[test]
+    fn test_enum_types_made_at_one_call_site() {
+        assert::pass(
+            r#"
+def make(*values):
+    return enum(*values)
+
+A = make("x", "y")
+B = make("x", "z")
+
+def takes_a(x: A):
+    return x.value
+
+# The two are one type: a `B` is an `A`, and is taken where an `A` is annotated.
+assert_true(isinstance(B("z"), A))
+assert_eq("z", noop(takes_a)(B("z")))
+
+def test():
+    # To the typechecker too.
+    takes_a(B("z"))
+"#,
+        );
+    }
+
+    /// Two enum types of one name that one function makes for two modules.
+    #[test]
+    fn test_enum_types_made_at_one_call_site_for_two_modules() {
+        let mut a = Assert::new();
+        a.module("make", "def make(*values):\n    return enum(*values)\n");
+        a.module("other", "load('make', 'make')\nT = make('x', 'y')\n");
+        a.pass(
+            r#"
+load("make", "make")
+load("other", Other = "T")
+
+T = make("x", "z")
+
+# The two are one type.
+assert_true(isinstance(T("z"), Other))
+"#,
         );
     }
 

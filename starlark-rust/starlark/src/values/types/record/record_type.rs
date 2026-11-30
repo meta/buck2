@@ -425,6 +425,7 @@ fn record_type_methods(methods: &mut MethodsBuilder) {
 #[cfg(test)]
 mod tests {
     use crate::assert;
+    use crate::assert::Assert;
 
     #[test]
     fn test_record_type_as_type_pass() {
@@ -470,6 +471,50 @@ def f_fail_rt(x: RecFailRt1):
 
 noop(f_fail_rt)(RecFailRt2(a = 1, b = 2))
 ",
+        );
+    }
+
+    /// Two record types that one function makes, at one call of `record`.
+    #[test]
+    fn test_record_types_made_at_one_call_site() {
+        assert::pass(
+            r#"
+def make(t):
+    return record(a = t)
+
+A = make(int)
+B = make(str)
+
+def takes_a(x: A):
+    return x.a
+
+# The two are one type: a `B` is an `A`, and is taken where an `A` is annotated.
+assert_true(isinstance(B(a = "x"), A))
+assert_eq("x", noop(takes_a)(B(a = "x")))
+
+def test():
+    # To the typechecker too.
+    takes_a(B(a = "x"))
+"#,
+        );
+    }
+
+    /// Two record types of one name that one function makes for two modules.
+    #[test]
+    fn test_record_types_made_at_one_call_site_for_two_modules() {
+        let mut a = Assert::new();
+        a.module("make", "def make(t):\n    return record(a = t)\n");
+        a.module("other", "load('make', 'make')\nT = make(int)\n");
+        a.pass(
+            r#"
+load("make", "make")
+load("other", Other = "T")
+
+T = make(str)
+
+# The two are one type.
+assert_true(isinstance(T(a = "x"), Other))
+"#,
         );
     }
 

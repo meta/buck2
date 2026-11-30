@@ -8,6 +8,9 @@ rust_library(
         ["src/**/*.rs"],
         exclude = ["src/bin/**"],
     ),
+    test_deps = [
+        "fbsource//third-party/rust:tempfile",
+    ],
     deps = [
         "fbsource//third-party/rust:chrono",
         "fbsource//third-party/rust:crossbeam-channel",

@@ -3779,3 +3779,6 @@ fn status_rejects_credentials(status: &Status) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -17,3 +17,6 @@
 //! a bounded replay buffer and writing inline files to the CAS.
 
 pub mod bazel_converter;
+pub mod bes_client;
+pub mod drain;
+pub mod env;

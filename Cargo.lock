@@ -1082,13 +1082,26 @@ name = "buck2_bes"
 version = "0.1.0"
 dependencies = [
  "bazel_bep_proto",
+ "bes_grpc_proto",
  "buck2_data",
+ "buck2_error",
  "buck2_hash",
+ "buck2_wrapper_common",
  "chrono",
+ "crossbeam-channel",
+ "fbinit",
  "flate2",
+ "futures 0.3.34",
+ "google_grpc_proto",
  "prost",
  "prost-types",
  "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

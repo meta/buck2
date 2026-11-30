@@ -58,6 +58,23 @@ buck_java_library(
     exported_deps = [],
 )
 
+buck_java_library(
+    name = "jar_dumper",
+    srcs = [
+        "JarDiffer.java",
+        "JarDumper.java",
+    ],
+    visibility = [
+        "prelude//toolchains/android/test/...",
+    ],
+    deps = [
+        "prelude//toolchains/android/third-party:asm",
+        "prelude//toolchains/android/third-party:diffutils",
+        "prelude//toolchains/android/third-party:guava",
+        "prelude//toolchains/android/third-party:infer-annotations",
+    ],
+)
+
 buck_java_test(
     name = "java",
     srcs = glob(

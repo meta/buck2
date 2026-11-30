@@ -83,6 +83,7 @@ standard_java_test(
         "prelude//toolchains/android/src/com/facebook/buck/util/unarchive:unarchive",
         "prelude//toolchains/android/src/com/facebook/buck/util/unit:unit",
         "prelude//toolchains/android/src/com/facebook/buck/util/zip:zip",
+        "prelude//toolchains/android/test/com/facebook/buck/jvm/java:jar_dumper",
         "prelude//toolchains/android/test/com/facebook/buck/jvm/java/abi:testutil",
         "prelude//toolchains/android/test/com/facebook/buck/jvm/java/testutil/compiler:compiler",
         "prelude//toolchains/android/test/com/facebook/buck/jvm/kotlin/testutil/compiler:compiler",

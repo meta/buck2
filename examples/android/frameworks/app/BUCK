@@ -1,0 +1,30 @@
+oncall("build_infra")
+
+keystore(
+    name = "debug",
+    properties = "debug.keystore.properties",
+    store = "debug.keystore",
+)
+
+_DEPS = [
+    "//app/src/main/kotlin/com/example/frameworks/app:app",
+]
+
+android_binary(
+    name = "app_debug",
+    keystore = ":debug",
+    manifest_skeleton = "AndroidManifest.xml",
+    use_split_dex = True,
+    deps = _DEPS,
+)
+
+# Shrunk with ProGuard, as `minifyEnabled true` in Gradle: the frameworks' keep rules must survive.
+android_binary(
+    name = "app_release",
+    android_sdk_proguard_config = "optimized",
+    keystore = ":debug",
+    manifest_skeleton = "AndroidManifest.xml",
+    package_type = "release",
+    use_split_dex = True,
+    deps = _DEPS,
+)

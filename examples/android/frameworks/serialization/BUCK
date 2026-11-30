@@ -1,0 +1,26 @@
+oncall("build_infra")
+
+kotlin_library(
+    name = "serialization",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    # As `id("org.jetbrains.kotlin.plugin.serialization")` in Gradle.
+    kotlin_compiler_plugins = {
+        "//libs/org/jetbrains/kotlin/kotlin-serialization-compiler-plugin-embeddable:kotlin-serialization-compiler-plugin-embeddable": {},
+    },
+    visibility = ["PUBLIC"],
+    deps = ["//libs/org/jetbrains/kotlinx/kotlinx-serialization-json:kotlinx-serialization-json"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":serialization",
+        "//libs/junit/junit:junit",
+        "//libs/org/jetbrains/kotlinx/kotlinx-serialization-json:kotlinx-serialization-json",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

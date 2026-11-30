@@ -1,0 +1,42 @@
+oncall("build_infra")
+
+# Java annotation processors, as `annotationProcessor(...)` in Gradle.
+java_annotation_processor(
+    name = "dagger-compiler",
+    processor_class = "dagger.internal.codegen.ComponentProcessor",
+    deps = ["//libs/com/google/dagger/dagger-compiler:dagger-compiler"],
+)
+
+java_annotation_processor(
+    name = "auto-value",
+    processor_class = "com.google.auto.value.processor.AutoValueProcessor",
+    deps = ["//libs/com/google/auto/value/auto-value:auto-value"],
+)
+
+java_library(
+    name = "javaprocessors",
+    srcs = glob(["src/main/java/**/*.java"]),
+    plugins = [
+        ":auto-value",
+        ":dagger-compiler",
+    ],
+    visibility = ["PUBLIC"],
+    deps = [
+        "//libs/com/google/auto/value/auto-value-annotations:auto-value-annotations",
+        "//libs/com/google/dagger/dagger:dagger",
+    ],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":javaprocessors",
+        "//libs/com/google/dagger/dagger:dagger",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

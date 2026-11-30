@@ -1,0 +1,31 @@
+oncall("build_infra")
+
+# Room's KSP processor, as `ksp("androidx.room:room-compiler")` in Gradle.
+java_annotation_processor(
+    name = "room-compiler",
+    processor_class = "KSP:androidx.room.RoomKspProcessor$Provider",
+    deps = ["//libs/androidx/room/room-compiler:room-compiler"],
+)
+
+android_library(
+    name = "room",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    plugins = [":room-compiler"],
+    visibility = ["PUBLIC"],
+    deps = ["//libs/androidx/room/room-runtime:room-runtime"],
+)
+
+robolectric_test(
+    name = "tests",
+    srcs = glob(["src/test/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    manifest = "//testing:TestAndroidManifest.xml",
+    robolectric_runtime_dependencies = ["//libs/org/robolectric/android-all-instrumented:android-all-instrumented"],
+    deps = [
+        ":room",
+        "//libs/androidx/room/room-runtime:room-runtime",
+        "//libs/junit/junit:junit",
+        "//libs/org/robolectric/robolectric:robolectric",
+    ],
+)

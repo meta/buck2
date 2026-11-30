@@ -56,28 +56,6 @@ buck2_bundle(
     visibility = ["PUBLIC"],
 )
 
-# What buck2's own end-to-end tests run in place of `:buck2` and `:buck2_bundle`. Never ship
-# these; see `//buck2/app/buck2:buck2_e2e-bin`.
-pagable_transition_alias(
-    name = "buck2_e2e",
-    actual = "//buck2/app/buck2:buck2_e2e-bin",
-    labels = [],
-    modifiers = buck2_modifiers(),
-    # Only core end-to-end tests run it. The export's root is `buck2/`, so
-    # list both the internal and the OSS paths.
-    visibility = ["//buck2/tests/core/...", "//tests/core/..."],
-)
-
-buck2_bundle(
-    name = "buck2_e2e_bundle",
-    buck2 = "//buck2:buck2_e2e",
-    buck2_client = "//buck2/app/buck2:buck2_e2e_client-bin",
-    buck2_health_check = "//buck2/buck2_health_check_cli:buck2_health_check_cli",
-    modifiers = buck2_modifiers(),
-    tpx = "//buck2/buck2_tpx_cli:buck2_tpx_cli",
-    visibility = ["PUBLIC"],
-)
-
 # For backcompat with bash aliases and so forth
 # You can use this target to test custom builds of buck2.
 #

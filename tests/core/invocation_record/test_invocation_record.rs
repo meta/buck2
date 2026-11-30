@@ -190,6 +190,32 @@ async fn test_client_metadata_env_without_daemon(buck: &Buck) -> anyhow::Result<
 }
 
 #[buck_test(skip_for_os = ["windows"], write_invocation_record = true)]
+async fn test_client_metadata_env_vars(buck: &Buck) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.toml"),
+        "[client_metadata]\nenv_vars = [\"TEST_SESSION=session\"]\n",
+    )?;
+    let res = buck
+        .build(&["--client-metadata=id=baz"])
+        .env("BUCK2_CLIENT_METADATA", "session=stale,env_foo=env_bar")
+        .env("TEST_SESSION", "fresh")
+        .await?;
+
+    let record = res.invocation_record()?;
+
+    // `TEST_SESSION` replaces the `session` entry from `BUCK2_CLIENT_METADATA`.
+    assert_eq!(
+        record["client_metadata"],
+        json!([
+            {"key": "env_foo", "value": "env_bar"},
+            {"key": "session", "value": "fresh"},
+            {"key": "id", "value": "baz"},
+        ])
+    );
+    Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows"], write_invocation_record = true)]
 async fn test_agent_context_from_env(buck: &Buck) -> anyhow::Result<()> {
     let res = buck
         .build(&[])

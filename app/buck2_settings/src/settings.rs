@@ -26,6 +26,7 @@ use crate::buck_out::BuckOut;
 use crate::buckconfig::BuckconfigSource;
 use crate::build_metrics::BuildMetrics;
 use crate::build_report::BuildReport;
+use crate::client_metadata::ClientMetadata;
 use crate::console::Console;
 use crate::daemon::Daemon;
 use crate::dep_files::DepFiles;
@@ -233,6 +234,7 @@ buck_settings! {
         buck_out: BuckOut,
         build_metrics: BuildMetrics,
         build_report: BuildReport,
+        client_metadata: ClientMetadata,
         console: Console,
         dep_files: DepFiles,
         event_log: EventLog,

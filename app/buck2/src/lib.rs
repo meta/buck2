@@ -43,6 +43,7 @@ use buck2_client_ctx::argfiles::expand_argv;
 use buck2_client_ctx::client_ctx::BuckSubcommand;
 use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::client_metadata::ClientMetadata;
+use buck2_client_ctx::client_metadata::add_env_var_metadata;
 use buck2_client_ctx::client_metadata::add_legacy_client_id_if_missing;
 use buck2_client_ctx::client_metadata::legacy_client_id_from_config_flags;
 use buck2_client_ctx::client_metadata::parse_client_metadata;
@@ -337,7 +338,15 @@ pub fn exec(process: ProcessContext<'_>) -> ExitResult {
             }),
     );
 
-    let client_metadata = ClientMetadata::from_env()?;
+    let mut client_metadata = ClientMetadata::from_env()?;
+    // Outside a repository, or when its settings do not load, the settings take nothing more from
+    // the environment; a command that needs the settings reports why they do not load.
+    if let Some(settings) = immediate_config.buck_settings_in_cwd() {
+        add_env_var_metadata(
+            &mut client_metadata,
+            &settings.invocation.client_metadata.env_vars(),
+        )?;
+    }
     if !client_metadata.is_empty() {
         // insert the `client_metadata` at the beginning of the list, so that the client id metadata from the env var could be overridden by the cli arg
         opt.opt

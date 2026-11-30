@@ -137,6 +137,14 @@ impl<'a> ImmediateConfigContext<'a> {
             .get_or_try_init(|| parse_settings(project_root, setting_arg_layers))
     }
 
+    /// Reads settings for the repository that holds the working directory, which is the
+    /// invocation's. `None` outside a repository, and when the settings do not load: a command
+    /// that needs them reports why.
+    pub fn buck_settings_in_cwd(&self) -> Option<&BuckSettings> {
+        let roots = find_invocation_roots(self.cwd).ok()?;
+        self.buck_settings(&roots.project_root).ok()
+    }
+
     /// Like [`buck_settings`](Self::buck_settings), with where each value came
     /// from. Not cached; for reporting.
     pub fn resolved_settings(

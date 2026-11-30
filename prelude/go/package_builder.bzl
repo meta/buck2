@@ -119,6 +119,7 @@ def declare_package_build(
             build_out = out_x,
             cgo_gen_dir = cgo_gen_dir,
             deps = {d[GoPackageInfo].pkg_import_path: d[GoPackageInfo] for d in deps if GoPkgCompileInfo in d and GoPackageInfo in d},
+            label = target_label,
             pkg_import_path = pkg_import_path,
             go_list_value = go_list_value,
             srcs = srcs,

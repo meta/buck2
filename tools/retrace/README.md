@@ -283,7 +283,8 @@ when comparing it with a GUI cascade.
 
 Retrace reads an optional TOML file at startup: `$RETRACE_CONFIG` if set,
 otherwise `retrace/config.toml` in the platform's config directory
-(`~/.config/retrace/` on Linux). It sets colours (`[colors.class]`,
+(`~/.config/retrace/` on Linux, `~/Library/Application Support/retrace/` on
+macOS). It sets colours (`[colors.class]`,
 `[colors.stage]`, `[colors.ui]`), view defaults (`[appearance]`,
 `[behavior]`) and where the command profile's build link goes:
 
@@ -293,6 +294,17 @@ otherwise `retrace/config.toml` in the platform's config directory
 
 Without a `build` setting, a Meta build links to the Buck UI and an
 open-source build shows no link.
+
+For people with a colour-vision deficiency there is a ready-made palette:
+
+    [colors]
+    scheme = "colorblind"
+
+It recolours the action classes, the stages, failure and success with hues that
+stay apart without red-green or blue-yellow vision, and greys that differ in
+lightness. Execution gets one colour of its own in every stage bar; in the
+built-in palette one action's execution takes the action's class colour. A
+colour set by name in the same file is applied over the scheme.
 
 For headless action evidence, use `--json=action-detail --action=EXACT_NAME`
 or `--action=action:N` with a selected trace action index. It reads one bounded

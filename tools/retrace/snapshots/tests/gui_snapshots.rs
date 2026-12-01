@@ -1091,6 +1091,16 @@ fn detail_popup_and_cp_walker() {
     snapshot(&mut h, "detail_and_walker");
 }
 
+/// An action's name is drawn on its bar, over stretches of the bar's own colour and over the
+/// paler stretches between them. The usual dark ink is hard to read on some class colours, and
+/// over a stretch of such a colour the name is drawn in white.
+#[test]
+fn a_bars_name_is_readable_over_its_own_colour() {
+    let mut h = harness(ready_over("activity"));
+    h.run();
+    snapshot(&mut h, "bar_name_over_its_own_colour");
+}
+
 /// Schematic client-state fixtures, not additional production measurements.
 /// Expand the optional chronological view to show cancellation overlapping
 /// local work; the default summary keeps the totals bar immediately available.

@@ -13,6 +13,9 @@
 //! what the trace says, and where links out of the window go.
 //!
 //! ```toml
+//! [colors]
+//! # the palette for people with a colour-vision deficiency
+//! scheme = "colorblind"
 //! [appearance]
 //! row_height = 12.0
 //! [links]
@@ -45,6 +48,7 @@ use std::sync::OnceLock;
 use serde::Deserialize;
 
 use crate::detail::STAGE_COLOR;
+use crate::detail::STAGE_EXEC_IDX;
 use crate::detail::STAGE_N;
 use crate::detail::STAGE_ORDER;
 use crate::types::CLASS_NAMES;
@@ -111,13 +115,14 @@ pub const CLASS_COLORS: [[u8; 3]; CLASS_N] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub class: [[u8; 3]; CLASS_N],
-    /// `None` is `execute_us`, painted in the action's own class colour.
+    /// `None` is a stage with no colour of its own, painted in the action's class colour:
+    /// `execute_us`, in the built-in palette.
     pub stage: [Option<[u8; 3]>; STAGE_N],
     pub ui: [[u8; 3]; UI_N],
 }
 
 impl Palette {
-    fn builtin() -> Self {
+    pub(crate) fn builtin() -> Self {
         let mut ui = [[0u8; 3]; UI_N];
         for (i, (_, c)) in UI_COLORS.iter().enumerate() {
             ui[i] = *c;
@@ -128,7 +133,91 @@ impl Palette {
             ui,
         }
     }
+
+    /// The built-in palette with the `colorblind` scheme's colours over it.
+    pub(crate) fn colorblind() -> Self {
+        let mut palette = Self::builtin();
+        for (name, colour) in COLORBLIND_CLASS {
+            if let Some(i) = CLASS_NAMES.iter().position(|n| n == name) {
+                palette.class[i] = *colour;
+            }
+        }
+        for (key, colour) in COLORBLIND_STAGE {
+            if let Some(i) = STAGE_ORDER.iter().position(|k| k == key) {
+                palette.stage[i] = Some(*colour);
+            }
+        }
+        for (key, colour) in COLORBLIND_UI {
+            if let Some(i) = UI_COLORS.iter().position(|(k, _)| k == key) {
+                palette.ui[i] = *colour;
+            }
+        }
+        palette
+    }
 }
+
+// The hues of the `colorblind` scheme are those of Okabe and Ito's colour-universal-design set,
+// which stay apart for people with any of the three common colour-vision deficiencies. The
+// greys are far enough apart in lightness to be told from each other and from the hues.
+const CB_BLUE: [u8; 3] = [0x00, 0x72, 0xb2];
+const CB_SKY_BLUE: [u8; 3] = [0x56, 0xb4, 0xe9];
+const CB_BLUISH_GREEN: [u8; 3] = [0x00, 0x9e, 0x73];
+const CB_YELLOW: [u8; 3] = [0xf0, 0xe4, 0x42];
+const CB_ORANGE: [u8; 3] = [0xe6, 0x9f, 0x00];
+const CB_VERMILLION: [u8; 3] = [0xd5, 0x5e, 0x00];
+const CB_REDDISH_PURPLE: [u8; 3] = [0xcc, 0x79, 0xa7];
+const CB_BROWN: [u8; 3] = [0x8c, 0x4a, 0x00];
+const CB_DARK_GREY: [u8; 3] = [0x48, 0x48, 0x48];
+const CB_GREY: [u8; 3] = [0x70, 0x70, 0x70];
+const CB_LIGHT_GREY: [u8; 3] = [0xc0, 0xc0, 0xc0];
+
+/// The `colorblind` scheme's colour for each action class, by its [`CLASS_NAMES`] name.
+const COLORBLIND_CLASS: &[(&str, [u8; 3])] = &[
+    ("object", CB_BLUE),
+    ("library", CB_REDDISH_PURPLE),
+    ("binary", CB_BLUISH_GREEN),
+    ("generated", CB_YELLOW),
+    ("script", CB_ORANGE),
+    ("other", CB_LIGHT_GREY),
+    ("cache", CB_SKY_BLUE),
+];
+
+/// The `colorblind` scheme's colour for each stage, by its [`STAGE_ORDER`] key. Stages that
+/// share a built-in colour share one here too.
+///
+/// Execution has a colour here, though it has no built-in one and takes the action's class
+/// colour. This scheme's classes and stages draw on the same few hues, so execution in its
+/// class colour would be the very colour of another stage of the same action.
+const COLORBLIND_STAGE: &[(&str, [u8; 3])] = &[
+    ("execute_us", CB_BLUISH_GREEN),
+    ("cache_query_us", CB_YELLOW),
+    ("cas_artifact_us", CB_YELLOW),
+    ("local_cache_check_us", CB_YELLOW),
+    ("input_upload_us", CB_REDDISH_PURPLE),
+    ("upload_us", CB_REDDISH_PURPLE),
+    ("exec_slot_wait_us", CB_DARK_GREY),
+    ("queue_us", CB_LIGHT_GREY),
+    ("materialize_us", CB_SKY_BLUE),
+    ("hashing_us", CB_ORANGE),
+    ("prepare_us", CB_ORANGE),
+    ("local_finalize_outputs_us", CB_ORANGE),
+    ("result_wait_us", CB_VERMILLION),
+    ("download_us", CB_BLUE),
+    ("cache_hit_us", CB_BLUE),
+    ("rtt_us", CB_BROWN),
+    ("daemon_us", CB_GREY),
+];
+
+/// The `colorblind` scheme's window colours, by their [`UI_COLORS`] key: the ones that say
+/// something by being red or green.
+const COLORBLIND_UI: &[(&str, [u8; 3])] = &[
+    ("failure", CB_VERMILLION),
+    ("success", CB_BLUISH_GREEN),
+    ("execution_total", CB_BLUISH_GREEN),
+];
+
+/// The names `[colors] scheme` takes.
+const SCHEMES: [&str; 2] = ["default", "colorblind"];
 
 /// Row-height limits, shared with the ctrl-scroll zoom
 /// (`canvas::ROW_H_MIN`/`ROW_H_MAX` alias these). One pair of numbers, so
@@ -207,6 +296,8 @@ impl Settings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileColors {
+    /// A ready-made palette, one of [`SCHEMES`]. Colours set by name are applied over it.
+    scheme: Option<String>,
     #[serde(default)]
     class: BTreeMap<String, String>,
     #[serde(default)]
@@ -285,6 +376,16 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
     let mut s = Settings::builtin();
     let mut warnings = Vec::new();
 
+    match root.colors.scheme.as_deref() {
+        None | Some("default") => {}
+        Some("colorblind") => s.palette = Palette::colorblind(),
+        Some(other) => warnings.push(format!(
+            "[colors] scheme: no such scheme `{other}` (known: {})",
+            SCHEMES.join(", ")
+        )),
+    }
+    let scheme_colours_execution = s.palette.stage[STAGE_EXEC_IDX].is_some();
+
     apply(
         &root.colors.class,
         "class",
@@ -293,13 +394,18 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
         &mut warnings,
         |i, c| s.palette.class[i] = c,
     );
+    // whether the file's `execute_us` was applied: one that is no colour is refused, not applied
+    let mut execute_us_named = false;
     apply(
         &root.colors.stage,
         "stage",
         |k| STAGE_ORDER.iter().position(|n| *n == k),
         || STAGE_ORDER.to_vec(),
         &mut warnings,
-        |i, c| s.palette.stage[i] = Some(c),
+        |i, c| {
+            execute_us_named |= i == STAGE_EXEC_IDX;
+            s.palette.stage[i] = Some(c)
+        },
     );
     apply(
         &root.colors.ui,
@@ -309,6 +415,16 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
         &mut warnings,
         |i, c| s.palette.ui[i] = c,
     );
+    // A scheme that gives execution a stage colour has every bar draw execution in it, so
+    // `execution_total`, the name of execution's colour in the critical path's bars, would name
+    // nothing. Under such a scheme it names execution's one colour, unless `execute_us`, the
+    // stage's own name, was applied from the file too.
+    if scheme_colours_execution
+        && root.colors.ui.contains_key("execution_total")
+        && !execute_us_named
+    {
+        s.palette.stage[STAGE_EXEC_IDX] = Some(s.palette.ui[UI_EXECUTION_TOTAL]);
+    }
 
     let mut appearance = root.appearance;
     if let Some(h) = appearance.row_height {
@@ -361,10 +477,62 @@ pub fn class_color(i: usize) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// The colour for a stage band. `None` is `execute_us`, which takes the
-/// action's own class colour instead.
+/// The colour for a stage band. `None` is a stage the palette has no colour for, which
+/// takes the action's own class colour instead: `execute_us`, in the built-in palette.
 pub fn stage_color(i: usize) -> Option<egui::Color32> {
     palette().stage[i].map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+}
+
+/// The colour of an action class where it is drawn among stage colours and read against
+/// their legend, as a step of the critical path with no stage counters is. `None` when a stage
+/// is drawn in that very colour in this palette: the step would read as that stage, and is to
+/// be drawn as not measured instead. The built-in palette has no such class; a scheme whose
+/// classes and stages draw on the same few hues does.
+pub fn class_color_among_stages(i: usize) -> Option<egui::Color32> {
+    class_among_stages(palette(), i).map(|[r, g, b]| egui::Color32::from_rgb(r, g, b))
+}
+
+fn class_among_stages(palette: &Palette, class: usize) -> Option<[u8; 3]> {
+    let colour = palette.class[class.min(CLASS_N - 1)];
+    // What a stage is drawn in there: its own colour, or execution's where it has none.
+    let taken = palette
+        .stage
+        .iter()
+        .any(|stage| stage.unwrap_or(palette.ui[UI_EXECUTION_TOTAL]) == colour);
+    (!taken).then_some(colour)
+}
+
+/// WCAG contrast ratio between two colours, from 1 (identical) to 21.
+pub fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+    fn luminance(c: egui::Color32) -> f32 {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The colour for text on `bg`: `dark` or `light`, whichever contrasts more with it. Class,
+/// stage and window colours can be set in the settings file and by a scheme, so no one text
+/// colour is readable on all of them.
+pub fn readable_on(bg: egui::Color32, dark: egui::Color32, light: egui::Color32) -> egui::Color32 {
+    if contrast(dark, bg) >= contrast(light, bg) {
+        dark
+    } else {
+        light
+    }
+}
+
+/// Black or white, for the words on a chip or a pill that is filled with `bg`.
+pub fn black_or_white_on(bg: egui::Color32) -> egui::Color32 {
+    readable_on(bg, egui::Color32::BLACK, egui::Color32::WHITE)
 }
 
 /// One of the named window colours, by its `UI_*` index.
@@ -504,6 +672,384 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(s.palette, Palette::builtin());
         assert_eq!(s.appearance, Appearance::default());
+    }
+
+    #[test]
+    fn the_colorblind_scheme_is_chosen_by_name_and_a_named_colour_still_wins() {
+        let (s, w) = parse(
+            r##"
+            [colors]
+            scheme = "colorblind"
+            [colors.class]
+            binary = "#010203"
+            "##,
+        )
+        .unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let class =
+            |name: &str| s.palette.class[CLASS_NAMES.iter().position(|n| *n == name).unwrap()];
+        assert_eq!(class("object"), CB_BLUE, "the scheme's colour");
+        assert_eq!(
+            class("binary"),
+            [0x01, 0x02, 0x03],
+            "a colour set by name is applied over the scheme"
+        );
+        assert_eq!(s.palette.ui[UI_FAILURE], CB_VERMILLION);
+        let exec = STAGE_ORDER.iter().position(|n| *n == "execute_us").unwrap();
+        assert_eq!(
+            s.palette.stage[exec],
+            Some(CB_BLUISH_GREEN),
+            "execution has a colour of its own in the scheme, not the action's class colour"
+        );
+
+        let (named_default, w) = parse("[colors]\nscheme = \"default\"\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(named_default.palette, Palette::builtin());
+    }
+
+    #[test]
+    fn under_the_colorblind_scheme_execution_has_one_colour_whichever_name_sets_it() {
+        // the colour every stage bar draws execution in, and the one named `execution_total`
+        let execution = |named: &str| {
+            let (s, w) = parse(&format!("[colors]\nscheme = \"colorblind\"\n{named}")).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            (
+                s.palette.stage[STAGE_EXEC_IDX],
+                s.palette.ui[UI_EXECUTION_TOTAL],
+            )
+        };
+        const MAGENTA: [u8; 3] = [0xff, 0x00, 0xff];
+        assert_eq!(execution(""), (Some(CB_BLUISH_GREEN), CB_BLUISH_GREEN));
+        assert_eq!(
+            execution("[colors.ui]\nexecution_total = \"#ff00ff\"\n"),
+            (Some(MAGENTA), MAGENTA),
+            "a named `execution_total` should be the colour execution is drawn in, not a colour \
+             nothing draws"
+        );
+        assert_eq!(
+            execution("[colors.stage]\nexecute_us = \"#010203\"\n").0,
+            Some([0x01, 0x02, 0x03])
+        );
+        assert_eq!(
+            execution(
+                "[colors.stage]\nexecute_us = \"#010203\"\n\
+                 [colors.ui]\nexecution_total = \"#ff00ff\"\n"
+            )
+            .0,
+            Some([0x01, 0x02, 0x03]),
+            "`execute_us` is the stage's own name, and wins"
+        );
+
+        // an `execute_us` that is no colour is not applied, so it must not stand in the way
+        let (s, w) = parse(
+            "[colors]\nscheme = \"colorblind\"\n\
+             [colors.stage]\nexecute_us = \"green\"\n\
+             [colors.ui]\nexecution_total = \"#ff00ff\"\n",
+        )
+        .unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("execute_us"), "{w:?}");
+        assert_eq!(
+            s.palette.stage[STAGE_EXEC_IDX],
+            Some(MAGENTA),
+            "a named `execution_total` should be drawn when the `execute_us` beside it was refused"
+        );
+
+        // without the scheme the two stay apart: one action's execution keeps its class colour
+        let (s, w) = parse("[colors.ui]\nexecution_total = \"#ff00ff\"\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.palette.stage[STAGE_EXEC_IDX], None);
+        assert_eq!(s.palette.ui[UI_EXECUTION_TOTAL], MAGENTA);
+    }
+
+    #[test]
+    fn a_class_colour_that_a_stage_has_too_is_not_used_among_the_stages() {
+        let built_in = Palette::builtin();
+        for (i, colour) in built_in.class.into_iter().enumerate() {
+            assert_eq!(
+                class_among_stages(&built_in, i),
+                Some(colour),
+                "no built-in class colour is a stage's too"
+            );
+        }
+        let scheme = Palette::colorblind();
+        for (i, class) in CLASS_NAMES.into_iter().enumerate() {
+            assert_eq!(
+                class_among_stages(&scheme, i),
+                None,
+                "{class}'s colour in the scheme is also a stage's, or execution's"
+            );
+        }
+        // the rule goes by the colours, not by the scheme's name
+        let mut custom = Palette::builtin();
+        custom.stage[0] = Some(custom.class[2]);
+        assert_eq!(class_among_stages(&custom, 2), None);
+        assert_eq!(class_among_stages(&custom, 1), Some(custom.class[1]));
+
+        // Execution's own colour counts only while a stage is drawn in it: execution is, until
+        // it is given a stage colour.
+        let mut named = Palette::builtin();
+        named.ui[UI_EXECUTION_TOTAL] = named.class[1];
+        assert_eq!(class_among_stages(&named, 1), None);
+        named.stage[STAGE_EXEC_IDX] = Some([1, 2, 3]);
+        assert_eq!(
+            class_among_stages(&named, 1),
+            Some(named.class[1]),
+            "no stage is drawn in execution's own colour once execution has a stage colour"
+        );
+    }
+
+    #[test]
+    fn the_words_on_a_chip_or_a_pill_are_black_or_white_by_contrast() {
+        let colour = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
+        for (scheme, palette) in [
+            ("default", Palette::builtin()),
+            ("colorblind", Palette::colorblind()),
+        ] {
+            let chips = palette.class.into_iter().map(colour);
+            let pills = [UI_SUCCESS, UI_FAILURE].map(|i| colour(palette.ui[i]));
+            for bg in chips.chain(pills) {
+                assert!(
+                    contrast(black_or_white_on(bg), bg) >= 4.0,
+                    "{scheme}: the words on {bg:?}"
+                );
+            }
+        }
+        // The legend chip that black is hard to read on: the scheme's strong blue.
+        assert_eq!(
+            black_or_white_on(colour(CB_BLUE)),
+            egui::Color32::WHITE,
+            "black on this blue is {:.1} to 1",
+            contrast(egui::Color32::BLACK, colour(CB_BLUE))
+        );
+        // Every built-in class keeps the black it had.
+        for bg in Palette::builtin().class.into_iter().map(colour) {
+            assert_eq!(black_or_white_on(bg), egui::Color32::BLACK);
+        }
+        assert_eq!(
+            readable_on(
+                egui::Color32::from_gray(0x30),
+                egui::Color32::from_gray(0x10),
+                egui::Color32::from_gray(0xf0)
+            ),
+            egui::Color32::from_gray(0xf0),
+            "the lighter of the two given goes on a dark colour"
+        );
+    }
+
+    #[test]
+    fn an_unknown_scheme_is_a_warning_and_keeps_the_built_in_palette() {
+        let (s, w) = parse("[colors]\nscheme = \"sepia\"\n").unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("sepia") && w[0].contains("default, colorblind"),
+            "the warning should name the scheme asked for and the ones there are: {w:?}"
+        );
+        assert_eq!(s.palette, Palette::builtin());
+    }
+
+    #[test]
+    fn the_colorblind_scheme_covers_every_class_and_every_coloured_stage() {
+        for name in CLASS_NAMES {
+            assert!(
+                COLORBLIND_CLASS.iter().any(|(n, _)| *n == name),
+                "class {name} has no colour in the scheme"
+            );
+        }
+        for key in STAGE_ORDER {
+            assert!(
+                COLORBLIND_STAGE.iter().any(|(k, _)| *k == key),
+                "stage {key} has no colour in the scheme"
+            );
+        }
+        for (key, _) in COLORBLIND_STAGE {
+            assert!(STAGE_ORDER.contains(key), "{key} is not a stage");
+        }
+        for (name, _) in COLORBLIND_CLASS {
+            assert!(CLASS_NAMES.contains(name), "{name} is not a class");
+        }
+        for (key, _) in COLORBLIND_UI {
+            assert!(
+                UI_COLORS.iter().any(|(k, _)| k == key),
+                "{key} is not a window colour"
+            );
+        }
+    }
+
+    /// How a colour looks with full colour vision, and without working long-, medium- or
+    /// short-wavelength cones. The three matrices are the full-severity ones of Machado,
+    /// Oliveira and Fernandes (2009), applied to linear RGB.
+    const VISIONS: [(&str, [[f64; 3]; 3]); 4] = [
+        (
+            "full colour vision",
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        ),
+        (
+            "protanopia",
+            [
+                [0.152286, 1.052583, -0.204868],
+                [0.114503, 0.786281, 0.099216],
+                [-0.003882, -0.048116, 1.051998],
+            ],
+        ),
+        (
+            "deuteranopia",
+            [
+                [0.367322, 0.860646, -0.227968],
+                [0.280085, 0.672501, 0.047413],
+                [-0.011820, 0.042940, 0.968881],
+            ],
+        ),
+        (
+            "tritanopia",
+            [
+                [1.255528, -0.076749, -0.178779],
+                [-0.078411, 0.930809, 0.147602],
+                [0.004733, 0.691367, 0.303900],
+            ],
+        ),
+    ];
+
+    /// `rgb` as seen through `vision`, in CIE L*a*b* (D65).
+    fn seen(rgb: [u8; 3], vision: &[[f64; 3]; 3]) -> [f64; 3] {
+        let linear = rgb.map(|channel| {
+            let c = f64::from(channel) / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let [r, g, b] = vision.map(|row| {
+            (row[0] * linear[0] + row[1] * linear[1] + row[2] * linear[2]).clamp(0.0, 1.0)
+        });
+        let x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b;
+        let y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+        let z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b;
+        let f = |t: f64| {
+            if t > 216.0 / 24389.0 {
+                t.cbrt()
+            } else {
+                (24389.0 / 27.0 * t + 16.0) / 116.0
+            }
+        };
+        let (fx, fy, fz) = (f(x / 0.95047), f(y), f(z / 1.08883));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
+    /// The two of `colours` that are hardest to tell apart for any of [`VISIONS`], with how far
+    /// apart they are: the CIE76 colour difference, where about 2 is just noticeable.
+    fn least_apart(colours: &[(&str, [u8; 3])]) -> (f64, String) {
+        let mut least = (f64::INFINITY, String::new());
+        for (vision, matrix) in &VISIONS {
+            for (i, (a, colour_a)) in colours.iter().enumerate() {
+                for (b, colour_b) in &colours[i + 1..] {
+                    let (lab_a, lab_b) = (seen(*colour_a, matrix), seen(*colour_b, matrix));
+                    let apart = (0..3)
+                        .map(|k| (lab_a[k] - lab_b[k]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    if apart < least.0 {
+                        least = (apart, format!("{a} and {b} with {vision}"));
+                    }
+                }
+            }
+        }
+        least
+    }
+
+    #[test]
+    fn the_colorblind_scheme_keeps_its_colours_apart_for_every_kind_of_colour_vision() {
+        let scheme = Palette::colorblind();
+        let built_in = Palette::builtin();
+
+        // what is drawn side by side on the timeline: an action of each class, and a failed one
+        let timeline = |palette: &Palette| -> Vec<(&str, [u8; 3])> {
+            let mut colours: Vec<_> = CLASS_NAMES.into_iter().zip(palette.class).collect();
+            colours.push(("failure", palette.ui[UI_FAILURE]));
+            colours
+        };
+        let (apart, which) = least_apart(&timeline(&scheme));
+        assert!(
+            apart >= 15.0,
+            "the scheme's {which} are only {apart:.1} apart"
+        );
+        let (apart, which) = least_apart(&timeline(&built_in));
+        assert!(
+            apart < 5.0,
+            "the built-in palette's {which} are {apart:.1} apart: if every pair of it now stays \
+             apart, the scheme may have nothing left to add"
+        );
+
+        // What is drawn side by side in a stage bar: each stage's colour, and execution's.
+        // `fallback` is what a bar gives execution when the palette has no colour for it: the
+        // critical path's bar a colour of its own, and one action's bar the action's class
+        // colour.
+        let exec = STAGE_ORDER
+            .iter()
+            .position(|key| *key == "execute_us")
+            .unwrap();
+        let stages = |palette: &Palette, fallback: [u8; 3]| -> Vec<(&str, [u8; 3])> {
+            let mut colours: Vec<(&str, [u8; 3])> = Vec::new();
+            for (i, (key, colour)) in STAGE_ORDER.into_iter().zip(palette.stage).enumerate() {
+                // stages that share a colour are meant to read as one
+                if let Some(colour) = colour
+                    && i != exec
+                    && !colours.iter().any(|(_, c)| *c == colour)
+                {
+                    colours.push((key, colour));
+                }
+            }
+            // execution is a stage of its own whatever its colour: if another stage has the
+            // same one, the two are 0 apart
+            colours.push(("execution", palette.stage[exec].unwrap_or(fallback)));
+            colours
+        };
+        let (apart, which) = least_apart(&stages(&scheme, scheme.ui[UI_EXECUTION_TOTAL]));
+        assert!(
+            apart >= 12.0,
+            "in the critical path's bar the scheme's {which} are only {apart:.1} apart"
+        );
+        for (class, colour) in CLASS_NAMES.into_iter().zip(scheme.class) {
+            let (apart, which) = least_apart(&stages(&scheme, colour));
+            assert!(
+                apart >= 12.0,
+                "in the bar of one {class} action the scheme's {which} are only {apart:.1} apart"
+            );
+        }
+        // a step of the critical path with no stage counters is drawn whole, among the stage
+        // colours: in its class's colour, where the palette lets that colour be used there
+        for (i, class) in CLASS_NAMES.into_iter().enumerate() {
+            let Some(colour) = class_among_stages(&scheme, i) else {
+                continue;
+            };
+            let mut strip = stages(&scheme, scheme.ui[UI_EXECUTION_TOTAL]);
+            strip.push((class, colour));
+            let (apart, which) = least_apart(&strip);
+            assert!(
+                apart >= 12.0,
+                "in the critical path's strip the scheme's {which} are only {apart:.1} apart"
+            );
+        }
+        let (apart, which) = least_apart(&stages(&built_in, built_in.ui[UI_EXECUTION_TOTAL]));
+        assert!(
+            apart < 5.0,
+            "the built-in palette's {which} are {apart:.1} apart"
+        );
+
+        let status = |palette: &Palette| {
+            [
+                ("failure", palette.ui[UI_FAILURE]),
+                ("success", palette.ui[UI_SUCCESS]),
+            ]
+        };
+        let (apart, _) = least_apart(&status(&scheme));
+        let (built_in_apart, _) = least_apart(&status(&built_in));
+        assert!(
+            apart >= 30.0 && apart > built_in_apart,
+            "a failure and a success should be further apart in the scheme ({apart:.1}) than \
+             in the built-in palette ({built_in_apart:.1})"
+        );
     }
 
     #[test]

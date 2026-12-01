@@ -65,6 +65,47 @@ pub fn unmeasured_color() -> egui::Color32 {
 /// Minimum bar width that gets activity coverage.
 const SEG_MIN_PX: f32 = 8.0;
 
+/// The ink of an action's name on its bar.
+const LABEL_INK: egui::Color32 = egui::Color32::from_gray(0x28);
+/// The ink that takes its place over a stretch of a bar colour it is hard to read on.
+const LABEL_INK_LIGHT: egui::Color32 = egui::Color32::WHITE;
+
+/// An action's name, to be drawn on its bar once the bars are painted.
+struct BarLabel {
+    pos: egui::Pos2,
+    text: String,
+    /// The bar, when its colour is one on which the light ink reads better than the usual one.
+    light_on: Option<usize>,
+}
+
+/// Splits `extent`, the words of a bar's label from left to right, into runs by whether a
+/// stretch of the bar's `own` colour lies under them. Each run comes with whether one does.
+fn label_runs(extent: egui::Rangef, own: &[egui::Rangef]) -> Vec<(egui::Rangef, bool)> {
+    let mut own: Vec<egui::Rangef> = own
+        .iter()
+        .map(|range| egui::Rangef::new(range.min.max(extent.min), range.max.min(extent.max)))
+        .filter(|range| range.min < range.max)
+        .collect();
+    own.sort_by(|a, b| a.min.total_cmp(&b.min));
+    let mut runs = Vec::new();
+    let mut at = extent.min;
+    for range in own {
+        if range.max <= at {
+            continue;
+        }
+        let from = range.min.max(at);
+        if from > at {
+            runs.push((egui::Rangef::new(at, from), false));
+        }
+        runs.push((egui::Rangef::new(from, range.max), true));
+        at = range.max;
+    }
+    if at < extent.max {
+        runs.push((egui::Rangef::new(at, extent.max), false));
+    }
+    runs
+}
+
 /// Make room without evicting this frame's visible working set. The interval
 /// budget is a soft cap: visible bars may exceed it, but must not reread each
 /// other's records on every frame. Off-screen entries are evicted first.
@@ -121,7 +162,7 @@ pub const ROW_H_MIN: f32 = config::ROW_HEIGHT_MIN;
 pub const ROW_H_MAX: f32 = config::ROW_HEIGHT_MAX;
 
 /// Configured color for a valid `detail::STAGES` index. Execution returns
-/// `None` because it uses the action's own class color.
+/// `None` in the built-in palette, where it uses the action's own class color.
 pub fn stage_color(i: usize) -> Option<egui::Color32> {
     config::stage_color(i)
 }
@@ -865,7 +906,10 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let anc_set = app.anc_set.as_ref();
             let row_h = app.row_h;
             let label_font_size = action_label_font_size(row_h);
-            let mut labels: Vec<(egui::Pos2, String)> = Vec::new();
+            let mut labels: Vec<BarLabel> = Vec::new();
+            // For a bar whose label may need the light ink: the stretches of the bar that are
+            // painted in its own colour.
+            let mut in_own_colour: HashMap<usize, Vec<egui::Rangef>> = HashMap::new();
             // idx, x0, x1, y, base color (the exec segment's own color)
             let mut wide: Vec<(usize, f32, f32, f32, egui::Color32)> = Vec::new();
             let acts = &app.tr.acts;
@@ -958,14 +1002,25 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         wide.push((idx, plot_left + x0, plot_left + x1, y, c));
                     }
                     if x1 - x0 > 48.0 && label_font_size.is_some() {
-                        labels.push((
-                            egui::pos2(r.left() + 3.0, r.center().y),
-                            names[a.name as usize]
+                        // A dimmed bar is all but see-through: what is under its label is the
+                        // plot's own background.
+                        let light = !dimmed
+                            && config::readable_on(c, LABEL_INK, LABEL_INK_LIGHT)
+                                == LABEL_INK_LIGHT;
+                        if light {
+                            // a bar with no stages drawn in it is its own colour from end to end
+                            let whole = if seg_ok { None } else { Some(r.x_range()) };
+                            in_own_colour.insert(idx, whole.into_iter().collect());
+                        }
+                        labels.push(BarLabel {
+                            pos: egui::pos2(r.left() + 3.0, r.center().y),
+                            text: names[a.name as usize]
                                 .rsplit('/')
                                 .next()
                                 .unwrap_or("")
                                 .to_owned(),
-                        ));
+                            light_on: light.then_some(idx),
+                        });
                     }
                 },
             );
@@ -1010,21 +1065,38 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         let Some((x0, x1)) = interval_pixels(action_start + start as f64, action_start + end as f64, app.t_left, app.upp, width) else { continue };
                         let rect = egui::Rect::from_min_max(egui::pos2(plot_left + x0, y + 1.0), egui::pos2(plot_left + x1, y + row_h - 2.5));
                         if canceled { widgets::hatch(&plot_painter, rect); }
-                        else { plot_painter.rect_filled(rect, 0.0, base); }
+                        else {
+                            plot_painter.rect_filled(rect, 0.0, base);
+                            if let Some(own) = in_own_colour.get_mut(&idx) {
+                                own.push(rect.x_range());
+                            }
+                        }
                     }
                 }
                 if need_repaint {
                     ctx.request_repaint_after(std::time::Duration::from_millis(30));
                 }
             }
-            for (pos, text) in labels {
-                plot_painter.text(
-                    pos,
-                    egui::Align2::LEFT_CENTER,
-                    text,
-                    egui::FontId::proportional(label_font_size.expect("labels require readable row height")),
-                    egui::Color32::from_gray(0x28),
-                );
+            for label in labels {
+                let font = egui::FontId::proportional(label_font_size.expect("labels require readable row height"));
+                let own = label
+                    .light_on
+                    .and_then(|bar| in_own_colour.get(&bar))
+                    .filter(|own| !own.is_empty());
+                let Some(own) = own else {
+                    plot_painter.text(label.pos, egui::Align2::LEFT_CENTER, label.text, font, LABEL_INK);
+                    continue;
+                };
+                // The words lie over stretches of the bar's own colour, on which the usual ink
+                // is hard to read, and over the paler stretches between them. Each run of the
+                // words is drawn in the ink that suits what is under it.
+                let galley = plot_painter.layout_no_wrap(label.text, font, egui::Color32::PLACEHOLDER);
+                let at = egui::Align2::LEFT_CENTER.anchor_size(label.pos, galley.size());
+                for (run, light) in label_runs(at.x_range(), own) {
+                    plot_painter
+                        .with_clip_rect(egui::Rect::from_x_y_ranges(run, at.y_range()))
+                        .galley(at.min, galley.clone(), if light { LABEL_INK_LIGHT } else { LABEL_INK });
+                }
             }
             app.painted = painted;
 
@@ -1298,6 +1370,57 @@ mod tests {
 
     use super::*;
     use crate::parse;
+
+    #[test]
+    fn a_label_is_split_where_the_bars_own_colour_starts_and_ends() {
+        let r = egui::Rangef::new;
+        assert_eq!(label_runs(r(10.0, 100.0), &[]), [(r(10.0, 100.0), false)]);
+        assert_eq!(
+            label_runs(
+                r(10.0, 100.0),
+                &[r(50.0, 70.0), r(0.0, 30.0), r(200.0, 300.0)]
+            ),
+            [
+                (r(10.0, 30.0), true),
+                (r(30.0, 50.0), false),
+                (r(50.0, 70.0), true),
+                (r(70.0, 100.0), false),
+            ],
+            "stretches are taken from left to right, and only where the words are"
+        );
+        assert_eq!(
+            label_runs(r(10.0, 100.0), &[r(20.0, 60.0), r(40.0, 80.0)]),
+            [
+                (r(10.0, 20.0), false),
+                (r(20.0, 60.0), true),
+                (r(60.0, 80.0), true),
+                (r(80.0, 100.0), false),
+            ],
+            "stretches that overlap leave no run counted twice"
+        );
+        assert_eq!(
+            label_runs(r(10.0, 100.0), &[r(0.0, 500.0)]),
+            [(r(10.0, 100.0), true)]
+        );
+    }
+
+    #[test]
+    fn a_bars_label_is_readable_on_every_class_colour() {
+        for (scheme, palette) in [
+            ("default", config::Palette::builtin()),
+            ("colorblind", config::Palette::colorblind()),
+        ] {
+            for (class, [r, g, b]) in palette.class.into_iter().enumerate() {
+                let colour = egui::Color32::from_rgb(r, g, b);
+                let ink = config::readable_on(colour, LABEL_INK, LABEL_INK_LIGHT);
+                assert!(
+                    config::contrast(ink, colour) >= 4.0,
+                    "{scheme}: a label on class {class} is {:.1} to 1",
+                    config::contrast(ink, colour)
+                );
+            }
+        }
+    }
 
     #[test]
     fn activity_cache_evicts_only_off_screen_entries() {

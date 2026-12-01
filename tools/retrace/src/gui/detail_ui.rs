@@ -58,6 +58,29 @@ fn exec_total_color() -> egui::Color32 {
     config::ui_color(config::UI_EXECUTION_TOTAL)
 }
 
+/// A legend entry: `mark` in `colour`, then `name` in the text colour. A dark or a pale colour
+/// would take its name with it if the name were drawn in it too.
+fn legend_entry(
+    ui: &egui::Ui,
+    mark: char,
+    name: &str,
+    colour: egui::Color32,
+) -> egui::text::LayoutJob {
+    let font = egui::FontId::proportional(9.5);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &mark.to_string(),
+        0.0,
+        egui::TextFormat::simple(font.clone(), colour),
+    );
+    job.append(
+        &format!(" {name}"),
+        0.0,
+        egui::TextFormat::simple(font, ui.visuals().text_color()),
+    );
+    job
+}
+
 /// What the hatched "not measured" share of a critical path is.
 const NOT_MEASURED_HELP: &str = "wall belonging to steps whose records carry no stage counters \
                                  \u{2014} not measured, not idle";
@@ -210,33 +233,13 @@ fn shares_bar(
 }
 
 /// Text colour for a label painted on `bg`: near-black or near-white, whichever
-/// contrasts more with it. Stage and class colours can be configured, so no
-/// fixed text colour is readable on all of them.
+/// contrasts more with it.
 fn ink_on(bg: egui::Color32) -> egui::Color32 {
-    const DARK: egui::Color32 = egui::Color32::from_gray(0x10);
-    const LIGHT: egui::Color32 = egui::Color32::from_gray(0xf0);
-    if contrast(DARK, bg) >= contrast(LIGHT, bg) {
-        DARK
-    } else {
-        LIGHT
-    }
-}
-
-/// WCAG contrast ratio between two colours, from 1 (identical) to 21.
-fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
-    fn luminance(c: egui::Color32) -> f32 {
-        let lin = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-    }
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    config::readable_on(
+        bg,
+        egui::Color32::from_gray(0x10),
+        egui::Color32::from_gray(0xf0),
+    )
 }
 
 /// One open action-detail popup: the raw record plus everything derived
@@ -2212,9 +2215,18 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                             cx += w;
                         }
                     }
-                    None => {
-                        p.rect_filled(r, 1.0, config::class_color(app.tr.acts[i].color as usize));
-                    }
+                    None => match config::class_color_among_stages(app.tr.acts[i].color as usize) {
+                        Some(class) => {
+                            p.rect_filled(r, 1.0, class);
+                        }
+                        // The strip is read against its legend, and in this palette the class's
+                        // colour is a stage's too: the step is drawn as the legend's "not
+                        // measured", which is what it is.
+                        None => {
+                            p.rect_filled(r, 1.0, unmeasured_color());
+                            widgets::hatch(&p, r);
+                        }
+                    },
                 }
                 // the outline is what separates one step from the next, so
                 // it has to stay legible against every stage colour behind
@@ -2267,31 +2279,25 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 );
                 for (si, lbl) in detail::STAGE_CHIP.iter().enumerate() {
                     let c = stage_color(si).unwrap_or_else(exec_total_color);
-                    ui.label(
-                        egui::RichText::new(format!("\u{25a0} {lbl}"))
-                            .size(9.5)
-                            .color(c),
-                    )
-                    .on_hover_text(detail::stage_hover(si, false));
+                    ui.label(legend_entry(ui, '\u{25a0}', lbl, c))
+                        .on_hover_text(detail::stage_hover(si, false));
                 }
-                ui.label(
-                    egui::RichText::new("\u{25a0} unaccounted")
-                        .size(9.5)
-                        .color(egui::Color32::from_gray(0xa0)),
-                )
+                ui.label(legend_entry(
+                    ui,
+                    '\u{25a0}',
+                    "unaccounted",
+                    egui::Color32::from_gray(0xa0),
+                ))
                 .on_hover_text(detail::UNACCOUNTED_HELP);
-                ui.label(
-                    egui::RichText::new("\u{25a7} not measured")
-                        .size(9.5)
-                        .color(egui::Color32::from_gray(0x70)),
-                )
+                ui.label(legend_entry(
+                    ui,
+                    '\u{25a7}',
+                    "not measured",
+                    egui::Color32::from_gray(0x70),
+                ))
                 .on_hover_text(NOT_MEASURED_HELP);
                 if sim.is_some() {
-                    ui.label(
-                        egui::RichText::new("\u{25a0} simulated")
-                            .size(9.5)
-                            .color(SIM_COLOR),
-                    );
+                    ui.label(legend_entry(ui, '\u{25a0}', "simulated", SIM_COLOR));
                 }
             });
             ui.horizontal(|ui| {
@@ -3048,7 +3054,7 @@ mod tests {
         backgrounds.extend((0..detail::STAGE_N).filter_map(stage_color));
         backgrounds.extend((0..config::CLASS_N).map(config::class_color));
         for bg in backgrounds {
-            assert!(contrast(ink_on(bg), bg) >= 4.0, "label on {bg:?}");
+            assert!(config::contrast(ink_on(bg), bg) >= 4.0, "label on {bg:?}");
         }
         assert_eq!(
             ink_on(egui::Color32::from_gray(0x30)),

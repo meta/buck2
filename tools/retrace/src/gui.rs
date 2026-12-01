@@ -2720,7 +2720,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 ui.label(
                     egui::RichText::new(*name)
                         .background_color(config::class_color(c))
-                        .color(egui::Color32::BLACK)
+                        .color(config::black_or_white_on(config::class_color(c)))
                         .size(10.0),
                 );
             }
@@ -2822,7 +2822,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         egui::Label::new(
                             egui::RichText::new(text)
                                 .background_color(color)
-                                .color(egui::Color32::BLACK)
+                                .color(config::black_or_white_on(color))
                                 .size(10.0),
                         )
                         .sense(egui::Sense::click()),

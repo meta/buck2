@@ -573,20 +573,16 @@ fn paint_outcome(ui: &egui::Ui, cell: egui::Rect, text: &str, outcome: Outcome) 
         Outcome::Unknown => return,
     };
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let text = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE);
+    let ink = config::black_or_white_on(fill);
+    let text = ui.painter().layout_no_wrap(text.to_owned(), font, ink);
     let size = text.size() + egui::vec2(2.0 * PILL_PADDING, 2.0);
     let pill = egui::Rect::from_min_size(
         egui::pos2(cell.left(), cell.center().y - size.y / 2.0),
         size,
     );
     ui.painter().rect_filled(pill, size.y / 2.0, fill);
-    ui.painter().galley(
-        pill.min + egui::vec2(PILL_PADDING, 1.0),
-        text,
-        egui::Color32::WHITE,
-    );
+    ui.painter()
+        .galley(pill.min + egui::vec2(PILL_PADDING, 1.0), text, ink);
 }
 
 /// What a click on the recent-commands table asks for.

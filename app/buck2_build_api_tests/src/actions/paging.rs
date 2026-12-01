@@ -47,6 +47,7 @@ use dice::UserComputationData;
 use dice::ValueSerialize;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
+use dupe::ResultDupedErrExt;
 use pagable::Pagable;
 use pagable::pagable_typetag;
 use pagable::storage::in_memory::InMemoryPagableStorage;
@@ -56,6 +57,7 @@ use starlark::pagable::DeferredFieldReadsEnabled;
 struct Tracker {
     values_computed: AtomicUsize,
     observers_computed: AtomicUsize,
+    readers_computed: AtomicUsize,
     #[allocative(skip)]
     phases: Mutex<Vec<PageInPhase>>,
 }
@@ -183,6 +185,116 @@ impl Key for Observer {
     fn value_serialize() -> impl ValueSerialize<Value = bool> {
         NoValueSerialize::new()
     }
+}
+
+/// Reads the outputs of an `OutputKey` as `ActionCalculation::build_action` reads those of a
+/// `BuildKey`, and like the keys that call it declares no `validity` of its own.
+#[derive(Allocative, Clone, Debug, Display, PartialEq, Eq, Hash, Pagable)]
+#[pagable_typetag(dice::DiceKeyDyn)]
+struct OutputReader(usize);
+
+#[async_trait]
+impl Key for OutputReader {
+    type Value = buck2_error::Result<usize>;
+
+    async fn compute(
+        &self,
+        ctx: &mut DiceComputations,
+        _cancel: &CancellationContext,
+    ) -> Self::Value {
+        ctx.per_transaction_data()
+            .data
+            .get::<Arc<Tracker>>()
+            .unwrap()
+            .readers_computed
+            .fetch_add(1, Ordering::SeqCst);
+        let outputs = ctx
+            .compute(&OutputKey(self.0))
+            .await?
+            .as_ref()
+            .duped_err()?
+            .outputs()?;
+        Ok(outputs.iter().count())
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::Compare(|a, b| match (a, b) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        })
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        NoValueSerialize::new()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_output_read_is_not_reused_by_later_transactions() -> anyhow::Result<()> {
+    let count = 1000;
+    let backing = InMemoryPagableStorage::new();
+    let mut storage = dice::DiceStorage::new(backing.handle());
+    storage
+        .storage_context()
+        .get_or_init(|| DeferredFieldReadsEnabled);
+    storage.set_page_out_policy(PageOutPolicy::OncePerValue);
+    storage.set_eviction_policy(EvictionPolicy::OnIdle(EvictionStrategy::Default));
+    let mut builder = Dice::builder();
+    builder.set_pagable_storage(storage);
+    let dice = builder.build(DetectCycles::Disabled);
+    let root = dice.new_root().await;
+    let tracker = Arc::new(Tracker::default());
+    let data = || {
+        let mut data = UserComputationData::new();
+        data.data.set(tracker.dupe());
+        data.activation_tracker = Some(tracker.dupe());
+        data
+    };
+    let readers_computed = || tracker.readers_computed.load(Ordering::SeqCst);
+
+    let mut updater = dice.updater_with_data(root, data());
+    updater.changed_to([(Input, 1)])?;
+    let tx = updater.commit().await;
+    assert_eq!(
+        tx.compute(&OutputReader(count)).await?.as_ref().ok(),
+        Some(&count)
+    );
+    drop(tx);
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+    assert_eq!(dice.pagable_node_counts().await.paged_out, 1);
+
+    // Page the value back in while storage can still be read. Its outputs stay in storage.
+    let tx = dice.updater_with_data(root, data()).commit().await;
+    assert!(tx.compute(&OutputKey(count)).await?.is_ok());
+    drop(tx);
+    dice.wait_for_idle().await;
+    drop(backing);
+
+    // The reader recomputes against a dependency that is valid and resident, and only then
+    // finds that the outputs cannot be read.
+    let mut updater = dice.updater_with_data(root, data());
+    updater.changed([OutputReader(count)])?;
+    let tx = updater.commit().await;
+    let error = tx
+        .compute(&OutputReader(count))
+        .await?
+        .as_ref()
+        .expect_err("the outputs cannot be read");
+    assert!(
+        format!("{error:#}").contains("Failed to restore action outputs"),
+        "{error:#}"
+    );
+    assert_eq!(tracker.values_computed.load(Ordering::SeqCst), 1);
+    assert_eq!(readers_computed(), 2);
+    drop(tx);
+    dice.wait_for_idle().await;
+
+    // Nothing the reader depends on has changed, so a cached failure would be reused here.
+    let tx = dice.updater_with_data(root, data()).commit().await;
+    assert!(tx.compute(&OutputReader(count)).await?.is_err());
+    assert_eq!(readers_computed(), 3, "the reader tries the read again");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

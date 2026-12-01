@@ -658,6 +658,10 @@ mod tests {
             self.page_outs.fetch_add(1, Ordering::Relaxed);
             Vec::new()
         }
+
+        fn input_directories_in_memory(&self) -> u64 {
+            0
+        }
     }
 
     /// As `configuration`, with pagable storage at `path`: an engine without storage has no

@@ -58,6 +58,8 @@ use buck2_directory::directory::find::find;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
+use buck2_error::ErrorTag;
+use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
 use buck2_events::dispatch::span_async;
 use buck2_execute::artifact_value::ArtifactValue;
@@ -112,6 +114,10 @@ use pagable::PagableDeserialize;
 use pagable::PagableDeserializer;
 use pagable::PagableSerialize;
 use pagable::PagableSerializer;
+use pagable::pagable_slot::HasPagableRow;
+use pagable::pagable_slot::PagableRow;
+use pagable::pagable_slot::PagableRowCell;
+use pagable::pagable_slot::PagableSlot;
 use pagable::storage::handle::PagableStorageHandle;
 use pagable::storage::traits::PageOutRoot;
 use parking_lot::MappedMutexGuard;
@@ -149,17 +155,69 @@ fn encode_config_key(cfg: Option<Configuration>) -> Vec<u8> {
 /// Most logical actions are only ever
 /// seen under a single configuration, so that common case is stored inline (`One`) to avoid
 /// allocating a map for a single entry; a second configuration promotes the slot to `Many`.
+/// A dep-file entry as the cache holds it: in memory, or, once a page-out wrote it and an
+/// eviction dropped it, only in its row of the pagable storage. What the cache keeps of an
+/// evicted entry is whether its action ran locally, which `clear_non_local` asks.
+type CachedEntry = PagableSlot<DepFileState, bool>;
+
+/// Reads back an entry that an eviction dropped.
+async fn read_back(row: &PagableRow) -> buck2_error::Result<Arc<DepFileState>> {
+    if buck2_env!(
+        "BUCK2_TEST_FAIL_DEP_FILE_ENTRY_READ",
+        bool,
+        applicability = testing
+    )? {
+        return Err(buck2_error::buck2_error!(
+            ErrorTag::TestOnly,
+            "Injected failure to read a dep-file entry back \
+             (BUCK2_TEST_FAIL_DEP_FILE_ENTRY_READ)"
+        ));
+    }
+    row.read()
+        .await
+        .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))
+        .buck_error_context("Failed to read a dep-file entry back")
+}
+
+/// Groups the per-configuration dep-file entries of one logical action, keyed by the action's
+/// configuration. The key is `None` for anon-target and BXL actions, which have no
+/// configuration (and always occupy their own single-entry slot).
+/// Most logical actions are only ever
+/// seen under a single configuration, so that common case is stored inline (`One`) to avoid
+/// allocating a map for a single entry; a second configuration promotes the slot to `Many`.
 #[derive(Allocative)]
 enum ConfigActionSlot {
-    One(Option<Configuration>, Arc<DepFileState>),
-    Many(BuckMutInsertionMap<Option<Configuration>, Arc<DepFileState>>),
+    One(Option<Configuration>, CachedEntry),
+    Many(BuckMutInsertionMap<Option<Configuration>, CachedEntry>),
 }
 
 impl ConfigActionSlot {
-    fn get(&self, cfg: Option<Configuration>) -> Option<&Arc<DepFileState>> {
+    fn get(&self, cfg: Option<Configuration>) -> Option<&CachedEntry> {
         match self {
-            ConfigActionSlot::One(c, s) => (*c == cfg).then_some(s),
+            ConfigActionSlot::One(c, entry) => (*c == cfg).then_some(entry),
             ConfigActionSlot::Many(m) => m.get(&cfg),
+        }
+    }
+
+    fn get_mut(&mut self, cfg: Option<Configuration>) -> Option<&mut CachedEntry> {
+        match self {
+            ConfigActionSlot::One(c, entry) => (*c == cfg).then_some(entry),
+            ConfigActionSlot::Many(m) => m.get_mut(&cfg),
+        }
+    }
+
+    /// The entry of every configuration in this slot.
+    fn entries(&self) -> impl Iterator<Item = &CachedEntry> {
+        match self {
+            ConfigActionSlot::One(_, entry) => Either::Left(std::iter::once(entry)),
+            ConfigActionSlot::Many(m) => Either::Right(m.values()),
+        }
+    }
+
+    fn entries_mut(&mut self) -> impl Iterator<Item = &mut CachedEntry> {
+        match self {
+            ConfigActionSlot::One(_, entry) => Either::Left(std::iter::once(entry)),
+            ConfigActionSlot::Many(m) => Either::Right(m.values_mut()),
         }
     }
 
@@ -178,16 +236,16 @@ impl ConfigActionSlot {
 
     /// Insert (or replace) `cfg`'s entry, promoting `One` -> `Many` when a second configuration
     /// appears.
-    fn insert(&mut self, cfg: Option<Configuration>, state: Arc<DepFileState>) {
+    fn insert(&mut self, cfg: Option<Configuration>, entry: CachedEntry) {
         match self {
             ConfigActionSlot::Many(m) => {
-                m.insert(cfg, state);
+                m.insert(cfg, entry);
             }
-            ConfigActionSlot::One(c, s) if *c == cfg => {
-                *s = state;
+            ConfigActionSlot::One(c, e) if *c == cfg => {
+                *e = entry;
             }
             _ => {
-                let ConfigActionSlot::One(c, s) =
+                let ConfigActionSlot::One(c, e) =
                     std::mem::replace(self, ConfigActionSlot::Many(BuckMutInsertionMap::new()))
                 else {
                     unreachable!("the arms above cover Many and the matching One");
@@ -195,8 +253,8 @@ impl ConfigActionSlot {
                 let ConfigActionSlot::Many(m) = self else {
                     unreachable!("just replaced with Many");
                 };
-                m.insert(c, s);
-                m.insert(cfg, state);
+                m.insert(c, e);
+                m.insert(cfg, entry);
             }
         }
     }
@@ -212,12 +270,12 @@ impl ConfigActionSlot {
         }
     }
 
-    /// Keep only entries whose state satisfies `f`; returns true if the slot is still non-empty.
-    fn retain_non_empty(&mut self, f: impl Fn(&Arc<DepFileState>) -> bool) -> bool {
+    /// Keep only the entries that satisfy `f`; returns true if the slot is still non-empty.
+    fn retain_non_empty(&mut self, f: impl Fn(&CachedEntry) -> bool) -> bool {
         match self {
-            ConfigActionSlot::One(_, s) => f(s),
+            ConfigActionSlot::One(_, entry) => f(entry),
             ConfigActionSlot::Many(m) => {
-                m.retain(|_, s| f(s));
+                m.retain(|_, entry| f(entry));
                 !m.is_empty()
             }
         }
@@ -225,29 +283,63 @@ impl ConfigActionSlot {
 }
 
 /// Backing store for one repo's dep-file cache: a concurrent map from `(logical action,
-/// configuration) -> dep-file state`. A logical action maps to a per-configuration slot, stored
+/// configuration) -> dep-file entry`. A logical action maps to a per-configuration slot, stored
 /// inline for the common single-configuration case and promoting to a map on a second
 /// configuration; DashMap's sharded locking synchronizes access. `cfg` is `None` for anon-target
 /// and BXL actions.
+///
+/// A page-out of the graph writes the entries to the pagable storage (`entries_to_page_out`),
+/// an eviction then drops them from memory (`evict`), and a lookup reads an entry back (`get`).
 #[derive(Default, Allocative)]
 struct ShardedDepFiles {
     map: BuckDashMap<LogicalActionKey, ConfigActionSlot>,
 }
 
 impl ShardedDepFiles {
-    /// State cached for exactly this `(logical, cfg)`, if any.
+    /// The entry cached for exactly this `(logical, cfg)`, if any, read back from its row if it
+    /// is not in memory.
     async fn get(
         &self,
         logical: &LogicalActionKey,
         cfg: Option<Configuration>,
     ) -> buck2_error::Result<Option<Arc<DepFileState>>> {
-        let Some(slot) = self.map.get(logical) else {
-            return Ok(None);
+        // No shard guard is held across the read: the entry, or its row, is copied out, and
+        // what is read goes back in under a new guard.
+        let entry = self
+            .map
+            .get(logical)
+            .and_then(|slot| Some(slot.get(cfg)?.get()));
+        let row = match entry {
+            None => return Ok(None),
+            Some(Ok(state)) => return Ok(Some(state)),
+            Some(Err(row)) => row,
         };
-        Ok(slot.get(cfg).map(Dupe::dupe))
+        match read_back(&row).await {
+            Ok(state) => Ok(Some(match self.map.get_mut(logical) {
+                // The entry the cache has by now: this one, unless another lookup read it
+                // back first, or the action ran again.
+                Some(mut slot) => match slot.get_mut(cfg) {
+                    Some(entry) => entry.make_resident(&row, state),
+                    None => state,
+                },
+                None => state,
+            })),
+            Err(e) => {
+                // The cache only saves work. An entry that cannot be read back cannot answer
+                // this lookup or any later one, so it is dropped, and the action runs.
+                self.map.remove_if_mut(logical, |_, slot| {
+                    let unread = slot
+                        .get(cfg)
+                        .is_some_and(|entry| entry.is_paged_out_to(&row));
+                    unread && slot.remove(cfg)
+                });
+                soft_error!("dep_file_entry_unreadable", e);
+                Ok(None)
+            }
+        }
     }
 
-    /// Insert or replace the state for `(logical, cfg)`.
+    /// Insert or replace the entry for `(logical, cfg)`.
     fn insert(
         &self,
         logical: LogicalActionKey,
@@ -261,9 +353,9 @@ impl ShardedDepFiles {
             .or_insert_with({
                 let cfg = cfg.dupe();
                 let state = state.dupe();
-                move || ConfigActionSlot::One(cfg, state)
+                move || ConfigActionSlot::One(cfg, CachedEntry::new(state))
             })
-            .insert(cfg, state);
+            .insert(cfg, CachedEntry::new(state));
     }
 
     /// Remove the entry for `(logical, cfg)`, if present.
@@ -287,10 +379,10 @@ impl ShardedDepFiles {
         }
     }
 
-    /// Drop every entry whose state does not satisfy `keep`.
-    fn retain(&self, keep: impl Fn(&DepFileState) -> bool) {
+    /// Drop every entry that does not satisfy `keep`.
+    fn retain(&self, keep: impl Fn(&CachedEntry) -> bool) {
         self.map
-            .retain(|_, slot| slot.retain_non_empty(|state| keep(state)));
+            .retain(|_, slot| slot.retain_non_empty(|entry| keep(entry)));
     }
 
     /// Drop all entries.
@@ -298,14 +390,52 @@ impl ShardedDepFiles {
         self.map.clear();
     }
 
+    /// The entries that are in memory and that no row holds as they are, each as a root for a
+    /// page-out of the graph to `storage` to write.
+    fn entries_to_page_out(&self, storage: &PagableStorageHandle) -> Vec<Box<dyn PageOutRoot>> {
+        let mut roots = Vec::new();
+        for slot in self.map.iter() {
+            let entries = slot.value().entries();
+            roots.extend(entries.filter_map(|entry| entry.to_page_out(storage)));
+        }
+        roots
+    }
+
+    /// Drops from memory the entries a row holds. Returns how many.
+    fn evict(&self) -> u64 {
+        self.map
+            .iter_mut()
+            .map(|mut slot| {
+                let entries = slot.value_mut().entries_mut();
+                let evicted =
+                    entries.map(|entry| entry.evict_backed(|state| state.was_produced_locally));
+                evicted.filter(|evicted| *evicted).count() as u64
+            })
+            .sum()
+    }
+
+    /// How many entries are in memory.
     fn entry_count(&self) -> u64 {
         self.map
             .iter()
-            .map(|slot| match slot.value() {
-                ConfigActionSlot::One(..) => 1,
-                ConfigActionSlot::Many(entries) => entries.len() as u64,
+            .map(|slot| {
+                slot.value()
+                    .entries()
+                    .filter_map(CachedEntry::resident)
+                    .count() as u64
             })
             .sum()
+    }
+
+    fn input_directories_in_memory(&self) -> u64 {
+        // `holds_inputs` waits for an entry whose signatures are being computed, so the
+        // entries are taken out of the map first, and no shard guard is held meanwhile.
+        let mut states = Vec::new();
+        for slot in self.map.iter() {
+            let entries = slot.value().entries();
+            states.extend(entries.filter_map(|entry| entry.resident().map(Dupe::dupe)));
+        }
+        states.iter().filter(|state| state.holds_inputs()).count() as u64
     }
 
     /// Number of cached logical actions (approximate; used only for logging).
@@ -329,7 +459,10 @@ impl DepFileCache for ShardedDepFiles {
             "Flushing non-local dep files, current size is: {}",
             self.len()
         );
-        self.retain(|state| state.was_produced_locally);
+        self.retain(|entry| match entry {
+            CachedEntry::Resident(state) => state.was_produced_locally,
+            CachedEntry::PagedOut(_, was_produced_locally) => *was_produced_locally,
+        });
         tracing::info!(
             "Number of remaining local dep file slots is: {}",
             self.len()
@@ -337,17 +470,19 @@ impl DepFileCache for ShardedDepFiles {
     }
 
     fn evict(&self) -> u64 {
-        // Nothing an entry holds is anywhere else yet.
-        0
+        ShardedDepFiles::evict(self)
     }
 
     fn entry_count(&self) -> u64 {
         ShardedDepFiles::entry_count(self)
     }
 
-    fn entries_to_page_out(&self, _storage: &PagableStorageHandle) -> Vec<Box<dyn PageOutRoot>> {
-        // No entry can be read back from a row yet.
-        Vec::new()
+    fn entries_to_page_out(&self, storage: &PagableStorageHandle) -> Vec<Box<dyn PageOutRoot>> {
+        ShardedDepFiles::entries_to_page_out(self, storage)
+    }
+
+    fn input_directories_in_memory(&self) -> u64 {
+        ShardedDepFiles::input_directories_in_memory(self)
     }
 }
 
@@ -372,6 +507,7 @@ pub(crate) fn init_dep_file_cache() {
     CREATE_DEP_FILE_CACHE.init(new_dep_file_cache);
 }
 
+/// The entry the cache has for `key`, read back from its row if it is not in memory.
 pub(crate) async fn get_dep_files(
     cache: &dyn DepFileCache,
     key: &RunActionKey,
@@ -405,6 +541,10 @@ enum DepFileStateInputSignatures {
     /// file yet (which in fact we haven't downloaded yet). Producing the signatures can fail (the
     /// dep file may be invalid), in which case the directories stay here so that the next lookup
     /// reports the same error.
+    ///
+    /// The directories are shared, node by node, with the values of the graph that the action's
+    /// inputs came from, and the pagable storage writes a node once. So they add to an entry's
+    /// row what the graph's rows do not have.
     Deferred(PartitionedInputs<ActionSharedDirectory>),
 
     /// Computed represents the case where we have produced the input signatures. We only do this
@@ -618,6 +758,20 @@ pub(crate) struct DepFileState {
     /// dep-file-filtered machinery; a reloaded entry carries only configuration-independent
     /// identities. See `DepFileDeclaration`.
     declared: DepFileDeclaration,
+    /// The row of the pagable storage that holds this entry as it is, if one does. With it,
+    /// the cache can drop the entry from memory. Computing the input signatures changes the
+    /// entry, so that the next page-out writes it again, without its input directories.
+    ///
+    /// A check that computes the signatures while a page-out is writing the entry leaves a row
+    /// that has the directories. The entry read back from it computes the signatures again.
+    #[pagable(discard = "Default::default()")]
+    row: PagableRowCell,
+}
+
+impl HasPagableRow for DepFileState {
+    fn pagable_row(&self) -> &PagableRowCell {
+        &self.row
+    }
 }
 
 #[derive(Allocative, Pagable)]
@@ -777,6 +931,19 @@ impl DepFileState {
         }))
     }
 
+    /// Whether the entry holds the input directories its signatures are to be computed from.
+    fn holds_inputs(&self) -> bool {
+        match &self.declared {
+            DepFileDeclaration::Live {
+                input_signatures, ..
+            } => matches!(
+                *input_signatures.lock(),
+                DepFileStateInputSignatures::Deferred(..)
+            ),
+            _ => false,
+        }
+    }
+
     /// Compute the signature for this DepFileState, having provided the dep files from
     /// read_dep_files.
     pub(crate) fn locked_compute_fingerprints<'a>(
@@ -810,6 +977,7 @@ impl DepFileState {
             )?;
 
             *guard = DepFileStateInputSignatures::Computed(fingerprints);
+            self.row.changed();
         }
 
         Ok(MutexGuard::map(guard, |v| match v {
@@ -1561,6 +1729,7 @@ fn promote_reloaded_entry(
         result: outputs,
         was_produced_locally: loaded.was_produced_locally,
         declared: loaded.declared,
+        row: PagableRowCell::default(),
     };
     // The insert is unconditional: DICE evaluates an action key once and shares the result, so no
     // concurrent execution of this `(logical, cfg)` can have filled the slot with a `Live` entry
@@ -2227,6 +2396,7 @@ pub(crate) async fn populate_dep_files(
             result,
             was_produced_locally,
             declared: DepFileDeclaration::None,
+            row: PagableRowCell::default(),
         }
     } else {
         let input_signatures = match filtered_input_fingerprints {
@@ -2261,6 +2431,7 @@ pub(crate) async fn populate_dep_files(
                 declared_dep_files,
                 input_signatures: Mutex::new(input_signatures),
             },
+            row: PagableRowCell::default(),
         }
     };
 
@@ -2953,6 +3124,7 @@ mod tests {
     use pagable::storage::in_memory::InMemoryPagableStorage;
     use pagable::storage::support::SerializerForPaging;
     use pagable::storage::traits::ArcSerCache;
+    use pagable::testing::page_out_roots;
 
     use super::*;
 
@@ -3150,6 +3322,7 @@ mod tests {
             result,
             was_produced_locally: true,
             declared: DepFileDeclaration::None,
+            row: PagableRowCell::default(),
         }
     }
 
@@ -3298,6 +3471,189 @@ mod tests {
             }
             _ => panic!("the entry should come back with its identities"),
         }
+        Ok(())
+    }
+
+    fn test_logical_key(name: &str) -> LogicalActionKey {
+        let target = ConfiguredTargetLabel::testing_parse(
+            &format!("cell//pkg:{name}"),
+            ConfigurationData::testing_new(),
+        );
+        LogicalActionKey::Configured {
+            target: target.unconfigured().dupe(),
+            category: Category::new("test".to_owned()).expect("test category should be valid"),
+            identifier: None,
+        }
+    }
+
+    /// The entry the cache has for `name`, read back from its row if it is not in memory.
+    async fn cached(cache: &ShardedDepFiles, name: &str) -> buck2_error::Result<Arc<DepFileState>> {
+        Ok(cache
+            .get(&test_logical_key(name), None)
+            .await?
+            .unwrap_or_else(|| panic!("the cache should have an entry for {name}")))
+    }
+
+    /// Writes `roots` to `backing` as a page-out of the graph does. Returns how many there were.
+    fn page_out(backing: &InMemoryPagableStorage, roots: Vec<Box<dyn PageOutRoot>>) -> usize {
+        page_out_roots(&backing.handle(), roots)
+    }
+
+    #[tokio::test]
+    async fn test_entries_are_paged_out_evicted_and_read_back() -> buck2_error::Result<()> {
+        let backing = InMemoryPagableStorage::new();
+        let storage = PagableStorageHandle::new(backing.handle());
+        let cache = ShardedDepFiles::default();
+        let state = Arc::new(entry_with_deferred_inputs("foo")?);
+        let before = input_fingerprints(&state);
+        cache.insert(test_logical_key("foo"), None, state.dupe());
+
+        // Nothing to drop before a row holds the entry.
+        assert_eq!(cache.evict(), 0);
+        // A page-out that is cancelled drops its roots untold, and they are offered again.
+        drop(cache.entries_to_page_out(&storage));
+        assert_eq!(page_out(&backing, cache.entries_to_page_out(&storage)), 1);
+        assert_eq!(
+            page_out(&backing, cache.entries_to_page_out(&storage)),
+            0,
+            "written once"
+        );
+        assert_eq!(cache.entry_count(), 1, "written, not dropped");
+
+        assert_eq!(cache.evict(), 1);
+        assert_eq!(cache.evict(), 0, "dropped once");
+        assert_eq!(cache.entry_count(), 0);
+
+        // A lookup reads the entry back, with its directories.
+        let read_back = cached(&cache, "foo").await?;
+        assert!(!Arc::ptr_eq(&read_back, &state));
+        assert!(read_back.digests.matches_all(
+            &state.digests.cli,
+            &state.digests.local_worker_directory,
+            &state.digests.directory
+        ));
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(cache.input_directories_in_memory(), 1);
+        assert_eq!(input_fingerprints(&read_back), before);
+
+        // The row still holds the entry as it is: nothing to write before the next eviction.
+        assert!(cache.entries_to_page_out(&storage).is_empty());
+        assert_eq!(cache.evict(), 1);
+        Ok(())
+    }
+
+    /// A check that computes an entry's signatures while a page-out is writing the entry
+    /// leaves the row that the page-out wrote. The entry read back from it has its input
+    /// directories, to compute the signatures from again.
+    #[tokio::test]
+    async fn test_entry_whose_signatures_are_computed_while_it_is_written_is_read_back_without_them()
+    -> buck2_error::Result<()> {
+        let backing = InMemoryPagableStorage::new();
+        let storage = backing.handle();
+        let cache = ShardedDepFiles::default();
+        let state = Arc::new(entry_with_deferred_inputs("foo")?);
+        let before = input_fingerprints(&state);
+        cache.insert(test_logical_key("foo"), None, state.dupe());
+
+        // The page-out serializes the entry.
+        let roots = cache.entries_to_page_out(&PagableStorageHandle::new(storage.dupe()));
+        let root = roots.into_iter().next().expect("the entry has no row");
+        let mut serializer = SerializerForPaging::new(storage.storage_context());
+        root.serialize(&mut serializer)
+            .expect("the entry should serialize");
+
+        // A dep-file check computes the signatures, as `locked_compute_fingerprints` does.
+        let DepFileDeclaration::Live {
+            input_signatures, ..
+        } = &state.declared
+        else {
+            panic!("the entry should declare dep files");
+        };
+        let digest = TrackedFileDigest::from_content(
+            b"signature",
+            DigestConfig::testing_default().cas_digest_config(),
+        );
+        *input_signatures.lock() =
+            DepFileStateInputSignatures::Computed(StoredFingerprints::Digests(PartitionedInputs {
+                untagged: digest,
+                tagged: Default::default(),
+            }));
+        state.row.changed();
+        assert!(!state.holds_inputs());
+
+        // The page-out's row commits.
+        let (data, arcs) = serializer.finish();
+        let key = storage
+            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
+        root.committed(key);
+
+        assert_eq!(cache.evict(), 1);
+        let read_back = cached(&cache, "foo").await?;
+        assert!(read_back.holds_inputs());
+        assert_eq!(input_fingerprints(&read_back), before);
+        Ok(())
+    }
+
+    /// An entry is read back from the storage of the page-out that wrote it.
+    #[tokio::test]
+    async fn test_entries_come_out_of_the_storage_they_were_paged_out_to() -> buck2_error::Result<()>
+    {
+        // A storage reads nothing once the `InMemoryPagableStorage` it is a handle to is gone.
+        let backings = [(); 2].map(|()| InMemoryPagableStorage::new());
+        let storages = backings
+            .each_ref()
+            .map(|backing| PagableStorageHandle::new(backing.handle()));
+        let cache = ShardedDepFiles::default();
+        let mut entries = Vec::new();
+        for (name, (backing, storage)) in ["first", "second"]
+            .into_iter()
+            .zip(backings.iter().zip(&storages))
+        {
+            let state = entry_with_deferred_inputs(name)?;
+            let before = input_fingerprints(&state);
+            cache.insert(test_logical_key(name), None, Arc::new(state));
+            assert_eq!(page_out(backing, cache.entries_to_page_out(storage)), 1);
+            entries.push((name, before));
+        }
+        assert_eq!(cache.evict(), 2);
+
+        for (name, before) in &entries {
+            let read_back = cached(&cache, name).await?;
+            assert_eq!(&input_fingerprints(&read_back), before);
+        }
+        Ok(())
+    }
+
+    /// What drops remotely produced entries finds them whether or not they are in memory.
+    #[tokio::test]
+    async fn test_clear_non_local_drops_entries_that_are_paged_out() -> buck2_error::Result<()> {
+        let digest_config = DigestConfig::testing_default();
+        let backing = InMemoryPagableStorage::new();
+        let storage = PagableStorageHandle::new(backing.handle());
+        let cache = ShardedDepFiles::default();
+        for (name, was_produced_locally) in [("local", true), ("remote", false)] {
+            let state = DepFileState {
+                was_produced_locally,
+                ..dep_file_state_with(
+                    ActionOutputs::new(BuckMutInsertionMap::new()),
+                    digest_config,
+                )
+            };
+            cache.insert(test_logical_key(name), None, Arc::new(state));
+        }
+        assert_eq!(page_out(&backing, cache.entries_to_page_out(&storage)), 2);
+        assert_eq!(cache.evict(), 2);
+
+        DepFileCache::clear_non_local(&cache);
+
+        assert!(
+            cache
+                .get(&test_logical_key("remote"), None)
+                .await?
+                .is_none()
+        );
+        assert!(cached(&cache, "local").await?.was_produced_locally);
         Ok(())
     }
 

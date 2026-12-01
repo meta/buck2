@@ -17,7 +17,17 @@ target_platform(
     constraint_value = ":config_a",
 )
 
+constraint_value(
+    name = "config_c",
+    setting = ":setting",
+)
+
 target_platform(
     name = "platform_b",
     constraint_value = ":config_b",
+)
+
+target_platform(
+    name = "platform_c",
+    constraint_value = ":config_c",
 )

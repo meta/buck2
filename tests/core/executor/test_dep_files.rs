@@ -734,6 +734,380 @@ async fn test_dep_file_hit_persisted_across_restart(buck: &Buck) -> anyhow::Resu
     Ok(())
 }
 
+/// Drops from memory the dep-file entries that a page-out wrote. Returns how many.
+async fn evict_dep_file_entries(buck: &Buck) -> anyhow::Result<u64> {
+    dep_file_entries_evicted(&buck.debug(&["hydration", "evict"]).await?.stdout)
+}
+
+/// How many dep-file entries an eviction says it dropped.
+fn dep_file_entries_evicted(evicted: &str) -> anyhow::Result<u64> {
+    let count = evicted
+        .split(" and ")
+        .find_map(|part| part.trim().strip_suffix(" dep-file entries"))
+        .with_context(|| format!("no dep-file entries in: {evicted}"))?;
+    Ok(count.parse()?)
+}
+
+/// How many dep-file entries `buck2 debug hydration status` says are in memory.
+fn dep_file_entries_in_memory(status: &str) -> anyhow::Result<u64> {
+    let count = status
+        .lines()
+        .find_map(|line| line.strip_prefix("dep-file entries in memory: "))
+        .with_context(|| format!("no dep-file entries in:\n{status}"))?;
+    Ok(count.parse()?)
+}
+
+/// How many dep-file entries `buck2 debug hydration status` says hold their input directories in
+/// memory.
+fn dep_file_entries_holding_input_directories(status: &str) -> anyhow::Result<u64> {
+    let count = status
+        .lines()
+        .find_map(|line| line.strip_prefix("dep-file entries holding input directories: "))
+        .with_context(|| format!("no dep-file input directories in:\n{status}"))?;
+    Ok(count.parse()?)
+}
+
+/// A page-out writes the dep-file entries with the graph, and an eviction then drops them from
+/// memory. The next lookup reads an entry back, with its input directories: a hit when only an
+/// input the dep file does not name changed, a run of the action when one it names did. The
+/// fixture has one action, so one entry.
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"]
+)]
+async fn test_dep_file_entries_are_paged_out_and_read_back(buck: &Buck) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        "[hydration]\nenable_paging = true\npage_out_on_idle = false\n",
+    )?;
+    let args = [
+        "app:shared_dir_dep_file",
+        "--local-only",
+        "--no-remote-cache",
+    ];
+    buck.build(&args).await?;
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(
+        dep_file_entries_holding_input_directories(&status)?,
+        1,
+        "{status}"
+    );
+
+    // Not dropped before a row holds it.
+    assert_eq!(evict_dep_file_entries(buck).await?, 0);
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(dep_file_entries_in_memory(&status)?, 0, "{status}");
+
+    // The dep-file check reads the entry and its directories back, and computes its signatures.
+    let unused = ["-c", "test.unused_input_contents=unused1"];
+    buck.build(&[&args[..], &unused].concat()).await?;
+    expect_only_dep_file_hit(buck).await?;
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(dep_file_entries_in_memory(&status)?, 1, "{status}");
+    assert_eq!(
+        dep_file_entries_holding_input_directories(&status)?,
+        0,
+        "{status}"
+    );
+
+    // With the inputs it ran with, the entry read back answers by its digests alone.
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+    buck.build(&args).await?;
+    let kinds = execution_kinds(buck).await?;
+    assert!(
+        kinds.contains(&ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE),
+        "{kinds:?}"
+    );
+
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+    buck.build(
+        &[
+            &args[..],
+            &unused,
+            &["-c", "test.used_input_contents=used1"],
+        ]
+        .concat(),
+    )
+    .await?;
+    expect_exec_count(buck, 1).await?;
+    Ok(())
+}
+
+/// A lookup across configurations reads the candidates back one at a time, and stops at the
+/// first that decides: the entry it did not get to stays out of memory.
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"]
+)]
+async fn test_lookup_across_configurations_reads_back_only_the_entries_it_tries(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        "[hydration]\nenable_paging = true\npage_out_on_idle = false\n",
+    )?;
+    // Two entries: the action ran under each platform, with a different input.
+    let first = random_string();
+    build_simple_dep_file_for_platform(buck, "platform_a", &first).await?;
+    build_simple_dep_file_for_platform(buck, "platform_b", &random_string()).await?;
+    check_execution_kind(buck, &[ACTION_EXECUTION_KIND_LOCAL], &WRITE_KINDS).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 2);
+
+    // platform_a's entry is the first candidate, and it is the identical action.
+    build_simple_dep_file_for_platform(buck, "platform_c", &first).await?;
+    check_execution_kind(
+        buck,
+        &[ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE],
+        &WRITE_KINDS,
+    )
+    .await?;
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(
+        dep_file_entries_in_memory(&status)?,
+        1,
+        "platform_a's entry, and not platform_b's: {status}"
+    );
+    Ok(())
+}
+
+/// Computing an entry's signatures changes it, so the next page-out writes it again, and the
+/// entry read back after that has them and no input directories.
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"]
+)]
+async fn test_dep_file_entry_is_written_again_once_its_signatures_are_computed(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        "[hydration]\nenable_paging = true\npage_out_on_idle = false\n",
+    )?;
+    let args = [
+        "app:shared_dir_dep_file",
+        "--local-only",
+        "--no-remote-cache",
+    ];
+    buck.build(&args).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+
+    // The check computes the signatures, and the row, which has the directories, no longer
+    // holds the entry.
+    buck.build(&[&args[..], &["-c", "test.unused_input_contents=unused1"]].concat())
+        .await?;
+    expect_only_dep_file_hit(buck).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 0);
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+    // With the inputs it ran with, the entry answers by its digests: it is read back, and
+    // nothing is computed from it.
+    buck.build(&args).await?;
+    let kinds = execution_kinds(buck).await?;
+    assert!(
+        kinds.contains(&ACTION_EXECUTION_KIND_LOCAL_ACTION_CACHE),
+        "{kinds:?}"
+    );
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(dep_file_entries_in_memory(&status)?, 1, "{status}");
+    assert_eq!(
+        dep_file_entries_holding_input_directories(&status)?,
+        0,
+        "{status}"
+    );
+    Ok(())
+}
+
+/// How many soft errors of `category` the last command reported.
+async fn soft_errors(buck: &Buck, category: &str) -> anyhow::Result<usize> {
+    let errors = filter_events(
+        buck,
+        &["Event", "data", "Instant", "data", "StructuredError"],
+    )
+    .await?;
+    let reported = errors
+        .iter()
+        .filter(|e| e["soft_error_category"]["category"] == category);
+    Ok(reported.count())
+}
+
+/// An entry that cannot be read back is no entry: a soft error reports it and the action runs,
+/// which leaves an entry that is good again.
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"],
+    // The failure is reported with `soft_error!`, which fails the command under the harness's
+    // default `BUCK2_HARD_ERROR=true`.
+    allow_soft_errors = true,
+    env = [("BUCK2_TEST_FAIL_DEP_FILE_ENTRY_READ", "true")],
+)]
+async fn test_dep_file_entry_that_cannot_be_read_back_is_a_miss(buck: &Buck) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        "[hydration]\nenable_paging = true\npage_out_on_idle = false\n",
+    )?;
+    let args = [
+        "app:shared_dir_dep_file",
+        "--local-only",
+        "--no-remote-cache",
+    ];
+    buck.build(&args).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+
+    // Only an input the dep file does not name changes, which is a dep-file hit when the
+    // entry can be read.
+    buck.build(&[&args[..], &["-c", "test.unused_input_contents=unused1"]].concat())
+        .await?;
+    assert_eq!(soft_errors(buck, "dep_file_entry_unreadable").await?, 1);
+    let what_ran = read_what_ran(buck, &[]).await?;
+    assert_eq!(what_ran.len(), 1, "{what_ran:#?}");
+    assert_eq!(
+        what_ran[0]["reproducer"]["executor"], "Local",
+        "{what_ran:#?}"
+    );
+
+    // The run left a new entry in memory: nothing to read back.
+    buck.build(&[&args[..], &["-c", "test.unused_input_contents=unused2"]].concat())
+        .await?;
+    expect_only_dep_file_hit(buck).await?;
+    assert_eq!(soft_errors(buck, "dep_file_entry_unreadable").await?, 0);
+    Ok(())
+}
+
+/// With `BUCK2_KEEP_DEP_FILE_DIRECTORIES` an entry keeps the directories its signatures were
+/// computed from, for `buck2 audit dep-files` to print. They are written with the entry, so
+/// the audit finds them after an eviction too.
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"],
+    env = [("BUCK2_KEEP_DEP_FILE_DIRECTORIES", "true")],
+)]
+async fn test_dep_file_entry_that_keeps_its_directories_is_read_back_for_an_audit(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        "[hydration]\nenable_paging = true\npage_out_on_idle = false\n",
+    )?;
+    let args = [
+        "app:shared_dir_dep_file",
+        "--local-only",
+        "--no-remote-cache",
+    ];
+    buck.build(&args).await?;
+    let audit = ["dep-files", "app:shared_dir_dep_file", "test_run"];
+
+    // The first audit computes the signatures, and keeps their directories in the entry.
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+    let first = buck.audit(&audit).await?.stdout;
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(evict_dep_file_entries(buck).await?, 1);
+    assert_eq!(buck.audit(&audit).await?.stdout, first);
+    Ok(())
+}
+
+/// The paging the daemon does when it goes idle writes the entries and drops them: the
+/// page-out under `hydration.eviction_policy = on_idle`, and the reclaim after it under
+/// `on_idle_lru`.
+async fn entries_are_paged_out_when_the_daemon_goes_idle(
+    buck: &Buck,
+    eviction_policy: &str,
+) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        format!(
+            "[hydration]\nenable_paging = true\npage_out_on_idle = true\n\
+             page_out_min_free_disk_gb = 0\neviction_policy = \"{eviction_policy}\"\n"
+        ),
+    )?;
+    let args = [
+        "app:shared_dir_dep_file",
+        "--local-only",
+        "--no-remote-cache",
+    ];
+    buck.build(&args).await?;
+
+    let status = buck.debug(&["hydration", "status", "--wait"]).await?.stdout;
+    assert_eq!(dep_file_entries_in_memory(&status)?, 0, "{status}");
+
+    buck.build(&[&args[..], &["-c", "test.unused_input_contents=unused1"]].concat())
+        .await?;
+    expect_only_dep_file_hit(buck).await?;
+    Ok(())
+}
+
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"]
+)]
+async fn test_dep_file_entries_are_paged_out_when_the_daemon_goes_idle(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    entries_are_paged_out_when_the_daemon_goes_idle(buck, "on_idle").await
+}
+
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"]
+)]
+async fn test_dep_file_entries_are_paged_out_when_the_daemon_goes_idle_under_lru(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    entries_are_paged_out_when_the_daemon_goes_idle(buck, "on_idle_lru").await
+}
+
+/// `buck2 debug hydration evict --lru` drops the entries a page-out wrote, as the eviction of
+/// the `lru` strategy that it stands in for does.
+#[buck_test(
+    setup_eden = false,
+    data_dir = "dep_files",
+    skip_for_os = ["darwin", "windows"]
+)]
+async fn test_dep_file_entries_are_dropped_by_an_lru_eviction(buck: &Buck) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".bucksettings.local.toml"),
+        "[hydration]\nenable_paging = true\npage_out_on_idle = false\n\
+         eviction_policy = \"on_memory_pressure_lru\"\n",
+    )?;
+    let args = [
+        "app:shared_dir_dep_file",
+        "--local-only",
+        "--no-remote-cache",
+    ];
+    buck.build(&args).await?;
+    buck.debug(&["hydration", "page-out"]).await?;
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(
+        dep_file_entries_in_memory(&status)?,
+        1,
+        "written, and not dropped by the page-out: {status}"
+    );
+
+    let evicted = buck.debug(&["hydration", "evict", "--lru"]).await?.stdout;
+    assert_eq!(dep_file_entries_evicted(&evicted)?, 1, "{evicted}");
+    let status = buck.debug(&["hydration", "status"]).await?.stdout;
+    assert_eq!(dep_file_entries_in_memory(&status)?, 0, "{status}");
+
+    buck.build(&[&args[..], &["-c", "test.unused_input_contents=unused1"]].concat())
+        .await?;
+    expect_only_dep_file_hit(buck).await?;
+    Ok(())
+}
+
 // An action listed in `BUCK2_INDUCED_CACHE_MISSES` must re-execute even when the local dep-file
 // cache could serve it as an identical action.
 #[buck_test(

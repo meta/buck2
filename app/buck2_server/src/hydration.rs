@@ -172,6 +172,7 @@ impl HydrationServerCommand {
                         &status,
                         page_out_in_progress(),
                         self.dep_files.entry_count(),
+                        self.dep_files.input_directories_in_memory(),
                         starlark_serialization_state_bytes,
                         starlark_deserialization_state_bytes,
                     )),
@@ -186,6 +187,7 @@ fn format_status_summary(
     status: &PagableStatus,
     page_out_in_progress: bool,
     dep_file_entries: u64,
+    dep_file_input_directories: u64,
     starlark_serialization_state_bytes: Option<usize>,
     starlark_deserialization_state_bytes: Option<usize>,
 ) -> String {
@@ -209,6 +211,9 @@ fn format_status_summary(
         if page_out_in_progress { "yes" } else { "no" }
     ));
     summary.push_str(&format!("dep-file entries in memory: {dep_file_entries}\n"));
+    summary.push_str(&format!(
+        "dep-file entries holding input directories: {dep_file_input_directories}\n"
+    ));
     if let Some(bytes) = starlark_serialization_state_bytes {
         summary.push_str(&format!(
             "starlark serialization state retained bytes: {bytes}\n"

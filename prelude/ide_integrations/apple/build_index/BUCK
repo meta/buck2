@@ -12,6 +12,8 @@ python_bootstrap_binary(
         "fbcode//glean/glass/test/regression:swift-objc-xlang-binary",
         "fbcode//glean/lang/swift/tests:tests",
         "fbcode//glean/lang/swift/tests:tests-rust-indexer",
+        "fbcode//glean/lang/swift/tests:tests-rust-indexer-swift-testing",
+        "fbcode//glean/lang/swift/tests:tests-rust-indexer-xctest",
     ],
     deps = [
         "prelude//apple/tools/index:merge_index_store_lib",

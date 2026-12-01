@@ -79,10 +79,7 @@ impl BlobNames {
     /// The value of the field that names the digest function in a request about digests of
     /// `function`. A digest of no function of the build is left to the server to tell.
     fn field(function: Option<DigestFunction>) -> i32 {
-        let function = function.map_or(digest_function::Value::Unknown, |function| {
-            function.to_grpc_unless_inferred()
-        });
-        function as i32
+        function.map_or(digest_function::Value::Unknown, DigestFunction::to_grpc) as i32
     }
 
     /// The value of the field that names the digest function in a request to `server` about
@@ -332,9 +329,10 @@ mod tests {
         let sizes: Vec<Vec<i64>> = groups.iter().map(|(_, group)| sizes(group)).collect();
         assert_eq!(sizes, [vec![1, 3], vec![2], vec![4]]);
         let named: Vec<i32> = groups.iter().map(|(function, _)| function.0).collect();
-        let unnamed = digest_function::Value::Unknown as i32;
+        let sha1 = digest_function::Value::Sha1 as i32;
         let blake3 = digest_function::Value::Blake3 as i32;
-        assert_eq!(named, [unnamed, blake3, unnamed]);
+        let unnamed = digest_function::Value::Unknown as i32;
+        assert_eq!(named, [sha1, blake3, unnamed]);
     }
 
     fn to_grpc(functions: &[DigestFunction]) -> Vec<i32> {

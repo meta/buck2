@@ -47,7 +47,8 @@ use crate::testing::digest_of;
 /// Blobs smaller than this go in a batch, and others in a stream.
 const BATCH: usize = 1024;
 
-const UNNAMED: i32 = digest_function::Value::Unknown as i32;
+const SHA1: i32 = digest_function::Value::Sha1 as i32;
+const SHA256: i32 = digest_function::Value::Sha256 as i32;
 const BLAKE3: i32 = digest_function::Value::Blake3 as i32;
 
 /// A client of `server` for a build that digests with `functions`.
@@ -281,15 +282,19 @@ async fn test_a_blake3_build_names_blake3_in_every_request() -> anyhow::Result<(
     Ok(())
 }
 
+/// The names of resources leave out SHA-256 and SHA-1, which requests name.
 #[tokio::test]
-async fn test_sha256_and_sha1_builds_name_no_function() -> anyhow::Result<()> {
-    for function in [DigestFunction::Sha256, DigestFunction::Sha1] {
+async fn test_sha256_and_sha1_builds_name_their_function_in_requests() -> anyhow::Result<()> {
+    for (function, named) in [
+        (DigestFunction::Sha256, SHA256),
+        (DigestFunction::Sha1, SHA1),
+    ] {
         let server = FakeServer::new(&[DigestFunction::Sha256, DigestFunction::Sha1]);
         let client = connect(&server, [function]).await?;
         let blobs = make_every_call(&server, &client, function).await?;
 
         for (call, functions) in functions_named(&server) {
-            assert!(functions.iter().all(|f| *f == UNNAMED), "{call}");
+            assert!(functions.iter().all(|f| *f == named), "{call}");
         }
 
         let blob = format!(
@@ -368,13 +373,12 @@ async fn check_two_functions(
 async fn test_blobs_of_two_functions_go_in_separate_requests() -> anyhow::Result<()> {
     check_two_functions(
         [DigestFunction::Blake3, DigestFunction::Sha1],
-        [(UNNAMED, 40), (BLAKE3, 64)],
+        [(SHA1, 40), (BLAKE3, 64)],
     )
     .await?;
-    // A server tells both of these by the length of a hash, and tells once for a request.
     check_two_functions(
         [DigestFunction::Sha256, DigestFunction::Sha1],
-        [(UNNAMED, 40), (UNNAMED, 64)],
+        [(SHA256, 64), (SHA1, 40)],
     )
     .await
 }

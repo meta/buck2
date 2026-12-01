@@ -72,18 +72,9 @@ impl DigestFunction {
         }
     }
 
-    /// The value that names the function in a request. A server tells SHA-1 and SHA-256 by
-    /// the length of a hash, and they are left unnamed. A BLAKE3 hash is as long as a SHA-256
-    /// one, so the server has to be told.
-    pub(crate) fn to_grpc_unless_inferred(self) -> digest_function::Value {
-        match self {
-            DigestFunction::Sha1 | DigestFunction::Sha256 => digest_function::Value::Unknown,
-            DigestFunction::Blake3 => digest_function::Value::Blake3,
-        }
-    }
-
-    /// The segment that names the function in a `ByteStream` resource name, for a function
-    /// that a server does not tell by the length of a hash.
+    /// The segment that names the function in a `ByteStream` resource name. The names of
+    /// resources leave out SHA-1 and SHA-256, which a server tells by the length of a hash. A
+    /// BLAKE3 hash is as long as a SHA-256 one.
     fn resource_segment(self) -> Option<&'static str> {
         match self {
             DigestFunction::Sha1 | DigestFunction::Sha256 => None,
@@ -265,17 +256,6 @@ mod tests {
             size_in_bytes: 3,
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn test_only_a_function_that_a_server_cannot_infer_is_named() {
-        let unnamed = digest_function::Value::Unknown;
-        assert_eq!(DigestFunction::Sha1.to_grpc_unless_inferred(), unnamed);
-        assert_eq!(DigestFunction::Sha256.to_grpc_unless_inferred(), unnamed);
-        assert_eq!(
-            DigestFunction::Blake3.to_grpc_unless_inferred(),
-            digest_function::Value::Blake3
-        );
     }
 
     #[test]

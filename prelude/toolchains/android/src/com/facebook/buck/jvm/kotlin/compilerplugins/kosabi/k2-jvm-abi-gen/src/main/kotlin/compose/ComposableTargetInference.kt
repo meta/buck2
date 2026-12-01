@@ -291,7 +291,7 @@ internal class ComposableTargetInference(
 
   private fun decide(function: FirFunction) {
     if (function is FirAnonymousFunction || function.symbol.isLocalCallable()) return
-    val key = function.psiKey() ?: return
+    val key = function.psiKey()
     val name = function.displayName()
     val scheme = inferredSchemes[function.symbol]
     if (scheme == null || (scheme.parameters.isEmpty() && scheme.target !is Token)) {
@@ -334,6 +334,16 @@ internal class ComposableTargetInference(
                 } else ComposableTargetAnnotation.OpenTarget(target.index)
           }
         }
+    if (key == null) {
+      // An annotation was computed but no source element can carry it: the IR stage keys
+      // annotations by PSI, so without an entry this declaration would vanish silently.
+      recordNotComputed(
+          function,
+          name,
+          "computed applier has no source element to attach to",
+      )
+      return
+    }
     annotations[key] = annotation
     annotationOwners[key] = name
   }

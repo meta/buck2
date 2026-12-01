@@ -53,9 +53,12 @@ use crate::flavors::SharedPosition;
 use crate::storage::data::DataKey;
 use crate::storage::data::PagableData;
 use crate::storage::handle::PagableStorageHandle;
+use crate::storage::support::SerializerForPaging;
+use crate::storage::traits::ArcSerCache;
 use crate::storage::traits::CommitFrontier;
 use crate::storage::traits::DeserializedArcCache;
 use crate::storage::traits::PagableStorage;
+use crate::storage::traits::PageOutRoot;
 use crate::storage::traits::WriteTicket;
 use crate::traits::PagableCursor;
 use crate::traits::PagableDeserializer;
@@ -328,4 +331,24 @@ impl PagableStorage for EmptyPagableStorage {
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
         Ok((data.compute_key(), WriteTicket::DURABLE))
     }
+}
+
+/// Writes `roots` to `storage` as a page-out does, each row committed at once. Returns how many
+/// there were.
+pub fn page_out_roots(
+    storage: &Arc<dyn PagableStorage>,
+    roots: Vec<Box<dyn PageOutRoot>>,
+) -> usize {
+    let count = roots.len();
+    for root in roots {
+        let mut serializer = SerializerForPaging::new(storage.storage_context());
+        root.serialize(&mut serializer)
+            .expect("the root should serialize");
+        let (data, arcs) = serializer.finish();
+        let key = storage
+            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
+        root.committed(key);
+    }
+    count
 }

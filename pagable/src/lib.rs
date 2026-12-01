@@ -45,6 +45,7 @@ pub mod flavors;
 mod hashers;
 mod impls;
 mod pagable_arc;
+pub mod pagable_slot;
 mod partial_pagable_arc;
 #[cfg(feature = "tokio")]
 pub mod prepare;

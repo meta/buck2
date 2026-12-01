@@ -148,10 +148,10 @@ impl QueryTarget for ConfiguredTargetNode {
         ))
     }
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         mut func: F,
-    ) -> Result<(), E> {
+    ) -> buck2_error::Result<()> {
         for input in self.body()?.inputs() {
             func(input)?;
         }

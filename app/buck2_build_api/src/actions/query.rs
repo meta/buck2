@@ -476,10 +476,10 @@ impl QueryTarget for ActionQueryNode {
         })
     }
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         mut _func: F,
-    ) -> Result<(), E> {
+    ) -> buck2_error::Result<()> {
         // TODO(cjhopman): In addition to implementing this, we should be able to return an buck2_error::Error here rather than panicking.
         unimplemented!("inputs not yet implemented in aquery")
     }

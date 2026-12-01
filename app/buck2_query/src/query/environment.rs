@@ -106,10 +106,10 @@ pub trait QueryTarget: LabeledNode + Dupe + Send + Sync + 'static {
     }
 
     /// Returns the input files for this node.
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         func: F,
-    ) -> Result<(), E>;
+    ) -> buck2_error::Result<()>;
 
     fn rule_type(&self) -> Cow<'_, str>;
 

@@ -55,10 +55,10 @@ impl LabeledNode for Target {
 impl QueryTarget for Target {
     type Attr<'a> = TargetAttr;
 
-    fn inputs_for_each<E: From<buck2_error::Error>, F: FnMut(CellPath) -> Result<(), E>>(
+    fn inputs_for_each<F: FnMut(CellPath) -> buck2_error::Result<()>>(
         &self,
         _func: F,
-    ) -> Result<(), E> {
+    ) -> buck2_error::Result<()> {
         unimplemented!()
     }
 

@@ -8,4 +8,4 @@ Error evaluating expression:
 
 Caused by:
     package `root//missing_targets_file:` does not exist
-        missing `TARGETS.fixture` file (also missing alternatives `TARGETS.fixture.v2`)
+        missing `TARGETS.fixture` file

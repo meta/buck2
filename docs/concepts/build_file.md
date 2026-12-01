@@ -77,8 +77,10 @@ identifiers: letters, digits and underscores, not starting with a digit.
 
 ### Build file naming configuration
 
-- You can change the name that Buck2 uses for the build file in the `buildfile`
-  section of [buckconfig](glossary.md#buckconfig).
+- A cell's build files can have any of the names listed in `buildfile.name` in
+  the cell's [buckconfig](glossary.md#buckconfig), separated by commas. When a
+  directory has files with several of the names, Buck2 reads the one listed
+  first. Without the setting, the names are `BUCK.v2` and `BUCK`.
 
 ## Cross-referencing (source files & packages)
 

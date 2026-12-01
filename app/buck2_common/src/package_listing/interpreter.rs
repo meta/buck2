@@ -207,7 +207,7 @@ impl std::fmt::Display for GatherPackageListingError {
             path `fbsource//foo/target/x` is a file, not a directory
 
          package `fbsource//foo/target/x/y/lmnop:` does not exist
-             missing `TARGETS` file (also missing alternatives `TARGETS.v2`, `BUCK`, `BUCK.v2`)
+             missing `TARGETS` file (also missing alternatives `BUCK`)
 
          error loading package `fbsource//foo/target/x/y/lmnop:`
               ... # just display the buck2_error for now
@@ -598,10 +598,7 @@ mod tests {
                 "name_v2 = TARGETS.v2,BUCK.v2",
                 "missing `TARGETS.v2` file (also missing alternatives `BUCK.v2`)",
             ),
-            (
-                "name = BUCK.v2",
-                "missing `BUCK.v2.v2` file (also missing alternatives `BUCK.v2`)",
-            ),
+            ("name = BUCK.v2", "missing `BUCK.v2` file"),
         ] {
             let msg = no_build_file_message(candidates_from_config(section));
             assert!(msg.contains(expected), "config `{section}`: {msg}");

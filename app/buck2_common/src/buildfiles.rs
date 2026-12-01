@@ -29,42 +29,30 @@ use crate::legacy_configs::view::LegacyBuckConfigView;
 
 const DEFAULT_BUILDFILES: &[&str] = &["BUCK.v2", "BUCK"];
 
-/// Deal with the `buildfile.name` key (and `name_v2`)
+/// The names a build file of the cell may have, most preferred first: `buildfile.name_v2` if it
+/// is set, else `buildfile.name`, else the default.
 pub fn parse_buildfile_name(
     mut config: impl LegacyBuckConfigView,
 ) -> buck2_error::Result<Vec<FileNameBuf>> {
-    // For buck2, we support a slightly different mechanism for setting the buildfile to
-    // assist with easier migration from v1 to v2.
-    // First, we check the key `buildfile.name_v2`, if this is provided, we use it.
-    // Second, if that wasn't provided, we will use `buildfile.name` like buck1 does,
-    // but for every entry `FOO` we will insert a preceding `FOO.v2`.
-    // If neither of those is provided, we will use the default of `["BUCK.v2", "BUCK"]`.
-    // This scheme provides a natural progression to buckv2, with the ability to use separate
-    // buildfiles for the two where necessary.
-    let mut base = if let Some(buildfiles_value) =
-        config.parse_list::<String>(BuckconfigKeyRef {
+    let configured = match config.parse_list::<String>(BuckconfigKeyRef {
+        section: "buildfile",
+        property: "name_v2",
+    })? {
+        Some(names) => Some(names),
+        None => config.parse_list::<String>(BuckconfigKeyRef {
             section: "buildfile",
-            property: "name_v2",
-        })? {
-        buildfiles_value
+            property: "name",
+        })?,
+    };
+    let mut base = match configured {
+        Some(names) => names
             .into_iter()
             .map(FileNameBuf::try_from)
-            .collect::<Result<Vec<_>, _>>()?
-    } else if let Some(buildfiles_value) = config.parse_list::<String>(BuckconfigKeyRef {
-        section: "buildfile",
-        property: "name",
-    })? {
-        let mut buildfiles = Vec::new();
-        for buildfile in buildfiles_value {
-            buildfiles.push(FileNameBuf::try_from(format!("{buildfile}.v2"))?);
-            buildfiles.push(FileNameBuf::try_from(buildfile)?);
-        }
-        buildfiles
-    } else {
-        DEFAULT_BUILDFILES
+            .collect::<Result<Vec<_>, _>>()?,
+        None => DEFAULT_BUILDFILES
             .iter()
             .map(|&n| FileNameBuf::try_from(n.to_owned()).unwrap())
-            .collect::<Vec<_>>()
+            .collect(),
     };
 
     if let Some(buildfile) = config.parse::<String>(BuckconfigKeyRef {
@@ -165,7 +153,7 @@ mod tests {
                             [cells]
                                 other = .
                             [buildfile]
-                                name = TARGETS
+                                name = TARGETS,BUCK
                                 extra_for_test = TARGETS.test
                         "#
                 ),
@@ -201,7 +189,7 @@ mod tests {
             .parse_single_cell_with_file_ops(CellName::testing_new("other"), &mut file_ops)
             .await?;
         assert_eq!(
-            vec!["TARGETS.v2", "TARGETS", "TARGETS.test"],
+            vec!["TARGETS", "BUCK", "TARGETS.test"],
             parse_buildfile_name(&config)?
                 .iter()
                 .map(|f| f.as_str())

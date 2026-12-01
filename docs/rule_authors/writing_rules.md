@@ -299,11 +299,7 @@ runs a specific binary that returns a `RunInfo`.
 ## Testing Rules
 
 A common way to test is to use `genrule` to cause the produced binary to run and
-assert some properties from it. <FbInternalOnly>If your rule is in Buck1 and
-Buck2, use a `TARGETS` file so you can test with both. If your tests are
-incompatible with Buck1 (such as if it is a new rule), use `TARGETS.v2`, which
-will only be seen by Buck2 and won't cause errors with
-Buck1.</FbInternalOnly>
+assert some properties from it.
 
 ## New rules
 

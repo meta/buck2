@@ -381,11 +381,21 @@ impl TransactionData {
                 }
                 .into();
 
+                let failed_deferred_reads = self.dice.failed_deferred_reads();
                 let value = key_dyn.compute(&mut ctx, cancellations).await;
                 let recorded_deps = ctx.0.finalize();
                 // A dependency that failed to produce a value is not recorded as a dep, so
                 // `deps_validity` cannot reflect its failure.
-                let validity = if compute.dependency_failed.into_inner() {
+                //
+                // Neither can it reflect a field of a dependency's value that failed to read from
+                // storage. Nothing ties such a read to the key that made it, and the error the
+                // read returned may have been replaced before the key returned, so a failure is
+                // not reused if any read failed while the key was computing. That can include a
+                // failure that had nothing to do with the read: the next transaction computes
+                // it again, to the same result.
+                let read_failed = value.is_failure()
+                    && self.dice.failed_deferred_reads() != failed_deferred_reads;
+                let validity = if compute.dependency_failed.into_inner() || read_failed {
                     DiceValidity::Transient
                 } else {
                     recorded_deps.deps_validity

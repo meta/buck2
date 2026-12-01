@@ -33,6 +33,7 @@ use dashmap::DashMap;
 use dice_error::storage::PagableStorageBackendParseError;
 use dupe::Dupe;
 use pagable::DataKey;
+use pagable::DeferredReadFailures;
 use pagable::StorageContext;
 use pagable::arc_erase::ArcEraseDyn;
 use pagable::storage::data::PagableData;
@@ -377,6 +378,9 @@ pub struct DiceStorage {
     page_out_policy: PageOutPolicy,
     /// When the values a page-out writes leave memory; see [`EvictionPolicy`].
     eviction_policy: EvictionPolicy,
+    /// Where `storage` counts the reads of deferred fields that fail.
+    #[allocative(skip)]
+    deferred_read_failures: Arc<DeferredReadFailures>,
 }
 
 /// What the core state is given about paging: where to record what paging moves, and which
@@ -391,6 +395,9 @@ impl DiceStorage {
     /// Construct a `DiceStorage` from any [`PagableStorage`] backend.
     pub fn new(storage: Arc<dyn PagableStorage>) -> Self {
         let io_metrics = Arc::new(StorageIoMetrics::default());
+        let deferred_read_failures = storage
+            .storage_context()
+            .get_or_init(DeferredReadFailures::default);
         Self {
             storage: Arc::new(MeteredPagableStorage::new(storage, io_metrics.dupe())),
             page_in_metrics: Arc::new(PageInMetrics::default()),
@@ -400,6 +407,7 @@ impl DiceStorage {
             cached_db_size_bytes: Arc::new(ArcSwap::new(Arc::new(Ok(0)))),
             page_out_policy: PageOutPolicy::default(),
             eviction_policy: EvictionPolicy::default(),
+            deferred_read_failures,
         }
     }
 
@@ -438,6 +446,11 @@ impl DiceStorage {
     /// Storage-scoped configuration and state for pagable value implementations.
     pub fn storage_context(&self) -> &StorageContext {
         self.storage.storage_context()
+    }
+
+    /// How many reads of deferred fields have failed since the storage was created.
+    pub(crate) fn failed_deferred_reads(&self) -> u64 {
+        self.deferred_read_failures.failed_reads()
     }
 
     pub(crate) fn storage_handle(&self) -> PagableStorageHandle {

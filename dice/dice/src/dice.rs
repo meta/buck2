@@ -347,6 +347,13 @@ impl Dice {
             .and_then(|storage| storage.on_disk_size_bytes())
     }
 
+    /// How many reads of the fields that paged-in values keep in storage have failed so far.
+    pub(crate) fn failed_deferred_reads(&self) -> u64 {
+        self.pagable_storage
+            .as_ref()
+            .map_or(0, DiceStorage::failed_deferred_reads)
+    }
+
     /// Storage-owned context used by serializer-specific paging telemetry.
     #[doc(hidden)]
     pub fn pagable_storage_context(&self) -> Option<&StorageContext> {

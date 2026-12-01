@@ -35,6 +35,7 @@ use crate::hashers::TypeIdHasher;
 use crate::storage::data::DataKey;
 use crate::storage::data::PagableData;
 use crate::storage::support::SerializerForPaging;
+use crate::traits::PagableSerializer;
 use crate::traits::StorageContext;
 
 /// Shards for the binding map. It changes mostly in bulk, at page-out and at
@@ -181,6 +182,18 @@ impl ArcSerCache {
         })
         .collect()
     }
+}
+
+/// A value that is not one of the values a page-out exists to write, for the page-out to write
+/// as a row of its own. It goes through the page-out's [`ArcSerCache`], so what it shares with
+/// the other values through `Arc`s is written once.
+pub trait PageOutRoot: Send {
+    /// Writes the value.
+    fn serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()>;
+
+    /// The row `key` holds the value and has committed. Not called when the page-out is
+    /// cancelled, or fails, before the row commits.
+    fn committed(self: Box<Self>, key: DataKey);
 }
 
 /// One worker's view of a shared [`ArcSerCache`].

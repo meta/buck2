@@ -388,7 +388,7 @@ async fn run_paging(
                 "Injected page-out failure (BUCK2_TEST_FAIL_PAGE_OUT)"
             ));
         }
-        dice.page_out_cancellable(cancelled)
+        dice.page_out_cancellable(cancelled, Vec::new())
             .await
             .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))?;
     }

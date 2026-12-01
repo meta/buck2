@@ -19,6 +19,7 @@ use dice_core::Version;
 use dupe::Dupe;
 use pagable::StorageContext;
 use pagable::storage::handle::PagableStorageHandle;
+use pagable::storage::traits::PageOutRoot;
 use parking_lot::RwLock;
 
 use crate::DiceTransactionUpdater;
@@ -491,7 +492,7 @@ impl Dice {
     /// No-op if `DiceStorage` was not configured on the builder.
     pub async fn page_out(self: &StdArc<Self>) -> anyhow::Result<()> {
         // Never cancelled.
-        self.page_out_cancellable(|| false).await
+        self.page_out_cancellable(|| false, Vec::new()).await
     }
 
     /// Like [`Dice::page_out`], but stops promptly once `cancelled` returns true
@@ -502,9 +503,16 @@ impl Dice {
     /// Returns no count. Evictions are applied asynchronously on the state
     /// thread and are not all done when this returns, so read
     /// [`Dice::paged_out_node_total`] once the queue has drained instead.
+    ///
+    /// `roots` are values that are not the graph's, for this page-out to write with it: each
+    /// as a row of its own, sharing with the graph's values the rows of what they hold in
+    /// common. A root is told its row's key once the row has committed. One that is not
+    /// written, because the page-out was cancelled or failed first or because there is no
+    /// storage, is dropped untold.
     pub async fn page_out_cancellable(
         self: &StdArc<Self>,
         cancelled: PageOutCancel,
+        roots: Vec<Box<dyn PageOutRoot>>,
     ) -> anyhow::Result<()> {
         if !self.no_computation_running().await {
             // A command can race in and start computing even after the caller
@@ -525,7 +533,7 @@ impl Dice {
         };
         let keys = self.state_handle.keys_to_page_out().await;
         storage
-            .page_out(keys, &self.key_index, &self.state_handle, cancelled)
+            .page_out(keys, &self.key_index, &self.state_handle, cancelled, roots)
             .await
     }
 

@@ -45,6 +45,7 @@ use pagable::storage::in_memory::InMemoryPagableStorage;
 use pagable::storage::traits::CommitFrontier;
 use pagable::storage::traits::DeserializedArcCache;
 use pagable::storage::traits::PagableStorage;
+use pagable::storage::traits::PageOutRoot;
 use pagable::storage::traits::WriteTicket;
 use pagable::traits::StorageContext;
 use pagable::traits::StorageState;
@@ -3316,7 +3317,7 @@ async fn cancelled_page_out_binds_arcs_of_committed_rows() -> anyhow::Result<()>
         ctx.compute(&ArcValueKey(7)).await?;
         drop(ctx);
 
-        dice.page_out_cancellable(cancel_once_both_rows_are_stored)
+        dice.page_out_cancellable(cancel_once_both_rows_are_stored, Vec::new())
             .await?;
 
         let arc = sink
@@ -3383,7 +3384,7 @@ async fn cancelled_page_out_retains_durable_root_backing() -> anyhow::Result<()>
     drop(tx);
     dice.wait_for_idle().await;
 
-    dice.page_out_cancellable(cancel_once_both_rows_are_stored)
+    dice.page_out_cancellable(cancel_once_both_rows_are_stored, Vec::new())
         .await?;
     let keys = storage.stored.lock().expect("stored keys lock").clone();
     assert_eq!(keys.len(), 2, "one arc row and one root row were written");
@@ -3436,7 +3437,7 @@ async fn cancelled_page_out_does_not_back_unwritten_root() -> anyhow::Result<()>
     assert_eq!(**tx.compute(&RoundtripArcKey(7)).await?, vec![7; 32]);
     drop(tx);
     dice.wait_for_idle().await;
-    dice.page_out_cancellable(cancel_once_both_rows_are_stored)
+    dice.page_out_cancellable(cancel_once_both_rows_are_stored, Vec::new())
         .await?;
     let counts = dice.pagable_node_counts().await;
     assert_eq!(
@@ -3576,7 +3577,10 @@ async fn cancelled_page_out_waits_for_blocking_bind_workers() -> anyhow::Result<
     dice.wait_for_idle().await;
     let mut task = tokio::spawn({
         let dice = dice.clone();
-        async move { dice.page_out_cancellable(staged_page_out_cancelled).await }
+        async move {
+            dice.page_out_cancellable(staged_page_out_cancelled, Vec::new())
+                .await
+        }
     });
     timeout(Duration::from_secs(10), store_gate.started.notified())
         .await
@@ -3637,7 +3641,10 @@ async fn cancelled_page_out_does_not_back_stale_root() -> anyhow::Result<()> {
     let _installed = InstalledPageOutSerializationGate::install(gate.clone());
     let task = tokio::spawn({
         let dice = dice.clone();
-        async move { dice.page_out_cancellable(staged_page_out_cancelled).await }
+        async move {
+            dice.page_out_cancellable(staged_page_out_cancelled, Vec::new())
+                .await
+        }
     });
     gate.wait_until_started().await;
     let mut updater = dice.updater(root);
@@ -3876,5 +3883,87 @@ async fn eviction_sweep_cutoff_excludes_later_revision_on_original_key() -> anyh
         2001,
         "subsequent demands must hydrate or reuse, not recompute again"
     );
+    Ok(())
+}
+
+/// A value that is not the graph's, for a page-out to write: the bytes, and where the key of
+/// their row goes once it has committed.
+struct BytesRoot {
+    bytes: Arc<Vec<u8>>,
+    key: Arc<Mutex<Option<DataKey>>>,
+}
+
+impl PageOutRoot for BytesRoot {
+    fn serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        self.bytes.pagable_serialize(serializer)
+    }
+
+    fn committed(self: Box<Self>, key: DataKey) {
+        *self.key.lock().expect("key lock") = Some(key);
+    }
+}
+
+fn bytes_root(bytes: &[u8]) -> (Box<dyn PageOutRoot>, Arc<Mutex<Option<DataKey>>>) {
+    let key = Arc::new(Mutex::new(None));
+    let root = BytesRoot {
+        bytes: Arc::new(bytes.to_vec()),
+        key: key.dupe(),
+    };
+    (Box::new(root), key)
+}
+
+#[tokio::test]
+async fn page_out_writes_its_roots_and_tells_them_their_keys() -> anyhow::Result<()> {
+    let counter = ComputeCounter::new();
+    let tmp = tempdir()?;
+    let storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Sqlite)?;
+    let (dice, root) = make_dice(storage).await;
+    let handle = dice.pagable_storage_handle().expect("storage is set");
+
+    // With nothing of the graph to write.
+    let (alone, alone_key) = bytes_root(b"alone");
+    dice.page_out_cancellable(|| false, vec![alone]).await?;
+    let key = alone_key
+        .lock()
+        .expect("key lock")
+        .expect("the row committed");
+    let read: Arc<Vec<u8>> = handle.deserialize_pagable_data(&key).await?;
+    assert_eq!(*read, b"alone");
+
+    // And with a value of the graph, which is paged out as it would be without the root.
+    let tx = dice
+        .updater_with_data(root, user_data_with_counter(&counter))
+        .commit()
+        .await;
+    assert_eq!(*tx.compute(&PagableKey(7)).await?, 700);
+    drop(tx);
+    dice.wait_for_idle().await;
+    let (with_graph, with_graph_key) = bytes_root(b"with the graph");
+    dice.page_out_cancellable(|| false, vec![with_graph])
+        .await?;
+    let key = with_graph_key
+        .lock()
+        .expect("key lock")
+        .expect("the row committed");
+    let read: Arc<Vec<u8>> = handle.deserialize_pagable_data(&key).await?;
+    assert_eq!(*read, b"with the graph");
+    let tx = dice
+        .updater_with_data(root, user_data_with_counter(&counter))
+        .commit()
+        .await;
+    assert_eq!(*tx.compute(&PagableKey(7)).await?, 700);
+    assert_eq!(counter.count(), 1, "read back, not recomputed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_page_out_drops_its_roots_untold() -> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Sqlite)?;
+    let (dice, _root) = make_dice(storage).await;
+
+    let (root, key) = bytes_root(b"never written");
+    dice.page_out_cancellable(|| true, vec![root]).await?;
+    assert_eq!(*key.lock().expect("key lock"), None);
     Ok(())
 }

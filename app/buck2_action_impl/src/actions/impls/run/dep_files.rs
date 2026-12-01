@@ -112,6 +112,8 @@ use pagable::PagableDeserialize;
 use pagable::PagableDeserializer;
 use pagable::PagableSerialize;
 use pagable::PagableSerializer;
+use pagable::storage::handle::PagableStorageHandle;
+use pagable::storage::traits::PageOutRoot;
 use parking_lot::MappedMutexGuard;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -341,6 +343,11 @@ impl DepFileCache for ShardedDepFiles {
 
     fn entry_count(&self) -> u64 {
         ShardedDepFiles::entry_count(self)
+    }
+
+    fn entries_to_page_out(&self, _storage: &PagableStorageHandle) -> Vec<Box<dyn PageOutRoot>> {
+        // No entry can be read back from a row yet.
+        Vec::new()
     }
 }
 
@@ -2943,7 +2950,6 @@ mod tests {
     use buck2_execute::directory::extract_artifact_value;
     use buck2_execute::directory::insert_entry;
     use buck2_execute::directory::insert_file;
-    use pagable::storage::handle::PagableStorageHandle;
     use pagable::storage::in_memory::InMemoryPagableStorage;
     use pagable::storage::support::SerializerForPaging;
     use pagable::storage::traits::ArcSerCache;

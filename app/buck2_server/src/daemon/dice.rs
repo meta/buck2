@@ -311,6 +311,8 @@ mod tests {
     use dice_futures::cancellation::CancellationContext;
     use pagable::Pagable;
     use pagable::pagable_typetag;
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::traits::PageOutRoot;
 
     use super::*;
 
@@ -621,11 +623,14 @@ mod tests {
         Ok(())
     }
 
-    /// A dep-file cache that counts its evictions.
+    /// A dep-file cache that counts its evictions, and how often a page-out asked it for the
+    /// entries to write.
     #[derive(Allocative, Default)]
     struct CountingDepFiles {
         #[allocative(skip)]
         evictions: AtomicUsize,
+        #[allocative(skip)]
+        page_outs: AtomicUsize,
     }
 
     impl DepFileCache for CountingDepFiles {
@@ -644,6 +649,14 @@ mod tests {
 
         fn entry_count(&self) -> u64 {
             0
+        }
+
+        fn entries_to_page_out(
+            &self,
+            _storage: &PagableStorageHandle,
+        ) -> Vec<Box<dyn PageOutRoot>> {
+            self.page_outs.fetch_add(1, Ordering::Relaxed);
+            Vec::new()
         }
     }
 
@@ -753,6 +766,14 @@ mod tests {
             crate::paging::page_out_measured(dice, gate, || false, &EventDispatcher::null()).await;
         paged_out?;
         assert_eq!(evictions(), [2, 2]);
+        let page_outs = tenants
+            .iter()
+            .map(|(_, _, cache, _)| cache.page_outs.load(Ordering::Relaxed));
+        assert_eq!(
+            page_outs.collect::<Vec<_>>(),
+            [1, 1],
+            "the page-out writes the entries of every tenant"
+        );
         Ok(())
     }
 

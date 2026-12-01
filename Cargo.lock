@@ -2568,6 +2568,7 @@ dependencies = [
  "futures 0.3.34",
  "hex",
  "notify",
+ "pagable",
  "regex",
  "serde",
  "tempfile",

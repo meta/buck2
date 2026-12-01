@@ -64,6 +64,8 @@ use dice::PageOutCancel;
 use dice::ReclaimOptions;
 use dice::StorageIoSnapshot;
 use dupe::Dupe;
+use pagable::storage::handle::PagableStorageHandle;
+use pagable::storage::traits::PageOutRoot;
 use parking_lot::Mutex;
 use starlark::pagable::starlark_partial_deser_stats;
 use starlark::pagable::starlark_serialization_state_retained_bytes;
@@ -388,7 +390,14 @@ async fn run_paging(
                 "Injected page-out failure (BUCK2_TEST_FAIL_PAGE_OUT)"
             ));
         }
-        dice.page_out_cancellable(cancelled, Vec::new())
+        // With the graph's values go the dep-file entries: those of every tenant on the engine,
+        // as the values are. Most of what an entry holds is shared with the graph's values, and
+        // is written once.
+        let dep_file_entries = match dice.pagable_storage_handle() {
+            Some(storage) => gate.dep_file_entries_to_page_out(&storage),
+            None => Vec::new(),
+        };
+        dice.page_out_cancellable(cancelled, dep_file_entries)
             .await
             .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))?;
     }
@@ -876,18 +885,30 @@ impl EvictionGate {
         state.dep_files.push(Arc::downgrade(dep_files));
     }
 
+    /// The dep-file caches of the tenants on the engine that are still alive.
+    fn dep_files(&self) -> Vec<Arc<dyn DepFileCache>> {
+        let state = self.state.lock();
+        state.dep_files.iter().filter_map(Weak::upgrade).collect()
+    }
+
     /// Evicts from every tenant's dep-file cache what it can get back from disk (see
     /// [`DepFileCache::evict`]). Returns how many entries that touched.
     fn evict_dep_files(&self) -> u64 {
         // Not under the lock, which a starting command takes: an eviction goes over a whole cache.
-        let caches: Vec<_> = self
-            .state
-            .lock()
-            .dep_files
+        self.dep_files().iter().map(|cache| cache.evict()).sum()
+    }
+
+    /// What every tenant's dep-file cache has for a page-out to `storage` to write (see
+    /// [`DepFileCache::entries_to_page_out`]).
+    fn dep_file_entries_to_page_out(
+        &self,
+        storage: &PagableStorageHandle,
+    ) -> Vec<Box<dyn PageOutRoot>> {
+        let caches = self.dep_files();
+        let roots = caches
             .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
-        caches.iter().map(|cache| cache.evict()).sum()
+            .flat_map(|cache| cache.entries_to_page_out(storage));
+        roots.collect()
     }
 }
 

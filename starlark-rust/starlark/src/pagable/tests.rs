@@ -2774,6 +2774,7 @@ fn test_type_compiled_impl_with_is_any_of_round_trip() -> crate::Result<()> {
 /// The derive on an uninhabited enum: deserializing one is an error, so this must compile
 /// even though no value can be built.
 #[derive(Debug, StarlarkPagable)]
+#[allow(clippy::empty_enums)]
 enum Uninhabited {}
 
 #[test]

@@ -53,6 +53,7 @@ impl PartialResultDispatcher<buck2_cli_proto::StdoutBytes> {
 }
 
 /// An uninhabited type for methods that do not produce partial results.
+#[allow(clippy::empty_enums)]
 pub enum NoPartialResult {}
 
 impl From<NoPartialResult> for partial_result::PartialResult {

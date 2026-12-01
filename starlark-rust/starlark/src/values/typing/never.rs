@@ -111,6 +111,7 @@ impl<'fv> AllocFrozenRepresentation<'fv> for TypingNever {
 }
 
 /// Never type, can be used as native function return type.
+#[allow(clippy::empty_enums)]
 pub enum StarlarkNever {}
 
 impl<'v> AllocValue<'v> for StarlarkNever {

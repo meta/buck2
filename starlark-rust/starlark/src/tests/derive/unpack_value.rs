@@ -40,6 +40,7 @@ use crate::values::typing::StarlarkIter;
 use crate::values::typing::StarlarkNever;
 
 #[derive(UnpackValue, Eq, PartialEq, Debug)]
+#[allow(clippy::empty_enums)]
 enum EmptyEnum {}
 
 #[derive(UnpackValue, Debug)]

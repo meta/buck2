@@ -220,6 +220,7 @@ pub fn predicate_ty<P: StarlarkPredicate>() -> Ty {
 
 /// Stands for the representation in the type of a [`Membership`] that a vtable holds: the
 /// vtable is of one representation, and its type does not say which.
+#[allow(clippy::empty_enums)]
 pub(crate) enum AnyRepresentation {}
 
 /// A membership of a type in a predicate type, for one representation `R` of the type: the

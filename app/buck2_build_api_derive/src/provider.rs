@@ -457,6 +457,19 @@ impl ProviderCodegen {
         let field_names = self.field_names()?;
         let self_values = self.field_values(syn::parse_quote_spanned! { self.span=> this })?;
         let other_values = self.field_values(syn::parse_quote_spanned! { self.span=> other })?;
+        let equals_body = match (self_values.split_last(), other_values.split_last()) {
+            (Some((self_last, self_init)), Some((other_last, other_init))) => {
+                quote::quote_spanned! { self.span=>
+                    #(
+                        if !#self_init.equals(#other_init)? {
+                            return Ok(false);
+                        }
+                    )*
+                    #self_last.equals(#other_last)
+                }
+            }
+            _ => quote::quote_spanned! { self.span=> Ok(true) },
+        };
         let (starlark_value_attr, attrs): (syn::Attribute, Vec<syn::ImplItemFn>) = match &self
             .args
             .methods_func
@@ -521,12 +534,7 @@ impl ProviderCodegen {
                 #(#attrs)*
                 #(#memberships)*
                 fn equals(this: &Self, other: &Self) -> starlark::Result<bool> {
-                    #(
-                        if !#self_values.equals(#other_values)? {
-                            return Ok(false);
-                        }
-                    )*
-                    Ok(true)
+                    #equals_body
                 }
                 fn get_type_starlark_repr() -> starlark::typing::Ty {
                     BUILTIN_PROVIDER_TY.instance()

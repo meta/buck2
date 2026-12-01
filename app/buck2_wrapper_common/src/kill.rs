@@ -38,19 +38,18 @@ pub fn process_exists(pid: Pid) -> buck2_error::Result<bool> {
 /// memory for seconds, and its file table with its locks last, during which `process_exists`
 /// still counts it. A caller that needs the process's locks waits for them separately.
 pub fn leader_exited(pid: Pid) -> buck2_error::Result<bool> {
-    if !process_exists(pid)? {
-        return Ok(true);
-    }
+    let gone = !process_exists(pid)?;
     #[cfg(target_os = "linux")]
     {
-        Ok(matches!(
-            get_sysinfo_status(pid),
-            Some(sysinfo::ProcessStatus::Zombie)
-        ))
+        Ok(gone
+            || matches!(
+                get_sysinfo_status(pid),
+                Some(sysinfo::ProcessStatus::Zombie)
+            ))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(false)
+        Ok(gone)
     }
 }
 

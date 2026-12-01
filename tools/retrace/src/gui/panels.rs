@@ -750,34 +750,36 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                             );
                             let p = ui.painter_at(brect);
                             let mut x = brect.left();
-                            for i in 0..crate::upload::SUB_N {
-                                if r.subs[i].n_measured == 0 {
+                            for (s, &[cr, cg, cb]) in r.subs.iter().zip(&crate::upload::SUB_COLOR) {
+                                if s.n_measured == 0 {
                                     continue;
                                 }
-                                let w = brect.width()
-                                    * (r.subs[i].sum_us.max(0) as f64 / total as f64) as f32;
+                                let w =
+                                    brect.width() * (s.sum_us.max(0) as f64 / total as f64) as f32;
                                 let seg = egui::Rect::from_min_size(
                                     egui::pos2(x, brect.top()),
                                     egui::vec2(w, brect.height()),
                                 );
-                                let [cr, cg, cb] = crate::upload::SUB_COLOR[i];
                                 p.rect_filled(seg, 0.0, egui::Color32::from_rgb(cr, cg, cb));
                                 x += w;
                             }
                             ui.horizontal_wrapped(|ui| {
-                                for i in 0..crate::upload::SUB_N {
-                                    let [cr, cg, cb] = crate::upload::SUB_COLOR[i];
+                                for ((s, &[cr, cg, cb]), chip) in r
+                                    .subs
+                                    .iter()
+                                    .zip(&crate::upload::SUB_COLOR)
+                                    .zip(crate::upload::SUB_CHIP)
+                                {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(cr, cg, cb),
                                         "\u{25a0}",
                                     );
-                                    let s = &r.subs[i];
                                     ui.label(if s.n_measured == 0 {
-                                        format!("{} unavailable", crate::upload::SUB_CHIP[i])
+                                        format!("{chip} unavailable")
                                     } else {
                                         format!(
                                             "{} {} ({:.0}% of recorded phases)",
-                                            crate::upload::SUB_CHIP[i],
+                                            chip,
                                             humanize::dur(s.sum_us as f64),
                                             100.0 * s.sum_us as f64 / total as f64
                                         )

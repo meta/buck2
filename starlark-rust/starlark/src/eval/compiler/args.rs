@@ -172,6 +172,7 @@ impl<'f> ArgsCompiledValue<'f> {
     }
 
     pub(crate) fn optimize(&self, ctx: &mut OptCtx<'_, '_, '_, '_, 'f>) -> ArgsCompiledValue<'f> {
+        #[allow(clippy::empty_enums)]
         enum Never {}
         self.map_exprs(|e| Ok(e.optimize(ctx)))
             .unwrap_or_else(|e: Never| match e {})

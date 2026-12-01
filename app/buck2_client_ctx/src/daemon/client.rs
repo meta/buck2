@@ -361,6 +361,7 @@ pub struct FlushingBuckdClient<'a> {
     inner: &'a mut BuckdClient,
 }
 
+#[allow(clippy::empty_enums)]
 pub enum NoPartialResult {}
 
 impl TryFrom<buck2_cli_proto::partial_result::PartialResult> for NoPartialResult {

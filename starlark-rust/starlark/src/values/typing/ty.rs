@@ -39,6 +39,7 @@ use crate::values::Value;
     StarlarkPagablePanic
 )]
 #[display("type")]
+#[allow(clippy::empty_enums)]
 pub enum AbstractType {}
 
 #[starlark_value(type = "type")]

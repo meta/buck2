@@ -364,6 +364,7 @@ mod tests {
         StarlarkPagablePanic
     )]
     #[display("plant")]
+    #[allow(clippy::empty_enums)]
     enum AbstractPlant {}
 
     #[starlark_value(type = "plant")]

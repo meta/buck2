@@ -71,9 +71,9 @@ impl<T: Debug> std::fmt::Debug for Board<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut board_display = Board::from_fn(|_, _| String::new());
         let mut max_len = 0;
-        for x in 0..WIDTH {
-            for y in 0..HEIGHT {
-                board_display.set(x, y, format!("{:?}", self.board[y][x]));
+        for (y, row) in self.board.iter().enumerate() {
+            for (x, cell) in row.iter().enumerate() {
+                board_display.set(x, y, format!("{cell:?}"));
                 max_len = std::cmp::max(max_len, board_display.get(x, y).len());
             }
         }

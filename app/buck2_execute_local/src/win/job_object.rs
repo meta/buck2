@@ -163,13 +163,8 @@ fn has_active_processes(
 
     // we are interested only in the specific event from the job object
     // ignore the rest in case some other I/O gets queued to our completion port
-    if completion_key != job.handle() as usize
-        || completion_code != JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO
-    {
-        return Ok(true);
-    }
-
-    Ok(false)
+    Ok(completion_key != job.handle() as usize
+        || completion_code != JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO)
 }
 
 fn associate_job_with_completion_port(

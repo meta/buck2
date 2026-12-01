@@ -214,12 +214,12 @@ fn weights_cancellable(
     }
     let mut weights = Vec::with_capacity(si.base.len());
     let mut modified = 0;
-    for i in 0..si.base.len() {
+    for (i, &base) in si.base.iter().enumerate() {
         if i.is_multiple_of(4096) && cancelled() {
             return None;
         }
         let value = weight(i);
-        modified += usize::from(value != si.base[i]);
+        modified += usize::from(value != base);
         weights.push(value);
     }
     Some((weights, modified))

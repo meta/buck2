@@ -403,11 +403,10 @@ async fn clean(
 fn collect_paths_to_clean(
     buck_out_path: &AbsNormPathBuf,
 ) -> buck2_error::Result<Vec<AbsNormPathBuf>> {
-    if !buck_out_path.exists() {
+    let Some(dir) = read_dir_to_clean(buck_out_path)? else {
         return Ok(vec![]);
-    }
+    };
     let mut paths_to_clean = vec![];
-    let dir = fs_util::read_dir(buck_out_path).categorize_tagged(ErrorTag::CleanBuckOut)?;
     for entry in dir {
         let entry = entry?;
         let path = entry.path();
@@ -622,6 +621,16 @@ fn ok_if_not_found(res: Result<(), IoError>) -> buck2_error::Result<()> {
     }
 }
 
+/// Lists a directory that is about to be cleaned; a directory that does not exist has nothing
+/// left to clean and yields `None`.
+fn read_dir_to_clean(path: &AbsNormPathBuf) -> buck2_error::Result<Option<fs_util::ReadDir>> {
+    match fs_util::read_dir(path) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.io_error_kind() == Some(io::ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(e.categorize_tagged(ErrorTag::CleanBuckOut)),
+    }
+}
+
 /// Removes a file, or a directory whose contents were just removed. Below the top level, the
 /// containing directory is being removed as well, so the `_harder` variants may add owner
 /// permissions to it; the root survives the clean, so its permissions are left alone. A directory
@@ -773,8 +782,9 @@ fn clean_buck_out_pass(path: &AbsNormPathBuf, state: &Arc<CleanProgressState>) -
     // Sweeps up what the subtree walks don't cover: non-directory entries in the root itself,
     // and directories that appeared after the split enumeration. Anything deeper that failed
     // above is re-walked by the next pass, not retried here.
-    match fs_util::read_dir(path).categorize_tagged(ErrorTag::CleanBuckOut) {
-        Ok(entries) => {
+    match read_dir_to_clean(path) {
+        Ok(None) => {}
+        Ok(Some(entries)) => {
             for entry in entries.flatten() {
                 // `file_type()` can fail transiently; re-stat rather than miscounting a
                 // directory as a file in the progress totals.
@@ -797,7 +807,7 @@ fn clean_buck_out_pass(path: &AbsNormPathBuf, state: &Arc<CleanProgressState>) -
                 }
             }
         }
-        Err(e) => failures.record(e.into()),
+        Err(e) => failures.record(e),
     }
 
     CleanPassOutcome {
@@ -880,6 +890,31 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
 
         assert_eq!(mode & 0o777, 0o555);
+        Ok(())
+    }
+
+    #[test]
+    fn test_clean_missing_root_has_nothing_to_clean() -> buck2_error::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root = AbsNormPathBuf::new(tempdir.path().join("gone"))?;
+
+        assert!(collect_paths_to_clean(&root)?.is_empty());
+        clean_buck_out_with_retry(&root, ConsoleType::None)
+    }
+
+    #[test]
+    fn test_clean_root_that_cannot_be_listed_fails() -> buck2_error::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let root_path = tempdir.path().join("file");
+        std::fs::write(&root_path, b"content")?;
+        let root = AbsNormPathBuf::new(root_path)?;
+
+        let state = Arc::new(CleanProgressState::new());
+        let outcome = clean_buck_out_pass(&root, &state);
+
+        assert_eq!(outcome.failed, 1, "a root that is not a directory");
+        assert!(outcome.first_error.is_some());
+        assert!(collect_paths_to_clean(&root).is_err());
         Ok(())
     }
 

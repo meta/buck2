@@ -425,31 +425,51 @@ class InlineBodyKeepability(
   /**
    * The JVM backend numbers the classes of a function's anonymous objects, lambdas and callable
    * references (`Outer$name$1`) with one counter per enclosing name, in declaration order, and an
-   * inlined or invokedynamic lambda takes a number too. A same-named declaration earlier in the
-   * same container therefore takes the first numbers; its body reaches the ABI only when it is a
-   * kept inline function, so otherwise the kept body's classes would be numbered from 1 instead of
-   * matching the classes its callers' full compile names, unless the ABI replays the numbers the
-   * earlier body takes (see [numberingReplayRejectReason]). A body without classes of its own (see
+   * inlined or invokedynamic lambda takes a number too. It keys the counter by the name in upper
+   * case, and numbers the local classes of a nested class's constructors and `init` blocks under
+   * `Outer$Nested`. A declaration earlier in the same container whose name differs at most in case
+   * therefore takes the first numbers; its body reaches the ABI only when it is a kept inline
+   * function, so otherwise the kept body's classes would be numbered from 1 instead of matching the
+   * classes its callers' full compile names, unless the ABI replays the numbers the earlier body
+   * takes (see [numberingReplayRejectReason]). A body without classes of its own (see
    * [hasOwnLocalClasses]) names no numbered class, so nothing before it matters. Shapes living in a
    * called inline body are invisible here; [transitiveNumberingDonors] finds them for the IR-time
    * reconstruct-or-reject decision instead of rejecting eagerly.
    */
+  @OptIn(DirectDeclarationsAccess::class)
   private fun localClassNumberingRejectReason(function: FirFunction): String? {
     val name = (function.symbol as? FirNamedFunctionSymbol)?.name ?: return null
     if (!hasOwnLocalClasses(function)) return null
+    val inClass = function.symbol.callableId?.classId != null
     for (declaration in containerDeclarations(function)) {
       if (declaration === function) return null
-      val sameName =
+      val declarationName =
           when (declaration) {
-            is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name == name
-            is FirProperty -> declaration.name == name
-            else -> false
+            is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name
+            is FirProperty -> declaration.name
+            is FirRegularClass -> declaration.name.takeIf { inClass }
+            else -> null
           }
-      if (!sameName) continue
-      if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
+      if (declarationName?.asString()?.equals(name.asString(), ignoreCase = true) != true) continue
+      if (declaration is FirRegularClass) {
+        if (
+            declaration.declarations.any {
+              (it is FirConstructor || it is FirAnonymousInitializer) && hasLocalClassShapes(it)
+            }
+        ) {
+          return "not lowerable: the constructors or `init` blocks of the nested class " +
+              "`$declarationName` take the first numbers of the local classes of `$name`"
+        }
         continue
       }
       if (!hasLocalClassShapes(declaration)) continue
+      if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
+        continue
+      }
+      if (declarationName != name) {
+        return "not lowerable: an earlier `$declarationName`, whose name differs from `$name` " +
+            "only in case, takes the first numbers of its local classes"
+      }
       // An earlier function that inlines shaped bodies lowers real as a numbering donor (see
       // [transitiveNumberingDonors]), which takes its numbers itself.
       if (declaration is FirFunction && collectNumberingChains(declaration.body).isNotEmpty()) {

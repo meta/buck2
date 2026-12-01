@@ -128,6 +128,9 @@ private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
           }
       is FirAnonymousInitializer ->
           if (declaration.body.isUnresolved()) {
+            if (hasLocalClassShapes(declaration.body!!)) {
+              declaration.emptiedBodyHadLocalClasses = true
+            }
             if (hasEnumWhenShapes(declaration.body!!)) declaration.emptiedBodyHadEnumWhens = true
             if (hasLocalDelegatedPropertyShapes(declaration.body!!)) {
               declaration.emptiedBodyHadLocalDelegatedProperties = true

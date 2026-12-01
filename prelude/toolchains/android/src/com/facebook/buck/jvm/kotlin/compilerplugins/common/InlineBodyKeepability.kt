@@ -69,6 +69,7 @@ import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.resolve.diagnostics.ConeVisibilityError
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
+import org.jetbrains.kotlin.fir.resolve.transformers.isArrayConstructorWithLambda
 import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirAnonymousFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
@@ -939,10 +940,11 @@ class InlineBodyKeepability(
   /**
    * Whether the compiled [function] has numbered classes of its own: anonymous objects, callable
    * references, local classes, lambdas that are not inlined, and declarations whose emptied body
-   * had local classes. A lambda passed to a parameter of an inline function that is not `noinline`
-   * is inlined into the body and gets no class. It still takes a number (see
-   * [hasLocalClassShapes]), but the number shows only in the debug name of its marker variable
-   * (`$i$a$-all-Outer$name$2`), so it is not counted here.
+   * had local classes. A lambda passed to a parameter of an inline function that is not `noinline`,
+   * or to the `init` of an `Array(size) { ... }` call, is inlined into the body and gets no class.
+   * It still takes a number (see [hasLocalClassShapes]), but the number shows only in the debug
+   * name of the marker variable of an inline call (`$i$a$-all-Outer$name$2`; an `Array` lambda has
+   * none), so it is not counted here.
    */
   private fun hasOwnLocalClasses(function: FirFunction): Boolean {
     val inlinedLambdas = HashSet<FirAnonymousFunction>()
@@ -977,10 +979,11 @@ class InlineBodyKeepability(
   }
 
   private fun collectInlinedLambdas(call: FirFunctionCall, into: MutableSet<FirAnonymousFunction>) {
-    val callee =
-        (call.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
-            as? FirNamedFunctionSymbol ?: return
-    if (!callee.fir.isInline) return
+    val callee = (call.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol ?: return
+    val isInline =
+        (callee as? FirNamedFunctionSymbol)?.fir?.isInline == true ||
+            callee.isArrayConstructorWithLambda
+    if (!isInline) return
     for ((argument, parameter) in call.resolvedArgumentMapping ?: return) {
       if (parameter.isNoinline) continue
       val expression = (argument as? FirWrappedArgumentExpression)?.expression ?: argument

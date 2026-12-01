@@ -208,7 +208,7 @@ running(Args) ->
     TestInfo :: #test_info{},
     OutputDir :: file:filename_all().
 get_listing(TestInfo, OutputDir) ->
-    code:add_paths(TestInfo#test_info.dependencies),
+    code:add_paths(TestInfo#test_info.dependencies, cache),
     Suite = load_suite(TestInfo#test_info.test_suite),
 
     {ok, ProjectRoot} = file:get_cwd(),

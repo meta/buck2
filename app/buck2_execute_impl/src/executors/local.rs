@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::ops::ControlFlow;
@@ -316,6 +317,7 @@ impl LocalExecutor {
         cgroup: Option<CgroupPathBuf>,
         freeze_rx: impl ActionFreezeEventReceiver,
         network_access: Option<NetworkAccess>,
+        held: Arc<dyn Any + Send + Sync>,
     ) -> Result<
         (
             TimeSpan,
@@ -394,7 +396,13 @@ impl LocalExecutor {
                         .map(|(k, v)| (OsString::from(k), v.to_owned()))
                         .collect();
                     Ok(worker
-                        .exec_cmd(request.args(), env, request.timeout(), &liveliness_observer)
+                        .exec_cmd(
+                            request.args(),
+                            env,
+                            request.timeout(),
+                            &liveliness_observer,
+                            held,
+                        )
                         .await)
                 } else {
                     self.exec(
@@ -441,6 +449,7 @@ impl LocalExecutor {
         worker: Option<&WorkerHandle>,
         env: &[(&str, StrOrOsStr<'_>)],
         network_access: Option<NetworkAccess>,
+        held: &Arc<dyn Any + Send + Sync>,
     ) -> Result<
         (
             TimeSpan,
@@ -530,6 +539,7 @@ impl LocalExecutor {
                     cgroup_session.as_ref().map(|s| s.path.clone()),
                     freeze_rx,
                     network_access,
+                    held.dupe(),
                 )
                 .await;
 
@@ -622,12 +632,15 @@ impl LocalExecutor {
         // this function; its hold on the outputs lasts as long.
         let MaterializedInputPaths {
             scratch: scratch_path,
-            lease: _inputs_lease,
+            lease: inputs_lease,
             outputs: outputs_lease,
             ..
         } = materialized_inputs;
         // An action with neither outputs nor a scratch path has nothing to report under it.
-        let outputs_lease = outputs_lease.unwrap_or_else(WriteLease::noop);
+        let outputs_lease = Arc::new(outputs_lease.unwrap_or_else(WriteLease::noop));
+        // This call holds the leases to its end, and so does a worker's request, which may still
+        // be running the command after this call has returned.
+        let held: Arc<dyn Any + Send + Sync> = Arc::new((inputs_lease, outputs_lease.dupe()));
         // Set once the run's outputs have been collected: the leases `publish` returned over
         // them, none under the disk-state core, which join the outputs lease for the result's
         // readers.
@@ -770,6 +783,7 @@ impl LocalExecutor {
                     worker.as_deref(),
                     &env,
                     network_access,
+                    &held,
                 )
                 .await
             {
@@ -951,7 +965,7 @@ impl LocalExecutor {
         }
         .await;
         if let Some(mut published) = published {
-            published.push(outputs_lease.into_read_lease());
+            published.push(ReadLease::new(outputs_lease));
             result.held_outputs = Some(HeldOutputs {
                 lease: ReadLease::join(published),
                 content_based_at: self.content_based_outputs_at(),

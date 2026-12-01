@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -1040,6 +1041,12 @@ impl WorkerHandle {
     }
 }
 
+/// How a request to a worker ended.
+enum WorkerRequestEnd {
+    Response(buck2_error::Result<ExecuteResponse>),
+    WorkerExited,
+}
+
 /// Marks a worker as running an abandoned command when dropped before [`PendingCommand::answered`].
 struct PendingCommand<'a> {
     abandoned_command: &'a AtomicBool,
@@ -1095,17 +1102,26 @@ const WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 impl WorkerHandle {
     /// Send a command to the worker and wait for its response.
     ///
-    /// Returns early, without a response, if `liveliness_observer` reports the
-    /// command is no longer alive (cancellation, or `--overall-timeout`
-    /// expiring), or if `timeout` passes without the worker enforcing it. The
-    /// worker is not told to stop on the early-return paths and may still be
-    /// running the command.
+    /// A worker cannot be told to stop a command, so the request is not this
+    /// call's to end: it goes on until the worker has answered or exited, or
+    /// the request itself has failed, also after this call has returned early
+    /// or been dropped. Until then it keeps `held`, which is what the caller
+    /// holds for the command to run under: the leases over its inputs and
+    /// outputs. A request that fails, as when the connection to the worker
+    /// breaks, does not show that the worker has stopped running the command.
+    ///
+    /// Returns early, without a response, if `liveliness_observer` stops being
+    /// alive (cancellation, or `--overall-timeout` expiring), or if `timeout`
+    /// passes without the worker enforcing it. The worker may then still be
+    /// running the command and writing its outputs. `held` covers them where
+    /// the materializer makes whoever next asks for those paths wait.
     pub async fn exec_cmd(
         &self,
         args: &[String],
         env: Vec<(OsString, OsString)>,
         timeout: Option<Duration>,
         liveliness_observer: &dyn LivelinessObserver,
+        held: Arc<dyn Any + Send + Sync>,
     ) -> CommandResult {
         tracing::info!(
             "Sending worker command:\nExecuteCommand {{ argv: {:?}, env: {:?} }}\n",
@@ -1142,18 +1158,36 @@ impl WorkerHandle {
             answered: false,
         };
         let mut client = self.client.clone();
+        let child_exited_observer = self.child_exited_observer.dupe();
+        // A task of its own, so that the request goes on after this call has
+        // stopped waiting for it.
+        let request = tokio::spawn(async move {
+            let _held = held;
+            tokio::select! {
+                // A real response beats the exit of a worker that answered first.
+                biased;
+
+                response = client.execute(request) => WorkerRequestEnd::Response(response),
+                _ = child_exited_observer.while_alive() => WorkerRequestEnd::WorkerExited,
+            }
+        });
+
         let (status, stdout, stderr) = tokio::select! {
             // Ordered most-informative first, because the default random order
-            // would sometimes discard the better outcome. A real response beats
-            // everything; worker death names the worker's stdout/stderr logs, so
-            // it says *why* the command ended; this command blowing its own
-            // budget is more specific than the whole run going away.
+            // would sometimes discard the better outcome. How the request ended
+            // beats everything: a real response, or worker death, which names the
+            // worker's stdout/stderr logs and so says *why* the command ended;
+            // this command blowing its own budget is more specific than the whole
+            // run going away.
             biased;
 
-            response = client.execute(request) => {
-                pending.answered();
-                match response {
-                    Ok(exec_response) => {
+            end = request => {
+                // A request that did not run to its end says nothing of the worker.
+                if end.is_ok() {
+                    pending.answered();
+                }
+                match end {
+                    Ok(WorkerRequestEnd::Response(Ok(exec_response))) => {
                         tracing::info!("Worker response:\n{:?}\n", exec_response);
                         if let Some(timeout) = exec_response.timed_out_after_s {
                             (
@@ -1172,7 +1206,7 @@ impl WorkerHandle {
                             )
                         }
                     }
-                    Err(err) => {
+                    Ok(WorkerRequestEnd::Response(Err(err))) => {
                         (
                             GatherOutputStatus::SpawnFailed(format!(
                                 "Error sending ExecuteCommand to worker: {:?}, see worker logs:\n{}\n{}",
@@ -1182,18 +1216,26 @@ impl WorkerHandle {
                             vec![],
                         )
                     }
+                    Ok(WorkerRequestEnd::WorkerExited) => {
+                        (
+                            GatherOutputStatus::SpawnFailed(format!(
+                                "Worker exited while running command, see worker logs:\n{}\n{}",
+                                self.std_redirects.stdout, self.std_redirects.stderr,
+                            )),
+                            vec![],
+                            vec![],
+                        )
+                    }
+                    Err(err) => {
+                        (
+                            GatherOutputStatus::SpawnFailed(format!(
+                                "Worker request did not run to its end: {err}"
+                            )),
+                            vec![],
+                            vec![],
+                        )
+                    }
                 }
-            }
-            _ = self.child_exited_observer.while_alive() => {
-                pending.answered();
-                (
-                    GatherOutputStatus::SpawnFailed(format!(
-                        "Worker exited while running command, see worker logs:\n{}\n{}",
-                        self.std_redirects.stdout, self.std_redirects.stderr,
-                    )),
-                    vec![],
-                    vec![],
-                )
             }
             timeout = timeout_backstop => {
                 (GatherOutputStatus::TimedOut(timeout), vec![], vec![])
@@ -1398,6 +1440,7 @@ mod worker_handle_tests {
     use futures::Stream;
     use futures::StreamExt;
     use futures::task::noop_waker_ref;
+    use tokio::sync::Notify;
     use tonic::Request;
     use tonic::Response;
     use tonic::Status;
@@ -1479,7 +1522,7 @@ mod worker_handle_tests {
         drop(guard);
 
         let result = handle
-            .exec_cmd(&[], vec![], None, cancelled_observer.as_ref())
+            .exec_cmd(&[], vec![], None, cancelled_observer.as_ref(), Arc::new(()))
             .await;
 
         assert!(
@@ -1500,7 +1543,7 @@ mod worker_handle_tests {
         let (handle, _child_alive) = worker_handle(client);
         let (observer, _alive_guard) = LivelinessGuard::create();
 
-        let exec = handle.exec_cmd(&[], vec![], None, observer.as_ref());
+        let exec = handle.exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), exec)
                 .await
@@ -1527,7 +1570,157 @@ mod worker_handle_tests {
 
         let (observer, _alive_guard) = LivelinessGuard::create();
 
-        let result = handle.exec_cmd(&[], vec![], None, observer.as_ref()).await;
+        let result = handle
+            .exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()))
+            .await;
+
+        assert!(
+            matches!(
+                result.status,
+                GatherOutputStatus::Finished { exit_code: 0, .. }
+            ),
+            "expected the worker's response, got {:?}",
+            result.status
+        );
+    }
+
+    /// A worker that says when it has a request and answers it when told to.
+    struct ToldWorker {
+        started: Arc<Notify>,
+        answer: Arc<Notify>,
+    }
+
+    #[tonic::async_trait]
+    impl Worker for ToldWorker {
+        async fn execute(
+            &self,
+            _req: Request<ExecuteCommand>,
+        ) -> Result<Response<ExecuteResponse>, Status> {
+            self.started.notify_one();
+            self.answer.notified().await;
+            Ok(Response::new(ExecuteResponse {
+                exit_code: 0,
+                stderr: String::new(),
+                timed_out_after_s: None,
+            }))
+        }
+
+        async fn exec(
+            &self,
+            _req: Request<tonic::Streaming<ExecuteEvent>>,
+        ) -> Result<Response<ExecuteResponse>, Status> {
+            unimplemented!()
+        }
+    }
+
+    /// Returns once the test is the only holder of `held`.
+    async fn released(held: &Arc<()>) {
+        let released = async {
+            while Arc::strong_count(held) > 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), released)
+            .await
+            .expect("the request still holds what it was given");
+    }
+
+    /// Sends `handle` a command and stops waiting for it at once, as the caller of `exec_cmd`
+    /// may. Returns what the request was given to hold.
+    async fn abandoned_request(handle: &WorkerHandle) -> Arc<()> {
+        let held = Arc::new(());
+
+        let observer = NoopLivelinessObserver::create();
+        let request = handle.exec_cmd(&[], vec![], None, observer.as_ref(), held.dupe());
+        futures::pin_mut!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        held
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_request_holds_until_the_worker_answers() {
+        let started = Arc::new(Notify::new());
+        let answer = Arc::new(Notify::new());
+        let (client, _server) = start_server(ToldWorker {
+            started: started.dupe(),
+            answer: answer.dupe(),
+        })
+        .await;
+        let (handle, _child_alive) = worker_handle(client);
+
+        let held = abandoned_request(&handle).await;
+
+        // The worker still gets the command, and runs it with nothing waiting for the answer.
+        tokio::time::timeout(Duration::from_secs(60), started.notified())
+            .await
+            .expect("the worker never got the command");
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        answer.notify_one();
+        released(&held).await;
+    }
+
+    #[tokio::test]
+    async fn test_abandoned_request_holds_until_the_worker_exits() {
+        let (client, _server) = start_server(HangingWorker).await;
+        let (handle, child_alive) = worker_handle(client);
+
+        let held = abandoned_request(&handle).await;
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        drop(child_alive);
+        released(&held).await;
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_request_holds_until_the_worker_answers() {
+        let started = Arc::new(Notify::new());
+        let answer = Arc::new(Notify::new());
+        let (client, _server) = start_server(ToldWorker {
+            started: started.dupe(),
+            answer: answer.dupe(),
+        })
+        .await;
+        let (handle, _child_alive) = worker_handle(client);
+        let (command_observer, command_guard) = LivelinessGuard::create();
+        let held = Arc::new(());
+
+        let request = handle.exec_cmd(&[], vec![], None, command_observer.as_ref(), held.dupe());
+        futures::pin_mut!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        tokio::time::timeout(Duration::from_secs(60), started.notified())
+            .await
+            .expect("the worker never got the command");
+
+        drop(command_guard);
+        let result = request.await;
+        assert!(
+            matches!(result.status, GatherOutputStatus::Cancelled),
+            "expected Cancelled, got {:?}",
+            result.status
+        );
+        // The worker goes on running the command, with nothing waiting for the answer.
+        assert_eq!(Arc::strong_count(&held), 2);
+
+        answer.notify_one();
+        released(&held).await;
+    }
+
+    #[tokio::test]
+    async fn test_answered_request_holds_nothing() {
+        let (client, _server) = start_server(MockWorker {
+            attempts: Arc::new(AtomicU32::new(0)),
+            fail_until: 0,
+            fail_code: tonic::Code::Unavailable,
+        })
+        .await;
+        let (handle, _child_alive) = worker_handle(client);
+        let (observer, _alive_guard) = LivelinessGuard::create();
+        let held = Arc::new(());
+
+        let result = handle
+            .exec_cmd(&[], vec![], None, observer.as_ref(), held.dupe())
+            .await;
 
         assert!(
             matches!(
@@ -1538,6 +1731,7 @@ mod worker_handle_tests {
             result.status
         );
         assert!(!handle.has_abandoned_command(), "the worker answered");
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1556,6 +1750,7 @@ mod worker_handle_tests {
                 vec![],
                 Some(timeout),
                 NoopLivelinessObserver::create().as_ref(),
+                Arc::new(()),
             )
             .await;
 
@@ -1610,7 +1805,7 @@ mod worker_handle_tests {
 
         let timeout = Duration::from_secs(60);
         handle
-            .exec_cmd(&[], vec![], Some(timeout), observer.as_ref())
+            .exec_cmd(&[], vec![], Some(timeout), observer.as_ref(), Arc::new(()))
             .await;
 
         assert_eq!(
@@ -1701,6 +1896,7 @@ mod worker_handle_tests {
                 vec![],
                 Some(Duration::from_millis(ms)),
                 observer.as_ref(),
+                Arc::new(()),
             )
             .await;
         seen_timeout_s.load(Ordering::SeqCst)
@@ -2317,7 +2513,9 @@ mod worker_handle_tests {
                 .unwrap();
             let (h, _child_alive) = test_handle(client);
             let (observer, _alive) = LivelinessGuard::create();
-            let r = h.exec_cmd(&[], vec![], None, observer.as_ref()).await;
+            let r = h
+                .exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()))
+                .await;
             match r.status {
                 GatherOutputStatus::Finished { exit_code: 7, .. } => {
                     assert_eq!(r.stderr, b"answer");

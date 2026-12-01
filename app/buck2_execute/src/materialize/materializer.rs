@@ -283,12 +283,6 @@ impl WriteLease {
     pub fn guard(&self) -> Option<&(dyn Any + Send + Sync)> {
         self.lease.guard.as_deref()
     }
-
-    /// The lease as the holder's readers hold it once everything under it is reported: the roots
-    /// stay held, for reading, until the returned lease is dropped.
-    pub fn into_read_lease(self) -> ReadLease {
-        ReadLease { _lease: self.lease }
-    }
 }
 
 impl fmt::Debug for WriteLease {

@@ -662,10 +662,76 @@ fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
     Ok(invocation(log)?.trace_id.to_string())
 }
 
-/// The command line `log` was recorded for, without the program name: `build //foo:bar`.
-/// It comes from the invocation header alone, so a large log costs no more than a small one.
-pub fn command_line(log: &Path) -> anyhow::Result<String> {
-    Ok(invocation(&infer(log)?)?.display_args())
+/// How the command a log recorded was started, as its invocation header has it.
+#[derive(Clone, Debug)]
+pub struct Invoked {
+    /// The arguments as typed, without the program name: `build`, `//foo:bar`.
+    pub args: Vec<String>,
+    /// `args` as one line that can be pasted into a shell: an argument with a space is quoted.
+    pub command_line: String,
+    /// The directory the command was started in.
+    pub working_dir: String,
+    /// When the command was started. Logs from before buck2 recorded it have none.
+    pub started: Option<std::time::SystemTime>,
+}
+
+/// How `log`'s command was started. It comes from the invocation header alone, so a large log
+/// costs no more than a small one.
+pub fn invoked(log: &Path) -> anyhow::Result<Invoked> {
+    let invocation = invocation(&infer(log)?)?;
+    Ok(Invoked {
+        command_line: invocation.display_args(),
+        args: invocation.command_line_args.into_iter().skip(1).collect(),
+        working_dir: invocation.working_dir,
+        started: invocation.start_time,
+    })
+}
+
+/// A record of an event log, with only the part that says how the command ended. An event
+/// decoded as this is skipped, not unpacked, so reading a whole log this way costs little more
+/// than decompressing it.
+#[derive(Clone, prost::Message)]
+struct ResultRecord {
+    /// `CommandProgress.result`, by its field number.
+    #[prost(message, optional, tag = "2")]
+    result: Option<buck2_cli_proto::CommandResult>,
+}
+
+/// How the command `log` recorded ended, going by the result buck2 writes to the log when a
+/// command finishes. `Unknown` for a log with none, which is what a command that is still
+/// running, or was cut short, leaves.
+///
+/// Converting the log reads more than this does: with no result, it also takes the word of the
+/// event that ends the command.
+pub fn outcome(log: &Path, cancel: &AtomicBool) -> anyhow::Result<crate::types::Outcome> {
+    use buck2_event_log::stream_value::StreamValue;
+    use futures::StreamExt as _;
+    use prost::Message as _;
+
+    let log = infer(log)?;
+    let mut ending = profile::Collector::new(None, String::new());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (_invocation, mut records) = log
+                .unpack_protobuf_frames()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            // A record that cannot be read ends the log here, as it does for the conversion:
+            // what came before it still counts.
+            while let Some(Ok(record)) = records.next().await {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "canceled");
+                let Ok(record) = ResultRecord::decode_length_delimited(record) else {
+                    break;
+                };
+                if let Some(result) = record.result {
+                    ending.result(&StreamValue::Result(Box::new(result)));
+                }
+            }
+            anyhow::Ok(())
+        })?;
+    Ok(crate::types::Outcome::from_recorded_result(ending.result_outcome()).unwrap_or_default())
 }
 
 fn resolve(
@@ -1054,29 +1120,122 @@ mod tests {
     }
 
     #[test]
-    fn a_logs_command_line_comes_from_its_header_without_the_program_name() {
+    fn a_logs_outcome_is_what_its_recorded_result_says() {
+        let dir = tmp("outcome");
+        let log = dir.join("finished_events.pb");
+        let started = testlog::Start {
+            args: &["buck2", "build", "fbcode//demo:lib"],
+            working_dir: "/repo",
+            at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000),
+        };
+        let never = AtomicBool::new(false);
+        for (succeeded, expected) in [(true, Outcome::Success), (false, Outcome::Failed)] {
+            let end = testlog::End {
+                succeeded,
+                bytes: 64 << 10,
+            };
+            testlog::finished_log(&log, RUN_ID, &started, &end);
+            assert_eq!(outcome(&log, &never).unwrap(), expected);
+            let size = std::fs::metadata(&log).unwrap().len();
+            assert!(
+                (end.bytes - 4..=end.bytes).contains(&size),
+                "the log should be padded to the {} bytes asked for, not {size}",
+                end.bytes
+            );
+            assert_eq!(
+                invoked(&log).unwrap().args,
+                ["build", "fbcode//demo:lib"],
+                "the header of a finished log still reads"
+            );
+        }
+        assert!(
+            outcome(&log, &AtomicBool::new(true)).is_err(),
+            "a canceled read should stop at the first record"
+        );
+
+        testlog::invocation_only_log(&log, RUN_ID, &started);
+        assert_eq!(
+            outcome(&log, &never).unwrap(),
+            Outcome::Unknown,
+            "a log with no result does not say how its command ended"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_quick_outcome_agrees_with_the_conversion() {
+        use testlog::CommandOnlyResult as R;
+        let never = AtomicBool::new(false);
+        for result in [
+            R::Success,
+            R::Error,
+            R::TestFailure,
+            R::Missing,
+            R::Unrecognized,
+            R::Truncated,
+        ] {
+            let dir = tmp("outcome-agrees");
+            let log = testlog::command_only_log(&dir, result, false);
+            let quick = outcome(&log, &never).unwrap();
+            let converted = run(&Source::Path(log), &dir, &dir, false).unwrap().outcome;
+            assert_eq!(quick, converted, "{result:?}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_result_record_reads_the_result_and_skips_an_event() {
+        use buck2_cli_proto::command_progress::Progress;
+        use prost::Message as _;
+        let decoded = |progress| {
+            let record = buck2_cli_proto::CommandProgress {
+                progress: Some(progress),
+            };
+            ResultRecord::decode(record.encode_to_vec().as_slice())
+                .expect("should decode")
+                .result
+        };
+        assert!(decoded(Progress::Result(Box::default())).is_some());
+        assert!(decoded(Progress::Event(Box::default())).is_none());
+        assert!(decoded(Progress::PartialResult(Box::default())).is_none());
+    }
+
+    #[test]
+    fn how_a_command_was_started_comes_from_its_logs_header() {
         let dir = tmp("command-line");
         let log = dir.join("header_events.pb");
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000);
         testlog::invocation_only_log(
             &log,
             RUN_ID,
-            &[
-                "/usr/local/bin/buck2",
-                "build",
-                "fbcode//demo:lib",
-                "--config",
-                "a.b=c d",
-            ],
+            &testlog::Start {
+                args: &[
+                    "/usr/local/bin/buck2",
+                    "build",
+                    "fbcode//demo:lib",
+                    "--config",
+                    "a.b=c d",
+                ],
+                working_dir: "/repo/fbcode",
+                at,
+            },
+        );
+        let started = invoked(&log).expect("should read the header");
+        assert_eq!(
+            started.args,
+            ["build", "fbcode//demo:lib", "--config", "a.b=c d"],
+            "the program name is not one of the arguments"
         );
         assert_eq!(
-            command_line(&log).unwrap(),
-            "build fbcode//demo:lib --config 'a.b=c d'",
+            started.command_line, "build fbcode//demo:lib --config 'a.b=c d'",
             "an argument with a space is quoted, so the line can be pasted into a shell"
         );
+        assert_eq!(started.working_dir, "/repo/fbcode");
+        assert_eq!(started.started, Some(at));
 
         std::fs::write(&log, b"").unwrap();
         assert!(
-            command_line(&log).is_err(),
+            invoked(&log).is_err(),
             "an empty file has no header to read"
         );
         std::fs::remove_dir_all(&dir).ok();

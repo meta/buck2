@@ -260,22 +260,26 @@ pub struct TRow {
     pub hover: Option<String>,
 }
 
-/// Row indices in display order. A column that has no numeric key is
-/// `NaN` in every row and sorts by its displayed text; a key that is
+/// Indices of `rows` in display order by one column, given each row's
+/// displayed text and numeric key in it. A column that has no numeric key
+/// is `NaN` in every row and sorts by its displayed text; a key that is
 /// `NaN` in only some rows has no place in that column's numeric order,
 /// so it sorts to the end. Keeping those two cases apart is what makes
 /// the comparison transitive: mixing them would let `a < b`, `b < c` and
 /// `c < a` all hold at once, which `sort_by` treats as a caller bug.
-fn row_order(rows: &[TRow], (col, desc): (u8, bool)) -> Vec<usize> {
-    let cell = |r: &TRow| r.cells.get(col as usize).cloned().unwrap_or_default();
+pub(super) fn order_by<T>(
+    rows: &[T],
+    desc: bool,
+    text: impl Fn(&T) -> &str,
+    key: impl Fn(&T) -> f64,
+) -> Vec<usize> {
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&a, &b| {
         let (ra, rb) = (&rows[a], &rows[b]);
-        let ka = ra.keys.get(col as usize).copied().unwrap_or(f64::NAN);
-        let kb = rb.keys.get(col as usize).copied().unwrap_or(f64::NAN);
+        let (ka, kb) = (key(ra), key(rb));
         let o = match (ka.is_nan(), kb.is_nan()) {
             (false, false) => ka.total_cmp(&kb),
-            (true, true) => cell(ra).cmp(&cell(rb)),
+            (true, true) => text(ra).cmp(text(rb)),
             // Not reversed: unrankable rows stay at the end in both directions.
             (true, false) => return Ordering::Greater,
             (false, true) => return Ordering::Less,
@@ -283,6 +287,16 @@ fn row_order(rows: &[TRow], (col, desc): (u8, bool)) -> Vec<usize> {
         if desc { o.reverse() } else { o }
     });
     order
+}
+
+/// Row indices in display order.
+fn row_order(rows: &[TRow], (col, desc): (u8, bool)) -> Vec<usize> {
+    order_by(
+        rows,
+        desc,
+        |r| r.cells.get(col as usize).map_or("", String::as_str),
+        |r| r.keys.get(col as usize).copied().unwrap_or(f64::NAN),
+    )
 }
 
 pub fn draw_tbl(

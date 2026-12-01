@@ -4083,6 +4083,7 @@ mod tests {
         ("gui/widgets.rs", include_str!("gui/widgets.rs")),
         ("analyses.rs", include_str!("analyses.rs")),
         ("blast.rs", include_str!("blast.rs")),
+        ("command_line.rs", include_str!("command_line.rs")),
         ("dag.rs", include_str!("dag.rs")),
         ("detail.rs", include_str!("detail.rs")),
         ("execution.rs", include_str!("execution.rs")),

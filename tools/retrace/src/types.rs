@@ -189,6 +189,16 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// What a command's recorded result says about how it ended, in the words the command
+    /// profile keeps it in. `None` when it kept none, or one that does not say.
+    pub fn from_recorded_result(result: Option<&str>) -> Option<Outcome> {
+        match result {
+            Some("success") => Some(Outcome::Success),
+            Some("failed" | "tests-failed") => Some(Outcome::Failed),
+            _ => None,
+        }
+    }
+
     /// The one reading of a `run_end` every consumer shares: the
     /// `outcome` string when the record carries one, else the
     /// `result`/`exit` integer. An absent or null value is unknown.

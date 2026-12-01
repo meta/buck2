@@ -143,18 +143,81 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
 
 const T0: i64 = 1_700_000_000; // seconds
 
-/// An event log that holds only its invocation header, recorded for `args` with the program name
-/// first. Enough for what reads a log's identity or command line and never its events.
-pub fn invocation_only_log(path: &Path, trace_id: &str, args: &[&str]) {
-    let invocation = buck2_data::Invocation {
-        command_line_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-        working_dir: "/repo".to_owned(),
+/// How the command of an [`invocation_only_log`] was started.
+pub struct Start<'a> {
+    /// The command line, program name first.
+    pub args: &'a [&'a str],
+    pub working_dir: &'a str,
+    pub at: std::time::SystemTime,
+}
+
+fn invocation(trace_id: &str, start: &Start<'_>) -> buck2_data::Invocation {
+    buck2_data::Invocation {
+        command_line_args: start.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        working_dir: start.working_dir.to_owned(),
         trace_id: Some(trace_id.to_owned()),
-        start_time: Some(ts(0)),
+        start_time: Some(start.at.into()),
         ..Default::default()
-    };
-    std::fs::write(path, invocation.encode_length_delimited_to_vec())
+    }
+}
+
+/// An event log that holds only its invocation header, as the log of a command that has only
+/// just started does. Enough for what reads how a command was started.
+pub fn invocation_only_log(path: &Path, trace_id: &str, start: &Start<'_>) {
+    std::fs::write(
+        path,
+        invocation(trace_id, start).encode_length_delimited_to_vec(),
+    )
+    .expect("test fixture dir must be writable");
+}
+
+/// How the command of a [`finished_log`] ended, and how big its log is.
+pub struct End {
+    pub succeeded: bool,
+    /// The size of the log, to within a few bytes. Output the command is taken to have printed
+    /// fills the room the other records leave.
+    pub bytes: u64,
+}
+
+/// An event log of a command that ran to its end and did nothing on the way: its invocation
+/// header, what it printed, and its result. Enough for what reads how a command was started and
+/// how it ended.
+pub fn finished_log(path: &Path, trace_id: &str, start: &Start<'_>, end: &End) {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_cli_proto::command_result::Result as R;
+    let header = invocation(trace_id, start).encode_length_delimited_to_vec();
+    let result = frame(Progress::Result(Box::new(buck2_cli_proto::CommandResult {
+        result: Some(if end.succeeded {
+            R::BuildResponse(Default::default())
+        } else {
+            R::Error(buck2_data::ErrorReport {
+                message: "the build failed".to_owned(),
+                ..Default::default()
+            })
+        }),
+        ..Default::default()
+    })));
+    let room = (end.bytes as usize).saturating_sub(header.len() + result.len());
+    std::fs::write(path, [header, printed(room), result].concat())
         .expect("test fixture dir must be writable");
+}
+
+/// A record of at most `room` bytes: output the command printed.
+fn printed(room: usize) -> Vec<u8> {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_cli_proto::partial_result::PartialResult as P;
+    let record = |bytes: usize| {
+        frame(Progress::PartialResult(Box::new(
+            buck2_cli_proto::PartialResult {
+                partial_result: Some(P::StdoutBytes(buck2_cli_proto::StdoutBytes {
+                    data: vec![0; bytes],
+                })),
+            },
+        )))
+    };
+    // the record's own framing takes a few bytes of the room
+    let framing = record(room).len() - room;
+    record(room.saturating_sub(framing))
 }
 
 fn ts(off_us: i64) -> ::prost_types::Timestamp {

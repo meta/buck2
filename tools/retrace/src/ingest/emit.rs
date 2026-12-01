@@ -2472,10 +2472,8 @@ fn emit_with_options_and_execution(
     let capture = CAPTURE_PLACEHOLDER;
     let dep_capture = scan.capture_state();
     let dep_capture_json = dep_capture.to_json();
-    let outcome = match scan.command_profile.result_outcome.as_deref() {
-        Some("success") => Outcome::Success,
-        Some("failed" | "tests-failed") => Outcome::Failed,
-        _ => match scan.build_errors {
+    let outcome = Outcome::from_recorded_result(scan.command_profile.result_outcome.as_deref())
+        .unwrap_or(match scan.build_errors {
             Some(n) => {
                 if n > 0 {
                     Outcome::Failed
@@ -2488,8 +2486,7 @@ fn emit_with_options_and_execution(
                 Some(false) => Outcome::Failed,
                 _ => Outcome::Unknown,
             },
-        },
-    };
+        });
     let empty: Vec<StageRec> = Vec::new();
 
     // Pass 1, scan order: the dedup ordinal behind each display name,

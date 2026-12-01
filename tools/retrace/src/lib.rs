@@ -16,6 +16,7 @@
 pub mod activity;
 pub mod analyses;
 pub mod blast;
+pub mod command_line;
 pub mod command_profile;
 pub mod config;
 pub mod dag;

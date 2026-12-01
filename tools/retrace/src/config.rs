@@ -66,6 +66,7 @@ pub const UI_COLORS: &[(&str, [u8; 3])] = &[
     ("flash", [0xff, 0x20, 0x79]),
     ("focus", [0x10, 0x50, 0xd0]),
     ("caution", [0xd0, 0x8a, 0x1e]),
+    ("success", [0x1a, 0x7f, 0x37]),
 ];
 
 /// Number of entries in [`UI_COLORS`].
@@ -84,6 +85,8 @@ pub const UI_FLASH: usize = 7;
 pub const UI_FOCUS: usize = 8;
 /// Evidence limits and other non-failure warnings in analysis panels.
 pub const UI_CAUTION: usize = 9;
+/// A command that ended well, in a list that says how each of its commands ended.
+pub const UI_SUCCESS: usize = 10;
 
 /// The built-in timeline palette, indexed by `Act::color`
 /// (`parse::classify`), parallel to [`CLASS_NAMES`].
@@ -472,6 +475,7 @@ mod tests {
             (UI_FLASH, "flash"),
             (UI_FOCUS, "focus"),
             (UI_CAUTION, "caution"),
+            (UI_SUCCESS, "success"),
         ] {
             assert_eq!(UI_COLORS[i].0, key, "UI_COLORS[{i}] is not {key}");
         }

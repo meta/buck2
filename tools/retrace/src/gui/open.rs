@@ -34,8 +34,11 @@ use super::Ready;
 use super::Worker;
 use super::widgets;
 use crate::analyses;
+use crate::command_line;
+use crate::config;
 use crate::humanize;
 use crate::ingest;
+use crate::types::Outcome;
 
 /// How many local logs the recent-commands list offers. buck2 keeps
 /// fewer than this in most checkouts; the cap is so a log directory
@@ -45,6 +48,14 @@ const RECENT_LIMIT: usize = 20;
 /// What the list says where there is no checkout to list the commands of.
 const NO_CHECKOUT: &str = "no Buck checkout here, so there are no recent commands to list \u{2014} \
                            paste a Command ID or a path above, or use Trace file\u{2026}";
+
+/// Commands buck2 runs on its own, to tidy up after the ones somebody asked for. Nobody looks
+/// for one in a list of what they ran, so the list leaves them out until the box is searching.
+const HOUSEKEEPING: [&str; 1] = ["clean-stale"];
+
+/// What the list says in place of its rows when every command it has is one of [`HOUSEKEEPING`].
+const ONLY_HOUSEKEEPING: &str = "only buck2's own housekeeping so far \u{2014} search for \
+                                 clean-stale to list it, or run a Buck command";
 
 /// What the menu asked for.
 pub enum Request {
@@ -220,49 +231,80 @@ pub fn menu(app: &mut Ready, ui: &mut egui::Ui) {
     }
 }
 
-/// One checkout's local logs as last listed, with the command line of each as it is read.
+/// What a worker thread has read from one of the listed logs.
+enum Read {
+    /// From the log's header: how its command was started.
+    Started(ingest::Invoked),
+    /// From the rest of the log: how its command ended.
+    Ended(Outcome),
+}
+
+/// One checkout's local logs as last listed, with what has been read from each so far.
 struct RecentList {
     /// Why there is no list, when there is none: the answer belongs where the list would be.
     logs: Result<Vec<ingest::RecentLog>, String>,
-    /// The command line each of `logs` was recorded for, in the same order. `None` until its
-    /// header has been read, and for good when the header cannot be read.
-    command_lines: Vec<Option<String>>,
-    /// Reads the headers off the UI thread. `None` once the last one has been taken in.
-    reading: Option<Worker<(usize, String)>>,
+    /// How the command of each of `logs` was started, in the same order. `None` until its header
+    /// has been read, and for good when the header cannot be read.
+    invoked: Vec<Option<ingest::Invoked>>,
+    /// How the command of each of `logs` ended, in the same order. `None` until its log has been
+    /// read through, and for good when it cannot be.
+    outcomes: Vec<Option<Outcome>>,
+    /// Reads the logs off the UI thread. `None` once the last of them has been taken in.
+    reading: Option<Worker<(usize, Read)>>,
+    /// The checkout the logs belong to. Where a command was started is shown relative to it.
+    checkout: Option<PathBuf>,
 }
 
 impl RecentList {
-    /// Lists the logs of the checkout around `root` and starts reading their command lines.
+    /// Lists the logs of the checkout around `root` and starts reading them.
     ///
     /// The listing is a directory read plus a stat per log: too much to repeat every frame, and
-    /// little enough to do here. The command lines need each log opened, so a worker thread
-    /// reads them.
+    /// little enough to do here. The rest needs each log opened, so a worker thread reads it.
     fn read(root: &Path) -> Self {
-        let logs = match ingest::project_root(root) {
+        let checkout = ingest::project_root(root);
+        let logs = match &checkout {
             Some(_) => ingest::recent_logs(RECENT_LIMIT, root).map_err(|e| format!("{e:#}")),
             None => Err(NO_CHECKOUT.to_owned()),
         };
         let paths: Vec<PathBuf> = logs.iter().flatten().map(|log| log.path.clone()).collect();
         Self {
-            command_lines: vec![None; paths.len()],
-            reading: read_command_lines(paths),
+            invoked: vec![None; paths.len()],
+            outcomes: vec![None; paths.len()],
+            reading: read_logs(paths),
             logs,
+            checkout,
         }
     }
 
-    /// The rows to draw, each with the log it opens: every listed command when `filter` is
-    /// empty, otherwise the ones it is found in.
-    fn rows(&self, filter: &str, now: SystemTime) -> Vec<(PathBuf, RecentRow)> {
+    /// The rows to draw, each with the log it opens, in the order `sort` asks for. With nothing
+    /// in the box these are the listed commands, less the ones buck2 runs for its own
+    /// housekeeping. With something in it, they are every command it is found in.
+    fn rows(&self, filter: &str, clock: &Clock, sort: Sort) -> Vec<(PathBuf, RecentRow)> {
         let filter = filter.to_lowercase();
-        self.logs
+        let rows: Vec<(PathBuf, RecentRow)> = self
+            .logs
             .iter()
             .flatten()
-            .zip(&self.command_lines)
-            .map(|(log, command_line)| {
-                let row = RecentRow::new(log, command_line.as_deref(), now);
+            .zip(self.invoked.iter().zip(&self.outcomes))
+            .filter(|(log, _)| !filter.is_empty() || !HOUSEKEEPING.contains(&log.command.as_str()))
+            .map(|(log, (invoked, outcome))| {
+                let checkout = self.checkout.as_deref();
+                let row = RecentRow::new(log, invoked.as_ref(), *outcome, checkout, clock);
                 (log.path.clone(), row)
             })
             .filter(|(_, row)| row.matches(&filter))
+            .collect();
+        let column = sort.column as usize;
+        let order = widgets::order_by(
+            &rows,
+            sort.descending,
+            |(_, row)| row.cells[column].as_str(),
+            |(_, row)| row.keys[column],
+        );
+        let mut rows: Vec<Option<(PathBuf, RecentRow)>> = rows.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .filter_map(|index| rows[index].take())
             .collect()
     }
 
@@ -276,20 +318,25 @@ impl RecentList {
             .filter(|id| !id.is_empty())
     }
 
-    /// Takes in the command lines read since the last frame.
+    /// Takes in what has been read since the last frame.
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(reading) = &self.reading else {
             return;
         };
         loop {
             match reading.try_recv() {
-                Ok((index, line)) => {
-                    if let Some(slot) = self.command_lines.get_mut(index) {
-                        *slot = Some(line);
+                Ok((index, Read::Started(invoked))) => {
+                    if let Some(slot) = self.invoked.get_mut(index) {
+                        *slot = Some(invoked);
+                    }
+                }
+                Ok((index, Read::Ended(outcome))) => {
+                    if let Some(slot) = self.outcomes.get_mut(index) {
+                        *slot = Some(outcome);
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
-                    // nothing else wakes the window when the worker sends a line
+                    // nothing else wakes the window when the worker sends something
                     ctx.request_repaint_after(Duration::from_millis(100));
                     return;
                 }
@@ -302,10 +349,12 @@ impl RecentList {
     }
 }
 
-/// Reads the command line of each of `logs` on a worker thread, sending each back with its place
-/// in the list. A log whose header cannot be read sends nothing. `None` when there is nothing to
-/// read, or no thread to read it on.
-fn read_command_lines(logs: Vec<PathBuf>) -> Option<Worker<(usize, String)>> {
+/// Reads `logs` on a worker thread, sending back what it reads with the log's place in the
+/// list. It reads every header first: that is quick, and fills in most of a row. Then it reads
+/// each log through for how its command ended, which takes as long as the log is big. A log that
+/// cannot be read sends nothing. `None` when there is nothing to read, or no thread to read it
+/// on.
+fn read_logs(logs: Vec<PathBuf>) -> Option<Worker<(usize, Read)>> {
     if logs.is_empty() {
         return None;
     }
@@ -317,10 +366,20 @@ fn read_command_lines(logs: Vec<PathBuf>) -> Option<Worker<(usize, String)>> {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(line) = ingest::command_line(log)
-                    && tx.send((index, line)).is_err()
+                if let Ok(invoked) = ingest::invoked(log)
+                    && tx.send((index, Read::Started(invoked))).is_err()
                 {
                     // the list was dropped while this was still reading
+                    return;
+                }
+            }
+            for (index, log) in logs.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(outcome) = ingest::outcome(log, &cancel)
+                    && tx.send((index, Read::Ended(outcome))).is_err()
+                {
                     return;
                 }
             }
@@ -329,24 +388,270 @@ fn read_command_lines(logs: Vec<PathBuf>) -> Option<Worker<(usize, String)>> {
         .map(|_| worker)
 }
 
-/// Draws `rows` as a table and returns the log whose row was clicked.
-fn recent_table(ui: &mut egui::Ui, rows: &[(PathBuf, RecentRow)]) -> Option<PathBuf> {
-    let columns = RecentColumns {
-        when: rows
-            .iter()
-            .map(|(_, row)| text_width(ui, &row.when))
-            .fold(0.0, f32::max),
-        size: rows
-            .iter()
-            .map(|(_, row)| text_width(ui, &row.size))
-            .fold(0.0, f32::max),
-    };
-    let mut clicked = None;
-    for (log, row) in rows {
-        if row.show(ui, &columns).clicked() {
-            clicked = Some(log.clone());
+/// The columns of the recent-commands table, in the order they are drawn. A command line's
+/// options have no column: they are what makes two builds of one target hard to tell apart at
+/// a glance. The box above the table searches them all the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Col {
+    Timestamp,
+    Command,
+    Outcome,
+    CommandId,
+    Mode,
+    Target,
+    Duration,
+    Size,
+    StartedIn,
+}
+
+impl Col {
+    const ALL: [Col; 9] = [
+        Col::Timestamp,
+        Col::Command,
+        Col::Outcome,
+        Col::CommandId,
+        Col::Mode,
+        Col::Target,
+        Col::Duration,
+        Col::Size,
+        Col::StartedIn,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Col::Timestamp => "Timestamp",
+            Col::Command => "Command",
+            Col::Outcome => "Outcome",
+            Col::CommandId => "Command ID",
+            Col::Mode => "Mode",
+            Col::Target => "Target",
+            Col::Duration => "Duration",
+            Col::Size => "Size",
+            Col::StartedIn => "Started in",
         }
     }
+
+    /// Numbers are set against the right edge of their column, so that they line up.
+    fn right_aligned(self) -> bool {
+        matches!(self, Col::Duration | Col::Size)
+    }
+
+    /// The color of the column's text in a row: stronger for what names the command, weaker
+    /// for what only describes its log.
+    fn text_color(self, visuals: &egui::Visuals) -> egui::Color32 {
+        match self {
+            Col::Command => visuals.strong_text_color(),
+            Col::CommandId | Col::Size | Col::StartedIn => visuals.weak_text_color(),
+            _ => visuals.text_color(),
+        }
+    }
+}
+
+/// Which column the table is in the order of, and which way round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sort {
+    column: Col,
+    descending: bool,
+}
+
+impl Default for Sort {
+    /// The newest command first.
+    fn default() -> Self {
+        Self {
+            column: Col::Timestamp,
+            descending: true,
+        }
+    }
+}
+
+impl Sort {
+    /// The order a click on `column`'s heading asks for: the other way round when the table is
+    /// already in that column's order, and otherwise that column's, latest or largest first.
+    fn clicked(self, column: Col) -> Self {
+        if self.column == column {
+            Self {
+                descending: !self.descending,
+                ..self
+            }
+        } else {
+            Self {
+                column,
+                descending: true,
+            }
+        }
+    }
+
+    /// The mark beside the heading of the column the table is in the order of.
+    fn arrow(self) -> &'static str {
+        if self.descending {
+            " \u{25be}"
+        } else {
+            " \u{25b4}"
+        }
+    }
+}
+
+/// The space above and below the text of a line of the table.
+const LINE_PADDING: f32 = 5.0;
+
+/// The space between the text of an outcome and each end of the pill it is drawn in.
+const PILL_PADDING: f32 = 6.0;
+
+/// The geometry the headings and every row share, so that the columns line up.
+struct TableLayout {
+    /// How wide each column is: as wide as the widest thing in it, its heading included.
+    widths: [f32; Col::ALL.len()],
+    /// How wide a whole line is: every column, or the space the table is given if that is more.
+    width: f32,
+}
+
+impl TableLayout {
+    fn new(ui: &egui::Ui, rows: &[(PathBuf, RecentRow)], sort: Sort) -> Self {
+        let widths = Col::ALL.map(|column| {
+            // room for the mark under every heading, so that a click on one moves no column
+            let heading = text_width(ui, &format!("{}{}", column.title(), sort.arrow()));
+            let pill = if column == Col::Outcome {
+                2.0 * PILL_PADDING
+            } else {
+                0.0
+            };
+            rows.iter()
+                .map(|(_, row)| text_width(ui, &row.cells[column as usize]) + pill)
+                .fold(heading, f32::max)
+        });
+        let needed = widths.iter().sum::<f32>()
+            + Self::gap(ui) * (Col::ALL.len() - 1) as f32
+            + 2.0 * ui.spacing().button_padding.x;
+        Self {
+            widths,
+            width: needed.max(ui.available_width()),
+        }
+    }
+
+    /// The space between two columns.
+    fn gap(ui: &egui::Ui) -> f32 {
+        3.0 * ui.spacing().item_spacing.x
+    }
+
+    /// Allocates the next line of the table.
+    fn line(&self, ui: &mut egui::Ui, sense: egui::Sense) -> (egui::Rect, egui::Response) {
+        let height = ui.text_style_height(&egui::TextStyle::Body) + 2.0 * LINE_PADDING;
+        ui.allocate_exact_size(egui::vec2(self.width, height), sense)
+    }
+
+    /// Where each column is on the line at `line`.
+    fn cells(&self, ui: &egui::Ui, line: egui::Rect) -> [egui::Rect; Col::ALL.len()] {
+        let mut left = line.left() + ui.spacing().button_padding.x;
+        self.widths.map(|width| {
+            let cell = egui::Rect::from_min_max(
+                egui::pos2(left, line.top()),
+                egui::pos2(left + width, line.bottom()),
+            );
+            left += width + Self::gap(ui);
+            cell
+        })
+    }
+}
+
+/// Paints `text` on one line in `cell`, against its left edge or its right one.
+fn paint_cell(ui: &egui::Ui, cell: egui::Rect, right: bool, text: &str, color: egui::Color32) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let (at, align) = if right {
+        (cell.right_center(), egui::Align2::RIGHT_CENTER)
+    } else {
+        (cell.left_center(), egui::Align2::LEFT_CENTER)
+    };
+    ui.painter().text(at, align, text, font, color);
+}
+
+/// Paints how a command ended as a pill at the left of `cell`: green for a success, the failure
+/// color for a failure. A command with no recorded end gets none.
+fn paint_outcome(ui: &egui::Ui, cell: egui::Rect, text: &str, outcome: Outcome) {
+    let fill = match outcome {
+        Outcome::Success => config::ui_color(config::UI_SUCCESS),
+        Outcome::Failed => widgets::fail_color(),
+        Outcome::Unknown => return,
+    };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE);
+    let size = text.size() + egui::vec2(2.0 * PILL_PADDING, 2.0);
+    let pill = egui::Rect::from_min_size(
+        egui::pos2(cell.left(), cell.center().y - size.y / 2.0),
+        size,
+    );
+    ui.painter().rect_filled(pill, size.y / 2.0, fill);
+    ui.painter().galley(
+        pill.min + egui::vec2(PILL_PADDING, 1.0),
+        text,
+        egui::Color32::WHITE,
+    );
+}
+
+/// What a click on the recent-commands table asks for.
+enum Clicked {
+    /// A row: open the command of this log.
+    Row(PathBuf),
+    /// A heading: put the table in this column's order.
+    Heading(Col),
+}
+
+/// Draws `rows` as a table under a line of headings, and returns what was clicked. The table is
+/// as wide as its widest row, and scrolls both ways inside the space it is given.
+fn recent_table(ui: &mut egui::Ui, rows: &[(PathBuf, RecentRow)], sort: Sort) -> Option<Clicked> {
+    let layout = TableLayout::new(ui, rows, sort);
+    let mut clicked = None;
+    egui::ScrollArea::both()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if let Some(column) = headings(ui, &layout, sort) {
+                clicked = Some(Clicked::Heading(column));
+            }
+            for (log, row) in rows {
+                if row.show(ui, &layout).clicked() {
+                    clicked = Some(Clicked::Row(log.clone()));
+                }
+            }
+        });
+    clicked
+}
+
+/// Draws the line of headings, each a button that puts the table in its column's order. Returns
+/// the column whose heading was clicked.
+fn headings(ui: &mut egui::Ui, layout: &TableLayout, sort: Sort) -> Option<Col> {
+    let (line, _) = layout.line(ui, egui::Sense::hover());
+    let mut clicked = None;
+    for (column, cell) in Col::ALL.into_iter().zip(layout.cells(ui, line)) {
+        let id = ui.id().with(("recent-heading", column as usize));
+        let response = ui
+            .interact(cell, id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("click to sort");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, column.title())
+        });
+        if response.clicked() {
+            clicked = Some(column);
+        }
+        let arrow = if sort.column == column {
+            sort.arrow()
+        } else {
+            ""
+        };
+        paint_cell(
+            ui,
+            cell,
+            column.right_aligned(),
+            &format!("{}{arrow}", column.title()),
+            ui.visuals().strong_text_color(),
+        );
+    }
+    ui.painter().hline(
+        line.x_range(),
+        line.bottom(),
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
     clicked
 }
 
@@ -359,113 +664,207 @@ fn text_width(ui: &egui::Ui, text: &str) -> f32 {
         .x
 }
 
-/// How wide the two fixed columns of the recent-commands table are, so that every row lines up.
-struct RecentColumns {
-    when: f32,
-    size: f32,
-}
-
-/// One row of the recent-commands table. The command line and the time are what tell two builds
-/// apart; the size is what warns that this one will take a while.
+/// One row of the recent-commands table.
 struct RecentRow {
-    /// How long ago the log was last written: `5 min ago`.
-    when: String,
-    /// The command line or, until it has been read, the subcommand the log's file name carries.
-    command: String,
-    size: String,
-    /// In lower case, for the box to search. Empty when the log's file name carries none.
-    command_id: String,
+    /// The text under each column, by [`Col`]. All but the command, its ID and the size of its
+    /// log come out of the log, and are empty until a worker thread has read them.
+    cells: [String; Col::ALL.len()],
+    /// What a column is put in order by where its text would order wrongly: a time, a duration
+    /// or a size. `NaN` where the text orders well enough, and where the row has no number.
+    keys: [f64; Col::ALL.len()],
+    /// How the command ended, once that has been read.
+    outcome: Option<Outcome>,
+    /// What the box searches, in lower case: the whole command line, options included, and the
+    /// Command ID.
+    searched: String,
 }
 
 impl RecentRow {
-    fn new(log: &ingest::RecentLog, command_line: Option<&str>, now: SystemTime) -> Self {
-        let when = log.modified.map_or_else(
-            || "?".to_owned(),
-            // a write time ahead of this machine's clock reads as just now
-            |modified| humanize::ago(now.duration_since(modified).unwrap_or_default()),
-        );
-        let command = match command_line {
-            Some(line) if !line.is_empty() => line.to_owned(),
-            _ if log.command.is_empty() => log
-                .path
+    fn new(
+        log: &ingest::RecentLog,
+        invoked: Option<&ingest::Invoked>,
+        outcome: Option<Outcome>,
+        checkout: Option<&Path>,
+        clock: &Clock,
+    ) -> Self {
+        // the log's file name carries the subcommand, so it is there before the header is read
+        let command = if log.command.is_empty() {
+            log.path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            _ => log.command.clone(),
+                .unwrap_or_default()
+        } else {
+            log.command.clone()
         };
+        let args = invoked.map_or(&[][..], |invoked| invoked.args.as_slice());
+        let command_line = invoked.map_or(command.as_str(), |invoked| &invoked.command_line);
+        // a log whose header cannot be read still says when it was last written
+        let recorded_start = invoked.and_then(|invoked| invoked.started);
+        let started = recorded_start.or(log.modified);
+        // from when the command says it started to the last thing it wrote to its log
+        let took = recorded_start
+            .zip(log.modified)
+            .and_then(|(started, modified)| modified.duration_since(started).ok());
+
+        let mut cells: [String; Col::ALL.len()] = Default::default();
+        let mut keys = [f64::NAN; Col::ALL.len()];
+        let mut set = |column: Col, text: String, key: Option<f64>| {
+            cells[column as usize] = text;
+            keys[column as usize] = key.unwrap_or(f64::NAN);
+        };
+        set(
+            Col::Timestamp,
+            started
+                .and_then(|started| clock.day_and_time(started))
+                .unwrap_or_default(),
+            started
+                .and_then(|started| started.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|since_epoch| since_epoch.as_secs_f64()),
+        );
+        set(Col::Command, command.clone(), None);
+        let ended = match outcome {
+            Some(Outcome::Success) => "Success",
+            Some(Outcome::Failed) => "Failed",
+            Some(Outcome::Unknown) | None => "",
+        };
+        set(Col::Outcome, ended.to_owned(), None);
+        set(Col::CommandId, short_id(&log.trace_id), None);
+        set(Col::Mode, command_line::mode(args), None);
+        set(Col::Target, command_line::targets(args), None);
+        set(
+            Col::Duration,
+            took.map_or_else(String::new, |took| humanize::dur(took.as_micros() as f64)),
+            took.map(|took| took.as_secs_f64()),
+        );
+        set(
+            Col::Size,
+            analyses::fmt_bytes(log.bytes as i64),
+            Some(log.bytes as f64),
+        );
+        set(
+            Col::StartedIn,
+            invoked.map_or_else(String::new, |invoked| {
+                started_in(&invoked.working_dir, checkout)
+            }),
+            None,
+        );
+
         Self {
-            when,
-            command,
-            size: analyses::fmt_bytes(log.bytes as i64),
-            command_id: log.trace_id.to_lowercase(),
+            searched: format!("{command_line}\n{}", log.trace_id).to_lowercase(),
+            cells,
+            keys,
+            outcome,
         }
     }
 
-    /// What a screen reader, and a test, calls the row.
+    /// What a screen reader, and a test, calls the row: its cells, without the empty ones.
     fn label(&self) -> String {
-        format!("{}, {}, {}", self.command, self.when, self.size)
+        self.cells
+            .iter()
+            .filter(|cell| !cell.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Whether `filter`, already in lower case, is found in the row's command line or Command
     /// ID. An empty filter is found in every row.
     fn matches(&self, filter: &str) -> bool {
-        self.command.to_lowercase().contains(filter) || self.command_id.contains(filter)
+        self.searched.contains(filter)
     }
 
-    /// Draws the row across the available width. The whole row is one click target.
-    fn show(&self, ui: &mut egui::Ui, columns: &RecentColumns) -> egui::Response {
-        let padding = ui.spacing().button_padding;
-        let gap = 2.0 * ui.spacing().item_spacing.x;
-        let font = egui::TextStyle::Body.resolve(ui.style());
-        let height = ui.text_style_height(&egui::TextStyle::Body) + 2.0 * padding.y;
-        let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), height),
-            egui::Sense::click(),
-        );
+    /// Draws the row on the next line of the table. The whole row is one click target.
+    fn show(&self, ui: &mut egui::Ui, layout: &TableLayout) -> egui::Response {
+        let (line, response) = layout.line(ui, egui::Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, self.label())
         });
-        if ui.is_rect_visible(rect) {
-            let visuals = ui.style().interact(&response);
+        if ui.is_rect_visible(line) {
             if response.hovered() || response.has_focus() {
+                let visuals = ui.style().interact(&response);
                 ui.painter()
-                    .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+                    .rect_filled(line, visuals.corner_radius, visuals.weak_bg_fill);
             }
-            let weak = ui.visuals().weak_text_color();
-            let inner = rect.shrink2(padding);
-            let middle = inner.center().y;
-            // right-aligned, so `5 min ago` and `12 min ago` end at the same place
-            let when_right = inner.left() + columns.when;
-            ui.painter().text(
-                egui::pos2(when_right, middle),
-                egui::Align2::RIGHT_CENTER,
-                &self.when,
-                font.clone(),
-                weak,
-            );
-            ui.painter().text(
-                egui::pos2(inner.right(), middle),
-                egui::Align2::RIGHT_CENTER,
-                &self.size,
-                font.clone(),
-                weak,
-            );
-            let command_left = when_right + gap;
-            let command_width = (inner.right() - columns.size - gap - command_left).max(0.0);
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                self.command.clone(),
-                font,
-                visuals.text_color(),
-            );
-            job.wrap = egui::text::TextWrapping::truncate_at_width(command_width);
-            let command = ui.painter().layout_job(job);
-            ui.painter().galley(
-                egui::pos2(command_left, middle - command.size().y / 2.0),
-                command,
-                visuals.text_color(),
+            for (column, cell) in Col::ALL.into_iter().zip(layout.cells(ui, line)) {
+                let text = &self.cells[column as usize];
+                match (column, self.outcome) {
+                    (Col::Outcome, Some(outcome)) => paint_outcome(ui, cell, text, outcome),
+                    _ => paint_cell(
+                        ui,
+                        cell,
+                        column.right_aligned(),
+                        text,
+                        column.text_color(ui.visuals()),
+                    ),
+                }
+            }
+            ui.painter().hline(
+                line.x_range(),
+                line.bottom(),
+                egui::Stroke::new(1.0, ui.visuals().faint_bg_color),
             );
         }
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+}
+
+/// A Command ID cut down to its first group of digits, which is enough to tell the listed
+/// commands apart. The box searches the whole ID.
+fn short_id(id: &str) -> String {
+    match id.split_once('-') {
+        Some((first, _)) => format!("{first}\u{2026}"),
+        None => id.to_owned(),
+    }
+}
+
+/// Where a command was started, for the table: relative to `checkout` when it is inside it,
+/// spelled out for the checkout's own root, and as recorded otherwise.
+fn started_in(working_dir: &str, checkout: Option<&Path>) -> String {
+    let inside = checkout.and_then(|checkout| Path::new(working_dir).strip_prefix(checkout).ok());
+    match inside {
+        Some(relative) if relative.as_os_str().is_empty() => "checkout root".to_owned(),
+        Some(relative) => relative.display().to_string(),
+        None => working_dir.to_owned(),
+    }
+}
+
+/// What time it is, and the time zone that times of day are told in.
+#[derive(Clone)]
+struct Clock {
+    now: SystemTime,
+    zone: jiff::tz::TimeZone,
+}
+
+impl Clock {
+    /// This machine's clock and time zone.
+    fn system() -> Self {
+        Self {
+            now: SystemTime::now(),
+            zone: jiff::tz::TimeZone::system(),
+        }
+    }
+
+    fn zoned(&self, time: SystemTime) -> Option<jiff::ZonedDateTime> {
+        let since_epoch = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let timestamp = jiff::Timestamp::from_second(since_epoch.as_secs() as i64).ok()?;
+        Some(timestamp.to_zoned_datetime(self.zone.clone()))
+    }
+
+    /// `time` the way a list of recent commands tells it: `Today 5:53 PM`, `Yesterday 9:18 PM`,
+    /// `Nov 3 2:10 PM` and, for another year, `Nov 3, 2025 2:10 PM`.
+    fn day_and_time(&self, time: SystemTime) -> Option<String> {
+        let (at, now) = (self.zoned(time)?, self.zoned(self.now)?);
+        let day = if at.date() == now.date() {
+            "Today".to_owned()
+        } else if now.date().yesterday().ok() == Some(at.date()) {
+            "Yesterday".to_owned()
+        } else if at.year() == now.year() {
+            jiff::fmt::strtime::format("%b %-d", &at).ok()?
+        } else {
+            jiff::fmt::strtime::format("%b %-d, %Y", &at).ok()?
+        };
+        let time_of_day = jiff::fmt::strtime::format("%-I:%M %p", &at).ok()?;
+        Some(format!("{day} {time_of_day}"))
     }
 }
 
@@ -593,6 +992,11 @@ pub struct Chooser {
     pub(super) picking: Option<mpsc::Receiver<Option<PathBuf>>>,
     /// Puts the caret in the box on the next frame.
     focus: bool,
+    /// The order the table is in.
+    sort: Sort,
+    /// The time and time zone to go by, for a chooser that has to draw the same thing whenever
+    /// and wherever it is drawn. `None` goes by this machine's.
+    clock: Option<Clock>,
 }
 
 impl Chooser {
@@ -600,6 +1004,18 @@ impl Chooser {
     pub(super) fn focused() -> Self {
         Self {
             focus: true,
+            ..Default::default()
+        }
+    }
+
+    /// A chooser that takes the time to be `now`, and tells times of day in UTC. For a test
+    /// that compares what it draws with a picture: the table names days and tells times of day.
+    pub fn at_utc(now: SystemTime) -> Self {
+        Self {
+            clock: Some(Clock {
+                now,
+                zone: jiff::tz::TimeZone::UTC,
+            }),
             ..Default::default()
         }
     }
@@ -674,8 +1090,9 @@ struct Found {
     no_match: &'static str,
 }
 
-/// Works out what `typed`, the text in the box, finds in `list` and opens.
-fn find(list: &RecentList, typed: &str, root: &Path) -> Found {
+/// Works out what `typed`, the text in the box, finds in `list` and opens. The rows come in the
+/// order `sort` asks for, with their times told by `clock`.
+fn find(list: &RecentList, typed: &str, root: &Path, clock: &Clock, sort: Sort) -> Found {
     let named = typed_request(typed, root);
     // A link or a log's path names a command in more words than the list is searched by. When
     // the command is a listed one, its Command ID narrows the list to it, so that the list does
@@ -687,7 +1104,7 @@ fn find(list: &RecentList, typed: &str, root: &Path) -> Found {
         }
         _ => typed.to_owned(),
     };
-    let rows = list.rows(&filter, SystemTime::now());
+    let rows = list.rows(&filter, clock, sort);
     // Someone who types `test` beside a file called `test` is looking for their test command.
     let named = named.or_else(|| {
         let dir = std::env::current_dir().ok()?;
@@ -729,13 +1146,8 @@ fn show_chooser(
     }
     let list = chooser.recent.get_or_insert_with(|| RecentList::read(root));
     list.poll(ui.ctx());
-    let unlisted = match &list.logs {
-        Ok(logs) if logs.is_empty() => {
-            Some("no local logs \u{2014} run a Buck command first".to_owned())
-        }
-        Ok(_) => None,
-        Err(e) => Some(e.clone()),
-    };
+    let clock = chooser.clock.clone().unwrap_or_else(Clock::system);
+    let sort = chooser.sort;
 
     let found = ui
         .horizontal(|ui| {
@@ -750,7 +1162,7 @@ fn show_chooser(
             let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             // Only now, with this frame's keys in the text: a paste and the Enter after it can
             // arrive together, and the Enter is for what was pasted.
-            let mut found = find(list, chooser.text.trim(), root);
+            let mut found = find(list, chooser.text.trim(), root, &clock, sort);
             let open = ui
                 .add_enabled(found.opens.is_some(), egui::Button::new("Open"))
                 .on_disabled_hover_text(
@@ -778,28 +1190,37 @@ fn show_chooser(
             found
         })
         .inner;
+    let nothing_listed = match &list.logs {
+        Err(why) => Some(why.clone()),
+        Ok(logs) if logs.is_empty() => {
+            Some("no local logs \u{2014} run a Buck command first".to_owned())
+        }
+        // there are logs, and every one is of a command the list leaves out until it is asked
+        Ok(_) if found.rows.is_empty() && chooser.text.trim().is_empty() => {
+            Some(ONLY_HOUSEKEEPING.to_owned())
+        }
+        Ok(_) => None,
+    };
 
     let mut refresh = false;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Recent commands").size(13.0).strong());
         refresh = ui.small_button("Refresh").clicked();
     });
-    match unlisted {
+    match nothing_listed {
         Some(why) => {
             ui.weak(why);
         }
         None if found.rows.is_empty() => {
             ui.weak(found.no_match);
         }
-        None => {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    if let Some(log) = recent_table(ui, &found.rows) {
-                        req = Some(Request::Ingest(ingest::Source::Path(log), root.to_owned()));
-                    }
-                });
-        }
+        None => match recent_table(ui, &found.rows, chooser.sort) {
+            Some(Clicked::Row(log)) => {
+                req = Some(Request::Ingest(ingest::Source::Path(log), root.to_owned()));
+            }
+            Some(Clicked::Heading(column)) => chooser.sort = chooser.sort.clicked(column),
+            None => {}
+        },
     }
     if refresh || req.is_some() {
         chooser.recent = None;
@@ -1050,44 +1471,172 @@ mod tests {
         assert!(bare_file("", &dir).is_none());
     }
 
-    #[test]
-    fn typing_narrows_the_list_by_command_line_or_command_id() {
-        let log = |name: &str, command: &str, trace_id: &str| ingest::RecentLog {
-            path: PathBuf::from(format!("/tmp/{name}")),
+    /// Noon on 2025-09-04, on a clock that tells the time in UTC.
+    fn noon() -> Clock {
+        Clock {
+            now: std::time::UNIX_EPOCH + Duration::from_secs(1_756_987_200),
+            zone: jiff::tz::TimeZone::UTC,
+        }
+    }
+
+    fn log(command: &str, trace_id: &str) -> ingest::RecentLog {
+        ingest::RecentLog {
+            path: PathBuf::from(format!("/tmp/{command}.pb.zst")),
             trace_id: trace_id.to_owned(),
             command: command.to_owned(),
             modified: None,
             bytes: 0,
-        };
-        let list = RecentList {
-            logs: Ok(vec![
-                log("a.pb.zst", "build", "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83"),
-                log("b.pb.zst", "test", "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94"),
-            ]),
-            command_lines: vec![
-                Some("build fbcode//demo:lib --show-output".to_owned()),
-                None,
-            ],
+        }
+    }
+
+    /// A list of `logs` with nothing read from any of them yet.
+    fn unread(logs: Vec<ingest::RecentLog>) -> RecentList {
+        RecentList {
+            invoked: vec![None; logs.len()],
+            outcomes: vec![None; logs.len()],
+            logs: Ok(logs),
             reading: None,
-        };
-        let shown = |filter: &str| -> Vec<String> {
-            list.rows(filter, SystemTime::now())
-                .into_iter()
-                .map(|(_, row)| row.command)
-                .collect()
-        };
-        assert_eq!(shown(""), ["build fbcode//demo:lib --show-output", "test"]);
+            checkout: None,
+        }
+    }
+
+    /// What `list` shows for `filter` in the order `sort` asks for, each row by its name.
+    fn shown(list: &RecentList, filter: &str, sort: Sort) -> Vec<String> {
+        list.rows(filter, &noon(), sort)
+            .into_iter()
+            .map(|(_, row)| row.label())
+            .collect()
+    }
+
+    #[test]
+    fn typing_narrows_the_list_by_command_line_or_command_id() {
+        let mut list = unread(vec![
+            log("build", "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83"),
+            log("test", "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94"),
+        ]);
+        list.invoked[0] = Some(ingest::Invoked {
+            args: ["build", "fbcode//demo:lib", "--show-output"]
+                .map(str::to_owned)
+                .to_vec(),
+            command_line: "build fbcode//demo:lib --show-output".to_owned(),
+            working_dir: "/repo".to_owned(),
+            started: None,
+        });
+        let shown = |filter: &str| shown(&list, filter, Sort::default());
+        let build = "build, 8f1c0e2a\u{2026}, fbcode//demo:lib, 0 B, /repo";
+        let test = "test, 9a2d1f3b\u{2026}, 0 B";
+        assert_eq!(shown(""), [build, test]);
         assert_eq!(
             shown("DEMO:lib"),
-            ["build fbcode//demo:lib --show-output"],
+            [build],
             "the case of what is typed does not matter"
         );
         assert_eq!(
-            shown("9A2D1F3B"),
-            ["test"],
-            "a Command ID finds its command"
+            shown("show-output"),
+            [build],
+            "an option is searched though the table does not show it"
+        );
+        assert_eq!(
+            shown("9A2D1F3B-5c88"),
+            [test],
+            "a Command ID finds its command, by more of it than the table shows"
         );
         assert!(shown("no such thing").is_empty());
+    }
+
+    #[test]
+    fn buck2s_own_housekeeping_is_listed_only_when_the_box_asks_for_it() {
+        let list = unread(vec![
+            log("build", "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83"),
+            log("clean-stale", "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94"),
+        ]);
+        let shown = |filter: &str| shown(&list, filter, Sort::default());
+        assert_eq!(shown(""), ["build, 8f1c0e2a\u{2026}, 0 B"]);
+        assert_eq!(shown("clean"), ["clean-stale, 9a2d1f3b\u{2026}, 0 B"]);
+        assert!(
+            HOUSEKEEPING
+                .iter()
+                .all(|command| ONLY_HOUSEKEEPING.contains(command)),
+            "the line shown when nothing else is listed should say what to search for"
+        );
+    }
+
+    #[test]
+    fn a_heading_puts_the_table_in_its_columns_order() {
+        let now = noon().now;
+        let list = unread(vec![
+            ingest::RecentLog {
+                modified: Some(now - Duration::from_secs(3600)),
+                bytes: 5 << 20,
+                ..log("build", "")
+            },
+            ingest::RecentLog {
+                modified: Some(now - Duration::from_secs(300)),
+                bytes: 300 << 10,
+                ..log("test", "")
+            },
+            log("query", ""),
+        ]);
+        let commands = |sort: Sort| -> Vec<String> {
+            list.rows("", &noon(), sort)
+                .into_iter()
+                .map(|(_, row)| row.cells[Col::Command as usize].clone())
+                .collect()
+        };
+        let newest_first = Sort::default();
+        assert_eq!(commands(newest_first), ["test", "build", "query"]);
+        let oldest_first = newest_first.clicked(Col::Timestamp);
+        assert_eq!(
+            commands(oldest_first),
+            ["build", "test", "query"],
+            "a command with no time to go by is last either way"
+        );
+        let largest_first = newest_first.clicked(Col::Size);
+        assert_eq!(commands(largest_first), ["build", "test", "query"]);
+        assert_eq!(
+            commands(largest_first.clicked(Col::Size)),
+            ["query", "test", "build"],
+            "a second click turns the order round"
+        );
+        assert_eq!(
+            commands(largest_first.clicked(Col::Command)),
+            ["test", "query", "build"],
+            "a column with no number is in the order of its text"
+        );
+    }
+
+    #[test]
+    fn a_time_is_told_by_its_day_and_its_time_of_day() {
+        let clock = noon();
+        let ago = |secs: u64| clock.day_and_time(clock.now - Duration::from_secs(secs));
+        assert_eq!(ago(5 * 60).as_deref(), Some("Today 11:55 AM"));
+        assert_eq!(
+            ago(12 * 3600).as_deref(),
+            Some("Today 12:00 AM"),
+            "midnight belongs to the day it starts"
+        );
+        assert_eq!(ago(12 * 3600 + 1).as_deref(), Some("Yesterday 11:59 PM"));
+        assert_eq!(ago(36 * 3600 + 60).as_deref(), Some("Sep 2 11:59 PM"));
+        assert_eq!(
+            ago(300 * 86_400).as_deref(),
+            Some("Nov 8, 2024 12:00 PM"),
+            "a day in another year is told with its year"
+        );
+
+        // the same instant is another time of day, and can be another day, in another zone
+        let west = Clock {
+            zone: jiff::tz::TimeZone::fixed(jiff::tz::offset(-8)),
+            ..clock
+        };
+        assert_eq!(
+            west.day_and_time(west.now).as_deref(),
+            Some("Today 4:00 AM")
+        );
+        assert_eq!(
+            west.day_and_time(west.now - Duration::from_secs(5 * 3600))
+                .as_deref(),
+            Some("Yesterday 11:00 PM")
+        );
     }
 
     #[test]
@@ -1154,7 +1703,7 @@ mod tests {
 
     #[test]
     fn a_recent_row_names_itself_even_with_nothing_to_go_on() {
-        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_757_000_000);
+        let clock = noon();
         let bare = ingest::RecentLog {
             path: PathBuf::from("/tmp/odd-name.pb.zst"),
             trace_id: String::new(),
@@ -1163,46 +1712,110 @@ mod tests {
             bytes: 0,
         };
         assert_eq!(
-            RecentRow::new(&bare, None, now).label(),
-            "odd-name.pb.zst, ?, 0 B"
+            RecentRow::new(&bare, None, None, None, &clock).label(),
+            "odd-name.pb.zst, 0 B"
         );
 
         let full = ingest::RecentLog {
             command: "build".to_owned(),
             trace_id: "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83".to_owned(),
-            modified: Some(now - Duration::from_secs(5 * 60 + 30)),
+            modified: Some(clock.now - Duration::from_secs(5 * 60 + 30)),
             bytes: 5 << 20,
             ..bare
         };
-        let row = RecentRow::new(&full, None, now);
-        assert_eq!(row.label(), "build, 5 min ago, 5.0 MiB");
-
-        let row = RecentRow::new(&full, Some("build fbcode//demo:lib"), now);
-        assert_eq!(row.label(), "build fbcode//demo:lib, 5 min ago, 5.0 MiB");
-
-        let ahead = ingest::RecentLog {
-            modified: Some(now + Duration::from_secs(90)),
-            ..full
-        };
+        let row = RecentRow::new(&full, None, None, None, &clock);
         assert_eq!(
-            RecentRow::new(&ahead, None, now).when,
-            "just now",
-            "a log written after this machine's idea of now is not from the future"
+            row.label(),
+            "Today 11:54 AM, build, 8f1c0e2a\u{2026}, 5.0 MiB",
+            "before anything is read from it, a log still has what its name and file say, and \
+             the time it was last written stands in for the time its command started"
         );
     }
 
     #[test]
-    fn a_recent_command_shows_its_command_line_once_its_header_is_read() {
-        let checkout = crate::temp_path("recent-command-lines");
+    fn a_row_shows_what_its_log_says_of_the_command_but_none_of_its_options() {
+        let clock = noon();
+        let log = ingest::RecentLog {
+            path: PathBuf::from("/repo/buck-out/v2/log/demo_events.pb.zst"),
+            trace_id: "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83".to_owned(),
+            command: "build".to_owned(),
+            modified: Some(clock.now - Duration::from_secs(2 * 3600)),
+            bytes: 5 << 20,
+        };
+        let invoked = ingest::Invoked {
+            args: [
+                "build",
+                "--show-output",
+                "@fbcode//mode/opt",
+                "fbcode//demo:lib",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            command_line: "build --show-output @fbcode//mode/opt fbcode//demo:lib".to_owned(),
+            working_dir: "/repo/fbcode".to_owned(),
+            started: Some(clock.now - Duration::from_secs(2 * 3600 + 90)),
+        };
+        let checkout = Some(Path::new("/repo"));
+        let row = RecentRow::new(
+            &log,
+            Some(&invoked),
+            Some(Outcome::Failed),
+            checkout,
+            &clock,
+        );
+        assert_eq!(
+            row.label(),
+            "Today 9:58 AM, build, Failed, 8f1c0e2a\u{2026}, opt, fbcode//demo:lib, 1.5 minutes, \
+             5.0 MiB, fbcode",
+            "it started at 9:58:30 and wrote the last of its log 90 seconds later"
+        );
+
+        let ended = |outcome| {
+            RecentRow::new(&log, Some(&invoked), outcome, checkout, &clock).cells
+                [Col::Outcome as usize]
+                .clone()
+        };
+        assert_eq!(ended(Some(Outcome::Success)), "Success");
+        assert_eq!(
+            [ended(Some(Outcome::Unknown)), ended(None)],
+            ["", ""],
+            "a command with no recorded end, and one whose log is not read yet, say nothing"
+        );
+    }
+
+    #[test]
+    fn where_a_command_started_is_shown_relative_to_the_checkout() {
+        let checkout = Some(Path::new("/repo"));
+        assert_eq!(started_in("/repo/fbcode/demo", checkout), "fbcode/demo");
+        assert_eq!(started_in("/repo", checkout), "checkout root");
+        assert_eq!(
+            started_in("/elsewhere/dir", checkout),
+            "/elsewhere/dir",
+            "a directory outside the checkout is shown as recorded"
+        );
+        assert_eq!(started_in("/repo/fbcode", None), "/repo/fbcode");
+    }
+
+    #[test]
+    fn a_row_fills_in_as_its_log_is_read() {
+        let checkout = crate::temp_path("recent-logs-read");
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
-        ingest::testlog::invocation_only_log(
+        ingest::testlog::finished_log(
             &logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb"),
             "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83",
-            &["buck2", "build", "fbcode//demo:lib", "--show-output"],
+            &ingest::testlog::Start {
+                args: &["buck2", "build", "fbcode//demo:lib", "--show-output"],
+                working_dir: &checkout.join("fbcode").to_string_lossy(),
+                at: SystemTime::now(),
+            },
+            &ingest::testlog::End {
+                succeeded: true,
+                bytes: 4096,
+            },
         );
-        // too short to hold a header, so it keeps the name its file gives it
+        // too short to hold a header, so it keeps only what its file gives it
         std::fs::write(
             logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb"),
             b"",
@@ -1213,21 +1826,22 @@ mod tests {
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(60);
         while list.reading.is_some() {
-            assert!(
-                Instant::now() < deadline,
-                "the command lines were never read"
-            );
+            assert!(Instant::now() < deadline, "the logs were never read");
             list.poll(&ctx);
             std::thread::yield_now();
         }
         std::fs::remove_dir_all(&checkout).unwrap();
 
-        let listed = list.logs.as_ref().expect("should list the checkout's logs");
-        let commands: Vec<String> = listed
-            .iter()
-            .zip(&list.command_lines)
-            .map(|(log, line)| RecentRow::new(log, line.as_deref(), SystemTime::now()).command)
-            .collect();
-        assert_eq!(commands, ["test", "build fbcode//demo:lib --show-output"]);
+        let rows = list.rows("", &Clock::system(), Sort::default());
+        let read = |command: &str| -> [String; 3] {
+            let (_, row) = rows
+                .iter()
+                .find(|(_, row)| row.cells[Col::Command as usize] == command)
+                .expect("should list the command");
+            [Col::Outcome, Col::Target, Col::StartedIn]
+                .map(|column| row.cells[column as usize].clone())
+        };
+        assert_eq!(read("build"), ["Success", "fbcode//demo:lib", "fbcode"]);
+        assert_eq!(read("test"), ["", "", ""]);
     }
 }

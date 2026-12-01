@@ -2037,19 +2037,26 @@ struct EmptyWindow {
     req: Option<gui::open::Request>,
 }
 
-/// The empty window over the checkout at `root`, 900 by 400.
+/// The moment the chooser's tests take it to be: 18:00 on 2026-11-21, UTC. The table names
+/// days and tells times of day, so a picture of it would otherwise depend on when and where the
+/// test ran.
+fn demo_now() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(1_795_284_000)
+}
+
+/// The empty window over the checkout at `root`, 1100 by 400.
 fn empty_window_harness(
     root: PathBuf,
     notice: Option<gui::open::Notice>,
 ) -> egui_kittest::Harness<'static, EmptyWindow> {
     let state = EmptyWindow {
-        chooser: gui::open::Chooser::default(),
+        chooser: gui::open::Chooser::at_utc(demo_now()),
         root,
         notice,
         req: None,
     };
     let h = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(900.0, 400.0))
+        .with_size(egui::vec2(1100.0, 400.0))
         .with_options(snapshot_options())
         .build_ui_state(
             |ui, w: &mut EmptyWindow| {
@@ -2069,11 +2076,20 @@ fn empty_window_harness(
 struct DemoCheckout {
     root: PathBuf,
     logs: PathBuf,
-    /// `buck2 build fbcode//demo:lib --show-output`: 5 MiB, written two and a half hours ago.
+    /// `buck2 build --show-output @fbcode//mode/opt fbcode//demo:lib`, started in `fbcode` the
+    /// evening before [`demo_now`]. It failed after 12 minutes and left a 5 MiB log. The chooser
+    /// calls it [`DEMO_BUILD`].
     build: PathBuf,
-    /// `buck2 test fbcode//demo:lib-unittest`: 300 KiB, written five and a half minutes ago.
+    /// `buck2 test fbcode//demo:lib-unittest -- --regex smoke`, started in the checkout's root
+    /// six minutes before [`demo_now`]. It passed after 45 seconds and left a 300 KiB log. The
+    /// chooser calls it [`DEMO_TEST`].
     test: PathBuf,
 }
+
+const DEMO_BUILD: &str = "Yesterday 9:18 PM, build, Failed, 8f1c0e2a\u{2026}, opt, \
+                          fbcode//demo:lib, 12 minutes, 5.0 MiB, fbcode";
+const DEMO_TEST: &str = "Today 5:53 PM, test, Success, 9a2d1f3b\u{2026}, \
+                         fbcode//demo:lib-unittest, 45 s, 300.0 KiB, checkout root";
 
 impl DemoCheckout {
     fn new() -> Self {
@@ -2089,31 +2105,56 @@ impl DemoCheckout {
         let build =
             logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
         let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
-        // Fixed sizes, and write times a fixed distance back from now, so the listing draws the
-        // same text on every run.
-        let now = std::time::SystemTime::now();
-        for (log, args, bytes, age) in [
+        // Fixed sizes, and times fixed against `demo_now`, so the listing draws the same text
+        // on every run.
+        let build_args = [
+            "buck2",
+            "build",
+            "--show-output",
+            "@fbcode//mode/opt",
+            "fbcode//demo:lib",
+        ];
+        let test_args = [
+            "buck2",
+            "test",
+            "fbcode//demo:lib-unittest",
+            "--",
+            "--regex",
+            "smoke",
+        ];
+        for (log, args, started_in, succeeded, bytes, age, took) in [
             (
                 &build,
-                ["buck2", "build", "fbcode//demo:lib", "--show-output"].as_slice(),
+                build_args.as_slice(),
+                root.join("fbcode"),
+                false,
                 5 << 20,
-                Duration::from_secs(2 * 3600 + 30 * 60),
+                Duration::from_secs(20 * 3600 + 30 * 60),
+                Duration::from_secs(12 * 60),
             ),
             (
                 &test,
-                ["buck2", "test", "fbcode//demo:lib-unittest"].as_slice(),
+                test_args.as_slice(),
+                root.clone(),
+                true,
                 300 << 10,
                 Duration::from_secs(5 * 60 + 30),
+                Duration::from_secs(45),
             ),
         ] {
-            retrace::ingest::testlog::invocation_only_log(
+            let ended = demo_now() - age;
+            retrace::ingest::testlog::finished_log(
                 log,
                 retrace::ingest::testlog::RUN_ID,
-                args,
+                &retrace::ingest::testlog::Start {
+                    args,
+                    working_dir: &started_in.to_string_lossy(),
+                    at: ended - took,
+                },
+                &retrace::ingest::testlog::End { succeeded, bytes },
             );
             let file = std::fs::OpenOptions::new().write(true).open(log).unwrap();
-            file.set_len(bytes).unwrap();
-            file.set_modified(now - age).unwrap();
+            file.set_modified(ended).unwrap();
         }
         Self {
             root,
@@ -2136,18 +2177,19 @@ impl Drop for DemoCheckout {
     }
 }
 
-/// A bare `retrace` at a terminal opens on this window. Each recent command shows the command
-/// line it ran. Clicking one opens that command's log, and a Command ID typed into the box opens
-/// that build. The list picks up logs written while it was on screen on Refresh, and after an
-/// Open.
+/// A bare `retrace` at a terminal opens on this window. Each recent command is a row of the
+/// table: when it started, its subcommand, how it ended, its Command ID, mode and target, how
+/// long it took, the size of its log and where it was started, without its options.
+/// Clicking a row opens that command's log, and a Command ID typed into the box opens that build.
+/// The list picks up logs written while it was on screen on Refresh, and after an Open.
 #[test]
 fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     let checkout = DemoCheckout::new();
     let mut h = empty_window_harness(checkout.root.clone(), None);
     settle(&mut h);
     assert!(h.state().req.is_none(), "drawing the window opens nothing");
-    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
-    h.get_by_label("build fbcode//demo:lib --show-output, 2 hr ago, 5.0 MiB");
+    h.get_by_label(DEMO_TEST);
+    h.get_by_label(DEMO_BUILD);
     assert!(
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
             .accesskit_node()
@@ -2187,8 +2229,7 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
     settle(&mut h);
     assert!(h.query_by_label_contains("query, ").is_none());
-    h.get_by_label_contains("build fbcode//demo:lib --show-output")
-        .click();
+    h.get_by_label(DEMO_BUILD).click();
     settle(&mut h);
     match h.state_mut().req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
@@ -2235,10 +2276,9 @@ fn empty_window_with_typed(
 fn typing_narrows_the_list_and_enter_opens_the_one_command_left() {
     let checkout = DemoCheckout::new();
     let mut h = empty_window_with_typed(&checkout, "LIB-unit");
-    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    h.get_by_label(DEMO_TEST);
     assert!(
-        h.query_by_label_contains("build fbcode//demo:lib")
-            .is_none(),
+        h.query_by_label(DEMO_BUILD).is_none(),
         "a command the text is not found in should leave the list"
     );
     h.key_press(egui::Key::Enter);
@@ -2326,10 +2366,9 @@ fn a_pasted_link_or_log_path_shows_the_listed_command_it_names() {
     let path = checkout.build.to_string_lossy().into_owned();
     for pasted in [link, path.as_str()] {
         let h = empty_window_with_typed(&checkout, pasted);
-        h.get_by_label_contains("build fbcode//demo:lib");
+        h.get_by_label(DEMO_BUILD);
         assert!(
-            h.query_by_label_contains("test fbcode//demo:lib-unittest")
-                .is_none(),
+            h.query_by_label(DEMO_TEST).is_none(),
             "{pasted} should narrow the list to the command it names"
         );
         assert!(
@@ -2354,7 +2393,7 @@ fn a_newest_command_with_no_actions_gives_way_to_the_list_with_the_reason() {
     h.get_by_label_contains(
         "The newest command, 9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94, ran no actions",
     );
-    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    h.get_by_label(DEMO_TEST);
     snapshot(&mut h, "empty_window_nothing_to_show");
 }
 
@@ -2409,6 +2448,13 @@ fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'sta
     h.run();
     h.get_by_label("Commands\u{2026}").click();
     settle(&mut h);
+    assert!(
+        h.state().open.chooser.is_some(),
+        "the Commands item of the Open menu should open the list"
+    );
+    // the popup the menu opened goes by this machine's clock, and a picture needs a fixed one
+    h.state_mut().open.chooser = Some(gui::open::Chooser::at_utc(demo_now()));
+    settle(&mut h);
     h
 }
 
@@ -2418,11 +2464,10 @@ fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'sta
 fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
     let checkout = DemoCheckout::new();
     let mut h = commands_popup_harness(&checkout);
-    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    h.get_by_label(DEMO_TEST);
     snapshot(&mut h, "commands_window");
 
-    h.get_by_label_contains("build fbcode//demo:lib --show-output")
-        .click();
+    h.get_by_label(DEMO_BUILD).click();
     settle(&mut h);
     match h.state_mut().open.req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
@@ -2468,4 +2513,108 @@ fn escape_closes_the_commands_popup_without_opening_anything() {
     settle(&mut h);
     assert!(h.state().open.chooser.is_none());
     assert!(h.state().open.req.is_none());
+}
+
+/// A command with more targets than fit across the window is not cut short. Its row runs past the
+/// window's edge, where scrolling sideways reaches it.
+#[test]
+fn a_row_wider_than_the_window_runs_past_its_edge_instead_of_being_cut_short() {
+    let checkout = DemoCheckout::new();
+    let targets: Vec<String> = (0..12)
+        .map(|n| format!("fbcode//demo/a/long/path/to/package/number/{n}:target"))
+        .collect();
+    let args: Vec<&str> = ["buck2", "build"]
+        .into_iter()
+        .chain(targets.iter().map(String::as_str))
+        .collect();
+    retrace::ingest::testlog::invocation_only_log(
+        &checkout
+            .logs
+            .join("20261120-110000_build_3d4e5f60-7182-493a-a4b5-c6d7e8f9012a_events.pb"),
+        retrace::ingest::testlog::RUN_ID,
+        &retrace::ingest::testlog::Start {
+            args: &args,
+            working_dir: &checkout.root.to_string_lossy(),
+            at: std::time::SystemTime::now(),
+        },
+    );
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let row = h.get_by_label_contains(&targets.join(" ")).rect();
+    assert!(
+        row.right() > 1100.0,
+        "a row with every target in it should be wider than the 1100-point window, not {row:?}"
+    );
+    assert_eq!(
+        h.get_by_label(DEMO_TEST).rect().right(),
+        row.right(),
+        "every row is as wide as the widest, so the columns line up"
+    );
+}
+
+/// A click on a heading puts the table in that column's order, and a second click turns the
+/// order round.
+#[test]
+fn a_click_on_a_heading_reorders_the_table() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let build_is_first = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_label(DEMO_BUILD).rect().top() < h.get_by_label(DEMO_TEST).rect().top()
+    };
+    assert!(
+        !build_is_first(&h),
+        "the newest command should be first to begin with"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
+        .click();
+    settle(&mut h);
+    assert!(
+        build_is_first(&h),
+        "the command with the largest log should be first"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
+        .click();
+    settle(&mut h);
+    assert!(
+        !build_is_first(&h),
+        "a second click should turn the order round"
+    );
+}
+
+/// The commands buck2 runs for its own housekeeping are left out of the list until the box asks
+/// for them.
+#[test]
+fn housekeeping_commands_are_listed_only_when_searched_for() {
+    let checkout = DemoCheckout::new();
+    checkout.run_later("clean-stale", "4e5f6071-8293-4a4b-b5c6-d7e8f9012a3b");
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_TEST);
+    assert!(h.query_by_label_contains("clean-stale").is_none());
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("stale");
+    settle(&mut h);
+    h.get_by_label_contains("clean-stale");
+}
+
+/// A checkout whose only logs are of buck2's own housekeeping has logs. The list says what they
+/// are and how to see them, not that there are none.
+#[test]
+fn a_checkout_with_nothing_but_housekeeping_says_so() {
+    let checkout = DemoCheckout::new();
+    std::fs::remove_file(&checkout.build).unwrap();
+    std::fs::remove_file(&checkout.test).unwrap();
+    checkout.run_later("clean-stale", "4e5f6071-8293-4a4b-b5c6-d7e8f9012a3b");
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("only buck2's own housekeeping so far");
+    assert!(h.query_by_label_contains("no local logs").is_none());
+
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("stale");
+    settle(&mut h);
+    h.get_by_label_contains("clean-stale, 4e5f6071");
 }

@@ -242,6 +242,12 @@ impl Collector {
         self.warn("A missing or invalid event timestamp was rejected; any open profile interval with that span ID was invalidated, not closed by a later end.");
     }
 
+    /// How the command ended, in the words of its recorded result, once [`Self::result`] has
+    /// been given one that says.
+    pub(super) fn result_outcome(&self) -> Option<&str> {
+        self.profile.result_outcome.as_deref()
+    }
+
     pub(super) fn result(&mut self, value: &StreamValue) {
         use buck2_cli_proto::command_result::Result;
         let StreamValue::Result(result) = value else {

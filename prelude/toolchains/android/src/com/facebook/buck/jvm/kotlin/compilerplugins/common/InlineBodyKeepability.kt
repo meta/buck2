@@ -1256,7 +1256,8 @@ class InlineBodyKeepability(
    * lowered in place (not in a lambda that is not inlined, which the backend may compile to its own
    * class, or in a local function or a default value), and their enums must be in the ABI. Any
    * other declaration with such a `when` (a property initializer or delegate, an `init` block, a
-   * constructor, an enum entry), or one in a value class, still rejects the kept body.
+   * constructor, an enum entry), or one in a value class, still rejects the kept body, and so do
+   * the property initializers and `init` blocks of the class's companion object.
    */
   @OptIn(DirectDeclarationsAccess::class)
   private fun whenMappingsRejectReason(function: FirFunction): String? {
@@ -1303,6 +1304,23 @@ class InlineBodyKeepability(
             else -> if (hasEnumWhenShapes(declaration)) unkept(declaration) else null
           }
       if (reason != null) return reason
+    }
+    // The backend moves the backing fields of a companion object's properties, with their
+    // initializers, and its `init` blocks into the outer class before it lowers `when`s.
+    val companion =
+        owner?.declarations?.firstOrNull { it is FirRegularClass && it.status.isCompanion }
+            as FirRegularClass?
+    for (declaration in companion?.declarations.orEmpty()) {
+      val initializers =
+          when (declaration) {
+            is FirProperty -> listOfNotNull(declaration.initializer, declaration.delegate)
+            is FirAnonymousInitializer -> listOf(declaration)
+            else -> emptyList()
+          }
+      if (initializers.any { hasEnumWhenShapes(it) }) {
+        return "not lowerable: when over enum; `${companion!!.name}.${displayName(declaration)}`, " +
+            "whose initializer the backend moves into this class, shares its `\$WhenMappings` class"
+      }
     }
     return null
   }

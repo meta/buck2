@@ -15,8 +15,12 @@ package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadEnumWhens
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadLocalClasses
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadLocalDelegatedProperties
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadLocalFunctions
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasEnumWhenShapes
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalClassShapes
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalDelegatedPropertyShapes
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalFunctionShapes
 import org.jetbrains.kotlin.builtins.StandardNames
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
@@ -118,6 +122,9 @@ private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
       is FirAnonymousInitializer ->
           if (declaration.body.isUnresolved()) {
             if (hasEnumWhenShapes(declaration.body!!)) declaration.emptiedBodyHadEnumWhens = true
+            if (hasLocalDelegatedPropertyShapes(declaration.body!!)) {
+              declaration.emptiedBodyHadLocalDelegatedProperties = true
+            }
             declaration.replaceBody(buildEmptyExpressionBlock())
           }
       else -> {}
@@ -159,6 +166,11 @@ private fun FirFunction.emptyUnresolvedBody() {
     // A kept inline body's `when` over an enum shares the class's `$WhenMappings` tables with the
     // `when`s of every other body of the class (see InlineBodyKeepability).
     if (hasEnumWhenShapes(body)) emptiedBodyHadEnumWhens = true
+    // A kept inline body's local delegated properties are numbered with the local functions of an
+    // earlier same-named declaration, and with every local delegated property of the class (see
+    // InlineBodyKeepability).
+    if (hasLocalFunctionShapes(body)) emptiedBodyHadLocalFunctions = true
+    if (hasLocalDelegatedPropertyShapes(body)) emptiedBodyHadLocalDelegatedProperties = true
     replaceBody(buildEmptyExpressionBlock())
   }
 }

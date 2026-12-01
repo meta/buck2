@@ -110,6 +110,10 @@ private object EmptiedBodyHadLocalClassesKey : FirDeclarationDataKey()
 
 private object EmptiedBodyHadEnumWhensKey : FirDeclarationDataKey()
 
+private object EmptiedBodyHadLocalFunctionsKey : FirDeclarationDataKey()
+
+private object EmptiedBodyHadLocalDelegatedPropertiesKey : FirDeclarationDataKey()
+
 /**
  * Set on a declaration whose unresolved body the ABI pipeline emptied when that body had local
  * classes (see [hasLocalClassShapes]), which keepability can no longer see in the body itself.
@@ -136,6 +140,65 @@ fun hasLocalClassShapes(element: FirElement): Boolean {
                   (element is FirRegularClass && element.symbol.classId.isLocal) ||
                   (element is FirDeclaration && element.emptiedBodyHadLocalClasses == true)
           ) {
+            found = true
+            return
+          }
+          element.acceptChildren(this)
+        }
+      },
+  )
+  return found
+}
+
+/**
+ * Set on a declaration whose unresolved body the ABI pipeline emptied when that body had local
+ * functions or local delegated properties (see [hasLocalFunctionShapes]), which keepability can no
+ * longer see in the body itself.
+ */
+var FirDeclaration.emptiedBodyHadLocalFunctions: Boolean? by
+    FirDeclarationDataRegistry.data(EmptiedBodyHadLocalFunctionsKey)
+
+/**
+ * Whether [element] declares a function that the JVM backend lifts into the enclosing class as a
+ * local function: a named local function, or a local delegated property, whose accessors become
+ * `name$lambda-N` methods. Includes bodies emptied before body resolution. Works on raw and on
+ * resolved FIR; members of anonymous objects count too, which over-approximates.
+ */
+fun hasLocalFunctionShapes(element: FirElement): Boolean =
+    (element as? FirDeclaration)?.emptiedBodyHadLocalFunctions == true ||
+        hasNested(element) {
+          (it is FirFunction && it.symbol is FirNamedFunctionSymbol) ||
+              (it is FirProperty && it.delegate != null) ||
+              (it is FirDeclaration && it.emptiedBodyHadLocalFunctions == true)
+        }
+
+/**
+ * Set on a declaration whose unresolved body the ABI pipeline emptied when that body had local
+ * delegated properties (see [hasLocalDelegatedPropertyShapes]).
+ */
+var FirDeclaration.emptiedBodyHadLocalDelegatedProperties: Boolean? by
+    FirDeclarationDataRegistry.data(EmptiedBodyHadLocalDelegatedPropertiesKey)
+
+/**
+ * Whether [element] declares a delegated property nested in it: a local delegated property, or a
+ * delegated member of an anonymous object, which over-approximates. Includes bodies emptied before
+ * body resolution. Works on raw and on resolved FIR.
+ */
+fun hasLocalDelegatedPropertyShapes(element: FirElement): Boolean =
+    (element as? FirDeclaration)?.emptiedBodyHadLocalDelegatedProperties == true ||
+        hasNested(element) {
+          (it is FirProperty && it.delegate != null) ||
+              (it is FirDeclaration && it.emptiedBodyHadLocalDelegatedProperties == true)
+        }
+
+/** Whether [shape] holds for anything nested in [element], not counting [element] itself. */
+private fun hasNested(element: FirElement, shape: (FirElement) -> Boolean): Boolean {
+  var found = false
+  element.acceptChildren(
+      object : FirVisitorVoid() {
+        override fun visitElement(element: FirElement) {
+          if (found) return
+          if (shape(element)) {
             found = true
             return
           }
@@ -282,10 +345,11 @@ class InlineBodyKeepability(
     function.accept(visitor)
     visitor.rejectDetail?.let { rejectDetails[function] = it }
     if (visitor.keepable && lowerableOnly) {
-      localClassNumberingRejectReason(function)?.let {
-        rejectDetails[function] = it
-        return false
-      }
+      (localClassNumberingRejectReason(function) ?: localDelegatedPropertyRejectReason(function))
+          ?.let {
+            rejectDetails[function] = it
+            return false
+          }
     }
     return visitor.keepable
   }
@@ -946,6 +1010,92 @@ class InlineBodyKeepability(
    * name of the marker variable of an inline call (`$i$a$-all-Outer$name$2`; an `Array` lambda has
    * none), so it is not counted here.
    */
+  /**
+   * The JVM backend lifts the accessors of a local delegated property into private methods of the
+   * enclosing class, named after the enclosing declaration (`name$lambda-N`), which the kept body
+   * calls through synthetic `access$name$lambda-N` accessors. N continues one counter per class and
+   * name across the same-named declarations, in declaration order: lambdas, local functions and
+   * local delegated properties of an earlier same-named function or property take numbers from it.
+   * The backend also numbers every local delegated property of a class (`<v#N>`) for the
+   * `KProperty` objects it creates when `getValue` or `setValue` reads its property. Inside a
+   * lambda, that object lives in the lambda's class, which a consumer regenerates, with the number
+   * of the enclosing class; in the body itself it lives in the lifted private method, which no
+   * consumer reads. The source-only ABI lowers only kept bodies, so both numbers match the full
+   * compile only when the bodies it empties take none of them.
+   */
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun localDelegatedPropertyRejectReason(function: FirFunction): String? {
+    var inLambda = false
+    var found = false
+    function.acceptChildren(
+        object : FirVisitorVoid() {
+          var depth = 0
+
+          override fun visitElement(element: FirElement) {
+            if (element is FirProperty && element.delegate != null) {
+              found = true
+              if (depth > 0) inLambda = true
+            }
+            val nested = element is FirAnonymousFunction || element is FirAnonymousObject
+            if (nested) depth++
+            element.acceptChildren(this)
+            if (nested) depth--
+          }
+        },
+    )
+    if (!found) return null
+    val name = (function.symbol as? FirNamedFunctionSymbol)?.name
+    if (name != null) {
+      for (declaration in containerDeclarations(function)) {
+        if (declaration === function) break
+        val sameName =
+            when (declaration) {
+              is FirFunction -> (declaration.symbol as? FirNamedFunctionSymbol)?.name == name
+              is FirProperty -> declaration.name == name
+              else -> false
+            }
+        if (!sameName) continue
+        if (!hasLocalClassShapes(declaration) && !hasLocalFunctionShapes(declaration)) continue
+        if (declaration is FirFunction && declaration.isInline && isKeepable(declaration)) continue
+        return "not lowerable: local delegated property; an earlier `$name`, whose body the " +
+            "source-only ABI does not keep, takes the first numbers of its accessor methods"
+      }
+    }
+    if (!inLambda) return null
+    val symbol = (function as? FirPropertyAccessor)?.propertySymbol ?: function.symbol
+    val classId = symbol.callableId?.classId
+    val declarations =
+        if (classId != null) regularClass(classId)?.declarations
+        else session.firProvider.getFirCallableContainerFile(symbol)?.declarations
+    if (declarations == null) {
+      return "not lowerable: local delegated property in a lambda outside a known class"
+    }
+    fun isKept(other: FirFunction) = other === function || (isCandidate(other) && isKeepable(other))
+    for (declaration in declarations) {
+      val unkept =
+          when (declaration) {
+            // A nested class numbers its own local delegated properties.
+            is FirRegularClass,
+            is FirTypeAlias -> false
+            is FirProperty ->
+                listOfNotNull(declaration.initializer, declaration.delegate).any {
+                  hasLocalDelegatedPropertyShapes(it)
+                } ||
+                    listOfNotNull(declaration.getter, declaration.setter).any {
+                      hasLocalDelegatedPropertyShapes(it) && !isKept(it)
+                    }
+            is FirFunction -> hasLocalDelegatedPropertyShapes(declaration) && !isKept(declaration)
+            else -> hasLocalDelegatedPropertyShapes(declaration)
+          }
+      if (unkept) {
+        return "not lowerable: local delegated property in a lambda; " +
+            "`${displayName(declaration)}`, whose body the source-only ABI does not keep, has " +
+            "local delegated properties numbered with it"
+      }
+    }
+    return null
+  }
+
   private fun hasOwnLocalClasses(function: FirFunction): Boolean {
     val inlinedLambdas = HashSet<FirAnonymousFunction>()
     function.accept(
@@ -1006,17 +1156,18 @@ class InlineBodyKeepability(
    * classes and multi-field value classes, and, in the body (see [Visitor]), local classes and
    * functions, anonymous objects with a delegated supertype, local classes numbered after an
    * earlier same-named declaration, `when` over an enum in a class whose other bodies the ABI does
-   * not keep have one too (see [whenMappingsRejectReason]), `entries` of a library enum (a class
-   * generated next to the caller), callable references to declarations the ABI does not carry,
-   * non-Kotlin annotations other than opt-in markers (compiler plugins rewrite annotated code),
-   * reads of own `const val`s whose value did not survive (unresolvable initializers), uses of own
-   * inline properties and calls to own inline functions that are not kept, and own declarations the
-   * ABI does not carry with the same signature: members of private classes, private constructors
-   * and `const val`s, and private inline callees, whose bodies are not kept. Other private and
-   * protected functions and properties are lowerable: the kept body reaches them through a
-   * synthetic accessor that the backend generates as in the full compile. Default argument values
-   * are checked by the same visitor as ordinary body expressions instead (safe ones are kept with
-   * real values; the backend emits the `$default` bridge from them).
+   * not keep have one too (see [whenMappingsRejectReason]), local delegated properties numbered
+   * after bodies the ABI does not keep (see [localDelegatedPropertyRejectReason]), `entries` of a
+   * library enum (a class generated next to the caller), callable references to declarations the
+   * ABI does not carry, non-Kotlin annotations other than opt-in markers (compiler plugins rewrite
+   * annotated code), reads of own `const val`s whose value did not survive (unresolvable
+   * initializers), uses of own inline properties and calls to own inline functions that are not
+   * kept, and own declarations the ABI does not carry with the same signature: members of private
+   * classes, private constructors and `const val`s, and private inline callees, whose bodies are
+   * not kept. Other private and protected functions and properties are lowerable: the kept body
+   * reaches them through a synthetic accessor that the backend generates as in the full compile.
+   * Default argument values are checked by the same visitor as ordinary body expressions instead
+   * (safe ones are kept with real values; the backend emits the `$default` bridge from them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null
@@ -1321,8 +1472,12 @@ class InlineBodyKeepability(
                     isLowerableCallee(it.unwrapFakeOverrides(), throughAccessorAllowed = false) &&
                     !hasComposeSignature(it.unwrapFakeOverrides())
               }
+          // The accessors of a local delegated property are lifted into the enclosing class from
+          // the same IR as in the full compile; see [localDelegatedPropertyRejectReason].
           is FirPropertyAccessor ->
-              element === function || element.propertySymbol.isMemberOfLocalClass()
+              element === function ||
+                  element.propertySymbol.isMemberOfLocalClass() ||
+                  (element.propertySymbol.isLocal && element.propertySymbol.fir.delegate != null)
           is FirFunction -> element === function || element.symbol.isMemberOfLocalClass()
           is FirAnnotation ->
               annotationFqn(element)?.let { isKeepableAnnotation(it, pluginTriggerAnnotations) } ==

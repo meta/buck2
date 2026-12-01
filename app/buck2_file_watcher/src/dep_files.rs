@@ -25,6 +25,13 @@ pub trait DepFileCache: Allocative + Send + Sync + 'static {
 
     /// Removes remotely produced state while retaining locally produced state.
     fn clear_non_local(&self);
+
+    /// Drops from memory what the cache can get back from disk when a lookup needs it. Returns
+    /// how many entries it dropped something of.
+    fn evict(&self) -> u64;
+
+    /// How many entries are in memory.
+    fn entry_count(&self) -> u64;
 }
 
 /// Factory supplied by the action implementation to preserve crate layering.

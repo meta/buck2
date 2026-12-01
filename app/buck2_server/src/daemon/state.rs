@@ -886,6 +886,7 @@ impl TenantState {
             .await?;
 
         let dep_file_cache = create_dep_file_cache();
+        eviction_gate.add_dep_files(&dep_file_cache);
 
         let file_watcher = if init_ctx.in_process
             && root_config

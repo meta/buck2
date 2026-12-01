@@ -23,6 +23,7 @@ use buck2_error::ErrorTag;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_events::dispatch::span_async;
 use buck2_execute::materialize::materializer::HasMaterializer;
+use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_server_ctx::commands::command_end;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
 use buck2_server_ctx::ctx::ServerCommandDiceContext;
@@ -35,6 +36,7 @@ use starlark::pagable::starlark_deserialization_state_retained_bytes;
 use starlark::pagable::starlark_serialization_state_retained_bytes;
 
 use crate::ctx::ServerCommandContext;
+use crate::paging::EvictionGate;
 use crate::paging::evict_backed_measured;
 use crate::paging::evict_lru_measured;
 use crate::paging::page_out_in_progress;
@@ -48,6 +50,8 @@ pub(crate) async fn hydration_command(
     req: buck2_cli_proto::HydrationRequest,
 ) -> buck2_error::Result<buck2_cli_proto::HydrationResponse> {
     let dice = ctx.base_context.tenant.dice_manager.unsafe_dice().dupe();
+    let dep_files = ctx.base_context.tenant.repo.dep_file_cache.dupe();
+    let eviction_gate = ctx.base_context.tenant.eviction_gate.dupe();
     let subcommand = HydrationSubcommand::try_from(req.subcommand)?;
     // These wait for the idle page-out before the command takes its DICE admission lease: the
     // idle page-out waits for every transaction to end, so waiting while holding one would never
@@ -59,7 +63,12 @@ pub(crate) async fn hydration_command(
         HydrationSubcommand::PageOut | HydrationSubcommand::PageIn => stop_idle_page_out().await,
         _ => {}
     }
-    let command = HydrationServerCommand { dice, subcommand };
+    let command = HydrationServerCommand {
+        dice,
+        dep_files,
+        eviction_gate,
+        subcommand,
+    };
     let server_ctx: &dyn ServerCommandContextTrait = ctx;
     let start_event = server_ctx
         .command_start_event(buck2_data::HydrationCommandStart {}.into())
@@ -97,6 +106,11 @@ pub(crate) async fn hydration_command(
 
 struct HydrationServerCommand {
     dice: Arc<Dice>,
+    /// The tenant's, for what `status` reports.
+    dep_files: Arc<dyn DepFileCache>,
+    /// The engine's, which a page-out and an eviction go through: they cover every tenant on
+    /// the engine.
+    eviction_gate: Arc<EvictionGate>,
     subcommand: HydrationSubcommand,
 }
 
@@ -108,8 +122,13 @@ impl HydrationServerCommand {
         match self.subcommand {
             HydrationSubcommand::PageOut => {
                 // Never cancelled: holds the exclusive command lock.
-                let (result, summary) =
-                    page_out_measured(&self.dice, || false, server_ctx.events()).await;
+                let (result, summary) = page_out_measured(
+                    &self.dice,
+                    &self.eviction_gate,
+                    || false,
+                    server_ctx.events(),
+                )
+                .await;
                 result?;
                 Ok(buck2_cli_proto::HydrationResponse {
                     page_out_summary: Some(summary),
@@ -124,13 +143,16 @@ impl HydrationServerCommand {
                 Ok(buck2_cli_proto::HydrationResponse::default())
             }
             HydrationSubcommand::Evict | HydrationSubcommand::EvictLru => {
-                let evicted = if self.subcommand == HydrationSubcommand::EvictLru {
-                    evict_lru_measured(&self.dice).await?
-                } else {
-                    evict_backed_measured(&self.dice).await
-                };
+                let (evicted, dep_file_entries) =
+                    if self.subcommand == HydrationSubcommand::EvictLru {
+                        evict_lru_measured(&self.dice, &self.eviction_gate).await?
+                    } else {
+                        evict_backed_measured(&self.dice, &self.eviction_gate).await
+                    };
                 Ok(buck2_cli_proto::HydrationResponse {
-                    summary: Some(format!("evicted {evicted} backed DICE values\n")),
+                    summary: Some(format!(
+                        "evicted {evicted} backed DICE values and {dep_file_entries} dep-file entries\n"
+                    )),
                     ..Default::default()
                 })
             }
@@ -149,6 +171,7 @@ impl HydrationServerCommand {
                     summary: Some(format_status_summary(
                         &status,
                         page_out_in_progress(),
+                        self.dep_files.entry_count(),
                         starlark_serialization_state_bytes,
                         starlark_deserialization_state_bytes,
                     )),
@@ -162,6 +185,7 @@ impl HydrationServerCommand {
 fn format_status_summary(
     status: &PagableStatus,
     page_out_in_progress: bool,
+    dep_file_entries: u64,
     starlark_serialization_state_bytes: Option<usize>,
     starlark_deserialization_state_bytes: Option<usize>,
 ) -> String {
@@ -184,6 +208,7 @@ fn format_status_summary(
         "idle page-out in progress: {}\n",
         if page_out_in_progress { "yes" } else { "no" }
     ));
+    summary.push_str(&format!("dep-file entries in memory: {dep_file_entries}\n"));
     if let Some(bytes) = starlark_serialization_state_bytes {
         summary.push_str(&format!(
             "starlark serialization state retained bytes: {bytes}\n"

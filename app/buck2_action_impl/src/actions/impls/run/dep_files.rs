@@ -292,6 +292,16 @@ impl ShardedDepFiles {
         self.map.clear();
     }
 
+    fn entry_count(&self) -> u64 {
+        self.map
+            .iter()
+            .map(|slot| match slot.value() {
+                ConfigActionSlot::One(..) => 1,
+                ConfigActionSlot::Many(entries) => entries.len() as u64,
+            })
+            .sum()
+    }
+
     /// Number of cached logical actions (approximate; used only for logging).
     fn len(&self) -> usize {
         self.map.len()
@@ -318,6 +328,15 @@ impl DepFileCache for ShardedDepFiles {
             "Number of remaining local dep file slots is: {}",
             self.len()
         );
+    }
+
+    fn evict(&self) -> u64 {
+        // Nothing an entry holds is anywhere else yet.
+        0
+    }
+
+    fn entry_count(&self) -> u64 {
+        ShardedDepFiles::entry_count(self)
     }
 }
 

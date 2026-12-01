@@ -51,6 +51,7 @@ use buck2_node::attrs::spec::AttributeSpec;
 use buck2_node::attrs::values::SortedAttrValues;
 use buck2_node::rule_type::StarlarkRuleType;
 use buck2_util::strong_hasher::Blake3StrongHasher;
+use buck2_util::strong_hasher::ContentIdentity;
 use cmp_any::PartialEqAny;
 use compact_str::CompactString;
 use dupe::Dupe;
@@ -91,8 +92,9 @@ pub(crate) struct AnonTarget {
     exec_cfg: ConfigurationNoExec,
     /// Variant of the anon target, either bxl or bzl.
     variant: AnonTargetVariant,
-    /// The cached strong hash value - we do have to cache this, it's quite perf sensitive
-    strong_hash: u64,
+    /// The cached content identity - we do have to cache this, it's quite perf sensitive.
+    /// Output paths, `Display` and hashes that include this target use its first 64 bits.
+    strong_hash: ContentIdentity<AnonTarget>,
     /// Cached hash value
     hash: u64,
 }
@@ -109,7 +111,7 @@ impl fmt::Display for AnonTarget {
             f,
             "{} (anon: {:016x}) ({})",
             self.name(),
-            self.strong_hash,
+            self.strong_hash64(),
             self.exec_cfg()
         )
     }
@@ -123,7 +125,7 @@ impl Hash for AnonTarget {
 
 impl StrongHash for AnonTarget {
     fn strong_hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.strong_hash);
+        state.write_u64(self.strong_hash64());
     }
 }
 
@@ -134,7 +136,7 @@ impl AnonTarget {
         buck2_data::AnonTarget {
             name: Some(self.name().as_proto()),
             execution_configuration: Some(self.exec_cfg().cfg().as_proto()),
-            hash: format!("{:016x}", self.strong_hash),
+            hash: format!("{:016x}", self.strong_hash64()),
         }
     }
 
@@ -161,7 +163,7 @@ impl AnonTarget {
         attrs.strong_hash(&mut strong_hash);
         exec_cfg.strong_hash(&mut strong_hash);
         variant.strong_hash(&mut strong_hash);
-        let strong_hash = strong_hash.finish();
+        let strong_hash = ContentIdentity::new(strong_hash.finalize128());
 
         AnonTarget {
             name,
@@ -172,6 +174,11 @@ impl AnonTarget {
             hash: full_hash,
             strong_hash,
         }
+    }
+
+    /// The 64-bit strong hash, which names the output directory.
+    pub(crate) fn strong_hash64(&self) -> u64 {
+        self.strong_hash.prefix64()
     }
 
     pub(crate) fn name(&self) -> &TargetLabel {
@@ -298,7 +305,7 @@ impl BaseDeferredKeyDyn for AnonTarget {
     }
 
     fn strong_hash(&self) -> u64 {
-        self.strong_hash
+        self.strong_hash64()
     }
 
     fn make_hashed_path(
@@ -317,7 +324,7 @@ impl BaseDeferredKeyDyn for AnonTarget {
             // key hash: this hex is baked into existing output paths, and
             // padding it would change ~1/16 of anon paths and invalidate
             // their action cache entries.
-            write!(&mut configuration_path_hash, "{:x}", self.strong_hash)
+            write!(&mut configuration_path_hash, "{:x}", self.strong_hash64())
                 .expect("u64 hex formatting fits in 16 bytes");
             configuration_path_hash.as_str()
         } else if let Some(content_hash) = content_hash {

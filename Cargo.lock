@@ -3547,6 +3547,7 @@ dependencies = [
  "buck2_env",
  "buck2_error",
  "buck2_wrapper_common",
+ "derivative",
  "dice_futures",
  "dupe",
  "libc",

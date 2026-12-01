@@ -10,10 +10,19 @@
 
 use std::hash::Hash;
 use std::hash::Hasher;
+use std::marker::PhantomData;
 
 use allocative::Allocative;
+use derivative::Derivative;
+use dupe::Clone_;
+use dupe::Copy_;
 use dupe::Dupe;
+use dupe::Dupe_;
 use pagable::Pagable;
+use pagable::traits::PagableDeserialize;
+use pagable::traits::PagableDeserializer;
+use pagable::traits::PagableSerialize;
+use pagable::traits::PagableSerializer;
 use strong_hash::StrongHash;
 
 #[derive(Default)]
@@ -54,6 +63,81 @@ impl StrongHash for StrongHash128 {
     }
 }
 
+impl StrongHash128 {
+    pub fn as_u128(self) -> u128 {
+        u128::from_le_bytes(self.0)
+    }
+
+    /// The 64-bit strong hash of the same content: what `Blake3StrongHasher::finish` returns
+    /// for the hasher this was finalized from.
+    pub fn prefix64(self) -> u64 {
+        (u128::from_be_bytes(self.0) >> 64) as u64
+    }
+}
+
+/// 128-bit collision-resistant content identity of a `T`. Consider an
+/// interned string pointer: you can determine identity within the process by
+/// comparing the pointer value, but not identity from process to process. A
+/// pointer identity check is strictly cheaper than this, but this is not
+/// volatile daemon to daemon. Folding one into an outer strong hash — its
+/// `StrongHash` impl — is sound because collision resistance composes.
+///
+/// Backed by [`StrongHash128`] (alignment 1): embedding one adds no padding.
+#[derive(Derivative, Allocative, Clone_, Copy_, Dupe_)]
+#[allocative(bound = "")]
+#[derivative(
+    Debug(bound = ""),
+    PartialEq(bound = ""),
+    Eq(bound = ""),
+    Hash(bound = "")
+)]
+pub struct ContentIdentity<T: ?Sized>(
+    StrongHash128,
+    #[derivative(Debug = "ignore")]
+    #[allocative(skip)]
+    PhantomData<fn() -> T>,
+);
+
+impl<T: ?Sized> ContentIdentity<T> {
+    /// `hash` must cover all fields of the `T` it identifies, fed through
+    /// `StrongHash` (not `Hash`, whose impls may emit cached weak digests).
+    pub fn new(hash: StrongHash128) -> Self {
+        Self(hash, PhantomData)
+    }
+
+    pub fn as_u128(self) -> u128 {
+        self.0.as_u128()
+    }
+
+    /// See [`StrongHash128::prefix64`].
+    pub fn prefix64(self) -> u64 {
+        self.0.prefix64()
+    }
+}
+
+impl<T: ?Sized> StrongHash for ContentIdentity<T> {
+    fn strong_hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u128(self.as_u128());
+    }
+}
+
+impl<T: ?Sized> PagableSerialize for ContentIdentity<T> {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        self.0.pagable_serialize(serializer)
+    }
+}
+
+impl<'de, T: ?Sized> PagableDeserialize<'de> for ContentIdentity<T> {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        Ok(Self(
+            StrongHash128::pagable_deserialize(deserializer)?,
+            PhantomData,
+        ))
+    }
+}
+
 // Other than for `usize`/`isize`, this `Hasher` impl only provides `write`
 // and `finish` (not the full set of `write_*` forwarding methods). That is
 // acceptable here because blake3 is a streaming hash that processes all data
@@ -80,5 +164,17 @@ impl Hasher for Blake3StrongHasher {
             .try_into()
             .expect("Internal error: hash should be 64 bits");
         u64::from_be_bytes(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix64_is_the_64_bit_strong_hash() {
+        let mut hasher = Blake3StrongHasher::new();
+        hasher.write(b"some content");
+        assert_eq!(hasher.finalize128().prefix64(), hasher.finish());
     }
 }

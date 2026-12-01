@@ -795,7 +795,9 @@ async fn paging_measured(
 
 /// The `buck2_page_outs` row for a command that evicted backed values or paged values in but
 /// started no idle page-out, so that its evictions and page-ins reach the table.
-/// `page_out_started` says why no page-out ran; the page-out fields are left unset.
+/// `page_out_started` says why no page-out ran. Of the page-out fields, only the process's
+/// memory at the end of the command is set, as on a page-out's row, where it is the memory
+/// before the page-out.
 fn command_only_page_out_summary(
     dice: &Arc<Dice>,
     dispatcher: &EventDispatcher,
@@ -805,9 +807,12 @@ fn command_only_page_out_summary(
     evictable_bytes: u64,
 ) -> buck2_data::PageOutSummary {
     let daemon = dice.eviction_metrics();
+    let (resident_bytes_before, allocated_bytes_before) = process_memory_snapshot();
     let mut summary = buck2_data::PageOutSummary {
         metadata: metadata::collect(dispatcher.daemon_id()),
         command_uuid: Some(dispatcher.trace_id().to_string()),
+        resident_bytes_before,
+        allocated_bytes_before,
         daemon_evictions: daemon.map(|e| e.evictions),
         daemon_evicted_count: daemon.map(|e| e.values_evicted),
         daemon_evicted_bytes: daemon.and_then(|e| e.bytes_evicted),
@@ -1018,13 +1023,19 @@ async fn measure_eviction(dice: &Arc<Dice>, eviction: impl Future<Output = u64>)
     evicted
 }
 
-/// `(resident RSS, jemalloc allocated, pagable DB on-disk size)` in bytes, each
-/// `None` when unavailable: no RSS on this platform, not built with jemalloc, or no
-/// pagable storage configured. Reads `/proc` and the store directory, so it is only
-/// called around a page-out, never on the hot path.
-fn page_out_memory_snapshot(dice: &Arc<Dice>) -> (Option<u64>, Option<u64>, Option<u64>) {
+/// `(resident RSS, jemalloc allocated)` in bytes, each `None` when unavailable: no RSS on this
+/// platform, or not built with jemalloc. Reads `/proc`, so it is never called on the hot path.
+fn process_memory_snapshot() -> (Option<u64>, Option<u64>) {
     let resident = process_stats().rss_bytes;
     let allocated = get_allocator_stats().ok().and_then(|s| s.bytes_allocated);
+    (resident, allocated)
+}
+
+/// [`process_memory_snapshot`] and the pagable DB's on-disk size in bytes, `None` when no
+/// pagable storage is configured. Reads the store directory as well, so it is only called
+/// around a page-out.
+fn page_out_memory_snapshot(dice: &Arc<Dice>) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let (resident, allocated) = process_memory_snapshot();
     // A measurement error here is surfaced via the command-end `PagingSummary`; for
     // these before/after metrics just use the size when available.
     let db_size = dice.paging_db_size_bytes().and_then(|r| r.ok());

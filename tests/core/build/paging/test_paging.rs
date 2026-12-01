@@ -626,6 +626,12 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     );
     assert_eq!(count(&rows[0]["command_evictions"])?, 1);
     assert_eq!(count(&rows[0]["command_evicted_count"])?, read_back);
+    // It has the process's size at the end of the command, where a page-out's row has it
+    // before and after the page-out.
+    if cfg!(target_os = "linux") {
+        assert!(count(&rows[0]["resident_bytes_before"])? > 0, "{rows:?}");
+    }
+    assert!(rows[0]["resident_bytes_after"].is_null(), "{rows:?}");
     assert_eq!(backed_count(buck).await?, 0);
     assert_eq!(paged_out_count(buck).await?, paged_out);
     let result = build(buck).await?;

@@ -224,10 +224,13 @@ message PageOutSummary {
   bool cancelled = 5;
   optional ErrorReport error = 6;
   /// Process resident set size (bytes) before / after the page-out. Absent if
-  /// the platform doesn't report RSS.
+  /// the platform doesn't report RSS. On a row for a command that started no
+  /// page-out, "before" is the size at the end of the command and "after" is
+  /// absent.
   optional uint64 resident_bytes_before = 7;
   optional uint64 resident_bytes_after = 8;
-  /// jemalloc bytes allocated before / after the page-out. Absent when not
+  /// jemalloc bytes allocated before / after the page-out, with the same
+  /// meaning on a row for a command that started no page-out. Absent when not
   /// built with jemalloc.
   optional uint64 allocated_bytes_before = 9;
   optional uint64 allocated_bytes_after = 10;

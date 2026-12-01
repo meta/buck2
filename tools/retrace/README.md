@@ -213,9 +213,9 @@ change huge-page policy or any system-wide memory setting.
 
 ## Sequential critical-path experiments
 
-In **Analysis → Critical Path**, right-click a strip segment or table row and
-choose **Cascade…** below **Simulate as cache hit**. The companion window
-starts from the current manual overrides and
+In **Critical path** (a button on the menu bar, also under **Analysis**), right-click a
+strip segment or table row and choose **Cascade…** below **Simulate as cache hit**. The
+companion window starts from the current manual overrides and
 repeats up to 20 times: find the current critical path, set its longest
 positive-duration action to zero, and recompute the path. It chooses from the
 new path at every step, not the original top 20 actions or the 20 actions with

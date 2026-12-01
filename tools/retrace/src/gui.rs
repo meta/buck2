@@ -1077,9 +1077,9 @@ impl Ready {
         }
     }
 
-    /// What the menu bar's "Close popups" does. Popup open-state that
-    /// lives outside `Panels` has to be cleared here as well, or the
-    /// button leaves those windows on screen while claiming otherwise.
+    /// What ⇧Esc does. Popup open-state that lives outside `Panels` has
+    /// to be cleared here as well, or the key leaves those windows on
+    /// screen while claiming otherwise.
     pub fn close_all_popups(&mut self) {
         self.cascade.cancel();
         self.panels = Panels::default();
@@ -2442,6 +2442,40 @@ fn show_toast(app: &mut Ready, ctx: &egui::Context) {
     }
 }
 
+/// A button that opens the critical path: the walker over the recorded dependency graph when the
+/// command has one, otherwise the path buck2 reported in its log. Disabled, saying why, when the
+/// command has neither. Returns whether it was clicked.
+fn critical_path_button(
+    app: &mut Ready,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    label: &str,
+) -> bool {
+    let have_dag = matches!(&app.gstate, GState::Ready { dag: Some(_), .. });
+    let reported = !have_dag && reported_path::available(app);
+    let unavailable = if matches!(&app.gstate, GState::Loading(_) | GState::Building(_)) {
+        "The dependency graph is still loading"
+    } else {
+        "Needs the recorded dependency graph (buck2 build --log-action-graph) \
+         or the critical path buck2 reports in its log"
+    };
+    let clicked = ui
+        .add_enabled(have_dag || reported, egui::Button::new(label))
+        .on_hover_text("The longest chain of dependent actions")
+        .on_disabled_hover_text(unavailable)
+        .clicked();
+    if clicked {
+        if have_dag {
+            app.panels.cp = true;
+            popup_raise(ctx, "Critical path (dependency graph)");
+        } else {
+            app.panels.reported_cp = true;
+            popup_raise(ctx, reported_path::TITLE);
+        }
+    }
+    clicked
+}
+
 fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
     egui::Panel::top("bar").show(root, |ui| {
         ui.horizontal(|ui| {
@@ -2465,23 +2499,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     app.ensure_analysis();
                     ui.close();
                 }
-                let have_dag = matches!(&app.gstate, GState::Ready { dag: Some(_), .. });
-                let reported = !have_dag && reported_path::available(app);
-                if ui
-                    .add_enabled(have_dag || reported, egui::Button::new("Critical Path"))
-                    .on_disabled_hover_text(
-                        "Needs the recorded dependency graph (buck2 build --log-action-graph) \
-                         or the critical path buck2 reports in its log",
-                    )
-                    .clicked()
-                {
-                    if have_dag {
-                        app.panels.cp = true;
-                        popup_raise(ctx, "Critical path (dependency graph)");
-                    } else {
-                        app.panels.reported_cp = true;
-                        popup_raise(ctx, reported_path::TITLE);
-                    }
+                if critical_path_button(app, ui, ctx, "Critical Path") {
                     ui.close();
                 }
                 if ui.button("Build Timeline").clicked() {
@@ -2636,9 +2654,6 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     ui.close();
                 }
             });
-            if ui.button("Close popups  \u{21e7}Esc").clicked() {
-                app.close_all_popups();
-            }
             if app.command_view.actions.is_none() {
                 ui.label("Command profile · no attributed completed actions");
                 if let Some(warning) = &app.graph_warning {
@@ -2649,6 +2664,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 return;
             }
+            critical_path_button(app, ui, ctx, "Critical path");
             if ui
                 .button("Build timeline")
                 .on_hover_text("Startup, analysis, actions and installation on one recorded clock")

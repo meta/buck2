@@ -826,6 +826,59 @@ fn analysis_menu_order_and_command_timeline_is_opt_in() {
     h.get_by_label("Where the command spent time");
 }
 
+/// The critical path opens from the menu bar itself, without a trip through the Analysis menu.
+#[test]
+fn critical_path_opens_from_the_menu_bar() {
+    let mut h = harness(ready());
+    assert!(!h.state().panels.cp);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// Without a dependency graph the button opens the path buck2 reported, when the log has one.
+#[test]
+fn critical_path_button_falls_back_to_the_path_buck2_reported() {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(h.state().panels.reported_cp && !h.state().panels.cp);
+}
+
+/// With no dependency graph and no path reported by buck2, the button has nothing to open.
+#[test]
+fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
+    let mut app = ready();
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(!h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// ⇧Esc closes every popup at once.
+#[test]
+fn shift_escape_closes_every_popup() {
+    let mut app = ready();
+    app.panels.cp = true;
+    app.panels.command = true;
+    let mut h = harness(app);
+    assert!(h.state().panels.cp && h.state().panels.command);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert!(!h.state().panels.cp && !h.state().panels.command);
+}
+
 #[test]
 fn timeline_canvas() {
     // no windows: the ruler, concurrency strip, gutter, bars with cache

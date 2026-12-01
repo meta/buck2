@@ -64,6 +64,7 @@ import org.jetbrains.kotlin.fir.expressions.FirWrappedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.FirErrorNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
+import org.jetbrains.kotlin.fir.resolve.diagnostics.ConeVisibilityError
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
 import org.jetbrains.kotlin.fir.symbols.FirBasedSymbol
@@ -91,6 +92,7 @@ import org.jetbrains.kotlin.fir.types.ConeStarProjection
 import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
 import org.jetbrains.kotlin.fir.types.FirErrorTypeRef
 import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
+import org.jetbrains.kotlin.fir.types.FirTypeRef
 import org.jetbrains.kotlin.fir.types.ProjectionKind
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.types.customAnnotations
@@ -1218,9 +1220,15 @@ class InlineBodyKeepability(
     // First failing element, for diagnostics.
     var rejectDetail: String? = null
     private val whenMappingsReject by lazy { whenMappingsRejectReason(function) }
+    // The class references of the annotations written on the types visited so far (`@A T`).
+    private val typeAnnotationClassRefs: MutableSet<FirTypeRef> =
+        Collections.newSetFromMap(IdentityHashMap())
 
     override fun visitElement(element: FirElement) {
       if (!keepable) return
+      if (element is FirResolvedTypeRef) {
+        element.annotations.mapTo(typeAnnotationClassRefs) { it.annotationTypeRef }
+      }
       keepable = isAllowed(element) && (!lowerableOnly || isLowerable(element))
       if (!keepable && rejectDetail == null) rejectDetail = describeReject(element)
       element.acceptChildren(this)
@@ -1228,7 +1236,7 @@ class InlineBodyKeepability(
 
     private fun isAllowed(element: FirElement): Boolean =
         element !is FirErrorExpression &&
-            element !is FirErrorTypeRef &&
+            (element !is FirErrorTypeRef || isInvisibleTypeAnnotationClass(element)) &&
             (element !is FirResolvedTypeRef ||
                 (isAllowedType(element.coneType) && isAllowedWrittenAliases(element))) &&
             (element !is FirFunctionCall || isAllowedConstructorAlias(element)) &&
@@ -1241,6 +1249,15 @@ class InlineBodyKeepability(
             (element !is FirResolvedQualifier ||
                 element.qualifierSymbol?.classId?.let(::isAllowedClass) != false) &&
             (element !is FirResolvable || isAllowedReference(element))
+
+    // A type annotation whose class is not visible at the use site (`@kotlin.internal.NoInfer T`
+    // under `@Suppress("INVISIBLE_REFERENCE")`) resolves to that class with a visibility
+    // diagnostic, in the full compile too. The class is then checked like any resolved type, and
+    // the annotation like any other.
+    private fun isInvisibleTypeAnnotationClass(typeRef: FirErrorTypeRef): Boolean =
+        typeRef in typeAnnotationClassRefs &&
+            typeRef.diagnostic is ConeVisibilityError &&
+            typeRef.coneType.let { it is ConeClassLikeType && it !is ConeErrorType }
 
     private fun isAllowedReference(resolvable: FirResolvable): Boolean {
       val symbol =

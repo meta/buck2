@@ -432,14 +432,15 @@ class InlineBodyKeepability(
    * function, so otherwise the kept body's classes would be numbered from 1 instead of matching the
    * classes its callers' full compile names, unless the ABI replays the numbers the earlier body
    * takes (see [numberingReplayRejectReason]). A body without classes of its own (see
-   * [hasOwnLocalClasses]) names no numbered class, so nothing before it matters. Shapes living in a
-   * called inline body are invisible here; [transitiveNumberingDonors] finds them for the IR-time
-   * reconstruct-or-reject decision instead of rejecting eagerly.
+   * [hasOwnLocalClasses]) and without inlined lambdas (see [hasNumberedInlinedLambdas]) names no
+   * local class number, so nothing before it matters. Shapes living in a called inline body are
+   * invisible here; [transitiveNumberingDonors] finds them for the IR-time reconstruct-or-reject
+   * decision instead of rejecting eagerly.
    */
   @OptIn(DirectDeclarationsAccess::class)
   private fun localClassNumberingRejectReason(function: FirFunction): String? {
     val name = (function.symbol as? FirNamedFunctionSymbol)?.name ?: return null
-    if (!hasOwnLocalClasses(function)) return null
+    if (!hasOwnLocalClasses(function) && !hasNumberedInlinedLambdas(function)) return null
     val inClass = function.symbol.callableId?.classId != null
     for (declaration in containerDeclarations(function)) {
       if (declaration === function) return null
@@ -1145,7 +1146,13 @@ class InlineBodyKeepability(
           }
         },
     )
-    if (!found) return null
+    val shape =
+        when {
+          found -> "local delegated property"
+          hasLiftedNamedInlinedLambdas(function) -> "inlined lambda with a receiver"
+          else -> return null
+        }
+    val numbers = if (found) "its accessor methods" else "the lifted names of its lambdas"
     val name = (function.symbol as? FirNamedFunctionSymbol)?.name
     if (name != null) {
       for (declaration in containerDeclarations(function)) {
@@ -1162,9 +1169,9 @@ class InlineBodyKeepability(
           continue
         }
         val reason = numberingReplayRejectReason(declaration, function) ?: continue
-        return "not lowerable: local delegated property; an earlier `$name`, whose body the " +
-            "source-only ABI does not keep, takes the first numbers of its accessor methods, " +
-            "which the source-only ABI cannot replay: $reason"
+        return "not lowerable: $shape; an earlier `$name`, whose body the source-only ABI does " +
+            "not keep, takes the first numbers of $numbers, which the source-only ABI cannot " +
+            "replay: $reason"
       }
     }
     if (!inLambda) return null
@@ -1200,6 +1207,74 @@ class InlineBodyKeepability(
       }
     }
     return null
+  }
+
+  /**
+   * Whether the compiled [function] names the local class numbers of its inlined lambdas: the debug
+   * name of an inlined lambda's marker variable carries the lambda's local class name
+   * (`$i$a$-run-Outer$name$2`). The `init` lambda of an `Array(size) { ... }` call has none
+   * (`ArrayConstructorLowering` inlines it into a loop).
+   */
+  private fun hasNumberedInlinedLambdas(function: FirFunction): Boolean {
+    val arrayLambdas = HashSet<FirAnonymousFunction>()
+    val lambdas = mutableListOf<FirAnonymousFunction>()
+    function.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            val callee =
+                ((element as? FirFunctionCall)?.calleeReference as? FirResolvedNamedReference)
+                    ?.resolvedSymbol
+            if (element is FirFunctionCall && callee?.isArrayConstructorWithLambda == true) {
+              for (argument in element.argumentList.arguments) {
+                val expression = (argument as? FirWrappedArgumentExpression)?.expression ?: argument
+                (expression as? FirAnonymousFunctionExpression)?.let {
+                  arrayLambdas += it.anonymousFunction
+                }
+              }
+            }
+            if (element is FirAnonymousFunction) lambdas += element
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return lambdas.any { it !in arrayLambdas }
+  }
+
+  /**
+   * Whether the compiled [function] names the lifted-function numbers of its inlined lambdas: the
+   * backend names the receiver of an inlined lambda with a receiver after the lambda's lifted name
+   * (`$this$name$lambda$1`), and the lifted name of a lambda nested in inlined lambdas starts with
+   * theirs. Lambdas that are not inlined and local classes have their own classes, which number
+   * what they contain under their own names.
+   */
+  private fun hasLiftedNamedInlinedLambdas(function: FirFunction): Boolean {
+    val inlinedLambdas = HashSet<FirAnonymousFunction>()
+    function.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirFunctionCall) collectInlinedLambdas(element, inlinedLambdas)
+            element.acceptChildren(this)
+          }
+        },
+    )
+    var found = false
+    function.acceptChildren(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (found) return
+            when {
+              element is FirAnonymousFunction && element !in inlinedLambdas -> return
+              element is FirAnonymousFunction && element.receiverParameter != null -> {
+                found = true
+                return
+              }
+              element is FirAnonymousObject || element is FirRegularClass -> return
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return found
   }
 
   private fun hasOwnLocalClasses(function: FirFunction): Boolean {

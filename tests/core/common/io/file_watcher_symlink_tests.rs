@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use buck2_e2e::Buck;
 
@@ -20,10 +21,10 @@ use crate::file_watcher::FileWatcherEventType;
 use crate::file_watcher::FileWatcherKind;
 use crate::file_watcher::FileWatcherProvider;
 use crate::file_watcher::get_file_watcher_events;
+use crate::file_watcher::get_file_watcher_events_with_retry;
 use crate::file_watcher_tests::FileSystemType;
 use crate::file_watcher_tests::setup_file_watcher_test;
 use crate::file_watcher_tests::verify_results;
-use crate::utils::get_files;
 
 fn symlink_file_type(file_watcher_provider: FileWatcherProvider) -> FileWatcherKind {
     // FIXME(JakobDegen): Bug. Notify consistently reports this incorrectly. It might be fine in
@@ -58,6 +59,18 @@ fn verify_replacement(
     verify_results(results, replaced);
 }
 
+/// Waits until the file watcher reports the creation of the file `path`, so that the events of a
+/// test's setup are not reported with the change under test.
+async fn wait_for_file_creation(buck: &Buck, path: &str) -> anyhow::Result<()> {
+    let created = [FileWatcherEvent::new(
+        FileWatcherEventType::Create,
+        FileWatcherKind::File,
+        path,
+    )];
+    get_file_watcher_events_with_retry(buck, &created, Duration::from_secs(15)).await?;
+    Ok(())
+}
+
 /// Makes `link` a symlink to the file `target`, relative to the link's directory, as Python's
 /// `Path.symlink_to`.
 fn symlink_to(link: &Path, target: &Path) -> std::io::Result<()> {
@@ -78,8 +91,7 @@ pub async fn run_create_symlink_test(
 ) -> anyhow::Result<()> {
     setup_file_watcher_test(buck).await?;
     fs::write(buck.cwd().join("target"), "")?;
-
-    get_files(buck).await?;
+    wait_for_file_creation(buck, "target").await?;
 
     let path = buck.cwd().join("files").join("def");
     symlink_to(&path, &Path::new("..").join("target"))?;
@@ -90,7 +102,8 @@ pub async fn run_create_symlink_test(
         "files/def",
     )];
 
-    let (is_fresh_instance, results) = get_file_watcher_events(buck).await?;
+    let (is_fresh_instance, results) =
+        get_file_watcher_events_with_retry(buck, &required, Duration::from_secs(15)).await?;
     assert!(!is_fresh_instance);
     verify_results(&results, &required);
     Ok(())
@@ -105,7 +118,7 @@ pub async fn run_replace_file_with_symlink_test(
     let path = buck.cwd().join("files").join("def");
     fs::write(&path, "")?;
     fs::write(buck.cwd().join("target"), "")?;
-    get_files(buck).await?;
+    wait_for_file_creation(buck, "target").await?;
 
     fs::remove_file(&path)?;
     symlink_to(&path, &Path::new("..").join("target"))?;
@@ -157,7 +170,7 @@ pub async fn run_change_symlink_target_test(
     fs::write(buck.cwd().join("target2"), "")?;
     let path = buck.cwd().join("files").join("def");
     symlink_to(&path, &Path::new("..").join("target1"))?;
-    get_files(buck).await?;
+    wait_for_file_creation(buck, "target2").await?;
 
     fs::remove_file(&path)?;
     symlink_to(&path, &Path::new("..").join("target2"))?;

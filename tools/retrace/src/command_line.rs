@@ -27,6 +27,44 @@ const TARGET_SHAPED_VALUE_FOLLOWS: [&str; 9] = [
     "--target-universe",
 ];
 
+/// buck2's subcommands.
+const SUBCOMMANDS: &[&str] = &[
+    "aquery",
+    "audit",
+    "build",
+    "bxl",
+    "clean",
+    "cleanall",
+    "complete",
+    "completion",
+    "cquery",
+    "ctargets",
+    "debug",
+    "docs",
+    "expand-external-cell",
+    "explain",
+    "help-env",
+    "init",
+    "install",
+    "kill",
+    "killall",
+    "log",
+    "lsp",
+    "profile",
+    "query",
+    "rage",
+    "root",
+    "run",
+    "server",
+    "starlark",
+    "status",
+    "subscribe",
+    "targets",
+    "test",
+    "uquery",
+    "utargets",
+];
+
 /// The arguments buck2 reads itself: those before a lone `--`, which hands the rest to the
 /// program being run or tested.
 fn own(args: &[String]) -> &[String] {
@@ -92,6 +130,18 @@ pub fn targets(args: &[String]) -> String {
         .map(|(arg, _)| arg)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The subcommand on a command line that is given without the program's name: `build` in
+/// `--isolation-dir v2 build //foo:bar`. buck2's own options and their values can come before
+/// the subcommand, so it is the first argument that is one of buck2's subcommands, not the
+/// first argument. This takes an option's value that spells a subcommand for one, and finds
+/// none when the subcommand is newer than the list here.
+pub fn subcommand(args: &[String]) -> Option<&str> {
+    own(args)
+        .iter()
+        .map(String::as_str)
+        .find(|arg| SUBCOMMANDS.contains(arg))
 }
 
 /// Whether `arg` reads as a target pattern: `cell//path:name`, `//path/...`, `:name` or
@@ -251,6 +301,43 @@ mod tests {
     fn a_query_is_shown_as_what_the_command_is_about() {
         let line = args(&["uquery", "deps(fbcode//demo:lib, 1)", "--json"]);
         assert_eq!(targets(&line), "deps(fbcode//demo:lib, 1)");
+    }
+
+    #[test]
+    fn the_subcommand_is_found_after_the_options_that_come_before_it() {
+        // the shape of a command line recorded from a real command: buck2's own options and
+        // their values, then the subcommand
+        let line = args(&[
+            "--agent-context",
+            "reason=fresh baseline and before-after measurement",
+            "--isolation-dir",
+            "v2",
+            "build",
+            "--modifier=opt",
+            "fbcode//demo:lib",
+        ]);
+        assert_eq!(subcommand(&line), Some("build"));
+        assert_eq!(targets(&line), "fbcode//demo:lib");
+        assert_eq!(
+            subcommand(&args(&["test", "--agent-context", "reason=x", ":lib"])),
+            Some("test")
+        );
+        assert_eq!(
+            subcommand(&args(&["run", ":tool", "--", "build"])),
+            Some("run"),
+            "what follows a lone `--` is the program's, not buck2's"
+        );
+        assert_eq!(
+            subcommand(&args(&["--verbose", "2"])),
+            None,
+            "a command line with no subcommand"
+        );
+        assert_eq!(
+            subcommand(&args(&["frobnicate", ":lib"])),
+            None,
+            "a subcommand that is not in the list"
+        );
+        assert_eq!(subcommand(&[]), None);
     }
 
     #[test]

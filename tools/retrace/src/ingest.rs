@@ -42,6 +42,7 @@ mod heap_size;
 mod normalized;
 mod profile;
 pub mod scan;
+pub mod store;
 pub mod testlog;
 
 use std::path::Path;
@@ -378,6 +379,18 @@ pub struct IngestOutput {
     pub warnings: Vec<String>,
     pub outcome: crate::types::Outcome,
     pub dep_capture: crate::types::CaptureState,
+    /// The hold on the command, when the output is in the local cache. It is taken before the
+    /// conversion lets go of its own lock, so that nothing can remove the command between its
+    /// conversion and its use. Dropping it lets the command go.
+    pub viewing: Option<store::Viewing>,
+}
+
+/// `out` with the hold on its command, taken under the conversion's own lock. A removal needs
+/// that lock first, so it cannot come between the conversion, or the check that an earlier
+/// one can be reused, and the hold. The lock is asked for so that no caller can be without it.
+fn held(mut out: IngestOutput, _locked: &WriterLock) -> IngestOutput {
+    out.viewing = store::Viewing::of_trace(&out.trace_path);
+    out
 }
 
 /// Resolve the source, decode, and write `<trace_id>-trace.json` +
@@ -427,20 +440,23 @@ fn run_with_cache(
 ) -> anyhow::Result<IngestOutput> {
     check_cancel(cancel)?;
     sweep_abandoned_staging(out_dir);
-    let mut writer_lock = match source {
+    // A command named by its ID is locked before anything of it is read, and stays locked
+    // until this returns: the reuse of an earlier conversion below is under the lock too.
+    let early_lock = match source {
         Source::TraceId(id) => Some(WriterLock::acquire(out_dir, id, "ingest", cancel)?),
         _ => None,
     };
     if let Source::TraceId(id) = source {
         remove_orphaned_staging(out_dir, &id.to_ascii_lowercase());
     }
-    if reuse {
-        if let Source::TraceId(id) = source {
-            let cached = cache::lookup_id(id, out_dir, phases, cancel);
-            check_cancel(cancel)?;
-            if let Some(out) = cached.ok().flatten() {
-                return Ok(out);
-            }
+    if reuse
+        && let Source::TraceId(id) = source
+        && let Some(lock) = &early_lock
+    {
+        let cached = cache::lookup_id(id, out_dir, phases, cancel);
+        check_cancel(cancel)?;
+        if let Some(out) = cached.ok().flatten() {
+            return Ok(held(out, lock));
         }
     }
     let log = resolve(source, out_dir, from, cancel)?;
@@ -460,10 +476,10 @@ fn run_with_cache(
             "requested build {requested}, but the event log contains build {id}"
         );
     }
-    if writer_lock.is_none() {
-        writer_lock = Some(WriterLock::acquire(out_dir, &id, "ingest", cancel)?);
-    }
-    let _writer_lock = writer_lock;
+    let writer_lock = match early_lock {
+        Some(lock) => lock,
+        None => WriterLock::acquire(out_dir, &id, "ingest", cancel)?,
+    };
     // Re-read identities and receipts after acquiring the cross-process lock.
     let request = cache::Request::read_for_locked_run(&log, &id, cancel)?;
     remove_orphaned_staging(out_dir, &id);
@@ -479,7 +495,7 @@ fn run_with_cache(
             .map(|r| cache::lookup(r, out_dir, phases, cancel));
         check_cancel(cancel)?;
         let reason = match cached {
-            Some(Ok(Some(out))) => return Ok(out),
+            Some(Ok(Some(out))) => return Ok(held(out, &writer_lock)),
             Some(Err(error)) => format!("{error:#}"),
             _ => "source identity unavailable or no reusable receipt".to_owned(),
         };
@@ -610,6 +626,7 @@ fn run_with_cache(
         warnings,
         outcome: summary.outcome,
         dep_capture: summary.dep_capture,
+        viewing: None,
     };
     if cacheable {
         if let Some(request) = request.filter(|r| r.trace_id == trace_id) {
@@ -640,7 +657,7 @@ fn run_with_cache(
             format!("retrace: generated fresh artifacts (cache miss: {reason})"),
         );
     }
-    Ok(out)
+    Ok(held(out, &writer_lock))
 }
 
 /// Read only the Invocation frame, before the event stream is decoded.

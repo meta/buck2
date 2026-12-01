@@ -13,6 +13,7 @@
 //! Everything a panel shows comes from the SAME `analyses`/`dag`
 //! functions `--json` exports — the surfaces cannot disagree.
 
+pub mod cache_ui;
 pub mod canvas;
 pub mod cascade;
 pub mod command_ui;
@@ -830,6 +831,9 @@ pub struct Ready {
     pub open: open::OpenState,
     /// What converting this command's event log warned about, shown until dismissed.
     pub open_warnings: Vec<String>,
+    /// The hold on this command in the local cache for as long as it is on screen. Never read:
+    /// dropping it is what lets the command go.
+    pub viewing: Option<ingest::store::Viewing>,
     pub toast: Option<(String, Instant)>,
     pub an: Option<Box<Analysis>>,
     pub an_running: Option<Worker<anyhow::Result<Box<Analysis>>>>,
@@ -900,10 +904,14 @@ impl Ready {
         graph_path: Option<String>,
     ) -> Self {
         let notices = std::mem::take(&mut loaded.notices);
+        let viewing = loaded.viewing.take();
+        let toast = loaded.toast.take();
         let (tr, pending, max_input_bytes) = loaded.into_parts();
         let mut ready =
             Self::new_with_pending_graph(tr, run_id, graph_path, pending, max_input_bytes);
         ready.open_warnings = notices;
+        ready.viewing = viewing;
+        ready.toast = toast.map(|said| (said, Instant::now()));
         ready
     }
 
@@ -1060,6 +1068,7 @@ impl Ready {
             native_popups: config::get().behavior.native_popups.unwrap_or(true),
             open: open::OpenState::default(),
             open_warnings: Vec::new(),
+            viewing: None,
             toast: None,
             an: None,
             an_running: None,
@@ -1098,6 +1107,7 @@ impl Ready {
         self.cp_ctx = None;
         self.find_open = false;
         self.open.close_chooser();
+        self.open.cache = None;
     }
 
     /// Open the action-detail popup on act `idx`: re-read its record
@@ -1991,8 +2001,14 @@ fn load(
     converting: &AtomicBool,
 ) -> anyhow::Result<LoadedTrace> {
     let mut warnings = Vec::new();
-    let path = match request.source {
-        open::Request::Trace(p) => p,
+    let mut opened_into_cache = false;
+    // The command is held from here on, so that no retrace removes it while it loads.
+    let (path, viewing) = match request.source {
+        // a trace opened by its path has had no conversion to hold it
+        open::Request::Trace(p) => {
+            let viewing = ingest::store::Viewing::of_trace(&p);
+            (p, viewing)
+        }
         open::Request::Ingest(src, from) => {
             let output =
                 ingest::run_cached_cancellable(&src, &request.out, &from, request.phases, cancel)?;
@@ -2000,9 +2016,19 @@ fn load(
                 eprintln!("{status}");
             }
             warnings = output.warnings;
-            output.trace_path
+            opened_into_cache = true;
+            // the conversion took the hold before it let go of its own lock
+            (output.trace_path, output.viewing)
         }
     };
+    // Opening a command into the cache is when the cache is brought back under its limit.
+    let mut toast = None;
+    if opened_into_cache
+        && let Some(limit) = config::cache_limit()
+        && let Some(removed) = ingest::store::keep_under(limit, &path)
+    {
+        toast = Some(ingest::store::trimmed_note(removed, limit));
+    }
     let path = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{}: path is not utf-8", path.display()))?;
@@ -2016,6 +2042,8 @@ fn load(
         cancel,
     )?;
     loaded.notices = warnings;
+    loaded.viewing = viewing;
+    loaded.toast = toast;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "load canceled");
     Ok(loaded)
 }
@@ -2431,6 +2459,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     menu_bar(app, root, ctx);
     show_toast(app, ctx);
     open::chooser_window(app, ctx);
+    cache_ui::window(app, ctx);
     if app.command_view.actions.is_none() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
@@ -4078,6 +4107,7 @@ mod tests {
         ("activity.rs", include_str!("activity.rs")),
         ("command_profile.rs", include_str!("command_profile.rs")),
         ("gui.rs", include_str!("gui.rs")),
+        ("gui/cache_ui.rs", include_str!("gui/cache_ui.rs")),
         ("gui/canvas.rs", include_str!("gui/canvas.rs")),
         ("gui/cascade.rs", include_str!("gui/cascade.rs")),
         ("gui/command_ui.rs", include_str!("gui/command_ui.rs")),

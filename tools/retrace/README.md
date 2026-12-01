@@ -141,9 +141,11 @@ but no graph (an earlier graph for that build is removed). The viewer forms defa
 `~/.cache/retrace` (never the
 working directory — `retrace --last` runs from inside a repo); the
 explicit `retrace ingest` verb defaults to `.`, like any exporter.
-That is the long-term record: buck2 keeps
-only the newest few local logs and the uploaded copy has a TTL, while
-these artifacts persist for later or batch analysis. A trace id that
+buck2 keeps
+only the newest few local logs and the uploaded copy has a TTL, so these
+artifacts can outlast the log they came from, for as long as the cache's size
+limit (below) leaves them. For a record to keep, convert with
+`retrace ingest --out=DIR`: a directory named that way is never trimmed. A trace id that
 is no longer local is fetched from the same store `buck2 log show
 --trace-id` reads. The reader dispatches on the dep-capture schema
 version stamped in the log and refuses unsupported versions by name. Logs
@@ -170,9 +172,16 @@ so validation there reads those files even on a cache hit. Hashing is cancellabl
 Older outputs without a receipt need one conversion to establish safe automatic
 reuse; opening their trace JSON directly still works. `retrace ingest LOG
 --out=DIR` always reconverts and refreshes the receipt. These files have no
-Retrace TTL or automatic size eviction and survive exiting or interrupting the
-viewer. An external cache cleaner may remove them. A per-command writer lock
-serializes publication and cache validation across processes. Publication still
+Retrace TTL and survive exiting or interrupting the viewer. The cache has a size
+limit: 10 GiB, unless `[cache] max_gb` in the settings file says otherwise (0 is
+no limit). When a command is opened into the cache and the cache is over the
+limit, the least recently used commands are removed. A command that a retrace has
+on screen, or is converting or downloading, is never removed; if that leaves the
+cache over its limit, retrace says so. **Open → Local
+cache…** lists what the cache holds and removes commands by hand. An external
+cache cleaner may also remove them. A per-command writer lock
+serializes publication and cache validation across processes, and a lock on the
+whole cache lets one retrace at a time remove from it. Publication still
 uses multiple renames; matching generation stamps detect interrupted writes.
 
 Remote Command ID downloads and remote command-metadata lookup use Meta-only
@@ -305,6 +314,11 @@ stay apart without red-green or blue-yellow vision, and greys that differ in
 lightness. Execution gets one colour of its own in every stage bar; in the
 built-in palette one action's execution takes the action's class colour. A
 colour set by name in the same file is applied over the scheme.
+
+The size limit of the local cache, in GiB (0 is no limit):
+
+    [cache]
+    max_gb = 10
 
 For headless action evidence, use `--json=action-detail --action=EXACT_NAME`
 or `--action=action:N` with a selected trace action index. It reads one bounded

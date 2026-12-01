@@ -419,6 +419,7 @@ pub(super) fn lookup(
         warnings: receipt.warnings,
         outcome,
         dep_capture,
+        viewing: None,
     }))
 }
 

@@ -97,6 +97,11 @@ pub struct OpenState {
     /// Why the last Open did not happen. Set by the app when a load
     /// fails, cleared when the window is dismissed.
     pub err: Option<String>,
+    /// The Local cache popup, while it is open.
+    pub cache: Option<super::cache_ui::CacheView>,
+    /// The directory the Local cache popup shows, for a test that must not show this machine's.
+    /// `None` is the local cache.
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl OpenState {
@@ -227,6 +232,26 @@ pub fn menu(app: &mut Ready, ui: &mut egui::Ui) {
         .clicked()
     {
         app.open.req = Some(Request::Trace(PathBuf::from(&app.tr.path)));
+        ui.close();
+    }
+
+    ui.separator();
+
+    if ui
+        .button("Local cache\u{2026}")
+        .on_hover_text(
+            "what retrace keeps of the commands it has opened, how much room that takes, and \
+             removing what is no longer wanted",
+        )
+        .clicked()
+    {
+        let dir = app
+            .open
+            .cache_dir
+            .clone()
+            .unwrap_or_else(ingest::default_out_dir);
+        app.open.cache = Some(super::cache_ui::CacheView::open(dir));
+        widgets::popup_raise(ui.ctx(), super::cache_ui::KEY);
         ui.close();
     }
 }

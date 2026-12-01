@@ -2675,3 +2675,233 @@ fn the_composition_bar_zooms_names_and_explains_its_pieces() {
     );
     snapshot(&mut h, "cp_shares_zoomed");
 }
+
+/// A directory laid out as the local cache is, with three commands in it. Removed when dropped.
+struct DemoCache {
+    dir: PathBuf,
+}
+
+const CACHED_BUILD: &str = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+const CACHED_TEST: &str = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
+const CACHED_OLD: &str = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+
+impl DemoCache {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "retrace-demo-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Self { dir };
+        // sizes, and times fixed against `demo_now`, so the popup draws the same on every run
+        let day = 24 * 3600;
+        cache.command(
+            CACHED_BUILD,
+            // as in real traces: the program by its path, and options before the subcommand
+            Some(&[
+                "/usr/local/bin/buck2",
+                "--agent-context",
+                "reason=demo",
+                "build",
+                "--show-output",
+                "@fbcode//mode/opt",
+                "fbcode//demo:lib",
+            ]),
+            3 << 20,
+            2 * 3600,
+        );
+        cache.command(
+            CACHED_TEST,
+            Some(&["buck2", "test", "fbcode//demo:lib-unittest"]),
+            200 << 10,
+            3 * day,
+        );
+        cache.command(CACHED_OLD, None, 9 << 20, 60 * day);
+        cache
+    }
+
+    /// A command of `bytes` bytes in all, last written `age` seconds before [`demo_now`].
+    fn command(&self, id: &str, args: Option<&[&str]>, bytes: usize, age: u64) {
+        let header = match args {
+            Some(args) => {
+                // none of the arguments needs escaping
+                let argv: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+                format!(
+                    "[\n{{\"args\":{{\"argv\":[{}],\"run\":\"{id}\"}},\"name\":\"run_start\"}},\n",
+                    argv.join(",")
+                )
+            }
+            None => "not a trace\n".to_owned(),
+        };
+        let trace = format!("{header}{}", " ".repeat(bytes / 2 - header.len()));
+        for (name, contents) in [
+            ("-trace.json", trace.into_bytes()),
+            ("-graph.json", vec![b' '; bytes / 2 - 64]),
+            ("-ingest-cache.json", vec![b' '; 64]),
+            ("-ingest.lock", Vec::new()),
+        ] {
+            let path = self.dir.join(format!("{id}{name}"));
+            std::fs::write(&path, contents).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(demo_now() - Duration::from_secs(age))
+                .unwrap();
+        }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.dir.join(format!("{id}-trace.json")).exists()
+    }
+}
+
+impl Drop for DemoCache {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// A harness over a build with the Local cache popup open over it on `cache`, as Open → Local
+/// cache… leaves it.
+fn local_cache_harness(cache: &DemoCache) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut app = ready();
+    app.open.cache_dir = Some(cache.dir.clone());
+    let mut h = harness(app);
+    assert!(h.state().open.cache.is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Local cache\u{2026}").click();
+    // the popup has a worker thread list the cache, and asks for frames until that is in
+    settle(&mut h);
+    assert!(
+        h.state().open.cache.is_some(),
+        "the Local cache item of the Open menu should open the popup"
+    );
+    // the popup the menu opened tells ages by this machine's clock, and a picture needs a fixed one
+    h.state_mut().open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    settle(&mut h);
+    h
+}
+
+/// Open → Local cache… lists what the cache holds, largest first, and Remove takes one command
+/// out of it.
+#[test]
+fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    h.get_by_label("12.2 MiB in 3 commands");
+    h.get_by_label("build fbcode//demo:lib");
+    h.get_by_label("command line not recorded");
+    // the pointer is drawn where the menu item was clicked, which is on top of the list
+    h.event(egui::Event::PointerMoved(egui::pos2(700.0, 300.0)));
+    h.run();
+    snapshot(&mut h, "local_cache");
+
+    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_OLD), "the command's files should be gone");
+    assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
+    h.get_by_label("3.2 MiB in 2 commands");
+    h.get_by_label_contains("9.0 MiB");
+
+    // Another retrace can take a command out of the cache while the popup still lists it.
+    for file in [
+        "-trace.json",
+        "-graph.json",
+        "-ingest-cache.json",
+        "-ingest.lock",
+    ] {
+        std::fs::remove_file(cache.dir.join(format!("{CACHED_TEST}{file}"))).unwrap();
+    }
+    h.get_by_label(&format!("Remove {CACHED_TEST}")).click();
+    settle(&mut h);
+    h.get_by_label(&format!("{CACHED_TEST} was no longer in the cache."));
+    h.get_by_label("3.0 MiB in 1 command");
+
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(
+        h.state().open.cache.is_none(),
+        "Escape should close the popup"
+    );
+}
+
+/// A command that a retrace window has open cannot be removed, one at a time or all at once.
+#[test]
+fn the_local_cache_popup_leaves_a_command_that_is_open_alone() {
+    let cache = DemoCache::new();
+    // what a window holds while the command is on screen
+    let on_screen =
+        std::fs::File::create(cache.dir.join(format!("{CACHED_BUILD}-view.lock"))).unwrap();
+    on_screen.lock_shared().unwrap();
+    let mut h = local_cache_harness(&cache);
+    assert!(
+        h.get_by_label(&format!("Remove {CACHED_BUILD}"))
+            .accesskit_node()
+            .is_disabled(),
+        "a command in use should have no Remove to click"
+    );
+
+    h.get_by_label("Remove all\u{2026}").click();
+    h.run();
+    assert!(
+        cache.has(CACHED_TEST) && cache.has(CACHED_OLD),
+        "Remove all should ask before it removes anything"
+    );
+    h.get_by_label_contains("Remove all 2 commands that are not in use");
+    h.get_by_label("Remove them").click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_TEST) && !cache.has(CACHED_OLD));
+    assert!(cache.has(CACHED_BUILD), "the command in use should stay");
+    h.get_by_label("3.0 MiB in 1 command");
+    drop(on_screen);
+}
+
+/// While another retrace is removing from the cache, the popup cannot list it. It says that it
+/// is reading, goes on drawing, and starts nothing else; once the cache is free it lists it.
+#[test]
+fn the_local_cache_popup_does_not_stand_still_while_the_cache_is_busy() {
+    let cache = DemoCache::new();
+    // what a retrace holds for as long as it removes from the cache
+    let busy = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.dir.join("retrace-cache.lock"))
+        .unwrap();
+    busy.lock().unwrap();
+
+    let mut h = harness(ready());
+    h.state_mut().open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    // the listing cannot finish, and each of these frames is drawn all the same
+    for _ in 0..5 {
+        h.step();
+    }
+    h.get_by_label("Reading the cache\u{2026}");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+            .accesskit_node()
+            .is_disabled(),
+        "nothing else should be started while a job is under way"
+    );
+
+    busy.unlock().unwrap();
+    settle(&mut h);
+    h.get_by_label("12.2 MiB in 3 commands");
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+            .accesskit_node()
+            .is_disabled()
+    );
+}

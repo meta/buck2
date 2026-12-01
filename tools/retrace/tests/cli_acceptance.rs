@@ -926,6 +926,101 @@ fn viewing_a_log_defaults_its_artifacts_to_the_cache_dir_not_cwd() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// Opening a command into the local cache is when the cache is brought back under its limit:
+/// the least recently used commands go, the one just opened stays, and stdout stays clean.
+#[test]
+fn opening_a_log_into_the_cache_trims_the_cache_to_its_limit() {
+    let d = ingest_dir("cachelimit");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let cache = d.join("xdg-cache");
+    let dir = cache.join("retrace");
+    std::fs::create_dir_all(&dir).unwrap();
+    // two commands opened before: a big one a month ago, and a small one an hour ago
+    let old = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let recent = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
+    for (id, bytes, age) in [(old, 2 << 20, 30 * 24 * 3600), (recent, 1 << 10, 3600)] {
+        let trace = dir.join(format!("{id}-trace.json"));
+        std::fs::write(&trace, vec![b' '; bytes]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&trace)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+            .unwrap();
+    }
+    let config = d.join("config.toml");
+    let open = |max_gb: &str| {
+        std::fs::write(&config, format!("[cache]\nmax_gb = {max_gb}\n")).unwrap();
+        run_env(
+            &[&log.display().to_string(), "--json=critical-path"],
+            &[
+                ("XDG_CACHE_HOME", &cache.display().to_string()),
+                ("RETRACE_CONFIG", &config.display().to_string()),
+            ],
+        )
+    };
+    let cached = |id: &str| dir.join(format!("{id}-trace.json")).exists();
+
+    // with no limit nothing goes, whatever the cache holds
+    let o = open("0");
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(cached(old) && cached(recent));
+    assert!(
+        dir.join(format!("{}-view.lock", retrace::ingest::testlog::RUN_ID))
+            .exists(),
+        "opening a command into the cache should take a hold on it"
+    );
+    assert!(
+        !stderr(&o).contains("local cache:"),
+        "stderr: {}",
+        stderr(&o)
+    );
+
+    // a limit of about 1 MiB, which the month-old command alone is over
+    let o = open("0.001");
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    assert!(!cached(old), "the least recently used command should go");
+    assert!(
+        cached(recent),
+        "a command that fits under the limit should stay"
+    );
+    assert!(
+        cached(retrace::ingest::testlog::RUN_ID),
+        "the command just opened should stay"
+    );
+    assert!(
+        stderr(&o).contains(
+            "local cache: removed 1 command (2.0 MiB) to stay under 1.0 MiB, least recently used \
+             first"
+        ),
+        "stderr: {}",
+        stderr(&o)
+    );
+    // the report of it went to stderr: stdout is still nothing but the JSON asked for
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(v["critical_path"]["status"].is_string());
+
+    // a trace of the cache that is opened by a relative path is held like any other
+    let lock = dir.join(format!("{}-view.lock", retrace::ingest::testlog::RUN_ID));
+    std::fs::remove_file(&lock).unwrap();
+    let relative = format!("./{}-trace.json", retrace::ingest::testlog::RUN_ID);
+    // Buck may supply a path to the binary that is relative to the checkout: resolve it before
+    // the child is started somewhere else.
+    let output = Command::new(std::fs::canonicalize(bin()).unwrap())
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("RETRACE_CONFIG", &config)
+        .args([relative.as_str(), "--json=critical-path"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        lock.exists(),
+        "opening a trace of the cache by a relative path should take a hold on its command"
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
 #[test]
 fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
     let d = ingest_dir("route");

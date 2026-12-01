@@ -1,0 +1,591 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+//! The Local cache popup: what the cache holds, command by command, and the removal of what is
+//! no longer wanted.
+//!
+//! Listing the cache and removing from it are jobs for a worker thread. Both wait for the disk,
+//! and for any other retrace that is removing from the same cache, and the window is not to
+//! stand still for either.
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+use std::time::SystemTime;
+
+use super::Ready;
+use super::widgets;
+use crate::analyses;
+use crate::command_line;
+use crate::config;
+use crate::humanize;
+use crate::ingest::store;
+
+/// What the popup is called, in its title bar and among the popups.
+pub(super) const KEY: &str = "Local cache";
+
+/// How big the popup starts out.
+const SIZE: [f32; 2] = [900.0, 480.0];
+
+/// What the list can be put in the order of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Col {
+    LastUsed,
+    Command,
+    Size,
+}
+
+/// What a click in the popup asks for.
+enum Act {
+    /// Ask before removing everything.
+    AskAll,
+    Cancel,
+    Do(Job),
+}
+
+/// What a worker does for the popup before it lists the cache again.
+enum Job {
+    List,
+    Remove(String),
+    Trim(u64),
+    RemoveAll,
+}
+
+/// A job under way, and where its result comes back.
+struct Working {
+    /// What to say while it is under way.
+    what: &'static str,
+    done: mpsc::Receiver<Done>,
+}
+
+/// What a job hands back: the cache as it then is, and what there is to say of what was done.
+struct Done {
+    entries: Vec<store::Entry>,
+    note: Option<String>,
+}
+
+/// The popup's state: the cache as last listed, and what was last done to it.
+pub struct CacheView {
+    dir: PathBuf,
+    /// The cache as last listed. Empty until the first listing is in.
+    entries: Vec<store::Entry>,
+    /// What the list calls each of `entries`, in their order: see [`describe`]. Worked out
+    /// when a listing comes in, not on every frame the list is drawn and put in order.
+    described: Vec<String>,
+    /// Whether a listing has come in yet.
+    listed: bool,
+    /// The job under way, if one is.
+    working: Option<Working>,
+    /// The column the list is in the order of, and whether its largest or latest comes first.
+    sort: (Col, bool),
+    /// What the last removal did.
+    note: Option<String>,
+    /// Whether "Remove all" has been asked for and not yet confirmed.
+    asking_all: bool,
+    /// The time to tell ages by, for a popup that has to draw the same thing whenever it is
+    /// drawn. `None` goes by the clock.
+    now: Option<SystemTime>,
+}
+
+impl CacheView {
+    /// The popup over the cache at `dir`.
+    pub fn open(dir: PathBuf) -> Self {
+        Self::open_at(dir, None)
+    }
+
+    /// The popup over the cache at `dir`, telling ages from `now`. For a test that compares what
+    /// it draws with a picture.
+    pub fn open_at(dir: PathBuf, now: Option<SystemTime>) -> Self {
+        let mut view = Self {
+            dir,
+            entries: Vec::new(),
+            described: Vec::new(),
+            listed: false,
+            working: None,
+            // the commands that take the most room are the ones worth looking at first
+            sort: (Col::Size, true),
+            note: None,
+            asking_all: false,
+            now,
+        };
+        view.start(Job::List);
+        view
+    }
+
+    /// Hands `job` to a worker thread. Its result is taken in by [`Self::poll`].
+    fn start(&mut self, job: Job) {
+        let what = match job {
+            Job::List => "Reading the cache\u{2026}",
+            Job::Remove(_) | Job::Trim(_) | Job::RemoveAll => "Removing\u{2026}",
+        };
+        let dir = self.dir.clone();
+        let (finished, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let note = match job {
+                Job::List => None,
+                Job::Remove(id) => Some(match store::remove(&dir, &id) {
+                    // someone else removed it after this popup listed it
+                    Some(store::Freed {
+                        files: 0, left: 0, ..
+                    }) => format!("{id} was no longer in the cache."),
+                    Some(freed) if freed.left == 0 => {
+                        format!("Removed {} ({}).", id, size(freed.bytes))
+                    }
+                    Some(freed) => format!(
+                        "Could not remove all of {id}: files taking {} are left.",
+                        size(freed.left)
+                    ),
+                    None => format!("{id} is in use, and was not removed."),
+                }),
+                Job::Trim(limit) => Some(store::trim(&dir, limit, &[]).sentence_for(limit)),
+                Job::RemoveAll => Some(store::remove_all(&dir).sentence()),
+            };
+            let entries = store::list(&dir);
+            // the popup may be closed by now, and then nobody is waiting for this
+            drop(finished.send(Done { entries, note }));
+        });
+        self.working = Some(Working { what, done });
+    }
+
+    /// Takes in the job that finished since the last frame, if one did.
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(working) = &self.working else {
+            return;
+        };
+        match working.done.try_recv() {
+            Ok(done) => {
+                self.list(done.entries);
+                self.note = done.note;
+                self.listed = true;
+                self.working = None;
+            }
+            // nothing else wakes the window when the job finishes
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.note = Some("The cache could not be read.".to_owned());
+                self.working = None;
+            }
+        }
+    }
+
+    /// Takes a listing in, with what the list calls each of its commands.
+    fn list(&mut self, entries: Vec<store::Entry>) {
+        self.described = entries.iter().map(|entry| describe(&entry.args)).collect();
+        self.entries = entries;
+    }
+
+    fn total(&self) -> u64 {
+        self.entries.iter().map(|entry| entry.bytes).sum()
+    }
+
+    /// The commands a removal could take: the ones no retrace has open.
+    fn removable(&self) -> (usize, u64) {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.in_use)
+            .fold((0, 0), |(n, bytes), entry| (n + 1, bytes + entry.bytes))
+    }
+
+    /// The commands in the order the list is in.
+    fn sorted(&self) -> Vec<(&store::Entry, &str)> {
+        let (column, descending) = self.sort;
+        let mut rows: Vec<(&store::Entry, &str)> = self
+            .entries
+            .iter()
+            .zip(self.described.iter().map(String::as_str))
+            .collect();
+        rows.sort_by(|(a, a_described), (b, b_described)| {
+            let order = match column {
+                Col::LastUsed => a.last_used.cmp(&b.last_used),
+                Col::Command => a_described.cmp(b_described),
+                Col::Size => a.bytes.cmp(&b.bytes),
+            };
+            // the Command ID settles a tie, so that the order does not depend on the listing
+            let order = if descending { order.reverse() } else { order };
+            order.then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    fn apply(&mut self, act: Act) {
+        self.asking_all = false;
+        match act {
+            Act::AskAll => self.asking_all = true,
+            Act::Cancel => {}
+            Act::Do(job) => self.start(job),
+        }
+    }
+}
+
+fn size(bytes: u64) -> String {
+    analyses::fmt_bytes(i64::try_from(bytes).unwrap_or(i64::MAX))
+}
+
+/// The most characters a command is described in. The hover text has the whole command line.
+const DESCRIBED: usize = 90;
+
+/// What a cached command was, for the list: its subcommand and what it was run on. Its options
+/// are left out, as in the list of recent commands.
+fn describe(argv: &[String]) -> String {
+    // the trace keeps the program's name first
+    let args = argv.get(1..).unwrap_or_default();
+    if args.is_empty() {
+        return "command line not recorded".to_owned();
+    }
+    let targets = command_line::targets(args);
+    let text = match command_line::subcommand(args) {
+        Some(command) if targets.is_empty() => command.to_owned(),
+        Some(command) => format!("{command} {targets}"),
+        // a subcommand this does not know: the command line as it was typed
+        None => args.join(" "),
+    };
+    if text.chars().count() <= DESCRIBED {
+        return text;
+    }
+    text.chars()
+        .take(DESCRIBED - 1)
+        .chain(['\u{2026}'])
+        .collect()
+}
+
+/// A Command ID cut down to its first group of digits.
+fn short_id(id: &str) -> String {
+    match id.split_once('-') {
+        Some((first, _)) => format!("{first}\u{2026}"),
+        None => id.to_owned(),
+    }
+}
+
+/// What the popup says about the limit. Where the settings file is goes in the hover text: it
+/// is a long path, and a different one on every machine.
+fn limit_text(limit: Option<u64>) -> String {
+    match limit {
+        Some(limit) => format!(
+            "Limit: {}. When a command is opened and the cache is over the limit, the least \
+             recently used commands are removed. To change it, set `max_gb` under `[cache]` in \
+             the settings file; 0 is no limit.",
+            size(limit)
+        ),
+        None => "No limit: `max_gb` under `[cache]` in the settings file is 0.".to_owned(),
+    }
+}
+
+/// A heading that puts the list in its column's order when clicked.
+fn heading(ui: &mut egui::Ui, view: &CacheView, column: Col, title: &str) -> bool {
+    let (sorted_by, descending) = view.sort;
+    let arrow = match (sorted_by == column, descending) {
+        (true, true) => " \u{25be}",
+        (true, false) => " \u{25b4}",
+        (false, _) => "",
+    };
+    ui.add(egui::Button::new(egui::RichText::new(format!("{title}{arrow}")).strong()).frame(false))
+        .on_hover_text("click to sort")
+        .clicked()
+}
+
+/// Draws the popup's contents.
+fn show(view: &mut CacheView, limit: Option<u64>, ui: &mut egui::Ui) {
+    let total = view.total();
+    let (removable, removable_bytes) = view.removable();
+    let now = view.now.unwrap_or_else(SystemTime::now);
+    // one job at a time: nothing else is started while one is under way
+    let idle = view.working.is_none();
+    let mut act = None;
+
+    let headline = match view.entries.len() {
+        // nothing is known of the cache yet but where it is
+        _ if !view.listed => view.dir.display().to_string(),
+        1 => format!("{} in 1 command", size(total)),
+        n => format!("{} in {n} commands", size(total)),
+    };
+    ui.label(egui::RichText::new(headline).size(13.0).strong())
+        .on_hover_text(view.dir.display().to_string());
+    let settings = config::config_path().map_or_else(
+        || "there is no settings file on this platform".to_owned(),
+        |path| format!("the settings file is {}", path.display()),
+    );
+    ui.label(egui::RichText::new(limit_text(limit)).size(10.5))
+        .on_hover_text(settings);
+    ui.horizontal(|ui| {
+        let over = limit.filter(|limit| total > *limit);
+        let trim = ui
+            .add_enabled(
+                idle && over.is_some(),
+                egui::Button::new("Trim to the limit"),
+            )
+            .on_hover_text(
+                "remove the least recently used commands until the cache is under its limit",
+            );
+        let trim = if view.listed && over.is_none() {
+            trim.on_disabled_hover_text("the cache is under its limit")
+        } else {
+            trim
+        };
+        if trim.clicked()
+            && let Some(limit) = over
+        {
+            act = Some(Act::Do(Job::Trim(limit)));
+        }
+        if ui
+            .add_enabled(
+                idle && removable > 0,
+                egui::Button::new("Remove all\u{2026}"),
+            )
+            .on_hover_text("remove every command that no retrace has open; asks first")
+            .clicked()
+        {
+            act = Some(Act::AskAll);
+        }
+        if ui.add_enabled(idle, egui::Button::new("Refresh")).clicked() {
+            act = Some(Act::Do(Job::List));
+        }
+        if let Some(working) = &view.working {
+            ui.spinner();
+            ui.label(working.what);
+        }
+    });
+    if view.asking_all {
+        ui.horizontal(|ui| {
+            ui.label(match removable {
+                1 => format!(
+                    "Remove the one command that is not in use ({})?",
+                    size(removable_bytes)
+                ),
+                n => format!(
+                    "Remove all {n} commands that are not in use ({})?",
+                    size(removable_bytes)
+                ),
+            });
+            if ui
+                .add_enabled(idle, egui::Button::new("Remove them"))
+                .clicked()
+            {
+                act = Some(Act::Do(Job::RemoveAll));
+            }
+            if ui.button("Cancel").clicked() {
+                act = Some(Act::Cancel);
+            }
+        });
+    }
+    if let Some(note) = &view.note {
+        ui.label(note);
+    }
+    ui.separator();
+
+    if view.listed && view.entries.is_empty() {
+        ui.weak("The cache is empty.");
+    }
+    let mut sort = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new("local-cache")
+                .striped(true)
+                .num_columns(5)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for (column, title) in [
+                        (Col::LastUsed, "Last used"),
+                        (Col::Command, "Command"),
+                        (Col::Size, "Size"),
+                    ] {
+                        if heading(ui, view, column, title) {
+                            sort = Some(column);
+                        }
+                    }
+                    ui.strong("Command ID");
+                    ui.label("");
+                    ui.end_row();
+
+                    for (entry, described) in view.sorted() {
+                        let used = entry.last_used.map_or_else(
+                            || "unknown".to_owned(),
+                            // a time ahead of this machine's clock reads as just now
+                            |at| humanize::ago(now.duration_since(at).unwrap_or_default()),
+                        );
+                        ui.label(used);
+                        let described = ui.label(described);
+                        if !entry.args.is_empty() {
+                            described.on_hover_text(entry.args.join(" "));
+                        }
+                        // against the right edge, so that the sizes line up
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(size(entry.bytes));
+                        });
+                        ui.label(egui::RichText::new(short_id(&entry.id)).weak())
+                            .on_hover_text(&entry.id);
+                        let can_remove = idle && !entry.in_use;
+                        let remove =
+                            ui.add_enabled(can_remove, egui::Button::new("Remove").small());
+                        let remove = if entry.in_use {
+                            remove.on_disabled_hover_text(
+                                "in use: a retrace window has this command open, or is \
+                                 converting or downloading it",
+                            )
+                        } else {
+                            remove
+                        };
+                        // every row has a Remove; its command is what tells them apart
+                        remove.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                can_remove,
+                                format!("Remove {}", entry.id),
+                            )
+                        });
+                        if remove.clicked() {
+                            act = Some(Act::Do(Job::Remove(entry.id.clone())));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+    if let Some(column) = sort {
+        view.sort = match view.sort {
+            (current, descending) if current == column => (column, !descending),
+            _ => (column, true),
+        };
+    }
+    if let Some(act) = act {
+        view.apply(act);
+        // the next frame is the one that shows the job as under way, and looks for its result
+        ui.ctx().request_repaint();
+    }
+}
+
+/// The popup, while it is open. Closing it and Escape both close it.
+pub fn window(app: &mut Ready, ctx: &egui::Context) {
+    let native = app.native_popups;
+    let Some(view) = &mut app.open.cache else {
+        return;
+    };
+    view.poll(ctx);
+    let mut open = true;
+    let mut escaped = false;
+    widgets::popup(ctx, native, KEY, KEY, &mut open, SIZE, |ui| {
+        show(view, config::cache_limit(), ui);
+        // read here, because a popup in a window of its own has the keyboard to itself
+        escaped = ui.input(|i| i.key_pressed(egui::Key::Escape) && !i.modifiers.shift);
+    });
+    if !open || escaped {
+        app.open.cache = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &[&str]) -> Vec<String> {
+        line.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_cached_command_is_described_by_what_it_ran_on_not_by_its_options() {
+        assert_eq!(
+            describe(&args(&[
+                "buck2",
+                "build",
+                "--show-output",
+                "@fbcode//mode/opt",
+                "fbcode//demo:lib"
+            ])),
+            "build fbcode//demo:lib"
+        );
+        assert_eq!(describe(&args(&["buck2", "clean"])), "clean");
+        assert_eq!(describe(&args(&["buck2"])), "command line not recorded");
+        assert_eq!(describe(&[]), "command line not recorded");
+    }
+
+    #[test]
+    fn a_cached_command_is_described_whatever_comes_before_its_subcommand() {
+        // the shape of the command lines in real traces: the program by its path, then buck2's
+        // own options and their values, then the subcommand
+        assert_eq!(
+            describe(&args(&[
+                "/usr/local/bin/buck2",
+                "--agent-context",
+                "reason=fresh baseline and before-after measurement",
+                "--isolation-dir",
+                "v2",
+                "build",
+                "--modifier=opt",
+                "fbcode//demo:lib"
+            ])),
+            "build fbcode//demo:lib"
+        );
+        assert_eq!(
+            describe(&args(&["buck2", "frobnicate", "--fast"])),
+            "frobnicate --fast",
+            "a subcommand that is not known is shown as it was typed"
+        );
+        let long = describe(&args(&[
+            "buck2",
+            "build",
+            &format!("fbcode//{}:lib", "x".repeat(200)),
+        ]));
+        assert_eq!(long.chars().count(), DESCRIBED);
+        assert!(long.starts_with("build fbcode//xxx"), "{long}");
+        assert!(long.ends_with('\u{2026}'), "{long}");
+    }
+
+    #[test]
+    fn the_list_is_put_in_order_of_what_the_commands_were() {
+        let entry = |id: &str, line: &[&str]| store::Entry {
+            id: id.to_owned(),
+            bytes: 1,
+            last_used: None,
+            args: args(line),
+            in_use: false,
+        };
+        let mut view = CacheView {
+            dir: PathBuf::new(),
+            entries: Vec::new(),
+            described: Vec::new(),
+            listed: true,
+            working: None,
+            sort: (Col::Command, false),
+            note: None,
+            asking_all: false,
+            now: None,
+        };
+        view.list(vec![
+            entry("c", &["buck2", "test", "//b:b"]),
+            entry("b", &["buck2", "build", "//z:z"]),
+            entry("a", &["buck2", "build", "//z:z"]),
+            entry("d", &["buck2", "build", "//a:a"]),
+        ]);
+        let ids = |view: &CacheView| -> Vec<String> {
+            view.sorted()
+                .into_iter()
+                .map(|(entry, _)| entry.id.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(&view),
+            ["d", "a", "b", "c"],
+            "by what the list calls them; the Command ID settles a tie"
+        );
+        assert_eq!(view.sorted()[0].1, "build //a:a");
+        view.sort = (Col::Command, true);
+        assert_eq!(ids(&view), ["c", "a", "b", "d"]);
+    }
+
+    #[test]
+    fn the_limit_is_explained_with_how_to_change_it() {
+        let limited = limit_text(Some(10 << 30));
+        assert!(limited.starts_with("Limit: 10.0 GiB."), "{limited}");
+        assert!(limited.contains("`max_gb` under `[cache]`"), "{limited}");
+        assert!(limit_text(None).starts_with("No limit"));
+    }
+}

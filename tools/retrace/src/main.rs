@@ -477,15 +477,29 @@ fn main() {
 
     // Headless output remains synchronous. The GUI sends the unresolved
     // request to its cancellable loader before doing any conversion or I/O.
-    let path = match ingest_source {
+    // `_viewing` holds the command in the local cache until this process is done with it.
+    let (path, _viewing) = match ingest_source {
         Some(source) => {
             let out = run_ingest(&source, &args, &retrace::ingest::default_out_dir(), true);
             for line in &out.status_lines {
                 eprintln!("{line}");
             }
-            out.trace_path.to_string_lossy().into_owned()
+            if let Some(limit) = config::cache_limit()
+                && let Some(removed) = retrace::ingest::store::keep_under(limit, &out.trace_path)
+            {
+                eprintln!(
+                    "retrace: {}",
+                    retrace::ingest::store::trimmed_note(removed, limit)
+                );
+            }
+            // the conversion took the hold before it let go of its own lock
+            (out.trace_path.to_string_lossy().into_owned(), out.viewing)
         }
-        None => path,
+        // a trace of the local cache that is opened by its path is held too
+        None => {
+            let viewing = retrace::ingest::store::Viewing::of_trace(std::path::Path::new(&path));
+            (path, viewing)
+        }
     };
 
     let mut tr = match parse::parse_opts(&path, &opts) {

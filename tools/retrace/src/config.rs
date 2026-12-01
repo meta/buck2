@@ -18,6 +18,9 @@
 //! scheme = "colorblind"
 //! [appearance]
 //! row_height = 12.0
+//! [cache]
+//! # the most the local cache may hold, in GiB; 0 is no limit
+//! max_gb = 10
 //! [links]
 //! # `{id}` is the build ID; "" turns the link off.
 //! build = "https://example.com/builds/{id}"
@@ -266,6 +269,18 @@ pub struct Behavior {
     pub native_popups: Option<bool>,
 }
 
+/// The local cache: the conversions retrace keeps of the commands it has opened.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Cache {
+    /// The most the cache may hold, in GiB. `0` is no limit, and `None` is
+    /// [`BUILTIN_CACHE_MAX_GB`].
+    pub max_gb: Option<f64>,
+}
+
+/// The most the local cache may hold when the config file does not say, in GiB.
+pub const BUILTIN_CACHE_MAX_GB: f64 = 10.0;
+
 /// Everything the config file can say, resolved.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -273,6 +288,7 @@ pub struct Settings {
     pub appearance: Appearance,
     pub behavior: Behavior,
     pub links: Links,
+    pub cache: Cache,
     /// The file these came from; `None` when nothing was read.
     pub source: Option<PathBuf>,
 }
@@ -286,6 +302,7 @@ impl Settings {
             appearance: Appearance::default(),
             behavior: Behavior::default(),
             links: Links::default(),
+            cache: Cache::default(),
             source: None,
         }
     }
@@ -317,6 +334,8 @@ struct FileRoot {
     behavior: Behavior,
     #[serde(default)]
     links: Links,
+    #[serde(default)]
+    cache: Cache,
 }
 
 /// Where the config file lives, honouring `RETRACE_CONFIG` first and
@@ -450,9 +469,20 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
         links.build = None;
     }
 
+    let mut cache = root.cache;
+    if let Some(gb) = cache.max_gb
+        && !(gb.is_finite() && gb >= 0.0)
+    {
+        warnings.push(format!(
+            "[cache] max_gb: {gb} is not a size, ignoring (0 is no limit)"
+        ));
+        cache.max_gb = None;
+    }
+
     s.appearance = appearance;
     s.behavior = behavior;
     s.links = links;
+    s.cache = cache;
     Ok((s, warnings))
 }
 
@@ -553,6 +583,17 @@ fn build_link_in(links: &Links, id: &str) -> Option<String> {
         None => BUILTIN_BUILD_LINK?,
     };
     (!template.is_empty()).then(|| template.replace("{id}", id))
+}
+
+/// The most the local cache may hold, in bytes, from `[cache] max_gb` or
+/// [`BUILTIN_CACHE_MAX_GB`]; `None` when there is no limit.
+pub fn cache_limit() -> Option<u64> {
+    cache_limit_in(&get().cache)
+}
+
+fn cache_limit_in(cache: &Cache) -> Option<u64> {
+    let gb = cache.max_gb.unwrap_or(BUILTIN_CACHE_MAX_GB);
+    (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64)
 }
 
 /// Read the config file and install it. Returns what to tell the user:
@@ -1049,6 +1090,28 @@ mod tests {
             apart >= 30.0 && apart > built_in_apart,
             "a failure and a success should be further apart in the scheme ({apart:.1}) than \
              in the built-in palette ({built_in_apart:.1})"
+        );
+    }
+
+    #[test]
+    fn the_cache_limit_is_ten_gib_unless_the_file_says_otherwise() {
+        assert_eq!(cache_limit_in(&Cache::default()), Some(10 << 30));
+
+        let (s, w) = parse("[cache]\nmax_gb = 2.5\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cache_limit_in(&s.cache), Some(5 << 29));
+
+        let (s, w) = parse("[cache]\nmax_gb = 0\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(cache_limit_in(&s.cache), None, "0 is no limit");
+
+        let (s, w) = parse("[cache]\nmax_gb = -1\n").unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("max_gb"), "{w:?}");
+        assert_eq!(
+            cache_limit_in(&s.cache),
+            Some(10 << 30),
+            "a size that is not one falls back to the built-in limit"
         );
     }
 

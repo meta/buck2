@@ -137,22 +137,22 @@ internal class StandInSources(
   }
 
   /**
-   * The stand-in files whose classes a javac step of the module's own Java sources ([ownJavaRoots],
-   * files or directories) may read (`standInClassesDir`): a file that declares a top-level class or
-   * a facade class whose simple name the Java sources spell, and the files declaring the stand-in
-   * supertypes of those classes and of the module's own classes, transitively. A name-based
-   * over-approximation; a Java reference that it misses fails that javac step, not this
-   * compilation.
+   * The stand-in files whose classes a javac step of the module may read (`standInClassesDir`): a
+   * file that declares a top-level class or a facade class whose simple name a Java source of
+   * [javaRoots] (files or directories: the module's own Java sources and the Java stand-ins that
+   * javac reads from its source path) spells, and the files declaring the stand-in supertypes of
+   * those classes and of the module's own classes, transitively. A name-based over-approximation; a
+   * Java reference that it misses fails that javac step, not this compilation.
    */
   @OptIn(DirectDeclarationsAccess::class)
   fun javaReferencedPaths(
       analysisResults: FrontendOutputCompat,
-      ownJavaRoots: Collection<String>,
+      javaRoots: Collection<String>,
   ): Set<String> {
     if (files.isEmpty()) return emptySet()
     val words = HashSet<String>()
     val identifier = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
-    for (root in ownJavaRoots) {
+    for (root in javaRoots) {
       File(root)
           .walk()
           .filter { it.isFile && it.name.endsWith(".java") }

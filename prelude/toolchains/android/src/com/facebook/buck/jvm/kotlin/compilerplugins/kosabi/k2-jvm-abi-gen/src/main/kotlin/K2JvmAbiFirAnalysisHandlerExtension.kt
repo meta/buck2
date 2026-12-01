@@ -125,8 +125,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   /** The stand-in files whose implicit types and bodies are not resolved yet (`lazyStandIns`). */
   private var deferredStandIns: DeferredResolution? = null
 
-  /** The Java source roots of the module itself, without the Java stand-ins. */
-  private var ownJavaSourceRoots: Set<String> = emptySet()
+  /**
+   * The Java sources that a javac step of the module reads with the classes in `standInClassesDir`:
+   * the module's own Java source roots and the Java stand-ins. Empty without `standInClassesDir`.
+   */
+  private var javacReadJavaRoots: Collection<String> = emptyList()
+
+  /** [StandInSources.javaReferencedPaths] for [javacReadJavaRoots], computed once. */
+  private var javaReferencedStandInPaths: Set<String>? = null
 
   // Annotations a code-rewriting plugin is configured to read in THIS compilation:
   // allopen's explicit `annotation=` values plus its preset expansions (spring, quarkus,
@@ -145,13 +151,25 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     return true
   }
 
+  private fun javaReferencedStandIns(analysisResults: FrontendOutputCompat): Set<String> =
+      javaReferencedStandInPaths
+          ?: standIns.javaReferencedPaths(analysisResults, javacReadJavaRoots).also {
+            javaReferencedStandInPaths = it
+          }
+
   override fun doAnalysis(project: Project, configuration: CompilerConfiguration): Boolean {
     val standInPaths =
         configuration
             .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
             ?.let(StandInSources::readPaths) ?: emptyList()
     val (standInJavaPaths, standInKotlinPaths) = standInPaths.partition { it.endsWith(".java") }
-    ownJavaSourceRoots = configuration.javaSourceRoots
+    javacReadJavaRoots =
+        if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) != null) {
+          configuration.javaSourceRoots + standInJavaPaths
+        } else {
+          emptyList()
+        }
+    javaReferencedStandInPaths = null
     deferredStandIns = null
     val updatedConfiguration =
         configuration.copy().apply {
@@ -206,20 +224,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           module,
       )
       // The stand-in files that the backend reads whole: those of the supertypes of the module's
-      // classes (fake overrides), and, for standInClassesDir, those that the Java sources name.
+      // classes (fake overrides), and, for standInClassesDir, those that the Java sources and the
+      // Java stand-ins name.
       deferredStandIns?.let { deferred ->
-        deferred.resolve(
-            standIns.javaReferencedPaths(
-                analysisResults,
-                if (
-                    updatedConfiguration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) != null
-                ) {
-                  ownJavaSourceRoots
-                } else {
-                  emptyList()
-                },
-            ),
-        )
+        deferred.resolve(javaReferencedStandIns(analysisResults))
       }
 
       // A Kotlin constant reading a same-module Java constant whose value is lost here would ship
@@ -673,7 +681,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     }
 
     // A mixed module's javac step reads the classes of the Kotlin stand-ins that its Java sources
-    // reference (standInClassesDir).
+    // and the Java stand-ins reference (standInClassesDir).
     val irInput =
         standIns.forIr(
             analysisResults,
@@ -682,7 +690,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) == null) {
                   emptySet()
                 } else {
-                  standIns.javaReferencedPaths(analysisResults, ownJavaSourceRoots)
+                  javaReferencedStandIns(analysisResults)
                 },
         )
     val (moduleFragment, components, pluginContext, irActualizedResult, _, symbolTable) =

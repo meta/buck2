@@ -946,12 +946,16 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
    * Builds a body that delegates a value-class secondary constructor to its primary constructor.
    * Kotlin 2.3 lowers a super-delegating stub to a STATIC_INLINE_CLASS_CONSTRUCTOR containing an
    * INSTANCE_INITIALIZER_CALL, which JVM codegen cannot emit. A this()-delegation lowers to the
-   * expected constructor-impl that returns the underlying value.
+   * expected constructor-impl that returns the underlying value. The call passes the class's own
+   * type parameters, as fir2ir does for `this(...)`: JvmInlineClassLowering substitutes them.
    */
   private fun createValueClassDelegatingConstructorBody(constructor: IrConstructor): IrBody? {
     val primaryConstructor = constructor.parentAsClass.primaryConstructor ?: return null
     val builder = DeclarationIrBuilder(pluginContext, constructor.symbol)
     val delegatingCall = builder.irDelegatingConstructorCall(primaryConstructor)
+    constructor.parentAsClass.typeParameters.forEachIndexed { index, typeParameter ->
+      delegatingCall.typeArguments[index] = typeParameter.defaultType
+    }
     primaryConstructor.compatValueParameters.forEachIndexed { index, parameter ->
       val defaultArgument =
           generateDefaultValue(parameter.type)

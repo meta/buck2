@@ -18,6 +18,7 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.InlineBodyKeepability
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.NumberingReplay
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadEnumWhens
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.foldableConstLiteral
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasEnumWhenShapes
@@ -32,7 +33,9 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.config.JvmClosureGenerationScheme
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
+import org.jetbrains.kotlin.config.LanguageFeature
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.descriptors.Visibilities
@@ -57,6 +60,7 @@ import org.jetbrains.kotlin.fir.expressions.FirBlock
 import org.jetbrains.kotlin.fir.expressions.FirExpression
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
+import org.jetbrains.kotlin.fir.languageVersionSettings
 import org.jetbrains.kotlin.fir.references.FirNamedReference
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
@@ -67,7 +71,10 @@ import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
+import org.jetbrains.kotlin.ir.builders.declarations.addValueParameter
 import org.jetbrains.kotlin.ir.builders.declarations.buildFun
+import org.jetbrains.kotlin.ir.builders.declarations.buildVariable
 import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irBlockBody
 import org.jetbrains.kotlin.ir.builders.irBranch
@@ -109,6 +116,7 @@ import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.classifierOrNull
 import org.jetbrains.kotlin.ir.types.getClass
 import org.jetbrains.kotlin.ir.types.makeNullable
@@ -121,6 +129,8 @@ import org.jetbrains.kotlin.ir.util.isSuspendFunction
 import org.jetbrains.kotlin.ir.util.kotlinFqName
 import org.jetbrains.kotlin.ir.util.parentAsClass
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtFile
 
@@ -168,12 +178,20 @@ internal class InlineBodyStage : AbiGenStage {
 
   private val whenMappingsOrders = mutableListOf<WhenMappingsOrder>()
 
+  /**
+   * Kept functions and the numbers that their placeholders take (see [addNumberingPlaceholder]).
+   */
+  private val numberingPlaceholders: MutableMap<FirFunction, NumberingReplay> = IdentityHashMap()
+  private val numberingPlaceholderFunctions: MutableSet<IrSimpleFunction> =
+      Collections.newSetFromMap(IdentityHashMap())
+
   /** Runs the rule on every own source file. Must run before any FIR cleanup. */
   fun decide(
       analysisResults: FrontendOutputCompat,
       sourceFiles: List<KtFile>,
       messageCollector: MessageCollector,
       pluginTriggerAnnotations: Set<String> = emptySet(),
+      lambdasScheme: JvmClosureGenerationScheme? = null,
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
@@ -185,6 +203,18 @@ internal class InlineBodyStage : AbiGenStage {
           isStubFile = { it.sourceFile?.path in stubPaths },
           isLibraryDeclarationAllowed = { _, _ -> true },
           pluginTriggerAnnotations = pluginTriggerAnnotations,
+          // As `JvmBackendConfig.lambdasScheme` decides it.
+          lambdasAreIndy =
+              (lambdasScheme
+                  ?: if (
+                      output.session.languageVersionSettings.supportsFeature(
+                          LanguageFeature.LightweightLambdas,
+                      )
+                  ) {
+                    JvmClosureGenerationScheme.INDY
+                  } else {
+                    JvmClosureGenerationScheme.CLASS
+                  }) == JvmClosureGenerationScheme.INDY,
       )
       val kept = mutableListOf<FirFunction>()
       for (firFile in output.fir) {
@@ -245,6 +275,7 @@ internal class InlineBodyStage : AbiGenStage {
           kept += callee
         }
       }
+      numberingPlaceholders += rule.numberingPlaceholders(keptFirFunctions)
     }
   }
 
@@ -329,9 +360,10 @@ internal class InlineBodyStage : AbiGenStage {
       }
 
   /**
-   * Adds the methods that replay the `$WhenMappings` order recorded by [recordWhenMappingsOrders].
-   * Runs after the IR stripper, which would drop a private method, and checks that every replayed
-   * enum survived it.
+   * Adds the methods that replay the `$WhenMappings` order recorded by [recordWhenMappingsOrders],
+   * and the placeholders that take the numbers of earlier same-named bodies the ABI does not keep
+   * (see [addNumberingPlaceholder]). Runs after the IR stripper, which would drop a private method,
+   * and checks that every replayed enum survived it.
    */
   fun createWhenMappingsOrderExtension(messageCollector: MessageCollector): IrGenerationExtension =
       object : IrGenerationExtension {
@@ -340,8 +372,121 @@ internal class InlineBodyStage : AbiGenStage {
             addWhenMappingsOrderMethod(order, moduleFragment, pluginContext, messageCollector)
           }
           whenMappingsOrders.clear()
+          for (function in restoredIrFunctions.toList()) {
+            val replay = firFunctionOf(function)?.let { numberingPlaceholders[it] } ?: continue
+            addNumberingPlaceholder(
+                function,
+                replay,
+                moduleFragment,
+                pluginContext,
+                messageCollector,
+            )
+          }
+          numberingPlaceholders.clear()
+          numberingPlaceholderFunctions.clear()
         }
       }
+
+  /**
+   * Adds a private placeholder named like the kept [function] right before it, which takes the
+   * numbers that earlier same-named bodies take in the full compile and the ABI empties (see
+   * `InlineBodyKeepability.numberingReplayRejectReason`): one special-named local variable per
+   * local class number (`InventNamesForLocalClasses` numbers it like an anonymous class), and a
+   * local function named after [NUMBERING_PLACEHOLDER_MARKER], repeated once per lifted-function
+   * number (`InventNamesForLocalFunctions` numbers a repeated local function name). Its parameters,
+   * of type `DefaultConstructorMarker?` and named [NUMBERING_PLACEHOLDER_MARKER], one more for each
+   * placeholder of the same name, keep its JVM signature apart from the class's other methods;
+   * [NumberingPlaceholderRemover] removes it and its lifted local functions from the class file.
+   */
+  @Suppress("OPT_IN_USAGE_ERROR") // compatValueParameters: see restoreDefaultValues.
+  private fun addNumberingPlaceholder(
+      function: IrSimpleFunction,
+      replay: NumberingReplay,
+      moduleFragment: IrModuleFragment,
+      pluginContext: IrPluginContext,
+      messageCollector: MessageCollector,
+  ) {
+    val container = function.parent as? IrDeclarationContainer
+    val index = container?.declarations?.indexOfFirst { it === function } ?: -1
+    val marker = pluginContext.referenceClass(DEFAULT_CONSTRUCTOR_MARKER)
+    // Each placeholder of a name takes one more marker parameter than the previous one.
+    val sameNamed =
+        container?.declarations.orEmpty().filter {
+          it is IrSimpleFunction && it.name == function.name
+        }
+    val parameterCount = 1 + sameNamed.count { it in numberingPlaceholderFunctions }
+    val clashes = sameNamed.any { other ->
+      other !in numberingPlaceholderFunctions &&
+          (other as IrSimpleFunction).compatValueParameters.let { parameters ->
+            parameters.size == parameterCount && parameters.all { it.type.classOrNull == marker }
+          }
+    }
+    if (
+        container == null ||
+            index < 0 ||
+            marker == null ||
+            clashes ||
+            !isInModule(function, moduleFragment, null)
+    ) {
+      skipBody(
+          messageCollector,
+          functionDisplayName(firFunctionOf(function) ?: return),
+          "not lowerable: the source-only ABI cannot replay the numbers that earlier " +
+              "`${function.name}` bodies take",
+      )
+      return
+    }
+    val factory = pluginContext.irFactory
+    val placeholder =
+        factory
+            .buildFun {
+              name = function.name
+              returnType = pluginContext.irBuiltIns.unitType
+              visibility = DescriptorVisibilities.PRIVATE
+            }
+            .also { it.parent = container as IrDeclarationParent }
+    repeat(parameterCount) {
+      placeholder.addValueParameter(
+          NUMBERING_PLACEHOLDER_MARKER,
+          marker.owner.defaultType.makeNullable(),
+      )
+    }
+    placeholder.body =
+        factory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET).apply {
+          repeat(replay.localClasses) {
+            statements +=
+                buildVariable(
+                    placeholder,
+                    UNDEFINED_OFFSET,
+                    UNDEFINED_OFFSET,
+                    IrDeclarationOrigin.DEFINED,
+                    Name.special("<kosabi numbering>"),
+                    pluginContext.irBuiltIns.anyNType,
+                    isVar = true,
+                )
+          }
+          // The first local function takes no number; each repetition of its name takes one. The
+          // backend keeps the names used per class and name, so each placeholder of a name
+          // declares its own.
+          if (replay.liftedFunctions > 0) {
+            repeat(replay.liftedFunctions + 1) {
+              statements +=
+                  factory
+                      .buildFun {
+                        name = Name.identifier("$NUMBERING_PLACEHOLDER_MARKER$parameterCount")
+                        returnType = pluginContext.irBuiltIns.unitType
+                        visibility = DescriptorVisibilities.LOCAL
+                      }
+                      .also {
+                        it.parent = placeholder
+                        it.body = factory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET)
+                      }
+            }
+          }
+        }
+    container.declarations.add(index, placeholder)
+    numberingPlaceholderFunctions += placeholder
+  }
 
   /**
    * Restored bodies are converted after fir2ir built the fake overrides of the module's classes, so
@@ -1523,6 +1668,19 @@ internal class InlineBodyStage : AbiGenStage {
     )
   }
 }
+
+/**
+ * The name of the parameter of the placeholder that takes the numbers of earlier same-named bodies,
+ * and of the local functions it declares (see `InlineBodyStage.addNumberingPlaceholder`).
+ */
+internal const val NUMBERING_PLACEHOLDER_MARKER = "\$kosabi\$numbering"
+
+/** The JVM descriptors of those placeholders. */
+internal val NUMBERING_PLACEHOLDER_DESCRIPTOR =
+    Regex("\\((Lkotlin/jvm/internal/DefaultConstructorMarker;)+\\)V")
+
+private val DEFAULT_CONSTRUCTOR_MARKER =
+    ClassId(FqName("kotlin.jvm.internal"), Name.identifier("DefaultConstructorMarker"))
 
 /** The JVM name of the method that replays the `$WhenMappings` order of a class. */
 internal const val WHEN_MAPPINGS_ORDER_METHOD = "\$kosabi\$whenMappingsOrder"

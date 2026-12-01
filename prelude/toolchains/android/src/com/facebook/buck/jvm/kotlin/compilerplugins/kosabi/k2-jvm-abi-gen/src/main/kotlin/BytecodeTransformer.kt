@@ -61,15 +61,46 @@ class WhenMappingsOrderMethodRemover : BytecodeTransformer {
     node.accept(writer)
     return writer.toByteArray()
   }
+}
 
-  private fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
-    outer@ for (start in 0..haystack.size - needle.size) {
-      for (i in needle.indices) {
-        if (haystack[start + i] != needle[i]) continue@outer
-      }
-      return true
+private fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
+  outer@ for (start in 0..haystack.size - needle.size) {
+    for (i in needle.indices) {
+      if (haystack[start + i] != needle[i]) continue@outer
     }
-    return false
+    return true
+  }
+  return false
+}
+
+/**
+ * Removes the private placeholder that [InlineBodyStage] adds before a kept inline function so that
+ * the backend numbers its local classes and lifted functions after those of earlier same-named
+ * bodies the source-only ABI does not keep, with the local functions the backend lifted out of it.
+ * The full compile has neither.
+ */
+class NumberingPlaceholderRemover : BytecodeTransformer {
+  private val marker = NUMBERING_PLACEHOLDER_MARKER.toByteArray(Charsets.UTF_8)
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    // The marker is in the constant pool of every class that has the placeholder: it names the
+    // placeholder's parameter in its LocalVariableTable.
+    if (!contains(bytes, marker)) return null
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    val removed =
+        node.methods.removeIf {
+          it.access and Opcodes.ACC_PRIVATE != 0 &&
+              (it.name.contains(NUMBERING_PLACEHOLDER_MARKER) ||
+                  (NUMBERING_PLACEHOLDER_DESCRIPTOR.matches(it.desc) &&
+                      it.localVariables.orEmpty().any { variable ->
+                        variable.name == NUMBERING_PLACEHOLDER_MARKER
+                      }))
+        }
+    if (!removed) return null
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
   }
 }
 

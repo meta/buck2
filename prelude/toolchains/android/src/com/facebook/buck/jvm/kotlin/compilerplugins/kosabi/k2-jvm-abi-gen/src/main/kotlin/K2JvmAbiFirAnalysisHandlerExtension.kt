@@ -207,6 +207,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           sourceFiles,
           messageCollector,
           pluginTriggerAnnotations(updatedConfiguration),
+          updatedConfiguration.get(JVMConfigurationKeys.LAMBDAS),
       )
       if (
           updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true

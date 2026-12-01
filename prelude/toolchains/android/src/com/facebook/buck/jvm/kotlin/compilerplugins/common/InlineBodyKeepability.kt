@@ -16,6 +16,7 @@ import com.facebook.kotlin.compilerplugins.common.isOwnDeclaration
 import com.facebook.kotlin.compilerplugins.common.isSameModuleJava
 import java.util.Collections
 import java.util.IdentityHashMap
+import java.util.Locale
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.InlineClassRepresentation
 import org.jetbrains.kotlin.descriptors.Visibilities
@@ -63,6 +64,7 @@ import org.jetbrains.kotlin.fir.expressions.FirResolvedQualifier
 import org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression
 import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.FirWrappedArgumentExpression
+import org.jetbrains.kotlin.fir.expressions.FirWrappedDelegateExpression
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.FirErrorNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
@@ -100,11 +102,15 @@ import org.jetbrains.kotlin.fir.types.ProjectionKind
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.types.customAnnotations
 import org.jetbrains.kotlin.fir.types.isMarkedNullable
+import org.jetbrains.kotlin.fir.types.isSomeFunctionType
+import org.jetbrains.kotlin.fir.types.isSuspendOrKSuspendFunctionType
 import org.jetbrains.kotlin.fir.types.resolvedType
 import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
+import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
 
 private object EmptiedBodyHadLocalClassesKey : FirDeclarationDataKey()
 
@@ -270,6 +276,18 @@ private fun comparesWithNonLiteral(condition: FirExpression): Boolean {
 }
 
 /**
+ * What earlier same-named functions whose bodies the source-only ABI does not keep take from the
+ * counters that a kept body continues: [localClasses] numbers of the `Outer$name$N` local classes,
+ * and [liftedFunctions] numbers of the `name$lambda$N` methods the backend lifts into the class.
+ */
+private val ASSERT_CALLABLE_ID = CallableId(FqName("kotlin"), Name.identifier("assert"))
+
+class NumberingReplay(val localClasses: Int, val liftedFunctions: Int) {
+  operator fun plus(other: NumberingReplay) =
+      NumberingReplay(localClasses + other.localClasses, liftedFunctions + other.liftedFunctions)
+}
+
+/**
  * Decides whether the body of a non-private inline function can be kept in the source-only ABI,
  * and, with [lowerableOnly], whether that of a private inline function that such a body calls can
  * be restored with it.
@@ -293,10 +311,14 @@ class InlineBodyKeepability(
     // (allopen/noarg/sam-with-receiver `annotation=` values, preset expansions):
     // rejected even when their package is allowlisted.
     private val pluginTriggerAnnotations: Set<String> = emptySet(),
+    // Whether the backend compiles a lambda that is not inlined to an invokedynamic lambda (the
+    // `-Xlambdas` scheme), or null if unknown; see [numberingReplayRejectReason].
+    private val lambdasAreIndy: Boolean? = null,
 ) {
   private val verdicts = HashMap<FirFunction, Boolean>()
   private val rejectDetails = HashMap<FirFunction, String>()
   private val inProgress = HashSet<FirFunction>()
+  private val numberingReplays = HashMap<FirFunction, NumberingReplay>()
 
   /** The functions the applicability check reports as inline functions. */
   fun isCandidate(function: FirFunction): Boolean {
@@ -406,7 +428,8 @@ class InlineBodyKeepability(
    * inlined or invokedynamic lambda takes a number too. A same-named declaration earlier in the
    * same container therefore takes the first numbers; its body reaches the ABI only when it is a
    * kept inline function, so otherwise the kept body's classes would be numbered from 1 instead of
-   * matching the classes its callers' full compile names. A body without classes of its own (see
+   * matching the classes its callers' full compile names, unless the ABI replays the numbers the
+   * earlier body takes (see [numberingReplayRejectReason]). A body without classes of its own (see
    * [hasOwnLocalClasses]) names no numbered class, so nothing before it matters. Shapes living in a
    * called inline body are invisible here; [transitiveNumberingDonors] finds them for the IR-time
    * reconstruct-or-reject decision instead of rejecting eagerly.
@@ -426,8 +449,15 @@ class InlineBodyKeepability(
       if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
         continue
       }
-      if (hasLocalClassShapes(declaration))
-          return "not lowerable: an earlier `$name` takes the first numbers of its local classes"
+      if (!hasLocalClassShapes(declaration)) continue
+      // An earlier function that inlines shaped bodies lowers real as a numbering donor (see
+      // [transitiveNumberingDonors]), which takes its numbers itself.
+      if (declaration is FirFunction && collectNumberingChains(declaration.body).isNotEmpty()) {
+        continue
+      }
+      val reason = numberingReplayRejectReason(declaration, function) ?: continue
+      return "not lowerable: an earlier `$name` takes the first numbers of its local classes, " +
+          "which the source-only ABI cannot replay: $reason"
     }
     return null
   }
@@ -470,6 +500,9 @@ class InlineBodyKeepability(
         // consumer defers here instead of numbering silently from 1.
         val chains = collectNumberingChains(declaration.body)
         if (!hasLocalClassShapes(declaration) && chains.isEmpty()) continue
+        // Numbers that the ABI replays (see [numberingReplayRejectReason]) need no donor: lowering
+        // it real as well would take them twice.
+        if (chains.isEmpty() && numberingReplayRejectReason(declaration, function) == null) continue
         val flat = chains.flatten()
         donors +=
             TransitiveDonor(
@@ -1069,7 +1102,8 @@ class InlineBodyKeepability(
    * lambda, that object lives in the lambda's class, which a consumer regenerates, with the number
    * of the enclosing class; in the body itself it lives in the lifted private method, which no
    * consumer reads. The source-only ABI lowers only kept bodies, so both numbers match the full
-   * compile only when the bodies it empties take none of them.
+   * compile only when the bodies it empties take none of them, or when it replays the accessor
+   * numbers that an earlier same-named body takes (see [numberingReplayRejectReason]).
    */
   @OptIn(DirectDeclarationsAccess::class)
   private fun localDelegatedPropertyRejectReason(function: FirFunction): String? {
@@ -1107,8 +1141,10 @@ class InlineBodyKeepability(
         if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
           continue
         }
+        val reason = numberingReplayRejectReason(declaration, function) ?: continue
         return "not lowerable: local delegated property; an earlier `$name`, whose body the " +
-            "source-only ABI does not keep, takes the first numbers of its accessor methods"
+            "source-only ABI does not keep, takes the first numbers of its accessor methods, " +
+            "which the source-only ABI cannot replay: $reason"
       }
     }
     if (!inLambda) return null
@@ -1188,6 +1224,238 @@ class InlineBodyKeepability(
       if (parameter.isNoinline) continue
       val expression = (argument as? FirWrappedArgumentExpression)?.expression ?: argument
       (expression as? FirAnonymousFunctionExpression)?.let { into += it.anonymousFunction }
+    }
+  }
+
+  /**
+   * For each kept function, the numbers that the earlier same-named functions whose bodies the
+   * source-only ABI does not keep take before it and after the previous kept same-named function
+   * (see [numberingReplayRejectReason]). The ABI adds a placeholder before the kept function that
+   * takes them, and removes it after code generation.
+   */
+  fun numberingPlaceholders(kept: Set<FirFunction>): Map<FirFunction, NumberingReplay> {
+    val placeholders = HashMap<FirFunction, NumberingReplay>()
+    for ((earlier, replay) in numberingReplays) {
+      val name = (earlier.symbol as FirNamedFunctionSymbol).name
+      val declarations = containerDeclarations(earlier)
+      val index = declarations.indexOfFirst { it === earlier }
+      if (index < 0) continue
+      val next =
+          declarations.subList(index + 1, declarations.size).firstOrNull {
+            it is FirFunction && it in kept && (it.symbol as? FirNamedFunctionSymbol)?.name == name
+          } as FirFunction? ?: continue
+      placeholders[next] = placeholders[next]?.let { it + replay } ?: replay
+    }
+    return placeholders
+  }
+
+  private class NumberingScan {
+    var localClasses = 0
+    var liftedFunctions = 0
+    /** Named locals that number local classes under their own name, by upper-cased name. */
+    val namedKeys = HashMap<String, String>()
+    var reason: String? = null
+  }
+
+  private val numberingScans = HashMap<FirFunction, NumberingScan>()
+
+  /**
+   * Why the source-only ABI cannot replay the numbers that [declaration], an earlier same-named
+   * declaration whose body it does not keep, takes from the counters that the kept [function]
+   * continues; null after recording them in [numberingReplays].
+   *
+   * The backend numbers local classes per enclosing name (`InventNamesForLocalClasses`): a lambda,
+   * an anonymous object or a callable reference takes the next number of `Outer$name`, unless it
+   * sits in the initializer or delegate of a named local variable, which numbers it under
+   * `Outer$name$variable`. It numbers lifted functions per class and name
+   * (`InventNamesForLocalFunctions`): a lambda that is inlined or compiled to an invokedynamic
+   * lambda takes the next number, and so does each accessor of a local delegated property; a lambda
+   * that gets its own class takes none. Lambdas, anonymous objects, local classes and local
+   * functions number what they contain under their own names, so only the declarations outside them
+   * count.
+   *
+   * Only a non-inline function whose body was resolved (see `NonAbiBodySkipping`) without Kosabi
+   * stubs qualifies, with no lambda or local declaration in a default value, and with only these
+   * shapes outside lambdas: lambdas of a Kotlin function type that are neither suspend, annotated,
+   * SAM-converted nor array initializers, and local delegated properties. Whether a lambda that is
+   * not inlined gets its own class must follow from the `-Xlambdas` scheme ([lambdasAreIndy])
+   * alone, so its function type has invariant arguments and fewer than 22 parameters
+   * (`LambdaMetafactoryArgumentsBuilder`). A named local that numbers local classes under its own
+   * name must not have a namesake in [function] that does too.
+   */
+  private fun numberingReplayRejectReason(
+      declaration: FirDeclaration,
+      function: FirFunction,
+  ): String? {
+    if (declaration !is FirFunction || declaration.symbol !is FirNamedFunctionSymbol) {
+      return "it is not a function"
+    }
+    val scan = numberingScans.getOrPut(declaration) { scanNumbering(declaration, keysOnly = false) }
+    scan.reason?.let {
+      return it
+    }
+    val keptKeys = scanNumbering(function, keysOnly = true).namedKeys
+    scan.namedKeys.entries
+        .firstOrNull { it.key in keptKeys }
+        ?.let {
+          return "its local `${it.value}` numbers local classes under a name that a local of " +
+              "this body uses"
+        }
+    numberingReplays[declaration] = NumberingReplay(scan.localClasses, scan.liftedFunctions)
+    return null
+  }
+
+  /**
+   * Counts what [function]'s body takes from the counters described at
+   * [numberingReplayRejectReason], or records why it cannot. With [keysOnly], only collects the
+   * named locals that number local classes under their own name.
+   */
+  private fun scanNumbering(function: FirFunction, keysOnly: Boolean): NumberingScan {
+    val scan = NumberingScan()
+    fun reject(reason: String) {
+      if (!keysOnly && scan.reason == null) scan.reason = reason
+    }
+    if (!keysOnly) {
+      val owner = function.symbol.callableId?.classId?.let(::regularClass)
+      when {
+        function.isInline -> reject("it is an inline function whose body the ABI does not keep")
+        function.isSuspend -> reject("it is a suspend function")
+        function.emptiedBodyHadLocalClasses == true ||
+            function.emptiedBodyHadLocalFunctions == true -> reject("its body is not resolved")
+        owner?.isInlineOrValue == true -> reject("it is a member of a value class")
+        function.valueParameters.any { parameter ->
+          parameter.defaultValue?.let { hasLocalClassShapes(it) || hasLocalFunctionShapes(it) } ==
+              true
+        } -> reject("it has a lambda or a local declaration in a default value")
+        !resolvesWithoutStubs(function) -> reject("it does not resolve without Kosabi stubs")
+      }
+      if (scan.reason != null) return scan
+    }
+    val inlined = HashSet<FirAnonymousFunction>()
+    val notPlain = HashMap<FirAnonymousFunction, String>()
+    function.body?.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirFunctionCall) classifyLambdaArguments(element, inlined, notPlain)
+            element.acceptChildren(this)
+          }
+        },
+    )
+    // FIR shares some nodes between two parents, such as the expression of a wrapped delegate and
+    // its `provideDelegate` call; IR has each lambda once.
+    val counted = Collections.newSetFromMap(IdentityHashMap<FirAnonymousFunction, Boolean>())
+    fun visit(element: FirElement, named: Boolean) {
+      if (scan.reason != null) return
+      when (element) {
+        is FirAnonymousFunction -> {
+          if (!counted.add(element)) return
+          if (!named) scan.localClasses++
+          val reason =
+              when {
+                !element.isLambda -> "it has an anonymous function"
+                element.annotations.isNotEmpty() -> "it has an annotated lambda"
+                element.isSuspend ||
+                    element.typeRef.coneTypeOrNull?.isSuspendOrKSuspendFunctionType(session) ==
+                        true -> "it has a suspend lambda"
+                element in notPlain -> notPlain.getValue(element)
+                element in inlined -> null.also { scan.liftedFunctions++ }
+                else -> scan.notInlinedLambdaRejectReason(element)
+              }
+          reason?.let(::reject)
+          return
+        }
+        is FirAnonymousObject -> return reject("it declares an anonymous object")
+        is FirCallableReferenceAccess -> return reject("it has a callable reference")
+        is FirRegularClass -> return reject("it declares a local class")
+        is FirProperty -> {
+          val delegate = element.delegate
+          val parts = listOfNotNull(
+              element.initializer,
+              (delegate as? FirWrappedDelegateExpression)?.expression ?: delegate,
+          )
+          val isNamed = !element.name.isSpecial
+          if (isNamed && (element.delegate != null || parts.any(::hasLocalClassShapes))) {
+            scan.namedKeys[element.name.asString().uppercase(Locale.ROOT)] = element.name.asString()
+          }
+          if (element.delegate != null) scan.liftedFunctions += if (element.isVar) 2 else 1
+          parts.forEach { visit(it, named || isNamed) }
+          return
+        }
+        is FirFunction -> return reject("it declares a local function")
+        else ->
+            element.acceptChildren(
+                object : FirVisitorVoid() {
+                  override fun visitElement(element: FirElement) {
+                    visit(element, named)
+                  }
+                },
+            )
+      }
+    }
+    function.body?.let { visit(it, named = false) }
+    return scan
+  }
+
+  /**
+   * Why the lifted-function number of [lambda], which is not inlined, cannot be predicted, or null
+   * after counting it: with the invokedynamic scheme it takes one unless `LambdaMetafactory` cannot
+   * build it, and with the class scheme it gets its own class and takes none.
+   */
+  private fun NumberingScan.notInlinedLambdaRejectReason(lambda: FirAnonymousFunction): String? {
+    val type = lambda.typeRef.coneTypeOrNull
+    return when {
+      type == null || !type.isSomeFunctionType(session) ->
+          "it has a lambda that is not of a function type"
+      lambdasAreIndy == null ->
+          "it has a lambda that is not inlined, and the `-Xlambdas` scheme is unknown"
+      lambdasAreIndy == false -> null
+      lambda.valueParameters.size +
+          lambda.contextParameters.size +
+          (if (lambda.receiverParameter != null) 1 else 0) >= 22 ->
+          "it has a lambda with 22 or more parameters"
+      type.typeArguments.any {
+        it !is ConeKotlinType || it is ConeIntersectionType || it is ConeCapturedType
+      } -> "it has a lambda whose function type has a projected type argument"
+      else -> null.also { liftedFunctions++ }
+    }
+  }
+
+  /**
+   * Sorts the lambda arguments of [call]: those that the backend inlines into [inlined], and those
+   * whose numbering [numberingReplayRejectReason] does not predict into [notPlain], with the
+   * reason.
+   */
+  private fun classifyLambdaArguments(
+      call: FirFunctionCall,
+      inlined: MutableSet<FirAnonymousFunction>,
+      notPlain: MutableMap<FirAnonymousFunction, String>,
+  ) {
+    val callee = (call.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+    // `DirectInvokeLowering` inlines a lambda that is invoked directly.
+    for (receiver in
+        listOfNotNull(call.explicitReceiver, call.dispatchReceiver, call.extensionReceiver)) {
+      (receiver as? FirAnonymousFunctionExpression)?.let {
+        notPlain[it.anonymousFunction] = "it has a lambda that is the receiver of a call"
+      }
+    }
+    val isInline = (callee as? FirNamedFunctionSymbol)?.fir?.isInline == true
+    for ((argument, parameter) in call.resolvedArgumentMapping ?: return) {
+      val expression = (argument as? FirWrappedArgumentExpression)?.expression ?: argument
+      val lambda = (expression as? FirAnonymousFunctionExpression)?.anonymousFunction ?: continue
+      val parameterType = parameter.returnTypeRef.coneTypeOrNull
+      when {
+        (callee as? FirCallableSymbol<*>)?.origin == FirDeclarationOrigin.SamConstructor ->
+            notPlain[lambda] = "it has a SAM-converted lambda"
+        callee?.isArrayConstructorWithLambda == true ->
+            notPlain[lambda] = "it has a lambda that builds an array"
+        // `AssertionLowering` inlines the message lambda of `assert`.
+        (callee as? FirCallableSymbol<*>)?.callableId == ASSERT_CALLABLE_ID ->
+            notPlain[lambda] = "it has a lambda passed to `assert`"
+        parameterType == null || !parameterType.isSomeFunctionType(session) ->
+            notPlain[lambda] =
+                "it has a lambda passed to a parameter that is not of a function type"
+        isInline && !parameter.isNoinline && !parameterType.isMarkedNullable -> inlined += lambda
+      }
     }
   }
 

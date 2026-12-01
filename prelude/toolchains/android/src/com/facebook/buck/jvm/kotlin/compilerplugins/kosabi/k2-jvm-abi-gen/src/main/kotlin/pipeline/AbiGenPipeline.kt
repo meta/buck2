@@ -1320,6 +1320,8 @@ internal class IrSanitizerStage(
  *
  * ASM-based post-processing of generated .class files:
  * - Remove the method that replays the `$WhenMappings` order of a class (see [InlineBodyStage])
+ * - Remove the placeholders that take the numbers of earlier same-named bodies (see
+ *   [InlineBodyStage]), with the local functions lifted out of them
  * - Strip @Throws annotations from RuntimeInvisibleAnnotations
  * - Strip private declarations from @Metadata annotation
  * - Strip line numbers from method bodies that consumers do not inline
@@ -1332,6 +1334,7 @@ internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) 
 
   private val transformers = listOfNotNull(
       WhenMappingsOrderMethodRemover(),
+      NumberingPlaceholderRemover(),
       ThrowsAnnotationStripper(),
       PrivateMetadataStripper(),
       SuspendInlineDispatchStubber(),

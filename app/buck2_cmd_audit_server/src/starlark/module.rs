@@ -14,9 +14,7 @@ use buck2_cli_proto::ClientContext;
 use buck2_cmd_audit_client::starlark::module::StarlarkModuleCommand;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path_with_allowed_relative_dir::CellPathWithAllowedRelativeDir;
-use buck2_interpreter::dice::bzl_eval_cell::HasBzlEvalCell;
 use buck2_interpreter::load_module::InterpreterCalculation;
 use buck2_interpreter::parse_import::ParseImportOptions;
 use buck2_interpreter::parse_import::RelativeImports;
@@ -37,7 +35,6 @@ pub(crate) async fn server_execute(
             let cell_resolver = dice_ctx.ctx().get_cell_resolver().await?;
             let cwd = server_ctx.working_dir();
             let current_cell_path = cell_resolver.get_cell_path(cwd);
-            let current_cell = BuildFileCell::new(current_cell_path.cell());
             let cell_alias_resolver = dice_ctx
                 .ctx()
                 .get_cell_alias_resolver(current_cell_path.cell())
@@ -57,12 +54,7 @@ pub(crate) async fn server_execute(
                     allow_missing_at_symbol: true,
                 },
             )?;
-            // The module as a file in the current cell would load it.
-            let import_path = ImportPath::new_for_load(
-                path,
-                current_cell,
-                dice_ctx.ctx().get_bzl_eval_cell().await?,
-            )?;
+            let import_path = ImportPath::new_same_cell(path)?;
 
             let loaded_module = dice_ctx
                 .ctx()

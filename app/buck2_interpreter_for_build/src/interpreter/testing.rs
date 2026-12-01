@@ -16,7 +16,6 @@ use buck2_common::legacy_configs::configs::testing::parse_with_config_args;
 use buck2_common::package_listing::listing::PackageListing;
 use buck2_common::package_listing::listing::testing::PackageListingExt;
 use buck2_core::build_file_path::BuildFilePath;
-use buck2_core::bzl::BzlEvalCell;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellAliasResolver;
 use buck2_core::cells::CellResolver;
@@ -201,12 +200,8 @@ impl Tester {
 
     fn interpreter(&self) -> buck2_error::Result<Arc<InterpreterForDir>> {
         let build_file_cell = BuildFileCell::new(self.cell_alias_resolver.resolve_self());
-        let import_paths = ImplicitImportPaths::parse(
-            &self.root_config,
-            build_file_cell,
-            &self.cell_alias_resolver,
-            BzlEvalCell::Loader,
-        )?;
+        let import_paths =
+            ImplicitImportPaths::parse(&self.root_config, &self.cell_alias_resolver)?;
         let additional_globals = self.additional_globals.clone();
         let cell_info = InterpreterCellInfo::new(
             build_file_cell,
@@ -235,7 +230,6 @@ impl Tester {
                 )?,
                 false,
                 true,
-                BzlEvalCell::Loader,
             )?),
             Arc::new(import_paths),
             self.current_dir_with_allowed_relative_dirs.dupe(),

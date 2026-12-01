@@ -114,8 +114,7 @@ pub(crate) fn register_path(builder: &mut GlobalsBuilder) {
     /// For example, inside `foo//bar/baz/BUCK` the output will be `foo`, also in a function
     /// that the `BUCK` file gets with `load("hello//world.bzl", "something")` and calls.
     ///
-    /// At the top level of `hello//world.bzl` the output is `hello` if the root cell sets
-    /// `buck2.eval_bzl_in_own_cell = true`, and `foo` otherwise.
+    /// At the top level of `hello//world.bzl` the output is `hello`.
     fn get_cell_name(eval: &mut Evaluator) -> starlark::Result<String> {
         Ok(BuildContext::from_context(eval)?
             .cell_info()

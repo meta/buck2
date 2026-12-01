@@ -21,7 +21,6 @@ use buck2_common::package_listing::listing::PackageListing;
 use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::cell_path_with_allowed_relative_dir::CellPathWithAllowedRelativeDir;
 use buck2_error::BuckErrorContext;
@@ -162,7 +161,6 @@ pub(crate) struct InterpreterForDir {
 struct InterpreterLoadResolver {
     config: Arc<InterpreterForDir>,
     loader_file_type: StarlarkFileType,
-    build_file_cell: BuildFileCell,
 }
 
 #[derive(Debug, buck2_error::Error)]
@@ -251,11 +249,7 @@ impl LoadResolver for InterpreterLoadResolver {
                 }
             }
         }
-        let import_path = ImportPath::new_for_load(
-            path,
-            self.build_file_cell,
-            self.config.global_state.bzl_eval_cell,
-        )?;
+        let import_path = ImportPath::new_same_cell(path)?;
         Ok(match import_path.path().path().extension() {
             Some("json") => OwnedStarlarkModulePath::JsonFile(import_path),
             Some("toml") => OwnedStarlarkModulePath::TomlFile(import_path),
@@ -395,7 +389,6 @@ impl InterpreterForDir {
         InterpreterLoadResolver {
             config: self.dupe(),
             loader_file_type: current_file_path.file_type(),
-            build_file_cell: current_file_path.build_file_cell(),
         }
     }
 

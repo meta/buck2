@@ -149,11 +149,8 @@ impl PerFileTypeContext {
 /// their implementation.
 #[derive(ProvidesStaticType, Debug)]
 pub struct BuildContext<'a> {
-    /// Names the cell that the module is evaluated for, which under `BzlEvalCell::Loader`
-    /// is not the cell that a `bzl` file is in: if `cell1//BUCK` loads `cell2//defs.bzl`,
-    /// the name is `cell1` while the top level of `cell2//defs.bzl` runs.
-    ///
-    /// The alias resolver is always the one of the cell that the module is in.
+    /// The cell that the module being evaluated is in. A function that the module loaded from
+    /// another cell and calls sees this cell too.
     pub cell_info: &'a InterpreterCellInfo,
 
     /// The buckconfig of the cell that `cell_info` names, and of the root cell.

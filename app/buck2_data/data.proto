@@ -312,6 +312,14 @@ message PageOutSummary {
   optional uint64 command_page_in_fetch_us = 40;
   optional uint64 command_page_in_deser_us = 41;
   optional int64 command_page_in_restored_bytes = 42;
+  /// The part of `daemon_evicted_count` and `daemon_evicted_bytes` that is
+  /// first-time evictions: the values of keys that had no value evicted
+  /// before, and the memory dropping them freed. A value that is evicted, read
+  /// back and evicted again adds to the `daemon_evicted` totals each time and
+  /// to these once, so these do not grow past what the graph has held. The
+  /// bytes are an estimate; see `EvictionSnapshot::bytes_first_evicted`.
+  optional uint64 daemon_first_evicted_count = 44;
+  optional int64 daemon_first_evicted_bytes = 45;
 }
 
 // An event that represents a single point in time.

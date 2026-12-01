@@ -795,6 +795,8 @@ async fn paging_measured(
         command_page_in_fetch_us: None,
         command_page_in_deser_us: None,
         command_page_in_restored_bytes: None,
+        daemon_first_evicted_count: evictions.map(|e| e.values_first_evicted),
+        daemon_first_evicted_bytes: evictions.and_then(|e| e.bytes_first_evicted),
     };
     (result, summary)
 }
@@ -824,6 +826,8 @@ fn command_only_page_out_summary(
         daemon_evictions: daemon.map(|e| e.evictions),
         daemon_evicted_count: daemon.map(|e| e.values_evicted),
         daemon_evicted_bytes: daemon.and_then(|e| e.bytes_evicted),
+        daemon_first_evicted_count: daemon.map(|e| e.values_first_evicted),
+        daemon_first_evicted_bytes: daemon.and_then(|e| e.bytes_first_evicted),
         evictable_bytes: Some(evictable_bytes),
         page_out_started: Some(page_out_started as i32),
         ..Default::default()

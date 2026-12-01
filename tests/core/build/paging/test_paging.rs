@@ -626,6 +626,7 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     );
     assert_eq!(count(&rows[0]["command_evictions"])?, 1);
     assert_eq!(count(&rows[0]["command_evicted_count"])?, read_back);
+    assert_eq!(count(&rows[0]["daemon_first_evicted_count"])?, read_back);
     // It has the process's size at the end of the command, where a page-out's row has it
     // before and after the page-out.
     if cfg!(target_os = "linux") {
@@ -651,6 +652,13 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
         assert!(command_metadata[id].is_string(), "{command_metadata:?}");
         assert_eq!(rows[0]["metadata"][id], command_metadata[id], "{rows:?}");
     }
+    // Evicting the values again adds to the daemon's eviction total, but not to its
+    // first-time evictions.
+    buck.debug(&["hydration", "evict"]).await?;
+    let rows = page_out_summaries(buck).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(count(&rows[0]["daemon_evicted_count"])?, 2 * read_back);
+    assert_eq!(count(&rows[0]["daemon_first_evicted_count"])?, read_back);
     Ok(())
 }
 

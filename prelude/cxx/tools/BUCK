@@ -43,18 +43,15 @@ prelude.python_bootstrap_binary_stage0(
 )
 
 prelude.python_bootstrap_binary_stage0(
-    name = "hmap_wrapper.py-neutral",
+    name = "hmap_wrapper-neutral",
     interpreter = NEUTRAL_INTERPRETER,
-    main = "hmap_wrapper.py",
+    main = "hmap_wrapper_neutral.py",
 )
 
-prelude.command_alias(
-    name = "hmap_wrapper-neutral",
-    args = [
-        "--hmap-tool=$(location prelude//third-party/hmaptool:hmaptool)",
-    ],
-    exe = ":hmap_wrapper.py-neutral",
-    labels = ["buck2-only"],
+prelude.python_bootstrap_binary_stage0(
+    name = "serialized_diagnostics_to_json_wrapper-neutral",
+    interpreter = NEUTRAL_INTERPRETER,
+    main = "serialized_diagnostics_to_json_wrapper.py",
 )
 
 cxx_internal_tools(
@@ -68,7 +65,7 @@ cxx_internal_tools(
     hmap_wrapper = ":hmap_wrapper-neutral",
     make_comp_db = ":make_comp_db-neutral",
     remap_cwd = ":remap_cwd-neutral",
-    serialized_diagnostics_to_json_wrapper = ":serialized_diagnostics_to_json_wrapper",
+    serialized_diagnostics_to_json_wrapper = ":serialized_diagnostics_to_json_wrapper-neutral",
     shlib_interface_link_wrapper = ":shlib_interface_link_wrapper-neutral",
     stderr_to_file = ":stderr_to_file-neutral",
     stub_header_unit = ":stub_header_unit-neutral",
@@ -231,10 +228,12 @@ prelude.python_library(
         "dep_file_utils.py",
         "filter_argsfile.py",
         "hmap_wrapper.py",
+        "hmap_wrapper_neutral.py",
         "linker_wrapper.py",
         "make_comp_db.py",
         "makefile_to_dep_file.py",
         "remap_cwd.py",
+        "serialized_diagnostics_to_json_wrapper.py",
         "shlib_interface_link_wrapper.py",
         "show_headers_to_dep_file.py",
         "show_includes_to_dep_file.py",

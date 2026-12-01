@@ -96,8 +96,7 @@ import org.jetbrains.kotlin.name.Name
  *   fields, after the marker check (whose supertype scope is versioned)
  * - A class combines the stability of its superclass, unless that superclass is only `Unknown`,
  *   which is dropped (2.4 on). A superclass from another file of the module, or from a compiled
- *   dependency, is runtime stability: never known stable. The superclass is the one the class had
- *   before DataClassGenerate made it `DataClassSuper` ([DeclaredSuperclassRecorder])
+ *   dependency, is runtime stability: never known stable
  *
  * The two outputs use different encodings. $stable carries StabilityBits: 0 when known stable,
  * UNSTABLE.bitsForSlot(0) = 8 otherwise. @StabilityInferred(parameters) carries the type-parameter
@@ -107,9 +106,6 @@ import org.jetbrains.kotlin.name.Name
 @OptIn(UnsafeDuringIrConstructionAPI::class)
 internal class ClassStabilityTransformer(
     private val pluginContext: IrPluginContext,
-    // The superclass of each module class before the plugin IR extensions ran
-    // ([DeclaredSuperclassRecorder]); a class missing here falls back to its current superclass.
-    private val declaredSuperclasses: Map<IrClass, IrClass?> = emptyMap(),
 ) {
 
   companion object {
@@ -395,9 +391,7 @@ internal class ClassStabilityTransformer(
    * inputs.
    */
   private fun superclassStability(irClass: IrClass): EmulatedStability {
-    val superClass =
-        (if (irClass in declaredSuperclasses) declaredSuperclasses[irClass]
-        else irClass.superclassOrNull()) ?: return EmulatedStability.Stable
+    val superClass = irClass.superclassOrNull() ?: return EmulatedStability.Stable
     val superFqn = superClass.classFqName() ?: return EmulatedStability.Unstable
     if (superFqn == "kotlin.Any") return EmulatedStability.Stable
     if (superFqn in moduleClassFqns) {
@@ -740,3 +734,8 @@ private fun EmulatedStability.knownStable(): Boolean {
   }
   return this is EmulatedStability.Combined || leaves.none { it === EmulatedStability.Unknown }
 }
+
+/** The first supertype of [this] that is not an interface (`Any` when it declares none). */
+@OptIn(UnsafeDuringIrConstructionAPI::class)
+private fun IrClass.superclassOrNull(): IrClass? =
+    superTypes.mapNotNull { it.classOrNull?.owner }.firstOrNull { !it.isInterface }

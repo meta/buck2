@@ -34,8 +34,6 @@ import org.jetbrains.kotlin.psi.KtFile
  * compilation, so listing a plugin does not enable it.
  */
 internal val ABI_RELEVANT_PLUGIN_IR_EXTENSIONS: Set<String> = setOf(
-    // DataClassGenerate replaces a data class's `Any` superclass with `DataClassSuper`.
-    "com.facebook.kotlin.compilerplugins.dataclassgenerate.DataClassGenerateIrGenerationExtension",
     // STAX Events adds `getParentEventNames` to `@Event` classes, the `EventHandler` supertype with
     // `invoke` and `traceName` overrides to `@EventHandler` classes, and the `HandlerListMapping`
     // supertype with its four overrides to `HandlerList` classes. With `SKIP_BODIES` set, which

@@ -969,8 +969,9 @@ def get_link_args_for_strategy(
                 transformation_spec_context,
                 link_infos,
                 link_infos.label,
-                prefer_stripped,
             )
+            if not link_info:
+                link_info = _get_non_transformed_info(link_infos, prefer_stripped)
             flattened_results.append(link_info)
         return LinkArgs(
             infos = flattened_results,
@@ -1002,9 +1003,7 @@ def get_link_info_for_kind(link_infos: LinkInfos, kind: TransformationKind) -> [
         return link_infos.light_opt_exp
     return None
 
-def get_link_info_for_transformation(
-    transformation_spec_context: TransformationSpecContext, link_infos: LinkInfos, label: Label | None, prefer_stripped: bool
-) -> LinkInfo:
+def get_link_info_for_transformation(transformation_spec_context: TransformationSpecContext, link_infos: LinkInfos, label: Label | None) -> LinkInfo | None:
     info = None
 
     if label:
@@ -1012,7 +1011,7 @@ def get_link_info_for_transformation(
         if transformation_kind:
             info = get_link_info_for_kind(link_infos, transformation_kind)
 
-    return info or _get_non_transformed_info(link_infos, prefer_stripped)
+    return info
 
 def get_lib_output_style(requested_link_strategy: LinkStrategy, preferred_linkage: Linkage, pic_behavior: PicBehavior) -> LibOutputStyle:
     """

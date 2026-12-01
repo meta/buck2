@@ -40,7 +40,7 @@ load(
     "LinkedObject",
     "SharedLibLinkable",
     "get_lib_output_style",
-    "get_link_info_for_transformation",
+    "get_link_info_for_kind",
     "link_info_outputs",
     "set_link_info_link_whole",
     "wrap_link_info",
@@ -548,28 +548,31 @@ def get_filtered_labels_to_links_map(
     def add_link(target: Label, output_style: LibOutputStyle):
         infos = build_context.linkable_graph.nodes[target].link_infos[output_style]
 
-        if build_context.transformation_spec_context:
-            link_info = get_link_info_for_transformation(
-                build_context.transformation_spec_context,
-                infos,
-                target,
-                build_context.prefer_stripped,
-            )
-        else:
-            prefer_compile_flavor_to_use = prefer_compile_flavor
+        def link_info_for_target() -> LinkInfo:
+            transformation_kind_match = None
+
+            transformation_spec = build_context.transformation_spec_context
+            if transformation_spec and not transformation_spec.provider.is_empty:
+                transformation_kind_match = transformation_spec.provider.determine_transformation(target, transformation_spec.graph_info)
+                if transformation_kind_match:
+                    transformation_link_info = get_link_info_for_kind(infos, transformation_kind_match)
+                    if transformation_link_info:
+                        return transformation_link_info
+
+            if transformation_kind_match:
+                # target matched a transformation, so do not continue to use the link group's prefer_compile_flavor
+                prefer_compile_flavor_to_use = None
+            else:
+                prefer_compile_flavor_to_use = prefer_compile_flavor
+
             if prefer_compile_flavor == TransformationKind("optimized") and output_style == LibOutputStyle("shared_lib"):
-                # disable the prefer_compile_flavor because
-                # optimized is only relevant for static libs
+                # disable the prefer_compile_flavor because optimized is only relevant for static libs
                 prefer_compile_flavor_to_use = None
 
-            link_info = get_link_info_from_link_infos(
-                infos,
-                build_context.prefer_stripped,
-                prefer_compile_flavor_to_use,
-            )
+            return get_link_info_from_link_infos(infos, build_context.prefer_stripped, prefer_compile_flavor_to_use)
 
         linkable_map[target] = LinkGroupLinkInfo(
-            link_info = link_info,
+            link_info = link_info_for_target(),
             output_style = output_style,
             link_name = target,
         )

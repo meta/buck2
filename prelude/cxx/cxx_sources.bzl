@@ -18,7 +18,10 @@ CxxSrcWithFlags = record(
 )
 
 # The source files
-def get_srcs_with_flags(ctx: AnalysisContext, additional_srcs: list = []) -> list[CxxSrcWithFlags]:
+def get_srcs_with_flags(
+    ctx: AnalysisContext,
+    additional_srcs: list[Artifact | tuple[Artifact, list[ResolvedStringWithMacros | str]]] = [],
+) -> list[CxxSrcWithFlags]:
     all_srcs = ctx.attrs.srcs + additional_srcs
 
     # src -> distinct flags lists, in the order they were listed

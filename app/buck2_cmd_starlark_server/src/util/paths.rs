@@ -150,9 +150,7 @@ async fn starlark_file(
             } else if recursive.is_none() || cell_path.path().as_str().ends_with(".bzl") {
                 // If a file was asked for explicitly, and is nothing else, treat it as .bzl file
                 // If it's not explicit, just ignore it (probably a source file)
-                files.push(OwnedStarlarkPath::LoadFile(ImportPath::new_same_cell(
-                    cell_path,
-                )?));
+                files.push(OwnedStarlarkPath::LoadFile(ImportPath::new(cell_path)?));
             }
         }
         FileType::Symlink | FileType::Unknown => {

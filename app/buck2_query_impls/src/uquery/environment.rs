@@ -674,7 +674,7 @@ async fn top_level_imports_by_build_file(
     let mut top_level_import_by_build_file = BuckMutMap::<CellPath, Vec<ImportPath>>::default();
 
     for file in bzlfiles {
-        let imports = vec![ImportPath::new_same_cell(*file)?];
+        let imports = vec![ImportPath::new(*file)?];
         top_level_import_by_build_file.insert(*file, imports);
     }
 

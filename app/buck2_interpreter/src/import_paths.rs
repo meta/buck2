@@ -59,7 +59,7 @@ impl ImplicitImportPaths {
                     }
                 };
 
-                ImportPath::new_same_cell(path)
+                ImportPath::new(path)
             })
             .map_or(Ok(None), |e: buck2_error::Result<ImportPath>| e.map(Some))?;
         Ok(ImplicitImportPaths { root_import })

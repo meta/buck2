@@ -41,7 +41,7 @@ pub struct ImportPath {
 }
 
 impl ImportPath {
-    pub fn new_same_cell(path: CellPath) -> buck2_error::Result<Self> {
+    pub fn new(path: CellPath) -> buck2_error::Result<Self> {
         if path.parent().is_none() {
             return Err(ImportPathError::Invalid(path).into());
         }
@@ -75,7 +75,7 @@ impl ImportPath {
         let (cell_relative_path, filename) = rem.rsplit_once(':').unwrap();
         let path = CellRelativePath::unchecked_new(cell_relative_path)
             .join(FileName::unchecked_new(filename));
-        Self::new_same_cell(CellPath::new(CellName::testing_new(cell), &path)).unwrap()
+        Self::new(CellPath::new(CellName::testing_new(cell), &path)).unwrap()
     }
 
     pub fn cell(&self) -> CellName {

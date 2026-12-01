@@ -54,7 +54,7 @@ pub(crate) async fn server_execute(
                     allow_missing_at_symbol: true,
                 },
             )?;
-            let import_path = ImportPath::new_same_cell(path)?;
+            let import_path = ImportPath::new(path)?;
 
             let loaded_module = dice_ctx
                 .ctx()

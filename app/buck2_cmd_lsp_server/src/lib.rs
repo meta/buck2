@@ -405,9 +405,9 @@ impl<'a> BuckLspContext<'a> {
             Some(e) if e == "bxl" => Ok(OwnedStarlarkModulePath::BxlFile(BxlFilePath::new(
                 cell_path,
             )?)),
-            _ => Ok(OwnedStarlarkModulePath::LoadFile(
-                ImportPath::new_same_cell(cell_path)?,
-            )),
+            _ => Ok(OwnedStarlarkModulePath::LoadFile(ImportPath::new(
+                cell_path,
+            )?)),
         }
     }
 

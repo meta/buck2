@@ -46,7 +46,7 @@ pub(crate) async fn debug_eval_command(
                 let path = context.project_root().relativize(&path)?;
                 let path = cell_resolver.get_cell_path(&path);
                 let import_path = if path.path().as_str().ends_with(".bzl") {
-                    OwnedStarlarkModulePath::LoadFile(ImportPath::new_same_cell(path)?)
+                    OwnedStarlarkModulePath::LoadFile(ImportPath::new(path)?)
                 } else if path.path().as_str().ends_with(".bxl") {
                     OwnedStarlarkModulePath::BxlFile(BxlFilePath::new(path)?)
                 } else {

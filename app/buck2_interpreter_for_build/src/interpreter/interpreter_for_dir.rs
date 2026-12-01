@@ -232,7 +232,7 @@ impl LoadResolver for InterpreterLoadResolver {
             }
         }
 
-        let import_path = ImportPath::new_same_cell(path)?;
+        let import_path = ImportPath::new(path)?;
         Ok(match import_path.path().path().extension() {
             Some("json") => OwnedStarlarkModulePath::JsonFile(import_path),
             Some("toml") => OwnedStarlarkModulePath::TomlFile(import_path),

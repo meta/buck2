@@ -93,7 +93,7 @@ fn parse_starlark_paths(
             if path.path().extension() == Some("bxl") {
                 Ok(StarlarkFilePath::Bxl(BxlFilePath::new(path)?))
             } else {
-                Ok(StarlarkFilePath::Bzl(ImportPath::new_same_cell(path)?))
+                Ok(StarlarkFilePath::Bzl(ImportPath::new(path)?))
             }
         })
         .collect()

@@ -116,8 +116,8 @@ use host_sharing::host_sharing::HostSharingGuard;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::info;
 
-use crate::executors::worker::WorkerHandle;
 use crate::executors::worker::WorkerPool;
+use crate::executors::worker::WorkerRequest;
 use crate::sqlite::incremental_state_db::IncrementalDbState;
 
 #[derive(Debug, buck2_error::Error)]
@@ -312,7 +312,7 @@ impl LocalExecutor {
         liveliness_observer: impl LivelinessObserver + 'static,
         scratch_path: &ScratchPath,
         args: &[String],
-        worker: Option<&WorkerHandle>,
+        worker: Option<WorkerRequest>,
         env: &[(&str, StrOrOsStr<'_>)],
         cgroup: Option<CgroupPathBuf>,
         freeze_rx: impl ActionFreezeEventReceiver,
@@ -363,7 +363,7 @@ impl LocalExecutor {
                     })
                     .collect();
 
-                let stage = match worker {
+                let stage = match &worker {
                     None => buck2_data::LocalExecute {
                         command: Some(buck2_data::LocalCommand {
                             action_digest: action_digest.to_string(),
@@ -446,7 +446,7 @@ impl LocalExecutor {
         liveliness_observer: impl LivelinessObserver + 'static,
         scratch_path: &ScratchPath,
         args: &[String],
-        worker: Option<&WorkerHandle>,
+        worker: Option<WorkerRequest>,
         env: &[(&str, StrOrOsStr<'_>)],
         network_access: Option<NetworkAccess>,
         held: &Arc<dyn Any + Send + Sync>,
@@ -459,6 +459,7 @@ impl LocalExecutor {
         ),
         CommandExecutionResult,
     > {
+        let mut worker = worker;
         let (cgroup_session, mut start_future) =
             if worker.is_some() || request.skip_resource_control() {
                 (None, None)
@@ -534,7 +535,9 @@ impl LocalExecutor {
                     liveliness_observer,
                     scratch_path,
                     args,
-                    worker,
+                    // A worker's command has no cgroup session to be killed and retried
+                    // under, so its request is made once.
+                    worker.take(),
                     env,
                     cgroup_session.as_ref().map(|s| s.path.clone()),
                     freeze_rx,
@@ -755,7 +758,7 @@ impl LocalExecutor {
                 .boxed()
                 .await?;
 
-            let execution_kind = match worker {
+            let execution_kind = match &worker {
                 None => CommandExecutionKind::Local {
                     digest: action_digest.dupe(),
                     command: args.to_vec(),
@@ -780,7 +783,7 @@ impl LocalExecutor {
                     liveliness_observer,
                     &scratch_path,
                     args,
-                    worker.as_deref(),
+                    worker,
                     &env,
                     network_access,
                     &held,
@@ -1133,7 +1136,7 @@ impl LocalExecutor {
         _dispatcher: EventDispatcher,
     ) -> ControlFlow<
         CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
+        (Option<WorkerRequest>, CommandExecutionManagerWithClaim),
     > {
         ControlFlow::Continue((None, manager))
     }
@@ -1146,68 +1149,76 @@ impl LocalExecutor {
         dispatcher: EventDispatcher,
     ) -> ControlFlow<
         CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
+        (Option<WorkerRequest>, CommandExecutionManagerWithClaim),
     > {
         if let (Some(worker_spec), Some(worker_pool), ForkserverAccess::Client(_)) =
             (request.worker(), self.worker_pool.dupe(), &self.forkserver)
         {
-            let env = worker_spec
-                .env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)));
-            let (new_worker, worker_fut) = worker_pool.get_or_create_worker(
-                worker_spec,
-                env,
-                &self.root,
-                self.forkserver.dupe(),
-                dispatcher,
-            );
+            // A request on the worker may pass its timeout between the pool handing the worker
+            // out and this action taking it for its own request. The worker is then to be
+            // killed, and the pool starts another.
+            loop {
+                let env = worker_spec
+                    .env
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+                let (new_worker, worker_fut) = worker_pool.get_or_create_worker(
+                    worker_spec,
+                    env,
+                    &self.root,
+                    self.forkserver.dupe(),
+                    dispatcher.dupe(),
+                );
 
-            if let Some(Ok(worker)) = worker_fut.peek() {
-                return ControlFlow::Continue((Some(worker.clone()), manager));
-            }
-
-            // Might make more sense for the stage to always be `WorkerWait` and for `WorkerInit` to be a separate, top level event
-            let stage = if new_worker {
-                buck2_data::LocalStage {
-                    stage: Some(
-                        buck2_data::WorkerInit {
-                            command: Some(buck2_data::WorkerInitCommand {
-                                argv: worker_spec.exe.clone(),
-                                env: worker_spec
-                                    .env
-                                    .iter()
-                                    .map(|(k, v)| buck2_data::EnvironmentEntry {
-                                        key: k.to_owned(),
-                                        value: v.to_owned(),
-                                    })
-                                    .collect(),
-                            }),
+                let worker = if let Some(Ok(worker)) = worker_fut.peek() {
+                    worker.dupe()
+                } else {
+                    // Might make more sense for the stage to always be `WorkerWait` and for `WorkerInit` to be a separate, top level event
+                    let stage = if new_worker {
+                        buck2_data::LocalStage {
+                            stage: Some(
+                                buck2_data::WorkerInit {
+                                    command: Some(buck2_data::WorkerInitCommand {
+                                        argv: worker_spec.exe.clone(),
+                                        env: worker_spec
+                                            .env
+                                            .iter()
+                                            .map(|(k, v)| buck2_data::EnvironmentEntry {
+                                                key: k.to_owned(),
+                                                value: v.to_owned(),
+                                            })
+                                            .collect(),
+                                    }),
+                                }
+                                .into(),
+                            ),
                         }
-                        .into(),
-                    ),
-                }
-            } else {
-                buck2_data::LocalStage {
-                    stage: Some(buck2_data::WorkerWait {}.into()),
-                }
-            };
-
-            match executor_stage_async(stage, worker_fut).await {
-                Ok(worker) => ControlFlow::Continue((Some(worker), manager)),
-                Err(e) => {
-                    let res = {
-                        let (manager, _missing_materialized_inputs) = check_inputs(
-                            manager,
-                            &self.artifact_fs,
-                            self.blocking_executor.as_ref(),
-                            request,
-                        )
-                        .await?;
-
-                        e.to_command_execution_result(request, manager)
+                    } else {
+                        buck2_data::LocalStage {
+                            stage: Some(buck2_data::WorkerWait {}.into()),
+                        }
                     };
-                    ControlFlow::Break(res)
+
+                    match executor_stage_async(stage, worker_fut).await {
+                        Ok(worker) => worker,
+                        Err(e) => {
+                            let res = {
+                                let (manager, _missing_materialized_inputs) = check_inputs(
+                                    manager,
+                                    &self.artifact_fs,
+                                    self.blocking_executor.as_ref(),
+                                    request,
+                                )
+                                .await?;
+
+                                e.to_command_execution_result(request, manager)
+                            };
+                            return ControlFlow::Break(res);
+                        }
+                    }
+                };
+                if let Some(worker_request) = worker.begin_request() {
+                    return ControlFlow::Continue((Some(worker_request), manager));
                 }
             }
         } else {

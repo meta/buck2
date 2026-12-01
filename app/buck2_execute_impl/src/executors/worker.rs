@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::ffi::OsString;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -452,6 +453,12 @@ impl PooledWorker {
         }
     }
 
+    /// Whether a request to the worker passed its timeout unanswered. The worker is killed for
+    /// it, and another request would hold that off, so the next one gets a new worker.
+    fn is_to_be_killed(&self) -> bool {
+        matches!(self.worker.peek(), Some(Ok(handle)) if handle.is_to_be_killed())
+    }
+
     /// Whether no action holds the worker and none was handed it in the last `idle_timeout`.
     fn is_idle(&self, now: Instant, idle_timeout: Duration) -> bool {
         let in_use = match self.worker.peek() {
@@ -630,6 +637,7 @@ impl WorkerPool {
         let mut workers = self.workers.lock();
         if let Some(pooled) = workers.get_mut(&key)
             && pooled.inputs == inputs
+            && !pooled.is_to_be_killed()
         {
             pooled.last_handed_out = now;
             return (false, pooled.worker.clone());
@@ -1002,7 +1010,7 @@ pub struct WorkerHandle {
     client: WorkerClient,
     child_exited_observer: Arc<dyn LivelinessObserver>,
     std_redirects: StdRedirectPaths,
-    _liveliness_guard: LivelinessGuard,
+    requests: Arc<parking_lot::Mutex<WorkerRequests>>,
     diagnostics: WorkerDiagnostics,
     /// Whether `exec_cmd` stopped waiting for a command that the worker may still be running.
     abandoned_command: AtomicBool,
@@ -1020,7 +1028,11 @@ impl WorkerHandle {
             client,
             child_exited_observer,
             std_redirects,
-            _liveliness_guard: liveliness_guard,
+            requests: Arc::new(parking_lot::Mutex::new(WorkerRequests {
+                liveliness_guard: Some(liveliness_guard),
+                in_flight: 0,
+                timed_out: 0,
+            })),
             diagnostics,
             abandoned_command: AtomicBool::new(false),
         }
@@ -1039,12 +1051,97 @@ impl WorkerHandle {
     fn has_abandoned_command(&self) -> bool {
         self.abandoned_command.load(Ordering::Relaxed)
     }
+
+    /// Whether a request on the worker passed its timeout unanswered, so that the worker has
+    /// been killed, or will be once no other request is in flight on it.
+    fn is_to_be_killed(&self) -> bool {
+        self.requests.lock().is_to_be_killed()
+    }
+
+    /// Counts a request that the caller is about to make, so that the worker is not killed
+    /// before it is made. `None` if the worker is to be killed: the pool then starts another.
+    pub fn begin_request(self: &Arc<Self>) -> Option<WorkerRequest> {
+        let mut requests = self.requests.lock();
+        if requests.is_to_be_killed() {
+            return None;
+        }
+        requests.in_flight += 1;
+        Some(WorkerRequest {
+            worker: self.dupe(),
+            in_flight: InFlightRequest {
+                requests: Arc::downgrade(&self.requests),
+                timed_out: false,
+            },
+        })
+    }
+}
+
+/// The requests in flight on a worker, which decide when its process is killed. Killing it is
+/// the only way to stop a request, and fails every other one.
+struct WorkerRequests {
+    /// Keeps the worker's process running; dropped to kill it.
+    liveliness_guard: Option<LivelinessGuard>,
+    /// How many requests are in flight: begun with [`WorkerHandle::begin_request`] and not yet
+    /// ended, whether or not their callers still wait for them.
+    in_flight: usize,
+    /// How many of them have passed their timeout without an answer.
+    timed_out: usize,
+}
+
+impl WorkerRequests {
+    fn is_to_be_killed(&self) -> bool {
+        self.timed_out > 0 || self.liveliness_guard.is_none()
+    }
+
+    /// Kills the worker's process once every request in flight on it has timed out.
+    fn kill_if_all_timed_out(&mut self) {
+        if self.timed_out > 0 && self.timed_out == self.in_flight {
+            drop(self.liveliness_guard.take());
+        }
+    }
+}
+
+/// One request to a worker, from [`WorkerHandle::begin_request`] until it is dropped.
+struct InFlightRequest {
+    /// Weak, so that a request does not keep the worker of a dropped handle running.
+    requests: Weak<parking_lot::Mutex<WorkerRequests>>,
+    timed_out: bool,
+}
+
+impl InFlightRequest {
+    /// The request's timeout passed without an answer. The worker is killed to stop it, once
+    /// every other request in flight on it has ended or timed out as well.
+    fn set_timed_out(&mut self) {
+        self.timed_out = true;
+        // A dropped handle has killed the worker already.
+        if let Some(requests) = self.requests.upgrade() {
+            let mut requests = requests.lock();
+            requests.timed_out += 1;
+            requests.kill_if_all_timed_out();
+        }
+    }
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        if let Some(requests) = self.requests.upgrade() {
+            let mut requests = requests.lock();
+            requests.in_flight -= 1;
+            if self.timed_out {
+                requests.timed_out -= 1;
+            }
+            requests.kill_if_all_timed_out();
+        }
+    }
 }
 
 /// How a request to a worker ended.
 enum WorkerRequestEnd {
     Response(buck2_error::Result<ExecuteResponse>),
     WorkerExited,
+    /// The request's timeout passed without an answer, and the worker has since answered or
+    /// exited.
+    TimedOut(Duration),
 }
 
 /// Marks a worker as running an abandoned command when dropped before [`PendingCommand::answered`].
@@ -1099,7 +1196,14 @@ fn env_entries(_env: &[(OsString, OsString)]) -> Vec<EnvironmentEntry> {
 /// the command itself.
 const WORKER_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 
-impl WorkerHandle {
+/// A request that an action is about to make to a worker. It is in flight from
+/// [`WorkerHandle::begin_request`] on, so that the worker is not killed before it is made.
+pub struct WorkerRequest {
+    worker: Arc<WorkerHandle>,
+    in_flight: InFlightRequest,
+}
+
+impl WorkerRequest {
     /// Send a command to the worker and wait for its response.
     ///
     /// A worker cannot be told to stop a command, so the request is not this
@@ -1111,18 +1215,28 @@ impl WorkerHandle {
     /// breaks, does not show that the worker has stopped running the command.
     ///
     /// Returns early, without a response, if `liveliness_observer` stops being
-    /// alive (cancellation, or `--overall-timeout` expiring), or if `timeout`
-    /// passes without the worker enforcing it. The worker may then still be
-    /// running the command and writing its outputs. `held` covers them where
-    /// the materializer makes whoever next asks for those paths wait.
+    /// alive (cancellation, or `--overall-timeout` expiring). The worker may
+    /// then still be running the command and writing its outputs. `held`
+    /// covers them where the materializer makes whoever next asks for those
+    /// paths wait.
+    ///
+    /// If `timeout` passes without the worker enforcing it, the worker's
+    /// process is killed, which fails everything else it is running, so that
+    /// waits until every other request in flight on it has ended or timed
+    /// out as well. This returns `TimedOut` once the worker has answered or
+    /// exited: it is then no longer running the command.
     pub async fn exec_cmd(
-        &self,
+        self,
         args: &[String],
         env: Vec<(OsString, OsString)>,
         timeout: Option<Duration>,
         liveliness_observer: &dyn LivelinessObserver,
         held: Arc<dyn Any + Send + Sync>,
     ) -> CommandResult {
+        let Self {
+            worker,
+            mut in_flight,
+        } = self;
         tracing::info!(
             "Sending worker command:\nExecuteCommand {{ argv: {:?}, env: {:?} }}\n",
             args,
@@ -1141,8 +1255,8 @@ impl WorkerHandle {
         // The worker has the same deadline and is expected to reach it first,
         // answering with the command's stderr. This only fires when it does not,
         // hence the grace: the result then carries no output, but a reported
-        // timeout beats waiting forever. It reports the timeout that was
-        // exceeded, not the grace-extended wait.
+        // timeout beats waiting for an answer forever. It reports the timeout
+        // that was exceeded, not the grace-extended wait.
         let timeout_backstop = async move {
             match timeout {
                 Some(timeout) => {
@@ -1154,22 +1268,36 @@ impl WorkerHandle {
         };
 
         let mut pending = PendingCommand {
-            abandoned_command: &self.abandoned_command,
+            abandoned_command: &worker.abandoned_command,
             answered: false,
         };
-        let mut client = self.client.clone();
-        let child_exited_observer = self.child_exited_observer.dupe();
+        let mut client = worker.client.clone();
+        let child_exited_observer = worker.child_exited_observer.dupe();
         // A task of its own, so that the request goes on after this call has
         // stopped waiting for it.
         let request = tokio::spawn(async move {
             let _held = held;
-            tokio::select! {
-                // A real response beats the exit of a worker that answered first.
+            let execute = client.execute(request);
+            tokio::pin!(execute);
+            let timeout = tokio::select! {
+                // A real response beats the exit of a worker that answered first,
+                // and both beat a timeout that passed at the same moment.
                 biased;
 
-                response = client.execute(request) => WorkerRequestEnd::Response(response),
-                _ = child_exited_observer.while_alive() => WorkerRequestEnd::WorkerExited,
+                response = &mut execute => return WorkerRequestEnd::Response(response),
+                _ = child_exited_observer.while_alive() => return WorkerRequestEnd::WorkerExited,
+                timeout = timeout_backstop => timeout,
+            };
+            in_flight.set_timed_out();
+            tokio::select! {
+                biased;
+
+                // A request that fails does not show that the worker has stopped
+                // running the command, so only its exit does then.
+                Ok(_) = &mut execute => {}
+                _ = child_exited_observer.while_alive() => {}
             }
+            WorkerRequestEnd::TimedOut(timeout)
         });
 
         let (status, stdout, stderr) = tokio::select! {
@@ -1210,17 +1338,20 @@ impl WorkerHandle {
                         (
                             GatherOutputStatus::SpawnFailed(format!(
                                 "Error sending ExecuteCommand to worker: {:?}, see worker logs:\n{}\n{}",
-                                err, self.std_redirects.stdout, self.std_redirects.stderr,
+                                err, worker.std_redirects.stdout, worker.std_redirects.stderr,
                             )),
                             vec![],
                             vec![],
                         )
                     }
+                    Ok(WorkerRequestEnd::TimedOut(timeout)) => {
+                        (GatherOutputStatus::TimedOut(timeout), vec![], vec![])
+                    }
                     Ok(WorkerRequestEnd::WorkerExited) => {
                         (
                             GatherOutputStatus::SpawnFailed(format!(
                                 "Worker exited while running command, see worker logs:\n{}\n{}",
-                                self.std_redirects.stdout, self.std_redirects.stderr,
+                                worker.std_redirects.stdout, worker.std_redirects.stderr,
                             )),
                             vec![],
                             vec![],
@@ -1236,9 +1367,6 @@ impl WorkerHandle {
                         )
                     }
                 }
-            }
-            timeout = timeout_backstop => {
-                (GatherOutputStatus::TimedOut(timeout), vec![], vec![])
             }
             _ = liveliness_observer.while_alive() => {
                 (GatherOutputStatus::Cancelled, vec![], vec![])
@@ -1422,6 +1550,7 @@ mod worker_handle_tests {
     use std::time::Duration;
 
     use buck2_common::liveliness_observer::LivelinessGuard;
+    use buck2_common::liveliness_observer::LivelinessObserver;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_execute_local::GatherOutputStatus;
     use buck2_execute_local::StdRedirectPaths;
@@ -1456,9 +1585,11 @@ mod worker_handle_tests {
     use tracing::span::Record;
     use tracing::subscriber::Interest;
 
+    use super::WORKER_TIMEOUT_GRACE;
     use super::WorkerClient;
     use super::WorkerDiagnostics;
     use super::WorkerHandle;
+    use super::WorkerRequest;
     use super::WorkerResponseReader;
     use super::WorkerResponseWaiters;
     use super::tests::MockWorker;
@@ -1491,7 +1622,7 @@ mod worker_handle_tests {
     /// under test racing only the worker's response.
     fn worker_handle(
         client: worker_client::WorkerClient<Channel>,
-    ) -> (WorkerHandle, LivelinessGuard) {
+    ) -> (Arc<WorkerHandle>, LivelinessGuard) {
         let (child_exited_observer, child_alive_guard) = LivelinessGuard::create();
         let (_, handle_guard) = LivelinessGuard::create();
         let path = |name: &str| {
@@ -1507,7 +1638,39 @@ mod worker_handle_tests {
             handle_guard,
             WorkerDiagnostics::new(),
         );
-        (handle, child_alive_guard)
+        (Arc::new(handle), child_alive_guard)
+    }
+
+    /// A request about to be made to `handle`, which is not to be killed.
+    fn request(handle: &Arc<WorkerHandle>) -> WorkerRequest {
+        handle.begin_request().expect("the worker takes requests")
+    }
+
+    /// A `WorkerHandle` over `client` whose process can be killed: the observer is not alive
+    /// once it has been, and it has exited once the guard is dropped.
+    fn killable_worker_handle(
+        client: worker_client::WorkerClient<Channel>,
+    ) -> (
+        Arc<WorkerHandle>,
+        Arc<dyn LivelinessObserver>,
+        LivelinessGuard,
+    ) {
+        let (child_exited_observer, child_alive_guard) = LivelinessGuard::create();
+        let (killed_observer, process_guard) = LivelinessGuard::create();
+        let path = |name: &str| {
+            AbsNormPathBuf::from(format!("/tmp/buck2_worker_test/{name}")).expect("absolute path")
+        };
+        let handle = WorkerHandle::new(
+            WorkerClient::Single(client),
+            child_exited_observer,
+            StdRedirectPaths {
+                stdout: path("stdout"),
+                stderr: path("stderr"),
+            },
+            process_guard,
+            WorkerDiagnostics::new(),
+        );
+        (Arc::new(handle), killed_observer, child_alive_guard)
     }
 
     #[tokio::test]
@@ -1521,7 +1684,7 @@ mod worker_handle_tests {
         let (cancelled_observer, guard) = LivelinessGuard::create();
         drop(guard);
 
-        let result = handle
+        let result = request(&handle)
             .exec_cmd(&[], vec![], None, cancelled_observer.as_ref(), Arc::new(()))
             .await;
 
@@ -1543,7 +1706,7 @@ mod worker_handle_tests {
         let (handle, _child_alive) = worker_handle(client);
         let (observer, _alive_guard) = LivelinessGuard::create();
 
-        let exec = handle.exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()));
+        let exec = request(&handle).exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()));
         assert!(
             tokio::time::timeout(Duration::from_millis(100), exec)
                 .await
@@ -1570,7 +1733,7 @@ mod worker_handle_tests {
 
         let (observer, _alive_guard) = LivelinessGuard::create();
 
-        let result = handle
+        let result = request(&handle)
             .exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()))
             .await;
 
@@ -1627,11 +1790,11 @@ mod worker_handle_tests {
 
     /// Sends `handle` a command and stops waiting for it at once, as the caller of `exec_cmd`
     /// may. Returns what the request was given to hold.
-    async fn abandoned_request(handle: &WorkerHandle) -> Arc<()> {
+    async fn abandoned_request(handle: &Arc<WorkerHandle>) -> Arc<()> {
         let held = Arc::new(());
 
         let observer = NoopLivelinessObserver::create();
-        let request = handle.exec_cmd(&[], vec![], None, observer.as_ref(), held.dupe());
+        let request = request(&handle).exec_cmd(&[], vec![], None, observer.as_ref(), held.dupe());
         futures::pin_mut!(request);
         assert!(futures::poll!(&mut request).is_pending());
         held
@@ -1685,7 +1848,8 @@ mod worker_handle_tests {
         let (command_observer, command_guard) = LivelinessGuard::create();
         let held = Arc::new(());
 
-        let request = handle.exec_cmd(&[], vec![], None, command_observer.as_ref(), held.dupe());
+        let request =
+            request(&handle).exec_cmd(&[], vec![], None, command_observer.as_ref(), held.dupe());
         futures::pin_mut!(request);
         assert!(futures::poll!(&mut request).is_pending());
         tokio::time::timeout(Duration::from_secs(60), started.notified())
@@ -1706,6 +1870,261 @@ mod worker_handle_tests {
         released(&held).await;
     }
 
+    /// A worker that says which request it has, by its first argument, and answers the one
+    /// named `answered` when told to. It never answers another.
+    struct NamedWorker {
+        started: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        answer: Arc<Notify>,
+    }
+
+    #[tonic::async_trait]
+    impl Worker for NamedWorker {
+        async fn execute(
+            &self,
+            req: Request<ExecuteCommand>,
+        ) -> Result<Response<ExecuteResponse>, Status> {
+            let name = req.into_inner().argv.into_iter().next().unwrap_or_default();
+            let answered = name == b"answered";
+            // The test may have ended.
+            let _ignored = self.started.send(name);
+            if !answered {
+                std::future::pending::<()>().await;
+            }
+            self.answer.notified().await;
+            Ok(Response::new(ExecuteResponse {
+                exit_code: 0,
+                stderr: String::new(),
+                timed_out_after_s: None,
+            }))
+        }
+
+        async fn exec(
+            &self,
+            _req: Request<tonic::Streaming<ExecuteEvent>>,
+        ) -> Result<Response<ExecuteResponse>, Status> {
+            unimplemented!()
+        }
+    }
+
+    /// A worker to send two requests: `answered`, which it answers when `answer` is notified,
+    /// and another, which it never answers.
+    struct TwoRequests {
+        handle: Arc<WorkerHandle>,
+        /// Not alive once the worker's process has been killed.
+        killed: Arc<dyn LivelinessObserver>,
+        /// Dropped to let the killed process exit.
+        child_alive: LivelinessGuard,
+        answer: Arc<Notify>,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    impl TwoRequests {
+        /// The worker, and what it sends the name of each request it gets on.
+        async fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+            let (started_tx, started) = tokio::sync::mpsc::unbounded_channel();
+            let answer = Arc::new(Notify::new());
+            let (client, server) = start_server(NamedWorker {
+                started: started_tx,
+                answer: answer.dupe(),
+            })
+            .await;
+            let (handle, killed, child_alive) = killable_worker_handle(client);
+            let worker = Self {
+                handle,
+                killed,
+                child_alive,
+                answer,
+                _server: server,
+            };
+            (worker, started)
+        }
+
+        /// Returns once `count` requests in flight on the worker have timed out.
+        async fn timed_out(&self, count: usize) {
+            let counted = async {
+                while self.handle.requests.lock().timed_out != count {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(60), counted)
+                .await
+                .expect("the worker never had that many timed-out requests");
+        }
+    }
+
+    /// Waits for the worker to have both requests.
+    async fn both_started(started: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        for _ in 0..2 {
+            tokio::time::timeout(Duration::from_secs(60), started.recv())
+                .await
+                .expect("the worker never got both commands");
+        }
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Lets a request's timeout and the grace after it pass at once. The clock runs again
+    /// afterwards: a paused one jumps to the next timer whenever a test waits for the worker's
+    /// server.
+    async fn pass_timeout() {
+        tokio::time::pause();
+        tokio::time::advance(TIMEOUT + WORKER_TIMEOUT_GRACE).await;
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn test_timed_out_request_kills_the_worker_once_no_other_is_in_flight() {
+        let (worker, mut started) = TwoRequests::new().await;
+        let (unanswered, answered) = (["unanswered".to_owned()], ["answered".to_owned()]);
+        let observer = NoopLivelinessObserver::create();
+
+        let timed_out = request(&worker.handle).exec_cmd(
+            &unanswered,
+            vec![],
+            Some(TIMEOUT),
+            observer.as_ref(),
+            Arc::new(()),
+        );
+        let other = request(&worker.handle).exec_cmd(
+            &answered,
+            vec![],
+            None,
+            observer.as_ref(),
+            Arc::new(()),
+        );
+        futures::pin_mut!(timed_out);
+        futures::pin_mut!(other);
+        assert!(futures::poll!(&mut timed_out).is_pending());
+        assert!(futures::poll!(&mut other).is_pending());
+        both_started(&mut started).await;
+
+        pass_timeout().await;
+        worker.timed_out(1).await;
+        assert!(
+            worker.killed.is_alive().await,
+            "killed the worker while another request was in flight on it"
+        );
+        assert!(futures::poll!(&mut timed_out).is_pending());
+
+        worker.answer.notify_one();
+        let result = other.await;
+        assert!(
+            matches!(
+                result.status,
+                GatherOutputStatus::Finished { exit_code: 0, .. }
+            ),
+            "expected the worker's response, got {:?}",
+            result.status
+        );
+
+        // Only the timed-out request is left in flight.
+        tokio::time::timeout(Duration::from_secs(60), worker.killed.while_alive())
+            .await
+            .expect("the worker was not killed");
+        assert!(
+            futures::poll!(&mut timed_out).is_pending(),
+            "returned before the worker exited"
+        );
+        drop(worker.child_alive);
+        let result = timed_out.await;
+        assert!(
+            matches!(result.status, GatherOutputStatus::TimedOut(d) if d == TIMEOUT),
+            "expected TimedOut({TIMEOUT:?}), got {:?}",
+            result.status
+        );
+    }
+
+    #[tokio::test]
+    async fn test_timed_out_request_answered_late_leaves_the_worker_running() {
+        let (worker, mut started) = TwoRequests::new().await;
+        let (unanswered, answered) = (["unanswered".to_owned()], ["answered".to_owned()]);
+        let observer = NoopLivelinessObserver::create();
+
+        let other = request(&worker.handle).exec_cmd(
+            &unanswered,
+            vec![],
+            None,
+            observer.as_ref(),
+            Arc::new(()),
+        );
+        let timed_out = request(&worker.handle).exec_cmd(
+            &answered,
+            vec![],
+            Some(TIMEOUT),
+            observer.as_ref(),
+            Arc::new(()),
+        );
+        futures::pin_mut!(other);
+        futures::pin_mut!(timed_out);
+        assert!(futures::poll!(&mut other).is_pending());
+        assert!(futures::poll!(&mut timed_out).is_pending());
+        both_started(&mut started).await;
+
+        pass_timeout().await;
+        worker.timed_out(1).await;
+
+        // The worker is no longer running a command whose timeout passed.
+        worker.answer.notify_one();
+        let result = timed_out.await;
+        assert!(
+            matches!(result.status, GatherOutputStatus::TimedOut(d) if d == TIMEOUT),
+            "expected TimedOut({TIMEOUT:?}), got {:?}",
+            result.status
+        );
+        assert!(!worker.handle.is_to_be_killed());
+        assert!(worker.killed.is_alive().await);
+        assert!(futures::poll!(&mut other).is_pending());
+    }
+
+    #[tokio::test]
+    async fn test_begun_request_holds_off_the_kill() {
+        let (worker, mut started) = TwoRequests::new().await;
+        let (unanswered, answered) = (["unanswered".to_owned()], ["answered".to_owned()]);
+        let observer = NoopLivelinessObserver::create();
+
+        // An action takes the worker for a request, and the timeout of another request passes
+        // before the action makes its own.
+        let begun = request(&worker.handle);
+        let timed_out = request(&worker.handle).exec_cmd(
+            &unanswered,
+            vec![],
+            Some(TIMEOUT),
+            observer.as_ref(),
+            Arc::new(()),
+        );
+        futures::pin_mut!(timed_out);
+        assert!(futures::poll!(&mut timed_out).is_pending());
+        tokio::time::timeout(Duration::from_secs(60), started.recv())
+            .await
+            .expect("the worker never got the command");
+
+        pass_timeout().await;
+        worker.timed_out(1).await;
+        assert!(
+            worker.killed.is_alive().await,
+            "killed the worker that an action had taken for a request"
+        );
+        assert!(
+            worker.handle.begin_request().is_none(),
+            "another request would hold off the worker's kill"
+        );
+
+        let begun = begun.exec_cmd(&answered, vec![], None, observer.as_ref(), Arc::new(()));
+        worker.answer.notify_one();
+        let result = begun.await;
+        assert!(
+            matches!(
+                result.status,
+                GatherOutputStatus::Finished { exit_code: 0, .. }
+            ),
+            "expected the worker's response, got {:?}",
+            result.status
+        );
+        tokio::time::timeout(Duration::from_secs(60), worker.killed.while_alive())
+            .await
+            .expect("the worker was not killed");
+    }
+
     #[tokio::test]
     async fn test_answered_request_holds_nothing() {
         let (client, _server) = start_server(MockWorker {
@@ -1718,7 +2137,7 @@ mod worker_handle_tests {
         let (observer, _alive_guard) = LivelinessGuard::create();
         let held = Arc::new(());
 
-        let result = handle
+        let result = request(&handle)
             .exec_cmd(&[], vec![], None, observer.as_ref(), held.dupe())
             .await;
 
@@ -1741,10 +2160,15 @@ mod worker_handle_tests {
         // a device) outlives every timeout in the stack, including the tpx
         // listing timeout that should have ended the command minutes earlier.
         let (client, _server) = start_server(HangingWorker).await;
-        let (handle, _child_alive) = worker_handle(client);
+        let (handle, killed, child_alive) = killable_worker_handle(client);
+        // The process exits as soon as it is killed.
+        tokio::spawn(async move {
+            killed.while_alive().await;
+            drop(child_alive);
+        });
 
         let timeout = Duration::from_secs(60);
-        let result = handle
+        let result = request(&handle)
             .exec_cmd(
                 &[],
                 vec![],
@@ -1758,6 +2182,10 @@ mod worker_handle_tests {
             matches!(result.status, GatherOutputStatus::TimedOut(d) if d == timeout),
             "expected TimedOut({timeout:?}), got {:?}",
             result.status
+        );
+        assert!(
+            !handle.has_abandoned_command(),
+            "the worker has exited, so it is not running the command"
         );
     }
 
@@ -1804,7 +2232,7 @@ mod worker_handle_tests {
         let (observer, _alive_guard) = LivelinessGuard::create();
 
         let timeout = Duration::from_secs(60);
-        handle
+        request(&handle)
             .exec_cmd(&[], vec![], Some(timeout), observer.as_ref(), Arc::new(()))
             .await;
 
@@ -1890,7 +2318,7 @@ mod worker_handle_tests {
         .await;
         let (handle, _child_alive) = worker_handle(client);
         let (observer, _alive_guard) = LivelinessGuard::create();
-        handle
+        request(&handle)
             .exec_cmd(
                 &[],
                 vec![],
@@ -1910,7 +2338,7 @@ mod worker_handle_tests {
         assert_eq!(timeout_seen_by_worker(2000).await, 2);
     }
 
-    fn test_handle(client: WorkerClient) -> (WorkerHandle, LivelinessGuard) {
+    fn test_handle(client: WorkerClient) -> (Arc<WorkerHandle>, LivelinessGuard) {
         let diagnostics = match &client {
             WorkerClient::Single(_) => WorkerDiagnostics::new(),
             WorkerClient::Stream { diagnostics, .. } => *diagnostics,
@@ -1930,7 +2358,7 @@ mod worker_handle_tests {
             handle_guard,
             diagnostics,
         );
-        (h, child_alive_guard)
+        (Arc::new(h), child_alive_guard)
     }
 
     #[derive(Clone, Default)]
@@ -2513,7 +2941,7 @@ mod worker_handle_tests {
                 .unwrap();
             let (h, _child_alive) = test_handle(client);
             let (observer, _alive) = LivelinessGuard::create();
-            let r = h
+            let r = request(&h)
                 .exec_cmd(&[], vec![], None, observer.as_ref(), Arc::new(()))
                 .await;
             match r.status {
@@ -2690,6 +3118,31 @@ mod worker_pool_tests {
         let (started, _) =
             pool.get_or_insert_worker(command_key("tool"), digest("b"), now, must_not_start);
         assert!(!started, "the new worker serves the new files");
+    }
+
+    #[tokio::test]
+    async fn test_pool_replaces_a_worker_that_is_to_be_killed() {
+        let pool = WorkerPool::new(None);
+        let now = Instant::now();
+        let (timed_out, _timed_out_alive) = started_worker();
+        let (new, _new_alive) = started_worker();
+
+        put(
+            &pool,
+            WorkerKey::Id(WorkerId(1)),
+            None,
+            now,
+            timed_out.clone(),
+        );
+        if let Some(Ok(handle)) = timed_out.peek() {
+            handle.requests.lock().timed_out = 1;
+            assert!(handle.begin_request().is_none());
+        }
+        let (started, _) = pool.get_or_insert_worker(WorkerKey::Id(WorkerId(1)), None, now, || new);
+        assert!(started, "another request would hold off the worker's kill");
+        let (started, _) =
+            pool.get_or_insert_worker(WorkerKey::Id(WorkerId(1)), None, now, must_not_start);
+        assert!(!started, "the new worker serves the next request");
     }
 
     #[tokio::test]

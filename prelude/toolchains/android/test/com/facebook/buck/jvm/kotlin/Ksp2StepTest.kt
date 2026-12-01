@@ -13,13 +13,82 @@ package com.facebook.buck.jvm.kotlin
 import com.facebook.buck.jvm.kotlin.ksp.Ksp2NoOpDetector
 import com.facebook.buck.jvm.kotlin.ksp.Ksp2Step
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Ksp2StepTest {
+
+  @Test
+  fun `the block runs on a new thread and its thread locals do not reach the caller`() {
+    val local = ThreadLocal<String>()
+    val caller = Thread.currentThread()
+    val result =
+        Ksp2Step.onOwnThread("ksp2 test") {
+          local.set("set by the block")
+          Thread.currentThread()
+        }
+    assertNotSame(caller, result)
+    assertFalse(result.isAlive)
+    assertNull(local.get())
+  }
+
+  @Test
+  fun `a throwable from the block reaches the caller unchanged`() {
+    val error = NoClassDefFoundError("x")
+    try {
+      Ksp2Step.onOwnThread<Unit>("ksp2 test") { throw error }
+    } catch (e: NoClassDefFoundError) {
+      assertSame(error, e)
+      return
+    }
+    throw AssertionError("not thrown")
+  }
+
+  @Test
+  fun `an interrupted caller waits until the block ends`() {
+    val started = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    val blockEnded = AtomicBoolean(false)
+    val blockEndedBeforeRethrow = AtomicBoolean(false)
+    val thrown = AtomicReference<Throwable>()
+    val caller = Thread {
+      try {
+        Ksp2Step.onOwnThread("ksp2 test") {
+          started.countDown()
+          while (true) {
+            try {
+              release.await()
+              break
+            } catch (_: InterruptedException) {}
+          }
+          blockEnded.set(true)
+        }
+      } catch (e: InterruptedException) {
+        blockEndedBeforeRethrow.set(blockEnded.get())
+        thrown.set(e)
+      }
+    }
+    caller.start()
+    started.await()
+    caller.interrupt()
+    Thread.sleep(50)
+    caller.interrupt()
+    Thread.sleep(200)
+    assertTrue(caller.isAlive)
+    release.countDown()
+    caller.join(10_000)
+    assertFalse(caller.isAlive)
+    assertTrue(thrown.get() is InterruptedException)
+    assertTrue(blockEndedBeforeRethrow.get())
+  }
 
   @Test
   fun `records counts for successful runs`() {

@@ -91,7 +91,9 @@ class Ksp2Step(
       try {
         noOpDetector.stepStarted()
         val (timed, cpu) =
-            Ksp2CpuMeter.measure { measureTimedValue { executeKsp2(stderr, context) } }
+            onOwnThread("ksp2 ${invokingRule.fullyQualifiedName}") {
+              Ksp2CpuMeter.measure { measureTimedValue { executeKsp2(stderr, context) } }
+            }
         val (exitCode, elapsed) = timed
         noOpDetector.stepFinished()
         val durationMs = elapsed.inWholeMilliseconds
@@ -159,14 +161,20 @@ class Ksp2Step(
   private fun executeKsp2(
       stdErr: PrintStream,
       context: IsolatedExecutionContext,
+  ): KotlinSymbolProcessing.ExitCode = URLClassLoader(
+      kspProcessorsClasspathList.map { File(it).toURI().toURL() }.toTypedArray(),
+      filteringClassLoader,
+  )
+      .use { executeKsp2(stdErr, context, it) }
+
+  private fun executeKsp2(
+      stdErr: PrintStream,
+      context: IsolatedExecutionContext,
+      processorClassloader: ClassLoader,
   ): KotlinSymbolProcessing.ExitCode {
     val logger = BuckKsp2Logger(stdErr)
 
     // Load processors
-    val processorClassloader: ClassLoader = URLClassLoader(
-        kspProcessorsClasspathList.map { File(it).toURI().toURL() }.toTypedArray(),
-        filteringClassLoader,
-    )
     val processorProviders =
         ServiceLoader.load(
                 processorClassloader.loadClass(
@@ -550,6 +558,35 @@ class Ksp2Step(
                       "Output (first 500 chars): ${output.take(500)}",
               )
       return File(path)
+    }
+
+    /**
+     * Runs [block] on a new thread that ends with it. Processors leave thread locals behind (for
+     * example jackson-core's `BufferRecycler`) whose values keep the processor class loader
+     * reachable; on a reused worker thread, every action's loader would stay alive.
+     *
+     * Never returns while [block] still runs: an interrupt is passed on to the step thread, which
+     * is then awaited to the end before the [InterruptedException] is rethrown.
+     */
+    @JvmStatic
+    fun <T> onOwnThread(name: String, block: () -> T): T {
+      var result: Result<T>? = null
+      val thread = Thread({ result = runCatching(block) }, name)
+      thread.start()
+      try {
+        thread.join()
+      } catch (e: InterruptedException) {
+        thread.interrupt()
+        while (thread.isAlive) {
+          try {
+            thread.join()
+          } catch (again: InterruptedException) {
+            e.addSuppressed(again)
+          }
+        }
+        throw e
+      }
+      return result!!.getOrThrow()
     }
 
     private val filteringClassLoader = FilteringClassLoader(

@@ -91,6 +91,54 @@ class JavaBodiesTest {
   }
 
   @Test
+  fun keepsExplicitCallAfterQualifiedAnnotationWithArguments() {
+    val src =
+        "class B extends A {\n" +
+            "  @kotlin.Deprecated(message = \"m\") public B(String s) { this(s, 0); }\n" +
+            "  public B(String s, int i) { super(s); }\n" +
+            "}\n"
+    assertEquals(
+        "class B extends A {\n" +
+            "  @kotlin.Deprecated(message = \"m\") public B(String s) { this(s, 0); if (true) throw null; }\n" +
+            "  public B(String s, int i) { super(s); if (true) throw null; }\n" +
+            "}\n",
+        strip(src),
+    )
+  }
+
+  @Test
+  fun skipsNestedParenthesesInAnnotationArguments() {
+    val src =
+        "class B extends A {\n" +
+            "  @com.example.Ann(value = f(g(1)), other = 2) B() { this(1); }\n" +
+            "  B(int i) { super(); }\n" +
+            "}\n"
+    assertEquals(
+        "class B extends A {\n" +
+            "  @com.example.Ann(value = f(g(1)), other = 2) B() { this(1); if (true) throw null; }\n" +
+            "  B(int i) { super(); if (true) throw null; }\n" +
+            "}\n",
+        strip(src),
+    )
+  }
+
+  @Test
+  fun keepsExplicitCallAfterQualifiedAnnotationWithoutArguments() {
+    val src =
+        "class B extends A {\n" +
+            "  @com.example.Marker B() { this(\"x\"); }\n" +
+            "  B(String s) { super(); }\n" +
+            "}\n"
+    assertEquals(
+        "class B extends A {\n" +
+            "  @com.example.Marker B() { this(\"x\"); if (true) throw null; }\n" +
+            "  B(String s) { super(); if (true) throw null; }\n" +
+            "}\n",
+        strip(src),
+    )
+  }
+
+  @Test
   fun namesInterfaceParametersByPosition() {
     val src =
         "public interface V<R, D> {\n" +

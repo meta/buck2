@@ -429,14 +429,20 @@ private fun isConstructor(t: List<Tok>, from: Int, to: Int, className: String): 
   var j = from
   while (j + 1 < to) {
     val x = t[j].text
-    if (x.startsWith("@") && t[j + 1].text == "(") {
-      var d = 0 // an annotation's arguments
-      j = j + 1
-      while (j < to) {
-        if (t[j].text == "(") d++ else if (t[j].text == ")" && --d == 0) break
+    if (x.startsWith("@") && x != "@interface") {
+      // An annotation, possibly qualified, with or without arguments: skip the dotted name
+      // and the argument list, so a qualified name ending in `Name(` is not read as the
+      // member name.
+      j++
+      while (j + 1 < to && t[j].text == "." && t[j + 1].kind == Kind.IDENT) j += 2
+      if (j < to && t[j].text == "(") {
+        var d = 0
+        while (j < to) {
+          if (t[j].text == "(") d++ else if (t[j].text == ")" && --d == 0) break
+          j++
+        }
         j++
       }
-      j++
       continue
     }
     if (t[j + 1].text == "(") return x == className

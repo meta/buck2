@@ -11,6 +11,7 @@
 //! Tests of the client against a server, over gRPC.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use buck2_re_configuration::Buck2OssReConfiguration;
 use futures::TryStreamExt;
@@ -31,6 +32,7 @@ use crate::client::REClientBuilder;
 use crate::digest::DigestFunction;
 use crate::digest::DigestFunctions;
 use crate::digest::TDigest;
+use crate::digest::UnsupportedDigestFunction;
 use crate::metadata::RemoteExecutionMetadata;
 use crate::request::ActionResultRequest;
 use crate::request::DownloadRequest;
@@ -54,15 +56,32 @@ async fn connect(
     functions: impl IntoIterator<Item = DigestFunction>,
 ) -> anyhow::Result<REClient> {
     let address = server.serve().await;
-    let opts = Buck2OssReConfiguration {
-        cas_address: Some(address.clone()),
-        engine_address: Some(address.clone()),
-        action_cache_address: Some(address),
+    connect_to(&address, &address, &address, functions).await
+}
+
+/// The configuration of a client of the engine, the CAS and the action cache at these
+/// addresses.
+fn options(engine: &str, cas: &str, action_cache: &str) -> Buck2OssReConfiguration {
+    Buck2OssReConfiguration {
+        cas_address: Some(cas.to_owned()),
+        engine_address: Some(engine.to_owned()),
+        action_cache_address: Some(action_cache.to_owned()),
         instance_name: Some("main".to_owned()),
         max_total_batch_size: Some(BATCH),
         max_decoding_message_size: Some(4 << 20),
         ..Default::default()
-    };
+    }
+}
+
+/// A client of the engine, the CAS and the action cache at these addresses, for a build that
+/// digests with `functions`.
+async fn connect_to(
+    engine: &str,
+    cas: &str,
+    action_cache: &str,
+    functions: impl IntoIterator<Item = DigestFunction>,
+) -> anyhow::Result<REClient> {
+    let opts = options(engine, cas, action_cache);
     REClientBuilder::build_and_connect(&opts, DigestFunctions::new(functions)).await
 }
 
@@ -358,4 +377,225 @@ async fn test_blobs_of_two_functions_go_in_separate_requests() -> anyhow::Result
         [(UNNAMED, 40), (UNNAMED, 64)],
     )
     .await
+}
+
+async fn action_result(client: &REClient, action: &TDigest) -> anyhow::Result<()> {
+    let request = ActionResultRequest {
+        digest: action.clone(),
+        ..Default::default()
+    };
+    let metadata = RemoteExecutionMetadata::default();
+    client.get_action_result(&metadata, request).await?;
+    Ok(())
+}
+
+async fn write_action_result(client: &REClient, action: &TDigest) -> anyhow::Result<()> {
+    let request = WriteActionResultRequest {
+        action_digest: action.clone(),
+        ..Default::default()
+    };
+    let metadata = RemoteExecutionMetadata::default();
+    client.write_action_result(&metadata, &request).await?;
+    Ok(())
+}
+
+async fn execute(client: &REClient, action: &TDigest) -> anyhow::Result<()> {
+    let request = ExecuteRequest {
+        action_digest: action.clone(),
+        ..Default::default()
+    };
+    let metadata = RemoteExecutionMetadata::default();
+    let progress = client.execute_with_progress(&metadata, request).await?;
+    progress.try_collect::<Vec<_>>().await?;
+    Ok(())
+}
+
+/// The message of a call that the client refused to make, as the server at `address` says
+/// that it does not have the digest function.
+fn refused<T>(result: anyhow::Result<T>, address: &str) -> String {
+    let error = result.err().expect("Should be refused");
+    assert!(error.is::<UnsupportedDigestFunction>(), "{error:#}");
+    let error = error.to_string();
+    assert!(error.contains(address), "{error}");
+    error
+}
+
+/// How many requests of `call` the server got.
+fn count<T: Message + Default>(server: &FakeServer, call: &str) -> usize {
+    server.requests::<T>(call).len()
+}
+
+#[tokio::test]
+async fn test_a_cache_gets_no_request_for_a_function_that_it_does_not_list() -> anyhow::Result<()> {
+    let server = FakeServer::new(&[DigestFunction::Sha256]).cache_only();
+    let address = server.serve().await;
+    let client = connect_to(&address, &address, &address, [DigestFunction::Blake3]).await?;
+    let blobs = Blobs::new(DigestFunction::Blake3);
+    let (small, large) = (&blobs.small_digest, &blobs.large_digest);
+
+    let error = refused(missing(&client, &[small, large]).await, &address);
+    assert!(error.contains("digest function `BLAKE3`"), "{error}");
+    refused(upload(&client, &[(&blobs.small, small)]).await, &address);
+    refused(upload(&client, &[(&blobs.large, large)]).await, &address);
+    refused(download(&client, &[small]).await, &address);
+    refused(download(&client, &[large]).await, &address);
+    refused(action_result(&client, small).await, &address);
+    refused(write_action_result(&client, small).await, &address);
+    assert_eq!(server.calls(), ["GetCapabilities"]);
+
+    let client = connect_to(&address, &address, &address, [DigestFunction::Sha256]).await?;
+    let blobs = Blobs::new(DigestFunction::Sha256);
+    upload(&client, &[(&blobs.small, &blobs.small_digest)]).await?;
+    let downloaded = download(&client, &[&blobs.small_digest]).await?;
+    assert_eq!(downloaded, [blobs.small.as_slice()]);
+    Ok(())
+}
+
+/// A build may have a function that a cache lacks beside one that it has.
+#[tokio::test]
+async fn test_a_cache_takes_the_blobs_of_a_function_that_it_lists() -> anyhow::Result<()> {
+    let functions = [DigestFunction::Sha1, DigestFunction::Sha256];
+    let server = FakeServer::new(&[DigestFunction::Sha256]).cache_only();
+    let address = server.serve().await;
+    let client = connect_to(&address, &address, &address, functions).await?;
+    let (sha256, sha1) = (digest_of(functions[1], b"a"), digest_of(functions[0], b"a"));
+
+    upload(&client, &[(b"a", &sha256)]).await?;
+    assert_eq!(download(&client, &[&sha256]).await?, [b"a"]);
+    // A call about blobs of both functions may be for unrelated actions. The cache is asked
+    // about those it may hold, and does not hold the others.
+    let other = digest_of(functions[1], b"b");
+    let absent = HashSet::from([sha1.clone(), other.clone()]);
+    assert_eq!(missing(&client, &[&sha1, &sha256, &other]).await?, absent);
+    let found = server.requests::<FindMissingBlobsRequest>("FindMissingBlobs");
+    let asked: Vec<usize> = found
+        .iter()
+        .flat_map(|r| &r.blob_digests)
+        .map(|d| d.hash.len())
+        .collect();
+    assert_eq!(asked, [64, 64]);
+    let error = refused(upload(&client, &[(b"a", &sha1)]).await, &address);
+    assert!(error.contains("digest function `SHA1`"), "{error}");
+    refused(download(&client, &[&sha256, &sha1]).await, &address);
+
+    // An empty blob is not uploaded, so it does not matter that the cache could not take it.
+    let (empty, good) = (
+        digest_of(functions[0], b""),
+        digest_of(functions[1], b"good"),
+    );
+    upload(&client, &[(&b""[..], &empty), (&b"good"[..], &good)]).await?;
+    assert!(server.blob(functions[1], &good).is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_each_server_is_held_to_what_it_says_itself() -> anyhow::Result<()> {
+    let function = DigestFunction::Blake3;
+    // What the engine says of a cache of its own is of no account.
+    let engine = FakeServer::new(&[DigestFunction::Sha256]).executing_with(&[function]);
+    let cas = FakeServer::new(&[function]).cache_only();
+    let action_cache = FakeServer::new(&[DigestFunction::Sha256]).cache_only();
+    let addresses = (
+        engine.serve().await,
+        cas.serve().await,
+        action_cache.serve().await,
+    );
+    let client = connect_to(&addresses.0, &addresses.1, &addresses.2, [function]).await?;
+    for server in [&engine, &cas, &action_cache] {
+        assert_eq!(server.calls(), ["GetCapabilities"]);
+    }
+
+    let action = digest_of(function, b"action");
+    upload(&client, &[(b"action", &action)]).await?;
+    assert!(cas.blob(function, &action).is_some());
+    refused(action_result(&client, &action).await, &addresses.2);
+    assert_eq!(action_cache.calls(), ["GetCapabilities"]);
+    // The engine is asked, and does not find the action in a CAS of its own.
+    assert!(execute(&client, &action).await.is_err());
+    assert_eq!(count::<GExecuteRequest>(&engine, "Execute"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_server_is_asked_for_its_capabilities_once() -> anyhow::Result<()> {
+    let function = DigestFunction::Blake3;
+    let engine = FakeServer::new(&[function]).execution_only();
+    let cache = FakeServer::new(&[DigestFunction::Sha256]).cache_only();
+    let (engine_address, cache_address) = (engine.serve().await, cache.serve().await);
+    let client = connect_to(&engine_address, &cache_address, &cache_address, [function]).await?;
+    assert_eq!(engine.calls(), ["GetCapabilities"]);
+    assert_eq!(cache.calls(), ["GetCapabilities"]);
+
+    let action = digest_of(function, b"action");
+    refused(
+        upload(&client, &[(b"action", &action)]).await,
+        &cache_address,
+    );
+    refused(action_result(&client, &action).await, &cache_address);
+
+    let server = FakeServer::new(&[function]);
+    connect(&server, [function]).await?;
+    assert_eq!(server.calls(), ["GetCapabilities"]);
+    Ok(())
+}
+
+/// A build that only uses the cache of such a server works.
+#[tokio::test]
+async fn test_a_server_is_not_asked_to_execute_with_a_function_that_it_does_not_execute_with()
+-> anyhow::Result<()> {
+    let function = DigestFunction::Blake3;
+    let server = FakeServer::new(&[function]).executing_with(&[DigestFunction::Sha256]);
+    let address = server.serve().await;
+    let client = connect_to(&address, &address, &address, [function]).await?;
+    let action = digest_of(function, b"action");
+    upload(&client, &[(b"action", &action)]).await?;
+    write_action_result(&client, &action).await?;
+    action_result(&client, &action).await?;
+
+    let error = refused(execute(&client, &action).await, &address);
+    assert!(error.starts_with("Remote execution server"), "{error}");
+    assert_eq!(count::<GExecuteRequest>(&server, "Execute"), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_no_server_is_asked_for_its_capabilities_when_they_are_off() -> anyhow::Result<()> {
+    let function = DigestFunction::Blake3;
+    let server = FakeServer::new(&[DigestFunction::Sha256]).cache_only();
+    let address = server.serve().await;
+    let opts = Buck2OssReConfiguration {
+        capabilities: Some(false),
+        ..options(&address, &address, &address)
+    };
+    let client =
+        REClientBuilder::build_and_connect(&opts, DigestFunctions::new([function])).await?;
+
+    // The cache is then not known to lack the function: it is asked, and says so itself.
+    let action = digest_of(function, b"action");
+    let error = upload(&client, &[(b"action", &action)]).await.unwrap_err();
+    assert!(!error.is::<UnsupportedDigestFunction>(), "{error:#}");
+    assert_eq!(server.calls(), ["BatchUpdateBlobs"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() -> anyhow::Result<()>
+{
+    let function = DigestFunction::Blake3;
+    let engine = FakeServer::new(&[function]).execution_only();
+    let cache = FakeServer::new(&[DigestFunction::Sha256]).keeping_its_capabilities_to_itself();
+    let (engine_address, cache_address) = (engine.serve().await, cache.serve().await);
+    let opts = options(&engine_address, &cache_address, &cache_address);
+    let functions = DigestFunctions::new([function]);
+    let client = REClientBuilder::connect(&opts, functions, Duration::from_millis(100)).await?;
+
+    // The cache is then not known to lack the function: it is asked, and says so itself.
+    let action = digest_of(function, b"action");
+    let error = upload(&client, &[(b"action", &action)]).await.unwrap_err();
+    assert!(!error.is::<UnsupportedDigestFunction>(), "{error:#}");
+    assert_eq!(
+        count::<BatchUpdateBlobsRequest>(&cache, "BatchUpdateBlobs"),
+        1
+    );
+    Ok(())
 }

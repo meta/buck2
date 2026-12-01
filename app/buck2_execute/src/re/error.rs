@@ -11,9 +11,13 @@
 use allocative::Allocative;
 use buck2_error::ErrorTag;
 use buck2_error::TypedContext;
+#[cfg(not(fbcode_build))]
+use buck2_error::buck2_error;
 use remote_execution::REClientError;
 use remote_execution::TCode;
 use remote_execution::TCodeReasonGroup;
+#[cfg(not(fbcode_build))]
+use remote_execution::UnsupportedDigestFunction;
 
 pub fn get_re_error_tag(tcode: &TCode) -> ErrorTag {
     match *tcode {
@@ -103,6 +107,16 @@ pub(crate) fn with_error_handler<T>(
     match result {
         Ok(val) => Ok(val),
         Err(e) => {
+            // The client did not ask the server: it is the configuration of the build that has
+            // to change.
+            #[cfg(not(fbcode_build))]
+            if let Some(unsupported) = e.downcast_ref::<UnsupportedDigestFunction>() {
+                return Err(buck2_error!(
+                    ErrorTag::ReUnsupportedDigestFunction,
+                    "{unsupported}"
+                ));
+            }
+
             let (code, group) = e
                 .downcast_ref::<REClientError>()
                 .map_or((TCode::UNKNOWN, TCodeReasonGroup::UNKNOWN), |e| {

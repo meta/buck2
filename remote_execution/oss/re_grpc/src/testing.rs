@@ -13,6 +13,7 @@
 //! and it checks what it is given against its digest.
 
 use std::collections::HashMap;
+use std::future;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -106,14 +107,6 @@ fn hex_len(function: DigestFunction) -> usize {
     }
 }
 
-fn to_grpc(function: DigestFunction) -> digest_function::Value {
-    match function {
-        DigestFunction::Sha1 => digest_function::Value::Sha1,
-        DigestFunction::Sha256 => digest_function::Value::Sha256,
-        DigestFunction::Blake3 => digest_function::Value::Blake3,
-    }
-}
-
 #[derive(Default)]
 struct State {
     blobs: HashMap<(DigestFunction, String), Vec<u8>>,
@@ -127,6 +120,7 @@ pub(crate) struct FakeServer {
     state: Arc<Mutex<State>>,
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
+    keeps_its_capabilities_to_itself: bool,
 }
 
 impl FakeServer {
@@ -134,7 +128,7 @@ impl FakeServer {
     pub(crate) fn new(functions: &[DigestFunction]) -> Self {
         let digest_functions: Vec<i32> = functions
             .iter()
-            .map(|function| to_grpc(*function) as i32)
+            .map(|function| function.to_grpc() as i32)
             .collect();
         let capabilities = ServerCapabilities {
             cache_capabilities: Some(CacheCapabilities {
@@ -162,7 +156,38 @@ impl FakeServer {
             state: Arc::default(),
             functions: functions.to_vec(),
             capabilities,
+            keeps_its_capabilities_to_itself: false,
         }
+    }
+
+    /// The server as one that is a cache and does not execute.
+    pub(crate) fn cache_only(mut self) -> Self {
+        self.capabilities.execution_capabilities = None;
+        self
+    }
+
+    /// The server as one that says it executes actions with `functions`.
+    pub(crate) fn executing_with(mut self, functions: &[DigestFunction]) -> Self {
+        let functions: Vec<i32> = functions.iter().map(|f| f.to_grpc() as i32).collect();
+        self.capabilities.execution_capabilities = Some(ExecutionCapabilities {
+            digest_function: functions.first().copied().unwrap_or_default(),
+            digest_functions: functions,
+            exec_enabled: true,
+            ..Default::default()
+        });
+        self
+    }
+
+    /// The server as one that never answers when asked for its capabilities.
+    pub(crate) fn keeping_its_capabilities_to_itself(mut self) -> Self {
+        self.keeps_its_capabilities_to_itself = true;
+        self
+    }
+
+    /// The server as one that executes and says nothing of a cache.
+    pub(crate) fn execution_only(mut self) -> Self {
+        self.capabilities.cache_capabilities = None;
+        self
     }
 
     /// The function of a hash in a request: the one that the request names, or else the one
@@ -181,7 +206,7 @@ impl FakeServer {
                 DigestFunction::Sha256,
             ]
             .into_iter()
-            .find(|function| to_grpc(*function) as i32 == named)
+            .find(|function| function.to_grpc() as i32 == named)
         };
         function
             .filter(|function| self.functions.contains(function))
@@ -254,6 +279,12 @@ impl FakeServer {
     pub(crate) fn blob(&self, function: DigestFunction, digest: &TDigest) -> Option<Vec<u8>> {
         let state = self.state.lock().unwrap();
         state.blobs.get(&(function, digest.hash.clone())).cloned()
+    }
+
+    /// The calls that the server got so far, by name, in the order they came in.
+    pub(crate) fn calls(&self) -> Vec<&'static str> {
+        let state = self.state.lock().unwrap();
+        state.requests.iter().map(|(call, _)| *call).collect()
     }
 
     /// The messages of the requests of `call` so far.
@@ -329,8 +360,12 @@ fn empty_action_result() -> ActionResult {
 impl Capabilities for FakeServer {
     async fn get_capabilities(
         &self,
-        _request: Request<GetCapabilitiesRequest>,
+        request: Request<GetCapabilitiesRequest>,
     ) -> Result<Response<ServerCapabilities>, tonic::Status> {
+        self.unary("GetCapabilities", request);
+        if self.keeps_its_capabilities_to_itself {
+            return future::pending().await;
+        }
         Ok(Response::new(self.capabilities.clone()))
     }
 }

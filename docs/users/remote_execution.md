@@ -48,6 +48,10 @@ something else, this can be configured in `.buckconfig` as follows:
 digest_algorithms = BLAKE3
 ```
 
+The RE engine and its cache have to support the digest function that Buck2
+uses. Buck2 asks them which digest functions they support, and an action fails
+when it needs a server that does not list the function.
+
 ## RE platform configuration
 
 Next, your build will need an

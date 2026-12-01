@@ -521,6 +521,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // The action kept taking down the RE worker running it; the platform
         // attributes that to the action.
         ErrorTag::ReActionLostWorkers => rank!(input),
+        ErrorTag::ReUnsupportedDigestFunction => rank!(input),
         // Test runner hit fatal errors during test execution
         ErrorTag::TestFatal => rank!(input),
 

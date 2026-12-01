@@ -22,6 +22,7 @@ use buck2_core::execution_types::executor_config::HybridExecutionLevel;
 use buck2_core::warn_user_or_panic;
 use buck2_data::SchedulingMode;
 use buck2_error::BuckErrorOptionContext;
+use buck2_error::ErrorTag;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_execute::execute::claim::Claim;
 use buck2_execute::execute::claim::ClaimManager;
@@ -263,6 +264,13 @@ where
                         typ: CommandExecutionErrorType::StorageResourceExhausted,
                         ..
                     } => ignore_fallback_tracker,
+                    // The server cannot run any action of this build, which running them all
+                    // locally would hide.
+                    CommandExecutionStatus::Error { error, .. }
+                        if error.has_tag(ErrorTag::ReUnsupportedDigestFunction) =>
+                    {
+                        false
+                    }
                     // Errors are infra errors and are always retried because that is the point of
                     // falling back.
                     CommandExecutionStatus::Error { .. } => {

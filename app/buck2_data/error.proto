@@ -324,6 +324,9 @@ enum ErrorTag {
   RE_USER_QUOTA = 1341;
   RE_USER_BAD_CERTS = 1342;
   RE_ACTION_LOST_WORKERS = 1343;
+  // A server does not have the digest function that the build computes digests
+  // with.
+  RE_UNSUPPORTED_DIGEST_FUNCTION = 1344;
 
   // Dice Errors
   // Value: https://fburl.com/code/5dxzaw41

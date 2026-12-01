@@ -56,8 +56,8 @@ use re_grpc_proto::build::bazel::remote::execution::v2::OutputFile;
 use re_grpc_proto::build::bazel::remote::execution::v2::OutputSymlink;
 use re_grpc_proto::build::bazel::remote::execution::v2::RequestMetadata;
 use re_grpc_proto::build::bazel::remote::execution::v2::ResultsCachePolicy;
+use re_grpc_proto::build::bazel::remote::execution::v2::ServerCapabilities;
 use re_grpc_proto::build::bazel::remote::execution::v2::ToolDetails;
-use re_grpc_proto::build::bazel::remote::execution::v2::UpdateActionResultRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::WaitExecutionRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::action_cache_client::ActionCacheClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_request::Request;
@@ -89,11 +89,12 @@ use tonic::metadata;
 use tonic::metadata::MetadataKey;
 use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
-use tonic::transport::Channel;
 
+use crate::digest::ServerFunctions;
 use crate::error::*;
 use crate::metadata::*;
 use crate::names::BlobNames;
+use crate::names::Servers;
 use crate::names::tdigest_to;
 use crate::pool::ChannelConfig;
 use crate::pool::ChannelPool;
@@ -104,6 +105,9 @@ use crate::request::*;
 use crate::response::*;
 
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
+
+/// How long a cache that is not the engine has to give its capabilities when connecting.
+const CACHE_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn tdigest_from(digest: Digest) -> TDigest {
     TDigest {
@@ -238,42 +242,53 @@ impl REClientBuilder {
         opts: &Buck2OssReConfiguration,
         digest_functions: DigestFunctions,
     ) -> anyhow::Result<REClient> {
+        Self::connect(opts, digest_functions, CACHE_CAPABILITIES_TIMEOUT).await
+    }
+
+    /// As [`Self::build_and_connect`]. A cache that is not the engine has
+    /// `cache_capabilities_timeout` to say which digest functions it has.
+    pub(crate) async fn connect(
+        opts: &Buck2OssReConfiguration,
+        digest_functions: DigestFunctions,
+        cache_capabilities_timeout: Duration,
+    ) -> anyhow::Result<REClient> {
         // Create channel config once (reads TLS files)
         let channel_config = ChannelConfig::new(opts)
             .await
             .context("Failed to create channel config")?;
 
-        // Create a single channel for fetching capabilities. Other channels are created
-        // on-demand through the connection pool.
         let engine_address = opts.engine_address.as_ref().context("No engine address")?;
-        let capabilities_channel = create_channel(&channel_config, engine_address)
-            .context("Error creating Capabilities channel")?;
-
         let interceptor = InjectHeadersInterceptor::new(&opts.http_headers)?;
-
-        let mut capabilities_client =
-            CapabilitiesClient::with_interceptor(capabilities_channel, interceptor.dupe());
-
-        if let Some(max_decoding_message_size) = opts.max_decoding_message_size {
-            capabilities_client =
-                capabilities_client.max_decoding_message_size(max_decoding_message_size);
-        }
-
         let names = BlobNames::new(opts.instance_name.clone(), digest_functions);
 
-        let capabilities = if opts.capabilities.unwrap_or(true) {
-            Self::fetch_rbe_capabilities(
-                &mut capabilities_client,
-                &names,
-                opts.max_total_batch_size,
-            )
-            .await?
+        let (capabilities, servers) = if opts.capabilities.unwrap_or(true) {
+            // Channels for fetching capabilities are created here. Other channels are created
+            // on-demand through the connection pool.
+            let server = ServerOfCapabilities {
+                channel_config: &channel_config,
+                interceptor: &interceptor,
+                names: &names,
+                max_decoding_message_size: opts.max_decoding_message_size,
+            };
+            let capabilities = server.get_capabilities(engine_address).await?;
+            let servers = server
+                .digest_functions(
+                    opts,
+                    engine_address,
+                    &capabilities,
+                    cache_capabilities_timeout,
+                )
+                .await;
+            let capabilities = Self::parse_capabilities(capabilities, opts.max_total_batch_size);
+            (capabilities, servers)
         } else {
-            RECapabilities {
+            let capabilities = RECapabilities {
                 max_total_batch_size: DEFAULT_MAX_TOTAL_BATCH_SIZE,
                 supported_compressors: Vec::new(),
-            }
+            };
+            (capabilities, Servers::default())
         };
+        let names = names.with_servers(servers);
 
         let max_decoding_msg_size = opts
             .max_decoding_message_size
@@ -346,19 +361,11 @@ impl REClientBuilder {
         ))
     }
 
-    async fn fetch_rbe_capabilities(
-        client: &mut CapabilitiesClient<InterceptedService<Channel, InjectHeadersInterceptor>>,
-        names: &BlobNames,
+    fn parse_capabilities(
+        resp: ServerCapabilities,
         max_total_batch_size: Option<usize>,
-    ) -> anyhow::Result<RECapabilities> {
+    ) -> RECapabilities {
         // TODO use more of the capabilities of the remote build executor
-
-        let resp = client
-            .get_capabilities(names.get_capabilities())
-            .await
-            .context("Failed to query capabilities of remote")
-            .map_err(normalize_re_error)?
-            .into_inner();
 
         let supported_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
             cache_cap
@@ -388,10 +395,83 @@ impl REClientBuilder {
                 (None, None) => DEFAULT_MAX_TOTAL_BATCH_SIZE,
             };
 
-        Ok(RECapabilities {
+        RECapabilities {
             max_total_batch_size,
             supported_compressors,
-        })
+        }
+    }
+}
+
+/// What it takes to ask a server for its capabilities.
+struct ServerOfCapabilities<'a> {
+    channel_config: &'a ChannelConfig,
+    interceptor: &'a InjectHeadersInterceptor,
+    names: &'a BlobNames,
+    max_decoding_message_size: Option<usize>,
+}
+
+impl ServerOfCapabilities<'_> {
+    /// The capabilities of the server at `address`.
+    async fn get_capabilities(&self, address: &str) -> anyhow::Result<ServerCapabilities> {
+        let channel = create_channel(self.channel_config, address)
+            .context("Error creating Capabilities channel")?;
+        let mut client = CapabilitiesClient::with_interceptor(channel, self.interceptor.dupe());
+        if let Some(max_decoding_message_size) = self.max_decoding_message_size {
+            client = client.max_decoding_message_size(max_decoding_message_size);
+        }
+
+        let response = client
+            .get_capabilities(self.names.get_capabilities())
+            .await
+            .context("Failed to query capabilities of remote")
+            .map_err(normalize_re_error)?;
+        Ok(response.into_inner())
+    }
+
+    /// What the servers of the build say of the digest functions that they have: the engine,
+    /// whose capabilities `engine` are, for the actions that it executes, and the CAS and the
+    /// action cache. A cache that is not the engine is asked for its own capabilities, and has
+    /// `timeout` to give them. One that does not is not known to lack any function.
+    async fn digest_functions(
+        &self,
+        opts: &Buck2OssReConfiguration,
+        engine_address: &str,
+        engine: &ServerCapabilities,
+        timeout: Duration,
+    ) -> Servers {
+        let cache = async |address: &Option<String>| {
+            let Some(address) = address else {
+                return ServerFunctions::default();
+            };
+            if address == engine_address {
+                return ServerFunctions::of_cache(address, engine);
+            }
+            match tokio::time::timeout(timeout, self.get_capabilities(address)).await {
+                Ok(Ok(capabilities)) => ServerFunctions::of_cache(address, &capabilities),
+                Ok(Err(e)) => {
+                    tracing::debug!("No capabilities from the cache at {address}: {e:#}");
+                    ServerFunctions::default()
+                }
+                Err(_) => {
+                    tracing::debug!("No capabilities from the cache at {address} in {timeout:?}");
+                    ServerFunctions::default()
+                }
+            }
+        };
+        let (cas, action_cache) = (&opts.cas_address, &opts.action_cache_address);
+        let other_action_cache = async {
+            if action_cache == cas {
+                None
+            } else {
+                Some(cache(action_cache).await)
+            }
+        };
+        let (cas, action_cache) = futures::future::join(cache(cas), other_action_cache).await;
+        Servers {
+            action_cache: action_cache.unwrap_or_else(|| cas.clone()),
+            cas,
+            execution: ServerFunctions::of_execution(engine_address, engine),
+        }
     }
 }
 
@@ -1032,6 +1112,7 @@ impl REClient {
             .into_parts()
             .0;
         async move {
+            let re_request = re_request?;
             retry(|| async {
                 let res = self
                     .action_cache_client()
@@ -1066,7 +1147,9 @@ impl REClient {
             .into_parts()
             .0;
         async move {
-            let action_result = action_result?;
+            let re_request = self
+                .names
+                .update_action_result(&action_digest, action_result?)?;
             retry(|| async {
                 let res = self
                     .action_cache_client()
@@ -1074,10 +1157,7 @@ impl REClient {
                     .update_action_result(tonic::Request::from_parts(
                         headers.clone(),
                         Default::default(),
-                        UpdateActionResultRequest {
-                            action_result: Some(action_result.clone()),
-                            ..self.names.update_action_result(&action_digest)
-                        },
+                        re_request.clone(),
                     ))
                     .await?;
 
@@ -1114,7 +1194,7 @@ impl REClient {
             skip_cache_lookup: execute_request.skip_cache_lookup,
             execution_policy: Some(ExecutionPolicy { priority }),
             results_cache_policy: Some(ResultsCachePolicy { priority: 0 }),
-            ..self.names.execute(&execute_request.action_digest)
+            ..self.names.execute(&execute_request.action_digest)?
         };
 
         let owned_metadata = metadata.clone();
@@ -1306,6 +1386,17 @@ impl REClient {
         let mut remote_results: HashMap<TDigest, DigestRemoteState> = HashMap::new();
         let mut digests_to_check: Vec<TDigest> = Vec::new();
 
+        // A call that is only about blobs that the CAS cannot hold fails, which tells the
+        // caller why. A call may also be about the blobs of unrelated actions: see below.
+        if !request
+            .digests
+            .iter()
+            .any(|digest| self.names.cas_may_hold(digest))
+        {
+            self.names
+                .by_digest_function(&request.digests, |digest| *digest)?;
+        }
+
         let batch_size = self.runtime_opts.find_missing_blobs_batch_size;
         let mut digest_iter = request.digests.iter();
         while digest_iter.len() > 0 {
@@ -1331,10 +1422,14 @@ impl REClient {
                 // Build the set of missing digests first, so we don't
                 // prematurely cache them as ExistsOnRemote.
                 let mut missing: HashSet<TDigest> = HashSet::new();
+                // A CAS that does not have the function of a digest does not hold its blob. It
+                // is not asked: its refusal would be the answer for every digest of the call.
+                let (held, not_held): (Vec<&TDigest>, Vec<&TDigest>) = digests_to_check
+                    .iter()
+                    .partition(|digest| self.names.cas_may_hold(digest));
+                missing.extend(not_held.into_iter().cloned());
                 // A request is about digests of one function.
-                let by_function = self
-                    .names
-                    .by_digest_function(&digests_to_check, |digest| *digest);
+                let by_function = self.names.by_digest_function(held, |digest| *digest)?;
                 for (digest_function, digests) in by_function {
                     tracing::debug!(num_digests = digests.len(), "FindMissingBlobs");
                     let blob_digests: Vec<_> = digests.into_iter().map(tdigest_to).collect();
@@ -1677,7 +1772,7 @@ where
     Cas: Future<Output = anyhow::Result<BatchReadBlobsResponse>>,
 {
     let bystream_fut = |digest: TDigest| async move {
-        let resource_name = names.read_resource(bystream_compressor, &digest);
+        let resource_name = names.read_resource(bystream_compressor, &digest)?;
 
         bystream_fut(ReadRequest {
             resource_name: resource_name.clone(),
@@ -1735,7 +1830,7 @@ where
         .chain(inlined_digests.iter())
         .filter(|d| d.size_in_bytes > 0);
     // A request is about digests of one function.
-    for (digest_function, digests) in names.by_digest_function(digests, |digest| *digest) {
+    for (digest_function, digests) in names.by_digest_function(digests, |digest| *digest)? {
         let mut curr_size = 0;
         let mut curr_digests = vec![];
         for digest in digests.into_iter().map(tdigest_to) {
@@ -1996,12 +2091,16 @@ where
         let hash = blob.digest.hash.clone();
         let size = blob.digest.size_in_bytes;
 
+        // An empty blob is not uploaded, whichever function its digest is of.
+        if size == 0 {
+            continue;
+        }
         if size < max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::Blob(blob));
             continue;
         }
 
-        let resource_name = names.write_resource(bystream_compressor, &blob.digest);
+        let resource_name = names.write_resource(bystream_compressor, &blob.digest)?;
         let data = prost::bytes::Bytes::from(blob.blob);
         let fut = async move {
             retry(|| async {
@@ -2023,11 +2122,14 @@ where
         let hash = file.digest.hash.clone();
         let size = file.digest.size_in_bytes;
         let name = file.name.clone();
+        if size == 0 {
+            continue;
+        }
         if size < max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::File(file));
             continue;
         }
-        let resource_name = names.write_resource(bystream_compressor, &file.digest);
+        let resource_name = names.write_resource(bystream_compressor, &file.digest)?;
 
         let fut = async move {
             retry(|| async {
@@ -2047,7 +2149,7 @@ where
     // should be uploaded in batches.
     // A request is about digests of one function.
     let batches = names
-        .by_digest_function(batched_blob_updates, BatchUploadRequest::digest)
+        .by_digest_function(batched_blob_updates, BatchUploadRequest::digest)?
         .into_iter()
         .flat_map(|(digest_function, blobs)| {
             let mut batches = BatchUploadReqAggregator::new(max_total_batch_size);

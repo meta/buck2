@@ -8,13 +8,11 @@
  * above-listed licenses.
  */
 
-package com.facebook.kosabi.gradle;
+package com.facebook.kosabi.gradle
 
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-
-import org.gradle.api.Project;
-import org.gradle.testfixtures.ProjectBuilder;
-import org.junit.jupiter.api.Test;
+import org.gradle.testfixtures.ProjectBuilder
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Test
 
 /**
  * Gradle instantiates attribute rules through its injecting instantiator, which rejects a
@@ -22,14 +20,14 @@ import org.junit.jupiter.api.Test;
  */
 class KosabiRulesTest {
   @Test
-  void compatibilityRuleInstantiates() {
-    Project p = ProjectBuilder.builder().build();
-    assertNotNull(p.getObjects().newInstance(KosabiCompatibilityRule.class));
+  fun compatibilityRuleInstantiates() {
+    val p = ProjectBuilder.builder().build()
+    assertNotNull(p.objects.newInstance(KosabiCompatibilityRule::class.java))
   }
 
   @Test
-  void disambiguationRuleInstantiates() {
-    Project p = ProjectBuilder.builder().build();
-    assertNotNull(p.getObjects().newInstance(KosabiDisambiguationRule.class));
+  fun disambiguationRuleInstantiates() {
+    val p = ProjectBuilder.builder().build()
+    assertNotNull(p.objects.newInstance(KosabiDisambiguationRule::class.java))
   }
 }

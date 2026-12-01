@@ -1,0 +1,160 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+package com.facebook.kosabi.gradle
+
+import java.nio.file.Files
+import java.util.TreeSet
+import java.util.regex.Pattern
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.IgnoreEmptyDirectories
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+
+/**
+ * Writes this module's public top-level typealiases as Kosabi stub sources (parse-free text scan).
+ *
+ * A flat Kosabi ABI sees no sibling outputs, so stubsgen turns a sibling's typealias (http4k's
+ * `HttpHandler = (Request) -> Response`) into a class stub and the ABI names a class that does not
+ * exist. Consumers add these files to both Kosabi passes: stubsgen then sees a declared alias, and
+ * abi-gen drops the files from its output because they carry the stub marker.
+ */
+@CacheableTask
+abstract class KosabiAliasesTask : DefaultTask() {
+  companion object {
+    /** The marker abi-gen recognises as the first line of a stub source (StubUtils.STUB_MARKUP). */
+    internal const val STUB_MARKUP = "// A stub @g" + "enerated by Kosabi"
+
+    /** The module's top-level classes, `package\tName` per line, for consumers' star imports. */
+    internal const val CLASSIFIERS = "classifiers.txt"
+
+    /** The module's Kotlin and Java source paths, one per line, for consumers' stand-in sources. */
+    internal const val SOURCES = "sources.txt"
+
+    private val PACKAGE = Pattern.compile("^package\\s+([\\w.`]+)", Pattern.MULTILINE)
+    private val IMPORT = Pattern.compile("^import\\s+[^\\n]+$", Pattern.MULTILINE)
+    private val ALIAS_START =
+        Pattern.compile(
+            "^((?:@[\\w.]+(?:\\([^)]*\\))?\\s+|public\\s+|actual\\s+)*)typealias\\s+(\\w+)",
+        )
+
+    /** Public top-level typealias declarations, each joined into one line. */
+    internal fun aliases(text: String): List<String> {
+      val result = ArrayList<String>()
+      val lines = text.split("\n", limit = Int.MAX_VALUE)
+      var i = 0
+      while (i < lines.size) {
+        val line = lines[i]
+        if (!ALIAS_START.matcher(line).find()) {
+          // top level only: no leading indent
+          i++
+          continue
+        }
+        val decl = StringBuilder(stripComment(line))
+        var depth = depth(decl)
+        while ((depth > 0 || endsOpen(decl)) && i + 1 < lines.size) {
+          i++
+          decl.append(' ').append(stripComment(lines[i]).trim())
+          depth = depth(decl)
+        }
+        result.add(decl.toString().trim())
+        i++
+      }
+      return result
+    }
+
+    private fun stripComment(s: String): String {
+      val c = s.indexOf("//")
+      return if (c >= 0) s.substring(0, c) else s
+    }
+
+    private fun endsOpen(s: CharSequence): Boolean {
+      val t = s.toString().trim()
+      return t.endsWith("=") ||
+          t.endsWith("->") ||
+          t.endsWith(",") ||
+          t.endsWith("<") ||
+          t.endsWith("(")
+    }
+
+    private fun depth(s: CharSequence): Int {
+      var d = 0
+      for (i in 0 until s.length) {
+        val c = s[i]
+        if (c == '(' || c == '<' || c == '[') d++
+        else if (c == ')' || c == ']') d-- else if (c == '>' && (i == 0 || s[i - 1] != '-')) d--
+      }
+      return d
+    }
+  }
+
+  @get:InputFiles
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val sources: ConfigurableFileCollection
+
+  /** The module's Java sources: their public top-level types go into [CLASSIFIERS]. */
+  @get:InputFiles
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val javaSources: ConfigurableFileCollection
+
+  @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+  @TaskAction
+  fun run() {
+    val out = outputDir.get().asFile.toPath()
+    KosabiWorkAction.deleteRecursively(out)
+    Files.createDirectories(out)
+    var n = 0
+    val files = ArrayList(sources.files)
+    files.sort()
+    val classifiers = TreeSet<String>()
+    for (f in javaSources.files) {
+      classifiers.addAll(StarImports.javaClassifiers(Files.readString(f.toPath())))
+    }
+    for (f in files) {
+      val text = Files.readString(f.toPath())
+      classifiers.addAll(StarImports.kotlinClassifiers(text))
+      val aliases = aliases(text)
+      if (aliases.isEmpty()) continue
+      val pkg = PACKAGE.matcher(text)
+      val sb = StringBuilder(STUB_MARKUP).append('\n')
+      if (pkg.find()) sb.append("package ").append(pkg.group(1)).append("\n\n")
+      val imp = IMPORT.matcher(text)
+      while (imp.find()) sb.append(imp.group()).append('\n')
+      sb.append('\n')
+      for (a in aliases) sb.append(a).append('\n')
+      Files.writeString(
+          out.resolve(String.format(java.util.Locale.ROOT, "A%04d_%s", n++, f.name)),
+          sb.toString(),
+      )
+    }
+    Files.writeString(
+        out.resolve(CLASSIFIERS),
+        classifiers.joinToString("\n") + (if (classifiers.isEmpty()) "" else "\n"),
+    )
+    val paths = ArrayList<String>()
+    for (f in files) paths.add(f.absolutePath)
+    val java = ArrayList(javaSources.files)
+    java.sort()
+    for (f in java) paths.add(f.absolutePath)
+    Files.writeString(
+        out.resolve(SOURCES),
+        paths.joinToString("\n") + (if (paths.isEmpty()) "" else "\n"),
+    )
+  }
+}

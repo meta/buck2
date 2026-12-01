@@ -1,0 +1,168 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+package com.facebook.kosabi.gradle
+
+import javax.inject.Inject
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.CacheableTask
+import org.gradle.api.tasks.Classpath
+import org.gradle.api.tasks.IgnoreEmptyDirectories
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.SkipWhenEmpty
+import org.gradle.api.tasks.TaskAction
+import org.gradle.workers.WorkQueue
+import org.gradle.workers.WorkerExecutor
+
+/** Kosabi phase C: stubsgen (kotlinc #1) then k2-jvm-abi-gen (kotlinc #2) to an ABI jar. */
+@CacheableTask
+abstract class KosabiAbiTask : DefaultTask() {
+  @get:InputFiles
+  @get:SkipWhenEmpty
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val sources: ConfigurableFileCollection
+
+  /** Java sources of a mixed module: visible to both kotlinc runs, then compiled by javac. */
+  @get:InputFiles
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val javaSources: ConfigurableFileCollection
+
+  /** The ABI-shaping options of the module's compileJava. */
+  @get:Input abstract val javacArgs: ListProperty<String>
+
+  /** External jars (plus opted-in sibling Kosabi ABIs): never sibling-module classes. */
+  @get:Classpath abstract val classpath: ConfigurableFileCollection
+
+  @get:Classpath abstract val compilerClasspath: ConfigurableFileCollection
+
+  @get:InputFiles
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val depAliases: ConfigurableFileCollection
+
+  /** flatsi: the selected sibling sources that stand in for their ABIs (one path per line). */
+  @get:InputFile
+  @get:Optional
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val standInList: RegularFileProperty
+
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.ABSOLUTE)
+  abstract val standInFiles: ConfigurableFileCollection
+
+  @get:InputFile
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val stubsgenPlugin: RegularFileProperty
+
+  @get:InputFile
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val abiGenPlugin: RegularFileProperty
+
+  @get:Input abstract val compilerArgs: ListProperty<String>
+
+  @get:Input abstract val mode: Property<String>
+
+  /** Every sibling the module compiles against is on [classpath] as its ABI. */
+  @get:Input abstract val completeClasspath: Property<Boolean>
+
+  /**
+   * Java ABI of a mixed module: "javac" (full classes) or "stripped" (javac on body-stripped
+   * copies).
+   */
+  @get:Input abstract val javaAbi: Property<String>
+
+  /** Flat mode: the siblings' sources stand in for their ABIs (Kosabi standInSources). */
+  @get:Input abstract val standIns: Property<Boolean>
+
+  /**
+   * Wave 1: a tolerant draft ABI (Kosabi draft=true; a failing javac leaves the Java classes out).
+   */
+  @get:Input abstract val draft: Property<Boolean>
+
+  /** A draft that fails publishes this (the module's previous level) instead. */
+  @get:InputFile
+  @get:Optional
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val fallbackJar: RegularFileProperty
+
+  /** "process" (default): reused worker JVMs. "classloader": inside the Gradle daemon. */
+  @get:Internal abstract val isolation: Property<String>
+
+  @get:OutputFile abstract val abiJar: RegularFileProperty
+
+  /**
+   * The ABI unpacked: consumers compile against a directory, which no compile shares a jar lock on.
+   */
+  @get:OutputDirectory abstract val abiDir: DirectoryProperty
+
+  @get:Internal abstract val workDir: DirectoryProperty
+
+  @Inject protected abstract fun getWorkerExecutor(): WorkerExecutor
+
+  @TaskAction
+  fun run() {
+    // "daemon" (default): run in the Gradle daemon with a JVM-wide cached compiler classloader.
+    // "process": the same, inside reused Gradle worker processes.
+    val queue: WorkQueue =
+        if (isolation.get() == "process") processQueue() else getWorkerExecutor().noIsolation()
+    queue.submit(KosabiWorkAction::class.java) { p ->
+      p.sources.from(sources)
+      p.javaSources.from(javaSources)
+      p.javacArgs.set(javacArgs)
+      p.javaAbi.set(javaAbi)
+      p.standIns.set(standIns)
+      p.draft.set(draft)
+      if (fallbackJar.isPresent) p.fallbackJar.set(fallbackJar)
+      p.classpath.from(classpath)
+      p.stubsgenPlugin.set(stubsgenPlugin)
+      p.abiGenPlugin.set(abiGenPlugin)
+      p.compilerArgs.set(compilerArgs)
+      p.mode.set(mode)
+      p.completeClasspath.set(completeClasspath)
+      p.compilerClasspath.from(compilerClasspath)
+      p.depAliases.from(depAliases)
+      if (standInList.isPresent) p.standInList.set(standInList)
+      p.abiJar.set(abiJar)
+      p.abiDir.set(abiDir)
+      p.workDir.set(workDir)
+    }
+  }
+
+  private fun processQueue(): WorkQueue {
+    return getWorkerExecutor()
+        // Worker processes are reused across tasks; each kotlinc run loads the plugin jars in a
+        // fresh classloader, so in-daemon runs exhaust class space at high parallelism.
+        .processIsolation { s ->
+          s.forkOptions { f ->
+            f.maxHeapSize = "3g"
+            f.jvmArgs(
+                "-XX:CompressedClassSpaceSize=1g",
+                "-XX:+UseParallelGC",
+                "-Dkotlin.environment.keepalive=true",
+            )
+          }
+        }
+  }
+}

@@ -1,0 +1,673 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+package com.facebook.kosabi.gradle
+
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.PrintStream
+import java.io.UncheckedIOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.Collections
+import java.util.Comparator
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
+import java.util.regex.Pattern
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
+import javax.tools.ToolProvider
+import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.provider.Property
+import org.gradle.workers.WorkAction
+import org.gradle.workers.WorkParameters
+
+/** Runs the two Kosabi kotlinc invocations in-process, in an isolated compiler classloader. */
+abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
+  interface Params : WorkParameters {
+    val sources: ConfigurableFileCollection
+
+    val javaSources: ConfigurableFileCollection
+
+    val javacArgs: ListProperty<String>
+
+    val javaAbi: Property<String>
+
+    val standIns: Property<Boolean>
+
+    val draft: Property<Boolean>
+
+    val fallbackJar: RegularFileProperty
+
+    val standInList: RegularFileProperty
+
+    val classpath: ConfigurableFileCollection
+
+    val stubsgenPlugin: RegularFileProperty
+
+    val abiGenPlugin: RegularFileProperty
+
+    val compilerArgs: ListProperty<String>
+
+    val mode: Property<String>
+
+    val completeClasspath: Property<Boolean>
+
+    val compilerClasspath: ConfigurableFileCollection
+
+    /** Sibling typealias summaries (KosabiAliasesTask outputs); flat mode only. */
+    val depAliases: ConfigurableFileCollection
+
+    val abiJar: RegularFileProperty
+
+    val abiDir: DirectoryProperty
+
+    val workDir: DirectoryProperty
+  }
+
+  companion object {
+    private const val STUBSGEN = "plugin:com.facebook.kotlin.compilerplugins.kosabi.stubsgen_k2"
+    private const val ABI_GEN = "plugin:com.facebook.k2.jvm.abi.gen"
+    private const val FIXED_TIME = 315532800000L // 1980-01-01, reproducible jars
+
+    /** Writes a reproducible jar: sorted entries, fixed timestamps, no manifest. */
+    private fun isEmpty(dir: Path): Boolean {
+      try {
+        Files.list(dir).use { s ->
+          return s.findAny().isEmpty
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    private fun unjar(jar: Path, to: Path) {
+      try {
+        ZipInputStream(Files.newInputStream(jar)).use { input ->
+          Files.createDirectories(to)
+          while (true) {
+            val e = input.nextEntry ?: break
+            val dst = to.resolve(e.name).normalize()
+            if (!dst.startsWith(to)) throw IOException("entry outside the target: " + e.name)
+            if (e.isDirectory) {
+              Files.createDirectories(dst)
+            } else {
+              Files.createDirectories(dst.parent)
+              Files.copy(input, dst, StandardCopyOption.REPLACE_EXISTING)
+            }
+          }
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    private fun sync(from: Path, to: Path) {
+      try {
+        if (Files.exists(to)) {
+          Files.walk(to).use { s ->
+            for (f in s.sorted(Comparator.reverseOrder()).toList()) Files.delete(f)
+          }
+        }
+        Files.walk(from).use { s ->
+          for (f in s.toList()) {
+            val dst = to.resolve(from.relativize(f).toString())
+            if (Files.isDirectory(f)) Files.createDirectories(dst) else Files.copy(f, dst)
+          }
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    /** Copies a jar without the classes (and their nested classes) named in [drop]. */
+    private fun filterJar(input: Path, out: Path, drop: Set<String>) {
+      try {
+        ZipFile(input.toFile()).use { z ->
+          ZipOutputStream(Files.newOutputStream(out)).use { o ->
+            for (e in Collections.list(z.entries())) {
+              val n = e.name
+              if (n.endsWith(".class")) {
+                val c = n.substring(0, n.length - 6)
+                val d = c.indexOf('$', c.lastIndexOf('/') + 1)
+                if (drop.contains(c) || (d >= 0 && drop.contains(c.substring(0, d)))) continue
+              }
+              o.putNextEntry(ZipEntry(n))
+              z.getInputStream(e).transferTo(o)
+              o.closeEntry()
+            }
+          }
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    /** Replaces [to] with [from] by renaming (both live under the module's build dir). */
+    private fun move(from: Path, to: Path) {
+      try {
+        if (Files.exists(to)) {
+          Files.walk(to).use { s ->
+            for (f in s.sorted(Comparator.reverseOrder()).toList()) Files.delete(f)
+          }
+        }
+        Files.createDirectories(to.parent)
+        Files.move(from, to, StandardCopyOption.ATOMIC_MOVE)
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    private fun jar(dir: Path, out: Path) {
+      try {
+        Files.createDirectories(out.parent)
+        val files =
+            Files.walk(dir).use { s ->
+              s.filter { f -> Files.isRegularFile(f) }
+                  .sorted(Comparator.comparing { f: Path -> dir.relativize(f).toString() })
+                  .toList()
+            }
+        // Stored, not deflated: faster to write here and to read for every dependent compile.
+        BufferedOutputStream(Files.newOutputStream(out), 1 shl 16).use { os ->
+          JarOutputStream(os).use { jos ->
+            for (f in files) {
+              val bytes = Files.readAllBytes(f)
+              val crc = CRC32()
+              crc.update(bytes)
+              val e = JarEntry(dir.relativize(f).toString().replace(File.separatorChar, '/'))
+              e.time = FIXED_TIME
+              e.method = ZipEntry.STORED
+              e.size = bytes.size.toLong()
+              e.compressedSize = bytes.size.toLong()
+              e.crc = crc.value
+              jos.putNextEntry(e)
+              jos.write(bytes)
+              jos.closeEntry()
+            }
+          }
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    private fun mkdirs(vararg dirs: Path) {
+      try {
+        for (d in dirs) Files.createDirectories(d)
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    private fun deleteIfExists(f: Path) {
+      try {
+        Files.deleteIfExists(f)
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    private fun write(f: Path, s: String) {
+      try {
+        Files.writeString(f, s)
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+
+    internal fun deleteRecursively(dir: Path) {
+      if (!Files.exists(dir)) return
+      try {
+        Files.walk(dir).use { s ->
+          for (f in s.sorted(Comparator.reverseOrder()).toList()) Files.delete(f)
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
+      }
+    }
+  }
+
+  override fun execute() {
+    val p = parameters
+    try {
+      run()
+    } catch (e: RuntimeException) {
+      // A draft that still fails falls back to the module's previous level, so the next level and
+      // the real ABI can go on; the real ABI is checked by CompareABI and byte identity anyway.
+      if (!p.draft.getOrElse(false) || !p.fallbackJar.isPresent) throw e
+      val fallback = p.fallbackJar.get().asFile.toPath()
+      val jarOut = p.abiJar.get().asFile.toPath()
+      val dirOut = p.abiDir.get().asFile.toPath()
+      try {
+        Files.createDirectories(jarOut.parent)
+        Files.copy(fallback, jarOut, StandardCopyOption.REPLACE_EXISTING)
+        deleteRecursively(dirOut)
+        Files.createDirectories(dirOut)
+        ZipFile(fallback.toFile()).use { z ->
+          for (en in Collections.list(z.entries())) {
+            if (en.isDirectory) continue
+            val t = dirOut.resolve(en.name)
+            Files.createDirectories(t.parent)
+            z.getInputStream(en).use { input ->
+              Files.copy(input, t)
+            }
+          }
+        }
+        write(
+            p.workDir.get().asFile.toPath().resolve("fallback.txt"),
+            e.message.toString(),
+        )
+      } catch (io: IOException) {
+        throw UncheckedIOException(io)
+      }
+    }
+  }
+
+  private fun run() {
+    val p = parameters
+    val work = p.workDir.get().asFile.toPath()
+    val steps = StringBuilder("start " + System.currentTimeMillis() + "\n")
+    var last = System.nanoTime()
+    val lap = { label: String ->
+      val now = System.nanoTime()
+      steps.append(label).append(' ').append((now - last) / 1_000_000).append('\n')
+      last = now
+    }
+    val abiJarPath = p.abiJar.get().asFile.toPath()
+    val state = work.resolveSibling(work.fileName.toString() + ".key")
+    val reused = work.resolveSibling(work.fileName.toString() + ".reused")
+    val key = ReuseKey.src(p, KosabiWorkAction::class.java)
+    val cpFiles = ArrayList(p.classpath.files)
+    val decision =
+        if ("false" == System.getenv("KOSABI_REUSE")) {
+          AbiReuse.Decision(false, "disabled")
+        } else {
+          AbiReuse.decide(state, abiJarPath, key, cpFiles, p)
+        }
+    lap("key")
+    if (decision.reuse) {
+      // Nothing the ABI reads changed: the last ABI jar stands, and dependents stay up to date.
+      AbiReuse.record(state, key, cpFiles)
+      write(reused, decision.why)
+      val abiDir = p.abiDir.get().asFile.toPath()
+      if (!Files.isDirectory(abiDir) || isEmpty(abiDir)) unjar(abiJarPath, abiDir)
+      return
+    }
+    deleteIfExists(state)
+    write(reused.resolveSibling(work.fileName.toString() + ".rebuilt"), decision.why)
+    deleteIfExists(reused)
+    deleteRecursively(work)
+    val stubs = work.resolve("stubs")
+    val stubClasses = work.resolve("stub-classes")
+    val abi = work.resolve("abi")
+    val stubsJar = work.resolve("stubs.jar")
+    mkdirs(stubs, stubClasses, abi, work.resolve("tmp"))
+
+    // Flat: sibling classes reached through star imports get explicit imports (StarImports); the
+    // rewritten copies stand in for the sources in both Kosabi passes.
+    val sources: MutableList<String> =
+        if (p.completeClasspath.get()) {
+          ArrayList(p.sources.files.map { f -> f.absolutePath })
+        } else {
+          StarImports.rewrite(
+              p.sources.files,
+              p.depAliases.files,
+              p.classpath.files,
+              work.resolve("star-imports"),
+          )
+        }
+    lap("starimports")
+    sources.addAll(
+        DepAliases.write(p.sources.files, p.depAliases.files, work.resolve("aliases")),
+    )
+    val classpath = KosabiPlugin.path(p.classpath.files)
+    // Stand-in mode (flat only): every sibling's sources stand in for its ABI; no stubs.
+    var standIns = p.standIns.get() && !p.completeClasspath.get()
+    // flatsi: stubs as in flat mode, plus a selected list of sibling sources as stand-ins.
+    val selected = p.standInList.isPresent && !p.completeClasspath.get()
+    val standInJava = ArrayList<String>()
+    val standInKotlin = ArrayList<String>()
+    val standInList = work.resolve("stand-ins.txt")
+    val standInClasses = work.resolve("stand-in-classes")
+    if (selected) {
+      val all = ArrayList<String>()
+      for (f in KosabiPlugin.lines(p.standInList.get().asFile)) all.add(f.absolutePath)
+      write(standInList, all.joinToString("\n") + "\n")
+      for (f in all) (if (f.endsWith(".java")) standInJava else standInKotlin).add(f)
+      standIns = true
+    } else if (standIns) {
+      val all = StandIns.collect(p.sources.files, p.javaSources.files, p.depAliases.files)
+      write(standInList, all.joinToString("\n") + "\n")
+      for (f in all) if (f.endsWith(".java")) standInJava.add(f)
+    }
+    val javaSources = ArrayList<String>()
+    for (f in p.javaSources.files) javaSources.add(f.absolutePath)
+    javaSources.sort()
+    lap("prepare")
+
+    if (p.mode.get() == "header") {
+      val headerArgs = common(p, classpath)
+      headerArgs.add("-Xheader-mode")
+      headerArgs.add(
+          "-Xheader-mode-type=" + System.getProperty("kosabi.headerModeType", "compilation"),
+      )
+      headerArgs.add("-d")
+      headerArgs.add(abi.toString())
+      headerArgs.addAll(sources)
+      compile("header", headerArgs, "\u0000never", work)
+      jar(abi, p.abiJar.get().asFile.toPath())
+      sync(abi, p.abiDir.get().asFile.toPath())
+      return
+    }
+
+    // With every sibling on the classpath as its ABI, nothing is missing for stubs to stand in
+    // for: abi-gen reports any type it cannot resolve.
+    val runStubsgen = !p.completeClasspath.get() && (!standIns || selected)
+    val stubArgs = common(p, classpath)
+    stubArgs.add("-Xplugin=" + p.stubsgenPlugin.get().asFile.absolutePath)
+    stubArgs.add("-P")
+    stubArgs.add("$STUBSGEN:stubsgen-dir=$stubs")
+    stubArgs.add("-P")
+    stubArgs.add("$STUBSGEN:stubs-class-dir=$stubClasses")
+    stubArgs.add("-d")
+    stubArgs.add(work.resolve("tmp").toString())
+    stubArgs.addAll(sources)
+    stubArgs.addAll(javaSources)
+    // Stubsgen sees the selected stand-ins as sources: it stubs only what neither declares.
+    stubArgs.addAll(standInKotlin)
+    stubArgs.addAll(standInJava)
+    if (runStubsgen) {
+      compile("stubsgen", stubArgs, "We're done with Stubgen", work)
+    }
+    lap("stubsgen")
+    jar(stubClasses, stubsJar)
+    lap("stubsjar")
+
+    val abiArgs = common(
+        p,
+        if (classpath.isEmpty()) stubsJar.toString() else classpath + File.pathSeparator + stubsJar,
+    )
+    abiArgs.add("-Xplugin=" + p.abiGenPlugin.get().asFile.absolutePath)
+    abiArgs.add("-P")
+    abiArgs.add("$ABI_GEN:outputDir=$abi")
+    val draft = p.draft.getOrElse(false)
+    if (draft && System.getProperty("kosabi.draftOption", "true").toBoolean()) {
+      abiArgs.add("-P")
+      abiArgs.add("$ABI_GEN:draft=true")
+    }
+    if (standIns) {
+      abiArgs.add("-P")
+      abiArgs.add("$ABI_GEN:standInSources=$standInList")
+      // the -jvm-default mode the stand-ins' own modules compile with (kosabi.standInJvmDefault)
+      val siMode = System.getProperty("kosabi.standInJvmDefault", "no-compatibility")
+      if (!siMode.isEmpty()) {
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:standInJvmDefault=$siMode")
+      }
+      // `<mode> <path prefix>` lines for stand-ins from modules in another mode
+      val siModes = System.getProperty("kosabi.standInJvmDefaultPaths", "")
+      if (!siModes.isEmpty()) {
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:standInJvmDefaultPaths=$siModes")
+      }
+      // Lazy stand-ins emit only the classes something resolves; when javac then misses a Kotlin
+      // stand-in class, the ABI is redone with every stand-in resolved (below).
+      if (System.getProperty("kosabi.lazyStandIns", "true").toBoolean()) {
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:lazyStandIns=true")
+      }
+      if (!javaSources.isEmpty()) {
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:standInClassesDir=$standInClasses")
+      }
+    }
+    abiArgs.add("-d")
+    abiArgs.add(abi.toString())
+    abiArgs.addAll(sources)
+    abiArgs.addAll(javaSources)
+    try {
+      Files.walk(stubs).use { s ->
+        s.filter { f -> f.toString().endsWith(".kt") }
+            .sorted()
+            .forEach { f ->
+              abiArgs.add(f.toString())
+            }
+      }
+    } catch (e: IOException) {
+      throw UncheckedIOException(e)
+    }
+    lap("abiargs")
+    compile("abigen", abiArgs, "We're done with ABI", work)
+    lap("abigen")
+    if (!javaSources.isEmpty()) {
+      var javaCp = classpath
+      if (standIns && Files.isDirectory(standInClasses)) {
+        val j = work.resolve("stand-in-classes.jar")
+        jar(standInClasses, j)
+        javaCp = if (javaCp.isEmpty()) j.toString() else javaCp + File.pathSeparator + j
+      }
+      var javacStubs: Path = stubsJar
+      if (selected && !standInJava.isEmpty()) {
+        // flatsi: the selected Java stand-ins go on the source path; stubs of the classes they or
+        // the Kotlin stand-ins declare would shadow them with a guessed shape.
+        val declared = HashSet(StandIns.javaTypes(standInJava))
+        if (Files.isDirectory(standInClasses)) {
+          try {
+            Files.walk(standInClasses).use { s ->
+              s.filter { f -> f.toString().endsWith(".class") }
+                  .forEach { f ->
+                    val r = standInClasses.relativize(f).toString().replace(File.separatorChar, '/')
+                    declared.add(r.substring(0, r.length - 6))
+                  }
+            }
+          } catch (e: IOException) {
+            throw UncheckedIOException(e)
+          }
+        }
+        javacStubs = work.resolve("stubs-for-javac.jar")
+        filterJar(stubsJar, javacStubs, declared)
+      }
+      try {
+        javac(p, abi, javaCp, javacStubs, javaSources, standInJava, work)
+      } catch (e: RuntimeException) {
+        if (draft) {
+          // A draft without the module's Java classes still serves most consumers; the ones that
+          // need them fail their wave-2 ABI and fall back to the chain.
+          steps.append("javac-draft-failed 1\n")
+          lap("javac")
+          jar(abi, p.abiJar.get().asFile.toPath())
+          move(abi, p.abiDir.get().asFile.toPath())
+          write(work.resolve("steps.txt"), steps.toString())
+          return
+        }
+        val lazy = abiArgs.indexOf("$ABI_GEN:lazyStandIns=true")
+        if (!selected || lazy < 0) throw e
+        abiArgs.removeAt(lazy)
+        abiArgs.removeAt(lazy - 1)
+        deleteRecursively(abi)
+        deleteRecursively(standInClasses)
+        steps.append("javac-retry-eager 1\n")
+        compile("abigen", abiArgs, "We're done with ABI", work)
+        javaCp = classpath
+        if (Files.isDirectory(standInClasses)) {
+          val j = work.resolve("stand-in-classes.jar")
+          jar(standInClasses, j)
+          javaCp = if (javaCp.isEmpty()) j.toString() else javaCp + File.pathSeparator + j
+          val declared = HashSet(StandIns.javaTypes(standInJava))
+          try {
+            Files.walk(standInClasses).use { st ->
+              st.filter { f -> f.toString().endsWith(".class") }
+                  .forEach { f ->
+                    val r = standInClasses.relativize(f).toString().replace(File.separatorChar, '/')
+                    declared.add(r.substring(0, r.length - 6))
+                  }
+            }
+          } catch (io: IOException) {
+            throw UncheckedIOException(io)
+          }
+          javacStubs = work.resolve("stubs-for-javac.jar")
+          filterJar(stubsJar, javacStubs, declared)
+        }
+        javac(p, abi, javaCp, javacStubs, javaSources, standInJava, work)
+      }
+    }
+    lap("javac")
+    jar(abi, p.abiJar.get().asFile.toPath())
+    lap("abijar")
+    // The directory consumers compile against: a rename of the fresh output, not a copy.
+    move(abi, p.abiDir.get().asFile.toPath())
+    lap("abidir")
+    steps.append("end ").append(System.currentTimeMillis()).append('\n')
+    AbiReuse.record(state, key, cpFiles)
+    lap("record")
+    write(work.resolve("steps.txt"), steps.toString())
+  }
+
+  /**
+   * Compiles the Java sources of a mixed module against its Kotlin ABI, as compileJava compiles
+   * them against the Kotlin classes. The full Java classes stand in for their ABI.
+   */
+  private fun javac(
+      p: Params,
+      abi: Path,
+      classpath: String,
+      stubsJar: Path,
+      javaSources: List<String>,
+      standInJava: List<String>,
+      work: Path,
+  ) {
+    val t0 = System.nanoTime()
+    var sources = javaSources
+    if (p.javaAbi.get() == "stripped") {
+      // javac on copies without code (JavaBodies): the same declarations, bridges and constants,
+      // and no body to attribute.
+      val stripped = ArrayList<String>()
+      var k = 0
+      var kept = 0
+      for (f in sources) {
+        try {
+          val strippedText = strip(Files.readString(Path.of(f)))
+          if (strippedText == null) {
+            stripped.add(f)
+            kept++
+            continue
+          }
+          val dest = work.resolve("java-stripped").resolve("J" + k++).resolve(Path.of(f).fileName)
+          Files.createDirectories(dest.parent)
+          Files.writeString(dest, strippedText)
+          stripped.add(dest.toString())
+        } catch (e: IOException) {
+          throw UncheckedIOException(e)
+        }
+      }
+      write(work.resolve("java-stripped.txt"), "stripped $k kept $kept")
+      sources = stripped
+    }
+    // Stand-ins: the siblings' Java sources, stripped, on the source path, so javac sees their
+    // declarations (and writes the bridges the module's classes need) without compiling them.
+    var sourcepath: String? = null
+    if (!standInJava.isEmpty()) {
+      val root = work.resolve("java-stand-ins")
+      val pkg = Pattern.compile("^\\s*package\\s+([\\w.]+)\\s*;", Pattern.MULTILINE)
+      for (f in standInJava) {
+        try {
+          val text = Files.readString(Path.of(f))
+          val m = pkg.matcher(text)
+          val dir = if (m.find()) root.resolve(m.group(1).replace('.', '/')) else root
+          Files.createDirectories(dir)
+          val strippedText = strip(text)
+          Files.writeString(dir.resolve(Path.of(f).fileName), strippedText ?: text)
+        } catch (e: IOException) {
+          throw UncheckedIOException(e)
+        }
+      }
+      sourcepath = root.toString()
+    }
+    val javac = ToolProvider.getSystemJavaCompiler()
+    if (javac == null) {
+      throw GradleException("kosabi: no system Java compiler for the Java sources")
+    }
+    val args = ArrayList(listOf("-proc:none", "-implicit:none", "-nowarn"))
+    if (sourcepath != null) {
+      args.add("-sourcepath")
+      args.add(sourcepath)
+    }
+    args.add("-d")
+    args.add(abi.toString())
+    args.add("-cp")
+    args.add(
+        abi.toString() +
+            (if (classpath.isEmpty()) "" else File.pathSeparator + classpath) +
+            File.pathSeparator +
+            stubsJar,
+    )
+    args.addAll(p.javacArgs.get())
+    args.addAll(sources)
+    val bytes = ByteArrayOutputStream()
+    val code = javac.run(null, bytes, bytes, *args.toTypedArray())
+    val log = bytes.toString(StandardCharsets.UTF_8)
+    write(work.resolve("javac.log"), args.joinToString("\n") + "\n---\n" + log)
+    write(work.resolve("javac.ms"), ((System.nanoTime() - t0) / 1_000_000).toString())
+    if (code != 0) {
+      val head = if (log.length > 6000) log.substring(0, 6000) + "\n..." else log
+      throw GradleException("kosabi javac failed (exit $code):\n$head")
+    }
+  }
+
+  private fun common(p: Params, classpath: String): MutableList<String> {
+    val args = ArrayList<String>()
+    args.add("-no-stdlib")
+    args.add("-no-reflect")
+    args.add("-Xsuppress-version-warnings")
+    args.addAll(p.compilerArgs.get())
+    if (!classpath.isEmpty()) {
+      args.add("-cp")
+      args.add(classpath)
+    }
+    return args
+  }
+
+  private fun compile(step: String, args: List<String>, doneMarker: String, work: Path) {
+    val t0 = System.nanoTime()
+    val cl = CompilerLoaders.get(ArrayList(parameters.compilerClasspath.files))
+    val bytes = ByteArrayOutputStream()
+    val code: Int
+    try {
+      PrintStream(bytes, true, StandardCharsets.UTF_8).use { err ->
+        val k2 = Class.forName("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", true, cl)
+        val compiler = k2.getDeclaredConstructor().newInstance()
+        val exec = k2.getMethod("exec", PrintStream::class.java, Array<String>::class.java)
+        val exit = exec.invoke(compiler, err, args.toTypedArray())
+        code = exit.javaClass.getMethod("getCode").invoke(exit) as Int
+      }
+    } catch (e: ReflectiveOperationException) {
+      throw GradleException("kosabi: cannot run kotlinc for $step", e)
+    }
+    val log = bytes.toString(StandardCharsets.UTF_8)
+    write(work.resolve("$step.log"), args.joinToString("\n") + "\n---\n" + log)
+    write(work.resolve("$step.ms"), ((System.nanoTime() - t0) / 1_000_000).toString())
+    val ok = code == 0 || (code == 2 && log.contains(doneMarker))
+    if (!ok) {
+      val head = if (log.length > 6000) log.substring(0, 6000) + "\n..." else log
+      throw GradleException("kosabi $step failed (exit $code):\n$head")
+    }
+  }
+}

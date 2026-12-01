@@ -22,6 +22,11 @@ plugin directory (`kosabi.pluginDir`):
 | `compareAbi.jar` | only for `kosabiCompareAbi`; the CompareABI tool is not open source yet |
 
 Build the Gradle plugins with Gradle 9 and JDK 17 or later: `gradle build` in this directory.
+The plugin is written in Kotlin, compiled with Kotlin 2.4.21 against `apiVersion` and
+`languageVersion` 2.3 (the Kotlin that Gradle 9.4.1 embeds); `kotlin-stdlib` is `compileOnly`
+and comes from Gradle's own classloader (see `gradle.properties`). `JavaBodies`, a main class of
+the plugin jar used by the benchmark kit's `make_headers.sh`, needs `kotlin-stdlib` on its
+classpath when run outside Gradle.
 
 ## Use
 

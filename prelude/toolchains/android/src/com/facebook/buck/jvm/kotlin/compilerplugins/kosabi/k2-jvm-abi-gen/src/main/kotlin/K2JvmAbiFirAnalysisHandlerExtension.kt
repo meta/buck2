@@ -781,8 +781,17 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
     )
 
-    // Generate .kotlin_module file
-    generateKotlinModuleFile(irInput.irModuleFragment, module.getModuleName(), configuration)
+    // Generate .kotlin_module file, in place of the one the compiler wrote
+    val compilerModuleFile =
+        outputFiles
+            .map { it.relativePath }
+            .singleOrNull { it.startsWith("META-INF/") && it.endsWith(".kotlin_module") }
+    generateKotlinModuleFile(
+        irInput.irModuleFragment,
+        module.getModuleName(),
+        compilerModuleFile,
+        configuration,
+    )
 
     return result
   }
@@ -794,6 +803,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   private fun generateKotlinModuleFile(
       moduleFragment: IrModuleFragment,
       moduleName: String,
+      compilerModuleFile: String?,
       configuration: CompilerConfiguration,
   ) {
     val outputDir = configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY] ?: return
@@ -865,12 +875,19 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     moduleProto.writeTo(out)
     out.flush()
 
-    // Write to META-INF/<moduleName>.kotlin_module
-    val metaInfDir = File(outputDir, "META-INF")
-    metaInfDir.mkdirs()
-    val moduleFile = File(metaInfDir, "$moduleName.kotlin_module")
+    // Write over the compiler's own .kotlin_module, so the ABI has one, named as the compiler names
+    // it; without one, name it the way the compiler does.
+    val moduleFile = File(outputDir, compilerModuleFile ?: kotlinModuleFileName(moduleName))
+    moduleFile.parentFile.mkdirs()
     moduleFile.writeBytes(baos.toByteArray())
   }
+
+  /**
+   * `META-INF/<module name>.kotlin_module`, with the characters that are not allowed in Windows
+   * file names (and `%`) replaced by `_`, as the compiler names it.
+   */
+  private fun kotlinModuleFileName(moduleName: String): String =
+      "META-INF/" + moduleName.replace(Regex("[<>:\"/\\\\|?*%\\x00-\\x1F]"), "_") + ".kotlin_module"
 
   // get all the source files from the source roots and allows the caller to process them
   fun List<KotlinSourceRoot>.forAllFiles(

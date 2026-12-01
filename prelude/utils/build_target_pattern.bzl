@@ -27,8 +27,8 @@ BuildTargetPattern = record(
     cell = field(str | None, None),
     path = field(str),
     name = field(str | None, None),
-    matches = field(typing.Callable),
-    as_string = field(typing.Callable),
+    matches = field(typing.Callable[[Label | TargetLabel], bool]),
+    as_string = field(typing.Callable[[], str]),
 )
 
 BuildTargetPatternParseResult = record(

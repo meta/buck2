@@ -594,6 +594,38 @@ public class InstrumentationTestRunnerTest {
   }
 
   @Test
+  public void reportsAnrTracesToTRA() throws Throwable {
+    Map<String, String> env = new HashMap<>();
+    Path tra = Files.createTempDirectory("ait-tra-");
+    Path tra_annot = Files.createTempDirectory("ait-tra-annot-");
+    env.put("TEST_RESULT_ARTIFACTS_DIR", tra.toString());
+    env.put("TEST_RESULT_ARTIFACT_ANNOTATIONS_DIR", tra_annot.toString());
+
+    Map<String, String> mockShellResponses = new HashMap<>();
+    mockShellResponses.put("test -d /data/anr/ && echo exists", "exists");
+    Map<Path, byte[]> files = new HashMap<>();
+    files.put(Paths.get("/data/anr/anr_2026-11-19-16-11-06-028"), "anr".getBytes());
+    InstrumentationTestRunner runner =
+        createInstrumentationTestRunnerWithDevice(
+            files, env, mockShellResponses, "--collect-tombstones");
+    runner.run();
+    Path anr_zip = tra.resolve("anr_traces.zip");
+    Path anr_annotation = tra_annot.resolve("anr_traces.zip.annotation");
+    Assert.assertTrue(Files.exists(anr_zip));
+    Assert.assertEquals(
+        "{\"type\": {\"generic_blob\": {}}, \"description\": \"Zip file with all ANR traces\"}",
+        Files.readString(anr_annotation));
+    Assert.assertFalse(Files.exists(tra.resolve("tombstones.zip")));
+
+    URI uri = URI.create("jar:" + anr_zip.toUri());
+    HashMap<String, String> zipenv = new HashMap<>();
+    zipenv.put("create", "false");
+    try (FileSystem zipfs = FileSystems.newFileSystem(uri, zipenv)) {
+      Assert.assertEquals("anr", Files.readString(zipfs.getPath("anr_2026-11-19-16-11-06-028")));
+    }
+  }
+
+  @Test
   public void collectPerfettoTraceToTRA() throws Throwable {
     Map<String, String> env = new HashMap<>();
     Path tra = Files.createTempDirectory("ait-tra-");

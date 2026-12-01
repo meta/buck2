@@ -21,11 +21,14 @@ import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Iterator;
 
-/** report layer to collect tombstones to TRA after tests finish */
+/** report layer to collect tombstones and ANR traces to TRA after tests finish */
 @Nullsafe(Nullsafe.Mode.LOCAL)
 public class TombstonesReportLayer extends ReportLayer {
 
   private static final String TOMBSTONE_REMOTE_PATH = "/data/tombstones/";
+
+  // ANR all-thread dumps land here, not in /data/tombstones.
+  private static final String ANR_TRACES_REMOTE_PATH = "/data/anr/";
 
   public static final String ARG = "--collect-tombstones";
 
@@ -43,31 +46,34 @@ public class TombstonesReportLayer extends ReportLayer {
   public void report() {
     if (this.collectAlways || this.runner.hasTestRunFailed()) {
       try {
-        this.collectTombstones();
+        this.collectDir(TOMBSTONE_REMOTE_PATH, "Zip file with all tombstones", "tombstones.zip");
       } catch (Exception e) {
         System.err.printf("Failed to collect tombstones with error: %s\n", e);
+      }
+      try {
+        this.collectDir(ANR_TRACES_REMOTE_PATH, "Zip file with all ANR traces", "anr_traces.zip");
+      } catch (Exception e) {
+        System.err.printf("Failed to collect ANR traces with error: %s\n", e);
       }
     }
   }
 
-  private void collectTombstones() throws Exception {
-    if (!this.runner.directoryExists(TOMBSTONE_REMOTE_PATH)) {
+  private void collectDir(String remotePath, String description, String zipName) throws Exception {
+    if (!this.runner.directoryExists(remotePath)) {
       return;
     }
-    // get the tombstones from the device
-    Path tmp = Files.createTempDirectory("ait-tombstones-");
+    Path tmp = Files.createTempDirectory("ait-device-dir-");
     if (!Files.exists(tmp)) {
       Files.createDirectory(tmp);
     }
-    this.runner.pullDir(TOMBSTONE_REMOTE_PATH, tmp.toString());
+    this.runner.pullDir(remotePath, tmp.toString());
 
     // check whether the dir is empty
     if (Files.list(tmp).count() == 0) {
       return;
     }
 
-    Path artifact_path =
-        this.runner.createTRA("generic_blob", "Zip file with all tombstones", "tombstones.zip");
+    Path artifact_path = this.runner.createTRA("generic_blob", description, zipName);
     if (null == artifact_path) {
       // we cannot report to TRA, because the dir is not known. So skip it.
       return;
@@ -78,9 +84,9 @@ public class TombstonesReportLayer extends ReportLayer {
     HashMap<String, String> env = new HashMap<>();
     env.put("create", "true");
     try (FileSystem zipfs = FileSystems.newFileSystem(uri, env)) {
-      Iterator<Path> tombstones = Files.walk(tmp).filter(Files::isRegularFile).iterator();
-      while (tombstones.hasNext()) {
-        Path path = tombstones.next();
+      Iterator<Path> files = Files.walk(tmp).filter(Files::isRegularFile).iterator();
+      while (files.hasNext()) {
+        Path path = files.next();
         Path target = zipfs.getPath(tmp.relativize(path).toString());
         if (null != target.getParent()) {
           Files.createDirectory(target.getParent());

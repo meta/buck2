@@ -1364,10 +1364,22 @@ async fn establish_connection_inner(
     let daemon_was_started_reason = {
         match BuckdProcessInfo::load_if_exists(&daemon_dir) {
             Ok(Some(buckd_info)) => {
-                match try_connect_existing(&buckd_info, &deadline, &lifecycle_lock).await {
-                    Ok(channel) => {
-                        let mut client = channel.upgrade().await?;
-
+                let connected = match try_connect_existing(&buckd_info, &deadline, &lifecycle_lock)
+                    .await
+                {
+                    Ok(channel) => match channel.upgrade().await {
+                        Ok(client) => Ok(client),
+                        // Another process may now accept connections on a dead daemon's port.
+                        Err(e) if pid_present_on_system(buckd_info.info.pid) == Some(false) => {
+                            tracing::debug!("Daemon status failed and its pid is gone: {:#}", e);
+                            Err(buck2_data::DaemonWasStartedReason::NoDaemonProcess)
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    Err(reason) => Err(reason),
+                };
+                match connected {
+                    Ok(mut client) => {
                         let reason = match constraints.satisfied(&client.constraints) {
                             Ok(()) => return Ok(client),
                             Err(reason) => reason,
@@ -1466,18 +1478,28 @@ async fn establish_connection_inner(
                         // cross-user kill primitive. Until that is designed carefully, we accept
                         // that these daemons cannot be removed from here.
                         if !paths.routing()?.is_shared() {
+                            let process_gone = matches!(
+                                reason,
+                                buck2_data::DaemonWasStartedReason::NoDaemonProcess
+                            );
                             events_ctx
                                 .eprintln(&format!(
-                                    "Could not connect to buck2 daemon ({}), killing daemon..",
-                                    explain_failed_to_connect_reason(reason)
+                                    "Could not connect to buck2 daemon ({}), {}",
+                                    explain_failed_to_connect_reason(reason),
+                                    if process_gone {
+                                        "starting new buck2 daemon.."
+                                    } else {
+                                        "killing daemon.."
+                                    }
                                 ))
                                 .await?;
                             // Half the remaining time. The other half is for waiting until the
                             // daemon releases its outputs (`start_new_buckd_and_connect`), so a
                             // daemon that dies late still lets the command start, and one that
                             // never dies leaves time to be named in the error there.
-                            if let Err(error) =
-                                hard_kill_until(&buckd_info.info, &deadline.half()?).await
+                            if !process_gone
+                                && let Err(error) =
+                                    hard_kill_until(&buckd_info.info, &deadline.half()?).await
                             {
                                 let error = BuckdConnectError::DaemonKillFailed { error };
                                 events_ctx.eprintln(&format!("{error}")).await?;

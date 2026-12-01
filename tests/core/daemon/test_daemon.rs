@@ -431,10 +431,17 @@ async fn test_dead_daemon_port_reused(buck: &Buck) -> anyhow::Result<()> {
     info["endpoint"] = json!(format!("tcp:{port}"));
     std::fs::write(daemon_dir.join("buckd.info"), serde_json::to_string(&info)?)?;
 
-    buck.targets(&["//:rule"])
-        .await
-        .expect_failure()
-        .assert_stderr_matches("Error obtaining daemon status");
+    let result = buck.targets(&["//:rule"]).await?;
+    assert!(
+        result.stderr.contains("buck2 daemon is not running"),
+        "{}",
+        result.stderr
+    );
+    assert!(
+        !result.stderr.contains("killing daemon"),
+        "{}",
+        result.stderr
+    );
     Ok(())
 }
 

@@ -14,8 +14,8 @@ use std::fmt::Debug;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellResolver;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
+use buck2_core::cells::name::CellName;
 use buck2_core::pattern::pattern::InferTargetNames;
 use buck2_interpreter::build_context::STARLARK_PATH_FROM_BUILD_CONTEXT;
 use buck2_interpreter::file_type::StarlarkFileType;
@@ -204,7 +204,7 @@ impl<'a> BuildContext<'a> {
         self.cell_info
     }
 
-    pub fn build_file_cell(&self) -> BuildFileCell {
+    pub fn cell_name(&self) -> CellName {
         self.cell_info.name()
     }
 

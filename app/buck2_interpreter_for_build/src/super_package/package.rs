@@ -309,19 +309,19 @@ pub(crate) fn register_package_function(globals: &mut GlobalsBuilder) {
         }
         let visibility = parse_visibility(
             visibility_provided.as_deref().unwrap_or(&[]),
-            build_context.cell_info().name().name(),
+            build_context.cell_info().name(),
             build_context.cell_info().cell_resolver(),
             build_context.cell_info().cell_alias_resolver(),
         )?;
         let within_view = parse_within_view(
             &within_view,
-            build_context.cell_info().name().name(),
+            build_context.cell_info().name(),
             build_context.cell_info().cell_resolver(),
             build_context.cell_info().cell_alias_resolver(),
         )?;
         let exemptions = parse_exempt_targets(
             &visibility_exempt_targets,
-            build_context.cell_info().name().name(),
+            build_context.cell_info().name(),
             build_context.cell_info().cell_resolver(),
             build_context.cell_info().cell_alias_resolver(),
         )?;

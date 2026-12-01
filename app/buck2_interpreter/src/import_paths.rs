@@ -18,8 +18,8 @@ use buck2_common::legacy_configs::key::BuckconfigKeyRef;
 use buck2_common::legacy_configs::view::LegacyBuckConfigView;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellAliasResolver;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
+use buck2_core::cells::name::CellName;
 use buck2_core::cells::paths::CellRelativePathBuf;
 use buck2_core::pattern::parse_package::maybe_parse_cell_path;
 use dice::DiceComputations;
@@ -74,7 +74,7 @@ impl ImplicitImportPaths {
 pub trait HasImportPaths<'d> {
     async fn import_paths_for_cell(
         &mut self,
-        cell_name: BuildFileCell,
+        cell_name: CellName,
     ) -> buck2_error::Result<&'d Arc<ImplicitImportPaths>>;
 }
 
@@ -82,7 +82,7 @@ pub trait HasImportPaths<'d> {
 impl<'d> HasImportPaths<'d> for DiceComputations<'d> {
     async fn import_paths_for_cell(
         &mut self,
-        cell_name: BuildFileCell,
+        cell_name: CellName,
     ) -> buck2_error::Result<&'d Arc<ImplicitImportPaths>> {
         #[derive(
             Debug,
@@ -97,7 +97,7 @@ impl<'d> HasImportPaths<'d> for DiceComputations<'d> {
         #[display("{}", cell_name)]
         #[pagable_typetag(dice::DiceKeyDyn)]
         struct ImportPathsKey {
-            cell_name: BuildFileCell,
+            cell_name: CellName,
         }
 
         #[async_trait]
@@ -109,9 +109,8 @@ impl<'d> HasImportPaths<'d> for DiceComputations<'d> {
                 ctx: &mut DiceComputations,
                 _cancellation: &CancellationContext,
             ) -> Self::Value {
-                let config = ctx.get_legacy_config_on_dice(self.cell_name.name()).await?;
-                let cell_alias_resolver =
-                    ctx.get_cell_alias_resolver(self.cell_name.name()).await?;
+                let config = ctx.get_legacy_config_on_dice(self.cell_name).await?;
+                let cell_alias_resolver = ctx.get_cell_alias_resolver(self.cell_name).await?;
 
                 Ok(Arc::new(ImplicitImportPaths::parse(
                     config.view(ctx),

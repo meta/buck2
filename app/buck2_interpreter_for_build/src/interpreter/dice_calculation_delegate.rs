@@ -20,7 +20,6 @@ use buck2_common::legacy_configs::dice::OpaqueLegacyBuckConfigOnDice;
 use buck2_common::package_listing::dice::DicePackageListingResolver;
 use buck2_common::package_listing::listing::PackageListing;
 use buck2_core::build_file_path::BuildFilePath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::name::CellName;
 use buck2_core::package::PackageLabel;
@@ -155,9 +154,9 @@ async fn calculator_for_dir<'c, 'd>(
             ) -> Self::Value {
                 let global_state = ctx.get_global_interpreter_state().await?;
 
-                let cell = BuildFileCell::new(self.0.cell());
+                let cell = self.0.cell();
 
-                let cell_alias_resolver = ctx.get_cell_alias_resolver(cell.name()).await?;
+                let cell_alias_resolver = ctx.get_cell_alias_resolver(cell).await?;
 
                 let implicit_import_paths = ctx.import_paths_for_cell(cell).await?;
 

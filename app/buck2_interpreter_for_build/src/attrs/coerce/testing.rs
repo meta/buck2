@@ -14,7 +14,6 @@ use buck2_common::package_listing::listing::testing::PackageListingExt;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellResolver;
 use buck2_core::cells::alias::NonEmptyCellAlias;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path_with_allowed_relative_dir::CellPathWithAllowedRelativeDir;
 use buck2_core::cells::cell_root_path::CellRootPathBuf;
 use buck2_core::cells::name::CellName;
@@ -120,7 +119,7 @@ pub fn to_value<'v>(env: &Module<'v>, globals: &Globals, content: &str) -> Value
     )
     .unwrap_or_else(|err| panic!("Failed parsing `{content}`. Error: `{err}`"));
     let cell_info = InterpreterCellInfo::new(
-        BuildFileCell::new(CellName::testing_new("root")),
+        CellName::testing_new("root"),
         cell_resolver(),
         cell_resolver().root_cell_cell_alias_resolver().dupe(),
     )

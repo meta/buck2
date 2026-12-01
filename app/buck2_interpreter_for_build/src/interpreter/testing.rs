@@ -19,7 +19,6 @@ use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::bzl::ImportPath;
 use buck2_core::cells::CellAliasResolver;
 use buck2_core::cells::CellResolver;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::cell_path_with_allowed_relative_dir::CellPathWithAllowedRelativeDir;
 use buck2_core::cells::cell_root_path::CellRootPathBuf;
@@ -199,12 +198,11 @@ impl Tester {
     }
 
     fn interpreter(&self) -> buck2_error::Result<Arc<InterpreterForDir>> {
-        let build_file_cell = BuildFileCell::new(self.cell_alias_resolver.resolve_self());
         let import_paths =
             ImplicitImportPaths::parse(&self.root_config, &self.cell_alias_resolver)?;
         let additional_globals = self.additional_globals.clone();
         let cell_info = InterpreterCellInfo::new(
-            build_file_cell,
+            self.cell_alias_resolver.resolve_self(),
             self.cell_resolver.dupe(),
             self.cell_alias_resolver.dupe(),
         )?;

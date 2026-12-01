@@ -64,7 +64,7 @@ fn get_label(eval: &Evaluator, target: &str) -> buck2_error::Result<ConfiguredTa
     let ctx = BuildContext::from_context(eval)?;
     match ParsedPattern::<TargetPatternExtra>::parse_precise(
         target,
-        ctx.build_file_cell().name(),
+        ctx.cell_name(),
         ctx.cell_resolver(),
         ctx.cell_info.cell_alias_resolver(),
     ) {
@@ -85,7 +85,7 @@ pub(crate) fn artifactory(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
         let ctx = BuildContext::from_context(eval)?;
         let package = PackageLabel::new(
-            ctx.build_file_cell().name(),
+            ctx.cell_name(),
             CellRelativePath::from_path(package).unwrap(),
         )?;
         let path = PackageRelativePath::new(path)?;

@@ -117,7 +117,7 @@ pub(crate) fn attr_coercion_context_for_bzl<'v>(
     let build_context = BuildContext::from_context(eval)?;
     Ok(BuildAttrCoercionContext::new_no_package(
         build_context.cell_info().cell_resolver().dupe(),
-        build_context.cell_info().name().name(),
+        build_context.cell_info().name(),
         build_context.cell_info().cell_alias_resolver().dupe(),
         build_context.infer_target_names,
     ))

@@ -18,6 +18,15 @@
 //!
 //! Implementations can use the derive macros `#[derive(Pagable)]` (which will derive both serialize and deserialize), `#[derive(PagableSerialize)]`,
 //! and `#[derive(PagableDeserialize)]` for automatic implementations.
+//!
+//! # Nightly Rust
+//!
+//! This crate builds on stable Rust, but page-in calls [`PagableInternArc`] on nightly only.
+//! On stable an `Arc` of a type that implements it pages in as a newly deserialized copy.
+//! Cargo builds detect the toolchain automatically; other build systems opt in by passing
+//! `--cfg rust_nightly`.
+
+#![cfg_attr(rust_nightly, feature(min_specialization))]
 
 pub use pagable_arc::PagableArc;
 pub use pagable_arc::PinnedPagableArc;
@@ -79,6 +88,7 @@ pub use traits::PagableDeserializeOwned;
 pub use traits::PagableDeserializer;
 pub use traits::PagableEagerDeserialize;
 pub use traits::PagableEagerSerialize;
+pub use traits::PagableInternArc;
 pub use traits::PagableSerialize;
 pub use traits::PagableSerializer;
 pub use traits::StorageContext;

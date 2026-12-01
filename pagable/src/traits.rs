@@ -233,6 +233,33 @@ pub trait PagableDeserialize<'de>: Sized {
     }
 }
 
+/// Implemented by a type that interns its values, so that page-in returns the
+/// interned value.
+///
+/// Prefer a handle type that implements [`ArcErase`](crate::arc_erase::ArcErase)
+/// and interns in `deserialize_inner`: that allocates only for a value not yet
+/// interned, while this is handed an `Arc` that is dropped again whenever the
+/// value is already interned. Implement this when there is no handle type to
+/// do that on: the type is held as a plain `Arc<Self>`, or as an
+/// `Arc<dyn Trait>` by code that cannot name it.
+pub trait PagableInternArc {
+    /// Called when page-in creates an `Arc<Self>`, so that the type can return a
+    /// different but equivalent `Arc<Self>`: the interned value instead of the
+    /// newly deserialized copy.
+    ///
+    /// `Self` is the type the `Arc` is created as. For an `Arc<dyn Trait>` that
+    /// is the concrete type when the trait is a `#[pagable_typetag]` trait, and
+    /// `dyn Trait` when the trait implements [`PagableBoxDeserialize`] itself.
+    fn pagable_intern_arc(arc: Arc<Self>) -> Arc<Self>;
+}
+
+#[cfg(rust_nightly)]
+impl<T: ?Sized> PagableInternArc for T {
+    default fn pagable_intern_arc(arc: Arc<Self>) -> Arc<Self> {
+        arc
+    }
+}
+
 /// Trait for types that can be deserialized from any lifetime.
 ///
 /// This is analogous to serde's `DeserializeOwned` trait. It is automatically
@@ -265,7 +292,10 @@ pub trait PagableBoxDeserialize<'de> {
     fn deserialize_arc_payload<D: PagableDeserializer<'de> + ?Sized>(
         deserializer: &mut D,
     ) -> crate::Result<Arc<Self>> {
-        Ok(Arc::from(Self::deserialize_box(deserializer)?))
+        let arc = Arc::from(Self::deserialize_box(deserializer)?);
+        #[cfg(rust_nightly)]
+        let arc = <Self as PagableInternArc>::pagable_intern_arc(arc);
+        Ok(arc)
     }
 }
 

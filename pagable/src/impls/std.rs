@@ -157,6 +157,15 @@ impl<'de, T: PagableDeserialize<'de>> PagableBoxDeserialize<'de> for T {
         let val = Self::pagable_deserialize(deserializer)?;
         Ok(Box::new(val))
     }
+
+    fn deserialize_arc_payload<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> crate::Result<std::sync::Arc<Self>> {
+        let arc = std::sync::Arc::new(Self::pagable_deserialize(deserializer)?);
+        #[cfg(rust_nightly)]
+        let arc = <Self as crate::traits::PagableInternArc>::pagable_intern_arc(arc);
+        Ok(arc)
+    }
 }
 
 impl<T: PagableSerialize> PagableSerialize for [T] {

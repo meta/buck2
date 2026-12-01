@@ -64,6 +64,33 @@ fn usage_error() -> ! {
     std::process::exit(2);
 }
 
+/// Whether a bare `retrace` opens the window instead of printing usage: someone is at a terminal,
+/// with a display to put the window on. Scripts and pipes still get the usage error.
+fn can_open_window() -> bool {
+    use std::io::IsTerminal;
+    let at_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    let has_display = if cfg!(target_os = "macos") {
+        // a window opened from an SSH session would appear on the remote screen, if anywhere
+        std::env::var_os("SSH_CONNECTION").is_none()
+    } else if cfg!(windows) {
+        true
+    } else {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    };
+    at_terminal && has_display
+}
+
+/// A bare `retrace` at a terminal: the window, offering the checkout's recent commands.
+fn open_empty_window() -> ! {
+    if let Err(e) =
+        retrace::gui::run_request(None, None, &parse::LoadOpts::default(), None, None, false)
+    {
+        eprintln!("retrace: {e:#}");
+        usage_error();
+    }
+    std::process::exit(0);
+}
+
 /// `retrace ingest …`: headless export, converter-style status lines
 /// on stdout.
 fn ingest_main(args: &[String]) -> ! {
@@ -249,6 +276,7 @@ fn main() {
     let path = match validate_args(&args, &retrace::help::known_flags()) {
         Some(p) => p.clone(),
         None if args.iter().any(|a| a == "--last") => String::new(),
+        None if args.is_empty() && can_open_window() => open_empty_window(),
         None => usage_error(),
     };
     // A positional that names a log (or a build id, or --last) gets
@@ -435,7 +463,7 @@ fn main() {
             None => retrace::gui::open::Request::Trace(path.into()),
         };
         if let Err(e) = retrace::gui::run_request(
-            request,
+            Some(request),
             run_sel,
             &opts,
             graph_path,

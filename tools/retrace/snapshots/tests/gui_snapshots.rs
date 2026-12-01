@@ -1942,3 +1942,194 @@ fn longest_actions_show_the_data_each_action_moved() {
     // logical input size and no RE transfer.
     h.get_by_label("4.8 MiB");
 }
+
+/// Runs frames until the window stops asking for more. While a worker thread is still reading
+/// for it, a screen asks again every frame, which `Harness::run` gives up on after a few.
+fn settle<State>(h: &mut egui_kittest::Harness<'_, State>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.try_run().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the window never stopped asking for another frame"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What the empty window's harness holds: the screen, the checkout it lists, and the last thing
+/// it asked to open.
+struct EmptyWindow {
+    screen: gui::open::EmptyScreen,
+    root: PathBuf,
+    req: Option<gui::open::Request>,
+}
+
+/// The empty window over the checkout at `root`, in a window of `size`.
+fn empty_window_harness(
+    root: PathBuf,
+    size: egui::Vec2,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let state = EmptyWindow {
+        screen: gui::open::EmptyScreen::default(),
+        root,
+        req: None,
+    };
+    let h = egui_kittest::Harness::builder()
+        .with_size(size)
+        .with_options(snapshot_options())
+        .build_ui_state(
+            |ui, w: &mut EmptyWindow| {
+                if let Some(req) = gui::open::empty_screen(&mut w.screen, None, &w.root, ui) {
+                    w.req = Some(req);
+                }
+            },
+            state,
+        );
+    gui::install_fonts(&h.ctx);
+    h
+}
+
+/// A list longer than the window scrolls inside it, so the box under the list stays on screen.
+#[test]
+fn the_empty_window_keeps_its_open_box_on_screen_under_a_long_list() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let checkout = std::env::temp_dir().join(format!(
+        "retrace-long-list-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    let logs = checkout.join("buck-out/v2/log");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
+    for n in 0..20 {
+        let name = format!(
+            "20261120-09{n:02}00_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b{n:02}_events.pb.zst"
+        );
+        std::fs::write(logs.join(name), b"").unwrap();
+    }
+
+    let height = 220.0;
+    let mut h = empty_window_harness(checkout.clone(), egui::vec2(900.0, height));
+    settle(&mut h);
+    let open = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .rect();
+    assert!(
+        open.bottom() <= height,
+        "the Open button ends at {} in a window {height} tall",
+        open.bottom()
+    );
+    std::fs::remove_dir_all(&checkout).unwrap();
+}
+
+/// A bare `retrace` at a terminal opens on this window. Each recent command shows the command
+/// line it ran. Clicking one opens that command's log, and a Command ID typed into the box opens
+/// that build. The list picks up logs written while it was on screen on Refresh, and after an
+/// Open.
+#[test]
+fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let checkout = std::env::temp_dir().join(format!(
+        "retrace-empty-window-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    let logs = checkout.join("buck-out/v2/log");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
+    let build = logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
+    let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
+    // Fixed sizes, and write times a fixed distance back from now, so the listing draws the same
+    // text on every run.
+    let now = std::time::SystemTime::now();
+    for (log, args, bytes, age) in [
+        (
+            &build,
+            ["buck2", "build", "fbcode//demo:lib", "--show-output"].as_slice(),
+            5 << 20,
+            Duration::from_secs(2 * 3600 + 30 * 60),
+        ),
+        (
+            &test,
+            ["buck2", "test", "fbcode//demo:lib-unittest"].as_slice(),
+            300 << 10,
+            Duration::from_secs(5 * 60 + 30),
+        ),
+    ] {
+        retrace::ingest::testlog::invocation_only_log(log, retrace::ingest::testlog::RUN_ID, args);
+        let file = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+        file.set_len(bytes).unwrap();
+        file.set_modified(now - age).unwrap();
+    }
+
+    let mut h = empty_window_harness(checkout.clone(), egui::vec2(900.0, 400.0));
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "drawing the window opens nothing");
+    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    h.get_by_label("build fbcode//demo:lib --show-output, 2 hr ago, 5.0 MiB");
+    snapshot(&mut h, "empty_window");
+
+    // Resting the pointer on a row pops nothing up. A pop-up here would name the log's file,
+    // which nothing else on screen does.
+    let on_a_row = h
+        .get_by_label_contains("fbcode//demo:lib-unittest")
+        .rect()
+        .center();
+    h.event(egui::Event::PointerMoved(on_a_row));
+    // a tooltip would come up a few frames after the pointer stops
+    h.run_steps(10);
+    assert!(
+        h.query_by_label_contains("_events.pb").is_none(),
+        "a row of the list should have no hover text"
+    );
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+
+    let later = |command: &str, uuid: &str| {
+        let name = format!("20261120-110000_{command}_{uuid}_events.pb.zst");
+        std::fs::write(logs.join(name), b"").unwrap();
+    };
+    later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains("audit, ").is_none(),
+        "the listing is not re-read every frame"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+        .click();
+    settle(&mut h);
+    // an empty file has no header to read, so it keeps the name its file gives it
+    h.get_by_label_contains("audit, ");
+
+    later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
+    settle(&mut h);
+    assert!(h.query_by_label_contains("query, ").is_none());
+    h.get_by_label_contains("build fbcode//demo:lib --show-output")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, build);
+            assert_eq!(root, checkout);
+        }
+        _ => panic!("clicking a recent command did not open its log"),
+    }
+    h.get_by_label_contains("query, ");
+
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) => {
+            assert_eq!(typed, id);
+        }
+        _ => panic!("a typed Command ID did not open that build"),
+    }
+
+    std::fs::remove_dir_all(&checkout).unwrap();
+}

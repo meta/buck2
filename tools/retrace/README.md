@@ -92,8 +92,10 @@ explicitly opt-in, renderer-specific pixel suite.
 
 retrace ingests buck2 event logs itself — give it a log file, a
 Command ID (the UUID buck2 prints), or `--last` for the newest
-local log:
+local log. Run from a terminal with nothing else, it opens the window on
+a list of the checkout's recent commands, each shown with its command line, to pick from:
 
+    retrace                        # pick one of this checkout's recent commands
     retrace <trace-id>             # fetch, convert, open the window
     retrace BUILD.pb.zst --json=critical-path
     retrace ingest --last --out=$DIR   # headless: for build pipelines

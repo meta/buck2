@@ -216,6 +216,7 @@ const HELP_OPT: (&str, &str, &str) = (
 );
 
 const EXAMPLES: &[(&str, &str)] = &[
+    ("retrace", "From a terminal: pick a recent build"),
     (
         "retrace <command-id>",
         "Open a build in the timeline window",

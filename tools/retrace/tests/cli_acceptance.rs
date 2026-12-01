@@ -213,6 +213,11 @@ fn usage_and_unknown_topic_refuse_with_2() {
         stderr(&o).contains("Usage: retrace"),
         "a usage error shows the summary"
     );
+    // a bare run opens the window only for someone at a terminal, so a
+    // script with a display to hand still gets the usage error
+    let o = run_env(&[], &[("DISPLAY", ":0"), ("WAYLAND_DISPLAY", "wayland-0")]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("Usage: retrace"));
 
     let f = fixture("smoke-trace.json");
     let o = run(&[&f, "--json=nope"]);

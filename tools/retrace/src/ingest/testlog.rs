@@ -143,6 +143,20 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
 
 const T0: i64 = 1_700_000_000; // seconds
 
+/// An event log that holds only its invocation header, recorded for `args` with the program name
+/// first. Enough for what reads a log's identity or command line and never its events.
+pub fn invocation_only_log(path: &Path, trace_id: &str, args: &[&str]) {
+    let invocation = buck2_data::Invocation {
+        command_line_args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        working_dir: "/repo".to_owned(),
+        trace_id: Some(trace_id.to_owned()),
+        start_time: Some(ts(0)),
+        ..Default::default()
+    };
+    std::fs::write(path, invocation.encode_length_delimited_to_vec())
+        .expect("test fixture dir must be writable");
+}
+
 fn ts(off_us: i64) -> ::prost_types::Timestamp {
     ::prost_types::Timestamp {
         seconds: T0 + off_us / 1_000_000,

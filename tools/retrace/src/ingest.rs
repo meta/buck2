@@ -628,9 +628,8 @@ fn run_with_cache(
     Ok(out)
 }
 
-/// Read only the Invocation frame, before the event stream is decoded. Both
-/// execution-store naming and the later cache fast path use this identity.
-fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
+/// Read only the Invocation frame, before the event stream is decoded.
+fn invocation(log: &EventLogPathBuf) -> anyhow::Result<buck2_event_log::utils::Invocation> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -639,8 +638,19 @@ fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
                 .unpack_stream()
                 .await
                 .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-            Ok(invocation.trace_id.to_string())
+            Ok(invocation)
         })
+}
+
+/// Both execution-store naming and the later cache fast path use this identity.
+fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
+    Ok(invocation(log)?.trace_id.to_string())
+}
+
+/// The command line `log` was recorded for, without the program name: `build //foo:bar`.
+/// It comes from the invocation header alone, so a large log costs no more than a small one.
+pub fn command_line(log: &Path) -> anyhow::Result<String> {
+    Ok(invocation(&infer(log)?)?.display_args())
 }
 
 fn resolve(
@@ -1026,6 +1036,35 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_logs_command_line_comes_from_its_header_without_the_program_name() {
+        let dir = tmp("command-line");
+        let log = dir.join("header_events.pb");
+        testlog::invocation_only_log(
+            &log,
+            RUN_ID,
+            &[
+                "/usr/local/bin/buck2",
+                "build",
+                "fbcode//demo:lib",
+                "--config",
+                "a.b=c d",
+            ],
+        );
+        assert_eq!(
+            command_line(&log).unwrap(),
+            "build fbcode//demo:lib --config 'a.b=c d'",
+            "an argument with a space is quoted, so the line can be pasted into a shell"
+        );
+
+        std::fs::write(&log, b"").unwrap();
+        assert!(
+            command_line(&log).is_err(),
+            "an empty file has no header to read"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

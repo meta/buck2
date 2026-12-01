@@ -1770,7 +1770,9 @@ pub enum State {
         /// failure can put it back
         prev: Option<Box<Ready>>,
     },
-    Failed(String),
+    /// No command on screen: retrace was started with no input, or the first load failed or was
+    /// canceled, with why.
+    Empty(Option<String>),
     Ready(Box<Ready>),
 }
 
@@ -1785,34 +1787,41 @@ pub struct App {
     pub opts: parse::LoadOpts,
     pub ingest_out: Option<std::path::PathBuf>,
     pub ingest_phases: bool,
-    recovery_input: String,
+    empty: open::EmptyScreen,
 }
 
 impl App {
+    /// The app as it starts: loading `source`, or showing the empty window when there is none.
     fn initial(
-        source: open::Request,
+        source: Option<open::Request>,
         run_sel: Option<String>,
         opts: &parse::LoadOpts,
         graph_path: Option<String>,
         ingest_out: Option<std::path::PathBuf>,
         ingest_phases: bool,
     ) -> Self {
-        let request = LoadRequest {
-            source,
-            run_sel: run_sel.clone(),
-            opts: opts.clone(),
-            out: ingest_out.clone().unwrap_or_else(ingest::default_out_dir),
-            phases: ingest_phases,
-            graph: graph_path.clone(),
+        let state = match source {
+            Some(source) => {
+                let request = LoadRequest {
+                    source,
+                    run_sel: run_sel.clone(),
+                    opts: opts.clone(),
+                    out: ingest_out.clone().unwrap_or_else(ingest::default_out_dir),
+                    phases: ingest_phases,
+                    graph: graph_path.clone(),
+                };
+                spawn_load(request, None, load)
+            }
+            None => State::Empty(None),
         };
         Self {
-            state: spawn_load(request, None, load),
+            state,
             run_sel,
             graph_path,
             opts: opts.clone(),
             ingest_out,
             ingest_phases,
-            recovery_input: String::new(),
+            empty: open::EmptyScreen::default(),
         }
     }
 
@@ -1849,7 +1858,7 @@ impl App {
     /// state worth painting. Only [`App::begin`] calls this, and it puts
     /// a state back on the same expression.
     fn take_ready(&mut self) -> Option<Box<Ready>> {
-        match std::mem::replace(&mut self.state, State::Failed(String::new())) {
+        match std::mem::replace(&mut self.state, State::Empty(None)) {
             State::Ready(mut r) => {
                 r.cascade.cancel();
                 Some(r)
@@ -1871,8 +1880,11 @@ impl App {
         prev: Option<Box<Ready>>,
     ) -> State {
         match loaded.and_then(|tr| Ready::from_loaded(tr, run_sel.as_deref(), graph_path.clone())) {
-            Ok(ready) => {
-                self.recovery_input.clear();
+            Ok(mut ready) => {
+                // a file dialog still up on the screen this command replaces is not lost with it
+                ready.open.picking = std::mem::take(&mut self.empty)
+                    .picking
+                    .or_else(|| prev.and_then(|prev| prev.open.picking));
                 self.run_sel = run_sel;
                 self.graph_path = graph_path;
                 State::Ready(Box::new(ready))
@@ -1885,14 +1897,14 @@ impl App {
 /// What a failed load leaves behind. A build that was already on screen
 /// stays on screen and the error goes to a window over it, because the
 /// person who asked for a second build did not ask to lose the first.
-/// `State::Failed` is for a window that never had anything in it.
+/// `State::Empty` is for a window that never had anything in it.
 fn restore(prev: Option<Box<Ready>>, err: String) -> State {
     match prev {
         Some(mut r) => {
             r.open.err = Some(err);
             State::Ready(r)
         }
-        None => State::Failed(err),
+        None => State::Empty(Some(err)),
     }
 }
 
@@ -2056,23 +2068,11 @@ impl eframe::App for App {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
-            State::Failed(e) => {
-                let e = e.clone();
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.label(egui::RichText::new(format!("retrace: {e}")).size(13.0));
-                    ui.separator();
-                    ui.label("Open another Command ID, event log, or trace JSON:");
-                    let input = ui.text_edit_singleline(&mut self.recovery_input);
-                    if (ui.button("Open").clicked()
-                        || input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        && !self.recovery_input.trim().is_empty()
-                    {
-                        open_req = Some(open::classify(
-                            self.recovery_input.trim(),
-                            std::env::current_dir().unwrap_or_default(),
-                        ));
-                    }
-                });
+            State::Empty(err) => {
+                // with nothing on screen to say which checkout this is,
+                // it is the one retrace was started in
+                let root = std::env::current_dir().unwrap_or_default();
+                open_req = open::empty_screen(&mut self.empty, err.as_deref(), &root, ui);
             }
             State::Ready(r) => {
                 update_ready(r, ui);
@@ -2852,7 +2852,7 @@ pub fn run_with_graph(
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
     run_request(
-        open::Request::Trace(path.into()),
+        Some(open::Request::Trace(path.into())),
         run_sel,
         opts,
         graph_path,
@@ -2861,16 +2861,20 @@ pub fn run_with_graph(
     )
 }
 
-/// Open an unresolved CLI source without blocking on ingestion before the UI.
+/// Open the window on an unresolved CLI source without blocking on ingestion, or on the empty
+/// window when there is no source.
 pub fn run_request(
-    request: open::Request,
+    request: Option<open::Request>,
     run_sel: Option<String>,
     opts: &parse::LoadOpts,
     graph_path: Option<String>,
     ingest_out: Option<std::path::PathBuf>,
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
-    let title = window_title(None, &request.label());
+    let title = match &request {
+        Some(request) => window_title(None, &request.label()),
+        None => format!("retrace @ {}", build_identity()),
+    };
     let app = App::initial(
         request,
         run_sel,
@@ -3018,6 +3022,15 @@ mod tests {
     }
 
     #[test]
+    fn no_initial_source_opens_the_empty_window_without_loading() {
+        let app = App::initial(None, None, &parse::LoadOpts::default(), None, None, false);
+        assert!(
+            matches!(app.state, State::Empty(None)),
+            "with nothing to open, the window offers a choice and no error"
+        );
+    }
+
+    #[test]
     fn initial_open_preserves_cli_selectors_before_any_result() {
         let opts = parse::LoadOpts {
             threads: 1,
@@ -3025,7 +3038,9 @@ mod tests {
         };
         let out = crate::temp_path("initial-open-cache");
         let app = App::initial(
-            open::Request::Trace(crate::temp_path("missing-initial-trace.json")),
+            Some(open::Request::Trace(crate::temp_path(
+                "missing-initial-trace.json",
+            ))),
             Some("chosen-run".into()),
             &opts,
             Some("chosen-graph.json".into()),
@@ -3123,7 +3138,7 @@ mod tests {
             },
             ingest_out: None,
             ingest_phases: false,
-            recovery_input: String::new(),
+            empty: open::EmptyScreen::default(),
         }
     }
 
@@ -3186,7 +3201,10 @@ mod tests {
     #[test]
     fn open_commits_selectors_only_after_run_selection_succeeds() {
         let mut app = app_with_reload_selectors();
-        app.recovery_input = "stale recovery path".to_owned();
+        app.empty.text = "stale recovery path".to_owned();
+        // a file dialog that the start screen has up
+        let (dialog, picking) = std::sync::mpsc::channel();
+        app.empty.picking = Some(picking);
         let path = crate::testdata("smoke-trace.json");
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
@@ -3197,14 +3215,50 @@ mod tests {
             panic!("invalid run selection must restore the previous command")
         };
         assert!(ready.open.err.is_some());
-        assert_eq!(app.recovery_input, "stale recovery path");
+        assert_eq!(app.empty.text, "stale recovery path");
+        assert!(
+            app.empty.picking.is_some(),
+            "a load that fails leaves the dialog with the start screen"
+        );
 
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
         app.state = app.finish_load(loaded, None, None, previous);
         assert!(matches!(app.state, State::Ready(_)));
         assert!(app.run_sel.is_none() && app.graph_path.is_none());
-        assert!(app.recovery_input.is_empty());
+        assert!(app.empty.text.is_empty());
+
+        // The dialog went with the window: what is picked in it opens over the command.
+        let picked = std::path::PathBuf::from("/tmp/picked-later-trace.json");
+        dialog.send(Some(picked.clone())).unwrap();
+        let State::Ready(ready) = &mut app.state else {
+            panic!("the command should be open")
+        };
+        open::poll(ready);
+        assert!(
+            matches!(&ready.open.req, Some(open::Request::Trace(path)) if *path == picked),
+            "a file picked in the start screen's dialog after a command opened should open"
+        );
+
+        // A dialog that the open command has up goes on to the command that replaces it.
+        let (dialog, picking) = std::sync::mpsc::channel();
+        ready.open.req = None;
+        ready.open.picking = Some(picking);
+        let loaded = load_pipeline::load(&path, &app.opts, None, false);
+        let previous = app.take_ready();
+        app.state = app.finish_load(loaded, None, None, previous);
+        let picked = std::path::PathBuf::from("/tmp/picked-over-the-next-trace.json");
+        dialog
+            .send(Some(picked.clone()))
+            .expect("the dialog should still have a window to tell what was picked");
+        let State::Ready(ready) = &mut app.state else {
+            panic!("the next command should be open")
+        };
+        open::poll(ready);
+        assert!(
+            matches!(&ready.open.req, Some(open::Request::Trace(path)) if *path == picked),
+            "a file picked in a dialog that the replaced command had up should open"
+        );
     }
 
     #[test]
@@ -3640,7 +3694,7 @@ mod tests {
         // the full-window message
         assert!(matches!(
             restore(None, "no such file".to_owned()),
-            State::Failed(_)
+            State::Empty(Some(_))
         ));
     }
 

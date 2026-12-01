@@ -172,6 +172,12 @@ class GenerationContext {
   val typeValueArgs: Map<String, Int>
   val usedUserTypes: Set<KtUserType>
 
+  /** The referenced names of [usedUserTypes]: the proven-import checks probe it once per import. */
+  private val usedUserTypeNames: Set<String> by
+      lazy(LazyThreadSafetyMode.NONE) {
+        usedUserTypes.mapNotNullTo(HashSet()) { it.referencedName }
+      }
+
   /**
    * Each candidate collection passed to [resolveImportedType], grouped by last name. A generator
    * builds its candidates once and resolves every usage against them, so the grouping is reused
@@ -591,7 +597,7 @@ class GenerationContext {
   fun isProvenClassImport(imp: FullTypeQualifier): Boolean {
     val name =
         imp.member?.takeIf { imp.names.isEmpty() && it.first().isUpperCase() } ?: return false
-    return usedUserTypes.any { it.referencedName == name }
+    return name in usedUserTypeNames
   }
 
   /**
@@ -601,7 +607,7 @@ class GenerationContext {
   fun isProvenNestedClassImport(imp: FullTypeQualifier): Boolean {
     val member = imp.member ?: return false
     if (imp.names.isEmpty() || !member.first().isLowerCase()) return false
-    return usedUserTypes.any { it.referencedName == member }
+    return member in usedUserTypeNames
   }
 
   /**

@@ -185,13 +185,17 @@ internal class InlineBodyStage : AbiGenStage {
   private val numberingPlaceholderFunctions: MutableSet<IrSimpleFunction> =
       Collections.newSetFromMap(IdentityHashMap())
 
-  /** Runs the rule on every own source file. Must run before any FIR cleanup. */
+  /**
+   * Runs the rule on every own source file and stand-in source file ([standInPaths]). Must run
+   * before any FIR cleanup.
+   */
   fun decide(
       analysisResults: FrontendOutputCompat,
       sourceFiles: List<KtFile>,
       messageCollector: MessageCollector,
       pluginTriggerAnnotations: Set<String> = emptySet(),
       lambdasScheme: JvmClosureGenerationScheme? = null,
+      standInPaths: Set<String> = emptySet(),
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
@@ -219,6 +223,9 @@ internal class InlineBodyStage : AbiGenStage {
       val kept = mutableListOf<FirFunction>()
       for (firFile in output.fir) {
         if (firFile.sourceFile?.path in stubPaths) continue
+        // A stand-in body is kept when it can be, for the module's kept bodies to inline; the
+        // dependency's own build checks it.
+        val standIn = firFile.sourceFile?.path in standInPaths
         forEachFunction(firFile.declarations) {
           when {
             !rule.isCandidate(it) -> {}
@@ -255,6 +262,7 @@ internal class InlineBodyStage : AbiGenStage {
                 }
               }
             }
+            standIn -> {}
             else ->
                 skipBody(
                     messageCollector,

@@ -121,6 +121,24 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "Never pass either on real builds.",
         false,
     )
+
+    val STAND_IN_SOURCES_OPTION: CliOption = CliOption(
+        "standInSources",
+        "<path>",
+        "A text file listing absolute paths of Kotlin and Java source files, one per line, that " +
+            "stand in for the ABI of a dependency. They are resolved with the module's sources, " +
+            "and their kept inline bodies are inlined into the module's kept bodies, but nothing " +
+            "from them is emitted or validated.",
+        false,
+    )
+
+    val STAND_IN_CLASSES_DIR_OPTION: CliOption = CliOption(
+        "standInClassesDir",
+        "<path>",
+        "Write the ABI classes of the Kotlin stand-in sources to this directory instead of " +
+            "dropping them.",
+        false,
+    )
   }
 
   override val pluginId: String
@@ -140,6 +158,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         KEPT_BODY_STUB_CHECK_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
+        STAND_IN_SOURCES_OPTION,
+        STAND_IN_CLASSES_DIR_OPTION,
     )
 
   override fun processOption(
@@ -181,6 +201,10 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         }
         configuration.put(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY, severity)
       }
+      STAND_IN_SOURCES_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES, value)
+      STAND_IN_CLASSES_DIR_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR, value)
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }

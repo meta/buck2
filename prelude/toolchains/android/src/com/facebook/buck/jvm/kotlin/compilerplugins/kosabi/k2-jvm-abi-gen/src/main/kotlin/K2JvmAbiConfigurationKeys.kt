@@ -49,4 +49,10 @@ object K2JvmAbiConfigurationKeys {
 
   val UNCOMPUTED_APPLIER_SEVERITY: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create("severity for uncomputed-applier diagnostics")
+
+  val STAND_IN_SOURCES: CompilerConfigurationKey<String> =
+      CompilerConfigurationKey.create("file listing the dependency sources that stand in for ABIs")
+
+  val STAND_IN_CLASSES_DIR: CompilerConfigurationKey<String> =
+      CompilerConfigurationKey.create("output directory for the ABI classes of stand-in sources")
 }

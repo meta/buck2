@@ -1393,6 +1393,10 @@ internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) 
 internal data class AbiValidationInputs(
     val outputFiles: List<AbiValidationOutputFile>,
     val classpathRoots: List<File>,
+    /** Classes that a dependency provides though its stand-in sources were compiled here. */
+    val providedClassNames: Set<String> = emptySet(),
+    /** The source files whose declarations are not checked: the stand-in sources. */
+    val skippedSourcePaths: Set<String> = emptySet(),
 )
 
 internal class AbiValidationOutputFile(
@@ -1672,7 +1676,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     val keptTopLevelClasses =
         moduleFragment.files.flatMapTo(HashSet()) { it.declarations.filterIsInstance<IrClass>() }
     val leakedSupertypes = mutableListOf<String>()
-    moduleFragment.accept(
+    val visitor =
         object : IrElementVisitorVoidCompat() {
           override fun visitElement(element: IrElement) {
             element.acceptChildren(this, null)
@@ -1696,9 +1700,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
             }
             super.visitClass(declaration)
           }
-        },
-        null,
-    )
+        }
+    for (file in moduleFragment.files) {
+      if (file.fileEntry.name !in inputs.skippedSourcePaths) file.accept(visitor, null)
+    }
     for (leaked in leakedSupertypes) {
       messageCollector.report(
           severity,
@@ -1788,6 +1793,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     if (stubRoots.isEmpty()) return emptySet()
     val classFiles = inputs.outputFiles.filter { it.relativePath.endsWith(".class") }
     val emitted = classFiles.mapTo(HashSet()) { classNameFromRelativePath(it.relativePath) }
+    emitted += inputs.providedClassNames
     val references =
         collectKeptInlineBodyClassReferences(classFiles).filterTo(linkedSetOf()) {
           it.className !in emitted
@@ -1909,7 +1915,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
             .asSequence()
             .filter { it.relativePath.endsWith(".class") }
             .map { classNameFromRelativePath(it.relativePath) }
-            .toSet()
+            .toSet() + inputs.providedClassNames
 
     // Subtract the emitted classes first: a stub-declared class that this jar ships itself is never
     // a phantom, and that subtraction needs no classpath I/O. Only if candidates survive do we pay

@@ -156,3 +156,19 @@ async fn test_flagfile_preserves_at_prefix_and_completes_a_fragment(
     )
     .await
 }
+
+#[buck_test]
+async fn test_fails_when_build_file_names_are_invalid(buck: &Buck) -> anyhow::Result<()> {
+    std::fs::write(
+        buck.cwd().join(".buckconfig.local"),
+        "[buildfile]\nname = dir/BUCK\n",
+    )?;
+    let res = buck
+        .complete(&["--target", "baredir0/buckdir0b"])
+        .await
+        .expect_failure();
+    assert!(res.stderr.contains("cell `root`"), "{}", res.stderr);
+    assert!(res.stderr.contains("dir/BUCK"), "{}", res.stderr);
+    assert!(!res.stderr.contains("panicked"), "{}", res.stderr);
+    Ok(())
+}

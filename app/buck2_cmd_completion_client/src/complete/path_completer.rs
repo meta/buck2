@@ -72,7 +72,7 @@ impl<'a, 'b> PathCompleter<'a, 'b> {
             if entry.path().is_dir() && !self.is_buck_out(&entry) {
                 let path = self.sanitize(&(given_dir.to_owned() + &file_name_string(&entry)))?;
                 if path.cell_name() == partial.cell_name() {
-                    self.results.insert_path(&path).await;
+                    self.results.insert_path(&path).await?;
                 }
             }
         }
@@ -107,7 +107,7 @@ impl<'a, 'b> PathCompleter<'a, 'b> {
             {
                 let given_expanded =
                     self.sanitize(&(given_dir.to_owned() + &file_name_string(&entry)))?;
-                self.results.insert_path(&given_expanded).await;
+                self.results.insert_path(&given_expanded).await?;
             }
         }
         CommandOutcome::Success(())

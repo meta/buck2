@@ -63,20 +63,20 @@ impl<'a> PackageCompleter<'a> {
         let cwd_cell_root = self.roots.project_root.resolve(cwd_cell_root);
         match given_path {
             "" => {
-                self.results.insert_dir(&cwd_cell_root, "//").await;
+                self.results.insert_dir(&cwd_cell_root, "//").await?;
                 self.results
                     .insert_package_colon_if_buildfile_exists(self.cwd.path(), given_path)
-                    .await;
+                    .await?;
                 self.complete_partial_cells(given_path).await?;
                 self.complete_partial_path(given_path).await?;
             }
             "/" => {
-                self.results.insert_dir(&cwd_cell_root, "//").await;
+                self.results.insert_dir(&cwd_cell_root, "//").await?;
             }
             "//" => {
                 self.results
                     .insert_package_colon_if_buildfile_exists(&cwd_cell_root, given_path)
-                    .await;
+                    .await?;
                 self.complete_partial_path(given_path).await?;
             }
             _ => {
@@ -109,13 +109,13 @@ impl<'a> PackageCompleter<'a> {
                             &cell_abs_path,
                             &canonical_cell_root,
                         )
-                        .await;
+                        .await?;
                 } else {
                     // "cell1" -> ["cell1//", "cell1//:"]
                     // "cell"  -> ["cell1//", "cell1//:", "cell2//"]
                     self.results
                         .insert_dir(&cell_abs_path, &canonical_cell_root)
-                        .await;
+                        .await?;
                 }
             }
         }

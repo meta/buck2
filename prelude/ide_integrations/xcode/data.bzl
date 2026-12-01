@@ -11,7 +11,7 @@ _XCODE_DATA_FILE_NAME = "xcode_data.json"
 
 XcodeDataInfo = provider(
     fields = {
-        "data": provider_field(typing.Any, default = None),  # {str: _a}
+        "data": provider_field(dict[str, typing.Any] | None, default = None),
     }
 )
 

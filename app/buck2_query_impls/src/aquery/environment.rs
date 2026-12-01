@@ -39,6 +39,7 @@ use buck2_query::query::traversal::async_depth_limited_traversal;
 use dice::DiceComputations;
 
 use crate::aquery::functions::AqueryFunctions;
+use crate::aquery::functions::UNAVAILABLE_FUNCTIONS;
 use crate::aquery::mixed_graph::aquery_deps_bounded_unfiltered;
 use crate::aquery::mixed_graph::aquery_deps_unbounded_unfiltered;
 use crate::aquery::mixed_graph::aquery_rdeps_unfiltered;
@@ -72,16 +73,6 @@ pub(crate) trait AqueryDelegate: Send + Sync {
     ) -> buck2_error::Result<TargetSet<ActionQueryNode>>;
 }
 
-const UNAVAILABLE_FUNCTIONS: &[&str] = &[
-    "allbuildfiles",
-    "buildfile",
-    "inputs",
-    "owner",
-    "rbuildfiles",
-    "targets_in_buildfile",
-    "testsof",
-];
-
 pub(crate) struct AqueryEnvironment<'c> {
     pub(super) delegate: Arc<dyn AqueryDelegate + 'c>,
     literals: Arc<dyn QueryLiterals<ActionQueryNode> + 'c>,
@@ -102,10 +93,10 @@ impl<'c> AqueryEnvironment<'c> {
 
     pub(crate) fn describe() -> QueryEnvironmentDescription {
         let mut defaults = DefaultQueryFunctionsModule::<Self>::describe();
-        for name in UNAVAILABLE_FUNCTIONS {
+        for unavailable in &UNAVAILABLE_FUNCTIONS {
             let function = defaults
                 .functions
-                .get_mut(name)
+                .get_mut(unavailable.0)
                 .expect("should be a default query function");
             function.short_help = Some("Not available in aquery.".to_owned());
             function.details = None;

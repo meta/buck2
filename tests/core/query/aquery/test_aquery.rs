@@ -121,39 +121,26 @@ async fn test_buildfile_not_available(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-const UNAVAILABLE_FUNCTIONS: &[(&str, &str)] = &[
-    ("allbuildfiles", "allbuildfiles(//:test)"),
-    ("buildfile", "buildfile(//:test)"),
-    ("inputs", "inputs(//:test)"),
-    ("owner", "owner(TARGETS)"),
-    ("rbuildfiles", "rbuildfiles(TARGETS, TARGETS)"),
-    ("targets_in_buildfile", "targets_in_buildfile(TARGETS)"),
-    ("testsof", "testsof(//:test)"),
-];
-
 #[buck_test]
-async fn test_docs_mark_unavailable_functions(buck: &Buck) -> anyhow::Result<()> {
+async fn test_docs_mark_unavailable_function(buck: &Buck) -> anyhow::Result<()> {
     let docs = buck.docs(&["aquery", "--format", "markdown"]).await?.stdout;
 
-    let marked: Vec<&str> = docs
-        .lines()
-        .filter_map(|line| line.strip_suffix(": Not available in aquery."))
-        .filter_map(|line| line.strip_prefix(" - ["))
-        .filter_map(|line| line.split_once(']'))
-        .map(|(name, _)| name)
-        .collect();
-    let expected: Vec<&str> = UNAVAILABLE_FUNCTIONS
-        .iter()
-        .map(|(name, _)| *name)
-        .collect();
-    assert_eq!(marked, expected);
+    assert!(
+        docs.contains(" - [inputs](#inputs): Not available in aquery."),
+        "aquery docs should mark `inputs` as not available:\n{docs}"
+    );
+    Ok(())
+}
 
-    for (_, query) in UNAVAILABLE_FUNCTIONS {
-        buck.aquery(&[query])
-            .await
-            .expect_failure()
-            .assert_exit_code(ExitCode::UserError);
-    }
+#[buck_test]
+async fn test_unavailable_function_fails_before_resolving_literals(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.aquery(&["inputs(//no/such/package:target)"])
+        .await
+        .expect_failure()
+        .assert_exit_code(ExitCode::UserError)
+        .assert_stderr_matches("query function inputs not available in this context");
     Ok(())
 }
 

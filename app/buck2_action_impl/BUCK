@@ -18,6 +18,7 @@ rust_library(
         },
     },
     test_deps = [
+        "fbsource//third-party/rust:tokio",
         "//buck2/dice/dice_futures:dice_futures",
     ],
     deps = [

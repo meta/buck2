@@ -108,6 +108,10 @@ use dupe::Dupe;
 use either::Either;
 use mini_vec::MiniBoxSlice;
 use pagable::Pagable;
+use pagable::PagableDeserialize;
+use pagable::PagableDeserializer;
+use pagable::PagableSerialize;
+use pagable::PagableSerializer;
 use parking_lot::MappedMutexGuard;
 use parking_lot::Mutex;
 use parking_lot::MutexGuard;
@@ -386,7 +390,7 @@ fn remove_dep_file_entry(
 
 /// The input signatures for a DepFileState. We compute those lazily, so we either have the input
 /// directories (no computation done), or the actual signatures (computation was done).
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 enum DepFileStateInputSignatures {
     /// Deferred means we have the input directories but haven't filtered them using the dep
     /// file yet (which in fact we haven't downloaded yet). Producing the signatures can fail (the
@@ -399,7 +403,7 @@ enum DepFileStateInputSignatures {
     Computed(StoredFingerprints),
 }
 
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 pub(crate) enum StoredFingerprints {
     /// Store only digests. This is what we use in prod because it is small.
     Digests(PartitionedInputs<TrackedFileDigest>),
@@ -479,6 +483,51 @@ impl DepFileDeclaration {
     }
 }
 
+/// Written by hand for the lock: the signatures are written as they are when the entry is.
+impl PagableSerialize for DepFileDeclaration {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        match self {
+            DepFileDeclaration::None => 0u8.pagable_serialize(serializer),
+            DepFileDeclaration::Live {
+                declared_dep_files,
+                input_signatures,
+            } => {
+                1u8.pagable_serialize(serializer)?;
+                declared_dep_files.pagable_serialize(serializer)?;
+                input_signatures.lock().pagable_serialize(serializer)
+            }
+            DepFileDeclaration::Reloaded { identities } => {
+                2u8.pagable_serialize(serializer)?;
+                identities.pagable_serialize(serializer)
+            }
+        }
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for DepFileDeclaration {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        Ok(match u8::pagable_deserialize(deserializer)? {
+            0 => DepFileDeclaration::None,
+            1 => DepFileDeclaration::Live {
+                declared_dep_files: DeclaredDepFiles::pagable_deserialize(deserializer)?,
+                input_signatures: Mutex::new(DepFileStateInputSignatures::pagable_deserialize(
+                    deserializer,
+                )?),
+            },
+            2 => DepFileDeclaration::Reloaded {
+                identities: MiniBoxSlice::pagable_deserialize(deserializer)?,
+            },
+            kind => {
+                return Err(pagable::anyhow!(
+                    "Unknown kind of dep-file declaration: {kind}"
+                ));
+            }
+        })
+    }
+}
+
 /// An entry reloaded from the persisted store, before its outputs have been resolved against the
 /// materializer. `promote_reloaded_entry` converts it into a `DepFileState`.
 struct LoadedEntry {
@@ -529,7 +578,7 @@ impl<'a> DepFileCandidate<'a> {
 /// `config_independent_key`. Recorded for every entry (live or reloaded) so `check_action` can
 /// compare a live action's declared dep files against a cached entry's without needing the cached
 /// entry's (configuration-dependent) artifacts.
-#[derive(Hash, PartialEq, Eq, Clone, Allocative)]
+#[derive(Hash, PartialEq, Eq, Clone, Allocative, Pagable)]
 struct DeclaredDepFileIdentity {
     label: Arc<str>,
     path: ForwardRelativePathBuf,
@@ -551,7 +600,7 @@ impl DeclaredDepFileIdentity {
 /// The state that resulted from the previous evaluation of a command that produced dep files. This
 /// contains everything we need to determine whether re-evaluation is necessary (and if it isn't,
 /// to return the previous value).
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 pub(crate) struct DepFileState {
     digests: CommandDigests,
     result: ActionOutputs,
@@ -562,7 +611,7 @@ pub(crate) struct DepFileState {
     declared: DepFileDeclaration,
 }
 
-#[derive(Allocative)]
+#[derive(Allocative, Pagable)]
 pub(crate) struct CommandDigests {
     pub(crate) cli: ExpandedCommandLineDigest,
     pub(crate) directory: FileDigest,
@@ -2244,7 +2293,7 @@ pub(crate) async fn populate_dep_files(
 ///
 /// Once built, the partitions are only read; this is the form the dep-file cache keeps and
 /// compares. The stages that still write to their partitions are [`PartitionedInputsBuilder`]s.
-#[derive(Clone, PartialEq, Eq, Allocative)]
+#[derive(Clone, PartialEq, Eq, Allocative, Pagable)]
 pub(crate) struct PartitionedInputs<D> {
     pub(crate) untagged: D,
     pub(crate) tagged: BuckFixedInsertionMap<Arc<str>, D>,
@@ -2430,7 +2479,7 @@ impl PartitionedInputs<ActionImmutableDirectory> {
 
 /// A dep file declared by a command. This includes its label (which we use for stability across
 /// command executions), as well as the artifact that the command will write the dep file to.
-#[derive(Hash, PartialEq, Eq, Debug, Dupe, Clone, Allocative)]
+#[derive(Hash, PartialEq, Eq, Debug, Dupe, Clone, Allocative, Pagable)]
 struct DeclaredDepFile {
     label: Arc<str>,
     output: Artifact,
@@ -2458,7 +2507,7 @@ impl DeclaredDepFile {
 }
 
 /// All the dep files declared by a command;
-#[derive(Default, Debug, Allocative)]
+#[derive(Default, Debug, Allocative, Pagable)]
 pub(crate) struct DeclaredDepFiles {
     tagged: BuckFixedInsertionMap<ArtifactTag, DeclaredDepFile>,
 }
@@ -2890,6 +2939,10 @@ mod tests {
     use buck2_execute::directory::extract_artifact_value;
     use buck2_execute::directory::insert_entry;
     use buck2_execute::directory::insert_file;
+    use pagable::storage::handle::PagableStorageHandle;
+    use pagable::storage::in_memory::InMemoryPagableStorage;
+    use pagable::storage::support::SerializerForPaging;
+    use pagable::storage::traits::ArcSerCache;
 
     use super::*;
 
@@ -3087,6 +3140,154 @@ mod tests {
             was_produced_locally: true,
             declared: DepFileDeclaration::None,
         }
+    }
+
+    /// An entry for `name` whose signatures are not computed yet, with input directories of
+    /// its own: a file named after it in each partition.
+    fn entry_with_deferred_inputs(name: &str) -> buck2_error::Result<DepFileState> {
+        let digest_config = DigestConfig::testing_default();
+        let directory = |file: &str| {
+            let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
+            insert_file(
+                &mut builder,
+                ProjectRelativePathBuf::unchecked_new(format!("{name}/{file}")),
+                FileMetadata::empty(digest_config.cas_digest_config()),
+            )?;
+            buck2_error::Ok(
+                builder
+                    .fingerprint(digest_config.as_directory_serializer())
+                    .shared(&*INTERNER),
+            )
+        };
+        Ok(DepFileState {
+            declared: DepFileDeclaration::Live {
+                declared_dep_files: DeclaredDepFiles::default(),
+                input_signatures: Mutex::new(DepFileStateInputSignatures::Deferred(
+                    PartitionedInputs {
+                        untagged: directory("untagged")?,
+                        tagged: [(Arc::from("headers"), directory("header.h")?)]
+                            .into_iter()
+                            .collect(),
+                    },
+                )),
+            },
+            ..dep_file_state_with(
+                ActionOutputs::new(BuckMutInsertionMap::new()),
+                digest_config,
+            )
+        })
+    }
+
+    /// The fingerprint of each partition of the input directories the entry holds, which says
+    /// what the directories are.
+    fn input_fingerprints(state: &DepFileState) -> Vec<TrackedFileDigest> {
+        let DepFileDeclaration::Live {
+            input_signatures, ..
+        } = &state.declared
+        else {
+            panic!("the entry should declare dep files");
+        };
+        match &*input_signatures.lock() {
+            DepFileStateInputSignatures::Deferred(inputs) => std::iter::once(&inputs.untagged)
+                .chain(inputs.tagged.values())
+                .map(|directory| directory.fingerprint().dupe())
+                .collect(),
+            DepFileStateInputSignatures::Computed(..) => {
+                panic!("the entry's signatures should not be computed")
+            }
+        }
+    }
+
+    /// Writes `state` to a pagable storage and reads it back.
+    async fn written_and_read_back(state: &DepFileState) -> DepFileState {
+        let backing = InMemoryPagableStorage::new();
+        let storage = backing.handle();
+        let mut serializer = SerializerForPaging::new(storage.storage_context());
+        state
+            .pagable_serialize(&mut serializer)
+            .expect("the entry serializes");
+        let (data, arcs) = serializer.finish();
+        let key = storage
+            .page_out_item(data, arcs, &ArcSerCache::new(), storage.storage_context())
+            .unwrap_or_else(|e| panic!("the row should be written: {e:?}"));
+        PagableStorageHandle::new(storage)
+            .deserialize_pagable_data(&key)
+            .await
+            .expect("the entry should be read back")
+    }
+
+    /// An entry comes back from the pagable storage as it was written, whatever it declares: no
+    /// dep files, dep files with the input directories their signatures are to be computed
+    /// from, dep files with their signatures, or the identities the persisted store keeps.
+    #[tokio::test]
+    async fn test_an_entry_is_read_back_as_it_was_written() -> buck2_error::Result<()> {
+        let digest_config = DigestConfig::testing_default();
+        let digest = TrackedFileDigest::from_content(b"inputs", digest_config.cas_digest_config());
+        let signatures = PartitionedInputs {
+            untagged: digest.dupe(),
+            tagged: [(Arc::from("headers"), digest)].into_iter().collect(),
+        };
+        let identity = DeclaredDepFileIdentity {
+            label: Arc::from("headers"),
+            path: ForwardRelativePathBuf::unchecked_new("out.d".to_owned()),
+            projected: ForwardRelativePathBuf::unchecked_new(String::new()),
+            is_content_based: false,
+        };
+        let entry = |declared| DepFileState {
+            declared,
+            ..dep_file_state_with(
+                ActionOutputs::new(BuckMutInsertionMap::new()),
+                digest_config,
+            )
+        };
+
+        let no_dep_files = entry(DepFileDeclaration::None);
+        let read_back = written_and_read_back(&no_dep_files).await;
+        assert!(matches!(read_back.declared, DepFileDeclaration::None));
+        assert!(read_back.was_produced_locally);
+        assert!(read_back.digests.matches_all(
+            &no_dep_files.digests.cli,
+            &no_dep_files.digests.local_worker_directory,
+            &no_dep_files.digests.directory
+        ));
+
+        let deferred = entry_with_deferred_inputs("foo")?;
+        let read_back = written_and_read_back(&deferred).await;
+        assert_eq!(
+            input_fingerprints(&read_back),
+            input_fingerprints(&deferred)
+        );
+
+        let computed = entry(DepFileDeclaration::Live {
+            declared_dep_files: DeclaredDepFiles::default(),
+            input_signatures: Mutex::new(DepFileStateInputSignatures::Computed(
+                StoredFingerprints::Digests(signatures.clone()),
+            )),
+        });
+        let read_back = written_and_read_back(&computed).await;
+        assert!(read_back.has_signatures());
+        match &read_back.declared {
+            DepFileDeclaration::Live {
+                input_signatures, ..
+            } => match &*input_signatures.lock() {
+                DepFileStateInputSignatures::Computed(StoredFingerprints::Digests(read_back)) => {
+                    assert!(*read_back == signatures);
+                }
+                _ => panic!("the signatures should come back as digests"),
+            },
+            _ => panic!("the entry should come back with its dep files"),
+        }
+
+        let reloaded = entry(DepFileDeclaration::Reloaded {
+            identities: vec![identity.clone()].into(),
+        });
+        match &written_and_read_back(&reloaded).await.declared {
+            DepFileDeclaration::Reloaded { identities } => {
+                assert!(identities.iter().eq([&identity]));
+            }
+            _ => panic!("the entry should come back with its identities"),
+        }
+        Ok(())
     }
 
     #[test]

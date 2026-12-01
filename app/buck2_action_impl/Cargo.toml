@@ -52,6 +52,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 dice_futures.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

@@ -19,6 +19,14 @@ public abstract class KosabiExtension {
   public abstract Property<Boolean> getEnabled();
 
   /**
+   * Consume Kosabi ABIs on this module's compile classpath (gradle property kosabi.consume). When
+   * false, the ABI tasks stay registered and publishing, but consumers compile against the real
+   * classes. The ABI tasks then run only when the graph requests them (for example `check`, through
+   * `kosabiCompareAbi`).
+   */
+  public abstract Property<Boolean> getConsume();
+
+  /**
    * "kosabi" (source-only ABI, default) or "header" (upstream kotlinc -Xheader-mode, for
    * comparison).
    */

@@ -40,6 +40,12 @@ plugins { kotlin("jvm"); id("com.facebook.kosabi") }
 
 Keys are project paths without the leading `:` (`compiler\:frontend=flatsi`); unlisted modules are `flat`.
 
+In `flat`, `flat:<deps>`, `flatsi` and `standin`, a consumer stubs only the siblings listed with
+a Kosabi mode. Unlisted siblings and `class` siblings stay on its classpath as their real class
+jars: always correct (stubsgen stubs only what carries a Kosabi ABI), but slower than stubbing,
+since the ABI then waits for those full compiles. List every Kosabi module for full flat speed,
+and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
+
 | mode | ABI classpath | waits for |
 |---|---|---|
 | `flat` | external jars + stubs | nothing |
@@ -56,7 +62,9 @@ Keys are project paths without the leading `:` (`compiler\:frontend=flatsi`); un
 | property | default | effect |
 |---|---|---|
 | `kosabi.enabled` | `true` | `false`: a stock build |
+| `kosabi.consume` | `true` | `false`: consumers compile against the real classes; ABI tasks stay published but run only when requested (e.g. `check`) |
 | `kosabi.pluginDir` | `.` | directory with the jars above |
+| `kosabi.compilerClasspath` | KGP's version | kotlin-compiler-embeddable version for Kosabi's kotlinc runs (set it when KGP is a bootstrap or dev build) |
 | `kosabi.modesFile` | `kosabi-modes.properties` | per-module modes |
 | `kosabi.mode` | unset | one mode for every module |
 | `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |

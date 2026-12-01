@@ -38,8 +38,8 @@ import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile;
  * <p>Per Kotlin/JVM module it registers {@code kosabiAbi}, which builds the module's ABI jar from
  * its sources and external jars only (no sibling-module outputs), and publishes that jar as a
  * secondary variant of {@code apiElements}. Consumers request that variant on their {@code
- * compileClasspath}, so a consumer's compile waits for the producer's cheap ABI task, not for the
- * producer's full compile. Runtime classpaths are unchanged.
+ * compileClasspath} (unless {@code kosabi.consume=false}), so a consumer's compile waits for the
+ * producer's cheap ABI task, not for the producer's full compile. Runtime classpaths are unchanged.
  */
 public abstract class KosabiPlugin implements Plugin<Project> {
   public static final String KOSABI_ABI = "kosabi-abi";
@@ -76,6 +76,13 @@ public abstract class KosabiPlugin implements Plugin<Project> {
             project
                 .getProviders()
                 .gradleProperty("kosabi.enabled")
+                .map(Boolean::parseBoolean)
+                .orElse(true));
+    ext.getConsume()
+        .convention(
+            project
+                .getProviders()
+                .gradleProperty("kosabi.consume")
                 .map(Boolean::parseBoolean)
                 .orElse(true));
     // Unset: each module's mode comes from kosabi-modes.properties (default "flat").
@@ -130,12 +137,16 @@ public abstract class KosabiPlugin implements Plugin<Project> {
         kotlin.getSourceSets().getByName("main").getKotlin().matching(f -> f.include("**/*.kt"));
 
     // Consumers: compile against Kosabi ABIs of sibling modules (falls back to classes/jar).
+    // With kosabi.consume=false the ABI tasks stay registered and publishing, but consumers
+    // keep the real classes; the ABI tasks then run only when the graph requests them.
     Configuration compileClasspath = project.getConfigurations().getByName("compileClasspath");
-    compileClasspath
-        .getAttributes()
-        .attribute(
-            LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
-            getObjects().named(LibraryElements.class, KOSABI_ABI));
+    if (ext.getConsume().get()) {
+      compileClasspath
+          .getAttributes()
+          .attribute(
+              LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+              getObjects().named(LibraryElements.class, KOSABI_ABI));
+    }
 
     // Every Kotlin module publishes its public typealiases for flat consumers.
     TaskProvider<KosabiAliasesTask> aliases =
@@ -217,6 +228,9 @@ public abstract class KosabiPlugin implements Plugin<Project> {
     boolean waveMode = levels > 1;
     // chained: Kosabi against the siblings' ABIs (Buck: every dep in source_only_abi_deps).
     boolean fullClasspath = headerMode || mode.equals("chained") || waveMode;
+    // Flat modes read each sibling's mode: only siblings with a Kosabi ABI are stubbed; the
+    // others stay on the classpath as their real class jars.
+    java.util.Properties siblingModes = fullClasspath ? null : modesFile(project);
     FileCollection depAliases =
         fullClasspath
             ? project.files()
@@ -230,11 +244,15 @@ public abstract class KosabiPlugin implements Plugin<Project> {
                               a.attribute(
                                   LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
                                   getObjects().named(LibraryElements.class, KOSABI_ALIASES)));
-                      // The listed siblings' ABIs carry their typealiases.
+                      // The listed siblings' ABIs carry their typealiases, and so do the class
+                      // jars of the siblings without a Kosabi ABI: neither needs alias summaries.
                       v.componentFilter(
                           id ->
                               id instanceof ProjectComponentIdentifier
                                   && !sourceOnlyAbiDeps.contains(
+                                      ((ProjectComponentIdentifier) id).getProjectPath())
+                                  && hasKosabiAbi(
+                                      siblingModes,
                                       ((ProjectComponentIdentifier) id).getProjectPath()));
                       v.lenient(true);
                     })
@@ -257,12 +275,16 @@ public abstract class KosabiPlugin implements Plugin<Project> {
                         id ->
                             !(id instanceof ProjectComponentIdentifier)
                                 || sourceOnlyAbiDeps.contains(
+                                    ((ProjectComponentIdentifier) id).getProjectPath())
+                                || !hasKosabiAbi(
+                                    siblingModes,
                                     ((ProjectComponentIdentifier) id).getProjectPath()));
                   }
                 })
             .getFiles();
 
-    // Complete when the reduced classpath keeps every sibling of the resolved graph.
+    // Complete when the reduced classpath keeps every sibling of the resolved graph: as its
+    // ABI when listed, or as its class jar when it has no Kosabi ABI.
     String self = project.getPath();
     org.gradle.api.provider.Provider<Boolean> completeClasspath =
         fullClasspath
@@ -276,10 +298,18 @@ public abstract class KosabiPlugin implements Plugin<Project> {
                       Set<String> siblings = new java.util.HashSet<>();
                       collectProjects(root, siblings, new java.util.HashSet<>());
                       siblings.remove(self);
-                      return sourceOnlyAbiDeps.containsAll(siblings);
+                      for (String s : siblings) {
+                        if (!sourceOnlyAbiDeps.contains(s) && hasKosabiAbi(siblingModes, s)) {
+                          return false;
+                        }
+                      }
+                      return true;
                     });
 
-    String kotlinVersion = KotlinPluginWrapperKt.getKotlinPluginVersion(project);
+    String kotlinVersion =
+        compilerVersion(
+            KotlinPluginWrapperKt.getKotlinPluginVersion(project),
+            project.getProviders().gradleProperty("kosabi.compilerClasspath").getOrNull());
     Configuration compiler =
         project
             .getConfigurations()
@@ -601,6 +631,14 @@ public abstract class KosabiPlugin implements Plugin<Project> {
    * ("path=flat[:deps]|chained|header|class").
    */
   private static String moduleMode(Project project) {
+    java.util.Properties modes = modesFile(project);
+    if (modes == null) return "flat";
+    // Properties treats ':' as a separator, so keys are written without the leading ':'.
+    return modes.getProperty(project.getPath().substring(1), "flat").strip();
+  }
+
+  /** The root's kosabi-modes.properties, or null when there is none. */
+  private static java.util.Properties modesFile(Project project) {
     File f =
         project
             .getRootProject()
@@ -609,15 +647,26 @@ public abstract class KosabiPlugin implements Plugin<Project> {
                     .getProviders()
                     .gradleProperty("kosabi.modesFile")
                     .getOrElse("kosabi-modes.properties"));
-    if (!f.isFile()) return "flat";
+    if (!f.isFile()) return null;
     java.util.Properties modes = new java.util.Properties();
     try (java.io.Reader r = java.nio.file.Files.newBufferedReader(f.toPath())) {
       modes.load(r);
     } catch (java.io.IOException e) {
       throw new java.io.UncheckedIOException(e);
     }
-    // Properties treats ':' as a separator, so keys are written without the leading ':'.
-    return modes.getProperty(project.getPath().substring(1), "flat").strip();
+    return modes;
+  }
+
+  /**
+   * Whether a sibling (project path with the leading ':', e.g. ":core") publishes a Kosabi ABI: it
+   * has a modes-file entry with a mode other than "class". Siblings absent from the modes file
+   * (e.g. multiplatform modules the Kosabi plugin never sees) and "class" siblings do not; flat
+   * consumers keep their real class jars instead of stubbing them.
+   */
+  static boolean hasKosabiAbi(java.util.Properties modes, String projectPath) {
+    if (modes == null) return false;
+    String m = modes.getProperty(projectPath.substring(1));
+    return m != null && !m.strip().equals("class");
   }
 
   private static void collectProjects(
@@ -636,6 +685,15 @@ public abstract class KosabiPlugin implements Plugin<Project> {
             seen);
       }
     }
+  }
+
+  /**
+   * The kotlin-compiler-embeddable version Kosabi's kotlinc runs use: -Pkosabi.compilerClasspath
+   * when set (a KGP bootstrap or dev version has no published compiler), else the project's KGP
+   * version.
+   */
+  static String compilerVersion(String kgpVersion, String override) {
+    return override == null || override.isBlank() ? kgpVersion : override.strip();
   }
 
   /** The subset of the module's Java options that shapes its classes. */
@@ -663,8 +721,10 @@ public abstract class KosabiPlugin implements Plugin<Project> {
   static List<String> compilerArgs(KotlinJvmCompilerOptions o) {
     List<String> args = new ArrayList<>();
     args.add("-module-name");
-    // The compiler names META-INF/<module>.kotlin_module after this; KGP's jar shows ':' as '_'.
-    args.add(o.getModuleName().get().replace(':', '_'));
+    // Verbatim: the compiler sanitizes the META-INF/<module>.kotlin_module file name itself,
+    // while metadata d2 records this name as is. (A sanitized name here changed d2 and the
+    // classes regenerated from kept inline bodies away from stock.)
+    args.add(o.getModuleName().get());
     if (o.getJvmTarget().isPresent()) {
       args.add("-jvm-target");
       args.add(o.getJvmTarget().get().getTarget());

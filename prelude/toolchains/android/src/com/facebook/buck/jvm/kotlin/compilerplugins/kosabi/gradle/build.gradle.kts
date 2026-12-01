@@ -30,6 +30,8 @@ dependencies {
   implementation("org.ow2.asm:asm:9.7")
   testImplementation("org.junit.jupiter:junit-jupiter:5.10.1")
   testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+  // KosabiPluginTest applies the real KGP to a ProjectBuilder project.
+  testImplementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
 }
 
 tasks.test { useJUnitPlatform() }

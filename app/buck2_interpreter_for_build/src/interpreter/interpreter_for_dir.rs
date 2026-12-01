@@ -232,23 +232,6 @@ impl LoadResolver for InterpreterLoadResolver {
             }
         }
 
-        // If importing from the prelude, then do not let that inherit the configuration. This
-        // ensures that if you define a UDR outside of the prelude's cell, it gets the same prelude
-        // as using the exported rules from the prelude would. This matters notably for identity
-        // checks in t-sets, which would fail if we had > 1 copy of the prelude.
-        if let Some(prelude_import) = self.config.global_state.configuror.prelude_import() {
-            if prelude_import.is_prelude_path(&path) {
-                if path.path().extension() == Some("json") {
-                    return Ok(OwnedStarlarkModulePath::JsonFile(
-                        ImportPath::new_same_cell(path)?,
-                    ));
-                } else {
-                    return Ok(OwnedStarlarkModulePath::LoadFile(
-                        ImportPath::new_same_cell(path)?,
-                    ));
-                }
-            }
-        }
         let import_path = ImportPath::new_same_cell(path)?;
         Ok(match import_path.path().path().extension() {
             Some("json") => OwnedStarlarkModulePath::JsonFile(import_path),

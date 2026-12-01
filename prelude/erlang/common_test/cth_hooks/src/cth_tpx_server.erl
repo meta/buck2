@@ -56,7 +56,7 @@ modify(Handle, Fun) ->
 
 -spec call(Handle :: handle(), Req :: call_reqs()) -> dynamic().
 call(Handle, Req) ->
-    gen_server:call(Handle, Req, 6000).
+    gen_server:call(Handle, Req, 60_000).
 
 -spec init(InitialState :: state()) -> {ok, state()}.
 init(InitialState) ->

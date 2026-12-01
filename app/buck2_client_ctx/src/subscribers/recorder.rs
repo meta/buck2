@@ -1621,6 +1621,8 @@ impl InvocationRecorder {
         command: &buck2_data::CommandStart,
         event: &BuckEvent,
     ) -> buck2_error::Result<()> {
+        #[cfg(fbcode_build)]
+        art_cli_lite_rs_native::trace_cli("cli.buck2");
         self.metadata.extend(command.metadata.clone());
         self.time_to_command_start = Some(duration_since(event.timestamp(), self.start_time));
         self.command_start_timestamp = Some(event.timestamp());

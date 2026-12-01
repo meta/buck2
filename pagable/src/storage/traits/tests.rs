@@ -15,6 +15,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 
 use dashmap::try_result::TryResult;
 use dupe::Dupe;
@@ -316,6 +317,8 @@ fn serialize_shared_arc_items(
 struct GatedValue {
     started: Barrier,
     release: Barrier,
+    /// Whether its serialization fails once released.
+    fails: bool,
 }
 
 impl GatedValue {
@@ -323,6 +326,14 @@ impl GatedValue {
         Self {
             started: Barrier::new(2),
             release: Barrier::new(2),
+            fails: false,
+        }
+    }
+
+    fn failing() -> Self {
+        Self {
+            fails: true,
+            ..Self::new()
         }
     }
 }
@@ -331,6 +342,9 @@ impl PagableSerialize for GatedValue {
     fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
         self.started.wait();
         self.release.wait();
+        if self.fails {
+            return Err(crate::Error::msg("this gated value does not serialize"));
+        }
         0u8.pagable_serialize(serializer)
     }
 }
@@ -343,26 +357,54 @@ impl<'de> PagableDeserialize<'de> for GatedValue {
     }
 }
 
+/// A value that holds a gated value in an arc. In an arc itself, it is an arc that a
+/// page-out item has claimed, and not yet written, for as long as the gate is shut.
+struct HoldsGatedValue(Arc<GatedValue>);
+
+impl PagableSerialize for HoldsGatedValue {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> crate::Result<()> {
+        self.0.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for HoldsGatedValue {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        _deserializer: &mut D,
+    ) -> crate::Result<Self> {
+        Err(crate::Error::msg("a gated value is never read back"))
+    }
+}
+
+fn try_page_out_item_ticketed(
+    storage: &CountingStorage,
+    finished: &ArcSerCache,
+    tag: u8,
+    arcs: &[&dyn PagableSerialize],
+) -> Result<DataKey, PageOutError> {
+    let storage_context = storage.storage_context();
+    let mut serializer = SerializerForPaging::new(storage_context);
+    tag.pagable_serialize(&mut serializer)
+        .map_err(PageOutError::Failed)?;
+    for arc in arcs {
+        arc.pagable_serialize(&mut serializer)
+            .map_err(PageOutError::Failed)?;
+    }
+    let (data, arcs) = serializer.finish();
+    let (key, _ticket, _rows) =
+        storage.page_out_item_ticketed(data, arcs, finished, storage_context)?;
+    Ok(key)
+}
+
 fn page_out_item_ticketed(
     storage: &CountingStorage,
     finished: &ArcSerCache,
     tag: u8,
     arcs: &[&dyn PagableSerialize],
 ) -> anyhow::Result<DataKey> {
-    let storage_context = storage.storage_context();
-    let mut serializer = SerializerForPaging::new(storage_context);
-    tag.pagable_serialize(&mut serializer)?;
-    for arc in arcs {
-        arc.pagable_serialize(&mut serializer)?;
-    }
-    let (data, arcs) = serializer.finish();
-    let (key, _ticket, _rows) = storage
-        .page_out_item_ticketed(data, arcs, finished, storage_context)
-        .map_err(|error| match error {
-            PageOutError::Failed(error) => error,
-            PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
-        })?;
-    Ok(key)
+    try_page_out_item_ticketed(storage, finished, tag, arcs).map_err(|error| match error {
+        PageOutError::Failed(error) => error,
+        PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
+    })
 }
 
 /// An item's row can reference an arc that another item is still in the middle
@@ -403,6 +445,58 @@ fn arc_a_handed_back_item_references_is_bindable() -> anyhow::Result<()> {
     gated.release.wait();
     writer.join().expect("writer thread should not panic")?;
     Ok(())
+}
+
+/// Pages out, on a thread of its own, an item that references `holder`.
+fn page_out_holder_on_thread(
+    storage: &Arc<CountingStorage>,
+    finished: &Arc<ArcSerCache>,
+    holder: &Arc<HoldsGatedValue>,
+) -> mpsc::Receiver<Result<DataKey, PageOutError>> {
+    let storage = storage.dupe();
+    let finished = finished.dupe();
+    let holder = holder.dupe();
+    let (result, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        result.send(try_page_out_item_ticketed(
+            &storage,
+            &finished,
+            0,
+            &[&holder],
+        ))
+    });
+    receiver
+}
+
+/// How long an item gets to return once nothing holds it up.
+const ITEM_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// An item that fails while writing an arc has claimed the arcs that hold it. An item
+/// that references one of those is waiting for it, and learns that it was not written.
+#[test]
+fn failed_item_releases_the_arcs_it_claimed() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::failing());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder);
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder);
+    gated.release.wait();
+
+    assert!(matches!(
+        claimer.recv_timeout(ITEM_TIMEOUT),
+        Ok(Err(PageOutError::Failed(_)))
+    ));
+    assert!(
+        matches!(
+            waiter.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::AlreadyFailed))
+        ),
+        "the item that waited for the claimed arc is still waiting"
+    );
 }
 
 fn page_out_paused_lookup_arc(

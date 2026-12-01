@@ -633,7 +633,7 @@ pub trait PagableStorage: Send + Sync + 'static {
             },
             Finish {
                 arc: Box<dyn ArcEraseDyn>,
-                slot: Arc<ArcSerSlot>,
+                slot: ClaimedSlot,
                 data: Vec<u8>,
                 child_slots: Vec<Arc<ArcSerSlot>>,
             },
@@ -667,13 +667,13 @@ pub trait PagableStorage: Send + Sync + 'static {
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Start { arc, slot } => {
-                    if !slot.try_claim() {
+                    let Some(slot) = slot.try_claim() else {
                         let Some((key, ticket)) = slot.wait() else {
                             return Err(PageOutError::AlreadyFailed);
                         };
                         written.push((arc, key, ticket));
                         continue;
-                    }
+                    };
 
                     if let Some(key) = arc.data_key() {
                         self.associate_arc_with_data_key(&*arc, key);
@@ -689,10 +689,7 @@ pub trait PagableStorage: Send + Sync + 'static {
                             slot.set_success(key, WriteTicket::DURABLE);
                             continue;
                         }
-                        Err(e) => {
-                            slot.set_failed();
-                            return Err(PageOutError::Failed(e));
-                        }
+                        Err(e) => return Err(PageOutError::Failed(e)),
                     };
 
                     let child_slots: Vec<Arc<ArcSerSlot>> =
@@ -720,17 +717,12 @@ pub trait PagableStorage: Send + Sync + 'static {
                     slot,
                     data,
                     child_slots,
-                } => match resolve_and_store(self, data, &child_slots) {
-                    Ok((key, ticket)) => {
-                        arc_rows += 1;
-                        slot.set_success(key, ticket);
-                        written.push((arc, key, ticket));
-                    }
-                    Err(e) => {
-                        slot.set_failed();
-                        return Err(e);
-                    }
-                },
+                } => {
+                    let (key, ticket) = resolve_and_store(self, data, &child_slots)?;
+                    arc_rows += 1;
+                    slot.set_success(key, ticket);
+                    written.push((arc, key, ticket));
+                }
             }
         }
 
@@ -793,9 +785,9 @@ impl ArcSerSlot {
         }
     }
 
-    /// Try to claim this slot. Returns `true` if this thread won.
-    fn try_claim(&self) -> bool {
-        !self.claimed.swap(true, Ordering::AcqRel)
+    /// Claims this slot for the caller, unless it is claimed already.
+    fn try_claim(self: &Arc<Self>) -> Option<ClaimedSlot> {
+        (!self.claimed.swap(true, Ordering::AcqRel)).then(|| ClaimedSlot(self.dupe()))
     }
 
     /// Block until the result is available.
@@ -803,13 +795,22 @@ impl ArcSerSlot {
     fn wait(&self) -> Option<(DataKey, WriteTicket)> {
         *self.result.wait()
     }
+}
 
-    fn set_success(&self, key: DataKey, ticket: WriteTicket) {
-        let _ = self.result.set(Some((key, ticket)));
+/// A slot that an item has claimed, and so has to give a result. Dropped without one, the
+/// arc was not written: an item that returns early cannot leave another waiting for it.
+struct ClaimedSlot(Arc<ArcSerSlot>);
+
+impl ClaimedSlot {
+    fn set_success(self, key: DataKey, ticket: WriteTicket) {
+        let _ = self.0.result.set(Some((key, ticket)));
     }
+}
 
-    fn set_failed(&self) {
-        let _ = self.result.set(None);
+impl Drop for ClaimedSlot {
+    fn drop(&mut self) {
+        // Keeps the result of a slot that has one.
+        let _ = self.0.result.set(None);
     }
 }
 

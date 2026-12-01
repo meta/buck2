@@ -6,6 +6,10 @@ rust_library(
     name = "remote_execution",
     srcs = glob(["src/**/*.rs"]),
     test_deps = [
+        "fbsource//third-party/rust:blake3",
+        "fbsource//third-party/rust:hex",
+        "fbsource//third-party/rust:sha1",
+        "fbsource//third-party/rust:sha2",
         "fbsource//third-party/rust:tempfile",
     ],
     deps = [

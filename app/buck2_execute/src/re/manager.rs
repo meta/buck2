@@ -18,6 +18,7 @@ use std::sync::Weak;
 use std::time::Duration;
 
 use allocative::Allocative;
+use buck2_common::cas_digest::DigestAlgorithm;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::async_once_cell::AsyncOnceCell;
 use buck2_core::buck2_env;
@@ -105,6 +106,9 @@ pub struct RemoteExecutionConfig {
     pub materialization_path_hint: AbsNormPathBuf,
     /// Whether Buck is running in paranoid mode.
     pub is_paranoid_mode: bool,
+    /// The algorithms that the digests which the client is given were computed with. They do
+    /// not say so themselves.
+    pub digest_algorithms: Vec<DigestAlgorithm>,
 }
 
 impl RemoteExecutionConfig {
@@ -210,6 +214,7 @@ impl ReConnectionManager {
         logs_dir_path: Option<AbsNormPathBuf>,
         materialization_path_hint: AbsNormPathBuf,
         is_paranoid_mode: bool,
+        digest_algorithms: Vec<DigestAlgorithm>,
     ) -> Self {
         Self {
             data: RwLock::new(Weak::new()),
@@ -221,6 +226,7 @@ impl ReConnectionManager {
                 logs_dir_path,
                 materialization_path_hint,
                 is_paranoid_mode,
+                digest_algorithms,
             },
         }
     }

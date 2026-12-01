@@ -19,6 +19,8 @@ use std::time::Instant;
 use allocative::Allocative;
 use anyhow::Context;
 use buck2_common::cas_digest::CasDigestConfig;
+#[cfg(not(fbcode_build))]
+use buck2_common::cas_digest::DigestAlgorithm;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::MetaInternalExtraParams;
@@ -60,6 +62,10 @@ use remote_execution::ActionResultResponse;
 use remote_execution::BuckInfo;
 #[cfg(fbcode_build)]
 use remote_execution::ClientBuilderCommonMethods;
+#[cfg(not(fbcode_build))]
+use remote_execution::DigestFunction;
+#[cfg(not(fbcode_build))]
+use remote_execution::DigestFunctions;
 use remote_execution::DownloadRequest;
 use remote_execution::ExecuteRequest;
 use remote_execution::ExecuteWithProgressResponse;
@@ -1234,13 +1240,27 @@ impl RemoteExecutionClientImpl {
             };
 
             #[cfg(not(fbcode_build))]
-            let client = {
-                with_error_handler(
-                    op_name,
-                    "<none>",
-                    REClientBuilder::build_and_connect(&static_metadata.0).await,
-                )?
-            };
+            let client =
+                {
+                    let digest_functions = re_config.digest_algorithms.iter().filter_map(
+                        |algorithm| match algorithm {
+                            DigestAlgorithm::Sha1 => Some(DigestFunction::Sha1),
+                            DigestAlgorithm::Sha256 => Some(DigestFunction::Sha256),
+                            DigestAlgorithm::Blake3 => Some(DigestFunction::Blake3),
+                            // Not functions of the Remote Execution API.
+                            DigestAlgorithm::Blake3Keyed | DigestAlgorithm::Blake3KeyedTest => None,
+                        },
+                    );
+                    with_error_handler(
+                        op_name,
+                        "<none>",
+                        REClientBuilder::build_and_connect(
+                            &static_metadata.0,
+                            DigestFunctions::new(digest_functions),
+                        )
+                        .await,
+                    )?
+                };
 
             let respect_file_symlinks = {
                 #[cfg(fbcode_build)]

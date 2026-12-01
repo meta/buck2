@@ -190,6 +190,7 @@ fn help_prints_to_stdout_and_succeeds() {
         assert!(text.contains(heading), "--help has {heading}");
     }
     assert!(text.contains("--cascade-steps=<N>") && text.contains("cp-cascade"));
+    assert!(text.contains("-V, --version"));
     assert!(
         !text.contains('\x1b'),
         "no styling when stdout is not a terminal"
@@ -203,6 +204,35 @@ fn help_prints_to_stdout_and_succeeds() {
         summary.lines().count() < text.lines().count(),
         "-h is the shorter form"
     );
+}
+
+/// `--version` says which build the program is. A build that was given no revision is known
+/// by the first digits of the SHA-1 of the file that holds its code.
+#[test]
+fn version_says_which_build_the_program_is() {
+    let long = run(&["--version"]);
+    assert_eq!(long.status.code(), Some(0), "{}", stderr(&long));
+    let said = stdout(&long);
+    let build = said
+        .trim_end()
+        .strip_prefix("retrace ")
+        .unwrap_or_else(|| panic!("--version should start with the program's name: {said}"));
+    assert!(!build.is_empty(), "{said}");
+    if let Some(digits) = build.strip_prefix("build ") {
+        // The file that holds retrace's code is the program file, or the shared library a
+        // build keeps the code in. This test is built against the same library, so in such a
+        // build it is known by the same file.
+        let of_the_program =
+            retrace::build_id::digits_of(std::fs::File::open(bin()).unwrap()).unwrap();
+        let of_a_shared_library = retrace::build_id::identify();
+        assert!(
+            digits == of_the_program || format!("build {digits}") == of_a_shared_library,
+            "{said} should be known by the program file ({of_the_program}) or by the library \
+             this test shares with it ({of_a_shared_library})"
+        );
+    }
+    assert_eq!(stdout(&run(&["-V"])), said, "-V is the short form");
+    assert!(stderr(&long).is_empty(), "{}", stderr(&long));
 }
 
 #[test]

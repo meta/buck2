@@ -215,6 +215,8 @@ const HELP_OPT: (&str, &str, &str) = (
     "Print help (see a summary with '-h')",
 );
 
+const VERSION_OPT: (&str, &str) = ("-V, --version", "Print which build of retrace this is");
+
 const EXAMPLES: &[(&str, &str)] = &[
     ("retrace", "From a terminal: pick a recent build"),
     (
@@ -350,7 +352,7 @@ pub fn render(long: bool, styled: bool) -> String {
         .iter()
         .flat_map(|s| s.opts)
         .map(|o| 6 + opt_display(o).len())
-        .chain([2 + HELP_OPT.0.len()])
+        .chain([2 + HELP_OPT.0.len(), 2 + VERSION_OPT.0.len()])
         .max()
         .unwrap_or(0)
         + 2;
@@ -400,15 +402,24 @@ pub fn render(long: bool, styled: bool) -> String {
             " ".repeat(DETAIL_INDENT),
             HELP_OPT.2
         );
-    } else {
-        let pad = column.saturating_sub(2 + HELP_OPT.0.len());
         let _ = writeln!(
             out,
-            "  {}{}{}",
-            style.literal(HELP_OPT.0),
-            " ".repeat(pad),
-            HELP_OPT.1
+            "\n  {}\n{}{}",
+            style.literal(VERSION_OPT.0),
+            " ".repeat(DETAIL_INDENT),
+            VERSION_OPT.1
         );
+    } else {
+        for (flag, summary) in [(HELP_OPT.0, HELP_OPT.1), VERSION_OPT] {
+            let pad = column.saturating_sub(2 + flag.len());
+            let _ = writeln!(
+                out,
+                "  {}{}{}",
+                style.literal(flag),
+                " ".repeat(pad),
+                summary
+            );
+        }
     }
 
     if long {

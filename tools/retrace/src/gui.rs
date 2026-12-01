@@ -2080,20 +2080,18 @@ impl eframe::App for App {
                         let graph_path = graph_path.take();
                         let guess = *guess;
                         self.state = self.finish_load(res, run_sel, graph_path, prev, guess);
-                        match &self.state {
-                            // the parse is what knows the build's name
-                            State::Ready(r) => {
-                                let label = build_label(&r.tr, r.run_id.as_deref());
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
-                                    window_title(label.as_deref(), &r.tr.path),
-                                ));
-                            }
+                        let capture = match &self.state {
+                            // the parse is what knows the command's ID and its name
+                            State::Ready(r) => Some(Some(capture_name(&r.tr, r.run_id.as_deref()))),
                             // the window was titled for the command it has just declined to open
-                            State::Empty(Some(open::Notice::NothingToShow { .. })) => {
-                                ui.ctx()
-                                    .send_viewport_cmd(egui::ViewportCommand::Title(empty_title()));
-                            }
-                            _ => {}
+                            State::Empty(Some(open::Notice::NothingToShow { .. })) => Some(None),
+                            _ => None,
+                        };
+                        if let Some(capture) = capture {
+                            ui.ctx()
+                                .send_viewport_cmd(egui::ViewportCommand::Title(title(
+                                    capture.as_deref(),
+                                )));
                         }
                         ui.ctx().request_repaint();
                         return;
@@ -2868,15 +2866,6 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
     });
 }
 
-/// Short build identity for the titlebar: the revision this binary was
-/// built from when embedded. File timestamps do not establish build identity.
-fn build_identity() -> String {
-    if let Some(rev) = option_env!("BUCK_SCM_REV").or(option_env!("VERGEN_GIT_SHA")) {
-        return rev.chars().take(12).collect();
-    }
-    "build identity not embedded".to_owned()
-}
-
 /// The short name for a capture: the target patterns the build was
 /// launched with, e.g. `igios-no-extensions`. Long lists are elided —
 /// the Build overview carries the full set, and the full artifact path.
@@ -2896,22 +2885,44 @@ pub fn build_label(tr: &Trace, run_id: Option<&str>) -> Option<String> {
     })
 }
 
-/// The titlebar text. The build identity always leads, because a viewer
-/// window outlives rebuilds of its own binary: a stale process silently
-/// renders a trace with fields it cannot map (an "unaccounted" band that
-/// a newer build would have named). What follows names the capture —
-/// the build's own name when we have it, the artifact path when we do
-/// not.
-fn window_title(label: Option<&str>, path: &str) -> String {
-    match label {
-        Some(l) => format!("retrace @ {} \u{2014} {l}", build_identity()),
-        None => format!("retrace @ {} \u{2014} {path}", build_identity()),
+/// What the title bar calls the command on screen: its Command ID, then its own name, which
+/// is its targets when it recorded any and the file it was read from when it did not.
+fn capture_name(tr: &Trace, run_id: Option<&str>) -> String {
+    let name = build_label(tr, run_id).unwrap_or_else(|| tr.path.clone());
+    match command_id_of(tr, run_id) {
+        Some(id) => format!("{id} \u{2014} {name}"),
+        None => name,
     }
 }
 
-/// The titlebar text of a window with no command in it.
-fn empty_title() -> String {
-    format!("retrace @ {}", build_identity())
+/// The Command ID of the command on screen: `run_id` when the trace has such a run. When none
+/// was asked for it is the first run's, or failing a record of any run, that of the one run the
+/// actions name. A trace can know a run by its actions alone, with no record of the run itself.
+/// A run's record can come without an ID: that is no ID to show.
+fn command_id_of<'a>(tr: &'a Trace, run_id: Option<&'a str>) -> Option<&'a str> {
+    let id = match run_id {
+        Some(id) => {
+            let known = tr.runs.iter().any(|run| run.run == id)
+                || tr.run_ids.iter().any(|known| known == id);
+            known.then_some(id)
+        }
+        None => match (tr.runs.first(), tr.run_ids.as_slice()) {
+            (Some(run), _) => Some(run.run.as_str()),
+            (None, [only]) => Some(only.as_str()),
+            // with several runs and none chosen, no one command is on screen
+            (None, _) => None,
+        },
+    };
+    id.filter(|id| !id.is_empty())
+}
+
+/// The titlebar text: the program's name, then what names the `capture` on screen. A window
+/// with no command in it has none.
+fn title(capture: Option<&str>) -> String {
+    match capture {
+        Some(capture) => format!("retrace \u{2014} {capture}"),
+        None => "retrace".to_owned(),
+    }
 }
 
 /// The GUI entry point: spawn the parse on a worker thread so the
@@ -2949,10 +2960,8 @@ pub fn run_request(
     ingest_out: Option<std::path::PathBuf>,
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
-    let title = match &request {
-        Some(request) => window_title(None, &request.label()),
-        None => empty_title(),
-    };
+    // Until the command is read, the window is titled for what was asked for.
+    let title = title(request.as_ref().map(open::Request::label).as_deref());
     let app = App::initial(
         request,
         run_sel,
@@ -3929,11 +3938,10 @@ mod tests {
             build_label(&tr, None).as_deref(),
             Some("igios-no-extensions")
         );
-        assert!(
-            window_title(build_label(&tr, None).as_deref(), &tr.path)
-                .ends_with(" \u{2014} igios-no-extensions"),
-            "{}",
-            window_title(build_label(&tr, None).as_deref(), &tr.path)
+        assert_eq!(
+            title(Some(&capture_name(&tr, None))),
+            "retrace \u{2014} r1 \u{2014} igios-no-extensions",
+            "the title names the command by its ID, then by its targets"
         );
 
         // recovered from a pre-existing capture's argv
@@ -3959,7 +3967,81 @@ mod tests {
         // nothing recoverable: the window still says which file it holds
         let tr = write("none", "\"argv\":[\"buck2\",\"build\"]");
         assert_eq!(build_label(&tr, None), None);
-        assert!(window_title(None, &tr.path).ends_with(&tr.path));
+        assert_eq!(capture_name(&tr, None), format!("r1 \u{2014} {}", tr.path));
+    }
+
+    #[test]
+    fn the_title_names_the_command_on_screen() {
+        assert_eq!(title(None), "retrace", "a window with no command in it");
+        assert_eq!(
+            title(Some("the newest local command")),
+            "retrace \u{2014} the newest local command",
+            "while a command loads, the window is titled for what was asked for"
+        );
+        assert_eq!(
+            title(Some("b3a1820a-d7e2-42e9-a266-b15533946c01 \u{2014} //a:a")),
+            "retrace \u{2014} b3a1820a-d7e2-42e9-a266-b15533946c01 \u{2014} //a:a"
+        );
+    }
+
+    /// A trace can hold several commands: the title names the one on screen.
+    #[test]
+    fn the_title_names_the_run_that_was_asked_for() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("retrace-title-{}-runs.json", std::process::id()));
+        let run = |id: &str, target: &str| {
+            format!(
+                "{{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
+                 \"args\":{{\"run\":\"{id}\",\"targets\":[\"{target}\"]}}}},\n"
+            )
+        };
+        std::fs::write(
+            &path,
+            format!("[\n{}{}", run("first", "//a:a"), run("second", "//b:b")),
+        )
+        .unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(capture_name(&tr, None), "first \u{2014} //a:a");
+        assert_eq!(capture_name(&tr, Some("second")), "second \u{2014} //b:b");
+        assert_eq!(
+            capture_name(&tr, Some("no such run")),
+            tr.path,
+            "a run the trace does not have has no ID to show"
+        );
+
+        // A trace can know a run by its actions alone, with no record of the run itself.
+        let path = dir.join(format!("retrace-title-{}-actions.json", std::process::id()));
+        std::fs::write(
+            &path,
+            "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a (rustc)\",\"ts\":1000,\"dur\":10,\
+             \"pid\":1,\"tid\":0,\"args\":{\"run\":\"only-on-actions\"}},\n",
+        )
+        .unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(tr.runs.is_empty(), "the trace has no record of a run");
+        assert_eq!(
+            capture_name(&tr, Some("only-on-actions")),
+            format!("only-on-actions \u{2014} {}", tr.path)
+        );
+        assert_eq!(
+            capture_name(&tr, None),
+            format!("only-on-actions \u{2014} {}", tr.path),
+            "the one run the actions name is the one on screen, chosen or not"
+        );
+
+        // A run whose record gives no ID has none to show.
+        let path = dir.join(format!("retrace-title-{}-unnamed.json", std::process::id()));
+        std::fs::write(
+            &path,
+            "[\n{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
+             \"args\":{\"targets\":[\"//a:a\"]}},\n",
+        )
+        .unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(capture_name(&tr, None), "//a:a");
     }
 
     /// The frontier is both the button count and the list behind it, so
@@ -4097,7 +4179,7 @@ mod tests {
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
     /// and `help` prints to the terminal.
-    const NO_DRAWN_TEXT: &[&str] = &["config", "graph", "help", "ingest", "interrupt"];
+    const NO_DRAWN_TEXT: &[&str] = &["build_id", "config", "graph", "help", "ingest", "interrupt"];
 
     /// Every source that produces text the window draws. A symbol is
     /// only ever a `\u{...}` escape or a literal in one of these, so

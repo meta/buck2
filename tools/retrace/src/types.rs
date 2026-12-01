@@ -1171,11 +1171,17 @@ impl Trace {
     /// on the command line. Empty when the capture records none and the
     /// argv recovery found nothing.
     pub fn run_targets(&self, run_id: Option<&str>) -> &[String] {
-        let r = match run_id {
+        self.run_named(run_id)
+            .and_then(|r| r.targets.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// The run with the Command ID `run_id`, or the trace's first run when none is asked for.
+    pub fn run_named(&self, run_id: Option<&str>) -> Option<&RunInfo> {
+        match run_id {
             Some(id) => self.runs.iter().find(|r| r.run == id),
             None => self.runs.first(),
-        };
-        r.and_then(|r| r.targets.as_deref()).unwrap_or(&[])
+        }
     }
 }
 

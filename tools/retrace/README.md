@@ -288,6 +288,21 @@ when comparing it with a GUI cascade.
   lane, without clearing filters or selection.
 - **F** fits time; **Shift+F** fits both time and lanes.
 
+## Window title and version
+
+The title bar names the command on screen by its Command ID, the UUID that buck2
+gives every command, and then by its targets:
+`retrace — b3a1820a-d7e2-42e9-a266-b15533946c01 — //a:a, //b:b`. A command that
+recorded no targets is named by the file it was read from.
+
+`retrace --version` says which build of retrace a program is, for example
+`retrace build a9993e364706`. The digits are the first twelve of the SHA-1 of the
+file that holds retrace's code, which `shasum` or `sha1sum` prints for the same
+file. That file is the program file, except in a build that keeps the code in a
+shared library, as Buck's development modes do; such a build is known by the
+library. A build that was given its source revision at compile time, in
+`BUCK_SCM_REV` or `VERGEN_GIT_SHA`, prints that revision instead.
+
 ## Settings
 
 Retrace reads an optional TOML file at startup: `$RETRACE_CONFIG` if set,

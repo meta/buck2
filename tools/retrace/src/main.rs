@@ -261,6 +261,10 @@ fn main() {
         print_help(false, true);
         std::process::exit(0);
     }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("retrace {}", retrace::build_id::identify());
+        std::process::exit(0);
+    }
     // The binary is the only caller: tests and the snapshot suite read
     // the built-in palette, so a developer's config file cannot move a
     // baseline render.

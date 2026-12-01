@@ -418,7 +418,6 @@ pub struct CommonStarlarkOptions {
     ///    analysis/cell//buck2/app/buck2_action_impl:buck2_action_impl (cfg:linux-x86_64#27ac5723e0c99706)
     ///    load/cell//build_defs/json.bzl
     ///    load/prelude//playground/test.bxl
-    ///    load/cell//build_defs/json.bzl@other_cell
     ///    load_buildfile/fbcode//third-party-buck/platform010/build/ncurses
     ///    load_packagefile/fbcode//cli/rust/cli_delegate
     ///    anon_analysis/anon//:_anon_link_rule (anon: 766183dc9b6f680a) (fbcode//buck2/platform/execution:linux-x86_64#08961b14cfb182aa)

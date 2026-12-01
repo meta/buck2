@@ -270,9 +270,7 @@ def _get_test_info(
 
     test_device_type = AppleTestDeviceType(ctx.attrs.test_device_type)
     if test_device_type == AppleTestDeviceType("default"):
-        # determine the device type from the sdk and platform
-        sdk_name = get_apple_sdk_name(ctx)
-        test_device_type = get_default_test_device(sdk = sdk_name, platform = ctx.attrs.default_target_platform)
+        test_device_type = get_default_test_device(sdk = get_apple_sdk_name(ctx))
     labels.append(tpx_label_for_test_device_type(test_device_type))
 
     remote_execution_properties = None # @oss-enable

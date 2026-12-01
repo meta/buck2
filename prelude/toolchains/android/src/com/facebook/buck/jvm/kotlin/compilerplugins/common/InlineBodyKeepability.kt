@@ -1398,9 +1398,14 @@ class InlineBodyKeepability(
       }
       if (!callable.origin.fromSource) {
         // `entries` of a library enum reads an `$EntriesMappings` class generated next to the
-        // caller.
+        // caller. A property of that name in a class that resolves and is not an enum class
+        // (`Map.entries`) reads no such class.
         return callableId.asSingleFqName() != ENUM_ENTRIES_FUNCTION &&
-            !(callable is FirPropertySymbol && callableId.callableName.asString() == "entries")
+            !(callable is FirPropertySymbol &&
+                callableId.callableName.asString() == "entries" &&
+                callableId.classId?.let(::regularClass)?.classKind.let {
+                  it == null || it == ClassKind.ENUM_CLASS
+                })
       }
       val status = (callable.fir as? FirMemberDeclaration)?.status as? FirResolvedDeclarationStatus
       // The kept body calls a private member, and a protected one unless the inline function is

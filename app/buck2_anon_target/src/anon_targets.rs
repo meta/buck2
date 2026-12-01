@@ -348,17 +348,11 @@ impl AnonTargetKey {
             BaseDeferredKey::AnonTarget(anon) => anon.global_cfg_options(),
             BaseDeferredKey::BxlLabel(bxl) => bxl.0.global_cfg_options(),
         };
-        let anon_target = match (&rule_type.path, global_cfg_options) {
-            (BzlOrBxlPath::Bzl(_), _) => {
-                AnonTarget::new(rule_type, name, attrs, exec_cfg, AnonTargetVariant::Bzl)
+        let variant = match (&rule_type.path, global_cfg_options) {
+            (BzlOrBxlPath::Bzl(_), _) => AnonTargetVariant::Bzl,
+            (BzlOrBxlPath::Bxl(_), Some(global_cfg_options)) => {
+                AnonTargetVariant::Bxl(global_cfg_options)
             }
-            (BzlOrBxlPath::Bxl(_), Some(global_cfg_options)) => AnonTarget::new(
-                rule_type,
-                name,
-                attrs,
-                exec_cfg,
-                AnonTargetVariant::Bxl(global_cfg_options),
-            ),
             (BzlOrBxlPath::Bxl(bxl_file_path), None) => {
                 return Err(internal_error!(
                     "Bxl anon target defined at {} must have global configuration options.",
@@ -367,7 +361,9 @@ impl AnonTargetKey {
             }
         };
 
-        Ok(Self(Arc::new(anon_target)))
+        Ok(Self(AnonTarget::intern_new(
+            rule_type, name, attrs, exec_cfg, variant,
+        )))
     }
 
     /// We need to parse a TargetLabel from a String, but it doesn't matter if the pieces aren't

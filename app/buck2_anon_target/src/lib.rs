@@ -9,6 +9,7 @@
  */
 
 #![feature(deref_patterns)]
+#![feature(min_specialization)]
 
 use std::sync::Once;
 

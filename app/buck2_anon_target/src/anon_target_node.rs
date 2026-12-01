@@ -14,6 +14,7 @@ use std::fmt::Write;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use buck2_analysis::analysis::env::RuleAnalysisAttrResolutionContext;
@@ -41,6 +42,7 @@ use buck2_data::ToProtoMessage;
 use buck2_data::action_key_owner::BaseDeferredKeyProto;
 use buck2_error::internal_error;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+use buck2_hash::BuckDashMap;
 use buck2_hash::BuckFixedSortedMap;
 use buck2_hash::BuckHasher;
 use buck2_hash::BuckMutInsertionMap;
@@ -56,6 +58,7 @@ use cmp_any::PartialEqAny;
 use compact_str::CompactString;
 use dupe::Dupe;
 use pagable::Pagable;
+use pagable::PagableInternArc;
 use pagable::pagable_typetag;
 use starlark::environment::Module;
 use starlark::eval::Evaluator;
@@ -105,6 +108,9 @@ pub(crate) enum AnonTargetVariant {
     Bxl(GlobalCfgOptions),
 }
 
+static ANON_TARGET_INTERNER: LazyLock<BuckDashMap<ContentIdentity<AnonTarget>, Arc<AnonTarget>>> =
+    LazyLock::new(BuckDashMap::default);
+
 impl fmt::Display for AnonTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -129,6 +135,16 @@ impl StrongHash for AnonTarget {
     }
 }
 
+impl PagableInternArc for AnonTarget {
+    fn pagable_intern_arc(arc: Arc<Self>) -> Arc<Self> {
+        ANON_TARGET_INTERNER
+            .entry(arc.strong_hash)
+            .or_insert(arc)
+            .value()
+            .dupe()
+    }
+}
+
 pagable::register_typetag!(AnonTarget as dyn DynEvalKindKey);
 
 impl AnonTarget {
@@ -140,7 +156,7 @@ impl AnonTarget {
         }
     }
 
-    pub(crate) fn new(
+    fn new(
         rule_type: Arc<StarlarkRuleType>,
         name: TargetLabel,
         attrs: AnonAttrValues,
@@ -179,6 +195,29 @@ impl AnonTarget {
     /// The 64-bit strong hash, which names the output directory.
     pub(crate) fn strong_hash64(&self) -> u64 {
         self.strong_hash.prefix64()
+    }
+
+    /// The only way to obtain an `AnonTarget`: constructs it and returns the
+    /// canonical allocation. Every requester of an equal target shares one
+    /// `Arc`, as do the DICE key index and anything retaining requested keys.
+    /// The intern key is the target's content identity. Entries live for the
+    /// daemon lifetime, like the DICE key index entries that reference them.
+    pub(crate) fn intern_new(
+        rule_type: Arc<StarlarkRuleType>,
+        name: TargetLabel,
+        attrs: AnonAttrValues,
+        exec_cfg: ConfigurationNoExec,
+        variant: AnonTargetVariant,
+    ) -> Arc<AnonTarget> {
+        Self::new(rule_type, name, attrs, exec_cfg, variant).intern()
+    }
+
+    fn intern(self) -> Arc<AnonTarget> {
+        ANON_TARGET_INTERNER
+            .entry(self.strong_hash)
+            .or_insert_with(|| Arc::new(self))
+            .value()
+            .dupe()
     }
 
     pub(crate) fn name(&self) -> &TargetLabel {
@@ -479,5 +518,52 @@ mod tests {
                 assert_ne!(out_path(&targets[i]), out_path(&targets[j]));
             }
         }
+    }
+
+    /// A target that paging reads back is the interned allocation.
+    #[test]
+    fn paged_in_target_is_the_interned_one() -> pagable::Result<()> {
+        use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+        use dupe::Dupe;
+        use pagable::PagableDeserialize;
+        use pagable::PagableSerialize;
+        use pagable::testing::TestingDeserializer;
+        use pagable::testing::TestingSerializer;
+
+        let target = shadow("root//pkg:paged").intern();
+        let mut serializer = TestingSerializer::new();
+        target.pagable_serialize(&mut serializer)?;
+        let bytes = serializer.finish();
+        let read = Arc::<AnonTarget>::pagable_deserialize(&mut TestingDeserializer::new(&bytes))?;
+        assert!(Arc::ptr_eq(&read, &target));
+
+        let key = BaseDeferredKey::AnonTarget(target.dupe());
+        let mut serializer = TestingSerializer::new();
+        key.pagable_serialize(&mut serializer)?;
+        let bytes = serializer.finish();
+        let read = BaseDeferredKey::pagable_deserialize(&mut TestingDeserializer::new(&bytes))?;
+        let BaseDeferredKey::AnonTarget(read) = read else {
+            panic!("expected an anon target key, got {read}");
+        };
+        assert!(
+            std::ptr::addr_eq(Arc::as_ptr(&read), Arc::as_ptr(&target)),
+            "a key read back through `BaseDeferredKey` should be the interned target"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interning_dedups_identical_targets() {
+        let a = shadow("root//pkg:interned_a").intern();
+        let b = shadow("root//pkg:interned_a").intern();
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "identical targets must intern to one allocation"
+        );
+        let c = shadow("root//pkg:interned_c").intern();
+        assert!(
+            !Arc::ptr_eq(&a, &c),
+            "distinct targets must not share an allocation"
+        );
     }
 }

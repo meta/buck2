@@ -189,7 +189,6 @@ pub struct LoadedTrace {
     pub tr: Trace,
     /// Conversion warnings retained for a GUI launched without a terminal.
     pub notices: Vec<String>,
-    pub status_lines: Vec<String>,
     /// Also applies when a busy or unsupported preload falls back to Ready's
     /// serial graph worker; zero retains the caller's uncapped choice.
     max_input_bytes: u64,
@@ -260,7 +259,6 @@ pub(super) fn load_cancellable(
     Ok(LoadedTrace {
         tr,
         notices: Vec::new(),
-        status_lines: Vec::new(),
         max_input_bytes: opts.max_input_bytes,
         preload,
         #[cfg(test)]

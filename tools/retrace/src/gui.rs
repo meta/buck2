@@ -823,8 +823,8 @@ pub struct Ready {
     /// The Open menu's own state. It only ever records what was asked
     /// for; the app is what replaces the trace.
     pub open: open::OpenState,
+    /// What converting this command's event log warned about, shown until dismissed.
     pub open_warnings: Vec<String>,
-    pub open_status_lines: Vec<String>,
     pub toast: Option<(String, Instant)>,
     pub an: Option<Box<Analysis>>,
     pub an_running: Option<Worker<anyhow::Result<Box<Analysis>>>>,
@@ -895,12 +895,10 @@ impl Ready {
         graph_path: Option<String>,
     ) -> Self {
         let notices = std::mem::take(&mut loaded.notices);
-        let status_lines = std::mem::take(&mut loaded.status_lines);
         let (tr, pending, max_input_bytes) = loaded.into_parts();
         let mut ready =
             Self::new_with_pending_graph(tr, run_id, graph_path, pending, max_input_bytes);
         ready.open_warnings = notices;
-        ready.open_status_lines = status_lines;
         ready
     }
 
@@ -1055,7 +1053,6 @@ impl Ready {
             native_popups: config::get().behavior.native_popups.unwrap_or(true),
             open: open::OpenState::default(),
             open_warnings: Vec::new(),
-            open_status_lines: Vec::new(),
             toast: None,
             an: None,
             an_running: None,
@@ -1964,7 +1961,6 @@ fn load(
     converting: &AtomicBool,
 ) -> anyhow::Result<LoadedTrace> {
     let mut warnings = Vec::new();
-    let mut status_lines = Vec::new();
     let path = match request.source {
         open::Request::Trace(p) => p,
         open::Request::Ingest(src, from) => {
@@ -1973,7 +1969,6 @@ fn load(
             for status in &output.status_lines {
                 eprintln!("{status}");
             }
-            status_lines = output.status_lines;
             warnings = output.warnings;
             output.trace_path
         }
@@ -1991,7 +1986,6 @@ fn load(
         cancel,
     )?;
     loaded.notices = warnings;
-    loaded.status_lines = status_lines;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "load canceled");
     Ok(loaded)
 }
@@ -2359,23 +2353,19 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     }
 
     // ---- health banner (capture warnings are never silent) ----
-    if !app.open_warnings.is_empty() || !app.open_status_lines.is_empty() {
+    if !app.open_warnings.is_empty() {
         let mut dismiss = false;
         egui::Panel::top("open-warnings").show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Event-log open completed");
+                ui.strong("Event-log warnings");
                 dismiss = ui.small_button("Dismiss").clicked();
             });
             for warning in &app.open_warnings {
                 ui.label(warning);
             }
-            for status in &app.open_status_lines {
-                ui.weak(status);
-            }
         });
         if dismiss {
             app.open_warnings.clear();
-            app.open_status_lines.clear();
         }
     }
     if !app.tr.health.warnings.is_empty() {
@@ -3259,6 +3249,16 @@ mod tests {
             matches!(&ready.open.req, Some(open::Request::Trace(path)) if *path == picked),
             "a file picked in a dialog that the replaced command had up should open"
         );
+    }
+
+    #[test]
+    fn conversion_warnings_reach_the_window() {
+        let path = crate::testdata("smoke-trace.json");
+        let mut loaded = load_pipeline::load(&path, &parse::LoadOpts::default(), None, false)
+            .expect("should load the smoke trace");
+        loaded.notices = vec!["only the readable prefix is shown".to_owned()];
+        let ready = Ready::from_loaded(loaded, None, None).expect("should select the only run");
+        assert_eq!(ready.open_warnings, ["only the readable prefix is shown"]);
     }
 
     #[test]

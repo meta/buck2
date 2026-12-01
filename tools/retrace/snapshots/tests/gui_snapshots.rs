@@ -283,6 +283,25 @@ fn shell_smoke() {
     snapshot(&mut h, "shell_smoke");
 }
 
+/// A conversion that warned says so above the menu bar until dismissed. One that did not adds
+/// nothing there.
+#[test]
+fn conversion_warnings_show_until_dismissed() {
+    let mut h = harness(ready());
+    assert!(h.query_by_label("Event-log warnings").is_none());
+
+    let warning = "the log stopped decoding 7 records in: fixture";
+    h.state_mut().open_warnings = vec![warning.to_owned()];
+    h.run();
+    h.get_by_label("Event-log warnings");
+    h.get_by_label(warning);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss")
+        .click();
+    h.run();
+    assert!(h.query_by_label("Event-log warnings").is_none());
+    assert!(h.state().open_warnings.is_empty());
+}
+
 #[test]
 fn command_timeline_without_profile_does_not_claim_whole_command_duration() {
     let mut app = ready();

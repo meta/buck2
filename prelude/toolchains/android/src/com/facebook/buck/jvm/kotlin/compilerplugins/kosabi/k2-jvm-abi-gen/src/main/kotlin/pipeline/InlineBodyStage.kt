@@ -55,19 +55,24 @@ import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirBlock
 import org.jetbrains.kotlin.fir.expressions.FirExpression
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
+import org.jetbrains.kotlin.fir.expressions.FirQualifiedAccessExpression
 import org.jetbrains.kotlin.fir.languageVersionSettings
 import org.jetbrains.kotlin.fir.references.FirNamedReference
+import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
 import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.coneType
+import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
@@ -221,11 +226,17 @@ internal class InlineBodyStage : AbiGenStage {
                   }) == JvmClosureGenerationScheme.INDY,
       )
       val kept = mutableListOf<FirFunction>()
+      // The functions of the stand-in files, and the file of each. A stand-in body is kept only
+      // when a kept body inlines it (transitively), for that body to inline it; the dependency's
+      // own build checks the others.
+      val standInFiles: MutableMap<FirFunction, String> = IdentityHashMap()
+      for (firFile in output.fir) {
+        val path = firFile.sourceFile?.path ?: continue
+        if (path in standInPaths) forEachFunction(firFile.declarations) { standInFiles[it] = path }
+      }
       for (firFile in output.fir) {
         if (firFile.sourceFile?.path in stubPaths) continue
-        // A stand-in body is kept when it can be, for the module's kept bodies to inline; the
-        // dependency's own build checks it.
-        val standIn = firFile.sourceFile?.path in standInPaths
+        if (firFile.sourceFile?.path in standInPaths) continue
         forEachFunction(firFile.declarations) {
           when {
             !rule.isCandidate(it) -> {}
@@ -262,7 +273,6 @@ internal class InlineBodyStage : AbiGenStage {
                 }
               }
             }
-            standIn -> {}
             else ->
                 skipBody(
                     messageCollector,
@@ -273,18 +283,59 @@ internal class InlineBodyStage : AbiGenStage {
         }
       }
       // The backend inlines a private inline callee's body into the kept body, so that body is
-      // restored too, and the IR stripper keeps the callee in its class or file.
+      // restored too, and the IR stripper keeps the callee in its class or file. The same holds
+      // for a stand-in inline callee.
       while (kept.isNotEmpty()) {
         val function = kept.removeAt(kept.lastIndex)
         if (!keptFirFunctions.add(function)) continue
+        standInFiles[function]?.let { keptStandInPaths += it }
         for (callee in rule.privateInlineCalleesOf(function)) {
           // The caller is keepable only when its private inline callees are.
+          check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
+          kept += callee
+        }
+        for (callee in inlineCalleesOf(function)) {
+          if (callee !in standInFiles) continue
+          // The caller is keepable only when its same-module inline callees are.
           check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
           kept += callee
         }
       }
       numberingPlaceholders += rule.numberingPlaceholders(keptFirFunctions)
     }
+  }
+
+  /**
+   * The paths of the stand-in files that declare a kept body: the files whose IR the backend needs.
+   * See [decide].
+   */
+  val keptStandInPaths: MutableSet<String> = HashSet()
+
+  /** The inline functions and inline property accessors that [function] calls. */
+  private fun inlineCalleesOf(function: FirFunction): List<FirFunction> {
+    val callees = mutableListOf<FirFunction>()
+    function.acceptChildren(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirQualifiedAccessExpression) {
+              when (
+                  val callee =
+                      (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+              ) {
+                is FirNamedFunctionSymbol -> callees += callee.unwrapFakeOverrides().fir
+                is FirPropertySymbol ->
+                    callee.unwrapFakeOverrides().fir.let { property ->
+                      property.getter?.let { callees += it }
+                      property.setter?.let { callees += it }
+                    }
+                else -> {}
+              }
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return callees.filter { it.isInline }
   }
 
   private fun forEachFunction(declarations: List<FirDeclaration>, action: (FirFunction) -> Unit) {

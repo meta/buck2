@@ -30,6 +30,7 @@ import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment
 import org.jetbrains.kotlin.cli.jvm.compiler.VfsBasedProjectEnvironment
 import org.jetbrains.kotlin.cli.jvm.config.addJavaSourceRoot
+import org.jetbrains.kotlin.cli.jvm.config.javaSourceRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.com.intellij.openapi.diagnostic.Logger
 import org.jetbrains.kotlin.com.intellij.openapi.project.Project
@@ -120,6 +121,9 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
   private var standIns = StandInSources(emptyList())
 
+  /** The Java source roots of the module itself, without the Java stand-ins. */
+  private var ownJavaSourceRoots: Set<String> = emptySet()
+
   // Annotations a code-rewriting plugin is configured to read in THIS compilation:
   // allopen's explicit `annotation=` values plus its preset expansions (spring, quarkus,
   // micronaut, jpa). InlineBodyKeepability subtracts these from its allowlist, so a
@@ -143,6 +147,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
             ?.let(StandInSources::readPaths) ?: emptyList()
     val (standInJavaPaths, standInKotlinPaths) = standInPaths.partition { it.endsWith(".java") }
+    ownJavaSourceRoots = configuration.javaSourceRoots
     val updatedConfiguration =
         configuration.copy().apply {
           retainOutputInMemoryCompat()
@@ -637,10 +642,24 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       if (composeAbiEnabled) {
         add(pipeline.composeAbi.createCallSiteExtension())
       }
+      if (!standIns.isEmpty()) add(standIns.createLazyFacadeExtension())
     }
 
+    // A mixed module's javac step reads the classes of the Kotlin stand-ins that its Java sources
+    // reference (standInClassesDir).
+    val irInput =
+        standIns.forIr(
+            analysisResults,
+            pipeline.inlineBodies.keptStandInPaths,
+            alsoKeptPaths =
+                if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) == null) {
+                  emptySet()
+                } else {
+                  standIns.javaReferencedPaths(analysisResults, ownJavaSourceRoots)
+                },
+        )
     val (moduleFragment, components, pluginContext, irActualizedResult, _, symbolTable) =
-        analysisResults.convertToIrAndActualizeForJvmCompat(
+        irInput.convertToIrAndActualizeForJvmCompat(
             extensions,
             configuration,
             environment.diagnosticsReporter,

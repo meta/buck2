@@ -14,11 +14,40 @@ package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isGeneratedFromStub
 import java.io.File
+import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.output.OutputFile
+import org.jetbrains.kotlin.backend.jvm.classNameOverride
+import org.jetbrains.kotlin.backend.jvm.createJvmFileFacadeClass
+import org.jetbrains.kotlin.descriptors.SourceElement
+import org.jetbrains.kotlin.fileClasses.JvmFileClassUtil
+import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
+import org.jetbrains.kotlin.fir.declarations.FirCallableDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirFile
+import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
+import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
+import org.jetbrains.kotlin.fir.psi
+import org.jetbrains.kotlin.fir.resolve.providers.firProvider
+import org.jetbrains.kotlin.fir.symbols.SymbolInternals
+import org.jetbrains.kotlin.fir.types.classId
+import org.jetbrains.kotlin.fir.types.coneTypeOrNull
+import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrExternalPackageFragment
+import org.jetbrains.kotlin.ir.declarations.IrMemberWithContainerSource
+import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrProperty
+import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
+import org.jetbrains.kotlin.ir.util.createThisReceiverParameter
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
+import org.jetbrains.kotlin.resolve.jvm.JvmClassName
 
 /**
  * The Kotlin sources of dependencies that stand in for their ABIs (`standInSources`).
@@ -29,6 +58,12 @@ import org.jetbrains.kotlin.psi.KtNamedDeclaration
  * nothing to the output: their class files and package parts are dropped. Unlike stubs, their
  * inline bodies are kept when they can be; one that cannot is not an error, and their declarations
  * are not validated.
+ *
+ * Only the stand-in files that declare a kept inline body are converted to IR ([forIr]): the
+ * backend inlines a same-module callee from its lowered IR. The module's references to the
+ * declarations of the other stand-in files become lazy IR declarations, as references to a
+ * dependency's jar do, so their classes are neither built nor generated, and nothing in them that
+ * the module does not reach can fail it.
  */
 internal class StandInSources(
     val files: List<KtFile>,
@@ -98,6 +133,168 @@ internal class StandInSources(
     log.unknownReturnValueStatuses.removeAll { owns(it.owner) }
     log.errorTypedApiMembers.removeAll { owns(it.owner) }
     log.uncomputedAppliers.removeAll { owns(it.declaration) }
+  }
+
+  /**
+   * The stand-in files whose classes a javac step of the module's own Java sources ([ownJavaRoots],
+   * files or directories) may read (`standInClassesDir`): a file that declares a top-level class or
+   * a facade class whose simple name the Java sources spell, and the files declaring the stand-in
+   * supertypes of those classes and of the module's own classes, transitively. A name-based
+   * over-approximation; a Java reference that it misses fails that javac step, not this
+   * compilation.
+   */
+  @OptIn(DirectDeclarationsAccess::class)
+  fun javaReferencedPaths(
+      analysisResults: FrontendOutputCompat,
+      ownJavaRoots: Collection<String>,
+  ): Set<String> {
+    if (files.isEmpty()) return emptySet()
+    val words = HashSet<String>()
+    val identifier = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
+    for (root in ownJavaRoots) {
+      File(root)
+          .walk()
+          .filter { it.isFile && it.name.endsWith(".java") }
+          .forEach { file ->
+            identifier.findAll(file.readText()).forEach { words += it.value }
+          }
+    }
+    val result = HashSet<String>()
+    val pending = ArrayDeque<FirFile>()
+    for (output in analysisResults.outputs) {
+      for (firFile in output.fir) {
+        val path = firFile.sourceFile?.path ?: continue
+        if (path !in paths) {
+          pending += firFile
+          continue
+        }
+        val ktFile = firFile.psi as? KtFile
+        val facade = ktFile?.let { JvmFileClassUtil.getFileClassInfoNoResolve(it) }
+        val names =
+            firFile.declarations.filterIsInstance<FirRegularClass>().map { it.name.asString() } +
+                listOfNotNull(
+                    facade?.fileClassFqName?.shortName()?.asString(),
+                    facade?.facadeClassFqName?.shortName()?.asString(),
+                )
+        if (names.any { it in words } && result.add(path)) pending += firFile
+      }
+      while (pending.isNotEmpty()) {
+        val firFile = pending.removeFirst()
+        forEachClass(firFile.declarations) { firClass ->
+          for (superTypeRef in firClass.superTypeRefs) {
+            val classId = superTypeRef.coneTypeOrNull?.classId ?: continue
+            val superFile =
+                output.session.firProvider.getFirClassifierContainerFileIfAny(classId) ?: continue
+            val superPath = superFile.sourceFile?.path ?: continue
+            if (superPath in paths && result.add(superPath)) pending += superFile
+          }
+        }
+      }
+    }
+    return result
+  }
+
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun forEachClass(declarations: List<FirDeclaration>, action: (FirRegularClass) -> Unit) {
+    for (declaration in declarations) {
+      if (declaration is FirRegularClass) {
+        action(declaration)
+        forEachClass(declaration.declarations, action)
+      }
+    }
+  }
+
+  /**
+   * [analysisResults] without the stand-in files that declare no kept inline body
+   * ([keptStandInPaths]) and that are not in [alsoKeptPaths].
+   */
+  fun forIr(
+      analysisResults: FrontendOutputCompat,
+      keptStandInPaths: Set<String>,
+      alsoKeptPaths: Set<String> = emptySet(),
+  ): FrontendOutputCompat {
+    if (files.isEmpty()) return analysisResults
+    return frontendOutputCompat(
+        analysisResults.outputs.map { output ->
+          moduleFrontendOutputCompat(
+              output.session,
+              output.scopeSession,
+              output.fir.filter { file ->
+                val path = file.sourceFile?.path
+                path !in paths || path in keptStandInPaths || path in alsoKeptPaths
+              },
+          )
+        },
+    )
+  }
+
+  /**
+   * Gives the lazy top-level functions and properties of the stand-in files that [forIr] left out
+   * the file facade class that the JVM backend calls them on. The backend finds the facade of a
+   * dependency's declaration in the class file that it was read from
+   * (`ExternalPackageParentPatcherLowering`); a stand-in declaration has none, so the facade is
+   * named from the stand-in's source file.
+   */
+  fun createLazyFacadeExtension(): IrGenerationExtension =
+      object : IrGenerationExtension {
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          val facades = HashMap<String, IrClass>()
+          moduleFragment.acceptChildren(
+              object : IrElementVisitorVoidCompat() {
+                override fun visitElement(element: IrElement) {
+                  element.acceptChildren(this, null)
+                  if (element is IrMemberAccessExpression<*>) patch(element, facades)
+                }
+              },
+              null,
+          )
+        }
+      }
+
+  @OptIn(SymbolInternals::class)
+  private fun patch(expression: IrMemberAccessExpression<*>, facades: MutableMap<String, IrClass>) {
+    val callee = expression.symbol.owner as? IrMemberWithContainerSource ?: return
+    val parent = callee.parent as? IrExternalPackageFragment ?: return
+    if (callee.containerSource != null) return
+    val fir =
+        ((callee as? AbstractFir2IrLazyDeclaration<*>)?.fir as? FirCallableDeclaration)?.let {
+          (it as? FirPropertyAccessor)?.propertySymbol?.fir ?: it
+        } ?: return
+    val file = fir.moduleData.session.firProvider.getFirCallableContainerFile(fir.symbol) ?: return
+    if (file.sourceFile?.path !in paths) return
+    val ktFile = file.psi as? KtFile ?: return
+    val info = JvmFileClassUtil.getFileClassInfoNoResolve(ktFile)
+    val facadeName =
+        JvmClassName.byFqNameWithoutInnerClasses(
+            if (info.withJvmMultifileClass) info.facadeClassFqName else info.fileClassFqName,
+        )
+    val facade =
+        facades.getOrPut(facadeName.internalName) {
+          createJvmFileFacadeClass(
+              if (info.withJvmMultifileClass) IrDeclarationOrigin.JVM_MULTIFILE_CLASS
+              else IrDeclarationOrigin.FILE_CLASS,
+              facadeName.fqNameForTopLevelClassMaybeWithDollars.shortName(),
+              SourceElement.NO_SOURCE,
+          )
+              .also {
+                it.createThisReceiverParameter()
+                it.classNameOverride = facadeName
+                it.parent = parent
+              }
+        }
+    callee.parent = facade
+    val property =
+        when (callee) {
+          is IrProperty -> callee
+          is IrSimpleFunction -> callee.correspondingPropertySymbol?.owner
+          else -> null
+        }
+    if (property != null) {
+      property.parent = facade
+      property.getter?.parent = facade
+      property.setter?.parent = facade
+      property.backingField?.parent = facade
+    }
   }
 
   companion object {

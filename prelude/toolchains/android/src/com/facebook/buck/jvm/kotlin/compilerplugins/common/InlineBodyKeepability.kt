@@ -270,7 +270,9 @@ private fun comparesWithNonLiteral(condition: FirExpression): Boolean {
 }
 
 /**
- * Decides whether the body of a non-private inline function can be kept in the source-only ABI.
+ * Decides whether the body of a non-private inline function can be kept in the source-only ABI,
+ * and, with [lowerableOnly], whether that of a private inline function that such a body calls can
+ * be restored with it.
  *
  * Every declaration the function's signature and body reference (calls, types, implicit receivers
  * and type arguments) must be declared in this module's own Kotlin sources or be a library
@@ -333,8 +335,52 @@ class InlineBodyKeepability(
     return result
   }
 
+  /**
+   * A private inline function of this module, which a kept body may call: the backend inlines its
+   * body into the kept body, so the ABI restores that body too (see [privateInlineCalleesOf]).
+   */
+  fun isPrivateInlineFunction(function: FirFunction): Boolean =
+      function.symbol is FirNamedFunctionSymbol &&
+          function.isInline &&
+          (function.status as? FirResolvedDeclarationStatus)?.visibility == Visibilities.Private
+
+  /**
+   * The private inline functions of this module that [function]'s body and parameter defaults call.
+   * Each of them is keepable when [function] is: [isKeepable] checks such a callee's body with the
+   * same rules.
+   */
+  fun privateInlineCalleesOf(function: FirFunction): List<FirFunction> {
+    val callees = mutableListOf<FirFunction>()
+    function.acceptChildren(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirFunctionCall) {
+              val callee =
+                  ((element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+                          as? FirNamedFunctionSymbol)
+                      ?.unwrapFakeOverrides()
+                      ?.fir
+              if (
+                  callee != null &&
+                      callee.origin.fromSource &&
+                      isPrivateInlineFunction(callee) &&
+                      callees.none { it === callee }
+              ) {
+                callees += callee
+              }
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return callees
+  }
+
   private fun compute(function: FirFunction): Boolean {
-    if (!isCandidate(function) || function.body == null) return false
+    val restorable = lowerableOnly && isPrivateInlineFunction(function)
+    if (!(isCandidate(function) || restorable) || function.body == null) {
+      return false
+    }
     if (lowerableOnly) {
       shapeRejectReason(function)?.let {
         rejectDetails[function] = it
@@ -377,7 +423,9 @@ class InlineBodyKeepability(
             else -> false
           }
       if (!sameName) continue
-      if (declaration is FirFunction && declaration.isInline && isKeepable(declaration)) continue
+      if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
+        continue
+      }
       if (hasLocalClassShapes(declaration))
           return "not lowerable: an earlier `$name` takes the first numbers of its local classes"
     }
@@ -1056,7 +1104,9 @@ class InlineBodyKeepability(
             }
         if (!sameName) continue
         if (!hasLocalClassShapes(declaration) && !hasLocalFunctionShapes(declaration)) continue
-        if (declaration is FirFunction && declaration.isInline && isKeepable(declaration)) continue
+        if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
+          continue
+        }
         return "not lowerable: local delegated property; an earlier `$name`, whose body the " +
             "source-only ABI does not keep, takes the first numbers of its accessor methods"
       }
@@ -1163,11 +1213,12 @@ class InlineBodyKeepability(
    * annotated code), reads of own `const val`s whose value did not survive (unresolvable
    * initializers), uses of own inline properties and calls to own inline functions that are not
    * kept, and own declarations the ABI does not carry with the same signature: members of private
-   * classes, private constructors and `const val`s, and private inline callees, whose bodies are
-   * not kept. Other private and protected functions and properties are lowerable: the kept body
-   * reaches them through a synthetic accessor that the backend generates as in the full compile.
-   * Default argument values are checked by the same visitor as ordinary body expressions instead
-   * (safe ones are kept with real values; the backend emits the `$default` bridge from them).
+   * classes, private constructors and `const val`s, and private inline callees whose bodies are not
+   * keepable themselves. Other private and protected functions and properties are lowerable: the
+   * kept body reaches them through a synthetic accessor that the backend generates as in the full
+   * compile, and inlines a private inline function from the body the ABI restores for it. Default
+   * argument values are checked by the same visitor as ordinary body expressions instead (safe ones
+   * are kept with real values; the backend emits the `$default` bridge from them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null
@@ -1589,8 +1640,9 @@ class InlineBodyKeepability(
       // itself protected, through a synthetic `access$` accessor that the backend generates in the
       // owner from the member's declaration, as in the full compile. The class ABI drops the
       // accessors and the private members, so consumers only need the accessor's descriptor in the
-      // body to match. A member of a private class that is not declared private needs no accessor,
-      // and the ABI drops it: it stays rejected.
+      // body to match. A private inline function is not called but inlined, from the body that
+      // the ABI restores for it (see [privateInlineCalleesOf]). A member of a private class that is
+      // not declared private needs no accessor, and the ABI drops it: it stays rejected.
       val throughAccessor =
           status != null &&
               (status.visibility == Visibilities.Private ||

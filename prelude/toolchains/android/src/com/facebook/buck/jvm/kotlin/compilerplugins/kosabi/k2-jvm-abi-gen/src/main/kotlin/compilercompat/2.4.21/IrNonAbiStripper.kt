@@ -711,6 +711,10 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       // A kept inline body reaches it through a synthetic accessor in the file facade.
       if (declaration in privateFileMembersReachedFromKeptBodies) return@removeAll false
 
+      // A private inline function whose body a kept inline body inlines: the backend compiles it
+      // from its place in the class.
+      if (declaration in keptInlineBodies) return@removeAll false
+
       // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
       // stub.
       if (declaration.isMustKeepPrivateClass()) return@removeAll false

@@ -89,7 +89,8 @@ import org.jetbrains.kotlin.psi.KtFile
 
 /**
  * Keeps the bodies of non-private inline functions that resolve without Kosabi stubs and that the
- * ABI can carry as plain method bodies (see [InlineBodyKeepability]).
+ * ABI can carry as plain method bodies (see [InlineBodyKeepability]), and those of the private
+ * inline functions that kept bodies call, which the backend inlines into them.
  *
  * Callers inline the body they find in the ABI jar. A kept body is converted to IR after the
  * body-skipping conversion, left alone by the IR stripper and generated as real code. Any other
@@ -146,6 +147,7 @@ internal class InlineBodyStage : AbiGenStage {
           isLibraryDeclarationAllowed = { _, _ -> true },
           pluginTriggerAnnotations = pluginTriggerAnnotations,
       )
+      val kept = mutableListOf<FirFunction>()
       for (firFile in output.fir) {
         if (firFile.sourceFile?.path in stubPaths) continue
         forEachFunction(firFile.declarations) {
@@ -153,7 +155,7 @@ internal class InlineBodyStage : AbiGenStage {
             !rule.isCandidate(it) -> {}
             rule.isKeepable(it) -> {
               when (val scan = rule.transitiveNumberingDonors(it)) {
-                is InlineBodyKeepability.NumberingDonorScan.None -> keptFirFunctions += it
+                is InlineBodyKeepability.NumberingDonorScan.None -> kept += it
                 is InlineBodyKeepability.NumberingDonorScan.Unmappable ->
                     skipBody(messageCollector, functionDisplayName(it), scan.reason)
                 is InlineBodyKeepability.NumberingDonorScan.Found -> {
@@ -173,7 +175,7 @@ internal class InlineBodyStage : AbiGenStage {
                         culprit.reason,
                     )
                   } else {
-                    keptFirFunctions += it
+                    kept += it
                     numberingDonors[it] = scan.donors
                     for ((donor, method) in methods) {
                       donorMethods[donor.donor] = method
@@ -191,6 +193,17 @@ internal class InlineBodyStage : AbiGenStage {
                     rule.keepRejectReason(it) ?: "unresolved or not lowerable",
                 )
           }
+        }
+      }
+      // The backend inlines a private inline callee's body into the kept body, so that body is
+      // restored too, and the IR stripper keeps the callee in its class or file.
+      while (kept.isNotEmpty()) {
+        val function = kept.removeAt(kept.lastIndex)
+        if (!keptFirFunctions.add(function)) continue
+        for (callee in rule.privateInlineCalleesOf(function)) {
+          // The caller is keepable only when its private inline callees are.
+          check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
+          kept += callee
         }
       }
     }

@@ -599,9 +599,19 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       ParcelizeAbiEmulationExtension.createIfRegistered(project, configuration)?.let { add(it) }
       // Restores kept inline bodies before the sanitizer, which leaves exactly those bodies alone.
       if (pipeline.inlineBodies.keptFirFunctions.isNotEmpty()) {
-        add(pipeline.inlineBodies.createExtension(configuration.messageCollector))
+        add(
+            pipeline.inlineBodies.createExtension(
+                configuration.messageCollector,
+                inlineDisabled = configuration.getBoolean(CommonConfigurationKeys.DISABLE_INLINE),
+            ),
+        )
       }
       add(pipeline.irSanitizer.createExtension(sourceFiles))
+      // Adds the private methods that replay the `$WhenMappings` order of a class, which the
+      // sanitizer would drop.
+      if (pipeline.inlineBodies.keptFirFunctions.isNotEmpty()) {
+        add(pipeline.inlineBodies.createWhenMappingsOrderExtension(configuration.messageCollector))
+      }
       // The calls in the restored inline bodies and in the constructor delegations the sanitizer
       // synthesizes name the remapped Compose signatures.
       if (composeAbiEnabled) {

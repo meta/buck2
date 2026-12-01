@@ -18,7 +18,9 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.InlineBodyKeepability
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.emptiedBodyHadEnumWhens
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.foldableConstLiteral
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasEnumWhenShapes
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isFoldableConst
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
 import java.lang.reflect.InvocationTargetException
@@ -27,9 +29,11 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
+import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
 import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirElement
@@ -63,28 +67,61 @@ import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 import org.jetbrains.kotlin.ir.IrBuiltIns
 import org.jetbrains.kotlin.ir.IrElement
+import org.jetbrains.kotlin.ir.builders.declarations.buildFun
+import org.jetbrains.kotlin.ir.builders.irBlock
+import org.jetbrains.kotlin.ir.builders.irBlockBody
+import org.jetbrains.kotlin.ir.builders.irBranch
+import org.jetbrains.kotlin.ir.builders.irEquals
+import org.jetbrains.kotlin.ir.builders.irGet
+import org.jetbrains.kotlin.ir.builders.irTemporary
+import org.jetbrains.kotlin.ir.builders.irUnit
+import org.jetbrains.kotlin.ir.builders.irWhen
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationParent
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithVisibility
+import org.jetbrains.kotlin.ir.declarations.IrEnumEntry
+import org.jetbrains.kotlin.ir.declarations.IrExternalPackageFragment
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrVariable
+import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrErrorExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetField
+import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrGetEnumValueImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.classifierOrNull
+import org.jetbrains.kotlin.ir.types.getClass
+import org.jetbrains.kotlin.ir.types.makeNullable
+import org.jetbrains.kotlin.ir.util.defaultType
+import org.jetbrains.kotlin.ir.util.isEffectivelyExternal
+import org.jetbrains.kotlin.ir.util.isFunction
+import org.jetbrains.kotlin.ir.util.isNullConst
+import org.jetbrains.kotlin.ir.util.isNullable
+import org.jetbrains.kotlin.ir.util.isSuspendFunction
 import org.jetbrains.kotlin.ir.util.kotlinFqName
+import org.jetbrains.kotlin.ir.util.parentAsClass
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
+import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtFile
 
 /**
@@ -128,6 +165,8 @@ internal class InlineBodyStage : AbiGenStage {
    * replaced with throwing stubs. Read by the bytecode sanitizer.
    */
   val numberingDonorMethods = LinkedHashSet<DonorMethod>()
+
+  private val whenMappingsOrders = mutableListOf<WhenMappingsOrder>()
 
   /** Runs the rule on every own source file. Must run before any FIR cleanup. */
   fun decide(
@@ -237,7 +276,10 @@ internal class InlineBodyStage : AbiGenStage {
     return "$property$accessor"
   }
 
-  fun createExtension(messageCollector: MessageCollector): IrGenerationExtension =
+  fun createExtension(
+      messageCollector: MessageCollector,
+      inlineDisabled: Boolean = false,
+  ): IrGenerationExtension =
       object : IrGenerationExtension {
         override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
           moduleFragment.acceptChildren(
@@ -282,6 +324,22 @@ internal class InlineBodyStage : AbiGenStage {
               },
               null,
           )
+          recordWhenMappingsOrders(moduleFragment, pluginContext, messageCollector, inlineDisabled)
+        }
+      }
+
+  /**
+   * Adds the methods that replay the `$WhenMappings` order recorded by [recordWhenMappingsOrders].
+   * Runs after the IR stripper, which would drop a private method, and checks that every replayed
+   * enum survived it.
+   */
+  fun createWhenMappingsOrderExtension(messageCollector: MessageCollector): IrGenerationExtension =
+      object : IrGenerationExtension {
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          for (order in whenMappingsOrders) {
+            addWhenMappingsOrderMethod(order, moduleFragment, pluginContext, messageCollector)
+          }
+          whenMappingsOrders.clear()
         }
       }
 
@@ -1227,6 +1285,232 @@ internal class InlineBodyStage : AbiGenStage {
   }
 
   /**
+   * The JVM backend gives each class (the file facade for top-level functions) one `$WhenMappings`
+   * class, and numbers its tables by enum and the cases of each table by entry in the order in
+   * which `MappedEnumWhenLowering` meets them across all bodies of the class. The source-only ABI
+   * lowers only the kept bodies; where another function or accessor of the class has an enum `when`
+   * too, `NonAbiBodySkipping` resolved its body and `InlineBodyKeepability` checked that the order
+   * can be replayed. This records the order the full compile meets the enums and entries of the
+   * class, from those bodies converted to IR and from the restored ones, in declaration order.
+   * [createWhenMappingsOrderExtension] replays it in a private method placed first in the class,
+   * which the backend lowers before the kept bodies, and [WhenMappingsOrderMethodRemover] removes
+   * that method from the class file. A class whose enum `when`s are all in kept bodies needs no
+   * replay: the backend numbers them itself.
+   */
+  private fun recordWhenMappingsOrders(
+      moduleFragment: IrModuleFragment,
+      pluginContext: IrPluginContext,
+      messageCollector: MessageCollector,
+      inlineDisabled: Boolean,
+  ) {
+    val containers = mutableListOf<IrDeclarationContainer>()
+    fun collect(container: IrDeclarationContainer) {
+      var hasRestored = false
+      for (declaration in container.declarations) {
+        when (declaration) {
+          is IrClass -> collect(declaration)
+          is IrSimpleFunction -> hasRestored = hasRestored || declaration in restoredIrFunctions
+          is IrProperty ->
+              hasRestored =
+                  hasRestored ||
+                      listOfNotNull(declaration.getter, declaration.setter).any {
+                        it in restoredIrFunctions
+                      }
+          else -> {}
+        }
+      }
+      if (hasRestored) containers += container
+    }
+    moduleFragment.files.forEach(::collect)
+    for (container in containers) {
+      recordWhenMappingsOrder(container, pluginContext, messageCollector, inlineDisabled)
+    }
+  }
+
+  private fun recordWhenMappingsOrder(
+      container: IrDeclarationContainer,
+      pluginContext: IrPluginContext,
+      messageCollector: MessageCollector,
+      inlineDisabled: Boolean,
+  ) {
+    val functions =
+        container.declarations
+            .flatMap {
+              when (it) {
+                is IrSimpleFunction -> listOf(it)
+                is IrProperty -> listOfNotNull(it.getter, it.setter)
+                else -> emptyList()
+              }
+            }
+            .filter { !it.isFakeOverride }
+    val keptWithEnumWhens = functions.filter { it in restoredIrFunctions && hasEnumWhen(it) }
+    if (keptWithEnumWhens.isEmpty()) return
+    val recorder = EnumWhenOrderRecorder(pluginContext.irBuiltIns, inlineDisabled)
+    var replayed = false
+    var reason: String? = null
+    for (function in functions) {
+      val firFunction = firFunctionOf(function)
+      val name = (firFunction as? FirPropertyAccessor)?.propertySymbol?.name ?: function.name
+      val shares = "not lowerable: when over enum; `$name` shares its `\$WhenMappings` class and"
+      if (function in restoredIrFunctions) {
+        recorder.recordFunction(function)
+      } else {
+        val firBody = firFunction?.body ?: continue
+        // An emptied body was never resolved; InlineBodyKeepability rejects the kept bodies of its
+        // class.
+        if (firFunction.emptiedBodyHadEnumWhens == true || !hasEnumWhenShapes(firBody)) continue
+        val body =
+            try {
+              convertBody(pluginContext, function, firFunction)
+            } catch (e: Throwable) {
+              if (isKosabiCompilerInternalsFailure(e) || e !is Exception) throw e
+              val cause = (e as? InvocationTargetException)?.targetException ?: e
+              reason = reason ?: "$shares converting it to IR failed: $cause"
+              replayed = true
+              continue
+            }
+        val before = recorder.uses.size
+        recorder.record(body)
+        replayed = replayed || recorder.uses.size > before
+      }
+      recorder.problem?.let {
+        reason = reason ?: "$shares $it"
+        recorder.problem = null
+        // The uses of a body that is not kept are unknown, so they must be replayed.
+        if (function !in restoredIrFunctions) replayed = true
+      }
+    }
+    // Only kept bodies meet enums: the backend numbers their tables as the full compile does.
+    if (!replayed) return
+    reason?.let { rejected ->
+      for (function in keptWithEnumWhens) {
+        skipBody(
+            messageCollector,
+            functionDisplayName(firFunctionOf(function) ?: continue),
+            rejected,
+        )
+      }
+      return
+    }
+    whenMappingsOrders += WhenMappingsOrder(container, recorder.uses.toList(), keptWithEnumWhens)
+  }
+
+  // Whether [function]'s IR has a `when` over an enum anywhere, its defaults included.
+  @Suppress("OPT_IN_USAGE_ERROR")
+  private fun hasEnumWhen(function: IrSimpleFunction): Boolean {
+    var found = false
+    val visitor =
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            if (found) return
+            if (
+                element is IrBlock &&
+                    element.origin == IrStatementOrigin.WHEN &&
+                    (element.statements.firstOrNull() as? IrVariable)?.type?.getClass()?.kind ==
+                        ClassKind.ENUM_CLASS
+            ) {
+              found = true
+              return
+            }
+            element.acceptChildren(this, null)
+          }
+        }
+    function.compatValueParameters.forEach { it.defaultValue?.accept(visitor, null) }
+    function.body?.accept(visitor, null)
+    return found
+  }
+
+  private fun addWhenMappingsOrderMethod(
+      order: WhenMappingsOrder,
+      moduleFragment: IrModuleFragment,
+      pluginContext: IrPluginContext,
+      messageCollector: MessageCollector,
+  ) {
+    val container = order.container
+    if (!isInModule(container as? IrDeclaration, moduleFragment, container)) return
+    val dropped =
+        order.uses
+            .map { it.enumClass }
+            .firstOrNull {
+              !it.isEffectivelyExternalStub() && !isInModule(it, moduleFragment, null)
+            }
+    if (dropped != null) {
+      for (function in order.keptFunctions) {
+        val firFunction = firFunctionOf(function) ?: continue
+        skipBody(
+            messageCollector,
+            functionDisplayName(firFunction),
+            "not lowerable: when over enum; the `\$WhenMappings` class has a table for " +
+                "`${dropped.kotlinFqName}`, which the source-only ABI does not carry",
+        )
+      }
+      return
+    }
+    val method =
+        pluginContext.irFactory
+            .buildFun {
+              name = Name.identifier(WHEN_MAPPINGS_ORDER_METHOD)
+              returnType = pluginContext.irBuiltIns.unitType
+              visibility = DescriptorVisibilities.PRIVATE
+            }
+            .also { it.parent = container as IrDeclarationParent }
+    val builder = DeclarationIrBuilder(pluginContext, method.symbol)
+    method.body = builder.irBlockBody {
+      for (use in order.uses) {
+        val enumType = use.enumClass.defaultType
+        val entry = use.entry
+        +irBlock(origin = IrStatementOrigin.WHEN) {
+          val subject =
+              if (entry != null) {
+                irTemporary(IrGetEnumValueImpl(-1, -1, enumType, entry.symbol))
+              } else {
+                val nullableType = enumType.makeNullable()
+                irTemporary(IrConstImpl.constNull(-1, -1, nullableType), irType = nullableType)
+              }
+          val other =
+              if (entry != null) IrGetEnumValueImpl(-1, -1, enumType, entry.symbol)
+              else IrConstImpl.constNull(-1, -1, enumType.makeNullable())
+          +irWhen(
+              pluginContext.irBuiltIns.unitType,
+              listOf(irBranch(irEquals(irGet(subject), other), irUnit())),
+          )
+        }
+      }
+    }
+    container.declarations.add(0, method)
+  }
+
+  // Whether [declaration] (or [container], when it is a file) is still in the module after the IR
+  // stripper.
+  private fun isInModule(
+      declaration: IrDeclaration?,
+      moduleFragment: IrModuleFragment,
+      container: IrDeclarationContainer?,
+  ): Boolean {
+    if (container is IrFile) return container in moduleFragment.files
+    var current: IrDeclaration = declaration ?: return false
+    while (true) {
+      when (val parent = current.parent) {
+        is IrFile -> return current in parent.declarations && parent in moduleFragment.files
+        is IrClass -> {
+          if (current !in parent.declarations) return false
+          current = parent
+        }
+        else -> return false
+      }
+    }
+  }
+
+  // A library enum: the stripper never touches it.
+  private fun IrClass.isEffectivelyExternalStub(): Boolean =
+      origin == IrDeclarationOrigin.IR_EXTERNAL_DECLARATION_STUB ||
+          origin == IrDeclarationOrigin.IR_EXTERNAL_JAVA_DECLARATION_STUB ||
+          generateSequence(parent) { (it as? IrDeclaration)?.parent }
+              .any {
+                it is IrExternalPackageFragment
+              }
+
+  /**
    * The one decision for a body that cannot be kept: an empty body would miscompile every caller,
    * so the compilation fails.
    */
@@ -1237,6 +1521,176 @@ internal class InlineBodyStage : AbiGenStage {
             "source-only ABI: $reason. Its callers would inline an empty body. Remove `inline`, " +
             "make the function private, or change its body; or set abi_generation_mode = \"class\".",
     )
+  }
+}
+
+/** The JVM name of the method that replays the `$WhenMappings` order of a class. */
+internal const val WHEN_MAPPINGS_ORDER_METHOD = "\$kosabi\$whenMappingsOrder"
+
+/** A table use of `MappedEnumWhenLowering`: an entry of [enumClass], or only the table if null. */
+internal class EnumMappingUse(val enumClass: IrClass, val entry: IrEnumEntry?)
+
+internal class WhenMappingsOrder(
+    val container: IrDeclarationContainer,
+    val uses: List<EnumMappingUse>,
+    val keptFunctions: List<IrSimpleFunction>,
+)
+
+/**
+ * Records the table uses of `MappedEnumWhenLowering` (via `EnumWhenLowering`, Kotlin 2.4) over IR
+ * that fir2ir produced, in the order the lowering makes them: it lowers the `when`s nested in a
+ * `when` first, then maps the entries of the branches in order, and creates a table when it first
+ * maps an entry or `null` of its enum.
+ *
+ * Earlier lowerings may move or rewrite some `when`s before `MappedEnumWhenLowering` runs. Those
+ * shapes set [problem] instead of guessing: an enum `when` in a lambda that is not inlined (it may
+ * get its own class) or in a local function, a branch condition that is a call other than `==`
+ * (`RangeContainsLowering` rewrites `in` checks), and a comparison with a call (a property read may
+ * become a field read). Local classes and anonymous objects have their own `$WhenMappings` class
+ * and are skipped.
+ */
+internal class EnumWhenOrderRecorder(
+    private val irBuiltIns: IrBuiltIns,
+    private val inlineDisabled: Boolean,
+) {
+  val uses = mutableListOf<EnumMappingUse>()
+  var problem: String? = null
+  private val inlinedLambdas: MutableSet<IrFunctionExpression> =
+      Collections.newSetFromMap(IdentityHashMap())
+
+  /** Records [function]'s parameter defaults, then its body, as the lowering visits them. */
+  @Suppress("OPT_IN_USAGE_ERROR") // compatValueParameters carries a removal deprecation on 2.3.
+  fun recordFunction(function: IrSimpleFunction) {
+    function.compatValueParameters.forEach { parameter ->
+      parameter.defaultValue?.let { visit(it, nested = null) }
+    }
+    function.body?.let { visit(it, nested = null) }
+  }
+
+  fun record(body: IrElement) = visit(body, nested = null)
+
+  private fun visit(element: IrElement, nested: String?) {
+    when (element) {
+      is IrClass -> return
+      is IrFunctionExpression -> {
+        val inner =
+            if (element in inlinedLambdas) nested else nested ?: "a lambda that is not inlined"
+        visitChildren(element.function, inner)
+        return
+      }
+      is IrFunction -> {
+        visitChildren(element, nested ?: "a local function")
+        return
+      }
+      is IrFunctionAccessExpression -> collectInlinedLambdas(element)
+      else -> {}
+    }
+    visitChildren(element, nested)
+    if (element is IrBlock) recordWhen(element, nested)
+  }
+
+  private fun visitChildren(element: IrElement, nested: String?) {
+    element.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            visit(element, nested)
+          }
+        },
+        null,
+    )
+  }
+
+  // `PrepareCallableReferencesForInlining`: a lambda passed for a parameter of an inline function
+  // that is a regular, non-`noinline` parameter of a non-null function type is inlined.
+  @Suppress("OPT_IN_USAGE_ERROR")
+  private fun collectInlinedLambdas(call: IrFunctionAccessExpression) {
+    if (inlineDisabled) return
+    val callee =
+        try {
+          call.symbol.owner
+        } catch (_: IllegalStateException) {
+          return
+        }
+    if (!callee.isInline) return
+    callee.compatValueParameters.forEachIndexed { index, parameter ->
+      val argument =
+          call.getValueArgumentCompat(index) as? IrFunctionExpression ?: return@forEachIndexed
+      val type = parameter.type
+      if (
+          !parameter.isNoinline &&
+              !type.isNullable() &&
+              (type.isFunction() || type.isSuspendFunction())
+      ) {
+        inlinedLambdas += argument
+      }
+    }
+  }
+
+  // `EnumWhenLowering.visitBlock`.
+  private fun recordWhen(block: IrBlock, nested: String?) {
+    if (block.origin != IrStatementOrigin.WHEN || block.statements.size != 2) return
+    val subject = block.statements[0] as? IrVariable ?: return
+    val subjectClass = subject.type.getClass() ?: return
+    if (subjectClass.kind != ClassKind.ENUM_CLASS || subjectClass.isEffectivelyExternal()) return
+    val irWhen = block.statements[1] as? IrWhen ?: return
+    if (nested != null) {
+      problem = problem ?: "has a `when` over an enum in $nested"
+      return
+    }
+    for (branch in irWhen.branches) {
+      val condition = branch.condition as? IrCall ?: continue
+      if (condition.symbol != irBuiltIns.eqeqSymbol) {
+        problem = problem ?: "has a `when` over an enum with a condition other than `==`"
+        return
+      }
+      if (other(condition, subject) is IrCall) {
+        problem = problem ?: "has a `when` over an enum that compares its subject with a call"
+        return
+      }
+    }
+    recordBranches(irWhen, subject, subjectClass)
+  }
+
+  private fun recordBranches(irWhen: IrWhen, subject: IrVariable, subjectClass: IrClass) {
+    for (branch in irWhen.branches) {
+      recordSubexpression(branch.condition, subject, subjectClass)
+      recordSubexpression(branch.result, subject, subjectClass)
+    }
+  }
+
+  private fun recordSubexpression(
+      expression: IrExpression,
+      subject: IrVariable,
+      subjectClass: IrClass,
+  ) {
+    when (expression) {
+      is IrCall -> recordEquals(expression, subject, subjectClass)
+      is IrWhen -> recordBranches(expression, subject, subjectClass)
+      else -> {}
+    }
+  }
+
+  private fun recordEquals(call: IrCall, subject: IrVariable, subjectClass: IrClass) {
+    if (call.symbol != irBuiltIns.eqeqSymbol) return
+    val other = other(call, subject) ?: return
+    when {
+      other is IrGetEnumValue &&
+          subject.type.classifierOrNull?.owner == other.symbol.owner.parent ->
+          uses += EnumMappingUse(other.symbol.owner.parentAsClass, other.symbol.owner)
+      other.isNullConst() -> uses += EnumMappingUse(subjectClass, null)
+      else -> {}
+    }
+  }
+
+  @Suppress("OPT_IN_USAGE_ERROR")
+  private fun other(call: IrCall, subject: IrVariable): IrExpression? {
+    val lhs = call.getValueArgumentCompat(0) ?: return null
+    val rhs = call.getValueArgumentCompat(1) ?: return null
+    return when {
+      lhs is IrGetValue && lhs.symbol.owner == subject -> rhs
+      rhs is IrGetValue && rhs.symbol.owner == subject -> lhs
+      else -> null
+    }
   }
 }
 

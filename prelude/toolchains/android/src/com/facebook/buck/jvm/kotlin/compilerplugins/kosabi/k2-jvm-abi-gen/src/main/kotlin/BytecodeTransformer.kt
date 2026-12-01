@@ -44,6 +44,36 @@ interface BytecodeTransformer {
 }
 
 /**
+ * Removes the private method that [InlineBodyStage] adds to a class so that the backend numbers the
+ * class's `$WhenMappings` tables and cases as the full compile does. The method only replays that
+ * order; the full compile has no such method.
+ */
+class WhenMappingsOrderMethodRemover : BytecodeTransformer {
+  private val name = WHEN_MAPPINGS_ORDER_METHOD.toByteArray(Charsets.UTF_8)
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    // The name is in the constant pool of every class that has the method.
+    if (!contains(bytes, name)) return null
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    if (!node.methods.removeIf { it.name == WHEN_MAPPINGS_ORDER_METHOD }) return null
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
+  }
+
+  private fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
+    outer@ for (start in 0..haystack.size - needle.size) {
+      for (i in needle.indices) {
+        if (haystack[start + i] != needle[i]) continue@outer
+      }
+      return true
+    }
+    return false
+  }
+}
+
+/**
  * Strips @Throws annotations from bytecode.
  *
  * K2 JVM backend writes @Throws to both the method's throws clause AND to

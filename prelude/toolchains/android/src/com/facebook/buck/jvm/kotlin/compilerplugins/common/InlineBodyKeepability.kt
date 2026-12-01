@@ -1247,41 +1247,225 @@ class InlineBodyKeepability(
    * function), and a consumer in another module that inlines the body copies that table from the
    * dependency's class. One `$WhenMappings` class serves every `when` of the class: the backend
    * numbers the tables by enum and the cases of each table by entry, in the order it meets them.
-   * The source-only ABI lowers only kept bodies, so its tables and case numbers match the full
-   * compile only when no other body of the class has such a `when`. Nested named classes have their
-   * own `$WhenMappings` class.
+   * Nested named classes have their own `$WhenMappings` class.
+   *
+   * The source-only ABI lowers only kept bodies. When another function or accessor of the class has
+   * such a `when` too, the ABI pipeline resolves its body (see `NonAbiBodySkipping`) and replays
+   * the order in which the full compile meets its enums and entries ahead of the kept bodies (see
+   * `InlineBodyStage`). That body must resolve without Kosabi stubs, its enum `when`s must be
+   * lowered in place (not in a lambda that is not inlined, which the backend may compile to its own
+   * class, or in a local function or a default value), and their enums must be in the ABI. Any
+   * other declaration with such a `when` (a property initializer or delegate, an `init` block, a
+   * constructor, an enum entry), or one in a value class, still rejects the kept body.
    */
   @OptIn(DirectDeclarationsAccess::class)
   private fun whenMappingsRejectReason(function: FirFunction): String? {
     val symbol = (function as? FirPropertyAccessor)?.propertySymbol ?: function.symbol
     val classId = symbol.callableId?.classId
+    val owner = classId?.let(::regularClass)
     val declarations =
-        if (classId != null) regularClass(classId)?.declarations
+        if (classId != null) owner?.declarations
         else session.firProvider.getFirCallableContainerFile(symbol)?.declarations
     if (declarations == null) return "not lowerable: when over enum outside a known class"
     fun isKept(other: FirFunction) = other === function || (isCandidate(other) && isKeepable(other))
+    fun unkept(declaration: FirDeclaration) =
+        "not lowerable: when over enum; `${displayName(declaration)}`, whose body the " +
+            "source-only ABI does not keep, shares its `\$WhenMappings` class"
+    fun otherBodyRejectReason(other: FirFunction, declaration: FirDeclaration): String? =
+        when {
+          !hasEnumWhenShapes(other) || isKept(other) -> null
+          other is FirConstructor ||
+              (other.symbol !is FirNamedFunctionSymbol && other !is FirPropertyAccessor) ||
+              other.emptiedBodyHadEnumWhens == true ||
+              other.body == null ||
+              owner?.isInlineOrValue == true -> unkept(declaration)
+          else -> replayedBodyRejectReason(other, displayName(declaration))
+        }
     for (declaration in declarations) {
-      val unkept =
+      val reason =
           when (declaration) {
             // Members of a class and top-level classes are never local.
             is FirRegularClass,
-            is FirTypeAlias -> false
+            is FirTypeAlias -> null
             is FirProperty ->
-                listOfNotNull(declaration.initializer, declaration.delegate).any {
-                  hasEnumWhenShapes(it)
-                } ||
-                    listOfNotNull(declaration.getter, declaration.setter).any {
-                      hasEnumWhenShapes(it) && !isKept(it)
+                if (
+                    listOfNotNull(declaration.initializer, declaration.delegate).any {
+                      hasEnumWhenShapes(it)
                     }
-            is FirFunction -> hasEnumWhenShapes(declaration) && !isKept(declaration)
-            else -> hasEnumWhenShapes(declaration)
+                ) {
+                  unkept(declaration)
+                } else {
+                  listOfNotNull(declaration.getter, declaration.setter).firstNotNullOfOrNull {
+                    otherBodyRejectReason(it, declaration)
+                  }
+                }
+            is FirFunction -> otherBodyRejectReason(declaration, declaration)
+            else -> if (hasEnumWhenShapes(declaration)) unkept(declaration) else null
           }
-      if (unkept) {
-        return "not lowerable: when over enum; `${displayName(declaration)}`, whose body the " +
-            "source-only ABI does not keep, shares its `\$WhenMappings` class"
-      }
+      if (reason != null) return reason
     }
     return null
+  }
+
+  /**
+   * Why the order in which the full compile meets the enums and entries of [function]'s body cannot
+   * be replayed in the source-only ABI, or null if it can. [function] is not kept, and its body was
+   * resolved (see [whenMappingsRejectReason]).
+   */
+  private fun replayedBodyRejectReason(function: FirFunction, name: String): String? {
+    val prefix = "not lowerable: when over enum; `$name` shares its `\$WhenMappings` class and"
+    if (!resolvesWithoutStubs(function)) return "$prefix does not resolve without Kosabi stubs"
+    if (function.valueParameters.any { it.defaultValue?.let(::hasEnumWhenShapes) == true }) {
+      return "$prefix has a `when` over an enum in a default value"
+    }
+    val inlinedLambdas = HashSet<FirAnonymousFunction>()
+    function.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (element is FirFunctionCall) collectInlinedLambdas(element, inlinedLambdas)
+            element.acceptChildren(this)
+          }
+        },
+    )
+    var reason: String? = null
+    fun visit(element: FirElement, placement: String?) {
+      if (reason != null) return
+      val inner =
+          when {
+            element is FirAnonymousObject ||
+                (element is FirRegularClass && element.symbol.classId.isLocal) -> {
+              reason = "$prefix declares a local class"
+              return
+            }
+            element is FirAnonymousFunction ->
+                if (element in inlinedLambdas) placement else "a lambda that is not inlined"
+            element is FirFunction && element !== function -> "a local function"
+            else -> placement
+          }
+      if (element is FirWhenExpression) {
+        val enum = enumSubjectClass(element)
+        if (enum != null) {
+          if (inner != null) {
+            reason = "$prefix has a `when` over an enum in $inner"
+            return
+          }
+          val dropped =
+              enum.origin.fromSource &&
+                  (enum.symbol.classId.isLocal || enum.effectiveVisibility.privateApi)
+          if (dropped) {
+            reason =
+                "not lowerable: when over enum; the `\$WhenMappings` class has a table for " +
+                    "`${enum.symbol.classId}`, which the source-only ABI does not carry"
+            return
+          }
+        }
+      }
+      element.acceptChildren(
+          object : FirVisitorVoid() {
+            override fun visitElement(element: FirElement) {
+              visit(element, inner)
+            }
+          },
+      )
+    }
+    function.body?.let { visit(it, null) }
+    return reason
+  }
+
+  /** The enum class of the subject of [expression], if it has a subject of an enum type. */
+  private fun enumSubjectClass(expression: FirWhenExpression): FirRegularClass? {
+    val subject = expression.subjectVariable?.returnTypeRef?.coneTypeOrNull ?: return null
+    return regularClass(subject.classId ?: return null)?.takeIf {
+      it.classKind == ClassKind.ENUM_CLASS
+    }
+  }
+
+  /**
+   * Whether every reference and type in [function] resolved, to a declaration that is not in a
+   * Kosabi stub file. A stub guesses its signatures, so a `when` subject typed through one may not
+   * have the type it has in the full compile.
+   */
+  private fun resolvesWithoutStubs(function: FirFunction): Boolean {
+    var resolves = true
+    function.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (!resolves) return
+            resolves =
+                element !is FirErrorExpression &&
+                    element !is FirErrorTypeRef &&
+                    (element !is FirResolvedTypeRef || resolvesWithoutStubs(element.coneType)) &&
+                    (element !is FirExpression ||
+                        runCatching { element.resolvedType }
+                            .getOrNull()
+                            ?.let(::resolvesWithoutStubs) == true) &&
+                    (element !is FirResolvable ||
+                        when (val reference = element.calleeReference) {
+                          is FirErrorNamedReference -> false
+                          is FirResolvedNamedReference ->
+                              !isStubDeclaration(reference.resolvedSymbol)
+                          else -> true
+                        })
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return resolves
+  }
+
+  private fun resolvesWithoutStubs(
+      type: ConeKotlinType,
+      visited: MutableSet<ConeCapturedType> = Collections.newSetFromMap(IdentityHashMap()),
+  ): Boolean =
+      when (type) {
+        is ConeErrorType -> false
+        is ConeClassLikeType -> {
+          val classId = type.lookupTag.classId
+          (classId.isLocal ||
+              session.symbolProvider.getClassLikeSymbolByClassId(classId)?.let {
+                !isStubDeclaration(it)
+              } == true) &&
+              type.typeArguments.all {
+                it is ConeStarProjection ||
+                    (it is ConeKotlinTypeProjection && resolvesWithoutStubs(it.type, visited))
+              }
+        }
+        is ConeTypeParameterType,
+        is ConeIntegerLiteralType -> true
+        is ConeFlexibleType ->
+            resolvesWithoutStubs(type.lowerBound, visited) &&
+                resolvesWithoutStubs(type.upperBound, visited)
+        is ConeDefinitelyNotNullType -> resolvesWithoutStubs(type.original, visited)
+        is ConeIntersectionType -> type.intersectedTypes.all { resolvesWithoutStubs(it, visited) }
+        is ConeCapturedType ->
+            !visited.add(type) ||
+                ((type.constructor.projection as? ConeKotlinTypeProjection)?.let {
+                  resolvesWithoutStubs(it.type, visited)
+                } != false &&
+                    type.constructor.supertypes.orEmpty().all { resolvesWithoutStubs(it, visited) })
+        else -> false
+      }
+
+  private fun isStubDeclaration(symbol: FirBasedSymbol<*>): Boolean {
+    val file =
+        when (symbol) {
+          is FirClassLikeSymbol<*> ->
+              if (symbol.origin.fromSource) {
+                session.firProvider.getFirClassifierContainerFileIfAny(symbol)
+              } else {
+                null
+              }
+          is FirCallableSymbol<*> -> {
+            val callable = symbol.unwrapFakeOverrides()
+            if (callable.origin.fromSource && callable.callableId?.classId?.isLocal != true) {
+              runCatching { session.firProvider.getFirCallableContainerFile(callable) }.getOrNull()
+            } else {
+              null
+            }
+          }
+          else -> null
+        }
+    return file != null && isStubFile(file)
   }
 
   private fun displayName(declaration: FirDeclaration): String =

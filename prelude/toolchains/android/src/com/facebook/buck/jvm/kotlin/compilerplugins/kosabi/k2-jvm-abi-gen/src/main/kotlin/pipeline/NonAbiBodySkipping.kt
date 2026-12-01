@@ -25,6 +25,7 @@ import org.jetbrains.kotlin.builtins.StandardNames
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousInitializer
+import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
@@ -64,6 +65,11 @@ import org.jetbrains.kotlin.fir.withFileAnalysisExceptionWrapping
  * (with their accessors), accessors that use `field`, and default values keep their normal
  * resolution. Local declarations live inside bodies and are not visited.
  *
+ * In a class (or file) where an inline body has a `when` that may read the class's `$WhenMappings`
+ * class, the functions and accessors with such a `when` keep their bodies too: [InlineBodyStage]
+ * replays the order in which the full compile meets their enums and entries (see
+ * `InlineBodyKeepability`).
+ *
  * Compose ABI emulation is the exception: the applier inference reads composable bodies, so callers
  * leave skipping off while `ENABLE_COMPOSE_ABI_EMULATION` is set.
  */
@@ -94,6 +100,7 @@ internal fun FirSession.runResolutionSkippingNonAbiBodies(
 }
 
 private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
+  val keepEnumWhens = declarations.any { it.isInlineWithEnumWhens() }
   for ((index, declaration) in declarations.withIndex()) {
     when (declaration) {
       is FirRegularClass -> emptyNonAbiBodies(declaration.declarations)
@@ -102,7 +109,7 @@ private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
               !declaration.isInline &&
                   !hasLaterSameNamedInlineCandidate(declarations, index, declaration)
           ) {
-            declaration.emptyUnresolvedBody()
+            declaration.emptyUnresolvedBody(keepEnumWhens)
           }
       is FirProperty ->
           // A delegated property's accessors call `getValue`/`setValue`, and body resolution
@@ -116,8 +123,8 @@ private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
                   !declaration.getter?.body.mentionsField() &&
                   !declaration.setter?.body.mentionsField()
           ) {
-            declaration.getter?.takeUnless { it.isInline }?.emptyUnresolvedBody()
-            declaration.setter?.takeUnless { it.isInline }?.emptyUnresolvedBody()
+            declaration.getter?.takeUnless { it.isInline }?.emptyUnresolvedBody(keepEnumWhens)
+            declaration.setter?.takeUnless { it.isInline }?.emptyUnresolvedBody(keepEnumWhens)
           }
       is FirAnonymousInitializer ->
           if (declaration.body.isUnresolved()) {
@@ -157,9 +164,20 @@ private fun hasLaterSameNamedInlineCandidate(
   return false
 }
 
-private fun FirFunction.emptyUnresolvedBody() {
+private fun FirDeclaration.isInlineWithEnumWhens(): Boolean =
+    when (this) {
+      is FirFunction -> isInline && body?.let(::hasEnumWhenShapes) == true
+      is FirProperty ->
+          listOfNotNull(getter, setter).any {
+            it.isInline && it.body?.let(::hasEnumWhenShapes) == true
+          }
+      else -> false
+    }
+
+private fun FirFunction.emptyUnresolvedBody(keepEnumWhens: Boolean) {
   val body = body
   if (body.isUnresolved()) {
+    if (keepEnumWhens && this !is FirConstructor && hasEnumWhenShapes(body!!)) return
     // The JVM backend numbers local classes per enclosing name, so a kept inline body's local
     // classes depend on those of an earlier same-named declaration (see InlineBodyKeepability).
     if (hasLocalClassShapes(body!!)) emptiedBodyHadLocalClasses = true

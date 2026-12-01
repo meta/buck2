@@ -8,9 +8,19 @@ source_listing()
 buck_java_library(
     name = "windowsfs",
     srcs = glob(["*.java"]),
+    # JNA is only loaded on Windows hosts (`WindowsFSLibrary` is reached only when
+    # `MorePaths.IS_WINDOWS`), so other hosts do not ship it.
+    provided_deps = [
+        "prelude//toolchains/android/third-party:jna",
+    ],
     visibility = ["PUBLIC"],
+    runtime_deps = select({
+        "DEFAULT": [],
+        "config//os/constraints:windows": [
+            "prelude//toolchains/android/third-party:jna",
+        ],
+    }),
     deps = [
         "prelude//toolchains/android/third-party:infer-annotations",
-        "prelude//toolchains/android/third-party:jna",
     ],
 )

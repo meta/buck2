@@ -64,6 +64,7 @@ use crate::key::DiceKeyErased;
 use crate::key_index::AccessCutoff;
 use crate::key_index::DiceKeyIndex;
 use crate::metrics::AllocWindow;
+use crate::metrics::EvictedValues;
 use crate::metrics::EvictionSnapshot;
 use crate::metrics::PageInKeyTypeMetrics;
 use crate::metrics::PagingMemoryMetrics;
@@ -736,21 +737,23 @@ impl DiceStorage {
         // likely in use. They are left for the next eviction.
         let start = Instant::now();
         self.paging_memory.record_eviction();
-        let mut evicted_value_count = 0;
+        let mut evicted = EvictedValues::default();
         for keys in snapshot.keys.chunks(EVICT_BATCH_KEYS) {
             if stop.is_some_and(ReclaimStop::should_stop) {
                 break;
             }
-            evicted_value_count += state_handle
+            evicted += state_handle
                 .evict_backed_batch(keys.to_vec(), snapshot.cutoff, access_cutoff.dupe())
                 .await;
         }
-        if stop.is_none() || evicted_value_count != 0 {
+        if stop.is_none() || evicted.values != 0 {
             let graph_done = Instant::now();
             let (freed_bytes, arcs) = self.release_after_evictions();
-            self.paging_memory.record_evicted(0, freed_bytes);
+            self.paging_memory
+                .record_evicted_bytes(evicted, freed_bytes);
             tracing::info!(
-                values_evicted = evicted_value_count,
+                values_evicted = evicted.values,
+                values_first_evicted = evicted.first_time,
                 graph_us = (graph_done - start).as_micros() as u64,
                 cleanup_us = graph_done.elapsed().as_micros() as u64,
                 arc_cache_passes = arcs.passes,
@@ -759,7 +762,7 @@ impl DiceStorage {
                 "Evicted backed DICE values",
             );
         }
-        evicted_value_count
+        evicted.values
     }
 
     pub(crate) async fn evict_backed_on_memory_pressure(

@@ -274,6 +274,8 @@ async fn backend_cleanup_bytes_are_counted_once_after_evicting_backed_values() -
             evictions: 1,
             values_evicted: 3,
             bytes_evicted: Some(12288),
+            values_first_evicted: 3,
+            bytes_first_evicted: Some(12288),
         },
         "backend cache bytes must not add graph values or eviction passes",
     );
@@ -289,6 +291,8 @@ async fn backend_cleanup_bytes_are_counted_once_after_evicting_backed_values() -
             evictions: 1,
             values_evicted: 0,
             bytes_evicted: Some(0),
+            values_first_evicted: 0,
+            bytes_first_evicted: Some(0),
         },
     );
     assert_eq!(backend.dropped_payloads(), 2);

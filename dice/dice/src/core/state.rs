@@ -44,6 +44,7 @@ use crate::epoch::evaluator::VersionState;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
+use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
 use crate::storage::EvictionPolicy;
 use crate::storage::PagingSetup;
@@ -401,14 +402,14 @@ impl CoreStateHandle {
     }
 
     /// Evict values backed no later than `residency_cutoff`, protecting keys demanded since
-    /// `access_cutoff` when present. Returns the number of resident graph values evicted,
-    /// including multiple retained revisions of a key.
+    /// `access_cutoff` when present. Returns the resident graph values evicted, including
+    /// multiple retained revisions of a key.
     pub(crate) fn evict_backed_batch(
         &self,
         keys: Vec<DiceKey>,
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
-    ) -> impl Future<Output = u64> + use<> {
+    ) -> impl Future<Output = EvictedValues> + use<> {
         self.call(move |resp| StateRequest::EvictBacked {
             keys,
             residency_cutoff,
@@ -653,7 +654,7 @@ pub(super) enum StateRequest {
         keys: Vec<DiceKey>,
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
-        resp: Responder<u64>,
+        resp: Responder<EvictedValues>,
     },
     /// Mark nodes that page-out could not serialize.
     MarkNonPageable {

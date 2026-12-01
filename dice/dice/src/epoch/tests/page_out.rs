@@ -2592,7 +2592,8 @@ async fn lru_rechecks_access_after_snapshot_without_hydration() -> anyhow::Resul
     assert_eq!(
         dice.state_handle
             .evict_backed_batch(snapshot.keys, snapshot.cutoff, Some(base_access_cutoff),)
-            .await,
+            .await
+            .values,
         1,
         "an ordinary resident hit after the snapshot protects its key"
     );
@@ -2682,7 +2683,8 @@ async fn lru_projection_use_protects_a_previously_obtained_base() -> anyhow::Res
     assert_eq!(
         dice.state_handle
             .evict_backed_batch(snapshot.keys, snapshot.cutoff, Some(base_access_cutoff),)
-            .await,
+            .await
+            .values,
         3
     );
     drop(ctx);
@@ -2953,6 +2955,42 @@ async fn eviction_metrics_count_only_evict_backed() -> anyhow::Result<()> {
         (2, 1),
         "both passes count, including the one that found nothing to evict"
     );
+    Ok(())
+}
+
+/// A value evicted again after it was read back counts as evicted both times, and as a
+/// first-time eviction once.
+#[tokio::test]
+async fn eviction_metrics_count_a_key_as_first_evicted_once() -> anyhow::Result<()> {
+    let counter = ComputeCounter::new();
+    let tmp = tempdir()?;
+    let (dice, root) = make_dice_under(
+        DiceStorage::open(tmp.path(), PagableStorageBackend::Sqlite)?,
+        PageOutPolicy::OncePerValue,
+    )
+    .await;
+
+    compute_counted(&dice, root, &counter).await?;
+    dice.page_out().await?;
+    let evicted = || {
+        let metrics = dice
+            .eviction_metrics()
+            .expect("pagable storage is configured");
+        (metrics.values_evicted, metrics.values_first_evicted)
+    };
+    assert_eq!(
+        evicted(),
+        (0, 0),
+        "what a page-out evicts is not a first-time eviction either"
+    );
+
+    compute_counted(&dice, root, &counter).await?;
+    assert_eq!(dice.evict_backed().await, 1);
+    assert_eq!(evicted(), (1, 1));
+
+    compute_counted(&dice, root, &counter).await?;
+    assert_eq!(dice.evict_backed().await, 1);
+    assert_eq!(evicted(), (2, 1), "the key was evicted before");
     Ok(())
 }
 
@@ -3692,7 +3730,8 @@ async fn evict_snapshot_batches(
         evicted += dice
             .state_handle
             .evict_backed_batch(keys.to_vec(), snapshot.cutoff, None)
-            .await;
+            .await
+            .values;
     }
     evicted
 }

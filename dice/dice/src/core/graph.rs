@@ -40,6 +40,7 @@ use crate::deps::graph::SeriesParallelDeps;
 use crate::dice::PagableNodeCounts;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
+use crate::metrics::EvictedValues;
 use crate::storage::EvictionPolicy;
 use crate::storage::PageOutPolicy;
 use crate::updater::ChangeType;
@@ -312,6 +313,9 @@ pub(crate) struct VersionedGraph {
     values: KeyVec<KeyValues>,
     #[allocative(skip)]
     index: PagableIndex,
+    /// Keys that have had a backed value evicted, by `DiceKey::index`.
+    #[allocative(skip)]
+    evicted_keys: BitSet,
     /// Which values a page-out writes; see [`PageOutPolicy`].
     page_out_policy: PageOutPolicy,
 }
@@ -322,6 +326,7 @@ impl VersionedGraph {
             core: CoreState::new(),
             values: KeyVec::default(),
             index: PagableIndex::default(),
+            evicted_keys: BitSet::default(),
             page_out_policy: PageOutPolicy::default(),
         }
     }
@@ -746,7 +751,7 @@ impl VersionedGraph {
     /// leaving their rows. Returns how many values were evicted.
     #[cfg(test)]
     pub(crate) fn evict_backed(&mut self, keys: &[DiceKey], cutoff: u64) -> u64 {
-        self.evict_backed_if_unused(keys, cutoff, None)
+        self.evict_backed_if_unused(keys, cutoff, None).values
     }
 
     pub(crate) fn evict_backed_if_unused(
@@ -754,19 +759,24 @@ impl VersionedGraph {
         keys: &[DiceKey],
         residency_cutoff: u64,
         access_cutoff: Option<&AccessCutoff>,
-    ) -> u64 {
-        let mut evicted = 0u64;
+    ) -> EvictedValues {
+        let mut evicted = EvictedValues::default();
         for &key in keys {
             if access_cutoff.is_some_and(|cutoff| cutoff.accessed_since(key)) {
                 continue;
             }
-            self.with_values(key, |kv| {
-                for value in kv.values_mut() {
-                    if value.evict_backed(residency_cutoff) {
-                        evicted += 1;
-                    }
-                }
+            let values = self.with_values(key, |kv| {
+                kv.values_mut()
+                    .map(|value| u64::from(value.evict_backed(residency_cutoff)))
+                    .sum::<u64>()
             });
+            if values == 0 {
+                continue;
+            }
+            evicted.values += values;
+            if self.evicted_keys.insert(key.index as usize) {
+                evicted.first_time += values;
+            }
         }
         evicted
     }

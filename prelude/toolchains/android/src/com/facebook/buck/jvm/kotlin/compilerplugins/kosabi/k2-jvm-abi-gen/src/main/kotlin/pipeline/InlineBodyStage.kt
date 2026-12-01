@@ -201,10 +201,22 @@ internal class InlineBodyStage : AbiGenStage {
       pluginTriggerAnnotations: Set<String> = emptySet(),
       lambdasScheme: JvmClosureGenerationScheme? = null,
       standInPaths: Set<String> = emptySet(),
+      // Resolves the stand-in file at the path whole, before its bodies are read.
+      resolveStandIn: (String) -> Unit = {},
+      // Resolves the implicit types of the declarations that the function's body reads.
+      resolveImplicitTypesReadBy: (FirFunction) -> Unit = {},
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
     for (output in analysisResults.outputs) {
+      // The functions of the stand-in files, and the file of each. A stand-in body is kept only
+      // when a kept body inlines it (transitively), for that body to inline it; the dependency's
+      // own build checks the others.
+      val standInFiles: MutableMap<FirFunction, String> = IdentityHashMap()
+      for (firFile in output.fir) {
+        val path = firFile.sourceFile?.path ?: continue
+        if (path in standInPaths) forEachFunction(firFile.declarations) { standInFiles[it] = path }
+      }
       // Stub declarations stand in for dependencies with guessed signatures, so they never count.
       val rule = InlineBodyKeepability(
           output.session,
@@ -224,16 +236,12 @@ internal class InlineBodyStage : AbiGenStage {
                   } else {
                     JvmClosureGenerationScheme.CLASS
                   }) == JvmClosureGenerationScheme.INDY,
+          prepare = { function ->
+            standInFiles[function]?.let(resolveStandIn)
+            resolveImplicitTypesReadBy(function)
+          },
       )
       val kept = mutableListOf<FirFunction>()
-      // The functions of the stand-in files, and the file of each. A stand-in body is kept only
-      // when a kept body inlines it (transitively), for that body to inline it; the dependency's
-      // own build checks the others.
-      val standInFiles: MutableMap<FirFunction, String> = IdentityHashMap()
-      for (firFile in output.fir) {
-        val path = firFile.sourceFile?.path ?: continue
-        if (path in standInPaths) forEachFunction(firFile.declarations) { standInFiles[it] = path }
-      }
       for (firFile in output.fir) {
         if (firFile.sourceFile?.path in stubPaths) continue
         if (firFile.sourceFile?.path in standInPaths) continue

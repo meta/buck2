@@ -71,6 +71,7 @@ import org.jetbrains.kotlin.fir.pipeline.runResolution
 import org.jetbrains.kotlin.fir.plugin.createMemberFunction
 import org.jetbrains.kotlin.fir.plugin.createMemberProperty
 import org.jetbrains.kotlin.fir.plugin.createTopLevelClass
+import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.resolve.providers.dependenciesSymbolProvider
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
@@ -121,6 +122,9 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
   private var standIns = StandInSources(emptyList())
 
+  /** The stand-in files whose implicit types and bodies are not resolved yet (`lazyStandIns`). */
+  private var deferredStandIns: DeferredResolution? = null
+
   /** The Java source roots of the module itself, without the Java stand-ins. */
   private var ownJavaSourceRoots: Set<String> = emptySet()
 
@@ -148,6 +152,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             ?.let(StandInSources::readPaths) ?: emptyList()
     val (standInJavaPaths, standInKotlinPaths) = standInPaths.partition { it.endsWith(".java") }
     ownJavaSourceRoots = configuration.javaSourceRoots
+    deferredStandIns = null
     val updatedConfiguration =
         configuration.copy().apply {
           retainOutputInMemoryCompat()
@@ -200,6 +205,22 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           sourceFiles,
           module,
       )
+      // The stand-in files that the backend reads whole: those of the supertypes of the module's
+      // classes (fake overrides), and, for standInClassesDir, those that the Java sources name.
+      deferredStandIns?.let { deferred ->
+        deferred.resolve(
+            standIns.javaReferencedPaths(
+                analysisResults,
+                if (
+                    updatedConfiguration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) != null
+                ) {
+                  ownJavaSourceRoots
+                } else {
+                  emptyList()
+                },
+            ),
+        )
+      }
 
       // A Kotlin constant reading a same-module Java constant whose value is lost here would ship
       // without its value (const val) or crash codegen (annotation argument), so report it first
@@ -238,6 +259,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           pluginTriggerAnnotations(updatedConfiguration),
           updatedConfiguration.get(JVMConfigurationKeys.LAMBDAS),
           standInPaths = standIns.paths,
+          resolveStandIn = { path -> deferredStandIns?.resolve(listOf(path)) },
+          resolveImplicitTypesReadBy = { function ->
+            deferredStandIns?.resolveImplicitTypesReadBy(function)
+          },
       )
       if (
           updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
@@ -287,6 +312,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       val session = output.session
 
       for (firFile in output.fir) {
+        // A stand-in file that nothing needed whole is not converted to IR.
+        if (deferredStandIns?.isPending(firFile.sourceFile?.path) == true) continue
         firFile.accept(MissingTypeCollectorVisitor(session, missingTypes))
       }
     }
@@ -691,8 +718,16 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     val compilerEnvironment =
         ModuleCompilerEnvironmentCompat(projectEnvironment, cleanDiagnosticReporter)
 
-    // Phase 1: FIR pre-IR cleanup
-    pipeline.firMetadataSanitizer.cleanupFirTree(analysisResults)
+    // Phase 1: FIR pre-IR cleanup. A stand-in file that nothing needed whole is not converted.
+    pipeline.firMetadataSanitizer.cleanupFirTree(analysisResults) {
+      deferredStandIns?.isPending(it.sourceFile?.path) == true
+    }
+    deferredStandIns?.let {
+      it.resolveWholeOnRead = true
+      // A stand-in file that fir2ir reads is resolved then, after the cleanup above: clean it up
+      // as it would have been.
+      it.onResolvedWhole = pipeline.firMetadataSanitizer::sanitize
+    }
 
     // Phase 2: FIR-to-IR conversion (includes IR sanitizer as extension)
 
@@ -1556,6 +1591,12 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     val outputs = sessionsWithSources.map { (session, sources) ->
       val state = session.jvmAbiGenService.state
+      // [deferredStandIns] holds the deferred files of one session: with several (common and
+      // platform sources), the stand-ins are resolved eagerly.
+      val lazyStandIns =
+          configuration.get(K2JvmAbiConfigurationKeys.LAZY_STAND_INS) == true &&
+              !standIns.isEmpty() &&
+              sessionsWithSources.size == 1
       val missingConstants = collectMissingConstantsFromSourceFiles(
           sources,
           session,
@@ -1574,7 +1615,22 @@ class K2JvmAbiFirAnalysisHandlerExtension(
               configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) != true
       val (scopeSession, fir) =
           if (skipNonAbiBodies) {
-            session.runResolutionSkippingNonAbiBodies(firFiles)
+            val scopeSession = ScopeSession()
+            if (lazyStandIns) {
+              deferredStandIns =
+                  DeferredResolution(
+                      session,
+                      scopeSession,
+                      firFiles.filter { it.sourceFile?.path in standIns.paths },
+                  )
+                      .also { it.install() }
+            }
+            session.runResolutionSkippingNonAbiBodies(
+                firFiles,
+                deferred = if (lazyStandIns) standIns.paths else emptySet(),
+                scopeSession = scopeSession,
+                bodyReturnTypeCalculator = deferredStandIns?.returnTypeCalculator,
+            )
           } else {
             session.runResolution(firFiles)
           }

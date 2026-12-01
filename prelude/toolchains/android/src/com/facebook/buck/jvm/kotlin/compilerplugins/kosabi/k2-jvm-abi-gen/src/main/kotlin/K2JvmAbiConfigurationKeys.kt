@@ -55,4 +55,7 @@ object K2JvmAbiConfigurationKeys {
 
   val STAND_IN_CLASSES_DIR: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create("output directory for the ABI classes of stand-in sources")
+
+  val LAZY_STAND_INS: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create("resolve stand-in bodies only when the module reaches them")
 }

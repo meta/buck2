@@ -142,12 +142,18 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
    * 1. Strip ALL annotations that have error expressions in their arguments.
    * 2. Fix property initializers containing error expressions (clear them).
    */
-  fun cleanupFirTree(firResult: FirResultCompat) {
+  fun cleanupFirTree(firResult: FirResultCompat, skip: (FirFile) -> Boolean = { false }) {
     for (output in firResult.outputs) {
       for (firFile in output.fir) {
-        firFile.accept(FirSanitizingVisitor())
+        if (skip(firFile)) continue
+        sanitize(firFile)
       }
     }
+  }
+
+  /** The [cleanupFirTree] cleanup of one file. */
+  fun sanitize(firFile: FirFile) {
+    firFile.accept(FirSanitizingVisitor())
   }
 
   /**

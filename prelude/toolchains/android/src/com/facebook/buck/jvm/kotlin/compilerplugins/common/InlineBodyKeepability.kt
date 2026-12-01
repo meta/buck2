@@ -314,6 +314,9 @@ class InlineBodyKeepability(
     // Whether the backend compiles a lambda that is not inlined to an invokedynamic lambda (the
     // `-Xlambdas` scheme), or null if unknown; see [numberingReplayRejectReason].
     private val lambdasAreIndy: Boolean? = null,
+    // Called before the rule reads a function's body, which can still be unresolved then (see
+    // k2-jvm-abi-gen's lazily resolved stand-in sources).
+    private val prepare: (FirFunction) -> Unit = {},
 ) {
   private val verdicts = HashMap<FirFunction, Boolean>()
   private val rejectDetails = HashMap<FirFunction, String>()
@@ -399,6 +402,7 @@ class InlineBodyKeepability(
   }
 
   private fun compute(function: FirFunction): Boolean {
+    prepare(function)
     val restorable = lowerableOnly && isPrivateInlineFunction(function)
     if (!(isCandidate(function) || restorable) || function.body == null) {
       return false

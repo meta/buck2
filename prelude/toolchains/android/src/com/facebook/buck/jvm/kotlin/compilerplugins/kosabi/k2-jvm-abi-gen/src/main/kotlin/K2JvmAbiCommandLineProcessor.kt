@@ -132,6 +132,16 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val LAZY_STAND_INS_OPTION: CliOption = CliOption(
+        "lazyStandIns",
+        "true|false",
+        "Experimental. Resolve the implicit types and bodies of the stand-in sources only for the " +
+            "stand-in files that the module needs whole: those declaring a kept inline body the " +
+            "module inlines, or a supertype of a class of the module. Other implicit types are " +
+            "resolved when the module reads them.",
+        false,
+    )
+
     val STAND_IN_CLASSES_DIR_OPTION: CliOption = CliOption(
         "standInClassesDir",
         "<path>",
@@ -160,6 +170,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
         STAND_IN_SOURCES_OPTION,
         STAND_IN_CLASSES_DIR_OPTION,
+        LAZY_STAND_INS_OPTION,
     )
 
   override fun processOption(
@@ -203,6 +214,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
       }
       STAND_IN_SOURCES_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES, value)
+      LAZY_STAND_INS_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.LAZY_STAND_INS, value.toBoolean())
       STAND_IN_CLASSES_DIR_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR, value)
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")

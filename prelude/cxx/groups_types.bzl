@@ -6,6 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//cxx:transformation_spec.bzl", "TransformationKind")
 load("@prelude//linking:types.bzl", "Linkage")
 
 # Label for special group mapping which makes every target associated with it to be included in all groups
@@ -93,8 +94,8 @@ GroupAttrs = record(
     # initial duplicate analysis. This is useful for detecting dduplicated symbols problem early
     # for automatoc link groups that we not aware about (e.g. evicting whole root package folder into link group)
     prohibit_file_duplicates = field(bool, False),
-    # Uses optimized compilation outputs if available.
-    prefer_optimized_experimental = field(bool, False),
+    # Uses the TransformationKind's compilation outputs if available.
+    prefer_compile_flavor = field([TransformationKind, None], None),
 )
 
 # Types of group traversal

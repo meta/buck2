@@ -764,7 +764,7 @@ def create_merged_link_info_for_propagation(ctx: AnalysisContext, xs: list[Merge
         swiftmodules = swiftmodules if swiftmodules != None else _EMPTY_SWIFTMODULE_LINKABLE_BY_STRATEGY,
     )
 
-def get_link_info(infos: LinkInfos, prefer_stripped: bool = False, prefer_optimized: bool = False) -> LinkInfo:
+def get_link_info(infos: LinkInfos, prefer_stripped: bool = False, prefer_flavor: TransformationKind | None = None) -> LinkInfo:
     """
     Helper for getting a `LinkInfo` out of a `LinkInfos`.
     """
@@ -772,8 +772,11 @@ def get_link_info(infos: LinkInfos, prefer_stripped: bool = False, prefer_optimi
     # When requested, prefer using pre-stripped link info.
     if prefer_stripped and infos.stripped != None:
         return infos.stripped
-    if prefer_optimized and infos.optimized:
-        return infos.optimized
+
+    if prefer_flavor:
+        link_info_for_flavor = get_link_info_for_kind(infos, prefer_flavor)
+        if link_info_for_flavor:
+            return link_info_for_flavor
 
     return infos.default
 

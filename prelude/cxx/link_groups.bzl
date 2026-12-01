@@ -22,6 +22,7 @@ load(
 )
 load(
     "@prelude//cxx:transformation_spec.bzl",
+    "TransformationKind",
     "TransformationSpecContext",
 )
 load("@prelude//linking:execution_preference.bzl", "LinkExecutionPreference")
@@ -380,8 +381,8 @@ def create_debug_linkable_entries(
     with_extras: bool = False,
     root_link_info: LinkInfo | None = None,
     *,
-    entry_cache: dict[(Label | str, LibOutputStyle, bool), LinkGroupsDebugLinkableEntry] | None = None,
-    prefer_optimized: bool = False,
+    entry_cache: dict[(Label | str, LibOutputStyle, TransformationKind | None), LinkGroupsDebugLinkableEntry] | None = None,
+    prefer_compile_flavor: TransformationKind | None = None,
 ) -> list[LinkGroupsDebugLinkableEntry]:
     """
     The entries of `[link-groups-info]`. With `with_extras` (xcode data
@@ -406,7 +407,7 @@ def create_debug_linkable_entries(
         entries.append(root_entry)
 
     for key, link_info in labels_to_links_map.items():
-        cache_key = (link_info.link_name, link_info.output_style, prefer_optimized)
+        cache_key = (link_info.link_name, link_info.output_style, prefer_compile_flavor)
         entry = entry_cache.get(cache_key)
         if entry == None:
             entry = LinkGroupsDebugLinkableEntry(
@@ -510,13 +511,16 @@ def get_filtered_labels_to_links_map(
     is_executable_link: bool,
     build_context: BuildLinkGroupsContext,
     force_static_follows_dependents: bool = True,
-    prefer_optimized = False,
+    prefer_compile_flavor: TransformationKind | None = None,
 ) -> FinalLabelsToLinks:
     """
     Given a linkable graph, link style and link group mappings, finds all links
     to consider for linking traversing the graph as necessary and then
     identifies which link infos and targets belong the in the provided link group.
     If no link group is provided, all unmatched link infos are returned.
+
+    Args:
+      prefer_compile_flavor: The `prefer_compile_flavor` of `link_group`.
     """
 
     # An index of target to link group names, for all link group library nodes.
@@ -552,10 +556,16 @@ def get_filtered_labels_to_links_map(
                 build_context.prefer_stripped,
             )
         else:
+            prefer_compile_flavor_to_use = prefer_compile_flavor
+            if prefer_compile_flavor == TransformationKind("optimized") and output_style == LibOutputStyle("shared_lib"):
+                # disable the prefer_compile_flavor because
+                # optimized is only relevant for static libs
+                prefer_compile_flavor_to_use = None
+
             link_info = get_link_info_from_link_infos(
                 infos,
                 build_context.prefer_stripped,
-                prefer_optimized and output_style != LibOutputStyle("shared_lib"),  # prefer_optimized is only relevant for static libs
+                prefer_compile_flavor_to_use,
             )
 
         linkable_map[target] = LinkGroupLinkInfo(
@@ -994,6 +1004,7 @@ def _create_link_group(
         root_link_info = get_link_info_from_link_infos(
             spec.root.link_infos,
             prefer_stripped = params.build_groups_context.prefer_stripped,
+            prefer_flavor = spec.group.attrs.prefer_compile_flavor,
         )
         inputs.append(root_link_info)
 
@@ -1003,7 +1014,7 @@ def _create_link_group(
         linkables = linkables,
         is_executable_link = False,
         build_context = params.build_groups_context,
-        prefer_optimized = spec.group.attrs.prefer_optimized_experimental,
+        prefer_compile_flavor = spec.group.attrs.prefer_compile_flavor,
     )
     inputs.extend(get_filtered_links(filtered_labels_to_links.map, params.build_groups_context.public_nodes))
 
@@ -1317,7 +1328,7 @@ def create_link_groups(
                 debug_linkable_extras,
                 root_link_info = created_link_group.root_link_info,
                 entry_cache = debug_entry_cache,
-                prefer_optimized = link_group_spec.group.attrs.prefer_optimized_experimental,
+                prefer_compile_flavor = link_group_spec.group.attrs.prefer_compile_flavor,
             ),
         )
 

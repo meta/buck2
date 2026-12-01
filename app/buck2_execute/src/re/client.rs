@@ -2402,6 +2402,7 @@ mod tests {
                 logs_dir_path: None,
                 materialization_path_hint: temp.path().root().to_buf(),
                 is_paranoid_mode: false,
+                digest_algorithms: vec![DigestAlgorithm::Sha1],
             };
             let error = RemoteExecutionClient::new(&config)
                 .await

@@ -1673,6 +1673,7 @@ mod tests {
         // the CAS through the daemon's presence checker. With no RE addresses configured it must
         // go on to the tracked path at once, not after the 45 seconds that RE connection retries
         // sleep for.
+        use buck2_common::cas_digest::DigestAlgorithm;
         use buck2_common::fbinit::get_or_init_fbcode_globals;
         use buck2_common::legacy_configs::configs::LegacyBuckConfig;
         use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
@@ -1694,6 +1695,7 @@ mod tests {
             None,
             temp.path().root().to_buf(),
             false,
+            vec![DigestAlgorithm::Sha1],
         ));
         assert!(!re_manager.cas_configured());
         assert!(

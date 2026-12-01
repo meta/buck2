@@ -69,7 +69,8 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `kosabi.enabled` | `true` | `false`: a stock build |
 | `kosabi.consume` | `true` | `false`: consumers compile against the real classes; ABI tasks stay published but run only when requested (e.g. `check`) |
 | `kosabi.pluginDir` | `.` | directory with the jars above |
-| `kosabi.compilerClasspath` | KGP's version | kotlin-compiler-embeddable version for Kosabi's kotlinc runs (set it when KGP is a bootstrap or dev build) |
+| `kosabi.pluginDirs` | unset | `<version prefix>=<directory>` per compiler line (`2.4=/jars/2.4,2.5=/jars/2.5`), for modules on another compiler (below) |
+| `kosabi.compilerClasspath` | KGP's version | kotlin-compiler-embeddable version for Kosabi's kotlinc runs (set it when KGP is a bootstrap or dev build); a module on its own compiler version uses that version instead |
 | `kosabi.modesFile` | `kosabi-modes.properties` | per-module modes |
 | `kosabi.mode` | unset | one mode for every module |
 | `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |
@@ -81,6 +82,31 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `-Dkosabi.lazyStandIns` | `true` | Kosabi `lazyStandIns` for `flatsi`/`standin` |
 | `-Dkosabi.standInJvmDefault` | `no-compatibility` | Kosabi `standInJvmDefault`: the `-jvm-default` mode of the stand-ins' modules |
 | `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |
+
+## Modules on another compiler version
+
+A module can compile on another Kotlin version than the one KGP carries: KGP's `compilerVersion`,
+which its Build Tools API compilation runs (the Kotlin repository builds its Gradle-facing modules
+on the previous release this way, with `-language-version 2.1`). Kosabi then runs stubsgen and
+abi-gen on that same compiler, because another compiler rejects the module's own options and writes
+a different metadata version. The module's `kotlinc` options reach it unchanged.
+
+The Kosabi jars for that compiler line come from `kosabi.pluginDirs` (the entry whose version
+prefix is the longest one the module's compiler version starts with, matched at version-component
+boundaries: `2.4` matches `2.4.21`, never `2.41.0`), else from
+`<kosabi.pluginDir>/<major>.<minor>/`. Such a directory holds `stubsgen_k2.jar` and
+`k2-jvm-abi-gen.jar`, plus that compiler's `jvm-abi-gen.jar` with `kosabi.classAbi=true`.
+Directories are read as for `kosabi.pluginDir`: a relative one resolves against the module's
+directory. `kotlin-compiler-embeddable` of the module's version must resolve from the build's own
+repositories.
+
+```
+gradle build -Pkosabi.pluginDirs=2.4=/jars/kosabi-2.4,2.5.0=/jars/kosabi-2.5.0
+```
+
+A module whose compiler version has no such directory keeps the class ABI (as mode `class`), with a
+warning naming the directory; the rest of the build is unchanged. Modules on KGP's own compiler
+read `kosabi.pluginDir`, whatever these entries say.
 
 ## Results
 

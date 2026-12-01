@@ -13,14 +13,18 @@ package com.facebook.kosabi.gradle
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.attributes.LibraryElements
 import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -129,5 +133,169 @@ class KosabiPluginTest {
     val p = wireProject(null)
     assertEquals(KosabiPlugin.KOSABI_ABI, requestedElements(p))
     assertNotNull(p.tasks.findByName("kosabiAbi"))
+  }
+
+  @Test
+  fun aModuleThatFollowsKgpHasNoOwnCompilerVersion() {
+    assertNull(KosabiPlugin.ownCompilerVersion("2.4.21", "2.4.21"))
+    assertNull(KosabiPlugin.ownCompilerVersion("2.4.21", " 2.4.21 "))
+    assertNull(KosabiPlugin.ownCompilerVersion("2.4.21", null))
+    assertNull(KosabiPlugin.ownCompilerVersion("2.4.21", "  "))
+  }
+
+  @Test
+  fun aModuleOnAnotherCompilerHasItsOwnVersion() {
+    assertEquals("2.4.20", KosabiPlugin.ownCompilerVersion("2.5.20-dev", "2.4.20"))
+    assertEquals("2.4.20", KosabiPlugin.ownCompilerVersion("2.5.20-dev", " 2.4.20 "))
+  }
+
+  @Test
+  fun theLongestMatchingPluginDirsPrefixWins() {
+    val spec = "2=/a, 2.4=/b ,2.4.20=/c"
+    assertEquals("/c", KosabiPlugin.mappedPluginDir(spec, "2.4.20"))
+    assertEquals("/b", KosabiPlugin.mappedPluginDir(spec, "2.4.21"))
+    assertEquals("/a", KosabiPlugin.mappedPluginDir(spec, "2.5.0"))
+    // No entry matches: the caller falls back to the compiler-line directory.
+    assertNull(KosabiPlugin.mappedPluginDir("2.4=/b", "2.5.0"))
+    assertNull(KosabiPlugin.mappedPluginDir(null, "2.4.20"))
+    assertNull(KosabiPlugin.mappedPluginDir("", "2.4.20"))
+  }
+
+  @Test
+  fun aPluginDirsPrefixMatchesWholeVersionComponents() {
+    // "2.1" is the 2.1 line, never the 2.10 one.
+    assertNull(KosabiPlugin.mappedPluginDir("2.1=/a", "2.10.0"))
+    assertNull(KosabiPlugin.mappedPluginDir("2.4.2=/a", "2.4.21"))
+    assertEquals("/a", KosabiPlugin.mappedPluginDir("2.1=/a", "2.1.21"))
+    assertEquals("/a", KosabiPlugin.mappedPluginDir("2.1=/a", "2.1"))
+    assertEquals("/a", KosabiPlugin.mappedPluginDir("2.4.20=/a", "2.4.20-RC2"))
+  }
+
+  @Test
+  fun aModulesOwnCompilerVersionOutranksTheBuildsOwnAndItsOverride() {
+    assertEquals("2.4.20", KosabiPlugin.abiCompilerVersion("2.4.20", "2.5.20-dev", "2.5.20"))
+    assertEquals("2.5.20", KosabiPlugin.abiCompilerVersion(null, "2.5.20-dev", "2.5.20"))
+    assertEquals("2.4.21", KosabiPlugin.abiCompilerVersion(null, "2.4.21", null))
+  }
+
+  @Test
+  fun aMalformedPluginDirsEntryFails() {
+    for (spec in arrayOf("2.4", "2.4=", "=/b", "2.4=/b,2.5")) {
+      assertThrows(GradleException::class.java, { KosabiPlugin.mappedPluginDir(spec, "2.4.20") })
+    }
+  }
+
+  @Test
+  fun aCompilerLineIsTheFirstTwoVersionComponents() {
+    assertEquals("2.4", KosabiPlugin.compilerLine("2.4.20"))
+    assertEquals("2.4", KosabiPlugin.compilerLine("2.4.20-RC2"))
+    assertEquals("2.4", KosabiPlugin.compilerLine("2.4-Beta1"))
+    assertEquals("2.4", KosabiPlugin.compilerLine("2.4"))
+    assertEquals("2", KosabiPlugin.compilerLine("2"))
+  }
+
+  /**
+   * An evaluated project whose module compiles on [moduleVersion] (unset: the build's own
+   * compiler), with a plugin directory holding the default jars and a jar directory per entry of
+   * [lineDirs]. The module carries the options of the Kotlin repository's Gradle-facing modules.
+   */
+  @OptIn(
+      org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class,
+      org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi::class,
+  )
+  private fun compilerVersionProject(
+      moduleVersion: String?,
+      lineDirs: List<String>,
+      properties: String = "",
+  ): Project {
+    Files.writeString(tmpDir.resolve("gradle.properties"), properties)
+    val src = tmpDir.resolve("src/main/kotlin/foo")
+    Files.createDirectories(src)
+    Files.writeString(src.resolve("Foo.kt"), "package foo\npublic fun f(): Int = 1\n")
+    val jars = tmpDir.resolve("jars")
+    for (dir in listOf(jars) + lineDirs.map { jars.resolve(it) }) {
+      Files.createDirectories(dir)
+      Files.writeString(dir.resolve("stubsgen_k2.jar"), "")
+      Files.writeString(dir.resolve("k2-jvm-abi-gen.jar"), "")
+    }
+    val p = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    p.pluginManager.apply("org.jetbrains.kotlin.jvm")
+    val kotlin = p.extensions.getByType(KotlinJvmProjectExtension::class.java)
+    if (moduleVersion != null) kotlin.compilerVersion.set(moduleVersion)
+    kotlin.explicitApi()
+    kotlin.compilerOptions.languageVersion.set(KotlinVersion.KOTLIN_2_1)
+    kotlin.compilerOptions.apiVersion.set(KotlinVersion.KOTLIN_2_1)
+    kotlin.compilerOptions.freeCompilerArgs.add("-Xsam-conversions=class")
+    p.pluginManager.apply(KosabiPlugin::class.java)
+    p.extensions.getByType(KosabiExtension::class.java).pluginDir.set(jars.toFile())
+    (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    return p
+  }
+
+  @Test
+  fun aModuleOnAnotherCompilerRunsKosabiFromThatCompilerLinesJars() {
+    val p = compilerVersionProject("2.4.20", listOf("2.4"))
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals(
+        tmpDir.resolve("jars/2.4/stubsgen_k2.jar").toFile(),
+        abi!!.stubsgenPlugin.get().asFile,
+    )
+    assertEquals(
+        tmpDir.resolve("jars/2.4/k2-jvm-abi-gen.jar").toFile(),
+        abi.abiGenPlugin.get().asFile,
+    )
+    // The module's own options reach that compiler unchanged.
+    val args = abi.compilerArgs.get()
+    assertEquals("2.1", args[args.indexOf("-language-version") + 1], "$args")
+    assertEquals("2.1", args[args.indexOf("-api-version") + 1], "$args")
+    assertTrue(args.contains("-Xsam-conversions=class"), "$args")
+    assertTrue(args.contains("-Xexplicit-api=strict"), "$args")
+  }
+
+  @Test
+  fun aModuleOnAnotherCompilerWithoutItsJarsKeepsTheClassAbi() {
+    val p = compilerVersionProject("2.4.20", emptyList())
+    assertNull(p.tasks.findByName("kosabiAbi"))
+  }
+
+  @Test
+  fun aPluginDirsEntryWinsOverTheCompilerLineDirectory() {
+    val p = compilerVersionProject(
+        "2.4.20",
+        listOf("2.4", "mapped"),
+        "kosabi.pluginDirs=2.4.20=" + tmpDir.resolve("jars/mapped"),
+    )
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals(
+        tmpDir.resolve("jars/mapped/stubsgen_k2.jar").toFile(),
+        abi!!.stubsgenPlugin.get().asFile,
+    )
+  }
+
+  @Test
+  fun theClassAbiOfAModuleOnAnotherCompilerNeedsThatCompilersJvmAbiGen() {
+    // The module's own compile loads jvm-abi-gen: the compiler-line directory must hold it.
+    val thrown =
+        assertThrows(Exception::class.java) {
+          compilerVersionProject("2.4.20", listOf("2.4"), "kosabi.classAbi=true")
+        }
+    var cause: Throwable? = thrown
+    val messages = StringBuilder()
+    while (cause != null) {
+      messages.append(cause.message).append('\n')
+      cause = cause.cause
+    }
+    assertTrue(messages.contains("jvm-abi-gen.jar"), "$messages")
+  }
+
+  @Test
+  fun aModuleOnTheBuildsOwnCompilerKeepsThePluginDirectory() {
+    // The build's compiler is KGP's: the compiler-line directory is for the other modules.
+    val p = compilerVersionProject(null, listOf("2.4"))
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals(tmpDir.resolve("jars/stubsgen_k2.jar").toFile(), abi!!.stubsgenPlugin.get().asFile)
   }
 }

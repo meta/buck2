@@ -24,6 +24,7 @@ import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.artifacts.result.ResolvedComponentResult
 import org.gradle.api.artifacts.result.ResolvedDependencyResult
 import org.gradle.api.attributes.LibraryElements
+import org.gradle.api.file.Directory
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
@@ -210,6 +211,89 @@ abstract class KosabiPlugin : Plugin<Project> {
       }
     }
 
+    /** Jar directories per compiler line: "<version prefix>=<directory>", comma-separated. */
+    const val PLUGIN_DIRS = "kosabi.pluginDirs"
+
+    /**
+     * The Kotlin version a module's own compile runs when that is not the build's: KGP's
+     * `compilerVersion`, the version its Build Tools API compilation uses, when it differs from the
+     * version KGP itself carries. Null when the module compiles on KGP's own compiler.
+     */
+    internal fun ownCompilerVersion(kgpVersion: String?, moduleVersion: String?): String? {
+      val own = moduleVersion?.trim()
+      if (own.isNullOrEmpty() || own == kgpVersion?.trim()) return null
+      return own
+    }
+
+    /** The compiler line of a version: major.minor of its release part ("2.4.20-RC2" -> "2.4"). */
+    internal fun compilerLine(version: String): String {
+      val release = version.substringBefore('-')
+      val first = release.indexOf('.')
+      if (first < 0) return release
+      val second = release.indexOf('.', first + 1)
+      return if (second < 0) release else release.substring(0, second)
+    }
+
+    /**
+     * The jar directory [PLUGIN_DIRS] maps a compiler version to: the entry whose version prefix is
+     * the longest one the version starts with, or null when no entry matches.
+     */
+    internal fun mappedPluginDir(spec: String?, version: String): String? {
+      var best: String? = null
+      var bestLength = -1
+      for (entry in (spec ?: "").split(',')) {
+        if (entry.isBlank()) continue
+        val separator = entry.indexOf('=')
+        val prefix = if (separator < 0) "" else entry.substring(0, separator).trim()
+        val dir = if (separator < 0) "" else entry.substring(separator + 1).trim()
+        if (prefix.isEmpty() || dir.isEmpty()) {
+          throw GradleException(
+              "$PLUGIN_DIRS takes <version prefix>=<directory> entries: '${entry.trim()}'",
+          )
+        }
+        if (startsWithVersionPrefix(version, prefix) && prefix.length > bestLength) {
+          best = dir
+          bestLength = prefix.length
+        }
+      }
+      return best
+    }
+
+    /** A prefix matches whole version components: "2.4" matches "2.4.21", never "2.41.0". */
+    internal fun startsWithVersionPrefix(version: String, prefix: String): Boolean {
+      if (!version.startsWith(prefix)) return false
+      if (version.length == prefix.length) return true
+      val next = version[prefix.length]
+      return next == '.' || next == '-'
+    }
+
+    /** A directory holds the Kosabi jars of a compiler line when both plugin jars are in it. */
+    internal fun hasKosabiJars(dir: Directory): Boolean {
+      return dir.file("stubsgen_k2.jar").asFile.isFile &&
+          dir.file("k2-jvm-abi-gen.jar").asFile.isFile
+    }
+
+    /**
+     * The kotlin-compiler-embeddable version Kosabi's kotlinc runs for a module: its own compiler
+     * version, else the build's ([compilerVersion]).
+     */
+    internal fun abiCompilerVersion(
+        ownVersion: String?,
+        kgpVersion: String?,
+        overrideVersion: String?,
+    ): String? {
+      return ownVersion ?: compilerVersion(kgpVersion, overrideVersion)
+    }
+
+    /** KGP's compilerVersion for this module: the Kotlin version its own compile runs. */
+    @OptIn(
+        org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class,
+        org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi::class,
+    )
+    private fun moduleCompilerVersion(kotlin: KotlinJvmProjectExtension): String? {
+      return kotlin.compilerVersion.orNull
+    }
+
     internal fun path(files: Iterable<File>): String {
       val sb = StringBuilder()
       for (f in files) {
@@ -326,6 +410,46 @@ abstract class KosabiPlugin : Plugin<Project> {
       return
     }
 
+    // A module that compiles on another Kotlin version (KGP's compilerVersion, which its Build
+    // Tools API compilation runs) needs its ABI from that same compiler: another compiler
+    // rejects the module's own options (a 2.5 compiler rejects -language-version 2.1) and would
+    // write a different metadata version. Kosabi's jars for that compiler line come from
+    // kosabi.pluginDirs, else from <kosabi.pluginDir>/<line>.
+    val ownVersion =
+        ownCompilerVersion(project.getKotlinPluginVersion(), moduleCompilerVersion(kotlin))
+    val pluginJars: Provider<Directory>
+    if (ownVersion == null) {
+      pluginJars = ext.pluginDir
+    } else {
+      val mapped = mappedPluginDir(project.providers.gradleProperty(PLUGIN_DIRS).orNull, ownVersion)
+      val dir =
+          if (mapped == null) ext.pluginDir.dir(compilerLine(ownVersion)).get()
+          else project.layout.projectDirectory.dir(mapped)
+      if (!hasKosabiJars(dir)) {
+        if (mapped == null) {
+          project.logger.warn(
+              "kosabi: {} compiles on Kotlin {} and {} holds no Kosabi jars for that compiler: " +
+                  "keeping the class ABI. Map the compiler line to its jars with -P{}.",
+              project.path,
+              ownVersion,
+              dir.asFile,
+              PLUGIN_DIRS,
+          )
+        } else {
+          project.logger.warn(
+              "kosabi: {} compiles on Kotlin {} and its -P{} directory {} holds no Kosabi jars: " +
+                  "keeping the class ABI.",
+              project.path,
+              ownVersion,
+              PLUGIN_DIRS,
+              dir.asFile,
+          )
+        }
+        return
+      }
+      pluginJars = project.provider { dir }
+    }
+
     val headerMode = mode == "header"
     // wave[N] (N = 2..MAX_LEVEL+1, "wave" = 2): N levels. Level 1 is a tolerant flat draft (waits
     // for
@@ -409,7 +533,8 @@ abstract class KosabiPlugin : Plugin<Project> {
           }
         }
 
-    val kotlinVersion = compilerVersion(
+    val kotlinVersion = abiCompilerVersion(
+        ownVersion,
         project.getKotlinPluginVersion(),
         project.providers.gradleProperty("kosabi.compilerClasspath").orNull,
     )
@@ -450,14 +575,14 @@ abstract class KosabiPlugin : Plugin<Project> {
           // so plugin classes (and the kotlin-reflect they bundle) load and JIT once.
           t.compilerClasspath.from(
               compiler,
-              ext.pluginDir.file("stubsgen_k2.jar"),
-              ext.pluginDir.file("k2-jvm-abi-gen.jar"),
+              pluginJars.map { it.file("stubsgen_k2.jar") },
+              pluginJars.map { it.file("k2-jvm-abi-gen.jar") },
           )
           t.mode.set(if (headerMode) "header" else "kosabi")
           t.javaAbi.set(project.providers.gradleProperty("kosabi.javaAbi").orElse("javac"))
           t.isolation.set(project.providers.gradleProperty("kosabi.isolation").orElse("daemon"))
-          t.stubsgenPlugin.set(ext.pluginDir.file("stubsgen_k2.jar"))
-          t.abiGenPlugin.set(ext.pluginDir.file("k2-jvm-abi-gen.jar"))
+          t.stubsgenPlugin.set(pluginJars.map { it.file("stubsgen_k2.jar") })
+          t.abiGenPlugin.set(pluginJars.map { it.file("k2-jvm-abi-gen.jar") })
           // project.provider, not compileKotlin.map: a value mapped from the task would
           // make kosabiAbi depend on compileKotlin and serialize the graph again.
           t.compilerArgs.set(project.provider { compilerArgs(compileKotlin.get().compilerOptions) })
@@ -604,7 +729,13 @@ abstract class KosabiPlugin : Plugin<Project> {
         project.providers.gradleProperty("kosabi.classAbi").getOrElse("false").toBoolean()
     val classAbiDir = project.layout.buildDirectory.dir("kosabi/class-abi")
     if (classAbi) {
-      val abiGen = ext.pluginDir.file("jvm-abi-gen.jar").get().asFile
+      val abiGen = pluginJars.get().file("jvm-abi-gen.jar").asFile
+      if (!abiGen.isFile) {
+        // The module's own compile loads it, so it must be the one of that compiler.
+        throw GradleException(
+            "kosabi.classAbi needs jvm-abi-gen.jar of Kotlin $kotlinVersion in ${abiGen.parentFile}",
+        )
+      }
       val out = classAbiDir.get().asFile.absolutePath
       compileKotlin.configure { t ->
         t.compilerOptions.freeCompilerArgs.addAll(

@@ -17,6 +17,7 @@ import com.facebook.kotlin.compilerplugins.common.isSameModuleJava
 import java.util.Collections
 import java.util.IdentityHashMap
 import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.InlineClassRepresentation
 import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
@@ -44,6 +45,7 @@ import org.jetbrains.kotlin.fir.declarations.utils.isConst
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.declarations.utils.isInlineOrValue
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
+import org.jetbrains.kotlin.fir.declarations.valueClassRepresentation
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
@@ -997,21 +999,21 @@ class InlineBodyKeepability(
   fun keepRejectReason(function: FirFunction): String? = rejectDetails[function]
 
   /**
-   * Shapes that the ABI cannot carry as one plain method body: members of value classes or
-   * interfaces, and, in the body (see [Visitor]), local classes and functions, anonymous objects
-   * with a delegated supertype, local classes numbered after an earlier same-named declaration,
-   * `when` over an enum in a class whose other bodies the ABI does not keep have one too (see
-   * [whenMappingsRejectReason]), `entries` of a library enum (a class generated next to the
-   * caller), callable references to declarations the ABI does not carry, non-Kotlin annotations
-   * other than opt-in markers (compiler plugins rewrite annotated code), reads of own `const val`s
-   * whose value did not survive (unresolvable initializers), uses of own inline properties and
-   * calls to own inline functions that are not kept, and own declarations the ABI does not carry
-   * with the same signature: members of private classes, private constructors and `const val`s, and
-   * private inline callees, whose bodies are not kept. Other private and protected functions and
-   * properties are lowerable: the kept body reaches them through a synthetic accessor that the
-   * backend generates as in the full compile. Default argument values are checked by the same
-   * visitor as ordinary body expressions instead (safe ones are kept with real values; the backend
-   * emits the `$default` bridge from them).
+   * Shapes that the ABI cannot carry as one plain method body: members of interfaces, annotation
+   * classes and multi-field value classes, and, in the body (see [Visitor]), local classes and
+   * functions, anonymous objects with a delegated supertype, local classes numbered after an
+   * earlier same-named declaration, `when` over an enum in a class whose other bodies the ABI does
+   * not keep have one too (see [whenMappingsRejectReason]), `entries` of a library enum (a class
+   * generated next to the caller), callable references to declarations the ABI does not carry,
+   * non-Kotlin annotations other than opt-in markers (compiler plugins rewrite annotated code),
+   * reads of own `const val`s whose value did not survive (unresolvable initializers), uses of own
+   * inline properties and calls to own inline functions that are not kept, and own declarations the
+   * ABI does not carry with the same signature: members of private classes, private constructors
+   * and `const val`s, and private inline callees, whose bodies are not kept. Other private and
+   * protected functions and properties are lowerable: the kept body reaches them through a
+   * synthetic accessor that the backend generates as in the full compile. Default argument values
+   * are checked by the same visitor as ordinary body expressions instead (safe ones are kept with
+   * real values; the backend emits the `$default` bridge from them).
    */
   private fun hasLowerableShape(function: FirFunction): Boolean =
       shapeRejectReason(function) == null
@@ -1019,13 +1021,13 @@ class InlineBodyKeepability(
   private fun shapeRejectReason(function: FirFunction): String? {
     // Default values are checked by the body visitor below with the same rules as the body
     // itself, so unsafe ones still fail loud; the backend emits the `$default` bridge from them.
-    val owner = function.symbol.callableId?.classId?.let(::regularClass)
-    if (
-        owner != null &&
-            (owner.isInlineOrValue ||
-                owner.classKind == ClassKind.INTERFACE ||
-                owner.classKind == ClassKind.ANNOTATION_CLASS)
-    ) {
+    val owner = function.symbol.callableId?.classId?.let(::regularClass) ?: return null
+    // A member of a single-field value class compiles to a static `name-impl` method that takes
+    // the underlying value, from the same IR as in the full compile.
+    if (owner.isInlineOrValue && owner.valueClassRepresentation !is InlineClassRepresentation) {
+      return "not lowerable: member of a multi-field value class"
+    }
+    if (owner.classKind == ClassKind.INTERFACE || owner.classKind == ClassKind.ANNOTATION_CLASS) {
       return "not lowerable: member of ${owner.classKind.name.lowercase()} class"
     }
     return null

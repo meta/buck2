@@ -1,0 +1,44 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+plugins {
+  `java-gradle-plugin`
+}
+
+group = "com.facebook.kosabi"
+
+version = "0.1.0-poc"
+
+java {
+  sourceCompatibility = JavaVersion.VERSION_17
+  targetCompatibility = JavaVersion.VERSION_17
+}
+
+dependencies {
+  compileOnly("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
+  compileOnly("org.jetbrains.kotlin:kotlin-gradle-plugin-api:2.4.21")
+  // The Kotlin standard library comes from Gradle's own classloader.
+  implementation("org.jetbrains.kotlin:kotlin-metadata-jvm:2.4.20") { isTransitive = false }
+  // CompareABI's view of the class jar: EnclosingMethod and InnerClasses (NonAbiLocalClasses).
+  implementation("org.ow2.asm:asm:9.7")
+  testImplementation("org.junit.jupiter:junit-jupiter:5.10.1")
+  testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test { useJUnitPlatform() }
+
+gradlePlugin {
+  plugins {
+    create("kosabi") {
+      id = "com.facebook.kosabi"
+      implementationClass = "com.facebook.kosabi.gradle.KosabiPlugin"
+    }
+  }
+}

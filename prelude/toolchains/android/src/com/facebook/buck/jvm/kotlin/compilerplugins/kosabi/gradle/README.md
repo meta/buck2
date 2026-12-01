@@ -1,0 +1,77 @@
+# Kosabi Gradle plugin
+
+Gradle plugins that bring Kosabi source-only ABIs to Gradle builds of Kotlin JVM projects, as Buck
+uses them: each module publishes a Kosabi ABI (built from its sources and external jars, with stubs
+for sibling declarations) as a secondary variant of `apiElements`, and consumers compile against
+those ABIs. A consumer's `compileKotlin` then waits for its dependencies' cheap ABI tasks instead of
+their full compiles, so the build graph flattens.
+
+- `com.facebook.kosabi`: the module plugin (`KosabiPlugin`). Applied with the Kotlin JVM plugin.
+- `com.facebook.kosabi.settings`: a settings plugin that requests the largest Kotlin compiles first
+  (`kosabi.firstCompiles`, default 3).
+
+It drives the Kosabi compiler plugins in the parent directory. Build their jars with Buck2 from a
+checkout of [buck2](https://github.com/meta/buck2) and copy them into one directory, the
+plugin directory (`kosabi.pluginDir`):
+
+| jar | how to get it |
+|---|---|
+| `stubsgen_k2.jar` | `buck2 build --show-full-output prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/stubsgen:stubsgen_k2` |
+| `k2-jvm-abi-gen.jar` | `buck2 build --show-full-output prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/compilerplugins/kosabi/k2-jvm-abi-gen:k2-jvm-abi-gen` |
+| `jvm-abi-gen.jar` | JetBrains' `org.jetbrains.kotlin:jvm-abi-gen` from Maven Central (only for `kosabi.classAbi=true`) |
+| `compareAbi.jar` | only for `kosabiCompareAbi`; the CompareABI tool is not open source yet |
+
+Build the Gradle plugins with Gradle 9 and JDK 17 or later: `gradle build` in this directory.
+
+## Use
+
+```kotlin
+// settings.gradle.kts
+pluginManagement { includeBuild("<path to this directory>") }
+plugins { id("com.facebook.kosabi.settings") }
+// each Kotlin module's build.gradle.kts
+plugins { kotlin("jvm"); id("com.facebook.kosabi") }
+```
+
+`kosabiAbi` builds a module's ABI (`build/kosabi/abi.jar`, `build/kosabi/abi-classes`);
+`kosabiCompareAbi` compares it with the ABI of the real classes (CompareABI, as Buck's tests do).
+
+## Per-module modes (`kosabi-modes.properties` in the root project, or `kosabi.modesFile`)
+
+Keys are project paths without the leading `:` (`compiler\:frontend=flatsi`); unlisted modules are `flat`.
+
+| mode | ABI classpath | waits for |
+|---|---|---|
+| `flat` | external jars + stubs | nothing |
+| `flat:<p1>,<p2>` | + the listed siblings' ABIs (Buck's `source_only_abi_deps`) | those ABIs |
+| `flatsi` | flat, plus the sibling source files in `kosabi-standins/<path with : as _>.txt` as stand-ins (Kosabi `standInSources`) | nothing |
+| `standin` | flat, every sibling source as a stand-in | nothing |
+| `chained` | every sibling ABI | all sibling ABIs |
+| `wave`, `wave3`, `wave4` | levels of tolerant draft ABIs (Kosabi `draft=true`); the real ABI compiles against the siblings' last draft level | drafts |
+| `header` | upstream `kotlinc -Xheader-mode` against sibling ABIs (comparison only) | all sibling ABIs |
+| `class` | no Kosabi ABI: consumers read the class jar (Buck's `abi_generation_mode = "class"`) | the compile |
+
+## Properties
+
+| property | default | effect |
+|---|---|---|
+| `kosabi.enabled` | `true` | `false`: a stock build |
+| `kosabi.pluginDir` | `.` | directory with the jars above |
+| `kosabi.modesFile` | `kosabi-modes.properties` | per-module modes |
+| `kosabi.mode` | unset | one mode for every module |
+| `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |
+| `kosabi.classAbi` | `false` | compiles also write JetBrains' class ABI, and CompareABI compares against it |
+| `kosabi.draft` | `false` | every ABI is a tolerant draft; its warnings list what keeps a module from a flat ABI |
+| `kosabi.isolation` | `daemon` | `process`: run Kosabi in Gradle worker processes |
+| `kosabi.maxParallelAbis` | unset | at most N Kosabi ABI tasks run at once (a shared build service with `maxParallelUsages = N`); unset: no bound |
+| `kosabi.firstCompiles` | `3` | settings plugin: how many of the largest compiles to request first |
+| `-Dkosabi.lazyStandIns` | `true` | Kosabi `lazyStandIns` for `flatsi`/`standin` |
+| `-Dkosabi.standInJvmDefault` | `no-compatibility` | Kosabi `standInJvmDefault`: the `-jvm-default` mode of the stand-ins' modules |
+| `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |
+
+## Results
+
+The open-source Kotlin compiler (JetBrains/kotlin 2.4.21; 184 modules, generated into a standalone
+Gradle build, 160-core machine, median of 6 clean builds): 49.2 s stock, 20.0 s with `chained` ABIs
+(2.46x) and 15.2 s with `flat` ABIs and `kosabi.maxParallelAbis=24` (3.23x). All 21,075 compiled
+classes are byte-identical with and without Kosabi.

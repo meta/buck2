@@ -14,7 +14,6 @@ use std::hash::Hasher;
 use allocative::Allocative;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use dupe::Dupe;
 use pagable::Pagable;
@@ -58,15 +57,6 @@ impl<'a> StarlarkModulePath<'a> {
         match self {
             Self::LoadFile(p) => Some(p),
             _ => None,
-        }
-    }
-
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        match self {
-            StarlarkModulePath::LoadFile(l) => l.build_file_cell(),
-            StarlarkModulePath::BxlFile(b) => b.build_file_cell(),
-            StarlarkModulePath::JsonFile(j) => j.build_file_cell(),
-            StarlarkModulePath::TomlFile(t) => t.build_file_cell(),
         }
     }
 

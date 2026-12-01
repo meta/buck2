@@ -15,7 +15,6 @@ use allocative::Allocative;
 use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::bxl::BxlFilePath;
 use buck2_core::bzl::ImportPath;
-use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::name::CellName;
 use derive_more::Display;
@@ -64,16 +63,6 @@ impl<'a> StarlarkPath<'a> {
             StarlarkPath::LoadFile(l) => l.cell(),
             StarlarkPath::BxlFile(b) => b.cell(),
             StarlarkPath::JsonFile(j) | StarlarkPath::TomlFile(j) => j.cell(),
-        }
-    }
-
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        match self {
-            StarlarkPath::BuildFile(b) => b.build_file_cell(),
-            StarlarkPath::PackageFile(p) => p.build_file_cell(),
-            StarlarkPath::LoadFile(l) => l.build_file_cell(),
-            StarlarkPath::BxlFile(b) => b.build_file_cell(),
-            StarlarkPath::JsonFile(j) | StarlarkPath::TomlFile(j) => j.build_file_cell(),
         }
     }
 

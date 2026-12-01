@@ -16,7 +16,6 @@ use buck2_fs::paths::file_name::FileName;
 use pagable::Pagable;
 use strong_hash::StrongHash;
 
-use crate::cells::build_file_cell::BuildFileCell;
 use crate::cells::cell_path::CellPath;
 use crate::cells::name::CellName;
 use crate::cells::paths::CellRelativePath;
@@ -80,10 +79,6 @@ impl ImportPath {
 
     pub fn cell(&self) -> CellName {
         self.path.cell()
-    }
-
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        BuildFileCell::new(self.path.cell())
     }
 
     pub fn path(&self) -> &CellPath {

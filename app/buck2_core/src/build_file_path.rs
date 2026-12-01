@@ -14,7 +14,6 @@ use buck2_fs::paths::file_name::FileNameBuf;
 use dupe::Dupe;
 use pagable::Pagable;
 
-use crate::cells::build_file_cell::BuildFileCell;
 use crate::cells::cell_path::CellPath;
 use crate::cells::name::CellName;
 use crate::package::PackageLabel;
@@ -61,10 +60,6 @@ impl BuildFilePath {
 
     pub fn path(&self) -> CellPath {
         self.package.as_cell_path().join(&self.filename)
-    }
-
-    pub fn build_file_cell(&self) -> BuildFileCell {
-        BuildFileCell::new(self.cell())
     }
 
     pub fn filename(&self) -> &FileName {

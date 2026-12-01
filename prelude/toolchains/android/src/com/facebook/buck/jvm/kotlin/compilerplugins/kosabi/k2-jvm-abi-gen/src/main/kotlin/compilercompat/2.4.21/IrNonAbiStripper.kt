@@ -32,6 +32,7 @@ import org.jetbrains.kotlin.ir.builders.irDelegatingConstructorCall
 import org.jetbrains.kotlin.ir.declarations.*
 import org.jetbrains.kotlin.ir.expressions.*
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrGetObjectValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrInstanceInitializerCallImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrReturnImpl
@@ -39,7 +40,11 @@ import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrReturnTargetSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.types.*
+import org.jetbrains.kotlin.ir.util.companionObject
 import org.jetbrains.kotlin.ir.util.constructors
+import org.jetbrains.kotlin.ir.util.defaultType
+import org.jetbrains.kotlin.ir.util.isObject
+import org.jetbrains.kotlin.ir.util.isSubclassOf
 import org.jetbrains.kotlin.ir.util.kotlinFqName
 import org.jetbrains.kotlin.ir.util.parentAsClass
 import org.jetbrains.kotlin.ir.util.primaryConstructor
@@ -1012,15 +1017,13 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     superTypeArguments.forEachIndexed { index, typeArgument ->
       delegatingCall.typeArguments[index] = typeArgument
     }
-    // If the superclass is itself an inner class, its constructor is invoked on the enclosing
-    // instance, so the delegating call carries a dispatch-receiver slot for it.
+    // If the superclass is itself an inner class, its constructor is invoked on an instance of its
+    // outer class, so the delegating call carries a dispatch-receiver slot for it.
     // InnerClassesLowering only threads the outer `this` for this()-delegations (not
-    // super-delegations), so populate it here with the current inner class's enclosing `this`;
-    // otherwise codegen sees a null dispatch receiver ("Null argument ... kind:DispatchReceiver").
+    // super-delegations), so populate it here; otherwise codegen sees a null dispatch receiver
+    // ("Null argument ... kind:DispatchReceiver").
     if (superClass.isInner) {
-      ownerClass.parentAsClass.thisReceiver?.let { outerThis ->
-        delegatingCall.dispatchReceiver = IrGetValueImpl(-1, -1, outerThis.type, outerThis.symbol)
-      }
+      delegatingCall.dispatchReceiver = outerInstanceForInnerSuperclass(ownerClass, superClass)
     }
     // Pass fabricated default arguments for any superclass constructor value parameters. For a
     // compile-classpath-only ABI stub the values are irrelevant; codegen only needs a well-formed
@@ -1044,6 +1047,51 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       statements.add(delegatingCall)
       statements.add(instanceInitializer)
     }
+  }
+
+  /**
+   * The outer instance that the super call of [ownerClass] passes to the constructor of the inner
+   * class [superClass], resolved as the frontend resolves the implicit receiver: walking outward
+   * from [ownerClass], the first object, companion object, or enclosing class instance whose class
+   * is a subclass of [superClass]'s outer class. An enclosing class instance is reachable only
+   * through a chain of inner classes; [ownerClass]'s own instance does not exist yet. A null
+   * constant stands in when no receiver resolves (for example, through a stubbed supertype), as the
+   * other arguments of this stub call do.
+   */
+  private fun outerInstanceForInnerSuperclass(
+      ownerClass: IrClass,
+      superClass: IrClass,
+  ): IrExpression {
+    val outerClass = superClass.parent as? IrClass
+    fun objectInstance(irClass: IrClass?): IrExpression? =
+        irClass
+            ?.takeIf { outerClass != null && it.isSubclassOf(outerClass) }
+            ?.let { IrGetObjectValueImpl(-1, -1, it.defaultType, it.symbol) }
+    objectInstance(ownerClass.companionObject())?.let {
+      return it
+    }
+    var instanceReachable = ownerClass.isInner
+    var enclosing = ownerClass.parent
+    while (enclosing is IrClass) {
+      if (enclosing.isObject) {
+        objectInstance(enclosing)?.let {
+          return it
+        }
+      } else if (instanceReachable && outerClass != null && enclosing.isSubclassOf(outerClass)) {
+        val outerThis = enclosing.thisReceiver!!
+        return IrGetValueImpl(-1, -1, outerThis.type, outerThis.symbol)
+      }
+      objectInstance(enclosing.companionObject())?.let {
+        return it
+      }
+      instanceReachable = instanceReachable && enclosing.isInner
+      enclosing = enclosing.parent
+    }
+    return IrConstImpl.constNull(
+        -1,
+        -1,
+        (outerClass?.defaultType ?: irBuiltins.anyType).makeNullable(),
+    )
   }
 
   override fun visitAnonymousInitializer(

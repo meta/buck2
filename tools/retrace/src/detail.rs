@@ -598,6 +598,10 @@ pub const STAGE_FETCH_IDX: usize = 4;
 /// test as [`STAGE_EXEC_IDX`].
 pub const STAGE_IU_IDX: usize = 1;
 
+/// Index of `upload_us` in [`STAGE_ORDER`], the outputs upload. Pinned by the same test as
+/// [`STAGE_EXEC_IDX`].
+pub const STAGE_UPLOAD_IDX: usize = 7;
+
 /// Index of the synthetic `exec_slot_wait_us` in [`STAGE_ORDER`] — the
 /// execution-admission band, sourced from `args.re.rs_exec_sem_wait_us`
 /// rather than `args.stages` (instrumented captures only; zero and
@@ -1794,6 +1798,326 @@ impl DataMoved {
     }
 }
 
+/// Where a step's command ran, or why the step ran none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ran {
+    /// On a remote execution worker.
+    Remote,
+    /// On the build machine.
+    Local,
+    /// Nowhere: the step's result came from a cache.
+    CacheHit,
+    /// Nowhere: Buck2 did the step itself, as when it writes or links a file.
+    ByBuck2,
+    /// The record does not say.
+    #[default]
+    Unknown,
+}
+
+impl Ran {
+    /// Read from the record's `kind`, which is one of the names the ingester gives Buck2's
+    /// execution kinds.
+    pub fn of(args: &Value) -> Self {
+        // Whatever kind a record gives, its step ran nothing in this build when the record has
+        // a `cache` object or says that its execution was reused. A remote execution that the
+        // service answered from its cache keeps the kind `remote` and says so only this way.
+        let reused = args
+            .get("execution_metadata")
+            .and_then(Value::as_str)
+            .is_some_and(|said| said == "reused" || said.starts_with("historical"));
+        if reused || args.get("cache").is_some() {
+            return Self::CacheHit;
+        }
+        match args.get("kind").and_then(Value::as_str) {
+            Some("remote" | "remote_worker" | "remote_deduplicated") => Self::Remote,
+            Some("local" | "local_worker") => Self::Local,
+            Some(
+                "action_cache"
+                | "local_action_cache"
+                | "local_dep_file"
+                | "remote_dep_file_cache"
+                | "remote_served_from_cache",
+            ) => Self::CacheHit,
+            Some("simple" | "deferred" | "deferred_dep") => Self::ByBuck2,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// What one step of a critical path recorded besides its stage counters: where its command
+/// ran, the CPU time the command reported, and the data the step moved. `None` is "not
+/// recorded", never zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StepEvidence {
+    pub ran: Ran,
+    /// Microseconds of CPU the command used (`cpu_us`).
+    pub cpu: Option<f64>,
+    /// The part of it spent in user mode (`cpu_user_us`).
+    pub cpu_user: Option<f64>,
+    /// The part of it spent in system mode (`cpu_sys_us`).
+    pub cpu_sys: Option<f64>,
+    pub moved: DataMoved,
+}
+
+impl StepEvidence {
+    pub fn of(args: &Value) -> Self {
+        let ran = Ran::of(args);
+        // A cached action did not run: CPU time on its record belongs to an earlier execution.
+        let micros = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_f64)
+                .filter(|us| ran != Ran::CacheHit && us.is_finite() && *us > 0.0)
+        };
+        Self {
+            ran,
+            cpu: micros("cpu_us"),
+            cpu_user: micros("cpu_user_us"),
+            cpu_sys: micros("cpu_sys_us"),
+            moved: DataMoved::of(args),
+        }
+    }
+}
+
+/// A number of steps, by where each ran.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Steps {
+    pub remote: usize,
+    pub local: usize,
+    pub cache_hits: usize,
+    pub by_buck2: usize,
+    pub unknown: usize,
+}
+
+impl Steps {
+    fn add(&mut self, ran: Ran) {
+        *match ran {
+            Ran::Remote => &mut self.remote,
+            Ran::Local => &mut self.local,
+            Ran::CacheHit => &mut self.cache_hits,
+            Ran::ByBuck2 => &mut self.by_buck2,
+            Ran::Unknown => &mut self.unknown,
+        } += 1;
+    }
+
+    pub fn total(&self) -> usize {
+        self.remote + self.local + self.cache_hits + self.by_buck2 + self.unknown
+    }
+}
+
+/// "1 step", "2 steps".
+fn step_count(n: usize) -> String {
+    if n == 1 {
+        "1 step".to_owned()
+    } else {
+        format!("{n} steps")
+    }
+}
+
+/// A sum over the steps that recorded a number, with which steps those were.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Tally {
+    pub sum: f64,
+    pub steps: Steps,
+}
+
+impl Tally {
+    fn add(&mut self, ran: Ran, value: Option<f64>) {
+        if let Some(value) = value {
+            self.sum += value;
+            self.steps.add(ran);
+        }
+    }
+}
+
+/// What the steps of a critical path add up to besides their stage counters. A sum covers only
+/// the steps that recorded its number, so each one says which steps those were.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PathEvidence {
+    /// The steps added, whether or not they recorded anything.
+    pub steps: Steps,
+    /// The steps of the path whose records have yet to be read. While there are any, the sums
+    /// are of a part of the path, and [`PathEvidence::stage_note`] gives none of them.
+    pub unread: usize,
+    /// The CPU time of every step that recorded any: its total, or its two modes added up when
+    /// it recorded only those.
+    pub cpu: Tally,
+    pub cpu_user: Tally,
+    pub cpu_sys: Tally,
+    /// The steps that recorded CPU time by mode: user, system or both. A zero is not written
+    /// to a record, so a step can have one mode without the other, and this is not the larger
+    /// of the two counts.
+    pub cpu_by_mode: usize,
+    /// The inputs of the steps that were not cache hits. A cache hit's record gives the size
+    /// of its inputs too, but nothing ran that needed them present.
+    pub inputs: Tally,
+    pub outputs: Tally,
+    pub uploaded: Tally,
+    pub worker_in: Tally,
+    pub worker_out: Tally,
+}
+
+impl PathEvidence {
+    pub fn add(&mut self, step: &StepEvidence) {
+        let ran = step.ran;
+        self.steps.add(ran);
+        let by_mode = step.cpu_user.is_some() || step.cpu_sys.is_some();
+        let modes = step.cpu_user.unwrap_or(0.0) + step.cpu_sys.unwrap_or(0.0);
+        self.cpu.add(ran, step.cpu.or(by_mode.then_some(modes)));
+        self.cpu_user.add(ran, step.cpu_user);
+        self.cpu_sys.add(ran, step.cpu_sys);
+        if by_mode {
+            self.cpu_by_mode += 1;
+        }
+        self.inputs
+            .add(ran, step.moved.inputs.filter(|_| ran != Ran::CacheHit));
+        self.outputs.add(ran, step.moved.outputs);
+        self.uploaded.add(ran, step.moved.uploaded);
+        self.worker_in.add(ran, step.moved.worker_in);
+        self.worker_out.add(ran, step.moved.worker_out);
+    }
+
+    /// What is known about stage `si` besides its time, a line per number, for a hover. A stage
+    /// with no such number beside its time gets no lines.
+    pub fn stage_note(&self, si: usize) -> Vec<String> {
+        if !matches!(
+            si,
+            STAGE_EXEC_IDX | STAGE_IU_IDX | STAGE_FETCH_IDX | STAGE_UPLOAD_IDX
+        ) {
+            return Vec::new();
+        }
+        if self.unread > 0 {
+            return vec![format!(
+                "still reading {} of the path",
+                step_count(self.unread)
+            )];
+        }
+        let bytes = |tally: Tally, what: &str| {
+            (tally.steps.total() > 0).then(|| {
+                format!(
+                    "{} {what} {}",
+                    fmt_bytes_f(tally.sum),
+                    self.which(tally.steps)
+                )
+            })
+        };
+        let lines = match si {
+            STAGE_EXEC_IDX => self.cpu_notes().into_iter().map(Some).collect(),
+            STAGE_IU_IDX => vec![bytes(self.uploaded, "uploaded to CAS by this client for")],
+            STAGE_FETCH_IDX => vec![
+                bytes(self.inputs, "of inputs for").map(|inputs| {
+                    format!(
+                        "{inputs}; they had to be present where the steps ran, and some may \
+                         already have been"
+                    )
+                }),
+                bytes(self.worker_in, "downloaded by RE workers for"),
+            ],
+            STAGE_UPLOAD_IDX => vec![
+                bytes(self.outputs, "of outputs from"),
+                bytes(self.worker_out, "uploaded by RE workers for"),
+            ],
+            _ => Vec::new(),
+        };
+        lines.into_iter().flatten().collect()
+    }
+
+    /// Which of the path's steps `recorded` a number, as "the 1 step that ran on a remote
+    /// worker" or "2 of the 3 steps that ran a command". The steps are counted among those
+    /// that ran where they did, when they all ran in one kind of place: a count among all the
+    /// path's steps would make a number that only a remote worker reports look like one that
+    /// most steps failed to record.
+    fn which(&self, recorded: Steps) -> String {
+        let n = recorded.total();
+        let all = self.steps;
+        let (of, that) = if n == recorded.remote {
+            (all.remote, " that ran on a remote worker")
+        } else if n == recorded.local {
+            (all.local, " that ran on the build machine")
+        } else if n == recorded.remote + recorded.local && all.unknown == 0 {
+            (all.remote + all.local, " that ran a command")
+        } else {
+            (all.total(), "")
+        };
+        if n < of {
+            format!("{n} of the {of} steps{that}")
+        } else if that.is_empty() && n > 1 {
+            format!("all {n} steps")
+        } else {
+            format!("the {}{that}", step_count(n))
+        }
+    }
+
+    /// The CPU time the steps' commands reported and which steps reported it, then the steps
+    /// that reported none, by where they ran, and the steps that ran no command.
+    fn cpu_notes(&self) -> Vec<String> {
+        let recorded = self.cpu.steps;
+        let n = recorded.total();
+        let mut lines = Vec::new();
+        if n > 0 {
+            let cpu = format!(
+                "{} of CPU on {}",
+                crate::humanize::dur(self.cpu.sum),
+                self.which(recorded)
+            );
+            let user = crate::humanize::dur(self.cpu_user.sum);
+            let system = crate::humanize::dur(self.cpu_sys.sum);
+            // The modes have their own count, because a step can record its total without them.
+            if self.cpu_by_mode == n {
+                lines.push(format!("{cpu} ({user} user, {system} system)"));
+            } else {
+                lines.push(cpu);
+                if self.cpu_by_mode > 0 {
+                    lines.push(format!(
+                        "of which {user} in user mode and {system} in system mode ({} of those \
+                         {n} steps recorded the modes)",
+                        self.cpu_by_mode
+                    ));
+                }
+            }
+        }
+        let none = |steps: usize| {
+            let them = if steps == 1 { "it" } else { "those" };
+            format!("no CPU time is recorded for {them}")
+        };
+        for (ran, recorded, place) in [
+            (self.steps.remote, recorded.remote, "on a remote worker"),
+            (self.steps.local, recorded.local, "on the build machine"),
+        ] {
+            if ran > 0 && recorded == 0 {
+                lines.push(format!("{} ran {place}: {}", step_count(ran), none(ran)));
+            }
+        }
+        match (self.steps.unknown, recorded.unknown) {
+            (0, _) => {}
+            (1, 0) => lines.push(format!("1 step does not say where it ran: {}", none(1))),
+            (unknown, 0) => lines.push(format!(
+                "{unknown} steps do not say where they ran: {}",
+                none(unknown)
+            )),
+            _ => {}
+        }
+        let (hits, by_buck2) = (self.steps.cache_hits, self.steps.by_buck2);
+        if hits + by_buck2 > 0 {
+            let mut why = Vec::new();
+            if hits > 0 {
+                let s = if hits == 1 { "" } else { "s" };
+                why.push(format!("{hits} cache hit{s}"));
+            }
+            if by_buck2 > 0 {
+                why.push(format!(
+                    "{by_buck2} that Buck2 did itself, such as writing a file"
+                ));
+            }
+            lines.push(format!(
+                "{} ran no command ({})",
+                step_count(hits + by_buck2),
+                why.join(", ")
+            ));
+        }
+        lines
+    }
+}
+
 fn int_of(args: &Value, key: &str) -> i64 {
     args.get(key).and_then(|v| v.as_i64()).unwrap_or(0)
 }
@@ -2970,6 +3294,325 @@ mod tests {
     }
 
     #[test]
+    fn where_a_step_ran_is_read_from_its_records_kind() {
+        let ran = |args: Value| Ran::of(&args);
+        for kind in ["remote", "remote_worker", "remote_deduplicated"] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::Remote, "{kind}");
+        }
+        for kind in ["local", "local_worker"] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::Local, "{kind}");
+        }
+        for kind in [
+            "action_cache",
+            "local_action_cache",
+            "local_dep_file",
+            "remote_dep_file_cache",
+            "remote_served_from_cache",
+        ] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::CacheHit, "{kind}");
+        }
+        for kind in ["simple", "deferred", "deferred_dep"] {
+            assert_eq!(ran(json!({"kind": kind})), Ran::ByBuck2, "{kind}");
+        }
+        assert_eq!(
+            ran(json!({"kind": "remote", "cache": {"hit": true}})),
+            Ran::CacheHit,
+            "a record with a cache object is a cache hit's, whatever its kind"
+        );
+        for kind in ["remote", "remote_worker", "remote_deduplicated"] {
+            assert_eq!(
+                ran(json!({"kind": kind, "execution_metadata": "reused"})),
+                Ran::CacheHit,
+                "a remote execution that the service answered from its cache ran nothing: {kind}"
+            );
+        }
+        assert_eq!(ran(json!({"kind": "kind_14"})), Ran::Unknown);
+        assert_eq!(ran(json!({})), Ran::Unknown);
+    }
+
+    #[test]
+    fn a_paths_evidence_sums_only_what_its_steps_recorded() {
+        let remote = StepEvidence::of(&json!({
+            "kind": "remote",
+            "cpu_us": 3_000_000, "cpu_user_us": 2_000_000, "cpu_sys_us": 1_000_000,
+            "bytes_in": 1024, "bytes_out": 2048,
+            "re": {"iu_bytes_uploaded": 3072, "worker_bytes_in": 4096, "worker_bytes_out": 8192}
+        }));
+        let total_only = StepEvidence::of(&json!({"kind": "remote", "cpu_us": 500_000}));
+        let cached = StepEvidence::of(&json!({
+            "kind": "action_cache", "cache": {"hit": true}, "cpu_us": 9_000_000, "bytes_in": 512
+        }));
+        assert_eq!(
+            cached.cpu, None,
+            "CPU time on a cached action's record is an earlier execution's"
+        );
+        let bare = StepEvidence::of(&json!({}));
+        assert_eq!(bare, StepEvidence::default());
+
+        let mut path = PathEvidence::default();
+        for step in [remote, total_only, cached, bare] {
+            path.add(&step);
+        }
+        assert_eq!(path.steps.total(), 4);
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            [
+                "3.5 s of CPU on the 2 steps that ran on a remote worker",
+                "of which 2.0 s in user mode and 1.0 s in system mode (1 of those 2 steps \
+                 recorded the modes)",
+                "1 step does not say where it ran: no CPU time is recorded for it",
+                "1 step ran no command (1 cache hit)",
+            ],
+            "a step that recorded only its total still counts toward the total"
+        );
+        assert_eq!(
+            path.stage_note(STAGE_IU_IDX),
+            [
+                "3.0 KiB uploaded to CAS by this client for 1 of the 2 steps that ran on a \
+                 remote worker"
+            ]
+        );
+        assert_eq!(
+            path.stage_note(STAGE_FETCH_IDX),
+            [
+                "1.0 KiB of inputs for 1 of the 2 steps that ran on a remote worker; they had \
+                 to be present where the steps ran, and some may already have been",
+                "4.0 KiB downloaded by RE workers for 1 of the 2 steps that ran on a remote \
+                 worker",
+            ],
+            "nothing ran that needed the cache hit's inputs present, so they are not counted"
+        );
+        assert_eq!(
+            path.stage_note(STAGE_UPLOAD_IDX),
+            [
+                "2.0 KiB of outputs from 1 of the 2 steps that ran on a remote worker",
+                "8.0 KiB uploaded by RE workers for 1 of the 2 steps that ran on a remote worker",
+            ]
+        );
+        assert!(
+            path.stage_note(STAGE_SLOT_IDX).is_empty(),
+            "a wait has no such number beside its time"
+        );
+
+        let mut totals = PathEvidence::default();
+        totals.add(&total_only);
+        totals.add(&bare);
+        assert_eq!(
+            totals.stage_note(STAGE_EXEC_IDX),
+            [
+                "500 ms of CPU on the 1 step that ran on a remote worker",
+                "1 step does not say where it ran: no CPU time is recorded for it",
+            ],
+            "with no split recorded, the total is what there is to say"
+        );
+        assert!(
+            PathEvidence::default()
+                .stage_note(STAGE_EXEC_IDX)
+                .is_empty(),
+            "a path with no steps has nothing to say"
+        );
+        assert!(
+            totals.stage_note(STAGE_FETCH_IDX).is_empty(),
+            "a number no step recorded is left out, not shown as zero"
+        );
+    }
+
+    /// Only a command run on a remote worker reports its CPU time, so the note counts the
+    /// steps that did among those, and says of the rest why they have none.
+    #[test]
+    fn the_execution_note_says_where_the_steps_ran_and_which_ran_no_command() {
+        // The critical path of a real build: its link ran on a remote worker, two commands ran
+        // on the build machine, and the other 101 steps ran no command.
+        let mut path = PathEvidence::default();
+        path.add(&StepEvidence::of(&json!({
+            "kind": "remote",
+            "cpu_us": 19_500_000, "cpu_user_us": 17_000_000, "cpu_sys_us": 2_500_000,
+            "bytes_out": 8192, "re": {"worker_bytes_out": 4096}
+        })));
+        let steps = [
+            (2, json!({"kind": "local", "bytes_out": 1024})),
+            (
+                46,
+                json!({"kind": "action_cache", "cache": {"hit": true}, "bytes_out": 1024}),
+            ),
+            (
+                3,
+                json!({"kind": "local_action_cache", "cache": {"hit": true}, "bytes_out": 1024}),
+            ),
+            (51, json!({"kind": "simple", "bytes_out": 1024})),
+            (1, json!({"kind": "deferred", "bytes_out": 1024})),
+        ];
+        for (count, args) in &steps {
+            for _ in 0..*count {
+                path.add(&StepEvidence::of(args));
+            }
+        }
+        assert_eq!(path.steps.total(), 104);
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            [
+                "20 s of CPU on the 1 step that ran on a remote worker (17 s user, 2.5 s system)",
+                "2 steps ran on the build machine: no CPU time is recorded for those",
+                "101 steps ran no command (49 cache hits, 52 that Buck2 did itself, such as \
+                 writing a file)",
+            ]
+        );
+        assert_eq!(
+            path.stage_note(STAGE_UPLOAD_IDX),
+            [
+                "111.0 KiB of outputs from all 104 steps",
+                "4.0 KiB uploaded by RE workers for the 1 step that ran on a remote worker",
+            ]
+        );
+
+        // Of two steps that ran on a remote worker, one recorded no CPU time.
+        path.add(&StepEvidence::of(&json!({"kind": "remote_worker"})));
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX)[0],
+            "20 s of CPU on 1 of the 2 steps that ran on a remote worker (17 s user, 2.5 s \
+             system)"
+        );
+
+        // A remote execution that the service answered from its cache is a cache hit: it is
+        // not one more step that ran on a remote worker and recorded nothing, its inputs did
+        // not have to be anywhere, and CPU time on its record is an earlier execution's.
+        let mut path = PathEvidence::default();
+        path.add(&StepEvidence::of(&json!({
+            "kind": "remote", "cpu_us": 3_000_000, "bytes_in": 1024
+        })));
+        path.add(&StepEvidence::of(&json!({
+            "kind": "remote", "execution_metadata": "reused", "cpu_us": 9_000_000, "bytes_in": 4096
+        })));
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            [
+                "3.0 s of CPU on the 1 step that ran on a remote worker",
+                "1 step ran no command (1 cache hit)",
+            ]
+        );
+        assert_eq!(
+            path.stage_note(STAGE_FETCH_IDX),
+            [
+                "1.0 KiB of inputs for the 1 step that ran on a remote worker; they had to be \
+                 present where the steps ran, and some may already have been"
+            ]
+        );
+
+        // A path with nothing run on a remote worker.
+        let mut local = PathEvidence::default();
+        local.add(&StepEvidence::of(&json!({"kind": "local"})));
+        local.add(&StepEvidence::of(&json!({"kind": "simple"})));
+        assert_eq!(
+            local.stage_note(STAGE_EXEC_IDX),
+            [
+                "1 step ran on the build machine: no CPU time is recorded for it",
+                "1 step ran no command (1 that Buck2 did itself, such as writing a file)",
+            ]
+        );
+    }
+
+    /// A number that steps in more than one kind of place recorded is counted among the steps
+    /// that ran a command, or among all of the path's.
+    #[test]
+    fn a_number_from_steps_that_ran_in_different_places_says_so() {
+        let uploaded = |kind: &str| {
+            StepEvidence::of(&json!({"kind": kind, "re": {"iu_bytes_uploaded": 1024}}))
+        };
+        let mut path = PathEvidence::default();
+        path.add(&uploaded("remote"));
+        path.add(&uploaded("local"));
+        path.add(&StepEvidence::of(&json!({"kind": "local"})));
+        path.add(&StepEvidence::of(&json!({"kind": "simple"})));
+        assert_eq!(
+            path.stage_note(STAGE_IU_IDX),
+            ["2.0 KiB uploaded to CAS by this client for 2 of the 3 steps that ran a command"]
+        );
+
+        // a cache hit that was asked of the remote service first uploaded its inputs too
+        path.add(&uploaded("remote_served_from_cache"));
+        assert_eq!(
+            path.stage_note(STAGE_IU_IDX),
+            ["3.0 KiB uploaded to CAS by this client for 3 of the 5 steps"]
+        );
+
+        // records that do not say where their steps ran, as an older trace's do not
+        let mut older = PathEvidence::default();
+        older.add(&StepEvidence::of(
+            &json!({"cpu_us": 3000, "bytes_out": 1024}),
+        ));
+        older.add(&StepEvidence::of(&json!({"bytes_out": 1024})));
+        assert_eq!(
+            older.stage_note(STAGE_EXEC_IDX),
+            ["3.0 ms of CPU on 1 of the 2 steps"]
+        );
+        assert_eq!(
+            older.stage_note(STAGE_UPLOAD_IDX),
+            ["2.0 KiB of outputs from all 2 steps"]
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_still_being_read_shows_no_sums() {
+        let mut path = PathEvidence::default();
+        path.add(&StepEvidence::of(
+            &json!({"kind": "remote", "cpu_us": 3000}),
+        ));
+        path.unread = 3;
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            ["still reading 3 steps of the path"],
+            "a sum over part of the path would pass for the whole path's"
+        );
+        assert!(
+            path.stage_note(STAGE_SLOT_IDX).is_empty(),
+            "a stage with no number beside its time has nothing to wait for"
+        );
+        path.unread = 0;
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            ["3.0 ms of CPU on the 1 step that ran on a remote worker"]
+        );
+    }
+
+    #[test]
+    fn steps_that_recorded_different_cpu_modes_are_each_counted_once() {
+        // A zero is not written to a record: one command used no system time, the other no
+        // user time.
+        let user_only =
+            StepEvidence::of(&json!({"kind": "remote", "cpu_us": 3000, "cpu_user_us": 3000}));
+        let sys_only =
+            StepEvidence::of(&json!({"kind": "remote", "cpu_us": 3000, "cpu_sys_us": 3000}));
+        let mut path = PathEvidence::default();
+        path.add(&user_only);
+        path.add(&sys_only);
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            [
+                "6.0 ms of CPU on the 2 steps that ran on a remote worker (3.0 ms user, 3.0 ms \
+                 system)"
+            ],
+            "both steps recorded CPU time by mode, though neither recorded both modes"
+        );
+
+        // a record with the modes and no total: the modes add up to its total
+        let modes_only =
+            StepEvidence::of(&json!({"kind": "remote", "cpu_user_us": 2000, "cpu_sys_us": 1000}));
+        let mut path = PathEvidence::default();
+        path.add(&modes_only);
+        path.add(&StepEvidence::of(
+            &json!({"kind": "remote", "cpu_us": 4000}),
+        ));
+        assert_eq!(
+            path.stage_note(STAGE_EXEC_IDX),
+            [
+                "7.0 ms of CPU on the 2 steps that ran on a remote worker",
+                "of which 2.0 ms in user mode and 1.0 ms in system mode (1 of those 2 steps \
+                 recorded the modes)",
+            ]
+        );
+    }
+
+    #[test]
     fn exec_index_pins_to_execute_stage() {
         assert_eq!(
             STAGE_ORDER[STAGE_EXEC_IDX], "execute_us",
@@ -2989,6 +3632,10 @@ mod tests {
             STAGE_ORDER[STAGE_IU_IDX], "input_upload_us",
             "STAGE_IU_IDX must track input_upload_us when stages are \
              inserted or reordered"
+        );
+        assert_eq!(
+            STAGE_ORDER[STAGE_UPLOAD_IDX], "upload_us",
+            "STAGE_UPLOAD_IDX must track upload_us when stages are inserted or reordered"
         );
         assert_eq!(
             STAGE_ORDER[STAGE_LOOKUP_IDX], "cache_query_us",

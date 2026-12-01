@@ -2618,3 +2618,50 @@ fn a_checkout_with_nothing_but_housekeeping_says_so() {
     settle(&mut h);
     h.get_by_label_contains("clean-stale, 4e5f6071");
 }
+
+/// The composition bar under the critical path zooms under the wheel as the strip of steps
+/// does, names a piece once it is wide enough to hold the name, and says on hover what the
+/// piece is made of.
+#[test]
+fn the_composition_bar_zooms_names_and_explains_its_pieces() {
+    // chain fixture: its critical path is 16% RE queue and 83% execution
+    let mut app = ready_over("chain");
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    let bar = h
+        .get_by_label("Counter composition of the critical path")
+        .rect();
+    assert!(
+        h.state().cp_shares_view.vw.is_none(),
+        "the bar should start out with all of it in view"
+    );
+
+    let over_execution = egui::pos2(bar.left() + bar.width() * 0.6, bar.center().y);
+    h.event(egui::Event::PointerMoved(over_execution));
+    // a tooltip comes up a few frames after the pointer stops
+    h.run_steps(10);
+    h.get_by_label_contains("execution \u{2014} 4.9 ms, 83% of the bar");
+    // The fixture's log has no CPU time, so the hover says where the path's steps ran instead.
+    h.get_by_label_contains("8 steps ran on a remote worker: no CPU time is recorded for those");
+    h.get_by_label_contains("1 step ran on the build machine: no CPU time is recorded for it");
+    h.get_by_label_contains("wheel or pinch to zoom");
+
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 600.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(10);
+    let zoomed = h
+        .state()
+        .cp_shares_view
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert!(
+        zoomed < 5_850.0,
+        "the view should hold less than the whole 5.85 ms path, not {zoomed}"
+    );
+    snapshot(&mut h, "cp_shares_zoomed");
+}

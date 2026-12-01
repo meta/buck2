@@ -15,7 +15,13 @@ execution-admission wait removed. In the GUI, right-click a CP-walker
 strip bar or table row to simulate that step at 75/50/25%, removed, or
 as a cache hit (lookup only; offered when the step recorded a
 cache-lookup time); the walker's Savings column ranks steps by true CP
-sensitivity.
+sensitivity. The bar under the walker's table shows what the path's stage
+counters add up to. The wheel zooms it and a drag pans it, as on the strip; a
+piece shows its name once it is wide enough to hold it, and its hover text has
+what the path's steps recorded for it: CPU time for execution, bytes for the
+transfers. Each number says which steps it is from, by where they ran. The log
+has CPU time only for a command that ran on a remote worker, and a cache hit or a
+file Buck2 wrote itself ran no command at all.
 
 `docs/contract.md` holds the honesty rules every emitted number follows,
 and `docs/stages.md`

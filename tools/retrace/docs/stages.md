@@ -78,7 +78,10 @@ the hash counter. Legacy or other sources retain the generic **hashing** label.
 These phases require the corresponding producer instrumentation. Older captures do
 not gain invented zeros or intervals; a new conversion cannot recover unrecorded spans.
 
-`execute_us` paints in the action's build-type colour. It measures command
+`execute_us` paints in the action's build-type colour where one action is drawn:
+in the timeline and in the action's detail popup. In the critical path's strip,
+legend and composition bar it is read against the other stages, and paints in one
+green (`[colors.ui] execution_total`). It measures command
 elapsed time, not necessarily productive CPU time. Other counters describe
 surrounding work or waiting, not necessarily idleness.
 

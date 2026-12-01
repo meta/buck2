@@ -67,6 +67,7 @@ pub const UI_COLORS: &[(&str, [u8; 3])] = &[
     ("focus", [0x10, 0x50, 0xd0]),
     ("caution", [0xd0, 0x8a, 0x1e]),
     ("success", [0x1a, 0x7f, 0x37]),
+    ("execution_total", [0x2e, 0x8b, 0x57]),
 ];
 
 /// Number of entries in [`UI_COLORS`].
@@ -87,6 +88,9 @@ pub const UI_FOCUS: usize = 8;
 pub const UI_CAUTION: usize = 9;
 /// A command that ended well, in a list that says how each of its commands ended.
 pub const UI_SUCCESS: usize = 10;
+/// Execution in the critical path's strip, legend and composition bar. An action drawn on its
+/// own keeps its class colour for it.
+pub const UI_EXECUTION_TOTAL: usize = 11;
 
 /// The built-in timeline palette, indexed by `Act::color`
 /// (`parse::classify`), parallel to [`CLASS_NAMES`].
@@ -476,6 +480,7 @@ mod tests {
             (UI_FOCUS, "focus"),
             (UI_CAUTION, "caution"),
             (UI_SUCCESS, "success"),
+            (UI_EXECUTION_TOTAL, "execution_total"),
         ] {
             assert_eq!(UI_COLORS[i].0, key, "UI_COLORS[{i}] is not {key}");
         }

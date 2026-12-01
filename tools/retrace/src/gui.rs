@@ -793,6 +793,11 @@ pub struct Ready {
     /// pan/zoom of the critical-path strip, driven by the same gestures
     /// as the stage bar
     pub cp_view: stagebar::BarState,
+    /// pan/zoom of the composition bar under the critical path
+    pub cp_shares_view: stagebar::BarState,
+    /// What each critical-path step recorded besides its stage counters, read from its record
+    /// along with them
+    pub cp_evidence: HashMap<usize, detail::StepEvidence>,
     pub panels: Panels,
     pub longest: Vec<usize>,
     /// What each of `longest` moved, read from its record when the list is built
@@ -1035,6 +1040,8 @@ impl Ready {
             cp_step: 0,
             cp_selected: None,
             cp_view: stagebar::BarState::default(),
+            cp_shares_view: stagebar::BarState::default(),
+            cp_evidence: HashMap::new(),
             panels: Panels::default(),
             longest: Vec::new(),
             longest_data: HashMap::new(),

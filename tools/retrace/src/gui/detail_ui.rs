@@ -51,8 +51,163 @@ fn flash_color() -> egui::Color32 {
 /// A span whose duration came from a what-if rather than a measurement.
 const SIM_COLOR: egui::Color32 = egui::Color32::from_rgb(0x9c, 0xb8, 0xdc);
 
-/// Execution summed over many actions, where no single class colour applies.
-const EXEC_TOTAL_COLOR: egui::Color32 = egui::Color32::from_gray(0x8c);
+/// Execution where it is read against the stages around it and not against the timeline: summed
+/// over many actions, or as one step of a path. An action drawn on its own keeps its class
+/// colour for it.
+fn exec_total_color() -> egui::Color32 {
+    config::ui_color(config::UI_EXECUTION_TOTAL)
+}
+
+/// What the hatched "not measured" share of a critical path is.
+const NOT_MEASURED_HELP: &str = "wall belonging to steps whose records carry no stage counters \
+                                 \u{2014} not measured, not idle";
+
+/// How the composition bar is moved, as the last line of what it says on hover.
+const SHARES_GESTURES: &str =
+    "wheel or pinch to zoom \u{2022} drag to pan \u{2022} double-click to fit";
+
+/// What a piece of the composition bar stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShareKind {
+    Stage(usize),
+    Unaccounted,
+    NotMeasured,
+    Simulated,
+}
+
+/// One piece of the composition bar under the critical path.
+struct SharePiece {
+    us: i64,
+    color: egui::Color32,
+    name: &'static str,
+    hatched: bool,
+    kind: ShareKind,
+}
+
+/// The text a piece of the bar has room for: its name and its share, its name alone, or none.
+fn share_label(
+    name: &str,
+    share: &str,
+    room: f32,
+    width_of: impl Fn(&str) -> f32,
+) -> Option<String> {
+    // room to spare on both sides, so that the text never touches the piece's outline
+    const MARGIN: f32 = 8.0;
+    [format!("{name} {share}"), name.to_owned()]
+        .into_iter()
+        .find(|text| width_of(text) + MARGIN <= room)
+}
+
+/// What a piece of the bar says on hover: what it is and how big, the numbers the path's steps
+/// recorded for it, what it measures, and how the bar is moved.
+fn share_hover(piece: &SharePiece, bar_total: i64, evidence: &detail::PathEvidence) -> String {
+    let title = match piece.kind {
+        ShareKind::Stage(si) => detail::STAGE_LABEL[si],
+        _ => piece.name,
+    };
+    let mut lines = vec![format!(
+        "{title} \u{2014} {}, {} of the bar",
+        humanize::dur(piece.us as f64),
+        stagebar::share(piece.us, bar_total)
+    )];
+    match piece.kind {
+        ShareKind::Stage(si) => {
+            lines.extend(evidence.stage_note(si));
+            lines.push(String::new());
+            lines.push(detail::stage_hover(si, false));
+        }
+        ShareKind::Unaccounted => lines.push(detail::UNACCOUNTED_HELP.to_owned()),
+        ShareKind::NotMeasured => lines.push(NOT_MEASURED_HELP.to_owned()),
+        ShareKind::Simulated => lines.push(
+            "the durations the edited steps were given; an override does not say which stage \
+             shrank"
+                .to_owned(),
+        ),
+    }
+    lines.push(String::new());
+    lines.push(SHARES_GESTURES.to_owned());
+    lines.join("\n")
+}
+
+/// Draws the composition bar: each piece as wide as its share of `bar_total`, in a view that the
+/// wheel zooms and a drag pans, as on the strip of steps. A piece is named once it is wide
+/// enough to hold its name, and says what it holds on hover.
+fn shares_bar(
+    ui: &mut egui::Ui,
+    view: &mut stagebar::BarState,
+    bar_total: i64,
+    pieces: &[SharePiece],
+    evidence: &detail::PathEvidence,
+) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 30.0),
+        egui::Sense::click_and_drag(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Other,
+            true,
+            "Counter composition of the critical path",
+        )
+    });
+    let denom = bar_total.max(1);
+    stagebar::gestures(ui, &response, rect, denom, view);
+    let (v0, vw) = view.view(denom);
+    let scale = f64::from(rect.width()) / vw.max(1.0);
+    let x_of = |us: f64| rect.left() + ((us - v0) * scale) as f32;
+    let painter = ui.painter_at(rect);
+    let font = egui::FontId::proportional(11.0);
+    let width_of = |text: &str| {
+        painter
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let pointer = response.hover_pos();
+    let mut hovered = None;
+    let mut start = 0f64;
+    for piece in pieces.iter().filter(|piece| piece.us > 0) {
+        // Cumulative positions share the displayed denominator; excess never runs off the bar
+        // or clips a later piece.
+        let end = start + piece.us as f64;
+        let whole = egui::Rect::from_min_max(
+            egui::pos2(x_of(start), rect.top()),
+            egui::pos2(x_of(end), rect.bottom()),
+        );
+        start = end;
+        if whole.right() < rect.left() || whole.left() > rect.right() {
+            continue;
+        }
+        // what is in view of it: zoomed in, a piece can be many times as wide as the bar
+        let shown = whole.intersect(rect);
+        painter.rect_filled(shown, 0.0, piece.color);
+        if piece.hatched {
+            widgets::hatch(&painter, shown);
+        }
+        painter.rect_stroke(
+            whole,
+            0.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x28)),
+            egui::StrokeKind::Inside,
+        );
+        let share = stagebar::share(piece.us, bar_total);
+        if let Some(label) = share_label(piece.name, &share, shown.width(), width_of) {
+            painter.text(
+                shown.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                ink_on(piece.color),
+            );
+        }
+        if pointer.is_some_and(|at| shown.contains(at)) {
+            hovered = Some(piece);
+        }
+    }
+    if let Some(piece) = hovered {
+        response.on_hover_text_at_pointer(share_hover(piece, bar_total, evidence));
+    }
+}
 
 /// Text colour for a label painted on `bg`: near-black or near-white, whichever
 /// contrasts more with it. Stage and class colours can be configured, so no
@@ -2008,9 +2163,11 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         break;
                     }
                     let a = app.tr.acts[i];
-                    let e = load_full(&app.tr, a.off, a.len)
-                        .as_ref()
-                        .and_then(stages_from_record);
+                    let record = load_full(&app.tr, a.off, a.len);
+                    let e = record.as_ref().and_then(stages_from_record);
+                    if let Some(args) = record.as_ref().and_then(|record| record.get("args")) {
+                        app.cp_evidence.insert(i, detail::StepEvidence::of(args));
+                    }
                     app.stage_cache.insert(i, e);
                     n_read += 1;
                 }
@@ -2048,8 +2205,9 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                                     egui::pos2((cx + w).min(r.right()), r.bottom()),
                                 ),
                                 0.0,
-                                stage_color(si)
-                                    .unwrap_or(config::class_color(app.tr.acts[i].color as usize)),
+                                // the strip is read against its legend, so execution is the
+                                // legend's colour here and not the action's own
+                                stage_color(si).unwrap_or_else(exec_total_color),
                             );
                             cx += w;
                         }
@@ -2108,7 +2266,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                      overlap; a step is scaled by its counters plus any positive wall residual.",
                 );
                 for (si, lbl) in detail::STAGE_CHIP.iter().enumerate() {
-                    let c = stage_color(si).unwrap_or(EXEC_TOTAL_COLOR);
+                    let c = stage_color(si).unwrap_or_else(exec_total_color);
                     ui.label(
                         egui::RichText::new(format!("\u{25a0} {lbl}"))
                             .size(9.5)
@@ -2127,10 +2285,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         .size(9.5)
                         .color(egui::Color32::from_gray(0x70)),
                 )
-                .on_hover_text(
-                    "wall belonging to steps whose records carry no stage counters \u{2014} not \
-                     measured, not idle",
-                );
+                .on_hover_text(NOT_MEASURED_HELP);
                 if sim.is_some() {
                     ui.label(
                         egui::RichText::new("\u{25a0} simulated")
@@ -2370,60 +2525,56 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     .size(9.5)
                     .weak(),
                 );
-                let (brect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 30.0),
-                    egui::Sense::hover(),
-                );
-                let bp = ui.painter_at(brect);
-                let mut bx = brect.left();
-                let mut cumulative = 0f64;
-                let mut segs: Vec<(i64, egui::Color32, &str, bool)> = Vec::new();
-                for (si, &v) in totals.iter().enumerate() {
-                    segs.push((
-                        v,
-                        stage_color(si).unwrap_or(EXEC_TOTAL_COLOR),
-                        detail::STAGE_CHIP[si],
-                        false,
-                    ));
-                }
-                segs.push((unacc, stage_tail(), "unaccounted", false));
-                segs.push((acc.unmeasured, unmeasured_color(), "not measured", true));
-                segs.push((sim_us, SIM_COLOR, "simulated", false));
-                for (v, c, lbl, hatched) in segs {
-                    if v <= 0 {
+                let mut pieces: Vec<SharePiece> = totals
+                    .iter()
+                    .enumerate()
+                    .map(|(si, &us)| SharePiece {
+                        us,
+                        color: stage_color(si).unwrap_or_else(exec_total_color),
+                        name: detail::STAGE_CHIP[si],
+                        hatched: false,
+                        kind: ShareKind::Stage(si),
+                    })
+                    .collect();
+                pieces.extend([
+                    SharePiece {
+                        us: unacc,
+                        color: stage_tail(),
+                        name: "unaccounted",
+                        hatched: false,
+                        kind: ShareKind::Unaccounted,
+                    },
+                    SharePiece {
+                        us: acc.unmeasured,
+                        color: unmeasured_color(),
+                        name: "not measured",
+                        hatched: true,
+                        kind: ShareKind::NotMeasured,
+                    },
+                    SharePiece {
+                        us: sim_us,
+                        color: SIM_COLOR,
+                        name: "simulated",
+                        hatched: false,
+                        kind: ShareKind::Simulated,
+                    },
+                ]);
+                let mut evidence = detail::PathEvidence::default();
+                for (k, &i) in list.iter().enumerate() {
+                    // an edited step's numbers belong to the duration it no longer has
+                    if overridden[k] {
                         continue;
                     }
-                    cumulative += v as f64;
-                    // Cumulative fractions share the displayed denominator;
-                    // excess never runs off the bar or clips a later segment.
-                    let right = brect.left()
-                        + (cumulative / bar_total.max(1) as f64 * f64::from(brect.width())) as f32;
-                    let r = egui::Rect::from_min_max(
-                        egui::pos2(bx, brect.top()),
-                        egui::pos2(right, brect.bottom()),
-                    );
-                    bp.rect_filled(r, 0.0, c);
-                    if hatched {
-                        super::widgets::hatch(&bp, r);
+                    match app.cp_evidence.get(&i) {
+                        Some(step) => evidence.add(step),
+                        // its record could not be read, so it has nothing to say
+                        None if app.stage_cache.contains_key(&i) => {
+                            evidence.add(&detail::StepEvidence::default());
+                        }
+                        None => evidence.unread += 1,
                     }
-                    bp.rect_stroke(
-                        r,
-                        0.0,
-                        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x28)),
-                        egui::StrokeKind::Inside,
-                    );
-                    let share = 100i128 * i128::from(v) / i128::from(bar_total.max(1));
-                    if share >= 6 {
-                        bp.text(
-                            r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            format!("{lbl} {share}%"),
-                            egui::FontId::proportional(11.0),
-                            ink_on(c),
-                        );
-                    }
-                    bx = right;
                 }
+                shares_bar(ui, &mut app.cp_shares_view, bar_total, &pieces, &evidence);
             }
             // ---- what-if context menu (strip bars and table rows) ----
             if let Some((act, menu)) = app.cp_ctx {
@@ -2816,9 +2967,78 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_of_the_bar_is_named_once_it_has_room() {
+        // six points a character: the test needs widths that add up, not a font
+        let width_of = |text: &str| text.len() as f32 * 6.0;
+        let label = |room: f32| share_label("execution", "33%", room, width_of);
+        assert_eq!(label(200.0).as_deref(), Some("execution 33%"));
+        assert_eq!(
+            label(13.0 * 6.0 + 8.0).as_deref(),
+            Some("execution 33%"),
+            "the name and the share take 13 characters and the margin"
+        );
+        assert_eq!(
+            label(13.0 * 6.0 + 7.0).as_deref(),
+            Some("execution"),
+            "with no room for the share, the name alone still says what the piece is"
+        );
+        assert_eq!(label(9.0 * 6.0 + 7.0), None);
+        assert_eq!(label(0.0), None);
+    }
+
+    #[test]
+    fn the_hover_over_a_piece_says_what_it_is_made_of() {
+        let mut evidence = detail::PathEvidence::default();
+        evidence.add(&detail::StepEvidence::of(&serde_json::json!({
+            "kind": "remote", "cpu_user_us": 2_000_000, "cpu_sys_us": 1_000_000
+        })));
+        evidence.add(&detail::StepEvidence::of(&serde_json::json!({
+            "kind": "action_cache", "cache": {"hit": true}
+        })));
+        let execution = SharePiece {
+            us: 4_000_000,
+            color: exec_total_color(),
+            name: "execution",
+            hatched: false,
+            kind: ShareKind::Stage(detail::STAGE_EXEC_IDX),
+        };
+        let hover = share_hover(&execution, 12_000_000, &evidence);
+        let lines: Vec<&str> = hover.lines().collect();
+        assert_eq!(lines[0], "execution \u{2014} 4.0 s, 33% of the bar");
+        assert_eq!(
+            lines[1],
+            "3.0 s of CPU on the 1 step that ran on a remote worker (2.0 s user, 1.0 s system)"
+        );
+        assert_eq!(lines[2], "1 step ran no command (1 cache hit)");
+        assert_eq!(
+            lines[3], "",
+            "a blank line sets the numbers off from what follows"
+        );
+        assert!(
+            hover.contains(detail::STAGE_HELP[detail::STAGE_EXEC_IDX]),
+            "the hover should also say what the stage measures: {hover}"
+        );
+        assert_eq!(lines.last(), Some(&SHARES_GESTURES));
+
+        let unaccounted = SharePiece {
+            us: 1,
+            color: stage_tail(),
+            name: "unaccounted",
+            hatched: false,
+            kind: ShareKind::Unaccounted,
+        };
+        let hover = share_hover(&unaccounted, 12_000_000, &evidence);
+        assert!(hover.starts_with(&format!(
+            "unaccounted \u{2014} {}, <1% of the bar\n",
+            humanize::dur(1.0)
+        )));
+        assert!(hover.contains(detail::UNACCOUNTED_HELP));
+    }
+
+    #[test]
     fn bar_labels_stay_readable_on_every_colour_they_are_painted_on() {
         let mut backgrounds = vec![
-            EXEC_TOTAL_COLOR,
+            exec_total_color(),
             SIM_COLOR,
             stage_tail(),
             unmeasured_color(),

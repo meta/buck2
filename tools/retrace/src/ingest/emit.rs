@@ -536,6 +536,30 @@ mod execution_tests {
         }
     }
 
+    /// The viewer says where an action ran from the name its kind is given here, so every
+    /// kind that has a name has to be one the viewer knows.
+    #[test]
+    fn the_viewer_knows_where_an_action_of_every_named_kind_ran() {
+        // far more numbers than Buck2 has kinds
+        let named: Vec<String> = (1..1000)
+            .map(exec_kind_name)
+            .take_while(|name| !name.starts_with("kind_"))
+            .collect();
+        assert!(named.len() >= 13, "{named:?}");
+        for name in named {
+            assert_ne!(
+                crate::detail::Ran::of(&json!({"kind": name})),
+                crate::detail::Ran::Unknown,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crate::detail::Ran::of(&json!({"kind": exec_kind_name(0)})),
+            crate::detail::Ran::Unknown,
+            "a kind that was not set says nothing"
+        );
+    }
+
     #[test]
     fn cache_stage_totals_recover_old_logs_and_round_trip_new_diagnostics() {
         for timings in [false, true] {

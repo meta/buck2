@@ -43,6 +43,7 @@ import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.kotlinFqName
 import org.jetbrains.kotlin.ir.util.parentAsClass
 import org.jetbrains.kotlin.ir.util.primaryConstructor
+import org.jetbrains.kotlin.ir.util.substitute
 import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtFile
 
@@ -590,6 +591,17 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     return defaultValue
   }
 
+  /**
+   * The type arguments that fir2ir passes in a call to a constructor of [irClass] for [type], one
+   * per type parameter. A call cannot take a star projection, so one becomes the parameter's bound.
+   */
+  private fun typeArgumentsOf(type: IrSimpleType, irClass: IrClass): List<IrType> =
+      irClass.typeParameters.mapIndexed { index, parameter ->
+        type.arguments.getOrNull(index)?.typeOrNull
+            ?: parameter.superTypes.firstOrNull()
+            ?: irBuiltins.anyNType
+      }
+
   // Build a default value for a non-null value/inline class over a primitive, whose `<fn>$default`
   // slot is the *unboxed* primitive. Returns null (leaving the caller's ACONST_NULL fallback) for a
   // non-value class or a nullable value class -- which is boxed, so its slot is a reference and
@@ -610,15 +622,20 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     if (!irClass.isValue) return null
     if (type.isNullable()) return null
     val constructor = irClass.primaryConstructor ?: irClass.constructors.singleOrNull()
+    val typeArguments = typeArgumentsOf(type, irClass)
     val underlyingType =
-        irClass.inlineClassRepresentationCompat?.underlyingType
-            ?: constructor?.compatValueParameters?.singleOrNull()?.type
-            ?: return null
+        (irClass.inlineClassRepresentationCompat?.underlyingType
+                ?: constructor?.compatValueParameters?.singleOrNull()?.type
+                ?: return null)
+            .substitute(irClass.typeParameters, typeArguments)
     val underlyingDefault = generateDefaultValue(underlyingType) ?: return null
     return if (constructor != null && constructor.compatValueParameters.size == 1) {
       DeclarationIrBuilder(pluginContext, constructor.symbol)
-          .irCallConstructor(constructor.symbol, emptyList())
-          .apply { putValueArgumentCompat(0, underlyingDefault) }
+          .irCallConstructor(constructor.symbol, typeArguments)
+          .also {
+            it.type = type
+            it.putValueArgumentCompat(0, underlyingDefault)
+          }
     } else {
       underlyingDefault
     }
@@ -981,16 +998,20 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
   @OptIn(org.jetbrains.kotlin.DeprecatedForRemovalCompilerApi::class)
   private fun createSuperDelegatingConstructorBody(constructor: IrConstructor): IrBody? {
     val ownerClass = constructor.parentAsClass
-    val superClass =
-        ownerClass.superTypes
-            .mapNotNull { it.classOrNull?.owner }
-            .firstOrNull { it.kind == ClassKind.CLASS } ?: irBuiltins.anyClass.owner
+    val superType =
+        ownerClass.superTypes.firstOrNull { it.classOrNull?.owner?.kind == ClassKind.CLASS }
+            as? IrSimpleType
+    val superClass = superType?.classOrNull?.owner ?: irBuiltins.anyClass.owner
     val superConstructor = superClass.primaryConstructor ?: superClass.constructors.firstOrNull()
     if (superConstructor == null) {
       return null
     }
     val builder = DeclarationIrBuilder(pluginContext, constructor.symbol)
     val delegatingCall = builder.irDelegatingConstructorCall(superConstructor)
+    val superTypeArguments = superType?.let { typeArgumentsOf(it, superClass) }.orEmpty()
+    superTypeArguments.forEachIndexed { index, typeArgument ->
+      delegatingCall.typeArguments[index] = typeArgument
+    }
     // If the superclass is itself an inner class, its constructor is invoked on the enclosing
     // instance, so the delegating call carries a dispatch-receiver slot for it.
     // InnerClassesLowering only threads the outer `this` for this()-delegations (not
@@ -1005,9 +1026,9 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     // compile-classpath-only ABI stub the values are irrelevant; codegen only needs a well-formed
     // delegating call (an arg-less one leaves null slots / trips assertions).
     superConstructor.compatValueParameters.forEachIndexed { index, param ->
+      val paramType = param.type.substitute(superClass.typeParameters, superTypeArguments)
       val defaultArg =
-          generateDefaultValue(param.type)
-              ?: IrConstImpl.constNull(-1, -1, param.type.makeNullable())
+          generateDefaultValue(paramType) ?: IrConstImpl.constNull(-1, -1, paramType.makeNullable())
       delegatingCall.putValueArgumentCompat(index, defaultArg)
     }
     // InnerClassesLowering distinguishes a super-delegation from a this()-delegation by whether

@@ -299,6 +299,17 @@ impl RemoteExecutionClient {
             ));
         }
 
+        // Not an RE error: `new_retry` sleeps and tries again after those, and no attempt can
+        // succeed.
+        let missing = re_config.static_metadata.missing_addresses();
+        if !missing.is_empty() {
+            return Err(buck2_error!(
+                buck2_error::ErrorTag::Input,
+                "Remote execution is not configured: `[buck2_re_client]` has no `{}`",
+                missing.join("`, `")
+            ));
+        }
+
         // Creating the client normally takes seconds. Every command sharing the connection waits
         // on it, so an attempt that wedges must fail rather than hang them all. 0 removes the bound.
         let timeout_s = buck2_env!("BUCK2_RE_CONNECT_TIMEOUT_S", type = u64, default = 120)?;
@@ -2339,6 +2350,50 @@ mod tests {
             ends[0].free_slots_hint, 2,
             "both slots were free before waiting"
         );
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[tokio::test]
+    async fn test_a_missing_address_is_not_an_re_error() -> buck2_error::Result<()> {
+        use buck2_common::fbinit::get_or_init_fbcode_globals;
+        use buck2_core::fs::project::ProjectRootTemp;
+        use buck2_re_configuration::Buck2OssReConfiguration;
+        use buck2_re_configuration::RemoteExecutionStaticMetadata;
+
+        let temp = ProjectRootTemp::new()?;
+        let address = || Some("grpc://127.0.0.1:1".to_owned());
+        for (engine_address, cas_address, missing) in [
+            (
+                None,
+                None,
+                "`engine_address`, `cas_address`, `action_cache_address`",
+            ),
+            (address(), address(), "has no `action_cache_address`"),
+        ] {
+            let config = RemoteExecutionConfig {
+                fb: get_or_init_fbcode_globals(),
+                skip_remote_cache: false,
+                connection_retries: 10,
+                static_metadata: Arc::new(RemoteExecutionStaticMetadata(Buck2OssReConfiguration {
+                    engine_address,
+                    cas_address,
+                    ..Default::default()
+                })),
+                logs_dir_path: None,
+                materialization_path_hint: temp.path().root().to_buf(),
+                is_paranoid_mode: false,
+            };
+            let error = RemoteExecutionClient::new(&config)
+                .await
+                .err()
+                .expect("there is nothing to connect to");
+            assert!(
+                error.find_typed_context::<RemoteExecutionError>().is_none(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains(missing), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub trait RemoteExecutionStaticMetadataImpl: Sized {
     /// Whether there is a CAS to talk to at all. Independent of any executor configuration: a
     /// command that runs nothing remotely still has one, and asks it about blobs.
     fn cas_configured(&self) -> bool;
+    /// The `[buck2_re_client]` keys of the addresses that the RE client needs and the
+    /// configuration has no value for. No client can be created while there are any.
+    fn missing_addresses(&self) -> Vec<&'static str>;
     fn cas_semaphore_size(&self) -> usize;
     fn exec_semaphore_size(&self) -> usize;
     fn action_cache_semaphore_size(&self) -> usize;
@@ -390,6 +393,11 @@ mod fbcode {
             true
         }
 
+        fn missing_addresses(&self) -> Vec<&'static str> {
+            // The internal client finds RE without an address.
+            Vec::new()
+        }
+
         fn cas_semaphore_size(&self) -> usize {
             self.cas_connection_count as usize * 30
         }
@@ -432,6 +440,19 @@ mod not_fbcode {
 
         fn cas_configured(&self) -> bool {
             self.0.cas_address.is_some()
+        }
+
+        fn missing_addresses(&self) -> Vec<&'static str> {
+            [
+                (&self.0.engine_address, "engine_address"),
+                (&self.0.cas_address, "cas_address"),
+                (&self.0.action_cache_address, "action_cache_address"),
+            ]
+            .into_iter()
+            .filter_map(|(address, key)| {
+                address.as_deref().is_none_or(str::is_empty).then_some(key)
+            })
+            .collect()
         }
 
         fn cas_semaphore_size(&self) -> usize {
@@ -667,3 +688,61 @@ impl Buck2OssReConfiguration {
 pub use fbcode::RemoteExecutionStaticMetadata;
 #[cfg(not(fbcode_build))]
 pub use not_fbcode::RemoteExecutionStaticMetadata;
+
+#[cfg(test)]
+mod tests {
+    use buck2_common::legacy_configs::configs::testing::parse;
+
+    use super::*;
+
+    fn open_source(config: &str) -> buck2_error::Result<Vec<&'static str>> {
+        let config = parse(&[("config", config)], "config")?;
+        Ok(
+            not_fbcode::RemoteExecutionStaticMetadata::from_legacy_config(&config)?
+                .missing_addresses(),
+        )
+    }
+
+    #[test]
+    fn test_the_open_source_client_needs_three_addresses() -> buck2_error::Result<()> {
+        assert_eq!(
+            open_source("")?,
+            ["engine_address", "cas_address", "action_cache_address"]
+        );
+        assert_eq!(
+            open_source("[buck2_re_client]\ncas_address = grpc://cas")?,
+            ["engine_address", "action_cache_address"]
+        );
+        assert_eq!(
+            open_source(
+                "[buck2_re_client]\nengine_address = grpc://engine\ncas_address = grpc://cas"
+            )?,
+            ["action_cache_address"]
+        );
+        // `address` stands in for each of the three.
+        assert!(open_source("[buck2_re_client]\naddress = grpc://re")?.is_empty());
+        // An empty value is no address, and `address` does not stand in for it.
+        assert_eq!(open_source("[buck2_re_client]\naddress =")?.len(), 3);
+        assert_eq!(
+            open_source("[buck2_re_client]\naddress = grpc://re\ncas_address =")?,
+            ["cas_address"]
+        );
+        assert_eq!(
+            open_source("[buck2_re_client]\ntls = true")?.len(),
+            3,
+            "other keys are not addresses"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_the_internal_client_needs_no_address() -> buck2_error::Result<()> {
+        let config = parse(&[("config", "")], "config")?;
+        assert!(
+            fbcode::RemoteExecutionStaticMetadata::from_legacy_config(&config)?
+                .missing_addresses()
+                .is_empty()
+        );
+        Ok(())
+    }
+}

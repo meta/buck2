@@ -13,6 +13,8 @@
 // needed.
 #![feature(async_fn_traits)]
 #![feature(unboxed_closures)]
+// For telling a `Result` from every other value that a key computes.
+#![feature(min_specialization)]
 
 //! The dynamic incremental caching computation engine that powers buckv2.
 //!

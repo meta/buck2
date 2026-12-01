@@ -451,6 +451,28 @@ pub trait DiceValueDyn: Allocative + Any + Send + Sync + 'static {
     /// For `Compare` values, panics if called with an incompatible value.
     fn equality(&self, other: &dyn DiceValueDyn) -> bool;
     fn validity(&self) -> bool;
+    /// Whether this is what a key that failed computed: see [`MaybeFailure`].
+    fn is_failure(&self) -> bool {
+        false
+    }
+}
+
+/// Tells the `Err` of a `Result`, which is how a key that can fail says that it failed, from
+/// every other value.
+trait MaybeFailure {
+    fn is_failure(&self) -> bool;
+}
+
+impl<T> MaybeFailure for T {
+    default fn is_failure(&self) -> bool {
+        false
+    }
+}
+
+impl<T, E> MaybeFailure for Result<T, E> {
+    fn is_failure(&self) -> bool {
+        self.is_err()
+    }
 }
 
 impl dyn DiceValueDyn {
@@ -495,6 +517,10 @@ where
 
     fn validity(&self) -> bool {
         K::validity(&self.value)
+    }
+
+    fn is_failure(&self) -> bool {
+        self.value.is_failure()
     }
 }
 

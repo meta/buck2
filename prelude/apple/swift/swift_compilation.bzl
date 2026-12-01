@@ -992,7 +992,7 @@ def _compile_swiftmodule(
         incremental_artifacts = IncrementalCompilationInput(
             depfiles = incremental_compilation_output.depfiles,
             swiftdeps = incremental_compilation_output.swiftdeps,
-            swiftdoc = None,
+            swiftdoc = incremental_compilation_output.swiftdoc,
         )
     else:
         argfile_cmd.add([
@@ -1452,6 +1452,9 @@ def _get_shared_flags(
         # you cannot nest sandbox actions.
         # https://github.com/swiftlang/swift/pull/70079
         "-disable-sandbox",
+        # Nothing consumes the swiftsourceinfo, and it records absolute source
+        # paths, so it is never declared as an output.
+        "-avoid-emit-module-source-info",
     )
 
     if parse_as_library:

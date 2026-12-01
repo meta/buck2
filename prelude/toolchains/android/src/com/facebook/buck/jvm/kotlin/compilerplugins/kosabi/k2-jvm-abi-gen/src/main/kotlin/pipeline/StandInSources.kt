@@ -12,7 +12,6 @@
 
 package com.facebook
 
-import com.facebook.buck.jvm.kotlin.compilerplugins.common.isGeneratedFromStub
 import java.io.File
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
@@ -105,7 +104,9 @@ internal class StandInSources(
 
   /** Whether every source of [output] is a stand-in source. */
   fun produced(output: OutputFile): Boolean =
-      files.isNotEmpty() && output.sourceFiles.isNotEmpty() && output.isGeneratedFromStub(files)
+      files.isNotEmpty() &&
+          output.sourceFiles.isNotEmpty() &&
+          output.sourceFiles.all { it.path in paths }
 
   /**
    * Whether a repair-log owner (a class id, a callable id or a member of either, with `/` or `.`

@@ -777,7 +777,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       AbiValidationOutputFile(outputFile.relativePath, bytes)
     }
     val outputFiles = ownOutputs.sanitized()
-    val standInOutputFiles = standInOutputs.sanitized()
+    val standInClassesDir = configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR)
     // Every recorded donor must have been stubbed: an unstubbed donor ships its real body, and a
     // kept body behind it may be misnumbered. Fail the compilation instead of shipping it.
     for (unmatched in pipeline.bytecodeSanitizer.unmatchedDonors()) {
@@ -809,9 +809,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       }
       writeOutputs(outputDir, outputFiles)
     }
-    configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR)?.let {
-      writeOutputs(File(it), standInOutputFiles)
-    }
+    standInClassesDir?.let { writeOutputs(File(it), standInOutputs.sanitized()) }
 
     // Phase 5: Validation. Needs the written output files and the classpath, so it runs after
     // code generation rather than before it. Only the module's own declarations are checked; the
@@ -825,7 +823,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             outputFiles,
             configuration.jvmClasspathRoots,
             providedClassNames =
-                standInOutputFiles
+                standInOutputs
                     .filter { it.relativePath.endsWith(".class") }
                     .mapTo(HashSet()) { it.relativePath.removeSuffix(".class").replace('/', '.') },
             skippedSourcePaths = standIns.paths,

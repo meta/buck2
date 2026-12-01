@@ -2028,31 +2028,34 @@ fn settle<State>(h: &mut egui_kittest::Harness<'_, State>) {
     }
 }
 
-/// What the empty window's harness holds: the screen, the checkout it lists, and the last thing
-/// it asked to open.
+/// What the empty window's harness holds: the chooser, the checkout it lists, why the window is
+/// empty, and the last thing it asked to open.
 struct EmptyWindow {
-    screen: gui::open::EmptyScreen,
+    chooser: gui::open::Chooser,
     root: PathBuf,
+    notice: Option<gui::open::Notice>,
     req: Option<gui::open::Request>,
 }
 
-/// The empty window over the checkout at `root`, in a window of `size`.
+/// The empty window over the checkout at `root`, 900 by 400.
 fn empty_window_harness(
     root: PathBuf,
-    size: egui::Vec2,
+    notice: Option<gui::open::Notice>,
 ) -> egui_kittest::Harness<'static, EmptyWindow> {
     let state = EmptyWindow {
-        screen: gui::open::EmptyScreen::default(),
+        chooser: gui::open::Chooser::default(),
         root,
+        notice,
         req: None,
     };
     let h = egui_kittest::Harness::builder()
-        .with_size(size)
+        .with_size(egui::vec2(900.0, 400.0))
         .with_options(snapshot_options())
         .build_ui_state(
             |ui, w: &mut EmptyWindow| {
-                if let Some(req) = gui::open::empty_screen(&mut w.screen, None, &w.root, ui) {
-                    w.req = Some(req);
+                let req = gui::open::empty_screen(&mut w.chooser, w.notice.as_ref(), &w.root, ui);
+                if req.is_some() {
+                    w.req = req;
                 }
             },
             state,
@@ -2061,37 +2064,76 @@ fn empty_window_harness(
     h
 }
 
-/// A list longer than the window scrolls inside it, so the box under the list stays on screen.
-#[test]
-fn the_empty_window_keeps_its_open_box_on_screen_under_a_long_list() {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let checkout = std::env::temp_dir().join(format!(
-        "retrace-long-list-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    ));
-    let logs = checkout.join("buck-out/v2/log");
-    std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
-    for n in 0..20 {
-        let name = format!(
-            "20261120-09{n:02}00_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b{n:02}_events.pb.zst"
-        );
-        std::fs::write(logs.join(name), b"").unwrap();
+/// A checkout with two commands in its log directory, for the chooser to list. Removed when
+/// dropped.
+struct DemoCheckout {
+    root: PathBuf,
+    logs: PathBuf,
+    /// `buck2 build fbcode//demo:lib --show-output`: 5 MiB, written two and a half hours ago.
+    build: PathBuf,
+    /// `buck2 test fbcode//demo:lib-unittest`: 300 KiB, written five and a half minutes ago.
+    test: PathBuf,
+}
+
+impl DemoCheckout {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "retrace-demo-checkout-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let logs = root.join("buck-out/v2/log");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(root.join(".buckconfig"), b"").unwrap();
+        let build =
+            logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
+        let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
+        // Fixed sizes, and write times a fixed distance back from now, so the listing draws the
+        // same text on every run.
+        let now = std::time::SystemTime::now();
+        for (log, args, bytes, age) in [
+            (
+                &build,
+                ["buck2", "build", "fbcode//demo:lib", "--show-output"].as_slice(),
+                5 << 20,
+                Duration::from_secs(2 * 3600 + 30 * 60),
+            ),
+            (
+                &test,
+                ["buck2", "test", "fbcode//demo:lib-unittest"].as_slice(),
+                300 << 10,
+                Duration::from_secs(5 * 60 + 30),
+            ),
+        ] {
+            retrace::ingest::testlog::invocation_only_log(
+                log,
+                retrace::ingest::testlog::RUN_ID,
+                args,
+            );
+            let file = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+            file.set_len(bytes).unwrap();
+            file.set_modified(now - age).unwrap();
+        }
+        Self {
+            root,
+            logs,
+            build,
+            test,
+        }
     }
 
-    let height = 220.0;
-    let mut h = empty_window_harness(checkout.clone(), egui::vec2(900.0, height));
-    settle(&mut h);
-    let open = h
-        .get_by_role_and_label(egui::accesskit::Role::Button, "Open")
-        .rect();
-    assert!(
-        open.bottom() <= height,
-        "the Open button ends at {} in a window {height} tall",
-        open.bottom()
-    );
-    std::fs::remove_dir_all(&checkout).unwrap();
+    /// Writes an empty log for `command`, as a command run after the listing was read would.
+    fn run_later(&self, command: &str, uuid: &str) {
+        let name = format!("20261120-110000_{command}_{uuid}_events.pb.zst");
+        std::fs::write(self.logs.join(name), b"").unwrap();
+    }
+}
+
+impl Drop for DemoCheckout {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).ok();
+    }
 }
 
 /// A bare `retrace` at a terminal opens on this window. Each recent command shows the command
@@ -2100,45 +2142,18 @@ fn the_empty_window_keeps_its_open_box_on_screen_under_a_long_list() {
 /// Open.
 #[test]
 fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let checkout = std::env::temp_dir().join(format!(
-        "retrace-empty-window-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    ));
-    let logs = checkout.join("buck-out/v2/log");
-    std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
-    let build = logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
-    let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
-    // Fixed sizes, and write times a fixed distance back from now, so the listing draws the same
-    // text on every run.
-    let now = std::time::SystemTime::now();
-    for (log, args, bytes, age) in [
-        (
-            &build,
-            ["buck2", "build", "fbcode//demo:lib", "--show-output"].as_slice(),
-            5 << 20,
-            Duration::from_secs(2 * 3600 + 30 * 60),
-        ),
-        (
-            &test,
-            ["buck2", "test", "fbcode//demo:lib-unittest"].as_slice(),
-            300 << 10,
-            Duration::from_secs(5 * 60 + 30),
-        ),
-    ] {
-        retrace::ingest::testlog::invocation_only_log(log, retrace::ingest::testlog::RUN_ID, args);
-        let file = std::fs::OpenOptions::new().write(true).open(log).unwrap();
-        file.set_len(bytes).unwrap();
-        file.set_modified(now - age).unwrap();
-    }
-
-    let mut h = empty_window_harness(checkout.clone(), egui::vec2(900.0, 400.0));
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
     settle(&mut h);
     assert!(h.state().req.is_none(), "drawing the window opens nothing");
     h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
     h.get_by_label("build fbcode//demo:lib --show-output, 2 hr ago, 5.0 MiB");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled(),
+        "with nothing typed there is nothing for Open to open"
+    );
     snapshot(&mut h, "empty_window");
 
     // Resting the pointer on a row pops nothing up. A pop-up here would name the log's file,
@@ -2157,11 +2172,7 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     h.event(egui::Event::PointerGone);
     settle(&mut h);
 
-    let later = |command: &str, uuid: &str| {
-        let name = format!("20261120-110000_{command}_{uuid}_events.pb.zst");
-        std::fs::write(logs.join(name), b"").unwrap();
-    };
-    later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
     settle(&mut h);
     assert!(
         h.query_by_label_contains("audit, ").is_none(),
@@ -2173,7 +2184,7 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     // an empty file has no header to read, so it keeps the name its file gives it
     h.get_by_label_contains("audit, ");
 
-    later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
+    checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
     settle(&mut h);
     assert!(h.query_by_label_contains("query, ").is_none());
     h.get_by_label_contains("build fbcode//demo:lib --show-output")
@@ -2181,8 +2192,8 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     settle(&mut h);
     match h.state_mut().req.take() {
         Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
-            assert_eq!(path, build);
-            assert_eq!(root, checkout);
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
         }
         _ => panic!("clicking a recent command did not open its log"),
     }
@@ -2202,6 +2213,259 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
         }
         _ => panic!("a typed Command ID did not open that build"),
     }
+}
 
-    std::fs::remove_dir_all(&checkout).unwrap();
+/// The empty window over `checkout` with `text` typed into its box.
+fn empty_window_with_typed(
+    checkout: &DemoCheckout,
+    text: &str,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(text);
+    settle(&mut h);
+    h
+}
+
+/// Typing in the box narrows the list to the commands the text is found in, and Enter opens the
+/// command when one is left.
+#[test]
+fn typing_narrows_the_list_and_enter_opens_the_one_command_left() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_with_typed(&checkout, "LIB-unit");
+    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    assert!(
+        h.query_by_label_contains("build fbcode//demo:lib")
+            .is_none(),
+        "a command the text is not found in should leave the list"
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(path, checkout.test);
+        }
+        _ => panic!("Enter did not open the one command left in the list"),
+    }
+}
+
+/// Text found in no listed command, and naming nothing else, opens nothing. The list says so.
+#[test]
+fn text_that_matches_nothing_says_so_and_opens_nothing() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_with_typed(&checkout, "no such target");
+    h.get_by_label("no listed command matches");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(h.state().req.is_none());
+}
+
+/// A link to a command opens the command it names, whether or not that command is listed.
+#[test]
+fn a_pasted_link_opens_the_command_it_names() {
+    let checkout = DemoCheckout::new();
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let link = format!("https://example.com/commands/{id}?tab=timeline");
+    let mut h = empty_window_with_typed(&checkout, &link);
+    h.get_by_label_contains("not in this list");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(linked), _)) => {
+            assert_eq!(linked, id);
+        }
+        _ => panic!("a pasted link did not open the command it names"),
+    }
+}
+
+/// Enter acts on the text as it stands after the keys that came with it. A paste and the Enter
+/// after it can reach the window in one frame.
+#[test]
+fn enter_in_the_same_frame_as_the_text_opens_what_the_text_names() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role(egui::accesskit::Role::TextInput).focus();
+    settle(&mut h);
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    // straight into the next frame's input: the harness gives each queued event a frame of its own
+    h.input_mut().events.extend([
+        egui::Event::Text(id.to_owned()),
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    settle(&mut h);
+    assert!(
+        matches!(
+            h.state_mut().req.take(),
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+        ),
+        "Enter should open the Command ID that arrived in the same frame"
+    );
+}
+
+/// A link to a listed command, or the path of its log, narrows the list to that command. The
+/// list does not say of a command it holds that it is not in it.
+#[test]
+fn a_pasted_link_or_log_path_shows_the_listed_command_it_names() {
+    let checkout = DemoCheckout::new();
+    let link = "https://example.com/commands/8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83?tab=timeline";
+    let path = checkout.build.to_string_lossy().into_owned();
+    for pasted in [link, path.as_str()] {
+        let h = empty_window_with_typed(&checkout, pasted);
+        h.get_by_label_contains("build fbcode//demo:lib");
+        assert!(
+            h.query_by_label_contains("test fbcode//demo:lib-unittest")
+                .is_none(),
+            "{pasted} should narrow the list to the command it names"
+        );
+        assert!(
+            h.query_by_label_contains("not in this list").is_none(),
+            "{pasted} names a command that is in the list"
+        );
+    }
+}
+
+/// `retrace --last` shows this instead of a command that ran no actions: the reason, which
+/// names that command by its Command ID, then the same list.
+#[test]
+fn a_newest_command_with_no_actions_gives_way_to_the_list_with_the_reason() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(
+        checkout.root.clone(),
+        Some(gui::open::Notice::NothingToShow {
+            command_id: Some("9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94".to_owned()),
+        }),
+    );
+    settle(&mut h);
+    h.get_by_label_contains(
+        "The newest command, 9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94, ran no actions",
+    );
+    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    snapshot(&mut h, "empty_window_nothing_to_show");
+}
+
+/// Outside a checkout there are no commands to list. The window says what to do instead, and the
+/// box still opens a Command ID.
+#[test]
+fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nowhere = std::env::temp_dir().join(format!(
+        "retrace-no-checkout-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(&nowhere).unwrap();
+    let mut h = empty_window_harness(nowhere.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("no Buck checkout here");
+
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    std::fs::remove_dir_all(&nowhere).unwrap();
+    assert!(matches!(
+        h.state_mut().req.take(),
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+    ));
+}
+
+/// A harness over a build that came from `checkout`, with the command list open over it, as
+/// Open → Commands… leaves it.
+fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut app = ready();
+    // the list is of the checkout the build on screen came from
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .path = checkout
+        .root
+        .join("demo-trace.json")
+        .to_string_lossy()
+        .into_owned();
+    let mut h = harness(app);
+    // a blinking caret in the box would be in the picture on some runs and not on others
+    h.ctx
+        .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    assert!(h.state().open.chooser.is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Commands\u{2026}").click();
+    settle(&mut h);
+    h
+}
+
+/// Open → Commands… lists the checkout's commands in a popup over the build on screen. Choosing
+/// one asks for it and closes the popup.
+#[test]
+fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    h.get_by_label("test fbcode//demo:lib-unittest, 5 min ago, 300.0 KiB");
+    snapshot(&mut h, "commands_window");
+
+    h.get_by_label_contains("build fbcode//demo:lib --show-output")
+        .click();
+    settle(&mut h);
+    match h.state_mut().open.req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("choosing a command in the list did not ask for its log"),
+    }
+    assert!(
+        h.state().open.chooser.is_none(),
+        "choosing a command should close the popup"
+    );
+}
+
+/// One file dialog at a time: while the window has one up, the popup's Trace file… waits.
+#[test]
+fn the_commands_popup_opens_no_file_dialog_while_another_is_up() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    let waits = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Trace file\u{2026}")
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(!waits(&h));
+    // a dialog opened from the Open menu, still up: its sender is alive and has sent nothing
+    let (_dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    settle(&mut h);
+    assert!(
+        waits(&h),
+        "the popup should not open a second file dialog over the first"
+    );
+}
+
+/// Escape closes the popup and opens nothing.
+#[test]
+fn escape_closes_the_commands_popup_without_opening_anything() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    assert!(h.state().open.chooser.is_some());
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().open.chooser.is_none());
+    assert!(h.state().open.req.is_none());
 }

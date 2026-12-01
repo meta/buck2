@@ -100,7 +100,13 @@ a list of the checkout's recent commands, each shown with its command line, to p
     retrace BUILD.pb.zst --json=critical-path
     retrace ingest --last --out=$DIR   # headless: for build pipelines
 
-**Open → Command ID** also accepts queries, targets, audit, test and other
+Typing in the box above the list narrows it to the commands the text is found in,
+by command line or Command ID. The box also opens what is not listed: a Command ID,
+a link with a Command ID in it, or the path of a log or trace. Once a command is
+open, the same list is under **Open → Commands…**. `--last` shows the list
+instead of opening the newest command when that command ran no actions.
+
+**Open → Commands…** also accepts queries, targets, audit, test and other
 invocations. When no completed actions were recorded, the main window shows
 a command profile: identity and outcome, a bounded terminal diagnostic when
 available, lifecycle/phase hotspots, Buck's reported path and daemon resource

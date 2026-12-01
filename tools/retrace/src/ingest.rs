@@ -322,10 +322,14 @@ pub enum Source {
 }
 
 /// Recognize an argument that names a log rather than a trace file:
-/// a UUID, or an existing file with a known event-log extension.
+/// a UUID, a link with a UUID in it, or an existing file with a known
+/// event-log extension.
 pub fn classify_source(arg: &str) -> Option<Source> {
     if is_uuid(arg) {
         return Some(Source::TraceId(arg.to_owned()));
+    }
+    if let Some(id) = linked_id(arg) {
+        return Some(Source::TraceId(id.to_owned()));
     }
     let p = Path::new(arg);
     let name = p.file_name()?.to_str()?;
@@ -350,6 +354,17 @@ fn is_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => *c == b'-',
             _ => c.is_ascii_hexdigit(),
         })
+}
+
+/// The Command ID in a link to a command, as copied from a page about it. Only a web address is
+/// searched: a file name can hold an ID too, and there it is part of the name of a file.
+fn linked_id(arg: &str) -> Option<&str> {
+    if !(arg.starts_with("https://") || arg.starts_with("http://")) {
+        return None;
+    }
+    (0..arg.len().saturating_sub(35))
+        .filter_map(|start| arg.get(start..start + 36))
+        .find(|candidate| is_uuid(candidate))
 }
 
 /// The emitted pair plus what to tell the user.
@@ -2848,6 +2863,18 @@ mod tests {
         ));
         assert!(classify_source("build-trace.json").is_none());
         assert!(classify_source("11111111-2222-3333-4444-55555555555z").is_none());
+        assert!(matches!(
+            classify_source(&format!("https://example.com/commands/{RUN_ID}?tab=timeline")),
+            Some(Source::TraceId(id)) if id == RUN_ID
+        ));
+        assert!(
+            classify_source("https://example.com/commands").is_none(),
+            "a link with no ID in it names nothing"
+        );
+        assert!(
+            classify_source(&format!("/tmp/{RUN_ID}-trace.json")).is_none(),
+            "an ID in a file name is part of the name"
+        );
     }
 
     /// The reader takes the presence of `args.cache` as the hit signal and

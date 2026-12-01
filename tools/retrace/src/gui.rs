@@ -1090,6 +1090,7 @@ impl Ready {
         self.anc_window = false;
         self.cp_ctx = None;
         self.find_open = false;
+        self.open.close_chooser();
     }
 
     /// Open the action-detail popup on act `idx`: re-read its record
@@ -1766,10 +1767,14 @@ pub enum State {
         /// the build that was on screen when this load started, held so a
         /// failure can put it back
         prev: Option<Box<Ready>>,
+        /// The load is `--last` into a window with no command on screen. That is a guess at the
+        /// command the person wants, so one that ran no actions gives way to the list of recent
+        /// commands instead of being opened on.
+        guess: bool,
     },
-    /// No command on screen: retrace was started with no input, or the first load failed or was
-    /// canceled, with why.
-    Empty(Option<String>),
+    /// No command on screen: retrace was started with no input, or the first load left nothing
+    /// to show, with why.
+    Empty(Option<open::Notice>),
     Ready(Box<Ready>),
 }
 
@@ -1784,7 +1789,7 @@ pub struct App {
     pub opts: parse::LoadOpts,
     pub ingest_out: Option<std::path::PathBuf>,
     pub ingest_phases: bool,
-    empty: open::EmptyScreen,
+    empty: open::Chooser,
 }
 
 impl App {
@@ -1818,7 +1823,7 @@ impl App {
             opts: opts.clone(),
             ingest_out,
             ingest_phases,
-            empty: open::EmptyScreen::default(),
+            empty: open::Chooser::default(),
         }
     }
 
@@ -1869,19 +1874,31 @@ impl App {
 
     /// Accept a completed request atomically with its selectors. A rejected
     /// parse or run must not change how the restored command is reloaded.
+    ///
+    /// `guess` is [`State::Loading`]'s: a guessed command that ran no actions is not opened.
     fn finish_load(
         &mut self,
         loaded: anyhow::Result<LoadedTrace>,
         run_sel: Option<String>,
         graph_path: Option<String>,
         prev: Option<Box<Ready>>,
+        guess: bool,
     ) -> State {
         match loaded.and_then(|tr| Ready::from_loaded(tr, run_sel.as_deref(), graph_path.clone())) {
+            Ok(ready) if guess && ready.command_view.actions.is_none() => {
+                // a guessed command comes from one log, so its trace holds that one command
+                let command_id = match ready.tr.runs.as_slice() {
+                    [run] if !run.run.is_empty() => Some(run.run.clone()),
+                    _ => None,
+                };
+                State::Empty(Some(open::Notice::NothingToShow { command_id }))
+            }
             Ok(mut ready) => {
                 // a file dialog still up on the screen this command replaces is not lost with it
-                ready.open.picking = std::mem::take(&mut self.empty)
-                    .picking
-                    .or_else(|| prev.and_then(|prev| prev.open.picking));
+                let start_screen = std::mem::take(&mut self.empty);
+                ready
+                    .open
+                    .inherit_dialog(start_screen, prev.map(|prev| prev.open));
                 self.run_sel = run_sel;
                 self.graph_path = graph_path;
                 State::Ready(Box::new(ready))
@@ -1901,7 +1918,7 @@ fn restore(prev: Option<Box<Ready>>, err: String) -> State {
             r.open.err = Some(err);
             State::Ready(r)
         }
-        None => State::Empty(Some(err)),
+        None => State::Empty(Some(open::Notice::Failed(err))),
     }
 }
 
@@ -1927,6 +1944,11 @@ fn spawn_load(
     let label = request.source.label();
     let run_sel = request.run_sel.clone();
     let graph_path = request.graph.clone();
+    let guess = prev.is_none()
+        && matches!(
+            request.source,
+            open::Request::Ingest(ingest::Source::Last, _)
+        );
     let converting = Arc::new(AtomicBool::new(matches!(
         request.source,
         open::Request::Ingest(..)
@@ -1949,6 +1971,7 @@ fn spawn_load(
             run_sel,
             graph_path,
             prev,
+            guess,
         },
         Err(e) => restore(prev, format!("cannot start load worker: {e}")),
     }
@@ -2005,6 +2028,7 @@ impl eframe::App for App {
                 run_sel,
                 graph_path,
                 prev,
+                guess,
             } => {
                 match rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => {}
@@ -2019,15 +2043,22 @@ impl eframe::App for App {
                         let prev = prev.take();
                         let run_sel = run_sel.take();
                         let graph_path = graph_path.take();
-                        self.state = self.finish_load(res, run_sel, graph_path, prev);
-                        // the parse is what knows the build's name
-                        if let State::Ready(r) = &self.state {
-                            let label = build_label(&r.tr, r.run_id.as_deref());
-                            ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::Title(window_title(
-                                    label.as_deref(),
-                                    &r.tr.path,
-                                )));
+                        let guess = *guess;
+                        self.state = self.finish_load(res, run_sel, graph_path, prev, guess);
+                        match &self.state {
+                            // the parse is what knows the build's name
+                            State::Ready(r) => {
+                                let label = build_label(&r.tr, r.run_id.as_deref());
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                                    window_title(label.as_deref(), &r.tr.path),
+                                ));
+                            }
+                            // the window was titled for the command it has just declined to open
+                            State::Empty(Some(open::Notice::NothingToShow { .. })) => {
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Title(empty_title()));
+                            }
+                            _ => {}
                         }
                         ui.ctx().request_repaint();
                         return;
@@ -2062,11 +2093,11 @@ impl eframe::App for App {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
-            State::Empty(err) => {
+            State::Empty(notice) => {
                 // with nothing on screen to say which checkout this is,
                 // it is the one retrace was started in
                 let root = std::env::current_dir().unwrap_or_default();
-                open_req = open::empty_screen(&mut self.empty, err.as_deref(), &root, ui);
+                open_req = open::empty_screen(&mut self.empty, notice.as_ref(), &root, ui);
             }
             State::Ready(r) => {
                 update_ready(r, ui);
@@ -2203,7 +2234,6 @@ fn show_find(app: &mut Ready, ctx: &egui::Context) {
 
 pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     open::poll(app);
-    open::prompt_window(app, &root.ctx().clone());
     open::error_window(app, &root.ctx().clone());
     if app.command_view.actions.is_some() {
         show_find(app, &root.ctx().clone());
@@ -2393,6 +2423,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
 
     menu_bar(app, root, ctx);
     show_toast(app, ctx);
+    open::chooser_window(app, ctx);
     if app.command_view.actions.is_none() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
@@ -2842,6 +2873,11 @@ fn window_title(label: Option<&str>, path: &str) -> String {
     }
 }
 
+/// The titlebar text of a window with no command in it.
+fn empty_title() -> String {
+    format!("retrace @ {}", build_identity())
+}
+
 /// The GUI entry point: spawn the parse on a worker thread so the
 /// window opens instantly, then hand the channel to eframe. This is the
 /// only code in the crate that opens a window.
@@ -2879,7 +2915,7 @@ pub fn run_request(
 ) -> anyhow::Result<()> {
     let title = match &request {
         Some(request) => window_title(None, &request.label()),
-        None => format!("retrace @ {}", build_identity()),
+        None => empty_title(),
     };
     let app = App::initial(
         request,
@@ -3059,13 +3095,17 @@ mod tests {
         assert!(app.ingest_phases);
         assert_eq!(app.opts.threads, 1);
         let State::Loading {
-            converting, prev, ..
+            converting,
+            prev,
+            guess,
+            ..
         } = &app.state
         else {
             panic!("initial source should be resolved asynchronously")
         };
         assert!(!converting.load(Ordering::Relaxed));
         assert!(prev.is_none());
+        assert!(!guess, "a trace named on the command line is not a guess");
     }
 
     #[test]
@@ -3117,6 +3157,7 @@ mod tests {
             converting,
             path,
             prev,
+            guess,
             ..
         } = &state
         else {
@@ -3126,6 +3167,7 @@ mod tests {
         assert!(converting.load(Ordering::Relaxed));
         assert_eq!(path, "the newest local command");
         assert!(prev.is_none());
+        assert!(guess, "`--last` into an empty window is a guess");
         advance_tx.send(()).unwrap();
         phase_rx.recv_timeout(timeout).unwrap();
         assert!(!converting.load(Ordering::Relaxed));
@@ -3144,7 +3186,7 @@ mod tests {
             },
             ingest_out: None,
             ingest_phases: false,
-            empty: open::EmptyScreen::default(),
+            empty: open::Chooser::default(),
         }
     }
 
@@ -3187,7 +3229,7 @@ mod tests {
         assert!(run_sel.is_none() && graph_path.is_none());
         let result = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert!(result.is_err());
-        app.state = app.finish_load(result, run_sel, graph_path, prev);
+        app.state = app.finish_load(result, run_sel, graph_path, prev, false);
         assert_reload_retains_selectors(&mut app);
     }
 
@@ -3214,7 +3256,7 @@ mod tests {
         let path = crate::testdata("smoke-trace.json");
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, Some("missing-run".into()), None, previous);
+        app.state = app.finish_load(loaded, Some("missing-run".into()), None, previous, false);
         assert_eq!(app.run_sel.as_deref(), Some("old-run"));
         assert_eq!(app.graph_path.as_deref(), Some("old-explicit-graph.json"));
         let State::Ready(ready) = &app.state else {
@@ -3229,7 +3271,7 @@ mod tests {
 
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, None, None, previous);
+        app.state = app.finish_load(loaded, None, None, previous, false);
         assert!(matches!(app.state, State::Ready(_)));
         assert!(app.run_sel.is_none() && app.graph_path.is_none());
         assert!(app.empty.text.is_empty());
@@ -3252,7 +3294,7 @@ mod tests {
         ready.open.picking = Some(picking);
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, None, None, previous);
+        app.state = app.finish_load(loaded, None, None, previous, false);
         let picked = std::path::PathBuf::from("/tmp/picked-over-the-next-trace.json");
         dialog
             .send(Some(picked.clone()))
@@ -3264,6 +3306,43 @@ mod tests {
         assert!(
             matches!(&ready.open.req, Some(open::Request::Trace(path)) if *path == picked),
             "a file picked in a dialog that the replaced command had up should open"
+        );
+    }
+
+    #[test]
+    fn a_guessed_command_that_ran_no_actions_gives_way_to_the_command_list() {
+        let opts = parse::LoadOpts::default();
+        let load = |name: &str| load_pipeline::load(&crate::testdata(name), &opts, None, false);
+        let mut app = App::initial(None, None, &opts, None, None, false);
+
+        app.state = app.finish_load(load("command-only-trace.json"), None, None, None, true);
+        let State::Empty(Some(open::Notice::NothingToShow { command_id })) = &app.state else {
+            panic!("`--last` should not open on a command with no timeline")
+        };
+        let declined = command_id.clone();
+        assert!(
+            declined.is_some(),
+            "the notice should name the command that was not opened"
+        );
+
+        app.state = app.finish_load(load("command-only-trace.json"), None, None, None, false);
+        let State::Ready(ready) = &app.state else {
+            panic!("the same command chosen on purpose should open")
+        };
+        assert!(
+            ready.command_view.actions.is_none(),
+            "the same command chosen on purpose should open on its command profile"
+        );
+        assert_eq!(
+            declined.as_deref(),
+            ready.tr.runs.first().map(|run| run.run.as_str()),
+            "the notice should name the command by its Command ID"
+        );
+
+        app.state = app.finish_load(load("smoke-trace.json"), None, None, None, true);
+        assert!(
+            matches!(&app.state, State::Ready(r) if r.command_view.actions.is_some()),
+            "a guessed command with actions should open as before"
         );
     }
 
@@ -3710,7 +3789,7 @@ mod tests {
         // the full-window message
         assert!(matches!(
             restore(None, "no such file".to_owned()),
-            State::Empty(Some(_))
+            State::Empty(Some(open::Notice::Failed(_)))
         ));
     }
 

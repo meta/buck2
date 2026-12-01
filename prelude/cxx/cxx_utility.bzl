@@ -16,7 +16,7 @@ def cxx_attrs_get_allow_cache_upload(attrs: struct, default: bool | None = None)
     value = attrs.allow_cache_upload
     return value if value != None else default_value
 
-def cxx_toolchain_allow_cache_upload_args():
+def cxx_toolchain_allow_cache_upload_args() -> dict[str, Attr]:
     doc = """
         Whether to allow uploading of object files to cache when the compile
         action is executed locally and the configuration allows uploads (i.e.,

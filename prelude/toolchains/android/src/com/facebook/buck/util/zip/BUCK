@@ -138,7 +138,7 @@ buck_prebuilt_jar(
 # buck build prelude//toolchains/android/src/com/facebook/buck/util/zip:jar_builder_main --show-simple-output | xargs frecli --use-case android_build_infra_tools cas upload-blob
 buck_prebuilt_artifact(
     name = "jar_builder_main.jar",
-    # @oss-disable[end= ]: cas_digest = "73149775903042a6a323255a7b40862323c8afc35afd582c4b8861ff77d8fbe9:23604183",
+    # @oss-disable[end= ]: cas_digest = "a144525015aa1853f31f72e6e8a1f94702e512e6c2ff28e958c303e79c19b340:23449480",
     oss_sha1 = "18f839ebb58babae4ae35900ef33cdf065d0cbc5",
     oss_sha256 = "f3f5ee7ec6639a2a6524bbd8485515a80b8aacbc76f76412d7d3304bf905fe9a",
     oss_size_bytes = 22113272,

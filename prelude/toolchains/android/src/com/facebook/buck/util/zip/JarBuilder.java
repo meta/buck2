@@ -461,6 +461,16 @@ public class JarBuilder {
     }
 
     if (!entrySupplier.isReadOnly()) {
+      JarEntrySupplier.@Nullable DeflatedData deflatedData =
+          shouldHashEntries ? null : entrySupplier.openDeflatedData();
+      if (deflatedData != null) {
+        entry.setRawCopy(true);
+        entry.setCompressedSize(deflatedData.getCompressedSize());
+        jar.putNextEntry(entry);
+        deflatedData.writeTo(jar);
+        jar.closeEntry();
+        return;
+      }
       jar.putNextEntry(entry);
       try (InputStream entryInputStream = entrySupplier.getInputStreamSupplier().get()) {
         if (entryInputStream != null) {

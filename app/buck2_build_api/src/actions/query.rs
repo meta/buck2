@@ -36,6 +36,7 @@ use buck2_node::attrs::configured_attr::ConfiguredAttr;
 use buck2_query::query::environment::QueryTarget;
 use buck2_query::query::graph::node::LabeledNode;
 use buck2_query::query::graph::node::NodeKey;
+use buck2_query::query::syntax::simple::eval::error::QueryError;
 use buck2_util::late_binding::LateBinding;
 use derivative::Derivative;
 use dice::DiceComputations;
@@ -360,8 +361,7 @@ impl QueryTarget for ActionQueryNode {
 
     /// Return the path to the buildfile that defines this target, e.g. `fbcode//foo/bar/TARGETS`
     fn buildfile_path(&self) -> buck2_error::Result<&BuildFilePath> {
-        // TODO(cjhopman): In addition to implementing this, we should be able to return an buck2_error::Error here rather than panicking.
-        unimplemented!("buildfile not yet implemented in aquery")
+        Err(QueryError::NotAvailableInContext("buildfile").into())
     }
 
     fn deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
@@ -480,8 +480,7 @@ impl QueryTarget for ActionQueryNode {
         &self,
         mut _func: F,
     ) -> buck2_error::Result<()> {
-        // TODO(cjhopman): In addition to implementing this, we should be able to return an buck2_error::Error here rather than panicking.
-        unimplemented!("inputs not yet implemented in aquery")
+        Err(QueryError::NotAvailableInContext("inputs").into())
     }
 
     fn map_any_attr<R, F: FnMut(Option<&Self::Attr<'_>>) -> R>(

@@ -102,6 +102,26 @@ async fn test_rdeps(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test]
+async fn test_inputs_not_available(buck: &Buck) -> anyhow::Result<()> {
+    buck.aquery(&["inputs(//:test)"])
+        .await
+        .expect_failure()
+        .assert_exit_code(ExitCode::UserError)
+        .assert_stderr_matches("query function inputs not available in this context");
+    Ok(())
+}
+
+#[buck_test]
+async fn test_buildfile_not_available(buck: &Buck) -> anyhow::Result<()> {
+    buck.aquery(&["buildfile(//:test)"])
+        .await
+        .expect_failure()
+        .assert_exit_code(ExitCode::UserError)
+        .assert_stderr_matches("query function buildfile not available in this context");
+    Ok(())
+}
+
+#[buck_test]
 async fn test_bxl_aquery_target(buck: &Buck) -> anyhow::Result<()> {
     let stdout = buck.bxl(&["//:aquery.bxl:target"]).await?.stdout;
     golden(&stdout, "bxl_target.golden.json");

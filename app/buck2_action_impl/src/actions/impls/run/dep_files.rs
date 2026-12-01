@@ -161,15 +161,15 @@ impl ConfigActionSlot {
         }
     }
 
-    /// The dep-file state of every configuration in this slot other than `cfg`.
-    fn states_of_other_configurations(
+    /// Every configuration in this slot other than `cfg`.
+    fn other_configurations(
         &self,
         cfg: Option<Configuration>,
-    ) -> impl Iterator<Item = &Arc<DepFileState>> {
+    ) -> impl Iterator<Item = Option<Configuration>> {
         match self {
-            ConfigActionSlot::One(c, s) => Either::Left((*c != cfg).then_some(s).into_iter()),
+            ConfigActionSlot::One(c, _) => Either::Left((*c != cfg).then_some(*c).into_iter()),
             ConfigActionSlot::Many(m) => {
-                Either::Right(m.iter().filter(move |(c, _)| **c != cfg).map(|(_, s)| s))
+                Either::Right(m.keys().copied().filter(move |c| *c != cfg))
             }
         }
     }
@@ -234,12 +234,15 @@ struct ShardedDepFiles {
 
 impl ShardedDepFiles {
     /// State cached for exactly this `(logical, cfg)`, if any.
-    fn get(
+    async fn get(
         &self,
         logical: &LogicalActionKey,
         cfg: Option<Configuration>,
-    ) -> Option<Arc<DepFileState>> {
-        self.map.get(logical)?.get(cfg).map(Dupe::dupe)
+    ) -> buck2_error::Result<Option<Arc<DepFileState>>> {
+        let Some(slot) = self.map.get(logical) else {
+            return Ok(None);
+        };
+        Ok(slot.get(cfg).map(Dupe::dupe))
     }
 
     /// Insert or replace the state for `(logical, cfg)`.
@@ -267,20 +270,17 @@ impl ShardedDepFiles {
         self.map.remove_if_mut(logical, |_, slot| slot.remove(cfg));
     }
 
-    /// Every cached state for `logical` built this session under a configuration other than `cfg`
-    /// -- the cross-configuration candidates. Returned owned so the caller can drop the shard guard
-    /// before awaiting. Entries from previous daemon sessions are not held here; they are loaded on
-    /// demand from the persisted store (see `match_if_identical_action`).
-    fn states_of_other_configurations(
+    /// The configurations other than `cfg` that `logical` has an entry for -- the
+    /// cross-configuration candidates, for the caller to `get` one at a time. No shard guard is
+    /// held when this returns. Entries from previous daemon sessions are not held here; they
+    /// are loaded on demand from the persisted store (see `match_if_identical_action`).
+    fn other_configurations(
         &self,
         logical: &LogicalActionKey,
         cfg: Option<Configuration>,
-    ) -> Vec<Arc<DepFileState>> {
+    ) -> Vec<Option<Configuration>> {
         match self.map.get(logical) {
-            Some(slot) => slot
-                .states_of_other_configurations(cfg)
-                .map(Dupe::dupe)
-                .collect(),
+            Some(slot) => slot.other_configurations(cfg).collect(),
             None => Vec::new(),
         }
     }
@@ -365,11 +365,13 @@ pub(crate) fn init_dep_file_cache() {
     CREATE_DEP_FILE_CACHE.init(new_dep_file_cache);
 }
 
-pub(crate) fn get_dep_files(
+pub(crate) async fn get_dep_files(
     cache: &dyn DepFileCache,
     key: &RunActionKey,
-) -> Option<Arc<DepFileState>> {
-    dep_files(cache).get(&key.to_logical(), key.configuration())
+) -> buck2_error::Result<Option<Arc<DepFileState>>> {
+    dep_files(cache)
+        .get(&key.to_logical(), key.configuration())
+        .await
 }
 
 /// Remove a single configuration's entry from the cache (both in-memory and persisted).
@@ -1305,7 +1307,7 @@ pub(crate) async fn match_if_identical_action(
     stats.outcome = buck2_data::DepFileLookupOutcome::Miss as i32;
 
     // First, this configuration's own cached action.
-    let own_entry = get_dep_files(ctx.dep_file_cache(), key);
+    let own_entry = get_dep_files(ctx.dep_file_cache(), key).await?;
     let has_own_entry = own_entry.is_some();
     let mut check_filtered_inputs = false;
     if let Some(previous_state) = own_entry {
@@ -1351,12 +1353,14 @@ pub(crate) async fn match_if_identical_action(
     // decides the outcome: if its outputs are still materialized we serve them, otherwise it is a
     // miss (every candidate reuses the same configuration-independent outputs, so a later one
     // would not help). A miss leaves this configuration's own entry, if any, to the
-    // dep-file-filtered check. `states_of_other_configurations` clones the candidates out, so we
-    // hold no shard guard across the async work.
+    // dep-file-filtered check. The candidates are looked up one at a time, and only until one
+    // decides, with no shard guard held across the async work.
     let logical = key.to_logical();
-    for candidate in dep_files(ctx.dep_file_cache())
-        .states_of_other_configurations(&logical, key.configuration())
-    {
+    let cache = dep_files(ctx.dep_file_cache());
+    for other in cache.other_configurations(&logical, key.configuration()) {
+        let Some(candidate) = cache.get(&logical, other).await? else {
+            continue;
+        };
         match probe_cross_config_candidate(
             ctx,
             declared_outputs,
@@ -1749,7 +1753,7 @@ pub(crate) async fn match_or_clear_dep_file(
     declared_outputs: &[BuildArtifact],
     declared_dep_files: &DeclaredDepFiles,
 ) -> buck2_error::Result<Option<ActionOutputs>> {
-    let previous_state = match get_dep_files(ctx.dep_file_cache(), key) {
+    let previous_state = match get_dep_files(ctx.dep_file_cache(), key).await? {
         Some(d) => d.dupe(),
         None => return Ok(None),
     };
@@ -2946,8 +2950,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn dep_file_caches_are_independent() {
+    #[tokio::test]
+    async fn dep_file_caches_are_independent() -> buck2_error::Result<()> {
         let first = new_dep_file_cache();
         let second = new_dep_file_cache();
         let target =
@@ -2964,8 +2968,9 @@ mod tests {
 
         dep_files(first.as_ref()).insert(key.dupe(), None, state);
 
-        assert!(dep_files(first.as_ref()).get(&key, None).is_some());
-        assert!(dep_files(second.as_ref()).get(&key, None).is_none());
+        assert!(dep_files(first.as_ref()).get(&key, None).await?.is_some());
+        assert!(dep_files(second.as_ref()).get(&key, None).await?.is_none());
+        Ok(())
     }
 
     #[test]

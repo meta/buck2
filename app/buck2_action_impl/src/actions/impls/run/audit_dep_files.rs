@@ -52,6 +52,7 @@ async fn audit_dep_files(
     );
 
     let state = get_dep_files(ctx.per_transaction_data().get_dep_file_cache(), &key)
+        .await?
         .with_internal_error(|| format!("Failed to find dep files for key `{key}`"))?;
 
     let declared_dep_files = match state.declared_dep_files() {

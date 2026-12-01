@@ -1081,7 +1081,6 @@ apple_test = prelude_rule(
         | apple_common.codesign_identity_arg()
         | apple_common.defaults_arg()
         | apple_common.deps_arg()
-        | cxx_common.exported_deps_arg()
         | apple_common.devirt_enabled_arg()
         | apple_common.diagnostics_arg()
         | apple_common.enable_cxx_interop_arg()
@@ -1112,9 +1111,6 @@ apple_test = prelude_rule(
             "destination_specifier": attrs.dict(key = attrs.string(), value = attrs.string(), sorted = False, default = {}),
             "entitlements_file": attrs.option(attrs.source(), default = None),
             "env": attrs.option(attrs.dict(key = attrs.string(), value = attrs.arg(exec_group = DefaultExecGroup), sorted = False), default = None),
-            # Need to keep both `exported_headers` and `headers` for Swift mixed modules
-            # to hide C++ code importing.
-            "exported_headers": attrs.named_set(attrs.source(), sorted = True, default = []),
             "exported_lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "exported_linker_flags": attrs.list(attrs.arg(), default = []),
             "exported_post_linker_flags": attrs.list(attrs.arg(), default = []),

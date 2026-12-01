@@ -2160,7 +2160,7 @@ def _form_library_outputs(
         )
 
     if get_cxx_toolchain_info(ctx).gcno_files:
-        deps_gcno_files = [x[GcnoFilesInfo].gcno_files for x in ctx.attrs.deps + ctx.attrs.exported_deps if GcnoFilesInfo in x]
+        deps_gcno_files = [x[GcnoFilesInfo].gcno_files for x in ctx.attrs.deps + getattr(ctx.attrs, "exported_deps", []) if GcnoFilesInfo in x]
         providers.append(
             GcnoFilesInfo(
                 gcno_files = dedupe(flatten(deps_gcno_files) + gcno_files),

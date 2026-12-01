@@ -150,7 +150,7 @@ def cxx_attr_headers_list(_ctx: AnalysisContext, headers: typing.Any, headers_la
     return _get_attr_headers(headers, headers_layout.namespace, headers_layout.naming)
 
 def cxx_attr_exported_headers(ctx: AnalysisContext, headers_layout: CxxHeadersLayout) -> list[CHeader]:
-    return cxx_attr_headers_list(ctx, ctx.attrs.exported_headers, headers_layout)
+    return cxx_attr_headers_list(ctx, getattr(ctx.attrs, "exported_headers", []), headers_layout)
 
 def cxx_attr_headers(ctx: AnalysisContext, headers_layout: CxxHeadersLayout) -> list[CHeader]:
     return cxx_attr_headers_list(ctx, ctx.attrs.headers, headers_layout)

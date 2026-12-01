@@ -645,6 +645,12 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     let rows = page_out_summaries(buck).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(count(&rows[0]["command_page_in_count"])?, read_back);
+    // The row names the tenant generation as the command's own telemetry does.
+    let command_metadata = &result.invocation_record()?["metadata"]["strings"];
+    for id in ["tenant_instance_id", "tenant_id"] {
+        assert!(command_metadata[id].is_string(), "{command_metadata:?}");
+        assert_eq!(rows[0]["metadata"][id], command_metadata[id], "{rows:?}");
+    }
     Ok(())
 }
 

@@ -45,10 +45,12 @@ use std::time::Instant;
 
 use buck2_common::liveliness_observer::LivelinessObserverSync;
 use buck2_common::memory;
+use buck2_common::tenant::tenant_instance_id;
 use buck2_core::buck2_env;
 use buck2_core::soft_error_or_panic;
 use buck2_error::ErrorTag;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::with_dispatcher_async;
 use buck2_events::metadata;
@@ -217,7 +219,7 @@ impl PagingManager {
             && (command_evictions.is_some_and(|e| e.evictions > 0) || command_page_in.count > 0)
         {
             dispatcher.instant_event(command_only_page_out_summary(
-                self.tenant.dice_manager.unsafe_dice(),
+                &self.tenant,
                 dispatcher,
                 page_out_started,
                 command_evictions,
@@ -579,12 +581,14 @@ pub(crate) async fn spawn_page_out_on_idle(
     let dice_manager = DropOnOwnThread::new(tenant.dice_manager.dupe());
     let eviction_gate = tenant.eviction_gate.dupe();
     let generation = tenant.cancellation.observer();
+    let tenant_metadata = tenant_metadata(tenant, dispatcher.daemon_id());
     tokio::spawn(with_dispatcher_async(context_dispatcher, async move {
         let _guard = guard;
         if let Err(e) = page_out_on_idle(
             dice_manager.unsafe_dice(),
             &eviction_gate,
             dispatcher,
+            tenant_metadata,
             command_evictions,
             command_page_in,
             work,
@@ -636,6 +640,7 @@ async fn page_out_on_idle(
     dice: &Arc<Dice>,
     gate: &EvictionGate,
     dispatcher: EventDispatcher,
+    tenant_metadata: [(String, String); 2],
     command_evictions: Option<EvictionSnapshot>,
     command_page_in: buck2_data::DicePageInKeyTypeStats,
     work: PagingWork,
@@ -666,6 +671,7 @@ async fn page_out_on_idle(
         }
     };
     summary.page_out_started = Some(buck2_data::PageOutStarted::Started as i32);
+    summary.metadata.extend(tenant_metadata);
     set_command_evictions(&mut summary, command_evictions);
     set_command_page_in(&mut summary, command_page_in);
     if result.is_err() {
@@ -799,17 +805,19 @@ async fn paging_measured(
 /// memory at the end of the command is set, as on a page-out's row, where it is the memory
 /// before the page-out.
 fn command_only_page_out_summary(
-    dice: &Arc<Dice>,
+    tenant: &TenantState,
     dispatcher: &EventDispatcher,
     page_out_started: buck2_data::PageOutStarted,
     command_evictions: Option<EvictionSnapshot>,
     command_page_in: buck2_data::DicePageInKeyTypeStats,
     evictable_bytes: u64,
 ) -> buck2_data::PageOutSummary {
-    let daemon = dice.eviction_metrics();
+    let daemon = tenant.dice_manager.unsafe_dice().eviction_metrics();
     let (resident_bytes_before, allocated_bytes_before) = process_memory_snapshot();
+    let mut metadata = metadata::collect(dispatcher.daemon_id());
+    metadata.extend(tenant_metadata(tenant, dispatcher.daemon_id()));
     let mut summary = buck2_data::PageOutSummary {
-        metadata: metadata::collect(dispatcher.daemon_id()),
+        metadata,
         command_uuid: Some(dispatcher.trace_id().to_string()),
         resident_bytes_before,
         allocated_bytes_before,
@@ -823,6 +831,24 @@ fn command_only_page_out_summary(
     set_command_evictions(&mut summary, command_evictions);
     set_command_page_in(&mut summary, command_page_in);
     summary
+}
+
+/// The metadata that says which tenant generation of the daemon a `PageOutSummary` is about,
+/// under the names it has in a command's metadata. A daemon whose tenants do not share an
+/// engine keeps the paging and eviction totals of each generation apart.
+fn tenant_metadata(tenant: &TenantState, daemon_id: &DaemonId) -> [(String, String); 2] {
+    let tenant_id = tenant.generation.key().telemetry_id();
+    [
+        (
+            "tenant_instance_id".to_owned(),
+            tenant_instance_id(
+                &daemon_id.to_string(),
+                &tenant_id,
+                tenant.generation.number(),
+            ),
+        ),
+        ("tenant_id".to_owned(), tenant_id),
+    ]
 }
 
 fn set_command_evictions(

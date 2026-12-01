@@ -848,12 +848,14 @@ impl DiceStorage {
                 self.page_out_value(&key_dyn, &value, finished)?
             {
                 pending.push(
-                    dice_key,
-                    PageOutResult {
-                        serialized_value: value,
-                        data_key,
-                        serialized_bytes,
-                    },
+                    (
+                        dice_key,
+                        PageOutResult {
+                            serialized_value: value,
+                            data_key,
+                            serialized_bytes,
+                        },
+                    ),
                     ticket,
                     rows,
                 );
@@ -1023,52 +1025,65 @@ impl DiceStorage {
     }
 }
 
-/// Values page-out workers have serialized, held until every row each one
-/// references has committed. Only then is the value evicted, so a row the
-/// storage never writes, after a failure, leaves its value resident rather
-/// than unreadable.
-#[derive(Default)]
-struct PendingEvictions {
+/// What page-out workers have written, held until every row each item
+/// references has committed.
+struct Pending<T> {
     /// Where workers push. The evictor moves entries to `waiting` before it
     /// scans them, so a scan of everything waiting never holds up a worker.
-    incoming: parking_lot::Mutex<Vec<PendingEviction>>,
-    waiting: parking_lot::Mutex<Vec<PendingEviction>>,
-    /// The rows written for the values taken so far.
+    incoming: parking_lot::Mutex<Vec<PendingItem<T>>>,
+    waiting: parking_lot::Mutex<Vec<PendingItem<T>>>,
+    /// The rows written for the items taken so far.
     rows_paged_out: AtomicU64,
 }
 
-/// A value, the ticket that covers its rows, and how many rows were written for it.
-type PendingEviction = (DiceKey, PageOutResult, WriteTicket, usize);
+/// An item, the ticket that covers its rows, and how many rows were written for it.
+type PendingItem<T> = (T, WriteTicket, usize);
 
-impl PendingEvictions {
-    fn push(&self, key: DiceKey, result: PageOutResult, ticket: WriteTicket, rows: usize) {
-        self.incoming.lock().push((key, result, ticket, rows));
+impl<T> Default for Pending<T> {
+    fn default() -> Self {
+        Self {
+            incoming: Default::default(),
+            waiting: Default::default(),
+            rows_paged_out: AtomicU64::new(0),
+        }
+    }
+}
+
+impl<T> Pending<T> {
+    fn push(&self, item: T, ticket: WriteTicket, rows: usize) {
+        self.incoming.lock().push((item, ticket, rows));
     }
 
     fn rows_paged_out(&self) -> u64 {
         self.rows_paged_out.load(Ordering::Relaxed)
     }
 
-    /// Drops every pending value, leaving them resident.
+    /// Drops every pending item.
     fn clear(&self) {
         self.incoming.lock().clear();
         self.waiting.lock().clear();
     }
 
-    /// Removes and returns the values whose rows `frontier` says have committed.
-    fn take_covered(&self, frontier: &CommitFrontier) -> Vec<(DiceKey, PageOutResult)> {
+    /// Removes and returns the items whose rows `frontier` says have committed.
+    fn take_covered(&self, frontier: &CommitFrontier) -> Vec<T> {
         let mut waiting = self.waiting.lock();
         waiting.append(&mut self.incoming.lock());
         waiting
-            .extract_if(.., |(_, _, ticket, _)| frontier.covers(ticket))
-            .map(|(key, result, _, rows)| {
+            .extract_if(.., |(_, ticket, _)| frontier.covers(ticket))
+            .map(|(item, _, rows)| {
                 self.rows_paged_out
                     .fetch_add(rows as u64, Ordering::Relaxed);
-                (key, result)
+                item
             })
             .collect()
     }
 }
+
+/// Values page-out workers have serialized. A value is evicted only once its
+/// rows have committed, so a row the storage never writes, after a failure,
+/// leaves its value resident rather than unreadable. Dropped from the list
+/// uncommitted, a value stays resident.
+type PendingEvictions = Pending<(DiceKey, PageOutResult)>;
 
 /// Aborts the task it holds when dropped, so the evictor does not outlive a
 /// `page_out` that unwinds before stopping it.

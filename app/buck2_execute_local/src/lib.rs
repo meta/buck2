@@ -8,8 +8,6 @@
  * above-listed licenses.
  */
 
-#![cfg_attr(windows, feature(windows_process_extensions_main_thread_handle))]
-
 use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;

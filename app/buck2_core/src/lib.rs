@@ -8,7 +8,6 @@
  * above-listed licenses.
  */
 
-#![feature(never_type)]
 #![cfg_attr(test, feature(pattern))]
 #![feature(impl_trait_in_assoc_type)]
 #![feature(try_trait_v2)]

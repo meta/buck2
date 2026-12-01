@@ -19,7 +19,9 @@ _DEVICE_FLAGS = (
     "--cuda-compile-host-device",
 )
 
-def _flag_texts(flags: list[typing.Any]) -> list[str]:
+def _flag_texts(
+    flags: list[str | ResolvedStringWithMacros | cmd_args | Artifact | list[str | ResolvedStringWithMacros | cmd_args | Artifact]],
+) -> list[str]:
     texts = []
     for flag in flags:
         if isinstance(flag, list):
@@ -30,7 +32,10 @@ def _flag_texts(flags: list[typing.Any]) -> list[str]:
             texts.append(str(flag)[1:-1])
     return texts
 
-def hip_compile_weight(flags: list[typing.Any], source: str) -> int:
+def hip_compile_weight(
+    flags: list[str | ResolvedStringWithMacros | cmd_args | Artifact | list[str | ResolvedStringWithMacros | cmd_args | Artifact]],
+    source: str,
+) -> int:
     """
     The local executor slots a HIP compile of `source` takes: the parallelism
     its `-parallel-jobs=N` asks for, or 1 when it compiles for the host only.

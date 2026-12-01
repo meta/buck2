@@ -585,6 +585,12 @@ fn build_link_in(links: &Links, id: &str) -> Option<String> {
     (!template.is_empty()).then(|| template.replace("{id}", id))
 }
 
+/// Whether a popup is a window of its own rather than drawn inside the main window, until the
+/// View menu says otherwise.
+pub fn native_popups() -> bool {
+    get().behavior.native_popups.unwrap_or(true)
+}
+
 /// The most the local cache may hold, in bytes, from `[cache] max_gb` or
 /// [`BUILTIN_CACHE_MAX_GB`]; `None` when there is no limit.
 pub fn cache_limit() -> Option<u64> {

@@ -436,12 +436,9 @@ fn command_only_profile_is_main_content_without_action_controls() {
     assert!(h.query_by_label("Longest recorded examples").is_some());
     h.get_by_label("Copy command ID").click();
     h.run();
-    h.get_by_label("View").click();
+    h.get_by_label("Help").click();
     h.run();
-    h.query_by_label("Parts of the window, and keys  ?")
-        .or_else(|| h.query_by_label("Keyboard shortcuts"))
-        .unwrap()
-        .click();
+    h.get_by_label("Parts of the window, and keys  ?").click();
     h.run();
     assert!(h.state().panels.help);
 }
@@ -864,6 +861,228 @@ fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
         .click();
     h.run();
     assert!(!h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// Opens the Help menu of the window `h` drives and chooses `item` in it.
+fn choose_help<State>(h: &mut egui_kittest::Harness<'_, State>, item: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    h.get_by_label(item).click();
+    h.run();
+}
+
+/// Help is the last menu on the bar. It has the page to start with, what explains the window,
+/// the manual's sections, the reference documents and what this retrace is.
+#[test]
+fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
+    let mut h = harness(ready());
+    let x = [
+        "Open",
+        "Analysis",
+        "View",
+        "Critical path",
+        "Build timeline",
+        "Help",
+    ]
+    .map(|label| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+            .rect()
+            .center()
+            .x
+    });
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    let y = [
+        "Getting started",
+        "Parts of the window, and keys  ?",
+        "Stage glossary",
+        "Overview",
+        "Input",
+        "Timeline navigation",
+        "Settings",
+        "The stage taxonomy",
+        "The honesty contract",
+        "About retrace",
+    ]
+    .map(|item| h.get_by_label(item).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+
+    h.get_by_label("Getting started").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
+    h.get_by_label("Open a command");
+    h.get_by_label("retrace --last");
+}
+
+/// What explains an open command's window is under Help, and no longer under View.
+#[test]
+fn the_keys_and_the_stage_glossary_open_from_the_help_menu() {
+    let mut view = harness(ready());
+    view.get_by_role_and_label(egui::accesskit::Role::Button, "View")
+        .click();
+    view.run();
+    view.get_by_label_contains("Find action");
+    assert!(view.query_by_label("Stage glossary").is_none());
+    assert!(
+        view.query_by_label("Parts of the window, and keys  ?")
+            .is_none()
+    );
+
+    let mut h = harness(ready());
+    choose_help(&mut h, "Stage glossary");
+    assert!(h.state().panels.glossary);
+    // a popup inside the main window can lie over the menu bar, so the first is closed
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    choose_help(&mut h, "Parts of the window, and keys  ?");
+    assert!(h.state().panels.help);
+}
+
+/// A link in a page opens the page it names, and the box at the top of the window opens any
+/// page.
+#[test]
+fn a_help_page_leads_to_the_others() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Getting started");
+    // the link is near the end of the page, below what the window shows at first
+    h.get_by_label("Settings").scroll_to_me();
+    h.run();
+    h.get_by_label("Settings").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Settings"));
+    h.get_by_label("$RETRACE_CONFIG");
+
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    h.get_by_label("Integration boundaries").click();
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some("Integration boundaries")
+    );
+    // a cell of that page's table
+    h.get_by_label("Remote Command ID download");
+}
+
+/// The Help window says what this retrace is and where it keeps things.
+#[test]
+fn about_retrace_names_the_build_and_where_things_are_kept() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "About retrace");
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("A viewer for Buck2 build traces.");
+    for name in [
+        "Version",
+        "Program",
+        "Settings file",
+        "Local cache",
+        "Buck2",
+        "Source and bug reports",
+    ] {
+        h.get_by_label(name);
+    }
+    // the links say where they lead
+    h.get_by_label("buck2.build");
+    h.get_by_label("github.com/facebook/buck2");
+}
+
+/// ⇧Esc closes the Help window with the other popups.
+#[test]
+fn shift_escape_closes_the_help_window() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Getting started");
+    assert!(gui::help_menu::showing(&h.ctx).is_some());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+}
+
+/// A document with every kind of block the help pages are written in, and the link that was
+/// clicked in it.
+struct SamplePage {
+    blocks: Vec<gui::markdown::Block>,
+    followed: Option<String>,
+}
+
+const SAMPLE_PAGE: &str = "\
+# A page
+
+A paragraph with **strong** and *emphasized* words, `code`, a [link](other.md) and a
+[reference](nowhere.md) that leads to no page. It is long enough to be wrapped where the
+window ends, and goes on on the line below.
+
+## A section
+
+- A bullet.
+- A bullet that goes on
+  over a second line, with `code`.
+
+1. First.
+2. Second.
+
+    indented --code
+
+```
+fenced code
+```
+
+| Stage | Measured by |
+| --- | --- |
+| `queue_us` | client |
+| execution | **worker** |
+";
+
+/// Every kind of block is drawn, and a link that leads to a page can be followed.
+#[test]
+fn a_help_page_draws_every_kind_of_block() {
+    let state = SamplePage {
+        blocks: gui::markdown::parse(SAMPLE_PAGE),
+        followed: None,
+    };
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(620.0, 470.0))
+        .with_options(snapshot_options())
+        .build_ui_state(
+            |ui, page: &mut SamplePage| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let leads = |target: &str| target == "other.md";
+                    if let Some(target) = gui::markdown::show(ui, &page.blocks, &leads) {
+                        page.followed = Some(target);
+                    }
+                });
+            },
+            state,
+        );
+    gui::install_fonts(&h.ctx);
+    h.run();
+    for text in [
+        "A page",
+        "strong",
+        "emphasized",
+        "A section",
+        "A bullet.",
+        "First.",
+        "indented --code",
+        "fenced code",
+        "Measured by",
+        "queue_us",
+        "worker",
+    ] {
+        h.get_by_label(text);
+    }
+    snapshot(&mut h, "help_page_blocks");
+
+    h.get_by_label("reference").click();
+    h.run();
+    assert_eq!(h.state().followed, None, "it leads to no page");
+    h.get_by_label("link").click();
+    h.run();
+    assert_eq!(h.state().followed.as_deref(), Some("other.md"));
 }
 
 /// ⇧Esc closes every popup at once.
@@ -2079,6 +2298,36 @@ fn empty_window_harness(
         );
     gui::install_fonts(&h.ctx);
     h
+}
+
+/// The window with no command in it has the Help menu too, without what explains an open
+/// command's window.
+#[test]
+fn the_window_with_no_command_has_the_help_menu() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    h.get_by_label("Getting started");
+    assert!(h.query_by_label("Stage glossary").is_none());
+    assert!(
+        h.query_by_label("Parts of the window, and keys  ?")
+            .is_none()
+    );
+    h.get_by_label("About retrace").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("Settings file");
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        None,
+        "⇧Esc should close it"
+    );
 }
 
 /// A checkout with two commands in its log directory, for the chooser to list. Removed when

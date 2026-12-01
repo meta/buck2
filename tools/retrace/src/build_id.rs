@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-//! Which build of retrace this is, for `--version`.
+//! Which build of retrace this is, for `--version` and the Help menu's About page.
 //!
 //! A build is known by the source revision it was given at compile time, in `BUCK_SCM_REV` or
 //! `VERGEN_GIT_SHA`. A build that was given none is known by the file that holds its code: by
@@ -36,6 +36,9 @@ use std::io::ErrorKind;
 use std::io::Read;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
 use sha1::Digest as _;
 
@@ -254,10 +257,49 @@ fn known_by(file: std::io::Result<File>) -> String {
     }
 }
 
-/// What this build is known by: the revision it was given, or else the digits of the file
-/// that holds this code, which is read for them.
+/// What the file that holds this code makes of this build, once the file has been read.
+static BY_FILE: OnceLock<String> = OnceLock::new();
+
+/// Whether [`identify_in_background`] has set about reading the file.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// What this build is known by, as far as that is known by now: at once for a build that was
+/// given its revision, and otherwise once the file that holds this code has been read. `None`
+/// until then.
+pub fn known() -> Option<String> {
+    revision().or_else(|| BY_FILE.get().cloned())
+}
+
+/// Reads the file that holds this code for [`known`], on a thread of its own: the file can be
+/// hundreds of megabytes, and a window is not to wait for it. Asking a second time does
+/// nothing more.
+pub fn identify_in_background() {
+    if revision().is_some() || ASKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // Looked for before the thread starts: the sooner, the less likely that a rebuild has put
+    // another file in its place, which leaves the build unidentified.
+    let file = code_file();
+    std::thread::spawn(move || {
+        BY_FILE.get_or_init(|| known_by(file));
+    });
+}
+
+/// Whether a window that [`known`] told `build` is to ask again soon: it was told nothing, and
+/// [`identify_in_background`] is reading the file. Nothing wakes a window when the reading
+/// ends, so one that shows what the build is known by has to look again.
+///
+/// This goes by what the window was told. Asking a second time whether the reading is over
+/// would not do: the reading can end between the two answers, and the window would then have
+/// neither the build nor a reason to look again.
+pub fn ask_again(build: Option<&str>) -> bool {
+    build.is_none() && ASKED.load(Ordering::Acquire)
+}
+
+/// What this build is known by, reading the file that holds this code first if that has yet to
+/// be done.
 pub fn identify() -> String {
-    revision().unwrap_or_else(|| known_by(code_file()))
+    revision().unwrap_or_else(|| BY_FILE.get_or_init(|| known_by(code_file())).clone())
 }
 
 #[cfg(test)]
@@ -430,6 +472,39 @@ mod tests {
         // these tests are built into their own program, so that is the file
         let program = File::open(std::env::current_exe().unwrap()).unwrap();
         assert_eq!(digits, digits_of(program).unwrap());
+        assert_eq!(
+            known().as_deref(),
+            Some(said.as_str()),
+            "once the file has been read, it need not be read again"
+        );
+    }
+
+    #[test]
+    fn reading_in_the_background_ends_with_the_build_known() {
+        if revision().is_some() {
+            return;
+        }
+        identify_in_background();
+        // asking again starts no second reading
+        identify_in_background();
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        // what a window does: it asks, and asks again for as long as it is told to
+        let build = loop {
+            let build = known();
+            if !ask_again(build.as_deref()) {
+                break build;
+            }
+            assert!(
+                std::time::Instant::now() < patience,
+                "the program file should have been read by now"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(build.is_some_and(|build| build.starts_with("build ")));
+        assert!(
+            !ask_again(Some("build a9993e364706")),
+            "a window that has the build has nothing to ask again for"
+        );
     }
 
     #[test]

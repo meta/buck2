@@ -4,6 +4,9 @@ Timeline GUI and headless analyses for buck2 builds, over the action
 trace and real dependency graph captured by the event-log dependency
 recorder (`buck2 build --log-action-graph`, `buck2 log graph`).
 
+New to retrace? Start with [Getting started](docs/getting-started.md). In the
+window, the **Help** menu has that page, this manual and the reference documents.
+
 `--json=cp-rank` ranks conditional action-removal savings (share-of-CP is not
 savings: elimination only helps until the shadow path binds), and
 `--simulate=NAME|node:N [--scale=F]` replays one action's what-if. An exact name
@@ -301,7 +304,8 @@ file that holds retrace's code, which `shasum` or `sha1sum` prints for the same
 file. That file is the program file, except in a build that keeps the code in a
 shared library, as Buck's development modes do; such a build is known by the
 library. A build that was given its source revision at compile time, in
-`BUCK_SCM_REV` or `VERGEN_GIT_SHA`, prints that revision instead.
+`BUCK_SCM_REV` or `VERGEN_GIT_SHA`, prints that revision instead. In the window,
+**Help → About retrace** shows the same for the program that is running.
 
 ## Settings
 

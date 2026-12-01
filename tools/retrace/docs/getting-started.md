@@ -1,0 +1,61 @@
+# Getting started
+
+Retrace shows what a buck2 command did and where its time went: every action it
+ran, when each ran and for how long, and what each was waiting for.
+
+## Open a command
+
+Start `retrace` in a checkout with nothing else on the command line. The window
+opens on a table of the checkout's recent commands.
+
+- Click a row to open that command.
+- Type in the box above the table to narrow it, by command line or Command ID.
+- The box also opens what is not in the table: paste a Command ID, a link with
+  a Command ID in it, or the path of an event log or a trace.
+
+From a terminal, `retrace --last` opens the newest command, and
+`retrace <Command ID>` or `retrace <file>` opens the one it names. Once a
+command is open, **Open → Commands…** has the same table.
+
+Any event log shows the command's actions. The critical path of the action
+graph and the what-if tools also need the command's dependency graph, which
+buck2 records when the command is run with `--log-action-graph`.
+
+## Read the window
+
+The big panel is the timeline. Time runs from left to right, and each bar is
+one action. A bar's colour is the action's class, which the chips on the menu
+bar name.
+
+- Click a bar for the action's details: its target, how long it took and the
+  stages its time went to.
+- **Critical path** opens the longest chain of actions that each had to wait
+  for the one before. Start there to see what made a command slow.
+- **Build timeline** shows the whole command on one clock: startup, analysis,
+  actions and installation.
+- **Analysis** has the other reports, among them an overview of the build, its
+  longest and its failed actions, and the what-if scenarios.
+
+**Help → Parts of the window, and keys** names every part of the window and
+lists what the mouse and the keys do; the `?` key opens it too. **Help → Stage
+glossary** says what each stage of an action means.
+
+## Make it yours
+
+- Colours, a colour scheme for people with a colour-vision deficiency and
+  other preferences are read from a settings file: see
+  [Settings](../README.md#settings).
+- Retrace keeps its conversion of every command it opens, so that opening the
+  command again skips the conversion. **Open → Local cache…** shows what is
+  kept and removes what is no longer wanted. The cache is held to 10 GiB unless
+  the settings file says otherwise.
+- The title bar names the command on screen by its Command ID.
+  `retrace --version` and **Help → About retrace** say which build of retrace
+  is running: see [Window title and version](../README.md#window-title-and-version).
+
+## Read more
+
+The [README](../README.md) is retrace's manual. [The stage taxonomy](stages.md)
+defines the stages and says who measured each one, and
+[The honesty contract](contract.md) has the rules that every number retrace
+shows follows. In the program, all of these are pages of the Help menu.

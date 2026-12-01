@@ -1052,6 +1052,14 @@ pub fn empty_screen(
     ui: &mut egui::Ui,
 ) -> Option<Request> {
     let mut req = None;
+    let ctx = ui.ctx().clone();
+    // ⇧Esc closes every popup, and the Help window is the one this window can have.
+    super::help_menu::close_on_shift_escape(&ctx);
+    egui::Panel::top("bar").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.menu_button("Help", |ui| super::help_menu::menu(ui, None));
+        });
+    });
     egui::CentralPanel::default().show(ui, |ui| {
         let said = match notice {
             Some(Notice::Failed(err)) => Some(format!("retrace: {err}")),
@@ -1078,6 +1086,7 @@ pub fn empty_screen(
         // nothing else in a window with no command opens a file dialog
         req = show_chooser(chooser, root, true, ui);
     });
+    super::help_menu::window(&ctx, config::native_popups());
     req
 }
 

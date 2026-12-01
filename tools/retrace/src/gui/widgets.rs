@@ -139,11 +139,12 @@ pub fn popup(
             .open(open)
             .default_width(size[0])
             .vscroll(true);
-        // Keep the detail lanes, overview footer, and CP controls visible
-        // on first open in embedded/fullscreen mode as in native mode.
+        // Keep the detail lanes, overview footer, CP controls and a help
+        // page's first screen visible on first open in embedded/fullscreen
+        // mode as in native mode.
         let window = if matches!(
             key,
-            "detail" | "Build overview" | "Critical path (dependency graph)"
+            "detail" | "Build overview" | "Critical path (dependency graph)" | "Help"
         ) {
             window.default_height(size[1])
         } else {

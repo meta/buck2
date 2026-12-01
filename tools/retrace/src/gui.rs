@@ -19,7 +19,9 @@ pub mod cascade;
 pub mod command_ui;
 pub mod detail_ui;
 pub mod execution_ui;
+pub mod help_menu;
 mod load_pipeline;
+pub mod markdown;
 pub mod open;
 pub mod panels;
 pub mod reported_path;
@@ -1065,7 +1067,7 @@ impl Ready {
             gstate,
             graph_explicit,
             graph_warning: None,
-            native_popups: config::get().behavior.native_popups.unwrap_or(true),
+            native_popups: config::native_popups(),
             open: open::OpenState::default(),
             open_warnings: Vec::new(),
             viewing: None,
@@ -2123,6 +2125,18 @@ impl eframe::App for App {
                 if release_previous {
                     drop(prev.take());
                 }
+                // ⇧Esc closes every popup here too: the Help window, and those of the command
+                // that comes back if this load fails.
+                if help_menu::close_on_shift_escape(ui.ctx())
+                    && let Some(previous) = prev
+                {
+                    previous.close_all_popups();
+                }
+                // a help page that was up stays up while the command loads
+                let native = prev
+                    .as_ref()
+                    .map_or_else(config::native_popups, |ready| ready.native_popups);
+                help_menu::window(ui.ctx(), native);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
@@ -2317,6 +2331,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
         | ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape));
     if close_all {
         app.close_all_popups();
+        help_menu::close(ctx);
     }
     app.poll_graph();
     app.cascade.poll();
@@ -2458,6 +2473,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     show_toast(app, ctx);
     open::chooser_window(app, ctx);
     cache_ui::window(app, ctx);
+    help_menu::window(ctx, app.native_popups);
     if app.command_view.actions.is_none() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
@@ -2703,23 +2719,9 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     app.find_focus = true;
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        app.command_view.actions.is_some(),
-                        egui::Button::new("Stage glossary"),
-                    )
-                    .clicked()
-                {
-                    app.panels.glossary = true;
-                    popup_raise(ctx, "Stage glossary");
-                    ui.close();
-                }
-                if ui.button("Parts of the window, and keys  ?").clicked() {
-                    app.panels.help = true;
-                    ui.close();
-                }
             });
             if app.command_view.actions.is_none() {
+                ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
                 ui.label("Command profile · no attributed completed actions");
                 if let Some(warning) = &app.graph_warning {
                     ui.label(warning);
@@ -2738,6 +2740,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 app.panels.command = true;
                 popup_raise(ctx, "Build timeline");
             }
+            ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
 
             ui.separator();
             for (c, name) in CLASS_NAMES.iter().enumerate() {
@@ -4195,6 +4198,21 @@ mod tests {
         ("gui/command_ui.rs", include_str!("gui/command_ui.rs")),
         ("gui/detail_ui.rs", include_str!("gui/detail_ui.rs")),
         ("gui/execution_ui.rs", include_str!("gui/execution_ui.rs")),
+        ("gui/help_menu.rs", include_str!("gui/help_menu.rs")),
+        ("gui/markdown.rs", include_str!("gui/markdown.rs")),
+        // the Help menu's pages
+        ("README.md", include_str!("../README.md")),
+        ("docs/contract.md", include_str!("../docs/contract.md")),
+        ("docs/execution.md", include_str!("../docs/execution.md")),
+        (
+            "docs/getting-started.md",
+            include_str!("../docs/getting-started.md"),
+        ),
+        (
+            "docs/integrations.md",
+            include_str!("../docs/integrations.md"),
+        ),
+        ("docs/stages.md", include_str!("../docs/stages.md")),
         ("gui/reported_path.rs", include_str!("gui/reported_path.rs")),
         ("gui/open.rs", include_str!("gui/open.rs")),
         ("gui/panels.rs", include_str!("gui/panels.rs")),

@@ -22,6 +22,7 @@ use buck2_common::package_listing::listing::PackageListing;
 use buck2_core::build_file_path::BuildFilePath;
 use buck2_core::cells::build_file_cell::BuildFileCell;
 use buck2_core::cells::cell_path::CellPath;
+use buck2_core::cells::name::CellName;
 use buck2_core::package::PackageLabel;
 use buck2_core::package::package_relative_path::PackageRelativePath;
 use buck2_error::BuckErrorContext;
@@ -117,41 +118,32 @@ impl<'c, 'd> HasCalculationDelegate<'c, 'd> for DiceComputations<'d> {
         &'c mut self,
         path: OwnedStarlarkPath,
     ) -> buck2_error::Result<DiceCalculationDelegate<'c, 'd>> {
-        let build_file_cell = path.borrow().build_file_cell();
         let dir = path
             .borrow()
             .path()
             .parent()
             .expect("starlark path to have parent")
             .to_owned();
-        calculator_for_dir(self, dir, build_file_cell).await
+        calculator_for_dir(self, dir).await
     }
 
     async fn get_interpreter_calculator_for_package(
         &'c mut self,
         package: PackageLabel,
     ) -> buck2_error::Result<DiceCalculationDelegate<'c, 'd>> {
-        calculator_for_dir(
-            self,
-            package.as_cell_path().to_owned(),
-            BuildFileCell::new(package.cell_name()),
-        )
-        .await
+        calculator_for_dir(self, package.as_cell_path().to_owned()).await
     }
 }
 
-/// The interpreter configuration is per directory and build-file cell; see
-/// `InterpreterConfigForDirKey`.
+/// The interpreter configuration is per directory; see `InterpreterConfigForDirKey`.
 async fn calculator_for_dir<'c, 'd>(
     ctx: &'c mut DiceComputations<'d>,
     dir: CellPath,
-    build_file_cell: BuildFileCell,
 ) -> buck2_error::Result<DiceCalculationDelegate<'c, 'd>> {
     {
         #[derive(Clone, Display, Debug, Eq, Hash, PartialEq, Allocative, Pagable)]
-        #[display("{}@{}", _0, _1)]
         #[pagable_typetag(dice::DiceKeyDyn)]
-        struct InterpreterConfigForDirKey(CellPath, BuildFileCell);
+        struct InterpreterConfigForDirKey(CellPath);
 
         #[async_trait]
         impl Key for InterpreterConfigForDirKey {
@@ -163,14 +155,16 @@ async fn calculator_for_dir<'c, 'd>(
             ) -> Self::Value {
                 let global_state = ctx.get_global_interpreter_state().await?;
 
-                let cell_alias_resolver = ctx.get_cell_alias_resolver(self.0.cell()).await?;
+                let cell = BuildFileCell::new(self.0.cell());
 
-                let implicit_import_paths = ctx.import_paths_for_cell(self.1).await?;
+                let cell_alias_resolver = ctx.get_cell_alias_resolver(cell.name()).await?;
+
+                let implicit_import_paths = ctx.import_paths_for_cell(cell).await?;
 
                 let dirs_allowing_relative_paths = ctx.dirs_allowing_relative_paths(self.0).await?;
 
                 let cell_info = InterpreterCellInfo::new(
-                    self.1,
+                    cell,
                     ctx.get_cell_resolver().await?.dupe(),
                     cell_alias_resolver.dupe(),
                 )?;
@@ -192,22 +186,20 @@ async fn calculator_for_dir<'c, 'd>(
             }
         }
 
+        let cell = dir.cell();
         let configs = ctx
-            .compute(&InterpreterConfigForDirKey(dir, build_file_cell))
+            .compute(&InterpreterConfigForDirKey(dir))
             .await?
             .as_ref()
             .duped_err()?;
 
-        Ok(DiceCalculationDelegate {
-            build_file_cell,
-            ctx,
-            configs,
-        })
+        Ok(DiceCalculationDelegate { cell, ctx, configs })
     }
 }
 
 pub struct DiceCalculationDelegate<'c, 'd> {
-    build_file_cell: BuildFileCell,
+    /// The cell of the files that this evaluates.
+    cell: CellName,
     ctx: &'c mut DiceComputations<'d>,
     configs: &'d Arc<InterpreterForDir>,
 }
@@ -222,9 +214,7 @@ impl<'c, 'd: 'c> DiceCalculationDelegate<'c, 'd> {
     async fn get_legacy_buck_config_for_starlark(
         &mut self,
     ) -> buck2_error::Result<OpaqueLegacyBuckConfigOnDice<'d>> {
-        self.ctx
-            .get_legacy_config_on_dice(self.build_file_cell.name())
-            .await
+        self.ctx.get_legacy_config_on_dice(self.cell).await
     }
 
     async fn parse_file(

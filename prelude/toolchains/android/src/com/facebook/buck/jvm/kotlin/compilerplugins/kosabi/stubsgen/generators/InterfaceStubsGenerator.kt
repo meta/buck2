@@ -168,8 +168,10 @@ class InterfaceStubsGenerator : StubsGenerator {
       inners = full.names.drop(1)
     } else {
       // A single segment with no import is either declared in this module -- never stubbed -- or
-      // a builtin, which is treated as stubbed because that only costs the retyping.
-      return context.declaredTypes.none { it.names.last() == qualifierList.first() }
+      // a builtin, which is treated as stubbed because that only costs the retyping. The last
+      // segment is the declared name: an all-caps Java class (`DFS`) parses as a member, with no
+      // names.
+      return context.declaredTypes.none { it.segments.last() == qualifierList.first() }
     }
     return context.stubsContainer.find(pkg, name, inners) != null
   }

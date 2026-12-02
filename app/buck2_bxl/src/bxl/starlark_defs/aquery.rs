@@ -17,18 +17,22 @@ use buck2_build_api::query::oneshot::QUERY_FRONTEND;
 use buck2_core::configuration::compatibility::IncompatiblePlatformReason;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
+use buck2_node::nodes::configured::ConfiguredTargetNode;
+use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_query::query::syntax::simple::functions::helpers::CapturedExpr;
 use derivative::Derivative;
 use derive_more::Display;
 use dice::DiceComputations;
 use dupe::Dupe;
+use either::Either;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
 use starlark::eval::Evaluator;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
@@ -43,6 +47,8 @@ use crate::bxl::starlark_defs::context::ErrorPrinter;
 use crate::bxl::starlark_defs::nodes::action::StarlarkAction;
 use crate::bxl::starlark_defs::nodes::action::StarlarkActionQueryNode;
 use crate::bxl::starlark_defs::providers_expr::AnyProvidersExprArg;
+use crate::bxl::starlark_defs::providers_expr::AnyProvidersLabelArg;
+use crate::bxl::starlark_defs::providers_expr::AnyProvidersLabelListArg;
 use crate::bxl::starlark_defs::providers_expr::ProvidersExpr;
 use crate::bxl::starlark_defs::query_util::parse_query_evaluation_result;
 use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
@@ -284,12 +290,27 @@ pub(crate) async fn get_aquery_env(
     .await
 }
 
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = Input)]
+enum AqueryArgError {
+    #[error(
+        "A list given to an aquery function holds action query nodes, or actions, or targets and providers, and this one holds more than one of these kinds: `{0}`"
+    )]
+    ListOfSeveralKinds(String),
+}
+
+/// What a list given to an aquery function holds. A list holds one of the three kinds
+/// throughout, which the type cannot say: `unpack_action_nodes` asks.
+type ActionNodesItem<'v> =
+    Either<StarlarkActionQueryNode, Either<StarlarkAction, TypeOf<'v, AnyProvidersLabelArg<'v>>>>;
+
 #[derive(UnpackValue)]
 enum UnpackActionNodes<'v> {
-    ActionQueryNodes(ValueOf<'v, StarlarkList<'v, StarlarkActionQueryNode>>),
     ActionQueryNodesSet(ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>),
-    ConfiguredProviders(AnyProvidersExprArg<'v>),
-    StarlarkActions(ValueOf<'v, StarlarkList<'v, StarlarkAction>>),
+    List(ValueOf<'v, StarlarkList<'v, ActionNodesItem<'v>>>),
+    Providers(AnyProvidersLabelArg<'v>),
+    TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
+    ConfiguredTargetSet(ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>),
 }
 
 // Aquery operates on `ActionQueryNode`s. Under the hood, the target set of action query nodes is obtained
@@ -303,35 +324,50 @@ async fn unpack_action_nodes<'v>(
     expr: UnpackActionNodes<'v>,
 ) -> buck2_error::Result<TargetSet<ActionQueryNode>> {
     let aquery_env = get_aquery_env(&this.ctx, &this.global_cfg_options_override).await?;
-    let providers = match expr {
-        UnpackActionNodes::ActionQueryNodes(action_nodes) => {
-            return action_nodes
-                .try_items::<StarlarkActionQueryNode>()
-                .map(|v| buck2_error::Ok(v?.0))
-                .collect();
-        }
+    let providers_expr = match expr {
         UnpackActionNodes::ActionQueryNodesSet(action_nodes) => return Ok(action_nodes.0.clone()),
-        UnpackActionNodes::StarlarkActions(actions) => {
-            let action_keys: Vec<ActionKey> = actions
-                .try_items::<StarlarkAction>()
-                .map(|starlark_action| buck2_error::Ok(starlark_action?.0.key().dupe()))
-                .collect::<buck2_error::Result<_>>()?;
+        UnpackActionNodes::List(list) => {
+            // Which kind the list holds is asked in this order, so that an empty list is a
+            // list of action query nodes.
+            let value = list.to_value();
+            if let Some(action_nodes) = ValueOf::<StarlarkList<StarlarkActionQueryNode>>::new(value)
+            {
+                return action_nodes
+                    .try_items::<StarlarkActionQueryNode>()
+                    .map(|v| buck2_error::Ok(v?.0))
+                    .collect();
+            }
+            if let Some(actions) = ValueOf::<StarlarkList<StarlarkAction>>::new(value) {
+                let action_keys: Vec<ActionKey> = actions
+                    .try_items::<StarlarkAction>()
+                    .map(|starlark_action| buck2_error::Ok(starlark_action?.0.key().dupe()))
+                    .collect::<buck2_error::Result<_>>()?;
 
-            return aquery_env.get_action_nodes(dice, action_keys).await;
+                return aquery_env.get_action_nodes(dice, action_keys).await;
+            }
+            match ValueOf::new(value) {
+                Some(labels) => AnyProvidersExprArg::List(AnyProvidersLabelListArg::List(labels)),
+                None => return Err(AqueryArgError::ListOfSeveralKinds(value.to_repr()).into()),
+            }
         }
-        UnpackActionNodes::ConfiguredProviders(arg) => {
-            ProvidersExpr::<ConfiguredProvidersLabel>::unpack(
-                arg,
-                &this.global_cfg_options_override,
-                &this.ctx,
-                dice,
-            )
-            .await?
-            .labels()
-            .cloned()
-            .collect()
+        UnpackActionNodes::Providers(arg) => AnyProvidersExprArg::One(arg),
+        UnpackActionNodes::TargetSet(set) => {
+            AnyProvidersExprArg::List(AnyProvidersLabelListArg::StarlarkTargetSet(set))
+        }
+        UnpackActionNodes::ConfiguredTargetSet(set) => {
+            AnyProvidersExprArg::List(AnyProvidersLabelListArg::StarlarkConfiguredTargetSet(set))
         }
     };
+    let providers = ProvidersExpr::<ConfiguredProvidersLabel>::unpack(
+        providers_expr,
+        &this.global_cfg_options_override,
+        &this.ctx,
+        dice,
+    )
+    .await?
+    .labels()
+    .cloned()
+    .collect();
 
     let (incompatible_targets, result) = aquery_env.get_target_set(dice, providers).await?;
 

@@ -44,6 +44,7 @@ def buck_e2e_test(
     network_access = None,
     visibility = None,
     meta_only = False,
+    typing_validation = None,
 ):
     """
     Custom macro for buck2/buckaemon end-to-end tests.
@@ -206,6 +207,7 @@ def buck_e2e_test(
             # Static listing reads the test names off the source: it would miss the test cases
             # `parametrize()` generates and list the method they come from.
             supports_static_listing = False,
+            typing_validation = typing_validation,
             **kwargs,
         )
 
@@ -309,6 +311,7 @@ def buck2_e2e_test(
     network_access = None,
     visibility = None,
     meta_only = False,
+    typing_validation = None,
 ):
     """
     Custom macro for buck2 end-to-end tests. All tests are run against buck2 compiled in-repo (compiled buck2).
@@ -336,6 +339,8 @@ def buck2_e2e_test(
         Default is False.
     meta_only:
         Whether the test needs Meta's infrastructure or repository; see `buck_e2e_test`.
+    typing_validation:
+        Passed to `python_unittest`; ignored for Rust tests.
     """
     kwargs = {
         "base_module": base_module,
@@ -354,6 +359,7 @@ def buck2_e2e_test(
         "resources": resources,
         "serialize_test_cases": serialize_test_cases,
         "srcs": srcs,
+        "typing_validation": typing_validation,
         "use_buck_api": use_buck_api,
         "visibility": visibility,
     }

@@ -20,7 +20,6 @@
 mod alloc;
 
 pub(crate) mod globals;
-pub(crate) mod methods;
 mod refs;
 mod starlark_dict;
 pub(crate) mod value;

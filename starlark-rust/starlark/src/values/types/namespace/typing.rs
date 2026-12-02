@@ -23,13 +23,13 @@ use pagable::Pagable;
 use crate::codemap::Span;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
-use crate::typing::TyStruct;
+use crate::typing::TyStructural;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::oracle::ctx::TypingOracleCtx;
-use crate::typing::structs::TyStructKind;
+use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
 
 #[derive(
@@ -48,8 +48,8 @@ impl TyCustomFunctionImpl for TyNamespaceFunction {
         // TODO(nga): this should be obtained from function signature from function definition.
         TyCallable::new(
             ParamSpec::kwargs(Ty::any()),
-            Ty::ty_struct(TyStruct {
-                kind: TyStructKind::Namespace,
+            Ty::structural(TyStructural {
+                kind: TyStructuralKind::Namespace,
                 fields: Default::default(),
                 extra: true,
             }),
@@ -71,8 +71,8 @@ impl TyCustomFunctionImpl for TyNamespaceFunction {
             fields.push((ArcStr::from(*name), ty.clone()));
         }
         let extra = args.kwargs.is_some();
-        Ok(Ty::ty_struct(TyStruct {
-            kind: TyStructKind::Namespace,
+        Ok(Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
             fields: MiniFixedSortedMap::from_iter(fields),
             extra,
         }))

@@ -46,7 +46,7 @@ use crate::typing::function::TyFunction;
 use crate::typing::nominal::TyNominal;
 use crate::typing::small_arc_vec::SmallArcVec1;
 use crate::typing::starlark_value::TyStarlarkValue;
-use crate::typing::structs::TyStruct;
+use crate::typing::structural::TyStructural;
 use crate::typing::tuple::TyTuple;
 use crate::typing::user::TyUser;
 use crate::values::StarlarkValue;
@@ -265,7 +265,7 @@ impl Ty {
     }
 
     pub(crate) fn any_struct() -> Self {
-        Ty::ty_struct(TyStruct::any())
+        Ty::structural(TyStructural::any())
     }
 
     /// Type from the implementation of [`StarlarkValue`].
@@ -347,9 +347,9 @@ impl Ty {
                 Ok(u) => Either::Left(TyBasic::Custom(u)),
                 Err((x, y)) => Either::Right((TyBasic::Custom(x), TyBasic::Custom(y))),
             },
-            (TyBasic::Struct(x), TyBasic::Struct(y)) => match TyStruct::union2(x, y) {
-                Ok(u) => Either::Left(TyBasic::Struct(u)),
-                Err((x, y)) => Either::Right((TyBasic::Struct(x), TyBasic::Struct(y))),
+            (TyBasic::Structural(x), TyBasic::Structural(y)) => match TyStructural::union2(x, y) {
+                Ok(u) => Either::Left(TyBasic::Structural(u)),
+                Err((x, y)) => Either::Right((TyBasic::Structural(x), TyBasic::Structural(y))),
             },
             xy => Either::Right(xy),
         });
@@ -412,9 +412,9 @@ impl Ty {
         }
     }
 
-    /// The type of a struct.
-    pub(crate) fn ty_struct(t: TyStruct) -> Self {
-        Ty::basic(TyBasic::Struct(Arc::new(t)))
+    /// A structural type.
+    pub(crate) fn structural(t: TyStructural) -> Self {
+        Ty::basic(TyBasic::Structural(Arc::new(t)))
     }
 
     /// A user-defined type.

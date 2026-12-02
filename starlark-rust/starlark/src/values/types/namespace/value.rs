@@ -34,8 +34,8 @@ use crate::docs::DocModule;
 use crate::eval::Arguments;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
-use crate::typing::TyStruct;
-use crate::typing::structs::TyStructKind;
+use crate::typing::TyStructural;
+use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
 use crate::values::Heap;
 use crate::values::StarlarkPagable;
@@ -150,16 +150,16 @@ impl<'v> StarlarkValue<'v> for Namespace<'v> {
     }
 
     fn starlark_type_repr() -> Ty {
-        Ty::ty_struct(TyStruct {
-            kind: TyStructKind::Namespace,
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
             fields: Default::default(),
             extra: true,
         })
     }
 
     fn value_ty(this: &Self) -> Ty {
-        Ty::ty_struct(TyStruct {
-            kind: TyStructKind::Namespace,
+        Ty::structural(TyStructural {
+            kind: TyStructuralKind::Namespace,
             fields: this
                 .fields
                 .iter()

@@ -69,11 +69,11 @@ impl TypeMatcher for NamespaceMatcher {
     }
 }
 
-/// The Starlark type whose values the values of a [`TyStruct`] are.
+/// The Starlark type whose values the values of a [`TyStructural`] are.
 #[derive(
     Debug, Clone, Copy, Dupe, PartialEq, Eq, Hash, PartialOrd, Ord, Allocative, Pagable
 )]
-pub(crate) enum TyStructKind {
+pub(crate) enum TyStructuralKind {
     Struct,
     Namespace,
 }
@@ -82,8 +82,8 @@ pub(crate) enum TyStructKind {
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Allocative, Pagable
 )]
-pub struct TyStruct {
-    pub(crate) kind: TyStructKind,
+pub struct TyStructural {
+    pub(crate) kind: TyStructuralKind,
     /// The fields that are definitely present in the struct, with their types.
     pub(crate) fields: MiniFixedSortedMap<ArcStr, Ty>,
     /// [`true`] if there might be additional fields not captured above,
@@ -91,22 +91,22 @@ pub struct TyStruct {
     pub(crate) extra: bool,
 }
 
-impl TyStruct {
+impl TyStructural {
     /// Any struct.
-    pub fn any() -> TyStruct {
-        TyStruct {
-            kind: TyStructKind::Struct,
+    pub fn any() -> TyStructural {
+        TyStructural {
+            kind: TyStructuralKind::Struct,
             fields: MiniFixedSortedMap::new(),
             extra: true,
         }
     }
 }
 
-impl TyStruct {
+impl TyStructural {
     pub(crate) fn as_name(&self) -> &'static str {
         match self.kind {
-            TyStructKind::Struct => "struct",
-            TyStructKind::Namespace => "namespace",
+            TyStructuralKind::Struct => "struct",
+            TyStructuralKind::Namespace => "namespace",
         }
     }
 
@@ -120,7 +120,7 @@ impl TyStruct {
     ) -> Result<Ty, TypingNoContextOrInternalError> {
         match (self.kind, bin_op) {
             // A struct is ordered, a namespace is not.
-            (TyStructKind::Struct, TypingBinOp::Less) => {
+            (TyStructuralKind::Struct, TypingBinOp::Less) => {
                 if ctx.intersects_basic(this, rhs)? {
                     Ok(Ty::bool())
                 } else {
@@ -144,7 +144,7 @@ impl TyStruct {
     pub(crate) fn intersects_one_side(&self, other: &TyBasic) -> bool {
         // Not by the fields: any two types of structs are taken to share a value, and any
         // two of namespaces.
-        matches!(other, TyBasic::Struct(other) if other.kind == self.kind)
+        matches!(other, TyBasic::Structural(other) if other.kind == self.kind)
     }
 
     /// The union of the two as one type, if they are types of structs with the same fields:
@@ -153,8 +153,8 @@ impl TyStruct {
         if a == b {
             // Fast path.
             Ok(a)
-        } else if a.kind == TyStructKind::Struct
-            && b.kind == TyStructKind::Struct
+        } else if a.kind == TyStructuralKind::Struct
+            && b.kind == TyStructuralKind::Struct
             && a.extra == b.extra
             && itertools::equal(a.fields.keys(), b.fields.keys())
         {
@@ -163,8 +163,8 @@ impl TyStruct {
                 assert_eq!(a_k, b_k);
                 fields.push((a_k.dupe(), Ty::union2(a_v.clone(), b_v.clone())));
             }
-            Ok(Arc::new(TyStruct {
-                kind: TyStructKind::Struct,
+            Ok(Arc::new(TyStructural {
+                kind: TyStructuralKind::Struct,
                 fields: MiniFixedSortedMap::from_iter(fields),
                 extra: a.extra,
             }))
@@ -175,15 +175,15 @@ impl TyStruct {
 
     pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
         match self.kind {
-            TyStructKind::Struct => factory.alloc(StructMatcher),
-            TyStructKind::Namespace => factory.alloc(NamespaceMatcher),
+            TyStructuralKind::Struct => factory.alloc(StructMatcher),
+            TyStructuralKind::Namespace => factory.alloc(NamespaceMatcher),
         }
     }
 }
 
-impl Display for TyStruct {
+impl Display for TyStructural {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let TyStruct {
+        let TyStructural {
             kind,
             fields,
             extra,
@@ -191,8 +191,8 @@ impl Display for TyStruct {
         display_container::fmt_container(
             f,
             match kind {
-                TyStructKind::Struct => "struct(",
-                TyStructKind::Namespace => "namespace(",
+                TyStructuralKind::Struct => "struct(",
+                TyStructuralKind::Namespace => "namespace(",
             },
             ")",
             display_container::iter_display_chain(

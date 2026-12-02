@@ -33,8 +33,8 @@ use crate::typing::nominal::TyNominal;
 use crate::typing::predicate::TyPredicate;
 use crate::typing::recursive::TyRecursive;
 use crate::typing::starlark_value::TyStarlarkValue;
-use crate::typing::structs::TyStruct;
-use crate::typing::structs::TyStructKind;
+use crate::typing::structural::TyStructural;
+use crate::typing::structural::TyStructuralKind;
 use crate::typing::tuple::TyTuple;
 use crate::typing::ty::TypeRenderConfig;
 use crate::typing::user::TyUser;
@@ -69,8 +69,8 @@ pub enum TyBasic {
     Predicate(TyPredicate),
     /// A recursive type.
     Recursive(TyRecursive),
-    /// The type of a struct or of a namespace.
-    Struct(Arc<TyStruct>),
+    /// A structural type: the type of a struct or of a namespace, by its fields.
+    Structural(Arc<TyStructural>),
     /// A set.
     Set(ArcTy),
 }
@@ -98,9 +98,9 @@ impl Ord for TyBasic {
             Custom(&'a TyCustom),
             Predicate(&'a TyPredicate),
             Recursive(&'a TyRecursive),
-            Struct(&'a TyStruct),
+            Struct(&'a TyStructural),
             User(&'a TyUser),
-            Namespace(&'a TyStruct),
+            Namespace(&'a TyStructural),
             Set(&'a ArcTy),
         }
 
@@ -120,9 +120,9 @@ impl Ord for TyBasic {
                 TyBasic::Custom(x) => Key::Custom(x),
                 TyBasic::Predicate(x) => Key::Predicate(x),
                 TyBasic::Recursive(x) => Key::Recursive(x),
-                TyBasic::Struct(x) => match x.kind {
-                    TyStructKind::Struct => Key::Struct(x),
-                    TyStructKind::Namespace => Key::Namespace(x),
+                TyBasic::Structural(x) => match x.kind {
+                    TyStructuralKind::Struct => Key::Struct(x),
+                    TyStructuralKind::Namespace => Key::Namespace(x),
                 },
                 TyBasic::Set(x) => Key::Set(x),
             }
@@ -200,7 +200,7 @@ impl TyBasic {
             TyBasic::Custom(c) => c.as_name(),
             TyBasic::Predicate(x) => Some(x.name()),
             TyBasic::Recursive(x) => Some(x.name()),
-            TyBasic::Struct(x) => Some(x.as_name()),
+            TyBasic::Structural(x) => Some(x.as_name()),
             TyBasic::Any | TyBasic::Iter(_) | TyBasic::Callable(_) => None,
             TyBasic::Set(_) => Some("set"),
         }
@@ -284,7 +284,7 @@ impl TyBasic {
                 Some(link) => f.write_str(&link),
                 None => Display::fmt(x, f),
             },
-            TyBasic::Struct(x) => match config.link(self) {
+            TyBasic::Structural(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),
                 None => Display::fmt(x, f),
             },

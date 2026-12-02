@@ -17,6 +17,7 @@ use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::execution_group::StarlarkExecutionGroupView;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
 use dupe::Dupe;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::eval::Evaluator;
@@ -110,7 +111,10 @@ pub struct ExternalRunnerTestInfo<'v> {
     /// If the value for a corresponding type is omitted it means local resource
     /// should be ignored when executing tests even if those are passed as required from test runner.
     local_resources: Option<
-        ValueOf<'v, StarlarkDict<'v, StarlarkStr, NoneOr<StarlarkConfiguredProvidersLabel>>>,
+        ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Either<NoneType, StarlarkConfiguredProvidersLabel>>,
+        >,
     >,
 
     /// List of local resource types which should be set up additionally to those which are
@@ -252,7 +256,7 @@ pub(super) type StrSeq<'v> = ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>;
 pub(super) type ExecutorOverrides<'v> =
     ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCommandExecutorConfig>>;
 pub(super) type LocalResources<'v> =
-    ValueOf<'v, StarlarkDict<'v, StarlarkStr, NoneOr<StarlarkConfiguredProvidersLabel>>>;
+    ValueOf<'v, StarlarkDict<'v, StarlarkStr, Either<NoneType, StarlarkConfiguredProvidersLabel>>>;
 pub(super) type RequiredLocalResources<'v> =
     ValueOf<'v, StarlarkListOrTuple<'v, StarlarkRequiredTestLocalResource>>;
 
@@ -357,7 +361,7 @@ pub(super) fn collect_local_resources<'v>(
             let (key, label) = entry?;
             Ok((
                 key.as_str(),
-                label.get().map(|label| label.as_ref().label()),
+                label.get().right().map(|label| label.as_ref().label()),
             ))
         })
         .collect()

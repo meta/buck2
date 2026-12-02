@@ -21,6 +21,7 @@ use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProv
 use buck2_test_api::data::TestListingEntry;
 use buck2_test_api::data::TestResultEntry;
 use buck2_test_api::data::TestStatus;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::environment::Module;
@@ -140,7 +141,10 @@ pub struct InternalRunnerTestInfo<'v> {
     /// If the value for a corresponding type is omitted it means local resource
     /// should be ignored when executing tests even if those are passed as required from test runner.
     local_resources: Option<
-        ValueOf<'v, StarlarkDict<'v, StarlarkStr, NoneOr<StarlarkConfiguredProvidersLabel>>>,
+        ValueOf<
+            'v,
+            StarlarkDict<'v, StarlarkStr, Either<NoneType, StarlarkConfiguredProvidersLabel>>,
+        >,
     >,
 
     /// List of local resource types which should be set up additionally to those which are

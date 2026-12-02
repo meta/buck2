@@ -73,7 +73,7 @@ impl<'v> StarlarkValue<'v> for ValueCaptured<'v> {
     type Type = ValueCapturedView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenValueCaptured<'v> {
     type Type = ValueCapturedView<'v>;
 }

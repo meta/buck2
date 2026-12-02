@@ -733,7 +733,7 @@ impl<'v> Def<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, frozen_vtable, alloc = complex)]
+#[starlark_value(type = FUNCTION_TYPE, alloc = complex_and_frozen)]
 impl<'v> StarlarkValue<'v> for Def<'v> {
     fn name_for_call_stack(this: &Self) -> String {
         this.def_info.value.name.as_str().to_owned()

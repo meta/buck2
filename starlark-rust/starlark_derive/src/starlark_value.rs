@@ -75,6 +75,9 @@ enum AllocMode {
     /// `alloc = complex`: traced and frozen by its `Freeze` impl; also on the frozen heap when
     /// `frozen_vtable` says the type is its own frozen form.
     Complex,
+    /// `alloc = complex_and_frozen`: a `T<'v>` that is its own frozen form, as `complex` on
+    /// the unfrozen heap and as `frozen` on the frozen heap.
+    ComplexAndFrozen,
     /// `no_freeze`: traced, never frozen, and only on the unfrozen heap.
     ComplexNoFreeze,
     /// `alloc = frozen`: a frozen form, only on the frozen heap.
@@ -172,6 +175,8 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                     AllocMode::Simple
                 } else if kind == "complex" {
                     AllocMode::Complex
+                } else if kind == "complex_and_frozen" {
+                    AllocMode::ComplexAndFrozen
                 } else if kind == "frozen" {
                     AllocMode::Frozen
                 } else if kind == "by_hand" {
@@ -179,7 +184,7 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                 } else {
                     return Err(syn::Error::new_spanned(
                         kind,
-                        "`alloc` is one of `simple`, `complex`, `frozen`, `by_hand`; a representation that cannot be frozen says `no_freeze`",
+                        "`alloc` is one of `simple`, `complex`, `complex_and_frozen`, `frozen`, `by_hand`; a representation that cannot be frozen says `no_freeze`",
                     ));
                 };
                 attrs.set_alloc_mode(&name, mode)?;
@@ -921,6 +926,7 @@ impl ImplStarlarkValue {
                 Some(syn::parse_quote!(alloc_complex)),
                 self.attrs.frozen_form == FrozenForm::Itself,
             ),
+            AllocMode::ComplexAndFrozen => (Some(syn::parse_quote!(alloc_complex)), true),
             AllocMode::ComplexNoFreeze => (Some(syn::parse_quote!(alloc_complex_no_freeze)), false),
             AllocMode::Frozen => (None, true),
             AllocMode::Default => unreachable!(),

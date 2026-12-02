@@ -127,7 +127,7 @@ pub(crate) struct NativeFunction<'v> {
 }
 
 // Define the function type
-#[starlark_value(type = FUNCTION_TYPE, frozen_vtable)]
+#[starlark_value(type = FUNCTION_TYPE, alloc = frozen)]
 impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
     fn invoke(
         this: &Self,

@@ -516,7 +516,7 @@ assert_true(not isinstance(1, point))
     #[display("held({})", _0)]
     struct StarlarkHeld<'v>(Value<'v>);
 
-    #[starlark_value(type = "held", frozen_vtable, alloc = complex)]
+    #[starlark_value(type = "held", alloc = complex_and_frozen)]
     impl<'v> StarlarkValue<'v> for StarlarkHeld<'v> {
         /// Holds a value.
         #[starlark(constructor)]

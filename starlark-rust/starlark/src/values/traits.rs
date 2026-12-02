@@ -124,7 +124,7 @@ use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 /// )]
 /// struct One<'v>(Value<'v>);
 ///
-/// #[starlark_value(type = "one", frozen_vtable)]
+/// #[starlark_value(type = "one", alloc = complex_and_frozen)]
 /// impl<'v> StarlarkValue<'v> for One<'v> {}
 ///
 /// impl<'v> Freeze<'v> for One<'v> {

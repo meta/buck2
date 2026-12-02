@@ -519,7 +519,7 @@ fn test_heap_allocated_value_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
-/// A branded test type: it is its own frozen form, so `frozen_vtable` registers it.
+/// A branded test type that is its own frozen form.
 #[derive(
     Debug,
     Display,
@@ -534,11 +534,11 @@ struct BrandedData<'v> {
     inner: Value<'v>,
 }
 
-#[starlark_value(type = "BrandedData", frozen_vtable)]
+#[starlark_value(type = "BrandedData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for BrandedData<'v> {}
 
 #[test]
-fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
+fn test_branded_value_round_trip() -> crate::Result<()> {
     let heap = ErasingHeap::new();
     let root = heap.with(|heap| {
         let inner = heap.alloc("inner").to_value();
@@ -547,7 +547,7 @@ fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
             inner,
         }))
     });
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_frozen_vtable_flag"));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_branded_value"));
 
     let restored = round_trip_owned(heap_ref, root)?;
     let data: &BrandedData = restored
@@ -632,7 +632,7 @@ struct RefData<'v> {
     target: Value<'v>,
 }
 
-#[starlark_value(type = "RefData", frozen_vtable)]
+#[starlark_value(type = "RefData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for RefData<'v> {}
 
 #[test]
@@ -671,7 +671,7 @@ struct DropRefData<'v> {
     target: Value<'v>,
 }
 
-#[starlark_value(type = "DropRefData", frozen_vtable)]
+#[starlark_value(type = "DropRefData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for DropRefData<'v> {}
 
 #[test]
@@ -1312,7 +1312,7 @@ struct SmallMapData<'v> {
     entries: starlark_map::small_map::SmallMap<String, Value<'v>>,
 }
 
-#[starlark_value(type = "SmallMapData", frozen_vtable)]
+#[starlark_value(type = "SmallMapData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for SmallMapData<'v> {}
 
 /// A test type with `SmallMap<Value, Value>`.
@@ -1329,7 +1329,7 @@ struct SmallMapFvData<'v> {
     entries: starlark_map::small_map::SmallMap<Value<'v>, Value<'v>>,
 }
 
-#[starlark_value(type = "SmallMapFvData", frozen_vtable)]
+#[starlark_value(type = "SmallMapFvData", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for SmallMapFvData<'v> {}
 
 #[test]
@@ -2590,7 +2590,7 @@ impl std::fmt::Debug for AtomicHost<'_> {
     }
 }
 
-#[starlark_value(type = "AtomicHost", frozen_vtable)]
+#[starlark_value(type = "AtomicHost", alloc = frozen)]
 impl<'v> StarlarkValue<'v> for AtomicHost<'v> {}
 
 #[test]

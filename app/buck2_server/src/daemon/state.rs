@@ -1165,6 +1165,8 @@ struct TenantStateRegistry {
     eviction_reasons: StdMutex<BuckMutMap<TenantKey, String>>,
     /// Under daemon sharing a command must name a registered tenant generation.
     unidaemon: bool,
+    #[allocative(skip)]
+    runtime: Handle,
 }
 
 /// A tenant generation in the registry whose state has not been initialized by the caller yet.
@@ -1283,7 +1285,11 @@ impl TenantStateRegistry {
             .cloned()
     }
 
-    async fn new(initial_tenant: Arc<TenantState>, unidaemon: bool) -> buck2_error::Result<Self> {
+    async fn new(
+        initial_tenant: Arc<TenantState>,
+        unidaemon: bool,
+        runtime: Handle,
+    ) -> buck2_error::Result<Self> {
         let spec = TenantSpec::from_tenant_paths(&initial_tenant.repo.paths);
         let disk_ownership = initial_tenant.disk_ownership.clone();
         let entry = Arc::new(TenantStateSlot::new(
@@ -1312,6 +1318,7 @@ impl TenantStateRegistry {
             evictions: StdMutex::new(BuckMutMap::default()),
             eviction_reasons: StdMutex::new(BuckMutMap::default()),
             unidaemon,
+            runtime,
         })
     }
 
@@ -1451,16 +1458,11 @@ impl TenantStateRegistry {
                 let disk_ownership = entry.disk_ownership.clone();
                 let cancellation = entry.cancellation.clone();
                 let identity = entry.identity.dupe();
-                let (initialize, _) =
-                    entry
-                        .cancellation
-                        .spawn(&Handle::current(), move |context| {
-                            context
-                                .critical_section(move || {
-                                    create(disk_ownership, cancellation, identity)
-                                })
-                                .boxed()
-                        });
+                let (initialize, _) = entry.cancellation.spawn(&self.runtime, move |context| {
+                    context
+                        .critical_section(move || create(disk_ownership, cancellation, identity))
+                        .boxed()
+                });
                 let state = initialize.await.map_err(|error| {
                     buck2_error!(
                         ErrorTag::Input,
@@ -2656,7 +2658,9 @@ impl DaemonState {
                 .daemon_buck_settings()
                 .package_visibility
                 .default_intersection();
-            let tenants = TenantStateRegistry::new(tenant, unidaemon).await?;
+            let tenants =
+                TenantStateRegistry::new(tenant, unidaemon, tenant_state_factory.runtime.clone())
+                    .await?;
             let data = Arc::new(DaemonStateData {
                 tenants,
                 tenant_state_factory,

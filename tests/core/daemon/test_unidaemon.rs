@@ -2451,3 +2451,36 @@ fn has_a_file(dir: &Path) -> anyhow::Result<bool> {
     }
     Ok(false)
 }
+
+async fn settled_worker_runtime_tasks(buck: &Buck) -> anyhow::Result<u64> {
+    let mut fewest = u64::MAX;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let status = buck.status(&["--include-tokio-runtime-metrics"]).await?;
+        let status: Value = serde_json::from_str(&status.stdout)?;
+        let tasks = status["tokio_runtime_metrics"]["num_alive_tasks"]
+            .as_u64()
+            .context("status should report the worker runtime's tasks")?;
+        fewest = fewest.min(tasks);
+    }
+    Ok(fewest)
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_joined_tenant_runs_on_worker_runtime(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    tenants[0].build(&["//:tenant_value"]).await?;
+    let before = settled_worker_runtime_tasks(&tenants[0]).await?;
+    tenants[1].build(&["//:tenant_value"]).await?;
+    let after = settled_worker_runtime_tasks(&tenants[0]).await?;
+
+    assert!(
+        after > before,
+        "A tenant that joins a daemon should run its background tasks on the worker runtime: \
+         {before} tasks before it joined, {after} after"
+    );
+    Ok(())
+}

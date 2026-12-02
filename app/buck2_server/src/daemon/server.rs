@@ -818,9 +818,9 @@ impl BuckdServer {
         };
 
         let cert_state = CertState::new().await;
-        certs_validation_background_job(cert_state.dupe()).await;
+        certs_validation_background_job(&rt, cert_state.dupe());
         #[cfg(unix)]
-        executable_cache::keep_cached_background_job()?;
+        executable_cache::keep_cached_background_job(&rt)?;
         // Keeps the variable in `buck2 help-env` on platforms without the job.
         #[cfg(not(unix))]
         buck2_core::buck2_env_name!("DOTSLASH_ARTIFACT_DIR");
@@ -2982,6 +2982,7 @@ mod executable_cache {
     use buck2_core::soft_error_or_panic;
     use buck2_fs::async_fs_util;
     use buck2_fs::paths::abs_path::AbsPathBuf;
+    use tokio::runtime::Handle;
 
     /// The directory whose mtime the launcher that cached this binary reads to tell whether the
     /// binary is in use.
@@ -3000,7 +3001,7 @@ mod executable_cache {
 
     /// A cache cleaner that judges use by mtime takes a daemon no client has run through the
     /// launcher for a while to be unused, and deletes the binary it is running.
-    pub(super) fn keep_cached_background_job() -> buck2_error::Result<()> {
+    pub(super) fn keep_cached_background_job(rt: &Handle) -> buck2_error::Result<()> {
         let dir = match cache_dir() {
             Ok(Some(dir)) => dir,
             Ok(None) => return Ok(()),
@@ -3010,7 +3011,7 @@ mod executable_cache {
             }
         };
 
-        tokio::task::spawn(async move {
+        rt.spawn(async move {
             const INTERVAL: Duration = Duration::from_secs(60 * 60);
             let mut reported = false;
             loop {
@@ -3031,8 +3032,8 @@ mod executable_cache {
     }
 }
 
-async fn certs_validation_background_job(cert_state: CertState) {
-    tokio::task::spawn(async move {
+fn certs_validation_background_job(rt: &Handle, cert_state: CertState) {
+    rt.spawn(async move {
         const CERTS_VALIDATION_INTERVAL: u64 = 60 * 60; // 1 hour
         loop {
             tokio::time::sleep(Duration::from_secs(CERTS_VALIDATION_INTERVAL)).await;

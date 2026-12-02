@@ -38,7 +38,6 @@ mod starlark_pagable_unsupported;
 mod starlark_pagable_via_pagable;
 mod starlark_value;
 mod trace;
-mod type_matcher;
 mod typed_behaviour;
 mod union_input;
 mod unpack_value;
@@ -376,23 +375,4 @@ pub fn derive_starlark_serialize(input: proc_macro::TokenStream) -> proc_macro::
 #[proc_macro_derive(StarlarkDeserialize, attributes(starlark_pagable))]
 pub fn derive_starlark_deserialize(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     starlark_pagable::derive_starlark_deserialize(input)
-}
-
-/// Attribute macro for `impl TypeMatcher for X` blocks.
-///
-/// This macro generates `impl TypeMatcherRegistered for X {}`.
-///
-/// Example:
-/// ```ignore
-/// #[type_matcher]
-/// impl TypeMatcher for IsAny {
-///     fn matches(&self, _value: Value) -> bool { true }
-/// }
-/// ```
-#[proc_macro_attribute]
-pub fn type_matcher(
-    attr: proc_macro::TokenStream,
-    input: proc_macro::TokenStream,
-) -> proc_macro::TokenStream {
-    type_matcher::derive_type_matcher(attr, input)
 }

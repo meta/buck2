@@ -58,11 +58,6 @@ pub(crate) use vtable_registry_stub::ensure_vtable_registered;
 #[cfg(not(feature = "pagable"))]
 pub(crate) use vtable_registry_stub::lookup_vtable;
 
-/// Runtime-registration marker trait for vtable lookup at deserialize time.
-pub mod vtable_register;
-
-pub use vtable_register::VtableRegistered;
-
 pub(crate) mod static_value;
 pub use static_value::StaticHeapEntry;
 pub use static_value::StaticValueEntry;

@@ -470,7 +470,6 @@ pub use starlark_derive::StarlarkPagableUnsupported;
 pub use starlark_derive::StarlarkPagableViaPagable;
 pub use starlark_derive::starlark_methods;
 pub use starlark_derive::starlark_module;
-pub use starlark_derive::type_matcher;
 pub use starlark_syntax::Error;
 pub use starlark_syntax::ErrorKind;
 pub use starlark_syntax::Result;

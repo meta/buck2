@@ -27,14 +27,6 @@ use crate::values::Value;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
-/// A marker that nothing asks for: the vtable of a matcher's compiled type registers itself.
-/// `#[type_matcher]` implements it.
-///
-/// # Safety
-///
-/// None to uphold.
-pub unsafe trait TypeMatcherRegistered {}
-
 /// Base trait for type matchers
 pub trait TypeMatcherBase: Allocative + Debug + Clone + Sized + Send + Sync + 'static {}
 

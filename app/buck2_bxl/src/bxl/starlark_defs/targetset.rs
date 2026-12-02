@@ -127,18 +127,6 @@ impl<'fv, Node: NodeLike> StarlarkDeserialize<'fv> for StarlarkTargetSet<Node> {
     }
 }
 
-unsafe impl<N: QueryTarget + 'static> starlark::pagable::VtableRegistered for StarlarkTargetSet<N> {}
-
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_node::nodes::unconfigured::TargetNode>
-);
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_node::nodes::configured::ConfiguredTargetNode>
-);
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_build_api::actions::query::ActionQueryNode>
-);
-
 #[derive(Debug, Display, Clone, Pagable)]
 #[derive(NoSerialize, Allocative)] // TODO maybe this should be
 /// The StarlarkValue implementation for TargetSet to expose it to starlark.

@@ -38,7 +38,6 @@ use serde::Serializer;
 use serde::ser::SerializeMap;
 use starlark::any::ProvidesStaticType;
 use starlark::eval::Evaluator;
-use starlark::type_matcher;
 use starlark::values::Deferred;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
@@ -95,7 +94,6 @@ pub(crate) struct TransitiveSetMatcher {
     pub(crate) type_instance_id: TypeInstanceId,
 }
 
-#[type_matcher]
 impl TypeMatcher for TransitiveSetMatcher {
     fn matches(&self, value: Value) -> bool {
         let Some(tset) = ValueTyped::<TransitiveSet>::new(value) else {

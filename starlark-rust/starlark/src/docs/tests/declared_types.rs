@@ -79,7 +79,7 @@ starlark_recursive_type! {
     /// What a scale takes: something that can be weighed, or a list of these.
     StarlarkLoad<'v>;
     name "Load";
-    is Either<StarlarkWeighable, StarlarkList<'v, StarlarkLoad>>;
+    is Either<StarlarkList<'v, StarlarkLoad>, StarlarkWeighable>;
 }
 
 impl Weighs for StarlarkStr {

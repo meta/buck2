@@ -82,7 +82,7 @@ starlark_recursive_type! {
     /// A shape, or a list of these.
     StarlarkShapes<'v>;
     name "Shapes";
-    is Either<StarlarkShape, StarlarkList<'v, StarlarkShapes>>;
+    is Either<StarlarkList<'v, StarlarkShapes>, StarlarkShape>;
 }
 
 starlark_recursive_type! {
@@ -360,17 +360,17 @@ fn shape_globals(globals: &mut GlobalsBuilder) {
 
     fn count_shapes<'v>(shapes: ValueOf<'v, StarlarkShapes>) -> starlark::Result<i32> {
         fn count<'v>(
-            shapes: Either<&'v dyn ShapeLike<'v>, StarlarkList<'v, StarlarkShapes>>,
+            shapes: Either<StarlarkList<'v, StarlarkShapes>, &'v dyn ShapeLike<'v>>,
         ) -> starlark::Result<i32> {
             match shapes {
-                Either::Left(_) => Ok(1),
-                Either::Right(list) => {
+                Either::Left(list) => {
                     let mut n = 0;
                     for item in list.iter() {
                         n += count(item?.try_get()?)?;
                     }
                     Ok(n)
                 }
+                Either::Right(_) => Ok(1),
             }
         }
         count(shapes.try_get()?)

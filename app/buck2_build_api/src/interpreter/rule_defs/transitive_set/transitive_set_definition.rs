@@ -303,7 +303,7 @@ impl<'v> StarlarkType<'v> for TransitiveSetDefinitionView<'v> {
             });
             let set_type_instance_id =
                 TypeInstanceId::from_identity(Buck2TypeIdDomain::TransitiveSet, &*id);
-            let set_ty = Ty::custom(TyUser::new(
+            let set_ty = Ty::user(TyUser::new(
                 variable_name.to_owned(),
                 TyStarlarkValue::new::<TransitiveSet>(),
                 set_type_instance_id,

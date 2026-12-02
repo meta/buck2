@@ -87,7 +87,7 @@ fn new_target_set_ty<Node: NodeLike>() -> Ty {
     let node_ty = Node::starlark_ty();
     let name = format!("bxl.TargetSet[{node_ty}]");
     let id = TypeInstanceId::from_identity(Buck2TypeIdDomain::BxlTargetSet, &name.as_str());
-    Ty::custom(
+    Ty::user(
         TyUser::new(
             name,
             TyStarlarkValue::new::<StarlarkTargetSet<Node>>(),

@@ -22,7 +22,7 @@ pub(crate) fn ty_provider(
     base: TyStarlarkValue,
     fields: BuckFixedSortedMap<String, Ty>,
 ) -> buck2_error::Result<Ty> {
-    Ok(Ty::custom(TyUser::new(
+    Ok(Ty::user(TyUser::new(
         name.to_owned(),
         base,
         type_instance_id,

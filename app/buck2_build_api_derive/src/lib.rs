@@ -18,8 +18,8 @@ mod provider;
 /// Implements `StarlarkValue` and `ProviderLike` for the provider type and
 /// adds a `ProviderCallable` that's used in starlark as the constructor.
 ///
-/// The struct must have one lifetime parameter, `ValueOf<'v, _>`/`ValueTyped<'v, _>`/`StringValue<'v>`
-/// fields (any of them in an `Option`) and `#[derive(Freeze)]`; its frozen form is the `'static`
+/// The struct must have one lifetime parameter, `ValueOf<'v, _>`/`StringValue<'v>` fields
+/// (either of them in an `Option`) and `#[derive(Freeze)]`; its frozen form is the `'static`
 /// alias.
 ///
 /// # Arguments

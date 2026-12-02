@@ -61,20 +61,16 @@ impl syn::parse::Parse for InternalProviderArgs {
 /// The wrapper a provider field is declared with.
 ///
 /// `ValueOf<'v, T>` holds a value checked to be a `T` when the provider is constructed, for any
-/// `T` that is a parameter binding (a view, a `ValueTyped`, `StarlarkList<'v, T>`, a union), and reads
-/// never re-check. `ValueTyped<'v, T>` is the same for a type that is exactly one `StarlarkValue`
-/// implementation.
+/// type `T`.
 ///
-/// A field that may legitimately be absent is declared `Option<ValueOf<'v, T>>` or
-/// `Option<ValueTyped<'v, T>>`, which is the only spelling that documents itself honestly - the
-/// others describe a field that is always a `T`, so an absent value would have to be smuggled
-/// through as a `None` the starlark type does not mention.
+/// A field that may legitimately be absent is declared `Option<ValueOf<'v, T>>`, which is the
+/// only spelling that documents itself honestly - the other describes a field that is always a
+/// `T`, so an absent value would have to be smuggled through as a `None` the starlark type does
+/// not mention.
 #[derive(Copy, Clone)]
 enum FieldKind {
     Of,
     OptionOf,
-    Typed,
-    OptionTyped,
 }
 
 /// Provider field information.
@@ -99,8 +95,8 @@ impl Field {
     fn field_type_ty(&self) -> syn::Expr {
         let field_type = &self.field_type;
         let ty: syn::Type = match self.kind {
-            FieldKind::Of | FieldKind::Typed => field_type.clone(),
-            FieldKind::OptionOf | FieldKind::OptionTyped => {
+            FieldKind::Of => field_type.clone(),
+            FieldKind::OptionOf => {
                 syn::parse_quote_spanned! { self.name.span() =>
                     starlark::__macro_refs::Either<starlark::values::none::NoneType, #field_type>
                 }
@@ -115,10 +111,10 @@ impl Field {
     fn value(&self, this: &syn::Expr) -> syn::Expr {
         let name = &self.name;
         match self.kind {
-            FieldKind::Of | FieldKind::Typed => syn::parse_quote_spanned! { name.span() =>
+            FieldKind::Of => syn::parse_quote_spanned! { name.span() =>
                 #this.#name.to_value()
             },
-            FieldKind::OptionOf | FieldKind::OptionTyped => {
+            FieldKind::OptionOf => {
                 syn::parse_quote_spanned! { name.span() =>
                     #this.#name.map_or_else(starlark::values::Value::new_none, |v| v.to_value())
                 }
@@ -260,8 +256,8 @@ impl ProviderCodegen {
             ));
         }
 
-        let error = "Field type must be `ValueOf<'v, SomeType>`, `ValueTyped<'v, SomeType>` or \
-             `StringValue<'v>`, any of them in an `Option`";
+        let error = "Field type must be `ValueOf<'v, SomeType>` or `StringValue<'v>`, either of \
+             them in an `Option`";
         let err = || syn::Error::new_spanned(field, error);
 
         let (ident, args) = generic_segment(&field.ty).ok_or_else(err)?;
@@ -277,34 +273,18 @@ impl ProviderCodegen {
             (false, ident, args)
         };
 
-        let of = |optional| {
-            if optional {
-                FieldKind::OptionOf
-            } else {
-                FieldKind::Of
-            }
+        let kind = if optional {
+            FieldKind::OptionOf
+        } else {
+            FieldKind::Of
         };
         // `StringValue<'v>` is `ValueOf<'v, StarlarkStr>` under its usual name.
-        let (kind, field_type): (FieldKind, syn::Type) = if ident == "StringValue" {
+        let field_type: syn::Type = if ident == "StringValue" {
             let [syn::GenericArgument::Lifetime(_)] = Vec::from_iter(&args.args).as_slice() else {
                 return Err(err());
             };
-            (
-                of(optional),
-                syn::parse_quote! { starlark::values::string::StarlarkStr },
-            )
-        } else {
-            let kind = if ident == "ValueOf" {
-                of(optional)
-            } else if ident == "ValueTyped" {
-                if optional {
-                    FieldKind::OptionTyped
-                } else {
-                    FieldKind::Typed
-                }
-            } else {
-                return Err(err());
-            };
+            syn::parse_quote! { starlark::values::string::StarlarkStr }
+        } else if ident == "ValueOf" {
             let [
                 syn::GenericArgument::Lifetime(_),
                 syn::GenericArgument::Type(field_type),
@@ -312,7 +292,9 @@ impl ProviderCodegen {
             else {
                 return Err(err());
             };
-            (kind, field_type.clone())
+            field_type.clone()
+        } else {
+            return Err(err());
         };
 
         let name = field.ident.as_ref().unwrap().to_owned();

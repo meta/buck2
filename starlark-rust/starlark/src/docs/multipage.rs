@@ -128,7 +128,7 @@ impl<'a> PageRender<'a> {
     fn linked_ty(&self) -> Option<&Ty> {
         let ty = self.ty.as_ref()?;
         let linked = match ty.iter_union() {
-            [TyBasic::StarlarkValue(_)] => true,
+            [TyBasic::Nominal(_)] => true,
             [TyBasic::Custom(c)] => c.as_name().is_some_and(|name| name == c.to_string()),
             _ => false,
         };
@@ -147,7 +147,7 @@ impl<'a> PageRender<'a> {
     /// values the values of the `TyUser` are. The type of a buck2 provider is such a `TyUser`.
     fn nominal(&self) -> Option<TyStarlarkValue> {
         match self.ty.as_ref()?.iter_union() {
-            [TyBasic::StarlarkValue(x)] => Some(*x),
+            [TyBasic::Nominal(x)] => Some(*x),
             [TyBasic::Custom(c)] => c.0.as_any().downcast_ref::<TyUser>().map(TyUser::base),
             _ => None,
         }

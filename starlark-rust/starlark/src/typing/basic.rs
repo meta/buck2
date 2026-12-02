@@ -43,8 +43,8 @@ use crate::values::typing::any::TypingAny;
 pub enum TyBasic {
     /// Type that contain anything
     Any,
-    /// Type is handled by `StarlarkValue` trait implementation.
-    StarlarkValue(TyStarlarkValue),
+    /// A nominal type: the values of one Starlark type.
+    Nominal(TyStarlarkValue),
     /// Iter is a type that supports iteration, only used as arguments to primitive functions.
     /// The inner type is applicable for each iteration element.
     Iter(ArcTy),
@@ -70,7 +70,7 @@ impl TyBasic {
     }
 
     pub(crate) const fn starlark_value<'v, T: StarlarkValue<'v>>() -> TyBasic {
-        TyBasic::StarlarkValue(TyStarlarkValue::new::<T>())
+        TyBasic::Nominal(TyStarlarkValue::new::<T>())
     }
 
     pub(crate) const fn string() -> Self {
@@ -78,11 +78,11 @@ impl TyBasic {
     }
 
     pub(crate) const fn int() -> Self {
-        TyBasic::StarlarkValue(TyStarlarkValue::int())
+        TyBasic::Nominal(TyStarlarkValue::int())
     }
 
     pub(crate) const fn float() -> Self {
-        TyBasic::StarlarkValue(TyStarlarkValue::float())
+        TyBasic::Nominal(TyStarlarkValue::float())
     }
 
     /// Create a list type.
@@ -128,7 +128,7 @@ impl TyBasic {
     /// Types like [`Ty::any`] will return `None`.
     pub fn as_name(&self) -> Option<&str> {
         match self {
-            TyBasic::StarlarkValue(t) => Some(t.as_name()),
+            TyBasic::Nominal(t) => Some(t.as_name()),
             TyBasic::List(_) => Some("list"),
             TyBasic::Tuple(_) => Some("tuple"),
             TyBasic::Dict(..) => Some("dict"),
@@ -164,7 +164,7 @@ impl TyBasic {
     ) -> fmt::Result {
         match self {
             TyBasic::Any => write!(f, "{}", TypingAny::TYPE),
-            TyBasic::StarlarkValue(x) => match config.link(self) {
+            TyBasic::Nominal(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),
                 None => Display::fmt(x, f),
             },

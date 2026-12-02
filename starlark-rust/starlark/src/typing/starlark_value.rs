@@ -420,7 +420,7 @@ impl TyStarlarkValue {
     pub(crate) fn slice(self) -> Result<Ty, TypingNoContextError> {
         if self.vtable.vtable.HAS_slice {
             // All known implementations of slice return self type.
-            Ok(Ty::basic(TyBasic::StarlarkValue(self)))
+            Ok(Ty::basic(TyBasic::Nominal(self)))
         } else {
             Err(TypingNoContextError)
         }

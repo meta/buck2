@@ -141,7 +141,7 @@ pub trait TypeMatcherAlloc: Sized {
     fn ty_basic(self, ty: &TyBasic) -> Self::Result {
         match ty {
             TyBasic::Any => self.any(),
-            TyBasic::StarlarkValue(x) => x.matcher(self),
+            TyBasic::Nominal(x) => x.matcher(self),
             TyBasic::List(item) => self.list_of(item),
             TyBasic::Tuple(tuple) => tuple.matcher(self),
             TyBasic::Dict(k, v) => self.dict_of(k, v),
@@ -174,7 +174,7 @@ pub trait TypeMatcherAlloc: Sized {
         match ty {
             TyBasic::Any => self.any(),
             ty if *ty == TyBasic::any_list() => self.alloc(IsAnyOfTwo(IsNone, IsList)),
-            TyBasic::StarlarkValue(ty) => self.none_or_starlark_value(*ty),
+            TyBasic::Nominal(ty) => self.none_or_starlark_value(*ty),
             ty => self.alloc(IsAnyOfTwo(IsNone, TypeMatcherBoxAlloc.ty_basic(ty))),
         }
     }
@@ -210,7 +210,7 @@ pub trait TypeMatcherAlloc: Sized {
     fn list_of_basic(self, item: &TyBasic) -> Self::Result {
         match item {
             TyBasic::Any => self.list(),
-            TyBasic::StarlarkValue(ty) => self.list_of_starlark_value(*ty),
+            TyBasic::Nominal(ty) => self.list_of_starlark_value(*ty),
             ty => self.list_of_matcher(TypeMatcherBoxAlloc.ty_basic(ty)),
         }
     }
@@ -301,7 +301,7 @@ pub trait TypeMatcherAlloc: Sized {
     fn set_of_basic(self, item: &TyBasic) -> Self::Result {
         match item {
             TyBasic::Any => self.set(),
-            TyBasic::StarlarkValue(ty) => self.set_of_starlark_value(*ty),
+            TyBasic::Nominal(ty) => self.set_of_starlark_value(*ty),
             ty => self.set_of_matcher(TypeMatcherBoxAlloc.ty_basic(ty)),
         }
     }

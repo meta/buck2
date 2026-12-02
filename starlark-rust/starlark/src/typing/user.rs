@@ -272,7 +272,7 @@ impl TyCustomImpl for TyUser {
         other: &TyBasic,
         _ctx: TypingOracleCtx,
     ) -> Result<bool, InternalError> {
-        if let TyBasic::StarlarkValue(other) = other {
+        if let TyBasic::Nominal(other) = other {
             if self.base == *other {
                 return Ok(true);
             }

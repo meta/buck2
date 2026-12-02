@@ -159,7 +159,7 @@ impl TyCustomImpl for TyPredicate {
         _ctx: TypingOracleCtx,
     ) -> Result<bool, InternalError> {
         Ok(match other {
-            TyBasic::StarlarkValue(other) => self.has_member(*other),
+            TyBasic::Nominal(other) => self.has_member(*other),
             TyBasic::Custom(other) => match other.0.as_any().downcast_ref::<TyUser>() {
                 // A `TyUser` that names this type as a supertype says so itself. One that is
                 // made of a member's values is a member.

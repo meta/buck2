@@ -145,7 +145,7 @@ impl Ty {
     /// This type is `TyStarlarkValue`.
     pub(crate) fn is_starlark_value(&self) -> Option<TyStarlarkValue> {
         match self.iter_union() {
-            [TyBasic::StarlarkValue(x)] => Some(*x),
+            [TyBasic::Nominal(x)] => Some(*x),
             _ => None,
         }
     }

@@ -15,6 +15,8 @@ use std::ptr;
 
 pub use allocative;
 
+use crate::Transparent;
+
 /// Round `x` up to a multiple of `align`, a power of two. Must not overflow, which holds for
 /// anything read back out of an emplaced value (offsets are `u32`).
 //
@@ -122,3 +124,64 @@ pub trait StaticField {}
 
 #[diagnostic::do_not_recommend]
 impl<T> StaticField for T {}
+
+/// A type that is `str` underneath: `str`, or [`Transparent`] over one that is.
+///
+/// `str_newtype!` checks at compile time that its newtype is one, which is what lets it cast
+/// between a pointer to the newtype and a pointer to a `str`. Not for use outside that macro.
+///
+/// # Safety
+///
+/// A pointer to a value of the type is a pointer to a `str`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not known to be a newtype over `str`",
+    label = "derive `embed::Transparent` on it, as a `#[repr(transparent)]` newtype over `str`"
+)]
+pub unsafe trait StrNewtype {}
+
+// SAFETY: it is one.
+unsafe impl StrNewtype for str {}
+
+// SAFETY: `repr(transparent)` over a type a pointer to which is a pointer to a `str`.
+unsafe impl<T: ?Sized + Transparent> StrNewtype for T where T::Inner: StrNewtype {}
+
+/// Compiles only for a [`StrNewtype`]. `str_newtype!` calls it on its newtype.
+pub const fn assert_str_newtype<T: ?Sized + StrNewtype>() {}
+
+/// An owned string this crate reads without running its owner's code: a `String`, or
+/// [`Transparent`] over one that is.
+///
+/// `str_newtype!` reads its newtype's owned counterpart through this, so that the string it
+/// sizes an allocation for is the string it then copies in. Not for use outside that macro.
+///
+/// # Safety
+///
+/// `as_str` returns the same string every time it is called on one value.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not known to be a newtype over `String`",
+    label = "derive `embed::Transparent` on it, as a `#[repr(transparent)]` newtype over `String`"
+)]
+pub unsafe trait StrBuf {
+    fn as_str(&self) -> &str;
+}
+
+// SAFETY: the string it holds.
+unsafe impl StrBuf for String {
+    #[inline]
+    fn as_str(&self) -> &str {
+        self
+    }
+}
+
+// SAFETY: the string of the one value it wraps.
+unsafe impl<T: Transparent> StrBuf for T
+where
+    T::Inner: StrBuf + Sized,
+{
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: `T` is `repr(transparent)` over `T::Inner`.
+        let inner = unsafe { &*ptr::from_ref(self).cast::<T::Inner>() };
+        inner.as_str()
+    }
+}

@@ -904,3 +904,60 @@ fn dyn_slice_search() {
     let empty: Box<DynSlice<str>> = alloc_box(Vec::<&str>::new());
     assert_eq!(empty.binary_search("x"), Err(0));
 }
+
+mod newtype {
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, crate::Transparent)]
+    #[repr(transparent)]
+    pub struct Name(str);
+
+    impl Name {
+        pub fn new(s: &str) -> &Name {
+            // SAFETY: `repr(transparent)`.
+            unsafe { &*(s as *const str as *const Name) }
+        }
+    }
+
+    impl AsRef<str> for Name {
+        fn as_ref(&self) -> &str {
+            &self.0
+        }
+    }
+
+    #[derive(crate::Transparent)]
+    #[repr(transparent)]
+    pub struct NameBuf(pub String);
+
+    crate::str_newtype!(Name, NameBuf);
+}
+
+#[test]
+fn str_newtype() {
+    use newtype::Name;
+    use newtype::NameBuf;
+
+    #[embed(derive(Debug, PartialEq))]
+    struct Tagged {
+        names: DynSlice<Name>,
+        #[embed]
+        primary: Name,
+    }
+    let t: Box<Tagged> = TaggedBuilder {
+        names: vec![Name::new("b"), Name::new("a")],
+        primary: NameBuf("main".to_owned()),
+    }
+    .into();
+    assert_eq!(t.primary(), Name::new("main"));
+    assert_eq!(t.names().len(), 2);
+    assert_eq!(&t.names()[1], Name::new("a"));
+    let owned: Box<DynSlice<Name>> = alloc_box(vec![NameBuf("x".to_owned())]);
+    assert_eq!(owned[0].as_ref(), "x");
+    let thin: ThinArc<Name> = ThinArc::new(Name::new("thin"));
+    assert_eq!(thin.as_ref(), "thin");
+    let boxed: Box<Name> = alloc_box(NameBuf("boxed".to_owned()));
+    let copied: Box<Name> = alloc_box(boxed);
+    assert_eq!(copied.as_ref(), Name::new("boxed"));
+    let unicode: Box<Name> = alloc_box(Name::new("é🦀"));
+    assert_eq!(unicode.as_ref(), Name::new("é🦀"));
+    let empty: Box<Name> = alloc_box(Name::new(""));
+    assert_eq!(empty.as_ref(), Name::new(""));
+}

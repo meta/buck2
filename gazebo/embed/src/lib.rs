@@ -101,12 +101,14 @@ mod alloc;
 mod dyn_slice;
 mod map;
 mod slice;
+mod str_newtype;
 mod thin_arc;
 mod traits;
 
 #[doc(hidden)]
 pub mod __private;
 
+pub use embed_derive::Transparent;
 pub use embed_derive::embed;
 
 pub use crate::alloc::alloc_arc;
@@ -125,6 +127,7 @@ pub use crate::traits::AlignOf;
 pub use crate::traits::Embed;
 pub use crate::traits::Emplace;
 pub use crate::traits::SelfDescribing;
+pub use crate::traits::Transparent;
 
 #[cfg(test)]
 mod tests;

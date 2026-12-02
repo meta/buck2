@@ -154,3 +154,17 @@ unsafe impl<T> SelfDescribing for T {
         mem::size_of::<T>()
     }
 }
+
+/// A type that is `#[repr(transparent)]` over [`Inner`](Self::Inner): a pointer to one is a
+/// pointer to the other.
+///
+/// Derive it: `#[derive(Transparent)]` checks the `repr`. The trait has no methods, so
+/// implementing it gives nobody a way to make a value or to take one apart.
+///
+/// # Safety
+///
+/// The type is `#[repr(transparent)]` over `Inner`.
+pub unsafe trait Transparent {
+    /// The type this one wraps.
+    type Inner: ?Sized;
+}

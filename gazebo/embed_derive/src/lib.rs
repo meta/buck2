@@ -11,6 +11,7 @@
 //! The `#[embed]` attribute macro. Documented in the `embed` crate, which re-exports it.
 
 mod expand;
+mod transparent;
 
 use proc_macro::TokenStream;
 
@@ -18,6 +19,15 @@ use proc_macro::TokenStream;
 #[proc_macro_attribute]
 pub fn embed(attr: TokenStream, item: TokenStream) -> TokenStream {
     expand::expand(attr.into(), item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Implements `embed::Transparent` for a `#[repr(transparent)]` struct of one field.
+#[proc_macro_derive(Transparent)]
+pub fn derive_transparent(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    transparent::derive(input)
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

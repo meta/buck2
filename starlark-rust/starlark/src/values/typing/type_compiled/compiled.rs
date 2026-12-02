@@ -82,10 +82,6 @@ enum TypingError {
     Dict,
     #[error("`[X]` cannot be used as type, perhaps you meant `list[X]`")]
     List,
-    /// The given type annotation does not exist, but the user might have forgotten quotes around
-    /// it
-    #[error(r#"Found `{0}` instead of a valid type annotation. Perhaps you meant `"{1}"`?"#)]
-    PerhapsYouMeant(String, String),
     #[error("Value of type `{1}` does not match type `{2}`: {0}")]
     ValueDoesNotMatchType(String, &'static str, String),
     #[error("String literals are not allowed in type expressions: `{0}`")]
@@ -507,45 +503,39 @@ impl<'v> TypeCompiled<'v> {
             // but this branch avoids copying the type.
             Ok(TypeCompiled(ty))
         } else {
-            let ty = Self::ty_from_value(ty, &|ty| invalid_type_annotation(ty, heap))?;
-            Ok(TypeCompiled::from_ty(&ty, heap))
+            Ok(TypeCompiled::from_ty(&Self::ty_from_value(ty)?, heap))
         }
     }
 
-    /// The type a type annotation value denotes; `invalid` describes a value that is not one.
-    fn ty_from_value<'x>(
-        ty: Value<'x>,
-        invalid: &dyn Fn(Value<'x>) -> TypingError,
-    ) -> anyhow::Result<Ty> {
+    /// The type a type annotation value denotes.
+    fn ty_from_value(ty: Value<'_>) -> anyhow::Result<Ty> {
         if let Some(s) = StringValue::new(ty) {
             Err(TypingError::StringLiteralNotAllowed(s.to_string()).into())
         } else if ty.is_none() {
             Ok(Ty::none())
         } else if let Some(t) = Tuple::from_value(ty) {
-            let elems = t.content().try_map(|t| Self::ty_from_value(*t, invalid))?;
+            let elems = t.content().try_map(|t| Self::ty_from_value(*t))?;
             Ok(Ty::tuple(elems))
         } else if let Some(t) = StarlarkList::from_value(ty) {
             match t.content() {
                 [] | [_] => Err(TypingError::List.into()),
                 // A union type, can match any
-                ts @ [_, _, ..] => Ok(Ty::unions(
-                    ts.try_map(|t| Self::ty_from_value(*t, invalid))?,
-                )),
+                ts @ [_, _, ..] => Ok(Ty::unions(ts.try_map(|t| Self::ty_from_value(*t))?)),
             }
         } else if let Some(t) = ty.get_ref().as_type_compiled_dyn() {
             Ok(t.as_ty_dyn().clone())
         } else {
             match ty.get_ref().eval_type() {
                 Some(ty) => Ok(ty),
-                _ => Err(invalid(ty).into()),
+                _ => Err(invalid_type_annotation(ty).into()),
             }
         }
     }
 
     /// Evaluate a type annotation which is a constant of the frozen heap the compiler allocates
-    /// on, into that heap. The error is not shown to the user, so it carries no hint.
+    /// on, into that heap.
     pub(crate) fn new_frozen(ty: Value<'v>, frozen_heap: FrozenHeap<'v>) -> anyhow::Result<Self> {
-        let ty = Self::ty_from_value(ty, &|ty| TypingError::InvalidTypeAnnotation(ty.to_str()))?;
+        let ty = Self::ty_from_value(ty)?;
         // TODO(nga): trip to a heap is not free.
         Heap::temp(|heap| Ok(TypeCompiled::from_ty(&ty, heap).to_frozen(frozen_heap)))
     }
@@ -558,18 +548,10 @@ impl<'v> TypeCompiled<'v> {
     }
 }
 
-fn invalid_type_annotation<'v>(ty: Value<'v>, heap: Heap<'v>) -> TypingError {
+/// What to say of a value that is not a type.
+fn invalid_type_annotation(ty: Value<'_>) -> TypingError {
     if DictRef::from_value(ty).is_some() {
         TypingError::Dict
-    } else if StarlarkList::from_value(ty).is_some() {
-        TypingError::List
-    } else if let Some(name) = ty
-        .get_attr("type", heap)
-        .ok()
-        .flatten()
-        .and_then(|v| v.unpack_str())
-    {
-        TypingError::PerhapsYouMeant(ty.to_str(), name.into())
     } else {
         TypingError::InvalidTypeAnnotation(ty.to_str())
     }

@@ -210,6 +210,21 @@ fn test_eval_type_eval_type() {
     assert::is_true("isinstance(1, eval_type(eval_type(int)))");
 }
 
+/// A value that is not a type is said to be none, without a hint to write the type as a
+/// string: a string is not a type either.
+#[test]
+fn test_a_value_that_is_not_a_type() {
+    assert::fail(
+        "eval_type(len)",
+        "Type `len` is not a valid type annotation",
+    );
+    // A record type that was never named has a `type` attribute, the string `"record"`.
+    assert::fail(
+        "eval_type([record(a = int)][0])",
+        "Type `record(a=field(int))` is not a valid type annotation",
+    );
+}
+
 #[test]
 fn test_type_compiled_can_be_used_in_function_signature() {
     assert::pass(

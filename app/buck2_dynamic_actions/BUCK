@@ -25,6 +25,7 @@ rust_library(
         "//buck2/dice/dice:dice",
         "//buck2/dice/dice_futures:dice_futures",
         "//buck2/gazebo/dupe:dupe",
+        "//buck2/gazebo/embed:embed",
         "//buck2/pagable:pagable",
         "//buck2/shed/mini_vec:mini_vec",
         "//buck2/starlark-rust/starlark:starlark",

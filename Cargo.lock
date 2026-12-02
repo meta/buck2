@@ -2143,6 +2143,7 @@ dependencies = [
  "dice",
  "dice_futures",
  "dupe",
+ "embed",
  "futures 0.3.34",
  "mini_vec",
  "pagable",

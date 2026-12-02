@@ -195,7 +195,7 @@ impl<'fv> FrozenDynamicLambdaParamsStorage<'fv> for FrozenDynamicLambdaParamsSto
         self.lambda_params
             .values()
             .flat_map(|v| {
-                v.outputs
+                v.outputs()
                     .iter()
                     .map(|a| a.as_ref().as_build_artifact().dupe())
             })

@@ -25,6 +25,7 @@ derive_more.workspace = true
 dice.workspace = true
 dice_futures.workspace = true
 dupe.workspace = true
+embed.workspace = true
 futures.workspace = true
 mini_vec.workspace = true
 pagable.workspace = true

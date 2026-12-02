@@ -22,7 +22,8 @@ use buck2_dynamic_actions::dynamic_actions::StarlarkDynamicActionsData;
 use buck2_dynamic_actions::dynamic_value::StarlarkDynamicValue;
 use buck2_dynamic_actions::output_binder::DynamicActionsOutputArtifactBinder;
 use buck2_dynamic_actions::params::DynamicLambdaParams;
-use buck2_dynamic_actions::params::DynamicLambdaStaticFields;
+use buck2_dynamic_actions::params::DynamicLambdaParamsDataBuilder;
+use buck2_dynamic_actions::params::DynamicLambdaStaticFieldsBuilder;
 use buck2_dynamic_actions::storage::DynamicLambdaParamsStorageImpl;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
@@ -146,7 +147,7 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         let artifact_values = dynamic
             .try_items::<StarlarkArtifactView>()
             .map(|x| x?.non_promise_artifact())
-            .collect::<buck2_error::Result<_>>()?;
+            .collect::<buck2_error::Result<Vec<_>>>()?;
 
         let attributes = this.attributes;
         let plugins = this.plugins;
@@ -162,19 +163,20 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         let outputs = output_artifacts_to_lambda_build_artifacts(&key, outputs)?;
 
         // Registration
-        let lambda_params = DynamicLambdaParams {
+        let lambda_params = DynamicLambdaParamsDataBuilder {
             attributes,
             plugins,
             lambda: f.erase(),
             attr_values: None,
             outputs,
-            static_fields: DynamicLambdaStaticFields {
+            static_fields: DynamicLambdaStaticFieldsBuilder {
                 artifact_values,
                 dynamic_values: MiniBoxSlice::new(),
                 execution_platform,
             },
-        };
-        lambda_params_storage.set_dynamic_actions(key, lambda_params)?;
+        }
+        .into_box();
+        lambda_params_storage.set_dynamic_actions(key, DynamicLambdaParams::new(lambda_params))?;
         Ok(NoneType)
     }
 
@@ -275,20 +277,22 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         let dynamic_values = attr_values.dynamic_values();
 
         // Registration
-        let lambda_params = DynamicLambdaParams {
+        let lambda_params = DynamicLambdaParamsDataBuilder {
             attributes: None,
             plugins: None,
             lambda: callable.implementation.erase(),
             attr_values: Some((attr_values, callable)),
             outputs,
-            static_fields: DynamicLambdaStaticFields {
+            static_fields: DynamicLambdaStaticFieldsBuilder {
                 artifact_values,
                 dynamic_values,
                 execution_platform,
             },
-        };
+        }
+        .into_box();
 
-        lambda_params_storage.set_dynamic_actions(key.dupe(), lambda_params)?;
+        lambda_params_storage
+            .set_dynamic_actions(key.dupe(), DynamicLambdaParams::new(lambda_params))?;
 
         Ok(ValueOf::alloc(
             heap,

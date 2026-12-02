@@ -21,7 +21,6 @@ use buck2_core::configuration::compatibility::ResultMaybeCompatible;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
 use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern_type::TargetPatternExtra;
-use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_error::BuckErrorContext;
 use buck2_hash::BuckMutInsertionSet;
@@ -257,12 +256,6 @@ impl<'v> TargetListExpr<'v, ConfiguredTargetNode> {
             ),
             _ => None,
         })
-    }
-
-    pub(crate) fn as_provider_labels(&self) -> Vec<ConfiguredProvidersLabel> {
-        self.iter()
-            .map(|e| ConfiguredProvidersLabel::default_for(e.node_ref().dupe()))
-            .collect()
     }
 
     pub(crate) async fn unpack_opt(

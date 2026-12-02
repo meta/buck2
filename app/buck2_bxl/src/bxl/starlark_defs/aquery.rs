@@ -17,7 +17,6 @@ use buck2_build_api::query::oneshot::QUERY_FRONTEND;
 use buck2_core::configuration::compatibility::IncompatiblePlatformReason;
 use buck2_core::global_cfg_options::GlobalCfgOptions;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
-use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_query::query::syntax::simple::functions::helpers::CapturedExpr;
 use derivative::Derivative;
@@ -46,8 +45,6 @@ use crate::bxl::starlark_defs::nodes::action::StarlarkActionQueryNode;
 use crate::bxl::starlark_defs::providers_expr::AnyProvidersExprArg;
 use crate::bxl::starlark_defs::providers_expr::ProvidersExpr;
 use crate::bxl::starlark_defs::query_util::parse_query_evaluation_result;
-use crate::bxl::starlark_defs::target_list_expr::ConfiguredTargetListExprArg;
-use crate::bxl::starlark_defs::target_list_expr::TargetListExpr;
 use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
 use crate::bxl::starlark_defs::uquery::UnpackUnconfiguredQueryArgs;
 use crate::bxl::value_as_starlark_target_label::ValueAsStarlarkTargetLabel;
@@ -292,7 +289,6 @@ enum UnpackActionNodes<'v> {
     ActionQueryNodes(ValueOf<'v, StarlarkList<'v, StarlarkActionQueryNode>>),
     ActionQueryNodesSet(ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>),
     ConfiguredProviders(AnyProvidersExprArg<'v>),
-    ConfiguredTargets(ConfiguredTargetListExprArg<'v>),
     StarlarkActions(ValueOf<'v, StarlarkList<'v, StarlarkAction>>),
 }
 
@@ -334,17 +330,6 @@ async fn unpack_action_nodes<'v>(
             .labels()
             .cloned()
             .collect()
-        }
-        UnpackActionNodes::ConfiguredTargets(arg) => {
-            TargetListExpr::<ConfiguredTargetNode>::unpack_opt(
-                arg,
-                &this.global_cfg_options_override,
-                &this.ctx,
-                dice,
-                false,
-            )
-            .await?
-            .as_provider_labels()
         }
     };
 

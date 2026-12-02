@@ -321,7 +321,7 @@ where
     }
 }
 
-crate::register_avalue_simple_frozen!(Tagged<ByNumber>);
+crate::register_ty_starlark_value!(Tagged<ByNumber>);
 
 #[test]
 fn test_generic_impl() {
@@ -814,7 +814,7 @@ where
     }
 }
 
-crate::register_avalue_simple_frozen!(Scaled<ByNumber>);
+crate::register_ty_starlark_value!(Scaled<ByNumber>);
 
 #[starlark_value(type = "length")]
 impl<'v> StarlarkType<'v> for LengthView<'v> {

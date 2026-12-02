@@ -25,10 +25,8 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use starlark_derive::type_matcher;
 use starlark_syntax::codemap::Span;
 
-use crate as starlark;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
@@ -56,7 +54,6 @@ struct IsPredicate {
     predicate: Predicate,
 }
 
-#[type_matcher]
 impl TypeMatcher for IsPredicate {
     fn matches(&self, value: Value) -> bool {
         self.predicate.matches(value)

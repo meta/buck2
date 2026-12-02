@@ -96,5 +96,5 @@ pub(crate) struct CallExit<D: MaybeDrop + 'static> {
 #[starlark_value(type = "call_exit")]
 impl<'v, D: MaybeDrop> StarlarkValue<'v> for CallExit<D> where Self: HasTyVTable {}
 
-crate::register_avalue_simple_frozen!(CallExit<NeedsDrop>);
-crate::register_avalue_simple_frozen!(CallExit<NoDrop>);
+crate::register_ty_starlark_value!(CallExit<NeedsDrop>);
+crate::register_ty_starlark_value!(CallExit<NoDrop>);

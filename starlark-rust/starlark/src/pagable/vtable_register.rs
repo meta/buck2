@@ -27,11 +27,3 @@ pub unsafe trait VtableRegistered {}
 macro_rules! register_simple_vtable_entry {
     ($type:ty) => {};
 }
-
-/// [`register_ty_starlark_value!`](crate::register_ty_starlark_value) under another name.
-#[macro_export]
-macro_rules! register_avalue_simple_frozen {
-    ($type:ty) => {
-        $crate::register_ty_starlark_value!($type);
-    };
-}

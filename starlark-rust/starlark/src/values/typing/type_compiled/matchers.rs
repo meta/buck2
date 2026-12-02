@@ -24,9 +24,7 @@ use allocative::Allocative;
 use dupe::Dupe;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use starlark_derive::type_matcher;
 
-use crate as starlark;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::Value;
 use crate::values::dict::value::FrozenDict;
@@ -41,13 +39,11 @@ use crate::values::types::int::int_or_big::StarlarkIntRef;
 use crate::values::typing::type_compiled::matcher::TypeMatcher;
 use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
 use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
-use crate::values::typing::type_compiled::matcher::TypeMatcherRegistered;
 
 #[derive(Clone, Copy, Dupe, Allocative, Debug, Pagable)]
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsAny;
 
-#[type_matcher]
 impl TypeMatcher for IsAny {
     fn matches(&self, _value: Value) -> bool {
         true
@@ -66,7 +62,6 @@ impl TypeMatcher for IsAny {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsNever;
 
-#[type_matcher]
 impl TypeMatcher for IsNever {
     fn matches(&self, _value: Value) -> bool {
         false
@@ -81,7 +76,6 @@ impl TypeMatcher for IsNever {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsStr;
 
-#[type_matcher]
 impl TypeMatcher for IsStr {
     fn matches(&self, value: Value) -> bool {
         value.unpack_str().is_some()
@@ -96,7 +90,6 @@ impl TypeMatcher for IsStr {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsList;
 
-#[type_matcher]
 impl TypeMatcher for IsList {
     fn matches(&self, value: Value) -> bool {
         value.starlark_type_id() == StarlarkTypeId::of::<FrozenList>()
@@ -111,8 +104,6 @@ impl TypeMatcher for IsList {
 #[derive(Clone, Allocative, Debug, Pagable)]
 pub(crate) struct IsListOf<I: TypeMatcher>(pub(crate) I);
 
-unsafe impl<I: TypeMatcher> TypeMatcherRegistered for IsListOf<I> {}
-
 impl<I: TypeMatcher> TypeMatcher for IsListOf<I> {
     fn matches(&self, value: Value) -> bool {
         match StarlarkList::from_value(value) {
@@ -125,8 +116,6 @@ impl<I: TypeMatcher> TypeMatcher for IsListOf<I> {
 #[pagable_typetag(TypeMatcherDyn)]
 #[derive(Clone, Allocative, Debug, Pagable)]
 pub(crate) struct IsTupleOf<A: TypeMatcher>(pub(crate) A);
-
-unsafe impl<A: TypeMatcher> TypeMatcherRegistered for IsTupleOf<A> {}
 
 impl<A: TypeMatcher> TypeMatcher for IsTupleOf<A> {
     fn matches(&self, value: Value) -> bool {
@@ -145,7 +134,6 @@ impl<A: TypeMatcher> TypeMatcher for IsTupleOf<A> {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsTupleElems(pub(crate) Vec<TypeMatcherBox>);
 
-#[type_matcher]
 impl TypeMatcher for IsTupleElems {
     fn matches(&self, value: Value) -> bool {
         match Tuple::from_value(value) {
@@ -165,7 +153,6 @@ impl TypeMatcher for IsTupleElems {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsTupleElems0;
 
-#[type_matcher]
 impl TypeMatcher for IsTupleElems0 {
     fn matches(&self, value: Value) -> bool {
         match Tuple::from_value(value).map(|t| t.content()) {
@@ -182,8 +169,6 @@ impl TypeMatcher for IsTupleElems0 {
 #[pagable_typetag(TypeMatcherDyn)]
 #[derive(Clone, Allocative, Debug, Pagable)]
 pub(crate) struct IsTupleElems1<A: TypeMatcher>(pub(crate) A);
-
-unsafe impl<A: TypeMatcher> TypeMatcherRegistered for IsTupleElems1<A> {}
 
 impl<A: TypeMatcher> TypeMatcher for IsTupleElems1<A> {
     fn matches(&self, value: Value) -> bool {
@@ -202,8 +187,6 @@ impl<A: TypeMatcher> TypeMatcher for IsTupleElems1<A> {
 #[derive(Clone, Allocative, Debug, Pagable)]
 pub(crate) struct IsTupleElems2<A: TypeMatcher, B: TypeMatcher>(pub(crate) A, pub(crate) B);
 
-unsafe impl<A: TypeMatcher, B: TypeMatcher> TypeMatcherRegistered for IsTupleElems2<A, B> {}
-
 impl<A: TypeMatcher, B: TypeMatcher> TypeMatcher for IsTupleElems2<A, B> {
     fn matches(&self, value: Value) -> bool {
         match Tuple::from_value(value).map(|t| t.content()) {
@@ -221,7 +204,6 @@ impl<A: TypeMatcher, B: TypeMatcher> TypeMatcher for IsTupleElems2<A, B> {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsDict;
 
-#[type_matcher]
 impl TypeMatcher for IsDict {
     fn matches(&self, value: Value) -> bool {
         value.starlark_type_id() == StarlarkTypeId::of::<FrozenDict>()
@@ -287,8 +269,6 @@ impl<K: TypeMatcher, V: TypeMatcher> IsDictOf<K, V> {
     }
 }
 
-unsafe impl<K: TypeMatcher, V: TypeMatcher> TypeMatcherRegistered for IsDictOf<K, V> {}
-
 impl<K: TypeMatcher, V: TypeMatcher> TypeMatcher for IsDictOf<K, V> {
     fn matches<'v>(&self, value: Value<'v>) -> bool {
         dict_entries_all_match(
@@ -303,7 +283,6 @@ impl<K: TypeMatcher, V: TypeMatcher> TypeMatcher for IsDictOf<K, V> {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsSet;
 
-#[type_matcher]
 impl TypeMatcher for IsSet {
     fn matches(&self, value: Value) -> bool {
         value.starlark_type_id() == StarlarkTypeId::of::<FrozenSet>()
@@ -318,8 +297,6 @@ impl TypeMatcher for IsSet {
 #[derive(Clone, Allocative, Debug, Pagable)]
 pub(crate) struct IsSetOf<I: TypeMatcher>(pub(crate) I);
 
-unsafe impl<I: TypeMatcher> TypeMatcherRegistered for IsSetOf<I> {}
-
 impl<I: TypeMatcher> TypeMatcher for IsSetOf<I> {
     fn matches(&self, value: Value) -> bool {
         match StarlarkSet::from_value(value) {
@@ -332,8 +309,6 @@ impl<I: TypeMatcher> TypeMatcher for IsSetOf<I> {
 #[pagable_typetag(TypeMatcherDyn)]
 #[derive(Clone, Allocative, Debug, Pagable)]
 pub(crate) struct IsAnyOfTwo<A: TypeMatcher, B: TypeMatcher>(pub(crate) A, pub(crate) B);
-
-unsafe impl<A: TypeMatcher, B: TypeMatcher> TypeMatcherRegistered for IsAnyOfTwo<A, B> {}
 
 impl<A: TypeMatcher, B: TypeMatcher> TypeMatcher for IsAnyOfTwo<A, B> {
     fn matches(&self, value: Value) -> bool {
@@ -349,7 +324,6 @@ impl<A: TypeMatcher, B: TypeMatcher> TypeMatcher for IsAnyOfTwo<A, B> {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsAnyOf(pub(crate) Vec<TypeMatcherBox>);
 
-#[type_matcher]
 impl TypeMatcher for IsAnyOf {
     fn matches(&self, value: Value) -> bool {
         self.0.iter().any(|t| t.matches(value))
@@ -364,7 +338,6 @@ impl TypeMatcher for IsAnyOf {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsCallable;
 
-#[type_matcher]
 impl TypeMatcher for IsCallable {
     fn matches(&self, value: Value) -> bool {
         value.vtable().starlark_value.ty.HAS_invoke
@@ -379,7 +352,6 @@ impl TypeMatcher for IsCallable {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsType;
 
-#[type_matcher]
 impl TypeMatcher for IsType {
     fn matches(&self, value: Value) -> bool {
         TyStarlarkValue::is_type_from_vtable(&value.vtable().starlark_value.ty)
@@ -394,7 +366,6 @@ impl TypeMatcher for IsType {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsIterable;
 
-#[type_matcher]
 impl TypeMatcher for IsIterable {
     fn matches(&self, value: Value) -> bool {
         TyStarlarkValue::is_iterable(&value.vtable().starlark_value.ty)
@@ -409,7 +380,6 @@ impl TypeMatcher for IsIterable {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsInt;
 
-#[type_matcher]
 impl TypeMatcher for IsInt {
     fn matches(&self, value: Value) -> bool {
         StarlarkIntRef::unpack(value).is_some()
@@ -424,7 +394,6 @@ impl TypeMatcher for IsInt {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsBool;
 
-#[type_matcher]
 impl TypeMatcher for IsBool {
     fn matches(&self, value: Value) -> bool {
         value.unpack_bool().is_some()
@@ -439,7 +408,6 @@ impl TypeMatcher for IsBool {
 #[pagable_typetag(TypeMatcherDyn)]
 pub(crate) struct IsNone;
 
-#[type_matcher]
 impl TypeMatcher for IsNone {
     fn matches(&self, value: Value) -> bool {
         value.is_none()
@@ -466,7 +434,6 @@ impl StarlarkTypeIdMatcher {
     }
 }
 
-#[type_matcher]
 impl TypeMatcher for StarlarkTypeIdMatcher {
     fn matches(&self, value: Value) -> bool {
         value.starlark_type_id() == self.ty.starlark_type_id()

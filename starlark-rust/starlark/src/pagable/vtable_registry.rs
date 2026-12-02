@@ -532,8 +532,8 @@ mod tests {
 
     #[test]
     fn test_type_compiled_non_generic_matcher_is_registered() {
-        // IsAnyOf is a non-generic TypeMatcher, so TypeCompiledImplAsStarlarkValue<IsAnyOf>
-        // should be registered by the #[type_matcher] macro.
+        // The type compiler allocates `IsAnyOf`, which registers the vtable of its compiled
+        // type.
         use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
         use crate::values::typing::type_compiled::matchers::IsAnyOf;
         let type_id = DeserTypeId::of::<TypeCompiledImplAsStarlarkValue<IsAnyOf>>();

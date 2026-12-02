@@ -25,9 +25,7 @@ use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use starlark_derive::type_matcher;
 
-use crate as starlark;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TypingBinOp;
@@ -47,7 +45,6 @@ use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
 #[pagable_typetag(TypeMatcherDyn)]
 struct StructMatcher;
 
-#[type_matcher]
 impl TypeMatcher for StructMatcher {
     fn matches(&self, value: Value) -> bool {
         Struct::is_instance(value)

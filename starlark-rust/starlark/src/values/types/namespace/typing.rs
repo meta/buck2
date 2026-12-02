@@ -24,9 +24,7 @@ use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use starlark_derive::type_matcher;
 
-use crate as starlark;
 use crate::codemap::Span;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
@@ -50,7 +48,6 @@ use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
 #[pagable_typetag(TypeMatcherDyn)]
 struct NamespaceMatcher;
 
-#[type_matcher]
 impl TypeMatcher for NamespaceMatcher {
     fn matches(&self, value: Value) -> bool {
         value.starlark_type_id() == StarlarkTypeId::of::<Namespace<'static>>()

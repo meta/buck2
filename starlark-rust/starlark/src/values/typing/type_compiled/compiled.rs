@@ -29,7 +29,6 @@ use pagable::Pagable;
 use pagable::pagable_typetag;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::starlark_value;
-use starlark_derive::type_matcher;
 use starlark_map::StarlarkHasher;
 use starlark_syntax::slice_vec_ext::SliceExt;
 use starlark_syntax::slice_vec_ext::VecExt;
@@ -186,7 +185,6 @@ where
 #[pagable_typetag(TypeMatcherDyn)]
 pub struct DummyTypeMatcher;
 
-#[type_matcher]
 impl TypeMatcher for DummyTypeMatcher {
     fn matches(&self, _value: Value) -> bool {
         unreachable!()

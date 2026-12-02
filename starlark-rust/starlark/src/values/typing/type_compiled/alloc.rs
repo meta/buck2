@@ -48,21 +48,7 @@ pub trait TypeMatcherAlloc: Sized {
     /// Allocation result.
     type Result;
 
-    // When the `pagable` feature is enabled, we explicitly require `TypeMatcherRegistered`,
-    // although it is reuqired by TypeMatcher.
-    // It can produce better error messages. Generic matchers that not impls TypeMatcherRegistered
-    // will have concrete type in the error messages.
     /// Allocate a type matcher.
-    #[cfg(feature = "pagable")]
-    fn alloc<
-        T: TypeMatcher + crate::values::typing::type_compiled::matcher::TypeMatcherRegistered,
-    >(
-        self,
-        matcher: T,
-    ) -> Self::Result;
-
-    /// Allocate a type matcher.
-    #[cfg(not(feature = "pagable"))]
     fn alloc<T: TypeMatcher>(self, matcher: T) -> Self::Result;
 
     /// Allocate a matcher for a custom type.

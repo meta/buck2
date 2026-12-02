@@ -27,7 +27,6 @@ use starlark::values::ValueTyped;
 use starlark::values::dict::StarlarkDict;
 use starlark::values::float::StarlarkFloat;
 use starlark::values::int::IntView;
-use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
@@ -76,7 +75,7 @@ pub struct LocalResourceInfo<'v> {
     /// to keys in setup command JSON output.
     resource_env_vars: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
     /// Timeout in seconds for `setup` command.
-    setup_timeout_seconds: Option<ValueOf<'v, Either<IntView<'v>, StarlarkFloat>>>,
+    setup_timeout_seconds: ValueOf<'v, Either<NoneType, Either<IntView<'v>, StarlarkFloat>>>,
 }
 
 fn validate_local_resource_info<'v>(info: &LocalResourceInfo<'v>) -> buck2_error::Result<()> {
@@ -107,8 +106,9 @@ fn local_resource_info_creator(globals: &mut GlobalsBuilder) {
             'v,
             StarlarkDict<'v, StarlarkStr, StarlarkStr>,
         >,
-        #[starlark(require = named, default = NoneType)] setup_timeout_seconds: NoneOr<
-            ValueOf<'v, Either<IntView<'v>, StarlarkFloat>>,
+        #[starlark(require = named, default = NoneType)] setup_timeout_seconds: ValueOf<
+            'v,
+            Either<NoneType, Either<IntView<'v>, StarlarkFloat>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, LocalResourceInfo<'v>>> {
@@ -116,7 +116,7 @@ fn local_resource_info_creator(globals: &mut GlobalsBuilder) {
         let result = LocalResourceInfo {
             setup: ValueOf::alloc(eval.heap(), setup),
             resource_env_vars,
-            setup_timeout_seconds: setup_timeout_seconds.into_option(),
+            setup_timeout_seconds,
         };
         validate_local_resource_info(&result)?;
         Ok(eval.heap().alloc(result))
@@ -144,7 +144,7 @@ impl<'v> LocalResourceInfo<'v> {
     }
 
     pub fn setup_timeout(&self) -> Option<Duration> {
-        self.setup_timeout_seconds.map(|f| {
+        self.setup_timeout_seconds.into_option().map(|f| {
             Duration::from_secs_f64(match f.get() {
                 Either::Left(i) => i.as_int_ref().to_f64(),
                 Either::Right(f) => f.0,

@@ -12,7 +12,6 @@ use buck2_hash::BuckFixedSortedMap;
 use starlark::typing::Ty;
 use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
-use starlark::typing::TyUserFields;
 use starlark::typing::TyUserParams;
 use starlark::values::typing::TypeInstanceId;
 use starlark::values::typing::TypeMatcherFactory;
@@ -32,10 +31,7 @@ pub(crate) fn ty_provider(
         type_instance_id,
         TyUserParams {
             matcher,
-            fields: TyUserFields {
-                known: fields,
-                unknown: false,
-            },
+            fields,
             ..TyUserParams::default()
         },
     )?))

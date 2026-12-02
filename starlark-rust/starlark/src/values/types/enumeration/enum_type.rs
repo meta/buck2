@@ -55,7 +55,6 @@ use crate::typing::Ty;
 use crate::typing::callable::TyCallable;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::user::TyUser;
-use crate::typing::user::TyUserFields;
 use crate::typing::user::TyUserIndex;
 use crate::typing::user::TyUserParams;
 use crate::values::Freeze;
@@ -357,10 +356,7 @@ fn named_type_data<'a>(
         TyStarlarkValue::new::<EnumType>(),
         TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &id),
         TyUserParams {
-            fields: TyUserFields {
-                known: fields_map,
-                unknown: false,
-            },
+            fields: fields_map,
             index: Some(TyUserIndex {
                 index: Ty::int(),
                 result: ty_enum_value.dupe(),

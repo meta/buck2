@@ -71,42 +71,6 @@ impl TyUserIndex {
     }
 }
 
-/// Fields of the struct.
-#[derive(Allocative, Debug, Ord, PartialOrd, Eq, PartialEq, Hash, Pagable)]
-pub struct TyUserFields {
-    /// Known fields.
-    pub known: MiniFixedSortedMap<String, Ty>,
-    /// Are there unknown fields?
-    /// Unknown fields are possible if this type represents an abstract type like a provider.
-    pub unknown: bool,
-}
-
-impl Default for TyUserFields {
-    fn default() -> Self {
-        // Safe default: assuming the type is not abstract,
-        // so fields are provided by `TyStarlarkValue`.
-        Self::no_fields()
-    }
-}
-
-impl TyUserFields {
-    /// No fields.
-    pub fn no_fields() -> TyUserFields {
-        TyUserFields {
-            known: MiniFixedSortedMap::new(),
-            unknown: false,
-        }
-    }
-
-    /// All fields are not known.
-    pub fn unknown() -> TyUserFields {
-        TyUserFields {
-            known: MiniFixedSortedMap::new(),
-            unknown: true,
-        }
-    }
-}
-
 /// Optional parameters to [`TyUser::new`].
 #[derive(Default)]
 // This should be `#[non_exhaustive]`, but Rust does not allow initializing it with `..default()`.
@@ -115,8 +79,8 @@ pub struct TyUserParams {
     pub supertypes: Vec<TyBasic>,
     /// Runtime type matcher for this type (use `TyStarlarkValue` matcher if not specified).
     pub matcher: Option<TypeMatcherFactory>,
-    /// Custom fields for this type (use `TyStarlarkValue` fields if not specified).
-    pub fields: TyUserFields,
+    /// The fields of a value of this type, by name, besides the members of `base`.
+    pub fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
     pub callable: Option<TyCallable>,
     /// Set if more precise index signature is known than `base` provides.
@@ -139,7 +103,7 @@ pub struct TyUser {
     supertypes: Vec<TyBasic>,
     matcher: Option<TypeMatcherFactory>,
     id: TypeInstanceId,
-    fields: TyUserFields,
+    fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
     callable: Option<TyCallable>,
     /// Set if more precise index signature is known than `base` provides.
@@ -236,15 +200,9 @@ impl TyCustomImpl for TyUser {
     fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
         match self.base.attr_from_methods(attr) {
             Ok(ty) => Ok(ty),
-            _ => match self.fields.known.get(attr) {
+            _ => match self.fields.get(attr) {
                 Some(ty) => Ok(ty.dupe()),
-                None => {
-                    if self.fields.unknown {
-                        Ok(Ty::any())
-                    } else {
-                        Err(TypingNoContextError)
-                    }
-                }
+                None => Err(TypingNoContextError),
             },
         }
     }

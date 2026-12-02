@@ -53,7 +53,6 @@ use crate::typing::Ty;
 use crate::typing::callable::TyCallable;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::user::TyUser;
-use crate::typing::user::TyUserFields;
 use crate::typing::user::TyUserParams;
 use crate::util::ArcStr;
 use crate::values::Freeze;
@@ -249,10 +248,7 @@ impl<'v, V: RecordVariant> RecordTypeGen<'v, V> {
             id,
             TyUserParams {
                 matcher: Some(TypeMatcherFactory::new(RecordTypeMatcher { id })),
-                fields: TyUserFields {
-                    known: field_types,
-                    unknown: false,
-                },
+                fields: field_types,
                 ..TyUserParams::default()
             },
         )?);

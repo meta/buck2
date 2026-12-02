@@ -402,110 +402,11 @@ struct CallableResultMismatch {
     actual_type: &'static str,
 }
 
-/// A callable whose signature has been checked: the conversion from
-/// [`StarlarkCallable<P, R>`](StarlarkCallable) that fails for a callable with another
-/// signature.
-///
-/// This is a parameter binding and not a type: `typing.Callable[P, R]` accepts every callable
-/// at runtime, so there is no type for this to be a [`ValueOf`] of. Hold the checked callable
-/// as the [`StarlarkCallable`] it is ([`to_unchecked`](Self::to_unchecked)).
-///
-/// The implementation uses starlark-rust typechecker with all its limitations.
-/// For example, if there are optional parameters in both value-def and this signature,
-/// signature matching is ignored at the time of writing.
-///
-/// Unpacking with this type is expensive:
-/// usually it is OK to use it for code executed once at top-level scope (like `rule()`),
-/// but not for code executed many times (like `partial()`).
-#[derive(Allocative)]
-#[allocative(bound = "")]
-pub struct StarlarkCallableChecked<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>(
-    /// The handle the conversion below was given.
-    ValueOf<'v, StarlarkCallable<'v, P, R>>,
-);
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Clone
-    for StarlarkCallableChecked<'v, P, R>
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Copy
-    for StarlarkCallableChecked<'v, P, R>
-{
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Dupe
-    for StarlarkCallableChecked<'v, P, R>
-{
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Debug
-    for StarlarkCallableChecked<'v, P, R>
-{
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StarlarkCallableChecked")
-            .field(&self.0)
-            .finish()
-    }
-}
-
-unsafe impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Trace<'v>
-    for StarlarkCallableChecked<'v, P, R>
-{
-    fn trace(&mut self, tracer: &Tracer<'v>) {
-        self.0.trace(tracer);
-    }
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> AllocValue<'v>
-    for StarlarkCallableChecked<'v, P, R>
-{
-    type Type = StarlarkCallable<'v, P, R>;
-
-    fn alloc_value(self, _heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
-        self.0
-    }
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
-    StarlarkCallableChecked<'v, P, R>
-{
-    /// The value.
-    pub fn to_value(self) -> Value<'v> {
-        self.0.to_value()
-    }
-
-    /// Convert to [`StarlarkCallable`].
-    pub fn to_unchecked(self) -> StarlarkCallable<'v, P, R> {
-        self.0.get()
-    }
-}
-
 #[derive(thiserror::Error, Debug)]
 #[error("Callable of type `{actual}` does not match the expected signature `{expected}`")]
 struct CallableSignatureMismatch {
     expected: Ty,
     actual: Ty,
-}
-
-/// The runtime type `typing.Callable` accepts any callable, so a signature mismatch is a
-/// conversion failure, not a type mismatch.
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> UnpackValue<'v>
-    for StarlarkCallableChecked<'v, P, R>
-{
-    type Type = StarlarkCallable<'v, P, R>;
-    type Error = crate::Error;
-
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        _get: StarlarkCallable<'v, P, R>,
-    ) -> crate::Result<Self> {
-        value.check_signature()?;
-        Ok(StarlarkCallableChecked(value))
-    }
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
@@ -528,7 +429,6 @@ mod tests {
     use crate::values::none::NoneType;
     use crate::values::string::StarlarkStr;
     use crate::values::typing::StarlarkCallable;
-    use crate::values::typing::StarlarkCallableChecked;
 
     #[test]
     fn test_callable_runtime() {
@@ -682,9 +582,10 @@ def test():
     fn test_callable_checked_runtime() {
         #[starlark_module]
         fn module(globals: &mut GlobalsBuilder) {
-            fn accept_f(
-                #[starlark(require=pos)] _f: StarlarkCallableChecked<(), NoneType>,
-            ) -> anyhow::Result<NoneType> {
+            fn accept_f<'v>(
+                #[starlark(require=pos)] f: ValueOf<'v, StarlarkCallable<'v, (), NoneType>>,
+            ) -> starlark::Result<NoneType> {
+                f.check_signature()?;
                 Ok(NoneType)
             }
 

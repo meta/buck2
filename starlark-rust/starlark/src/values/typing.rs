@@ -31,7 +31,6 @@ pub use crate::values::types::type_instance_id::StarlarkTypeIdDomain;
 pub use crate::values::types::type_instance_id::TypeIdDomain;
 pub use crate::values::types::type_instance_id::TypeInstanceId;
 pub use crate::values::typing::callable::StarlarkCallable;
-pub use crate::values::typing::callable::StarlarkCallableChecked;
 pub use crate::values::typing::callable::param::StarlarkCallableParamAny;
 pub use crate::values::typing::callable::param::StarlarkCallableParamSpec;
 pub use crate::values::typing::iter::StarlarkIter;

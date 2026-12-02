@@ -39,6 +39,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::UnpackValue;
+use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 
@@ -61,8 +62,22 @@ impl NoneType {
 }
 
 // Define the NoneType type
-#[starlark_value(type = NoneType::TYPE)]
+// `alloc = by_hand`: there is one `None`, `VALUE_NONE`, and no other is allocated.
+#[starlark_value(type = NoneType::TYPE, alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for NoneType {
+    type Get = ValueTyped<'v, NoneType>;
+
+    // A value is tested by comparing it with the one `None`, as `Value::is_none` does,
+    // without reading it.
+    #[inline(always)]
+    fn get(value: Value<'v>) -> Option<Self::Get> {
+        value.is_none().then(|| VALUE_NONE.at())
+    }
+
+    fn get_typed(this: ValueTyped<'v, Self>) -> ValueTyped<'v, NoneType> {
+        this
+    }
+
     fn is_special(_: Private) -> bool
     where
         Self: Sized,

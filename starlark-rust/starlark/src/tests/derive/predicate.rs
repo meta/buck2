@@ -37,6 +37,7 @@ use crate::environment::GlobalsBuilder;
 use crate::starlark_predicate_type;
 use crate::starlark_recursive_type;
 use crate::starlark_simple_value;
+use crate::typing::ParamSpec;
 use crate::typing::Ty;
 use crate::typing::TyStarlarkValue;
 use crate::values::Heap;
@@ -462,6 +463,27 @@ fn test_ty() {
     assert_eq!(ty, StarlarkShape::starlark_type_repr());
 }
 
+/// Where a predicate type and a recursive type are printed among the alternatives of a union.
+#[test]
+fn test_place_in_union() {
+    let union = Ty::unions(vec![
+        Ty::set(Ty::int()),
+        Ty::any_struct(),
+        StarlarkShapes::starlark_type_repr(),
+        StarlarkPainted::starlark_type_repr(),
+        StarlarkShape::starlark_type_repr(),
+        StarlarkFlags::starlark_type_repr(),
+        Ty::function(ParamSpec::empty(), Ty::none()),
+        Ty::dict(Ty::int(), Ty::string()),
+        Ty::int(),
+    ]);
+    assert_eq!(
+        union.to_string(),
+        "int | dict[int, str] | def() -> None | Painted | Shape | Flags | Shapes | struct(..) \
+         | set[int]"
+    );
+}
+
 /// A type says once which predicate types it is a member of, whatever its representations,
 /// and the typechecker knows them in the order the block has them.
 #[test]
@@ -677,6 +699,41 @@ fn test_pagable_round_trip() {
     let matcher = TypeMatcherBox::pagable_deserialize(&mut de).unwrap();
     Heap::temp(|heap| {
         assert!(matcher.matches(heap.alloc_simple(Square).to_value()));
+        assert!(!matcher.matches(heap.alloc_simple(Blot).to_value()));
+    });
+}
+
+/// A recursive type and its matcher are written out by the name of the type and read back as
+/// the same.
+#[cfg(feature = "pagable")]
+#[test]
+fn test_recursive_type_pagable_round_trip() {
+    use pagable::PagableDeserialize;
+    use pagable::PagableSerialize;
+    use pagable::testing::TestingDeserializer;
+    use pagable::testing::TestingSerializer;
+
+    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
+    use crate::values::typing::type_compiled::matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
+    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+
+    let ty = StarlarkShapes::starlark_type_repr();
+    let mut ser = TestingSerializer::new();
+    ty.pagable_serialize(&mut ser).unwrap();
+    let bytes = ser.finish();
+    let mut de = TestingDeserializer::new(&bytes);
+    assert_eq!(ty, Ty::pagable_deserialize(&mut de).unwrap());
+
+    let matcher = TypeMatcherBoxAlloc.ty(&ty);
+    let mut ser = TestingSerializer::new();
+    matcher.pagable_serialize(&mut ser).unwrap();
+    let bytes = ser.finish();
+    let mut de = TestingDeserializer::new(&bytes);
+    let matcher = TypeMatcherBox::pagable_deserialize(&mut de).unwrap();
+    Heap::temp(|heap| {
+        let squares = heap.alloc(AllocList([heap.alloc_simple(Square).to_value()]));
+        assert!(matcher.matches(squares.to_value()));
         assert!(!matcher.matches(heap.alloc_simple(Blot).to_value()));
     });
 }

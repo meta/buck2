@@ -17,10 +17,12 @@ import org.jetbrains.kotlin.ir.declarations.IrParameterKind
 import org.jetbrains.kotlin.ir.declarations.IrSymbolOwner
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.UnsafeDuringIrConstructionAPI
 import org.jetbrains.kotlin.ir.symbols.impl.IrFakeOverrideSymbolBase
+import org.jetbrains.kotlin.ir.util.hasDefaultValue
 
 /**
  * The pre-2.4 `IrFunction.valueParameters`: context parameters then regular parameters, without the
@@ -49,6 +51,18 @@ val IrMemberAccessExpression<*>.valueArgumentsCountCompat: Int
   get() =
       (symbol.safeOwner() as? IrFunction)?.compatValueParameters?.size
           ?: error("valueArgumentsCountCompat used on a non-function access")
+
+/**
+ * Whether the call leaves a parameter without an argument, other than one with a default value or a
+ * vararg. Codegen fails on such a call (`No argument for parameter`).
+ */
+fun IrFunctionAccessExpression.hasMissingArgumentCompat(): Boolean {
+  val callee = symbol.safeOwner() as? IrFunction ?: return false
+  if (arguments.size != callee.parameters.size) return true
+  return callee.parameters.any {
+    arguments[it.indexInParameters] == null && it.varargElementType == null && !it.hasDefaultValue()
+  }
+}
 
 private fun IrMemberAccessExpression<*>.argumentIndexForOldValueArgument(index: Int): Int {
   val callee =

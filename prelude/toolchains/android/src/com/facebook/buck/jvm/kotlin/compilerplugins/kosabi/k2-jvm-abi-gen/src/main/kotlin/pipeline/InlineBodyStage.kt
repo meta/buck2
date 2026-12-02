@@ -781,10 +781,30 @@ internal class InlineBodyStage : AbiGenStage {
       skipBody(messageCollector, name, "its IR contains error expressions", firFunction)
       return
     }
+    if (draft && hasCallWithMissingArgument(body)) {
+      skipBody(messageCollector, name, "its IR has a call without an argument", firFunction)
+      return
+    }
     foldOwnConsts(body)
     function.body = body
     if (!restoreDefaultValues(pluginContext, function, firFunction, messageCollector, name)) return
     restoredIrFunctions += function
+  }
+
+  private fun hasCallWithMissingArgument(body: IrElement): Boolean {
+    var missing = false
+    body.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            if (element is IrFunctionAccessExpression && element.hasMissingArgumentCompat()) {
+              missing = true
+            }
+            element.acceptChildren(this, null)
+          }
+        },
+        null,
+    )
+    return missing
   }
 
   // Converts a numbering donor for its IR-time side effect: the donor method lowers real so the

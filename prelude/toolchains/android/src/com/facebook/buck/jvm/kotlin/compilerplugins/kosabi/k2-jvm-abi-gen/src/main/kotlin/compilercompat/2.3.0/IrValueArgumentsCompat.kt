@@ -16,6 +16,7 @@ package com.facebook
 import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
 import org.jetbrains.kotlin.ir.expressions.IrExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
 
 /** Context and regular parameters, without the dispatch or extension receiver. */
@@ -34,3 +35,7 @@ fun IrMemberAccessExpression<*>.putValueArgumentCompat(index: Int, valueArgument
 /** The number of context and regular arguments, receivers excluded. */
 val IrMemberAccessExpression<*>.valueArgumentsCountCompat: Int
   get() = valueArgumentsCount
+
+/** Not checked on this compiler: a call with a missing argument fails codegen as before. */
+@Suppress("UnusedReceiverParameter")
+fun IrFunctionAccessExpression.hasMissingArgumentCompat(): Boolean = false

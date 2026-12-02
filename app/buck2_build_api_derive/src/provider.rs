@@ -18,9 +18,9 @@ use syn::ext::IdentExt;
 
 pub(crate) struct InternalProviderArgs {
     creator_func: syn::Ident,
-    /// A `#[starlark_module]` of methods for the provider, replacing the generated attribute
-    /// lookup; it must then define the attributes itself.
-    methods_func: Option<syn::Ident>,
+    /// A table of members declared for the provider, replacing the generated attribute lookup;
+    /// it must then define the attributes itself.
+    methods_table: Option<syn::Ident>,
     /// The predicate types the provider is a member of besides `Provider`, each of whose
     /// handles is a trait object of a trait the provider implements.
     implements: Vec<syn::Path>,
@@ -29,7 +29,7 @@ pub(crate) struct InternalProviderArgs {
 impl syn::parse::Parse for InternalProviderArgs {
     fn parse(input: syn::parse::ParseStream) -> syn::parse::Result<Self> {
         let creator_func = syn::Ident::parse(input)?;
-        let mut methods_func = None;
+        let mut methods_table = None;
         let mut implements = Vec::new();
         while input.peek(syn::Token![,]) {
             input.parse::<syn::Token![,]>()?;
@@ -39,7 +39,7 @@ impl syn::parse::Parse for InternalProviderArgs {
             let key = syn::Ident::parse(input)?;
             if key == "methods" {
                 input.parse::<syn::Token![=]>()?;
-                methods_func = Some(syn::Ident::parse(input)?);
+                methods_table = Some(syn::Ident::parse(input)?);
             } else if key == "implements" {
                 input.parse::<syn::Token![=]>()?;
                 implements.push(input.parse::<syn::Path>()?);
@@ -52,7 +52,7 @@ impl syn::parse::Parse for InternalProviderArgs {
         }
         Ok(InternalProviderArgs {
             creator_func,
-            methods_func,
+            methods_table,
             implements,
         })
     }
@@ -347,7 +347,7 @@ impl ProviderCodegen {
     fn documentation_function(&self) -> syn::Result<syn::ImplItemFn> {
         let provider_docstring = self.get_docstring_impl(&self.input.attrs);
         let create_func = &self.args.creator_func;
-        if self.args.methods_func.is_some() {
+        if self.args.methods_table.is_some() {
             let name = self.name()?;
             return Ok(syn::parse_quote_spanned! {self.span=>
                 fn documentation(_this: &Self) -> starlark::docs::DocItem {
@@ -396,7 +396,7 @@ impl ProviderCodegen {
     fn builtin_provider_ty(&self) -> syn::Result<syn::Item> {
         let name = self.name()?;
         let callable_name = self.callable_name()?;
-        let fields: syn::Expr = match &self.args.methods_func {
+        let fields: syn::Expr = match &self.args.methods_table {
             // The methods table describes the attributes to the typechecker.
             Some(_) => syn::parse_quote_spanned! { self.span=>
                 buck2_build_api::interpreter::rule_defs::provider::builtin::ty::no_fields
@@ -472,11 +472,11 @@ impl ProviderCodegen {
         };
         let (starlark_value_attr, attrs): (syn::Attribute, Vec<syn::ImplItemFn>) = match &self
             .args
-            .methods_func
+            .methods_table
         {
-            Some(methods_func) => (
+            Some(methods_table) => (
                 syn::parse_quote_spanned! { self.span=>
-                    #[starlark::values::starlark_value(type = #name_str, methods = #methods_func)]
+                    #[starlark::values::starlark_value(type = #name_str, methods = #methods_table)]
                 },
                 Vec::new(),
             ),

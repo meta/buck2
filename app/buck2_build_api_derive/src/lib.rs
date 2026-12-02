@@ -25,8 +25,8 @@ mod provider;
 /// # Arguments
 ///
 /// - `creator_func` (required): The name of the function to create the provider
-/// - `methods = <func>` (optional): Custom methods function name. If not provided,
-///   attribute accessors for all fields are auto-generated.
+/// - `methods = <table>` (optional): A table of members declared for the provider. If not
+///   provided, attribute accessors for all fields are auto-generated.
 /// - `implements = <predicate type>` (optional, repeatable): a predicate type the provider is
 ///   a member of, whose handle is a trait object of a trait the provider implements. Every
 ///   provider is a member of `Provider` without saying so.
@@ -41,7 +41,7 @@ mod provider;
 ///
 /// In starlark, a provider instance will have starlark-accessible attributes for
 /// each of its fields by default. Field attribute accessors are auto-generated unless
-/// you provide a custom `methods` function (see Arguments section).
+/// you provide a `methods` table (see Arguments section).
 ///
 /// In rust, a utility is added for getting the provider from a provider collection like
 /// Foo::from_providers(collection).
@@ -67,11 +67,15 @@ mod provider;
 ///
 /// ## Use custom methods
 ///
-/// `methods = some_module` replaces the generated attribute lookup with a
-/// `#[starlark_module]` of methods, which must then define the attributes itself:
+/// `methods = SOME_TABLE` replaces the generated attribute lookup with a
+/// `#[starlark_methods]` table declared for the provider, which must then define the
+/// attributes itself:
 ///
 /// ```ignore
-/// #[internal_provider(my_provider_creator, methods = my_custom_methods)]
+/// #[starlark_methods]
+/// static MY_PROVIDER_METHODS: MemberTable<MyProvider> = { .. };
+///
+/// #[internal_provider(my_provider_creator, methods = MY_PROVIDER_METHODS)]
 /// ```
 ///
 ///

@@ -25,7 +25,6 @@ use crate::typing::Ty;
 use crate::values::AllocValue;
 use crate::values::Heap;
 use crate::values::Value;
-use crate::values::ValueOf;
 
 /// A Rust type that stands for a Starlark type expression.
 ///
@@ -85,7 +84,8 @@ pub trait StarlarkTypeExpr<'v>: Sized {
 /// immutable value, or a property of its type such as implementing a trait. It does not look
 /// into a mutable container, whose contents Starlark may change later: `list[int]` is a finer
 /// type than the representation `list`, and a check for it is not stable, while a check for
-/// `list` is. A [`ValueOf`] of such a type is read without re-checking.
+/// `list` is. A [`ValueOf`](crate::values::ValueOf) of such a type is read without
+/// re-checking.
 ///
 /// A nominal type's check is stable, so this is a supertrait of
 /// [`StarlarkType`](crate::values::StarlarkType), and
@@ -199,78 +199,6 @@ impl<'v, D, P, TLeft: Accepts<'v, D, P>, TRight: StarlarkTypeExpr<'v>>
 impl<'v, D, P, TLeft: StarlarkTypeExpr<'v>, TRight: Accepts<'v, D, P>>
     Accepts<'v, D, accepts::InRight<P>> for Either<TLeft, TRight>
 {
-}
-
-/// What a variant of a `#[derive(UnpackValue)]` union holds: a [`ValueOf`] of a type
-/// expression, a type expression that is its own [`Get`](StarlarkTypeExpr::Get), such as a
-/// view, or a reference that a type is read through, such as `&str`. The derive reads the
-/// type expression off the payload to test the variant.
-pub trait UnionPayload<'v>: Sized {
-    /// The type expression the payload stands for.
-    type Expr: StarlarkTypeExpr<'v>;
-
-    /// The payload, if `value` is of the type.
-    fn from_value(value: Value<'v>) -> Option<Self>;
-}
-
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for ValueOf<'v, T> {
-    type Expr = T;
-
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        ValueOf::new(value)
-    }
-}
-
-/// The type expressions that are their own handle are payloads as themselves. (A blanket impl
-/// over `Get = Self` does not normalize for a `T` that carries `'v`, so each says so.)
-macro_rules! union_payload_is_self {
-    ($(impl[$($g:tt)*] $t:ty $(where [$($w:tt)*])?;)*) => {$(
-        impl<$($g)*> UnionPayload<'v> for $t $(where $($w)*)? {
-            type Expr = $t;
-
-            #[inline]
-            fn from_value(value: Value<'v>) -> Option<Self> {
-                <$t as StarlarkTypeExpr<'v>>::get(value)
-            }
-        }
-    )*};
-}
-
-union_payload_is_self! {
-    impl['v] Value<'v>;
-    impl['v] crate::values::typing::TypeType;
-    impl['v, P: crate::values::typing::StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>]
-        crate::values::typing::StarlarkCallable<'v, P, R>;
-}
-
-/// A conversion that cannot fail and gives the reference its type is read through is a payload
-/// as well: the variant then holds what the read found, and the arm does not read again.
-macro_rules! union_payload_is_conversion {
-    ($($t:ty;)*) => {$(
-        impl<'v> UnionPayload<'v> for $t {
-            type Expr = <$t as crate::values::UnpackValue<'v>>::Type;
-
-            #[inline]
-            fn from_value(value: Value<'v>) -> Option<Self> {
-                <$t as crate::values::UnpackValue<'v>>::unpack_value_opt(value)
-            }
-        }
-    )*};
-}
-
-union_payload_is_conversion! {
-    &'v str;
-}
-
-/// `None` carries nothing, so the unit value is as good a payload as its handle.
-impl<'v> UnionPayload<'v> for crate::values::none::NoneType {
-    type Expr = crate::values::none::NoneType;
-
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        value.is_none().then_some(crate::values::none::NoneType)
-    }
 }
 
 /// `typing.Never`: nothing is of it, so its handle has no values either.

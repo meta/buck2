@@ -391,9 +391,9 @@ fn upstream_handle_out_of_line<'v, P: StarlarkPredicate>(
 ///   order written.
 ///
 /// This declares the marker as a [`StarlarkTypeExpr`](crate::values::StarlarkTypeExpr) whose
-/// `Get` is the handle, makes the handle a parameter binding and a payload of a
-/// `#[derive(UnpackValue)]` union, and gives the marker a function `global()`, the value that
-/// stands for the type in Starlark, to set in a `GlobalsBuilder` under the name.
+/// `Get` is the handle, makes the handle a parameter binding, and gives the marker a
+/// function `global()`, the value that stands for the type in Starlark, to set in a
+/// `GlobalsBuilder` under the name.
 #[macro_export]
 macro_rules! starlark_predicate_type {
     (
@@ -482,15 +482,6 @@ macro_rules! starlark_predicate_type {
                 get: $handle,
             ) -> ::std::result::Result<Self, ::std::convert::Infallible> {
                 ::std::result::Result::Ok(get)
-            }
-        }
-
-        impl<$lt> $crate::values::type_expr::UnionPayload<$lt> for $handle {
-            type Expr = $marker;
-
-            #[inline]
-            fn from_value(value: $crate::values::Value<$lt>) -> ::std::option::Option<Self> {
-                <$marker as $crate::values::StarlarkTypeExpr<$lt>>::get(value)
             }
         }
 

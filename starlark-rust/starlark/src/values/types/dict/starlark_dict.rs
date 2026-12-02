@@ -45,7 +45,6 @@ use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
 use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
 use crate::values::type_expr::accepts;
 use crate::values::typing::StarlarkNever;
 
@@ -148,18 +147,6 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> UnpackValue<'v>
     #[inline]
     fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
         Ok(get)
-    }
-}
-
-impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> UnionPayload<'v>
-    for StarlarkDict<'v, K, V>
-{
-    type Expr = Self;
-
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        // Not `Self::get`, which is the dict's lookup of a key.
-        <Self as StarlarkTypeExpr<'v>>::get(value)
     }
 }
 

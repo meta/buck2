@@ -45,7 +45,6 @@ use crate::values::tuple::StarlarkTuple;
 use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
 use crate::values::type_expr::accepts;
 use crate::values::typing::StarlarkNever;
 
@@ -137,15 +136,6 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkList<'v, T> {
     #[inline]
     fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
         Ok(get)
-    }
-}
-
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for StarlarkList<'v, T> {
-    type Expr = Self;
-
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        Self::get(value)
     }
 }
 

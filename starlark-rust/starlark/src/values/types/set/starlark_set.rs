@@ -43,7 +43,6 @@ use crate::values::set::value::SetGen;
 use crate::values::set::value::SetRepr;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
 
 /// A Starlark set. `StarlarkSet<'v>` is the type `set`, and `StarlarkSet<'v, T>` is `set[T]`,
 /// a set whose items are of the type `T`.
@@ -125,15 +124,6 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkSet<'v, T> {
     #[inline]
     fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
         Ok(get)
-    }
-}
-
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for StarlarkSet<'v, T> {
-    type Expr = Self;
-
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        Self::get(value)
     }
 }
 

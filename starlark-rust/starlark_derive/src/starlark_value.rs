@@ -54,8 +54,8 @@ struct StarlarkValueAttrs {
     typ: Option<syn::Expr>,
     vtable: VtableMode,
     alloc: AllocMode,
-    /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr`,
-    /// `StarlarkTypeExprStable` and `UnionPayload` impls. A container does: its Rust type is
+    /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr` and
+    /// `StarlarkTypeExprStable` impls. A container does: its Rust type is
     /// generic over the item type and is the `StarlarkType` at one instantiation only.
     type_expr_by_hand: bool,
     /// `methods = TABLE`: a table of members that the type has besides the ones written in
@@ -355,26 +355,6 @@ impl ImplStarlarkValue {
                     <Self as starlark::__derive_refs::ViewOfRepresentations<#lt>>::Canonical,
                 >()
             },
-        }
-    }
-
-    /// A view is its own handle, so it is a union payload as itself.
-    fn union_payload_is_self(&self) -> proc_macro2::TokenStream {
-        let lt = &self.lifetime_param;
-        let params = &self.input.generics.params;
-        let where_clause = &self.input.generics.where_clause;
-        let self_ty = &self.input.self_ty;
-        quote! {
-            impl<#params> starlark::values::type_expr::UnionPayload<#lt> for #self_ty
-            #where_clause
-            {
-                type Expr = Self;
-
-                #[inline]
-                fn from_value(value: starlark::values::Value<#lt>) -> Option<Self> {
-                    <Self as starlark::values::StarlarkTypeExpr<#lt>>::get(value)
-                }
-            }
         }
     }
 
@@ -1311,13 +1291,7 @@ fn derive_starlark_value_impl(
                  representations'",
             ));
         }
-        let type_impl = impl_starlark_value.type_impl(input.items.clone())?;
-        let union_payload = if impl_starlark_value.attrs.type_expr_by_hand {
-            None
-        } else {
-            Some(impl_starlark_value.union_payload_is_self())
-        };
-        return Ok(quote! { #type_impl #union_payload });
+        return impl_starlark_value.type_impl(input.items.clone());
     }
 
     let (rep_items, ty_items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) = input

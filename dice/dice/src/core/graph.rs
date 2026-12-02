@@ -531,7 +531,7 @@ impl VersionedGraph {
     ) -> ResidentComputedValue {
         let ComputedValueUpdate {
             value,
-            mut deps,
+            deps,
             epsilon,
         } = update;
         let key = at.k;
@@ -559,7 +559,6 @@ impl VersionedGraph {
             }
             None => {
                 let (revision, stored) = self.with_values(key, |kv| kv.intern_computed(value));
-                deps.shrink_to_fit();
                 (Arc::new(Cert::new(key, revision, deps, epsilon)), stored)
             }
         };

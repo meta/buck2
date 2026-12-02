@@ -4593,6 +4593,7 @@ dependencies = [
  "dice_error",
  "dice_futures",
  "dupe",
+ "embed",
  "futures 0.3.34",
  "indoc",
  "itertools 0.15.0",

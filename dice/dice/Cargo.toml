@@ -23,6 +23,7 @@ dice_core.workspace = true
 dice_error.workspace = true
 dice_futures.workspace = true
 dupe.workspace = true
+embed.workspace = true
 futures.workspace = true
 itertools.workspace = true
 lock_free_hashtable.workspace = true

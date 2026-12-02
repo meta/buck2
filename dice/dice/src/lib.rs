@@ -12,6 +12,7 @@
 // `DiceComputations::compute_many` has a comment documenting how to remove this should it be
 // needed.
 #![feature(async_fn_traits)]
+#![feature(offset_of_slice)]
 #![feature(unboxed_closures)]
 // For telling a `Result` from every other value that a key computes.
 #![feature(min_specialization)]

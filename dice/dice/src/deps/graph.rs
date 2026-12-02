@@ -12,6 +12,9 @@ use std::fmt::Debug;
 
 use allocative::Allocative;
 use dupe::Dupe;
+use embed::FromIter;
+use embed::ThinBox;
+use embed::embed;
 use itertools::Either;
 use itertools::Itertools;
 use mini_vec::MiniVec;
@@ -40,6 +43,68 @@ impl<R> DepEdge<R> {
     }
 }
 
+/// The revision type of a dep list's edges. It also decides how the list holds more than one
+/// edge: `Option<Revision>` edges are still being recorded and sit in growable storage, and
+/// `Revision` edges are certified and sit in one exactly sized allocation.
+pub(crate) trait DepRevision: Copy + Debug + Allocative + 'static {
+    /// The storage of a non-trivial dep list.
+    type Many: Debug + Allocative;
+
+    fn deps(many: &Self::Many) -> &[DepEdge<Self>];
+
+    /// The encoded series-parallel structure of the deps.
+    fn spec(many: &Self::Many) -> &[u32];
+
+    fn trailing_deps_start(many: &Self::Many) -> u32;
+
+    fn many_from_edges(edges: Vec<DepEdge<Self>>) -> Self::Many;
+}
+
+impl DepRevision for Option<Revision> {
+    type Many = Box<SPDepsManyRecorder>;
+
+    fn deps(many: &Self::Many) -> &[DepEdge<Self>] {
+        &many.deps
+    }
+
+    fn spec(many: &Self::Many) -> &[u32] {
+        &many.spec
+    }
+
+    fn trailing_deps_start(many: &Self::Many) -> u32 {
+        many.trailing_deps_start
+    }
+
+    fn many_from_edges(edges: Vec<DepEdge<Self>>) -> Self::Many {
+        Box::new(SPDepsManyRecorder::serial_from_edges(edges))
+    }
+}
+
+impl DepRevision for Revision {
+    type Many = ThinBox<SPDepsManyData>;
+
+    fn deps(many: &Self::Many) -> &[DepEdge<Self>] {
+        many.deps()
+    }
+
+    fn spec(many: &Self::Many) -> &[u32] {
+        many.spec()
+    }
+
+    fn trailing_deps_start(many: &Self::Many) -> u32 {
+        many.trailing_deps_start
+    }
+
+    fn many_from_edges(edges: Vec<DepEdge<Self>>) -> Self::Many {
+        SPDepsManyDataBuilder {
+            trailing_deps_start: 0,
+            deps: edges,
+            spec: Vec::<u32>::new(),
+        }
+        .into_thin_box()
+    }
+}
+
 /// The DiceComputations compute apis are designed so that in normal usage the graph of
 /// inter-dep data dependencies within a compute node form a series-parallel graph.
 ///
@@ -48,7 +113,7 @@ impl<R> DepEdge<R> {
 /// would not be requested by calling the compute directly in that state. Each dep is
 /// recorded as a [`DepEdge`], i.e. together with the revision the compute observed, so
 /// that a dep check can decide "same value as before?" by revision equality. `R` is the
-/// edges' revision type, see [`DepEdge`].
+/// edges' revision type, see [`DepEdge`] and [`DepRevision`].
 ///
 /// For non-trivial graphs, we will encode the graph as a flat list of edges and an
 /// encoding of the description of the graph.
@@ -76,16 +141,18 @@ impl<R> DepEdge<R> {
 ///
 /// For both SPItem::Parallel and SPSeriesHeader::Complex, the specs value is the size of the encoded specs.
 #[derive(Allocative, Debug)]
-pub(crate) enum SeriesParallelDeps<R = Revision> {
+pub(crate) enum SeriesParallelDeps<R: DepRevision = Revision> {
     None,
     /// It's very common for a parallel compute to record only a single dep and so we have an optimized case for that.
     One(DepEdge<R>),
-    /// Once a set of deps becomes non-trivial, it's represented by a SPDepsMany.
-    Many(Box<SPDepsMany<R>>),
+    /// Once a set of deps becomes non-trivial, it's held the way its revision type says.
+    Many(R::Many),
 }
 
-impl<R: Copy> SeriesParallelDeps<R> {
-    pub(crate) fn insert(&mut self, edge: DepEdge<R>) {
+mini_vec::size_assert::words_of_type!(SeriesParallelDeps, 2);
+
+impl SeriesParallelDeps<Option<Revision>> {
+    pub(crate) fn insert(&mut self, edge: DepEdge<Option<Revision>>) {
         match self {
             SeriesParallelDeps::None => *self = SeriesParallelDeps::One(edge),
             SeriesParallelDeps::One(..) => self.upgrade_to_many().push(edge),
@@ -93,15 +160,17 @@ impl<R: Copy> SeriesParallelDeps<R> {
         }
     }
 
-    fn upgrade_to_many(&mut self) -> &mut SPDepsMany<R> {
+    fn upgrade_to_many(&mut self) -> &mut SPDepsManyRecorder {
         match self {
             SeriesParallelDeps::None => {
-                *self = SeriesParallelDeps::Many(Box::new(SPDepsMany::new()));
+                *self = SeriesParallelDeps::Many(Box::new(SPDepsManyRecorder::new()));
                 self.unwrap_many_mut()
             }
             SeriesParallelDeps::One(..) => {
-                let v =
-                    std::mem::replace(self, SeriesParallelDeps::Many(Box::new(SPDepsMany::new())));
+                let v = std::mem::replace(
+                    self,
+                    SeriesParallelDeps::Many(Box::new(SPDepsManyRecorder::new())),
+                );
                 let edge = match v {
                     SeriesParallelDeps::One(edge) => edge,
                     _ => unreachable!(),
@@ -114,37 +183,54 @@ impl<R: Copy> SeriesParallelDeps<R> {
         }
     }
 
-    pub(crate) fn header(&self) -> SPSeriesHeader {
-        match self {
-            SeriesParallelDeps::None => SPSeriesHeader::Simple { key_count: 0 },
-            SeriesParallelDeps::One(..) => SPSeriesHeader::Simple { key_count: 1 },
-            SeriesParallelDeps::Many(many) => {
-                if many.spec.is_empty() {
-                    SPSeriesHeader::Simple {
-                        key_count: many.deps.len().try_into().unwrap(),
-                    }
-                } else {
-                    SPSeriesHeader::Complex {
-                        key_count: many.deps.len().try_into().unwrap(),
-                        spec_count: many.spec.len().try_into().unwrap(),
-                    }
-                }
-            }
-        }
-    }
-
-    fn unwrap_many_mut(&mut self) -> &mut SPDepsMany<R> {
+    fn unwrap_many_mut(&mut self) -> &mut SPDepsManyRecorder {
         match self {
             SeriesParallelDeps::Many(v) => &mut *v,
             _ => panic!(),
         }
     }
 
+    pub(crate) fn insert_parallel(
+        &mut self,
+        parallel: impl Iterator<Item = Self>,
+        new_keys: u32,
+        new_specs: u32,
+    ) {
+        self.upgrade_to_many()
+            .insert_parallel(parallel, new_keys, new_specs);
+    }
+}
+
+impl<R: DepRevision> SeriesParallelDeps<R> {
+    pub(crate) fn header(&self) -> SPSeriesHeader {
+        match self {
+            SeriesParallelDeps::None => SPSeriesHeader::Simple { key_count: 0 },
+            SeriesParallelDeps::One(..) => SPSeriesHeader::Simple { key_count: 1 },
+            SeriesParallelDeps::Many(many) => {
+                let (deps, spec) = (R::deps(many), R::spec(many));
+                if spec.is_empty() {
+                    SPSeriesHeader::Simple {
+                        key_count: deps.len().try_into().unwrap(),
+                    }
+                } else {
+                    SPSeriesHeader::Complex {
+                        key_count: deps.len().try_into().unwrap(),
+                        spec_count: spec.len().try_into().unwrap(),
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn serial_from_edges(mut edges: Vec<DepEdge<R>>) -> Self {
         match edges.len() {
             0 => SeriesParallelDeps::None,
-            1 => SeriesParallelDeps::One(edges.pop().unwrap()),
-            _ => SeriesParallelDeps::Many(Box::new(SPDepsMany::serial_from_edges(edges))),
+            1 => SeriesParallelDeps::One(
+                edges
+                    .pop()
+                    .expect("should hold the one edge its length reports"),
+            ),
+            _ => SeriesParallelDeps::Many(R::many_from_edges(edges)),
         }
     }
 
@@ -157,7 +243,7 @@ impl<R: Copy> SeriesParallelDeps<R> {
         match self {
             SeriesParallelDeps::None => Either::Left(None.into_iter()),
             SeriesParallelDeps::One(edge) => Either::Left(Some(*edge).into_iter()),
-            SeriesParallelDeps::Many(m) => Either::Right(m.deps.iter().copied()),
+            SeriesParallelDeps::Many(m) => Either::Right(R::deps(m).iter().copied()),
         }
     }
 
@@ -165,13 +251,13 @@ impl<R: Copy> SeriesParallelDeps<R> {
         match self {
             SeriesParallelDeps::None => true,
             SeriesParallelDeps::One(..) => false,
-            SeriesParallelDeps::Many(many) => many.deps.is_empty(),
+            SeriesParallelDeps::Many(many) => R::deps(many).is_empty(),
         }
     }
 
     /// Same series-parallel shape and same keys in the same order, ignoring the per-edge
     /// revisions: whether a recompute read the same deps, whatever their values were.
-    pub(crate) fn equal_ignoring_revisions<R2: Copy>(
+    pub(crate) fn equal_ignoring_revisions<R2: DepRevision>(
         &self,
         other: &SeriesParallelDeps<R2>,
     ) -> bool {
@@ -179,7 +265,11 @@ impl<R: Copy> SeriesParallelDeps<R> {
             (SeriesParallelDeps::None, SeriesParallelDeps::None) => true,
             (SeriesParallelDeps::One(a), SeriesParallelDeps::One(b)) => a.key == b.key,
             (SeriesParallelDeps::Many(a), SeriesParallelDeps::Many(b)) => {
-                a.equal_ignoring_revisions(b)
+                let (a_deps, b_deps) = (R::deps(a), R2::deps(b));
+                R::spec(a) == R2::spec(b)
+                    && R::trailing_deps_start(a) == R2::trailing_deps_start(b)
+                    && a_deps.len() == b_deps.len()
+                    && a_deps.iter().zip(b_deps).all(|(a, b)| a.key == b.key)
             }
             _ => false,
         }
@@ -193,24 +283,10 @@ impl<R: Copy> SeriesParallelDeps<R> {
             SeriesParallelDeps::One(edge) => {
                 Either::Left(Some(SeriesParallelDepsIteratorItem::Key(*edge)).into_iter())
             }
-            SeriesParallelDeps::Many(v) => Either::Right(v.iter()),
-        }
-    }
-
-    pub(crate) fn insert_parallel(
-        &mut self,
-        parallel: impl Iterator<Item = Self>,
-        new_keys: u32,
-        new_specs: u32,
-    ) {
-        self.upgrade_to_many()
-            .insert_parallel(parallel, new_keys, new_specs);
-    }
-
-    pub(crate) fn shrink_to_fit(&mut self) {
-        if let SeriesParallelDeps::Many(many) = self {
-            many.deps.shrink_to_fit();
-            many.spec.shrink_to_fit();
+            SeriesParallelDeps::Many(v) => Either::Right(SeriesNodeIterator::new(
+                R::deps(v).iter(),
+                R::spec(v).iter(),
+            )),
         }
     }
 }
@@ -230,21 +306,19 @@ impl SeriesParallelDeps<Option<Revision>> {
             SeriesParallelDeps::None => SeriesParallelDeps::None,
             SeriesParallelDeps::One(edge) => SeriesParallelDeps::One(certify_edge(edge)),
             SeriesParallelDeps::Many(many) => {
-                let SPDepsMany {
+                let SPDepsManyRecorder {
                     deps,
                     spec,
                     trailing_deps_start,
                 } = *many;
-                SeriesParallelDeps::Many(Box::new(SPDepsMany {
-                    deps: deps
-                        .iter()
-                        .copied()
-                        .map(certify_edge)
-                        .collect::<Vec<_>>()
-                        .into(),
-                    spec,
-                    trailing_deps_start,
-                }))
+                SeriesParallelDeps::Many(
+                    SPDepsManyDataBuilder {
+                        trailing_deps_start,
+                        deps: FromIter::new(deps.iter().copied().map(certify_edge)),
+                        spec,
+                    }
+                    .into_thin_box(),
+                )
             }
         }
     }
@@ -273,43 +347,56 @@ impl dice_core::Premises for SeriesParallelDeps {
     }
 }
 
+fn fmt_many<R>(
+    f: &mut std::fmt::Formatter<'_>,
+    deps: &[DepEdge<R>],
+    spec: &[u32],
+    trailing_deps_start: u32,
+) -> std::fmt::Result {
+    f.debug_struct("SeriesParallelDeps")
+        .field(
+            "deps",
+            &format!("[{}]", deps.iter().map(|e| e.key.index).join(",")),
+        )
+        .field("spec", &format!("[{:?}]", spec))
+        .field("trailing_deps_start", &trailing_deps_start)
+        .finish()
+}
+
+/// A certified non-trivial dep list: the edges and the encoded series-parallel structure in
+/// one exactly sized allocation.
+#[embed(derive(Allocative))]
+pub(crate) struct SPDepsManyData {
+    trailing_deps_start: u32,
+    deps: [DepEdge],
+    /// Encoded series-parallel graph structure — tells how to read the deps
+    /// list as a series-parallel graph.
+    spec: [u32],
+}
+
+impl Debug for SPDepsManyData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_many(f, self.deps(), self.spec(), self.trailing_deps_start)
+    }
+}
+
+/// A non-trivial dep list that a compute is still recording, in growable storage.
 #[derive(Allocative)]
-pub(crate) struct SPDepsMany<R> {
-    deps: MiniVec<DepEdge<R>>,
+pub(crate) struct SPDepsManyRecorder {
+    deps: MiniVec<DepEdge<Option<Revision>>>,
     /// Encoded series-parallel graph structure — tells how to read the deps
     /// list as a series-parallel graph.
     spec: MiniVec<u32>,
     trailing_deps_start: u32,
 }
 
-impl<R> Debug for SPDepsMany<R> {
+impl Debug for SPDepsManyRecorder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SeriesParallelDeps")
-            .field(
-                "deps",
-                &format!("[{}]", self.deps.iter().map(|e| e.key.index).join(",")),
-            )
-            .field("spec", &format!("[{:?}]", self.spec))
-            .field("trailing_deps_start", &self.trailing_deps_start)
-            .finish()
+        fmt_many(f, &self.deps, &self.spec, self.trailing_deps_start)
     }
 }
 
-impl<R: Copy> SPDepsMany<R> {
-    /// See [`SeriesParallelDeps::equal_ignoring_revisions`].
-    fn equal_ignoring_revisions<R2: Copy>(&self, other: &SPDepsMany<R2>) -> bool {
-        if self.spec != other.spec || self.trailing_deps_start != other.trailing_deps_start {
-            return false;
-        }
-        if self.deps.len() != other.deps.len() {
-            return false;
-        }
-        self.deps
-            .iter()
-            .zip(other.deps.iter())
-            .all(|(a, b)| a.key == b.key)
-    }
-
+impl SPDepsManyRecorder {
     fn new() -> Self {
         Self {
             deps: MiniVec::new(),
@@ -318,15 +405,11 @@ impl<R: Copy> SPDepsMany<R> {
         }
     }
 
-    fn push(&mut self, edge: DepEdge<R>) {
+    fn push(&mut self, edge: DepEdge<Option<Revision>>) {
         self.deps.push(edge);
     }
 
-    pub(crate) fn iter(&self) -> SeriesNodeIterator<'_, R> {
-        SeriesNodeIterator::new(self.deps.iter(), self.spec.iter())
-    }
-
-    fn serial_from_edges(edges: Vec<DepEdge<R>>) -> Self {
+    fn serial_from_edges(edges: Vec<DepEdge<Option<Revision>>>) -> Self {
         Self {
             deps: edges.into(),
             spec: MiniVec::new(),
@@ -336,7 +419,7 @@ impl<R: Copy> SPDepsMany<R> {
 
     fn insert_parallel(
         &mut self,
-        parallel: impl Iterator<Item = SeriesParallelDeps<R>>,
+        parallel: impl Iterator<Item = SeriesParallelDeps<Option<Revision>>>,
         new_keys: u32,
         new_specs: u32,
     ) {

@@ -790,7 +790,13 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         #[starlark(require = pos, default = Absent)] index: Option<i32>,
     ) -> anyhow::Result<Value<'v>> {
         let this = this.mutable()?;
-        let index = index.unwrap_or_else(|| (this.len() as i32) - 1);
+        let index = match index {
+            Some(index) => index,
+            None if this.len() == 0 => {
+                return Err(anyhow::anyhow!("Cannot .pop() on an empty list"));
+            }
+            None => (this.len() as i32) - 1,
+        };
         if index < 0 || index >= this.len() as i32 {
             return Err(ValueError::IndexOutOfBound(index).into());
         }
@@ -992,10 +998,9 @@ def list_result():
         );
     }
 
-    /// FIXME: The program has no index `-1`.
     #[test]
     fn test_the_error_of_pop_on_an_empty_list() {
-        assert::fail("[].pop()", "Index `-1` is out of bound");
+        assert::fail("[].pop()", "Cannot .pop() on an empty list");
         assert::fail("[1].pop(1)", "Index `1` is out of bound");
     }
 

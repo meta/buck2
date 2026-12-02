@@ -36,7 +36,6 @@ use crate::digest::UnsupportedDigestFunction;
 use crate::error::REClientError;
 use crate::error::TCode;
 use crate::metadata::RemoteExecutionMetadata;
-use crate::precondition::MissingBlobs;
 use crate::request::ActionResultRequest;
 use crate::request::DownloadRequest;
 use crate::request::ExecuteRequest;
@@ -651,7 +650,6 @@ async fn test_an_input_the_server_lost_is_uploaded_again_once_execute_names_it_m
         let blobs: [(&[u8], &TDigest); 2] = [(b"action", &action), (b"input", &input)];
         server.needing(&action, &[input.clone()]);
         run_action(&client, &blobs).await?;
-        // The client is told the server has both, and keeps that.
         assert_eq!(missing(&client, &[&action, &input]).await?, HashSet::new());
 
         // The server loses the input after the client was told it has it, so the client
@@ -679,53 +677,5 @@ async fn test_an_input_the_server_lost_is_uploaded_again_once_execute_names_it_m
             "reported in {report:?}"
         );
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_an_execution_failed_for_missing_inputs_names_them() -> anyhow::Result<()> {
-    for function in [DigestFunction::Sha256, DigestFunction::Blake3] {
-        for report in [
-            MissingInputsReport::ExecuteCall,
-            MissingInputsReport::ExecuteResponse,
-            MissingInputsReport::OperationError,
-        ] {
-            let server = FakeServer::new(&[function]).reporting_missing_inputs_in(report);
-            let client = connect(&server, [function]).await?;
-            let action = digest_of(function, b"action");
-            let inputs = [digest_of(function, b"one"), digest_of(function, b"two")];
-            upload(&client, &[(b"action", &action)]).await?;
-            server.needing(&action, &inputs);
-
-            let error = execute(&client, &action).await.unwrap_err();
-            let missing = error.downcast_ref::<MissingBlobs>();
-            assert_eq!(
-                missing.map(|missing| missing.digests.as_slice()),
-                Some(inputs.as_slice()),
-                "{function:?} in {report:?}: {error:#}"
-            );
-            let code = error
-                .downcast_ref::<REClientError>()
-                .map(|error| error.code);
-            assert_eq!(code, Some(TCode::FAILED_PRECONDITION), "{error:#}");
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn test_an_execution_failed_without_naming_blobs_names_none() -> anyhow::Result<()> {
-    let function = DigestFunction::Sha256;
-    let server = FakeServer::new(&[function]);
-    let client = connect(&server, [function]).await?;
-    let action = digest_of(function, b"action");
-
-    // The server says the action is not there, but not with a `PreconditionFailure`.
-    let error = execute(&client, &action).await.unwrap_err();
-    assert!(error.downcast_ref::<MissingBlobs>().is_none(), "{error:#}");
-    let code = error
-        .downcast_ref::<REClientError>()
-        .map(|error| error.code);
-    assert_eq!(code, Some(TCode::FAILED_PRECONDITION), "{error:#}");
     Ok(())
 }

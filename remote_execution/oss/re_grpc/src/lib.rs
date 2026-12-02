@@ -15,7 +15,6 @@ mod grpc;
 mod metadata;
 mod names;
 mod pool;
-mod precondition;
 mod request;
 mod response;
 mod stats;
@@ -33,7 +32,6 @@ pub use client::*;
 pub use error::*;
 pub use grpc::*;
 pub use metadata::*;
-pub use precondition::MissingBlobs;
 pub use request::*;
 pub use response::*;
 

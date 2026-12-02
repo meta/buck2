@@ -434,33 +434,6 @@ impl ManagedRemoteExecutionClient {
             .await
     }
 
-    /// See [`RemoteExecutionClient::reupload`].
-    pub async fn reupload(
-        &self,
-        fs: &ProjectRoot,
-        materializer: &dyn Materializer,
-        blobs: &ActionBlobs,
-        dir_path: &ProjectRelativePath,
-        input_dir: &ActionImmutableDirectory,
-        identity: Option<&ReActionIdentity<'_>>,
-        digests: &[TDigest],
-    ) -> buck2_error::Result<(UploadStats, Vec<TDigest>)> {
-        self.lock()?
-            .get()
-            .await?
-            .reupload(
-                fs,
-                materializer,
-                blobs,
-                dir_path,
-                input_dir,
-                self.use_case,
-                identity,
-                digests,
-            )
-            .await
-    }
-
     pub async fn upload_blobs(&self, blobs: &ActionBlobs) -> buck2_error::Result<UploadStats> {
         self.lock()?
             .get()

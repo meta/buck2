@@ -430,43 +430,6 @@ impl RemoteExecutionClient {
         Ok(stats)
     }
 
-    /// Uploads again those of `digests` that the action's inputs refer to, behind the CAS
-    /// semaphore; see [`Uploader::reupload`]. Returns those of `digests` that they do not refer
-    /// to.
-    pub async fn reupload(
-        &self,
-        fs: &ProjectRoot,
-        materializer: &dyn Materializer,
-        blobs: &ActionBlobs,
-        dir_path: &ProjectRelativePath,
-        input_dir: &ActionImmutableDirectory,
-        use_case: RemoteExecutorUseCase,
-        identity: Option<&ReActionIdentity<'_>>,
-        digests: &[TDigest],
-    ) -> buck2_error::Result<(UploadStats, Vec<TDigest>)> {
-        let start = Instant::now();
-        let _cas = self.data.client.cas_semaphore.acquire().await;
-        let slot_wait = Instant::now() - start;
-
-        let (mut stats, unknown) = self
-            .data
-            .uploads
-            .op(Uploader::reupload(
-                fs,
-                self,
-                materializer,
-                dir_path,
-                input_dir,
-                blobs,
-                use_case,
-                identity,
-                digests,
-            ))
-            .await?;
-        stats.phases.slot_wait = slot_wait;
-        Ok((stats, unknown))
-    }
-
     /// Uploads whichever of `blobs` the CAS does not hold, as `upload` does for an action's
     /// inputs: behind the CAS semaphore, with the presence check in front.
     pub async fn upload_blobs(

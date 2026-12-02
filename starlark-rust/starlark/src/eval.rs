@@ -58,6 +58,7 @@ use crate::eval::compiler::scope::scope_resolver_globals::ScopeResolverGlobals;
 pub use crate::eval::params::param_specs;
 use crate::eval::runtime::arguments::ArgNames;
 use crate::eval::runtime::arguments::ArgumentsFull;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::evaluator;
 use crate::syntax::DialectTypes;
 use crate::values::FrozenValueTyped;
@@ -129,7 +130,9 @@ impl<'v, 'a, 'e> Evaluator<'v, 'a, 'e> {
 
             // Set up the world to allow evaluation (do NOT use ? from now on)
 
-            self.call_stack.push(Value::new_none(), None).unwrap();
+            self.call_stack
+                .push(FrameFunction::Value(Value::new_none()), None)
+                .unwrap();
 
             // Evaluation
             let mut compiler = Compiler {
@@ -185,7 +188,7 @@ impl<'v, 'a, 'e> Evaluator<'v, 'a, 'e> {
         )?;
         // eval_module pushes an "empty" call stack frame. other places expect that first frame to be ignorable, and
         // so we push an empty frame too (otherwise things would ignore this function's own frame).
-        let res = self.with_call_stack(Value::new_none(), None, |this| {
+        let res = self.with_call_stack(FrameFunction::Value(Value::new_none()), None, |this| {
             function.invoke(&params, this)
         });
 

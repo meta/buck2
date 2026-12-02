@@ -36,6 +36,7 @@ use crate::docs::DocStringKind;
 use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::pagable::StaticValueRegistered;
 use crate::typing::Ty;
@@ -227,9 +228,11 @@ impl Member {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
         match self.kind {
-            MemberKind::Method { value, function } => {
-                eval.with_call_stack(value.at(), Some(span), |eval| function(eval, this, args))
-            }
+            MemberKind::Method { value, function } => eval.with_call_stack(
+                FrameFunction::Method(value.0.as_payload()),
+                Some(span),
+                |eval| function(eval, this, args),
+            ),
             MemberKind::Attribute(attribute) => {
                 let value = (attribute.get)(this, eval.heap())?;
                 value.invoke_with_loc(Some(span), args, eval)

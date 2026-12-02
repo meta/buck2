@@ -46,6 +46,7 @@ use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
 use crate::eval::compiler::def::Def;
 use crate::eval::runtime::arguments::ArgumentsFull;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
 use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
@@ -667,7 +668,9 @@ impl<'v> Value<'v> {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        eval.with_call_stack(self, location, |eval| self.get_ref().invoke(args, eval))
+        eval.with_call_stack(FrameFunction::Value(self), location, |eval| {
+            self.get_ref().invoke(args, eval)
+        })
     }
 
     /// Callable parameters if known.

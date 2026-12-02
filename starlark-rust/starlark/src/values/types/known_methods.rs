@@ -27,7 +27,6 @@ use crate::pagable::StarlarkDeserialize;
 use crate::pagable::StarlarkDeserializeContext;
 use crate::pagable::StarlarkSerialize;
 use crate::pagable::StarlarkSerializeContext;
-use crate::values::HeapEdge;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
@@ -41,9 +40,6 @@ use crate::values::set::value::FrozenSet;
 use crate::values::string::StarlarkStr;
 
 /// A method and the table that declares it.
-///
-/// The method is a `static`, so it is immortal and is brought to the brand of the heap in use
-/// through [`HeapEdge::immortal`].
 #[derive(Clone, Copy)]
 pub(crate) struct KnownMethod {
     /// The address of the table of the type the method is defined by. A receiver whose vtable
@@ -93,8 +89,8 @@ impl KnownMethod {
     }
 
     #[inline]
-    pub(crate) fn to_value<'v>(&self) -> Value<'v> {
-        HeapEdge::immortal().rebrand(self.method).to_value()
+    pub(crate) fn method(&self) -> &'static NativeMethod {
+        self.method.as_ref()
     }
 
     #[inline]

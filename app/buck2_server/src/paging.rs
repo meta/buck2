@@ -456,7 +456,7 @@ pub(crate) fn page_out_in_progress() -> bool {
 }
 
 /// Whether the running idle page-out has been asked to cancel. Passed to
-/// [`Dice::page_out_cancellable`] as its cancel check (polled per key).
+/// [`Dice::page_out_cancellable`] as its cancel check (polled per row written).
 fn page_out_cancelled() -> bool {
     PAGE_OUT.load(Ordering::Relaxed) == CANCELLED
 }

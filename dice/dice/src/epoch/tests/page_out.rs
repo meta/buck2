@@ -3187,6 +3187,13 @@ fn rows_discarded(dice: &Dice) -> u64 {
         .data_keys_discarded
 }
 
+fn cancel_once_a_row_is_stored() -> bool {
+    if STAGED_ROWS_STORED.load(Ordering::SeqCst) >= 1 {
+        STAGED_PAGE_OUT_CANCELLED.store(true, Ordering::SeqCst);
+    }
+    staged_page_out_cancelled()
+}
+
 fn staged_page_out_cancelled() -> bool {
     STAGED_PAGE_OUT_CANCELLED.load(Ordering::SeqCst)
 }
@@ -3400,6 +3407,70 @@ impl Key for RoundtripArcKey {
     fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
         PagableValueSerialize::new()
     }
+}
+
+#[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
+#[pagable_typetag(DiceKeyDyn)]
+struct ThreeArcsKey;
+
+#[async_trait]
+impl Key for ThreeArcsKey {
+    type Value = Arc<Vec<Arc<Vec<u8>>>>;
+
+    async fn compute(
+        &self,
+        _ctx: &mut DiceComputations,
+        _cancel: &CancellationContext,
+    ) -> Self::Value {
+        Arc::new((0..3).map(|i| Arc::new(vec![i; 32])).collect())
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::Compare(|a, b| a == b)
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        PagableValueSerialize::new()
+    }
+}
+
+/// A cancelled page-out stops at the next row, part of the way through the value it is
+/// writing. That value was not found to be unpageable, so the next page-out writes it.
+#[tokio::test]
+async fn cancelled_page_out_stops_inside_a_value() -> anyhow::Result<()> {
+    let _serial = PAGE_OUT_RACE_TEST_LOCK.lock().await;
+    let backing = InMemoryPagableStorage::new();
+    let storage = Arc::new(StagedCommitStorage::new(backing.handle(), u64::MAX));
+    let (dice, root) = make_dice(DiceStorage::new(storage.dupe() as Arc<dyn PagableStorage>)).await;
+    let tx = dice.updater(root).commit().await;
+    tx.compute(&ThreeArcsKey).await?;
+    drop(tx);
+    dice.wait_for_idle().await;
+
+    dice.page_out_cancellable(cancel_once_a_row_is_stored, Vec::new())
+        .await?;
+    assert_eq!(
+        storage.stored.lock().expect("stored keys lock").len(),
+        1,
+        "the value has five rows: three arcs, the arc that holds them, and its own"
+    );
+    let counts = dice.pagable_node_counts().await;
+    assert_eq!((counts.candidates, counts.paged_out), (1, 0));
+    assert_eq!(
+        rows_discarded(&dice),
+        1,
+        "the one row was written for a value that was not paged out"
+    );
+
+    dice.page_out().await?;
+    let counts = dice.pagable_node_counts().await;
+    assert_eq!((counts.candidates, counts.paged_out), (0, 1));
+    assert_eq!(
+        rows_discarded(&dice),
+        1,
+        "the second page-out paged out the value it wrote"
+    );
+    Ok(())
 }
 
 #[tokio::test]

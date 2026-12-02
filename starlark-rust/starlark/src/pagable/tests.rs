@@ -423,6 +423,7 @@ a.append(a)
             .page_out_item(data, arcs, &finished, storage_ctx)
             .map_err(|e| match e {
                 PageOutError::Failed(e) => crate::Error::new_other(e),
+                PageOutError::Cancelled => panic!("unexpected Cancelled"),
                 PageOutError::AlreadyFailed => {
                     crate::Error::new_other(anyhow::anyhow!("page out reported AlreadyFailed"))
                 }

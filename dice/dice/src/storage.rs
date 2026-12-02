@@ -528,7 +528,7 @@ impl DiceStorage {
     /// existing `DataKey` (on-disk copy still valid), no serialization is needed.
     /// For entries without, the value is serialized via the key's `ValueSerialize`.
     ///
-    /// Stops after the current chunk if `cancelled` is set, leaving the remaining
+    /// Stops before the next row once `cancelled` returns true, leaving the remaining
     /// keys paged in (a valid state). Pass an always-`false` flag for an
     /// uninterruptible page-out.
     pub(crate) async fn page_out(
@@ -875,18 +875,19 @@ impl DiceStorage {
                 PageOutItem::Root(root) => {
                     let mut serializer = SerializerForPaging::new(self.storage.storage_context());
                     root.serialize(&mut serializer)?;
-                    if let Some((data_key, _, ticket, rows)) =
-                        self.write_row(serializer, finished)?
-                    {
-                        pending_roots.push((root, data_key), ticket, rows);
+                    match self.write_row(serializer, finished, cancelled) {
+                        Ok((data_key, _, ticket, rows)) => {
+                            pending_roots.push((root, data_key), ticket, rows);
+                        }
+                        Err(PageOutError::AlreadyFailed) => {}
+                        Err(PageOutError::Cancelled) => break,
+                        Err(PageOutError::Failed(e)) => return Err(e),
                     }
                     continue;
                 }
             };
-            if let Some((data_key, serialized_bytes, ticket, rows)) =
-                self.page_out_value(&key_dyn, &value, finished)?
-            {
-                pending.push(
+            match self.page_out_value(&key_dyn, &value, finished, cancelled) {
+                Ok(Some((data_key, serialized_bytes, ticket, rows))) => pending.push(
                     (
                         dice_key,
                         PageOutResult {
@@ -897,9 +898,13 @@ impl DiceStorage {
                     ),
                     ticket,
                     rows,
-                );
-            } else {
-                non_pageable.push((dice_key, value));
+                ),
+                Ok(None) | Err(PageOutError::AlreadyFailed) => {
+                    non_pageable.push((dice_key, value));
+                }
+                // The value was not written, which says nothing about whether it can be.
+                Err(PageOutError::Cancelled) => break,
+                Err(PageOutError::Failed(e)) => return Err(e),
             }
         }
         // No flush here: flushing per worker slice makes the effective
@@ -915,13 +920,14 @@ impl DiceStorage {
 
     /// Writes `value` and everything it references, and returns its key, the size of its
     /// own row, the ticket that covers its rows, and how many rows this wrote. `None` if
-    /// the value was not written.
+    /// the value has no serializer.
     fn page_out_value(
         &self,
         key_dyn: &DiceKeyErased,
         value: &DiceValidValue,
         finished: &ArcSerCache,
-    ) -> anyhow::Result<Option<(DataKey, u64, WriteTicket, usize)>> {
+        cancelled: PageOutCancel,
+    ) -> Result<Option<(DataKey, u64, WriteTicket, usize)>, PageOutError> {
         let storage_context = self.storage.storage_context();
         let mut serializer = SerializerForPaging::new(storage_context);
         let serialize_result = match key_dyn {
@@ -938,31 +944,30 @@ impl DiceStorage {
                 );
                 Ok(None)
             }
-            Some(Err(e)) => Err(e),
-            Some(Ok(())) => self.write_row(serializer, finished),
+            Some(Err(e)) => Err(PageOutError::Failed(e)),
+            Some(Ok(())) => self.write_row(serializer, finished, cancelled).map(Some),
         }
     }
 
     /// Writes what `serializer` holds as a row. Returns the row's key, how many bytes it
     /// serialized to, the ticket that says when its rows have committed, and how many rows
-    /// this wrote; or `None` when a write in another worker of this page-out already failed.
+    /// this wrote.
     fn write_row(
         &self,
         serializer: SerializerForPaging<'_>,
         finished: &ArcSerCache,
-    ) -> anyhow::Result<Option<(DataKey, u64, WriteTicket, usize)>> {
+        cancelled: PageOutCancel,
+    ) -> Result<(DataKey, u64, WriteTicket, usize), PageOutError> {
         let (data, arcs) = serializer.finish();
         let serialized_bytes = data.len() as u64;
-        match self.storage.page_out_item_ticketed(
+        let (data_key, ticket, rows) = self.storage.page_out_item_ticketed(
             data,
             arcs,
             finished,
             self.storage.storage_context(),
-        ) {
-            Ok((data_key, ticket, rows)) => Ok(Some((data_key, serialized_bytes, ticket, rows))),
-            Err(PageOutError::Failed(e)) => Err(e),
-            Err(PageOutError::AlreadyFailed) => Ok(None),
-        }
+            &cancelled,
+        )?;
+        Ok((data_key, serialized_bytes, ticket, rows))
     }
 
     /// Rehydrate all paged-out values in parallel, sending rehydrate messages

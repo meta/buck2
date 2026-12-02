@@ -302,6 +302,7 @@ fn serialize_shared_arc_items(
                 .page_out_item(data, arcs, &finished, storage_context)
                 .map_err(|e| match e {
                     PageOutError::Failed(e) => e,
+                    PageOutError::Cancelled => panic!("unexpected Cancelled"),
                     PageOutError::AlreadyFailed => {
                         panic!("unexpected AlreadyFailed")
                     }
@@ -380,6 +381,7 @@ fn try_page_out_item_ticketed(
     finished: &ArcSerCache,
     tag: u8,
     arcs: &[&dyn PagableSerialize],
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<DataKey, PageOutError> {
     let storage_context = storage.storage_context();
     let mut serializer = SerializerForPaging::new(storage_context);
@@ -391,7 +393,7 @@ fn try_page_out_item_ticketed(
     }
     let (data, arcs) = serializer.finish();
     let (key, _ticket, _rows) =
-        storage.page_out_item_ticketed(data, arcs, finished, storage_context)?;
+        storage.page_out_item_ticketed(data, arcs, finished, storage_context, cancelled)?;
     Ok(key)
 }
 
@@ -401,8 +403,10 @@ fn page_out_item_ticketed(
     tag: u8,
     arcs: &[&dyn PagableSerialize],
 ) -> anyhow::Result<DataKey> {
-    try_page_out_item_ticketed(storage, finished, tag, arcs).map_err(|error| match error {
+    try_page_out_item_ticketed(storage, finished, tag, arcs, &|| false).map_err(|error| match error
+    {
         PageOutError::Failed(error) => error,
+        PageOutError::Cancelled => panic!("unexpected Cancelled"),
         PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
     })
 }
@@ -452,6 +456,7 @@ fn page_out_holder_on_thread(
     storage: &Arc<CountingStorage>,
     finished: &Arc<ArcSerCache>,
     holder: &Arc<HoldsGatedValue>,
+    cancelled: impl Fn() -> bool + Send + 'static,
 ) -> mpsc::Receiver<Result<DataKey, PageOutError>> {
     let storage = storage.dupe();
     let finished = finished.dupe();
@@ -463,6 +468,7 @@ fn page_out_holder_on_thread(
             &finished,
             0,
             &[&holder],
+            &cancelled,
         ))
     });
     receiver
@@ -481,9 +487,9 @@ fn failed_item_releases_the_arcs_it_claimed() {
     let gated = Arc::new(GatedValue::failing());
     let holder = Arc::new(HoldsGatedValue(gated.dupe()));
 
-    let claimer = page_out_holder_on_thread(&storage, &finished, &holder);
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, || false);
     gated.started.wait();
-    let waiter = page_out_holder_on_thread(&storage, &finished, &holder);
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, || false);
     gated.release.wait();
 
     assert!(matches!(
@@ -496,6 +502,80 @@ fn failed_item_releases_the_arcs_it_claimed() {
             Ok(Err(PageOutError::AlreadyFailed))
         ),
         "the item that waited for the claimed arc is still waiting"
+    );
+}
+
+/// An item waiting for an arc that a cancelled item claimed is cancelled too. The arc
+/// did not fail to serialize, and the waiting item does not report that it did.
+#[test]
+fn item_waiting_for_an_arc_of_a_cancelled_item_is_cancelled() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let waiter_checks = Arc::new(AtomicUsize::new(0));
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, {
+        let cancelled = cancelled.dupe();
+        move || cancelled.load(Ordering::SeqCst)
+    });
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, {
+        let cancelled = cancelled.dupe();
+        let waiter_checks = waiter_checks.dupe();
+        move || {
+            waiter_checks.fetch_add(1, Ordering::SeqCst);
+            cancelled.load(Ordering::SeqCst)
+        }
+    });
+    // The waiter asks once before it reaches the claimed arc, and then waits for it.
+    let asked_by = Instant::now() + ITEM_TIMEOUT;
+    while waiter_checks.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < asked_by,
+            "the item never asked whether it was cancelled"
+        );
+        std::thread::yield_now();
+    }
+    cancelled.store(true, Ordering::SeqCst);
+    gated.release.wait();
+
+    for item in [claimer, waiter] {
+        assert!(matches!(
+            item.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::Cancelled))
+        ));
+    }
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        0,
+        "no row is written after the cancellation"
+    );
+}
+
+/// A cancelled item stops at the next row it would write, not once it has written
+/// everything it references.
+#[test]
+fn cancelled_item_writes_no_further_row() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::new(mem.handle());
+    let arcs: Vec<Arc<Vec<u8>>> = (0..3).map(|i| Arc::new(vec![i; 8])).collect();
+    let arcs: Vec<&dyn PagableSerialize> = arcs
+        .iter()
+        .map(|arc| arc as &dyn PagableSerialize)
+        .collect();
+
+    let result = try_page_out_item_ticketed(&storage, &ArcSerCache::new(), 0, &arcs, &|| {
+        storage.store_count.load(Ordering::SeqCst) >= 1
+    });
+
+    assert!(matches!(result, Err(PageOutError::Cancelled)));
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        1,
+        "the item has three arcs and a row of its own to write"
     );
 }
 
@@ -512,6 +592,7 @@ fn page_out_paused_lookup_arc(
         .page_out_item(data, arcs, &ArcSerCache::new(), storage_context)
         .map_err(|error| match error {
             PageOutError::Failed(error) => error,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => {
                 anyhow::anyhow!("a separate serialization cache cannot already be failed")
             }
@@ -546,6 +627,7 @@ fn check_concrete_and_dyn_arc_views(dyn_first: bool) -> anyhow::Result<()> {
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     assert_eq!(finished.len(), 2);
@@ -865,6 +947,7 @@ fn unread_native_field_serializes_to_another_storage() -> anyhow::Result<()> {
         .page_out_item(bytes, arcs, &ArcSerCache::new(), context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => anyhow::anyhow!("unexpected prior page-out failure"),
         })?;
     drop(de);
@@ -985,6 +1068,7 @@ async fn page_out_does_not_duplicate_arc_serialization() -> anyhow::Result<()> {
                     .page_out_item(data, arcs, &finished, storage_context)
                     .map_err(|e| match e {
                         PageOutError::Failed(e) => e,
+                        PageOutError::Cancelled => panic!("unexpected Cancelled"),
                         PageOutError::AlreadyFailed => {
                             panic!("unexpected AlreadyFailed")
                         }
@@ -1053,6 +1137,7 @@ fn page_out_reuses_data_key_recorded_during_deserialization() -> anyhow::Result<
         .page_out_item(data, arcs, &first_finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1076,6 +1161,7 @@ fn page_out_reuses_data_key_recorded_during_deserialization() -> anyhow::Result<
         .page_out_item(data, arcs, &second_finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1602,6 +1688,7 @@ fn concurrent_page_ins_of_one_key_deserialize_once() -> anyhow::Result<()> {
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     drop(original);
@@ -1658,6 +1745,7 @@ async fn page_in_reuses_pagable_arc_identity_without_pinning_it() -> anyhow::Res
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1698,6 +1786,7 @@ async fn page_in_of_pinned_pagable_arc_does_not_pin_it_through_the_cache() -> an
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
     storage.flush()?;
@@ -1743,6 +1832,7 @@ fn page_in_reuses_arc_still_resident_after_page_out() -> anyhow::Result<()> {
         .page_out_item(data, arcs, &finished, storage_context)
         .map_err(|e| match e {
             PageOutError::Failed(e) => e,
+            PageOutError::Cancelled => panic!("unexpected Cancelled"),
             PageOutError::AlreadyFailed => panic!("unexpected AlreadyFailed"),
         })?;
 

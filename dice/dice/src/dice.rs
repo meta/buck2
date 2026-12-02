@@ -43,9 +43,10 @@ use crate::storage::ReclaimOptions;
 use crate::updater::TransactionUpdater;
 
 /// Cancellation check for [`Dice::page_out_cancellable`]: returns `true` when the
-/// in-progress page-out should stop promptly. Polled per key, so it must be cheap
-/// and lock-free. A capture-free `fn`, so it needs no allocation and is `Copy`ed
-/// into each page-out worker.
+/// in-progress page-out should stop promptly. Polled before each row the page-out
+/// writes, so it must be cheap and lock-free, and once it returns `true` it must
+/// keep returning `true` until the page-out returns. A capture-free `fn`, so it
+/// needs no allocation and is `Copy`ed into each page-out worker.
 pub type PageOutCancel = fn() -> bool;
 
 /// How soon after a version's computations stop making progress they are first checked for
@@ -496,7 +497,7 @@ impl Dice {
     }
 
     /// Like [`Dice::page_out`], but stops promptly once `cancelled` returns true
-    /// (checked per key), leaving a partially paged-out graph (a valid state —
+    /// (checked before each row it writes), leaving a partially paged-out graph (a valid state —
     /// paged-out values hydrate back on demand). Used by automatic idle page-out
     /// so it can yield promptly when a new command starts.
     ///

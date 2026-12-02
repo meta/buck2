@@ -1711,9 +1711,10 @@ mod tests {
         let (data, arcs) = serializer.finish();
         let finished = ArcSerCache::new();
         let (item_key, ticket, _rows) = storage
-            .page_out_item_ticketed(data, arcs, &finished, context)
+            .page_out_item_ticketed(data, arcs, &finished, context, &|| false)
             .map_err(|error| match error {
                 PageOutError::Failed(error) => error,
+                PageOutError::Cancelled => panic!("unexpected Cancelled"),
                 PageOutError::AlreadyFailed => anyhow::anyhow!("a fresh cache cannot have failed"),
             })?;
 

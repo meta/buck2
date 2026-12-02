@@ -611,7 +611,7 @@ pub trait PagableStorage: Send + Sync + 'static {
     ///
     /// Returns `Err(PageOutError::Failed(e))` when this worker
     /// hit the original error, or `Err(PageOutError::AlreadyFailed)`
-    /// when a nested arc failed in another worker.
+    /// when a nested arc failed in another worker. Nothing cancels it.
     fn page_out_item(
         &self,
         item_data: Vec<u8>,
@@ -620,7 +620,9 @@ pub trait PagableStorage: Send + Sync + 'static {
         storage_context: &StorageContext,
     ) -> Result<DataKey, PageOutError> {
         let (key, _ticket, _rows) =
-            self.page_out_item_ticketed(item_data, item_arcs, finished, storage_context)?;
+            self.page_out_item_ticketed(item_data, item_arcs, finished, storage_context, &|| {
+                false
+            })?;
         finished.bind_covered(self, &self.commit_frontier());
         Ok(key)
     }
@@ -632,12 +634,19 @@ pub trait PagableStorage: Send + Sync + 'static {
     /// claimed. The arcs it writes are left in `finished` until the caller
     /// binds them with [`ArcSerCache::bind_covered`] once their rows have
     /// committed.
+    ///
+    /// `cancelled` is asked before each row is written. Once it returns true the
+    /// item's row is not written and this returns [`PageOutError::Cancelled`].
+    /// From then on it has to return true to every item that shares `finished`:
+    /// the arcs the cancelled item claimed stay unwritten, and an item that
+    /// waited for one of them asks `cancelled` why.
     fn page_out_item_ticketed(
         &self,
         item_data: Vec<u8>,
         item_arcs: Vec<Box<dyn ArcEraseDyn>>,
         finished: &ArcSerCache,
         storage_context: &StorageContext,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<(DataKey, WriteTicket, usize), PageOutError> {
         enum Task {
             Start {
@@ -677,12 +686,20 @@ pub trait PagableStorage: Send + Sync + 'static {
             })
             .collect();
 
-        while let Some(task) = tasks.pop() {
+        loop {
+            // One item reaches every arc below it, which can be most of what a page-out
+            // writes, so a check between items alone would not stop it.
+            if cancelled() {
+                return Err(PageOutError::Cancelled);
+            }
+            let Some(task) = tasks.pop() else {
+                break;
+            };
             match task {
                 Task::Start { arc, slot } => {
                     let Some(slot) = slot.try_claim() else {
                         let Some((key, ticket)) = slot.wait() else {
-                            return Err(PageOutError::AlreadyFailed);
+                            return Err(not_written_elsewhere(cancelled));
                         };
                         written.push((arc, key, ticket));
                         continue;
@@ -731,7 +748,7 @@ pub trait PagableStorage: Send + Sync + 'static {
                     data,
                     child_slots,
                 } => {
-                    let (key, ticket) = resolve_and_store(self, data, &child_slots)?;
+                    let (key, ticket) = resolve_and_store(self, data, &child_slots, cancelled)?;
                     arc_rows += 1;
                     slot.set_success(key, ticket);
                     written.push((arc, key, ticket));
@@ -742,8 +759,17 @@ pub trait PagableStorage: Send + Sync + 'static {
         if !written.is_empty() {
             finished.unbound.lock().append(&mut written);
         }
-        let (key, ticket) = resolve_and_store(self, item_data, &item_slots)?;
+        let (key, ticket) = resolve_and_store(self, item_data, &item_slots, cancelled)?;
         Ok((key, ticket, arc_rows + 1))
+    }
+}
+
+/// Why an arc that another item claimed was not written.
+fn not_written_elsewhere(cancelled: &dyn Fn() -> bool) -> PageOutError {
+    if cancelled() {
+        PageOutError::Cancelled
+    } else {
+        PageOutError::AlreadyFailed
     }
 }
 
@@ -751,12 +777,13 @@ fn resolve_and_store(
     storage: &(impl PagableStorage + ?Sized),
     data: Vec<u8>,
     child_slots: &[Arc<ArcSerSlot>],
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(DataKey, WriteTicket), PageOutError> {
     let mut keys = Vec::with_capacity(child_slots.len());
     let mut ticket = WriteTicket::DURABLE;
     for slot in child_slots {
         let Some((key, child_ticket)) = slot.wait() else {
-            return Err(PageOutError::AlreadyFailed);
+            return Err(not_written_elsewhere(cancelled));
         };
         keys.push(key);
         ticket = ticket.join(child_ticket);
@@ -775,6 +802,9 @@ pub enum PageOutError {
     /// Arc failed to serialize on another worker, error already propagated.
     #[error("page-out already failed on another worker")]
     AlreadyFailed,
+    /// The page-out was cancelled before the item was written.
+    #[error("page-out cancelled")]
+    Cancelled,
 }
 
 /// Slot for tracking an in-progress or completed arc serialization.

@@ -222,7 +222,7 @@ impl<'v, K, V> StarlarkDict<'v, K, V> {
     /// iterated. Not public, for that panic: the crate's own code holds it across nothing
     /// that could read the dict.
     #[inline]
-    pub(crate) fn mutable(self) -> crate::Result<DictMut<'v>> {
+    pub(crate) fn mutable(self) -> anyhow::Result<DictMut<'v>> {
         self.repr.to_mut()
     }
 

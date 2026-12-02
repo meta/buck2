@@ -287,8 +287,12 @@ impl<'v> SetRepr<'v> {
     }
 
     /// The set, to change it: an error if it is frozen or being iterated.
+    ///
+    /// The error is an `anyhow::Error` so that each method reports it under the kind it always
+    /// has: a method that returns an `anyhow::Result` as a native error, one that returns the
+    /// crate's as any other. buck2 names the kind in the category of an error.
     #[inline]
-    pub(crate) fn to_mut(self) -> crate::Result<SetMut<'v>> {
+    pub(crate) fn to_mut(self) -> anyhow::Result<SetMut<'v>> {
         match self {
             SetRepr::Unfrozen(x) => match x.as_ref().0.try_borrow_mut() {
                 Ok(aref) => Ok(SetMut { aref }),
@@ -309,8 +313,8 @@ impl<'v> SetRepr<'v> {
 
 #[cold]
 #[inline(never)]
-fn cannot_mutate(error: ValueError) -> crate::Error {
-    crate::Error::new_other(error)
+fn cannot_mutate(error: ValueError) -> anyhow::Error {
+    error.into()
 }
 
 #[starlark_value(type = "set", type_expr = by_hand, methods = methods::set_methods)]

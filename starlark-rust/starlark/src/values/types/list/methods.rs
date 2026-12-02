@@ -25,14 +25,12 @@ use crate as starlark;
 use crate::environment::MethodsBuilder;
 use crate::values::Absent;
 use crate::values::Heap;
-use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
 use crate::values::list::StarlarkList;
 use crate::values::none::NoneOr;
 use crate::values::none::NoneType;
-use crate::values::types::list::value::ListData;
 use crate::values::typing::StarlarkIter;
 
 /// The error of `index` and `remove` for an item the list does not have. Out of line, with its
@@ -44,10 +42,6 @@ fn not_found<'v>(needle: Value<'v>, list: Value<'v>, what: &str) -> starlark::Er
     anyhow::anyhow!("Element '{}' not found in {}'{}'", needle, what, list).into()
 }
 
-// The methods take the receiver as a plain value and read it as a list in their bodies. A
-// receiver typed `StarlarkList` is converted before the arguments are, and the method then
-// tells the list's representations apart a second time where it reads the list: that measured
-// 5 to 7 instructions a call.
 #[starlark_module]
 pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// [list.append](
@@ -68,11 +62,11 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// # "#);
     /// ```
     fn append<'v>(
-        this: Value<'v>,
+        this: StarlarkList<'v>,
         #[starlark(require = pos)] el: Value<'v>,
         heap: Heap<'v>,
     ) -> anyhow::Result<NoneType> {
-        let this = ListData::from_value_mut(this)?;
+        let this = this.mutable()?;
         this.push(el, heap);
         Ok(NoneType)
     }
@@ -91,8 +85,8 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// x == []
     /// # "#);
     /// ```
-    fn clear(this: Value) -> anyhow::Result<NoneType> {
-        let this = ListData::from_value_mut(this)?;
+    fn clear<'v>(this: StarlarkList<'v>) -> anyhow::Result<NoneType> {
+        let this = this.mutable()?;
         this.clear();
         Ok(NoneType)
     }
@@ -116,12 +110,12 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// # "#);
     /// ```
     fn extend<'v>(
-        this: Value<'v>,
+        this: StarlarkList<'v>,
         #[starlark(require = pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneType> {
-        let res = ListData::from_value_mut(this)?;
-        if this.ptr_eq(other.to_value()) {
+        let res = this.mutable()?;
+        if this.to_value().ptr_eq(other.to_value()) {
             // If the types alias, we can't borrow the `other` for iteration.
             // But we can do something smarter to double the elements
             res.double(heap);
@@ -161,14 +155,13 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// ```
     #[starlark(speculative_exec_safe)]
     fn index<'v>(
-        this: Value<'v>,
+        this: StarlarkList<'v>,
         #[starlark(require = pos)] needle: Value<'v>,
         #[starlark(require = pos, default = NoneType)] start: NoneOr<i32>,
         #[starlark(require = pos, default = NoneType)] end: NoneOr<i32>,
     ) -> starlark::Result<i32> {
-        let list = <StarlarkList>::unpack_value_err(this)?;
         // `equals` runs no Starlark code, so the list does not change under the slice.
-        let content = list.content();
+        let content = this.content();
         let (start, end) =
             convert_indices(content.len() as i32, start.into_option(), end.into_option());
         if let Some(haystack) = content.get(start..end) {
@@ -178,7 +171,7 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
                 }
             }
         }
-        Err(not_found(needle, this, ""))
+        Err(not_found(needle, this.to_value(), ""))
     }
 
     /// [list.insert](
@@ -203,12 +196,12 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// # "#);
     /// ```
     fn insert<'v>(
-        this: Value<'v>,
+        this: StarlarkList<'v>,
         #[starlark(require = pos)] index: i32,
         #[starlark(require = pos)] el: Value<'v>,
         heap: Heap<'v>,
     ) -> anyhow::Result<NoneType> {
-        let this = ListData::from_value_mut(this)?;
+        let this = this.mutable()?;
         let index = convert_index(this.len() as i32, index);
         this.insert(index, el, heap);
         Ok(NoneType)
@@ -236,10 +229,10 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// # )"#);
     /// ```
     fn pop<'v>(
-        this: Value<'v>,
+        this: StarlarkList<'v>,
         #[starlark(require = pos, default = Absent)] index: Option<i32>,
     ) -> anyhow::Result<Value<'v>> {
-        let this = ListData::from_value_mut(this)?;
+        let this = this.mutable()?;
         let index = index.unwrap_or_else(|| (this.len() as i32) - 1);
         if index < 0 || index >= this.len() as i32 {
             return Err(ValueError::IndexOutOfBound(index).into());
@@ -282,13 +275,12 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
     /// # "#, "not found");
     /// ```
     fn remove<'v>(
-        this: Value<'v>,
+        this: StarlarkList<'v>,
         #[starlark(require = pos)] needle: Value<'v>,
     ) -> starlark::Result<NoneType> {
-        let list = <StarlarkList>::unpack_value_err(this)?;
         // `equals` runs no Starlark code, so the list does not change under the slice.
         let mut position = None;
-        for (i, v) in list.content().iter().enumerate() {
+        for (i, v) in this.content().iter().enumerate() {
             // Starlark equality can fail (e.g. on recursive values); report that rather
             // than treating the element as unequal.
             if v.equals(needle)? {
@@ -297,9 +289,9 @@ pub(crate) fn list_methods(builder: &mut MethodsBuilder) {
             }
         }
         let Some(position) = position else {
-            return Err(not_found(needle, this, "list "));
+            return Err(not_found(needle, this.to_value(), "list "));
         };
-        list.mutable()?.remove(position);
+        this.mutable()?.remove(position);
         Ok(NoneType)
     }
 }

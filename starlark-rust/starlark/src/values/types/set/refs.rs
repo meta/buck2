@@ -16,7 +16,6 @@
  */
 
 use std::cell::Ref;
-use std::cell::RefCell;
 use std::cell::RefMut;
 
 use dupe::Dupe;
@@ -24,8 +23,6 @@ use either::Either;
 
 use super::value::SetData;
 use crate::values::Value;
-use crate::values::ValueError;
-use crate::values::set::value::SetGen;
 
 /// A set, borrowed: it cannot be changed while this is alive. What is public borrows a set
 /// inside [`StarlarkSet`](crate::values::set::StarlarkSet)'s methods and iterators.
@@ -59,33 +56,4 @@ impl<'v> Dupe for SetRef<'v> {}
 /// holds it across nothing that could.
 pub(crate) struct SetMut<'v> {
     pub(crate) aref: RefMut<'v, SetData<'v>>,
-}
-
-impl<'v> SetMut<'v> {
-    /// Downcast the value to a mutable set reference.
-    #[inline]
-    pub(crate) fn from_value(x: Value<'v>) -> anyhow::Result<SetMut<'v>> {
-        #[derive(thiserror::Error, Debug)]
-        #[error("Value is not set, value type: `{0}`")]
-        struct NotSetError(&'static str);
-
-        #[cold]
-        #[inline(never)]
-        fn error<'v>(x: Value<'v>) -> anyhow::Error {
-            if x.downcast_ref::<SetGen<SetData<'v>>>().is_some() {
-                ValueError::CannotMutateImmutableValue.into()
-            } else {
-                NotSetError(x.get_type()).into()
-            }
-        }
-
-        let ptr = x.downcast_ref::<SetGen<RefCell<SetData<'v>>>>();
-        match ptr {
-            None => Err(error(x)),
-            Some(ptr) => match ptr.0.try_borrow_mut() {
-                Ok(x) => Ok(SetMut { aref: x }),
-                Err(_) => Err(ValueError::MutationDuringIteration.into()),
-            },
-        }
-    }
 }

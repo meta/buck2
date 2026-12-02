@@ -21,47 +21,19 @@ use std::mem;
 
 use either::Either;
 use starlark_derive::starlark_module;
-use starlark_syntax::internal_error;
 
 use crate as starlark;
 use crate::environment::MethodsBuilder;
 use crate::values::Absent;
 use crate::values::EmptyDict;
 use crate::values::Heap;
-use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
-use crate::values::dict::DictMut;
 use crate::values::dict::StarlarkDict;
 use crate::values::list::AllocList;
 use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::typing::StarlarkIter;
-
-/// The receiver of a method that reads the dict, as a dict.
-///
-/// The methods take the receiver as a plain value and read it here, in their bodies: a
-/// receiver typed `StarlarkDict` is converted before the arguments are, and the method then
-/// tells the dict's representations apart a second time where it reads the dict. And this is
-/// `StarlarkDict::from_value` rather than a conversion to `dict[typing.Any, typing.Any]`,
-/// which borrows the dict to look at its entries although there is nothing to check about
-/// them: that measured 2 instructions on `d.get(k)`.
-#[inline(always)]
-fn this_dict<'v>(this: Value<'v>) -> starlark::Result<StarlarkDict<'v>> {
-    #[cold]
-    #[inline(never)]
-    fn not_a_dict<'v>(this: Value<'v>) -> starlark::Error {
-        match <StarlarkDict>::unpack_value_err(this) {
-            Err(e) => e,
-            Ok(_) => internal_error!("The receiver is a dict and was not read as one"),
-        }
-    }
-
-    match StarlarkDict::from_value(this) {
-        Some(dict) => Ok(dict),
-        None => Err(not_a_dict(this)),
-    }
-}
 
 // `items`, `keys` and `values` borrow the dict and iterate the borrow by reference. The dict's
 // own iterators hold the borrow, and one of those moved into the allocation of the list
@@ -82,8 +54,8 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// x == {}
     /// # "#);
     /// ```
-    fn clear(this: Value) -> anyhow::Result<NoneType> {
-        let mut this = DictMut::from_value(this)?;
+    fn clear<'v>(this: StarlarkDict<'v>) -> anyhow::Result<NoneType> {
+        let mut this = this.mutable()?;
         this.aref.clear();
         Ok(NoneType)
     }
@@ -112,11 +84,11 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// ```
     #[starlark(speculative_exec_safe)]
     fn get<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         #[starlark(require = pos)] key: Value<'v>,
         #[starlark(require = pos, default = NoneType)] default: Value<'v>,
     ) -> starlark::Result<Value<'v>> {
-        match this_dict(this)?.get(key)? {
+        match this.get(key)? {
             None => Ok(default),
             Some(x) => Ok(x),
         }
@@ -137,10 +109,10 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// # "#);
     /// ```
     fn items<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkList<'v, (Value<'v>, Value<'v>)>>> {
-        let this = this_dict(this)?.borrowed();
+        let this = this.borrowed();
         Ok(heap.alloc(AllocList(this.iter())))
     }
 
@@ -159,10 +131,10 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// ```
     #[starlark(speculative_exec_safe)]
     fn keys<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
-        let this = this_dict(this)?.borrowed();
+        let this = this.borrowed();
         Ok(heap.alloc(AllocList(this.keys())))
     }
 
@@ -200,11 +172,11 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// # "#, "not found");
     /// ```
     fn pop<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         #[starlark(require = pos)] key: Value<'v>,
         #[starlark(default = Absent)] default: Option<Value<'v>>,
     ) -> starlark::Result<Value<'v>> {
-        let mut me = DictMut::from_value(this)?;
+        let mut me = this.mutable()?;
         match me.aref.remove_hashed(key.get_hashed()?) {
             Some(x) => Ok(x),
             None => match default {
@@ -214,7 +186,7 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
                     Err(anyhow::anyhow!(
                         "Key `{}` not found in dictionary `{}`",
                         key.to_repr(),
-                        this.to_repr()
+                        this.to_value().to_repr()
                     )
                     .into())
                 }
@@ -251,8 +223,8 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// {}.popitem()   # error: empty dict
     /// # "#, "empty dict");
     /// ```
-    fn popitem<'v>(this: Value<'v>) -> anyhow::Result<(Value<'v>, Value<'v>)> {
-        let mut this = DictMut::from_value(this)?;
+    fn popitem<'v>(this: StarlarkDict<'v>) -> anyhow::Result<(Value<'v>, Value<'v>)> {
+        let mut this = this.mutable()?;
 
         match this.aref.content.shift_remove_index(0) {
             Some((k, v)) => Ok((k, v)),
@@ -290,11 +262,11 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// # )"#)
     /// ```
     fn setdefault<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         #[starlark(require = pos)] key: Value<'v>,
         #[starlark(require = pos, default = NoneType)] default: Value<'v>,
     ) -> starlark::Result<Value<'v>> {
-        let mut this = DictMut::from_value(this)?;
+        let mut this = this.mutable()?;
         let key = key.get_hashed()?;
         match this.aref.content.entry_hashed(key) {
             starlark_map::small_map::Entry::Occupied(e) => Ok(*e.get()),
@@ -335,7 +307,7 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// # "#);
     /// ```
     fn update<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         #[starlark(require = pos, default = EmptyDict)] pairs: ValueOf<
             'v,
             Either<StarlarkDict<'v>, StarlarkIter<(Value<'v>, Value<'v>)>>,
@@ -344,7 +316,7 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<NoneType> {
         let pairs = pairs.to_value();
-        let pairs = if pairs.ptr_eq(this) {
+        let pairs = if pairs.ptr_eq(this.to_value()) {
             // someone has done `x.update(x)` - that isn't illegal, but we will have issues
             // with trying to iterate over x while holding x for mutation, and it doesn't do
             // anything useful, so there are no pairs
@@ -353,7 +325,7 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
             Some(pairs)
         };
 
-        let mut this = DictMut::from_value(this)?;
+        let mut this = this.mutable()?;
         if let Some(pairs) = pairs {
             match StarlarkDict::from_value(pairs) {
                 Some(dict) => {
@@ -398,10 +370,10 @@ pub(crate) fn dict_methods(registry: &mut MethodsBuilder) {
     /// ```
     #[starlark(speculative_exec_safe)]
     fn values<'v>(
-        this: Value<'v>,
+        this: StarlarkDict<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkList<'v>>> {
-        let this = this_dict(this)?.borrowed();
+        let this = this.borrowed();
         Ok(heap.alloc_list_iter(this.values().map(ValueOf::from)))
     }
 }

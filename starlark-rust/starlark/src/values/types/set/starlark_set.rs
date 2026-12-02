@@ -195,7 +195,7 @@ impl<'v, T> StarlarkSet<'v, T> {
     /// iterated. Not public, for that panic: the crate's own code holds it across nothing
     /// that could read the set.
     #[inline]
-    pub(crate) fn mutable(self) -> crate::Result<SetMut<'v>> {
+    pub(crate) fn mutable(self) -> anyhow::Result<SetMut<'v>> {
         self.repr.to_mut()
     }
 

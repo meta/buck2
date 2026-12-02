@@ -601,8 +601,12 @@ impl<'v> DictRepr<'v> {
     }
 
     /// The dict, to change it: an error if it is frozen or being iterated.
+    ///
+    /// The error is an `anyhow::Error` so that each method reports it under the kind it always
+    /// has: a method that returns an `anyhow::Result` as a native error, one that returns the
+    /// crate's as any other. buck2 names the kind in the category of an error.
     #[inline]
-    pub(crate) fn to_mut(self) -> crate::Result<DictMut<'v>> {
+    pub(crate) fn to_mut(self) -> anyhow::Result<DictMut<'v>> {
         match self {
             DictRepr::Unfrozen(x) => match x.as_ref().0.try_borrow_mut() {
                 Ok(aref) => Ok(DictMut { aref }),
@@ -625,8 +629,8 @@ impl<'v> DictRepr<'v> {
 
 #[cold]
 #[inline(never)]
-fn cannot_mutate(error: ValueError) -> crate::Error {
-    crate::Error::new_other(error)
+fn cannot_mutate(error: ValueError) -> anyhow::Error {
+    error.into()
 }
 
 fn unpack_pair<'v>(pair: Value<'v>, heap: Heap<'v>) -> crate::Result<(Value<'v>, Value<'v>)> {

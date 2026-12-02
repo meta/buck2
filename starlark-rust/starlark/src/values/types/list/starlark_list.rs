@@ -251,8 +251,12 @@ impl<'v, T> StarlarkList<'v, T> {
     }
 
     /// The list's storage, to change it: an error if the list is frozen or being iterated.
+    ///
+    /// The error is an `anyhow::Error` so that each method reports it under the kind it always
+    /// has: a method that returns an `anyhow::Result` as a native error, one that returns the
+    /// crate's as any other. buck2 names the kind in the category of an error.
     #[inline]
-    pub(crate) fn mutable(self) -> crate::Result<&'v ListData<'v>> {
+    pub(crate) fn mutable(self) -> anyhow::Result<&'v ListData<'v>> {
         match self.repr {
             ListRepr::Unfrozen(list) => {
                 let list = &list.as_ref().0;
@@ -344,8 +348,8 @@ impl<'v, T: StarlarkTypeExpr<'v> + EmptyListType> ValueOf<'v, T> {
 
 #[cold]
 #[inline(never)]
-fn cannot_mutate_frozen() -> crate::Error {
-    crate::Error::new_other(ValueError::CannotMutateImmutableValue)
+fn cannot_mutate_frozen() -> anyhow::Error {
+    ValueError::CannotMutateImmutableValue.into()
 }
 
 impl<'v, T> Debug for StarlarkList<'v, T> {

@@ -40,7 +40,9 @@ use std::sync::LazyLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use buck2_common::liveliness_observer::LivelinessObserverSync;
@@ -461,6 +463,43 @@ fn page_out_cancelled() -> bool {
     PAGE_OUT.load(Ordering::Relaxed) == CANCELLED
 }
 
+/// Which check of the page-out given [`page_out_cancelled_after_hold`] waits, counting from 0.
+static HOLD_AT_CHECK: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The cancel check for an idle page-out: [`page_out_cancelled`], except in a test of a
+/// cancelled page-out.
+///
+/// A page-out of a test's graph is over before a command can arrive to cancel it. With
+/// `BUCK2_TEST_HOLD_IDLE_PAGE_OUT_AT_CHECK` set to a number, the daemon's first idle page-out
+/// waits at that one of its checks until it is cancelled, and the others are as usual.
+fn idle_page_out_cancel_check() -> buck2_error::Result<PageOutCancel> {
+    static IS_FIRST: AtomicBool = AtomicBool::new(true);
+    let hold_at = buck2_env!(
+        "BUCK2_TEST_HOLD_IDLE_PAGE_OUT_AT_CHECK",
+        type = u64,
+        applicability = testing
+    )?;
+    match hold_at {
+        Some(hold_at) if IS_FIRST.swap(false, Ordering::Relaxed) => {
+            HOLD_AT_CHECK.store(hold_at, Ordering::Relaxed);
+            Ok(page_out_cancelled_after_hold)
+        }
+        _ => Ok(page_out_cancelled),
+    }
+}
+
+/// [`page_out_cancelled`], after waiting at check [`HOLD_AT_CHECK`] for the page-out to be
+/// cancelled. The wait blocks the thread it is asked on, which only a test can afford.
+fn page_out_cancelled_after_hold() -> bool {
+    static CHECKS: AtomicU64 = AtomicU64::new(0);
+    if CHECKS.fetch_add(1, Ordering::Relaxed) == HOLD_AT_CHECK.load(Ordering::Relaxed) {
+        while !page_out_cancelled() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    page_out_cancelled()
+}
+
 /// Block until no idle page-out is in progress, for `status --wait`.
 pub(crate) async fn wait_for_idle_page_out() {
     loop {
@@ -659,7 +698,7 @@ async fn page_out_on_idle(
     // Both writing and reclaim observe cancellation if a command arrived while
     // residual work was draining. Neither step takes the command exclusivity lock.
     tracing::info!(?work, "Daemon is idle; paging DICE to reclaim memory");
-    let paging = paging_measured(dice, gate, page_out_cancelled, &dispatcher, work);
+    let paging = paging_measured(dice, gate, idle_page_out_cancel_check()?, &dispatcher, work);
     tokio::pin!(paging);
     let (result, mut summary) = tokio::select! {
         finished = &mut paging => finished,

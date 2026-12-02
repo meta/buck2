@@ -32,6 +32,7 @@ use serde_json::json;
 // `page_out_started` enum field as its integer value (see data.proto).
 const PAGE_OUT_STARTED_STARTED: i64 = 1;
 const PAGE_OUT_STARTED_DISABLED: i64 = 2;
+const PAGE_OUT_STARTED_ALREADY_RUNNING: i64 = 6;
 const PAGE_OUT_STARTED_COMMAND_OPTED_OUT: i64 = 7;
 const PAGE_OUT_STARTED_DISABLED_AFTER_ERROR: i64 = 9;
 
@@ -962,6 +963,59 @@ async fn test_page_out_on_idle(buck: &Buck) -> anyhow::Result<()> {
 
     write_src(buck, "content-2\n")?;
     assert_eq!(output(&build(buck).await?)?, "content-2\n");
+    Ok(())
+}
+
+// A page-out of this fixture is over before a command can arrive to cancel it, so the
+// daemon's first idle page-out waits at one of its cancellation checks until a command
+// cancels it. The check is past the ones made while values are handed to the workers, so
+// the page-out has written rows by then. Rows are committed 8 at a time, so that when the
+// page-out is cancelled some of what it wrote is committed and some is queued, and dropped.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [
+        ("BUCK2_TEST_HOLD_IDLE_PAGE_OUT_AT_CHECK", "64"),
+        ("BUCK2_PAGABLE_WRITE_BUFFER_ROWS", "8"),
+    ],
+)]
+async fn test_cancelled_idle_page_out_is_finished_by_the_next(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(buck, &[])?;
+    let mut targets = vec!["providers".to_owned(), "-p".to_owned(), "MyInfo".to_owned()];
+    targets.extend((0..16).map(|i| format!("//lru:node_{i}")));
+    let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+    let original = buck.audit(&targets).await?;
+    assert_eq!(page_out_started(&original)?, PAGE_OUT_STARTED_STARTED);
+
+    // This command cancels the page-out, and reads what the page-out had paged out.
+    let during = buck.audit(&targets).await?;
+    assert_eq!(during.stdout, original.stdout);
+    assert_eq!(during.invocation_record()?["analysis_count"], 0);
+    // A page-out that had finished would have left this command nothing to page out. It
+    // was cancelled, so the command starts another, unless the first is still stopping.
+    let started = page_out_started(&during)?;
+    assert!(
+        started == PAGE_OUT_STARTED_STARTED || started == PAGE_OUT_STARTED_ALREADY_RUNNING,
+        "the first page-out was not cancelled part of the way through: {started}"
+    );
+    wait_for_page_out_idle(buck).await?;
+    if started == PAGE_OUT_STARTED_ALREADY_RUNNING {
+        let after = buck.audit(&targets).await?;
+        assert_eq!(page_out_started(&after)?, PAGE_OUT_STARTED_STARTED);
+        wait_for_page_out_idle(buck).await?;
+    }
+    assert_eq!(
+        candidate_count(buck).await?,
+        0,
+        "the page-out after the cancelled one pages out what that one left"
+    );
+
+    // What the two page-outs wrote between them reads back, and nothing is computed again.
+    let restored = buck.audit(&targets).await?;
+    assert_eq!(restored.stdout, original.stdout);
+    assert!(paged_in_count_for_key_type(&restored, "AnalysisKey")? > 0);
+    assert_eq!(restored.invocation_record()?["analysis_count"], 0);
+    wait_for_page_out_idle(buck).await?;
     Ok(())
 }
 

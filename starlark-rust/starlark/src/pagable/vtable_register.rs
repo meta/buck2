@@ -59,12 +59,9 @@ macro_rules! __pagable_inventory_submit {
 macro_rules! register_simple_vtable_entry {
     ($type:ty) => {
         $crate::__pagable_inventory_submit! {
-            $crate::__derive_refs::VTableRegistryEntry {
-                deser_type_id: $crate::__derive_refs::DeserTypeId::of::<$type>(),
-                vtable: $crate::__derive_refs::AValueVTable::new::<
-                    $crate::__derive_refs::AValueFrozen<$type>
-                >(),
-            }
+            $crate::__derive_refs::VTableRegistryEntry::new::<
+                $crate::__derive_refs::AValueFrozen<$type>
+            >()
         }
     };
 }
@@ -104,10 +101,7 @@ macro_rules! register_avalue_simple_frozen {
 macro_rules! register_special_avalue_frozen {
     ($starlark_value:ty, $avalue:ty) => {
         $crate::__pagable_inventory_submit! {
-            $crate::pagable::vtable_registry::VTableRegistryEntry {
-                deser_type_id: $crate::__derive_refs::DeserTypeId::of::<$starlark_value>(),
-                vtable: $crate::values::layout::vtable::AValueVTable::new::<$avalue>(),
-            }
+            $crate::pagable::vtable_registry::VTableRegistryEntry::new::<$avalue>()
         }
     };
 }

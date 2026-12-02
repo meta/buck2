@@ -108,6 +108,11 @@ pub(crate) trait AValue<'v>: Sized + 'v {
 
     /// Whether a frozen heap holds values of this kind. A frozen heap takes no other kind:
     /// each of its allocations checks this when it is compiled.
+    ///
+    /// A frozen heap is paged, and page-in finds the vtable of a value by the name of
+    /// `StarlarkValue` alone, so the vtables of these kinds are the ones that are registered
+    /// for it (`ensure_vtable_registered`), and of the kinds of one `StarlarkValue` at most
+    /// one says `true`.
     const IN_FROZEN_HEAP: bool = false;
 
     /// Memory size of starlark value including `AValueHeader`.

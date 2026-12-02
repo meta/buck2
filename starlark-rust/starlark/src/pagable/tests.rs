@@ -560,7 +560,7 @@ fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
 }
 
 /// A value type whose block is generic over a Rust type. No line registers the frozen vtable of
-/// an instantiation.
+/// an instantiation: it is registered because the instantiation is allocated.
 #[derive(
     Debug,
     Display,
@@ -582,23 +582,22 @@ impl<'v, T: GenericPayload> StarlarkValue<'v> for GenericData<T> where
 {
 }
 
-// SAFETY: A lie, which the test below shows: page-out does not find the vtable.
+// SAFETY: The frozen vtable of every instantiation registers itself.
 unsafe impl<T: GenericPayload> VtableRegistered for GenericData<T> {}
 
 crate::register_ty_starlark_value!(GenericData<u32>);
 
 #[test]
-fn test_generic_value_round_trip() {
+fn test_generic_value_round_trip() -> crate::Result<()> {
     let heap = ErasingHeap::new();
     let root = heap.alloc_simple(GenericData(17u32));
     let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_generic_value"));
 
-    let error = round_trip_owned(heap_ref, root)
-        .expect_err("the vtable of a generic value is not registered");
-    assert!(
-        format!("{error:#}").contains("was not registered for serialization"),
-        "{error:#}"
-    );
+    let restored = round_trip_owned(heap_ref, root)?;
+    let data: &GenericData<u32> = restored.as_ref().value().downcast_ref().unwrap();
+    assert_eq!(data.0, 17);
+
+    Ok(())
 }
 
 /// A test type with a value field that references another value in the same heap.

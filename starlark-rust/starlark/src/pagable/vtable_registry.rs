@@ -26,10 +26,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::marker::PhantomData;
 use std::sync::LazyLock;
 use std::sync::Mutex;
 
 use crate::pagable::error::PagableError;
+use crate::values::layout::avalue::AValue;
 use crate::values::layout::vtable::AValueVTable;
 
 /// Deserialization type identifier for vtable lookup.
@@ -102,25 +104,34 @@ impl Display for DeserTypeId {
 }
 
 /// Registry entry for vtable lookup during deserialization.
-/// Collected at compile time via the `inventory` crate.
+#[derive(Clone, Copy)]
 pub struct VTableRegistryEntry {
     /// Deserialization type identifier (from `std::any::type_name`).
     /// Used as the key for vtable lookup during deserialization.
-    pub deser_type_id: DeserTypeId,
+    deser_type_id: DeserTypeId,
     /// The vtable for this type.
-    pub vtable: &'static AValueVTable,
+    vtable: &'static AValueVTable,
+    /// The kind of `AValue` the vtable is of, by name. One `deser_type_id` has one kind.
+    kind: &'static str,
+}
+
+impl VTableRegistryEntry {
+    /// The entry for the vtable of the kind `A`.
+    #[doc(hidden)]
+    #[allow(private_bounds)]
+    pub const fn new<'v, A: AValue<'v>>() -> VTableRegistryEntry {
+        VTableRegistryEntry {
+            deser_type_id: DeserTypeId::of::<A::StarlarkValue>(),
+            vtable: AValueVTable::new::<A>(),
+            kind: std::any::type_name::<A>(),
+        }
+    }
 }
 
 inventory::collect!(VTableRegistryEntry);
 
-/// Accumulator for vtable entries of generic matcher monomorphizations,
-/// discovered at image-load time.
-///
-/// Concrete types register vtables with `inventory::submit!`, but a generic
-/// `TypeCompiledImplAsStarlarkValue<W<X>>` has no single source site to
-/// submit from. Instead, each monomorphization emits a program constructor
-/// (see `TypeCompiled::alloc`) that pushes its entry here when the image
-/// loads; [`VTABLE_REGISTRY`] drains the accumulator when it is first built,
+/// Accumulator for the vtable entries that program constructors push when the image loads;
+/// see [`ensure_vtable_registered`]. [`VTABLE_REGISTRY`] drains it when it is first built,
 /// strictly after constructors have run.
 pub(crate) struct GenericVtableAccumulator {
     // Pushes happen in program constructors and the drain happens later
@@ -151,8 +162,50 @@ impl GenericVtableAccumulator {
     }
 }
 
-/// Bidirectional registry of all `inventory`-collected vtable entries, built
-/// once on first use.
+/// Pushes the entry of the kind `A` when the image loads: the program constructor that
+/// [`ensure_vtable_registered`] keeps in the binary.
+extern "C" fn register_vtable<'v, A: AValue<'v>>() {
+    GENERIC_VTABLE_ACCUMULATOR.push(VTableRegistryEntry::new::<A>());
+}
+
+/// Never called. Compiling it emits the constructor record of `register_vtable::<A>`.
+#[inline(never)]
+extern "C" fn vtable_registration_anchor<'v, A: AValue<'v>>() {
+    pagable::__pagable_emit_generic_typetag_registration!(register_vtable::<'v, A>);
+}
+
+struct VtableRegistration<'v, A: AValue<'v>>(PhantomData<&'v A>);
+
+impl<'v, A: AValue<'v>> VtableRegistration<'v, A> {
+    /// The anchor of the kind `A`, if a frozen heap holds values of that kind.
+    ///
+    /// A constant and not a branch on `IN_FROZEN_HEAP` where it is used: the anchor of a kind
+    /// that is not registered must not be compiled, and an unused value of a constant is
+    /// never compiled where a dead branch is only not compiled by an optimization.
+    const ANCHOR: Option<extern "C" fn()> = if A::IN_FROZEN_HEAP {
+        Some(vtable_registration_anchor::<'v, A>)
+    } else {
+        None
+    };
+}
+
+/// Registers the vtable of the kind `A` for page-in, if a frozen heap holds values of that
+/// kind (`AValue::IN_FROZEN_HEAP`).
+///
+/// Called where a value gets its header. The registration does not happen there: the call
+/// keeps a program constructor in the binary, one per monomorphization, which registers the
+/// vtable when the image loads. So every vtable that the binary can put in a frozen heap is
+/// registered before anything is paged, whether or not the allocation has run.
+#[inline(always)]
+pub(crate) fn ensure_vtable_registered<'v, A: AValue<'v>>() {
+    if let Some(anchor) = VtableRegistration::<'v, A>::ANCHOR {
+        // `black_box` keeps the anchor and its constructor record linked until
+        // `#[used(linker)]` is stable in the supported toolchains.
+        core::hint::black_box(anchor);
+    }
+}
+
+/// Bidirectional registry of all registered vtable entries, built once on first use.
 ///
 /// Each type gets a dense index, assigned by sorting type names so it depends
 /// only on the *set* of registered types (not inventory order) and is stable
@@ -167,40 +220,49 @@ struct VtableRegistry {
     type_to_id: HashMap<DeserTypeId, u32>,
 }
 
-/// Lookup tables for vtable resolution, built lazily from inventory.
-static VTABLE_REGISTRY: LazyLock<VtableRegistry> = LazyLock::new(|| {
-    // Deduplicate by type id first so a type submitted more than once still
-    // gets a single index (matching the previous `HashMap`-based registry).
-    // Generic monomorphizations are pushed by load-time constructors, one
-    // per codegen unit that instantiated them, so duplicates are expected
-    // there as well.
-    let by_type: HashMap<DeserTypeId, &'static AValueVTable> =
-        inventory::iter::<VTableRegistryEntry>()
-            .map(|e| (e.deser_type_id, e.vtable))
-            .chain(
-                GENERIC_VTABLE_ACCUMULATOR
-                    .drain()
-                    .into_iter()
-                    .map(|e| (e.deser_type_id, e.vtable)),
-            )
+impl VtableRegistry {
+    fn new(entries: impl Iterator<Item = VTableRegistryEntry>) -> VtableRegistry {
+        // A type is registered more than once: by `inventory` and by a load-time
+        // constructor, and by one constructor per crate that instantiated the kind.
+        let mut by_type: HashMap<DeserTypeId, &'static AValueVTable> = HashMap::new();
+        let mut kinds: HashMap<DeserTypeId, &'static str> = HashMap::new();
+        for entry in entries {
+            let kind = *kinds.entry(entry.deser_type_id).or_insert(entry.kind);
+            // Page-in finds a vtable by the payload's type alone.
+            assert_eq!(
+                kind, entry.kind,
+                "two kinds of `AValue` are registered for the payload `{}`",
+                entry.deser_type_id
+            );
+            by_type.insert(entry.deser_type_id, entry.vtable);
+        }
+
+        // Sort by type name so each type's index depends only on the set of
+        // registered types, making it stable across runs of the same binary.
+        let mut id_to_type: Vec<DeserTypeId> = by_type.keys().copied().collect();
+        id_to_type.sort_unstable_by_key(|id| id.0);
+
+        let type_to_id = id_to_type
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index as u32))
             .collect();
 
-    // Sort by type name so each type's index depends only on the set of
-    // registered types, making it stable across runs of the same binary.
-    let mut id_to_type: Vec<DeserTypeId> = by_type.keys().copied().collect();
-    id_to_type.sort_unstable_by_key(|id| id.0);
-
-    let type_to_id = id_to_type
-        .iter()
-        .enumerate()
-        .map(|(index, id)| (*id, index as u32))
-        .collect();
-
-    VtableRegistry {
-        by_type,
-        id_to_type,
-        type_to_id,
+        VtableRegistry {
+            by_type,
+            id_to_type,
+            type_to_id,
+        }
     }
+}
+
+/// Lookup tables for vtable resolution, built lazily.
+static VTABLE_REGISTRY: LazyLock<VtableRegistry> = LazyLock::new(|| {
+    VtableRegistry::new(
+        inventory::iter::<VTableRegistryEntry>()
+            .copied()
+            .chain(GENERIC_VTABLE_ACCUMULATOR.drain()),
+    )
 });
 
 /// Look up a vtable by its deserialization type id.
@@ -282,6 +344,22 @@ mod tests {
 
     #[starlark_value(type = "TestComplex")]
     impl<'v> StarlarkValue<'v> for TestComplex<'v> {}
+
+    #[test]
+    #[should_panic(expected = "two kinds of `AValue` are registered for the payload")]
+    fn test_two_kinds_for_one_payload_are_refused() {
+        use crate::values::layout::avalues::simple::AValueFrozen;
+        use crate::values::layout::avalues::simple::AValueSimple;
+
+        // The unfrozen kind of a simple value has the payload of the frozen kind.
+        VtableRegistry::new(
+            [
+                VTableRegistryEntry::new::<AValueFrozen<TestSimpleType>>(),
+                VTableRegistryEntry::new::<AValueSimple<TestSimpleType>>(),
+            ]
+            .into_iter(),
+        );
+    }
 
     #[test]
     fn test_type_id_index_round_trips_through_registry() {

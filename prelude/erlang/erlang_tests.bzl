@@ -257,7 +257,7 @@ def _write_test_info_file(
         "erl_cmd": erl_cmd,
         "extra_ct_hooks": ctx.attrs.extra_ct_hooks,
         "extra_flags": ctx.attrs.extra_erl_flags,
-        "providers": ctx.attrs._providers,
+        "providers": cmd_args(ctx.attrs._providers, delimiter = ""),
         "raw_target": raw_target,
         "test_dir": test_dir,
         "test_suite": test_suite,

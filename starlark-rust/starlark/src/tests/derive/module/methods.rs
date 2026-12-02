@@ -28,7 +28,6 @@ use crate::any::ProvidesStaticType;
 use crate::assert::Assert;
 use crate::environment::LateMemberTable;
 use crate::environment::MemberTable;
-use crate::environment::MemberTableRef;
 use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -237,21 +236,43 @@ fn test_a_type_names_a_table_that_is_declared_for_it() {
 #[display("{:?}", self)]
 struct LateModules;
 
-static LATE_MODULES_MEMBERS: LateMemberTable<8> = LateMemberTable::new();
+static LATE_MODULES_MEMBERS: LateMemberTable<LateModules, 8> = LateMemberTable::new();
 
-#[starlark_value(type = "late_modules")]
-impl<'v> StarlarkValue<'v> for LateModules {
-    const MEMBERS: Option<MemberTableRef<Self>> = Some(LATE_MODULES_MEMBERS.table());
-}
+#[starlark_value(type = "late_modules", methods = LATE_MODULES_MEMBERS)]
+impl<'v> StarlarkValue<'v> for LateModules {}
+
+#[starlark_methods]
+static LATE_FIRST: MemberTable<LateModules> = {
+    #[starlark(attribute)]
+    fn one(this: &LateModules) -> anyhow::Result<i32> {
+        let _ = this;
+        Ok(1)
+    }
+
+    #[starlark(method)]
+    fn a_method_with_a_name_of_more_than_sixteen_bytes(this: &LateModules) -> anyhow::Result<i32> {
+        let _ = this;
+        Ok(16)
+    }
+};
+
+#[starlark_methods]
+static LATE_SECOND: MemberTable<LateModules> = {
+    #[starlark(method)]
+    fn two(this: &LateModules, #[starlark(default = 2)] x: i32) -> anyhow::Result<i32> {
+        let _ = this;
+        Ok(x)
+    }
+};
 
 #[test]
-fn test_a_type_has_the_members_of_modules_added_when_the_program_starts() {
+fn test_a_type_has_the_members_of_tables_added_when_the_program_starts() {
     static ADD: std::sync::Once = std::sync::Once::new();
     ADD.call_once(|| {
         // SAFETY: Only this test uses the type, and it has not used it yet.
         unsafe {
-            LATE_MODULES_MEMBERS.extend(&FIRST_METHODS_MEMBERS);
-            LATE_MODULES_MEMBERS.extend(&SECOND_METHODS_MEMBERS);
+            LATE_MODULES_MEMBERS.extend(&LATE_FIRST);
+            LATE_MODULES_MEMBERS.extend(&LATE_SECOND);
         }
     });
     let mut a = Assert::new();

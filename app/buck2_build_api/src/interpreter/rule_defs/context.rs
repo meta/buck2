@@ -35,7 +35,6 @@ use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::environment::LateMemberTable;
-use starlark::environment::MemberTableRef;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkTypeExpr;
@@ -175,13 +174,11 @@ impl<'v> AnalysisActions<'v> {
 }
 
 /// The methods of `ctx.actions`. They are declared in crates that depend on this one; each adds
-/// its modules when it sets its late bindings.
-pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<128> = LateMemberTable::new();
+/// its tables when it sets its late bindings.
+pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<AnalysisActions, 128> = LateMemberTable::new();
 
-#[starlark_value(type = "AnalysisActions", no_freeze)]
-impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {
-    const MEMBERS: Option<MemberTableRef<Self>> = Some(ANALYSIS_ACTIONS_MEMBERS.table());
-}
+#[starlark_value(type = "AnalysisActions", no_freeze, methods = ANALYSIS_ACTIONS_MEMBERS)]
+impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {}
 
 #[derive(ProvidesStaticType, Debug, Trace, NoSerialize, Allocative)]
 pub struct AnalysisContext<'v> {

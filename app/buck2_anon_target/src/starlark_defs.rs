@@ -29,9 +29,9 @@ use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::codemap::FileSpan;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -243,13 +243,14 @@ fn promise_artifact<'v>(
     }
 }
 
-#[starlark_module]
-fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
+#[starlark_methods]
+static ANON_TARGET_METHODS: MemberTable<AnalysisActions> = {
     /// An anonymous target is defined by the hash of its attributes, rather than its name.
     /// During analysis, rules can define and access the providers of anonymous targets before producing their own providers.
     /// Two distinct rules might ask for the same anonymous target, sharing the work it performs.
     ///
     /// For more details see https://buck2.build/docs/rule_authors/anon_targets/
+    #[starlark(method)]
     fn anon_target<'v>(
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
@@ -284,6 +285,7 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
     }
 
     /// Generate a series of anonymous targets.
+    #[starlark(method)]
     fn anon_targets<'v>(
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
@@ -357,6 +359,7 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
     ///
     /// TODO - we would prefer the API to be `ctx.actions.anon_target(xxx).artifact("foo", short_path=yyy)`, but
     /// we cannot support this until we can get access to the `AnalysisContext` without passing it into this method.
+    #[starlark(method)]
     fn assert_short_path<'v>(
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
@@ -382,6 +385,7 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
         ))
     }
 
+    #[starlark(method)]
     fn assert_has_content_based_path<'v>(
         this: &AnalysisActions<'v>,
         artifact: StarlarkArtifactView<'v>,
@@ -403,11 +407,11 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
             ),
         ))
     }
-}
+};
 
 pub(crate) fn init_analysis_actions_methods_anon_target() {
     // SAFETY: Late bindings are set as the program starts, before anything is evaluated.
     unsafe {
-        ANALYSIS_ACTIONS_MEMBERS.extend(&ANALYSIS_ACTIONS_METHODS_ANON_TARGET_MEMBERS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&ANON_TARGET_METHODS);
     }
 }

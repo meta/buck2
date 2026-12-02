@@ -339,8 +339,10 @@ pub trait StarlarkType<'v>:
     /// `methods = TABLE`; a type can have both.
     ///
     /// The vtable holds the table, and a lookup of `x.name` reads it from there, without a
-    /// call. A type whose tables are not in scope where it is defined has a
-    /// [`LateMemberTable`](crate::environment::LateMemberTable) here. When migrating from `StarlarkAttrs`, remove field-level `#[starlark(skip)]`
+    /// call. A type whose members are declared in crates that depend on its own names a
+    /// [`LateMemberTable`](crate::environment::LateMemberTable) the same way.
+    ///
+    /// When migrating from `StarlarkAttrs`, remove field-level `#[starlark(skip)]`
     /// and `#[starlark(clone)]` attributes. Omit getters for skipped fields, and
     /// return borrowed or preallocated values instead of cloning expensive fields.
     const MEMBERS: Option<crate::environment::MemberTableRef<Self>> = None;

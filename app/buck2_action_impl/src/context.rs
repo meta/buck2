@@ -28,12 +28,11 @@ mod write;
 pub(crate) fn init_analysis_action_methods_actions() {
     // SAFETY: Late bindings are set as the program starts, before anything is evaluated.
     unsafe {
-        ANALYSIS_ACTIONS_MEMBERS.extend(&copy::ANALYSIS_ACTIONS_METHODS_COPY_MEMBERS);
-        ANALYSIS_ACTIONS_MEMBERS.extend(&download::ANALYSIS_ACTIONS_METHODS_DOWNLOAD_MEMBERS);
-        ANALYSIS_ACTIONS_MEMBERS
-            .extend(&dynamic_output::ANALYSIS_ACTIONS_METHODS_DYNAMIC_OUTPUT_MEMBERS);
-        ANALYSIS_ACTIONS_MEMBERS.extend(&run::ANALYSIS_ACTIONS_METHODS_RUN_MEMBERS);
-        ANALYSIS_ACTIONS_MEMBERS.extend(&unsorted::ANALYSIS_ACTIONS_METHODS_UNSORTED_MEMBERS);
-        ANALYSIS_ACTIONS_MEMBERS.extend(&write::ANALYSIS_ACTIONS_METHODS_WRITE_MEMBERS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&copy::COPY_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&download::DOWNLOAD_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&dynamic_output::DYNAMIC_OUTPUT_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&run::RUN_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&unsorted::UNSORTED_METHODS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&write::WRITE_METHODS);
     }
 }

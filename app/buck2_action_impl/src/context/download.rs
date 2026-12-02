@@ -20,9 +20,9 @@ use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_error::BuckErrorContext;
 use buck2_execute::materialize::http::Checksum;
 use buck2_hash::buck_mut_insertion_set;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::ValueTyped;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
@@ -42,13 +42,14 @@ enum CasArtifactError {
     InvalidExpiration(i64),
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_download(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static DOWNLOAD_METHODS: MemberTable<AnalysisActions> = {
     /// Downloads a URL to an output (filename as string or output artifact). The file at the URL
     /// must have the given sha1 or the command will fail. The optional parameter is_executable
     /// indicates whether the resulting file should be marked with executable permissions.
     /// (Meta-internal) The optional parameter vpnless_url indicates a url from which this resource
     /// can be downloaded off VPN; this has the same restrictions as `url` above.
+    #[starlark(method)]
     fn download_file<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -101,6 +102,7 @@ pub(crate) fn analysis_actions_methods_download(methods: &mut MethodsBuilder) {
     ///   defines it
     /// * `is_directory`: digest must point to a blob of type `Directory`, as the Remote Execution
     ///   API defines it
+    #[starlark(method)]
     fn cas_artifact<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -163,4 +165,4 @@ pub(crate) fn analysis_actions_methods_download(methods: &mut MethodsBuilder) {
 
         Ok(output_value.into_declared_artifact(AssociatedArtifacts::new()))
     }
-}
+};

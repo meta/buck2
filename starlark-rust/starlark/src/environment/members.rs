@@ -602,66 +602,90 @@ impl ErasedMemberTableRef {
     }
 }
 
-/// The table of members of a type whose modules of methods are declared in crates that depend
-/// on the crate of the type, so that it cannot be a constant where the type is defined.
+/// The table of members of a type whose members are declared in crates that depend on the
+/// crate of the type, so that it cannot be a constant where the type is defined.
 ///
-/// The table is a `static` with room for `S` members' slots, empty until the modules are added
+/// The table is a `static` with room for `S` members' slots, empty until the tables are added
 /// when the program starts. It is read like any other table, with no test for whether it has
 /// been filled: before it is, the type has no methods.
 ///
 /// ```ignore
-/// pub static FOO_MEMBERS: LateMemberTable<64> = LateMemberTable::new();
+/// pub static FOO_MEMBERS: LateMemberTable<Foo, 64> = LateMemberTable::new();
 ///
-/// #[starlark_value(type = "foo")]
-/// impl<'v> StarlarkValue<'v> for Foo {
-///     const MEMBERS: Option<MemberTableRef<Self>> = Some(FOO_MEMBERS.table());
-/// }
+/// #[starlark_value(type = "foo", methods = FOO_MEMBERS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
 ///
-/// // In a crate that depends on the one above, as the program starts:
-/// unsafe { FOO_MEMBERS.extend(&FOO_METHODS_MEMBERS) };
+/// // In a crate that depends on the one above:
+/// #[starlark_methods]
+/// static FOO_METHODS: MemberTable<Foo> = { .. };
+///
+/// // and as the program starts:
+/// unsafe { FOO_MEMBERS.extend(&FOO_METHODS) };
 /// ```
 ///
-/// where `FOO_METHODS_MEMBERS` is the static that `#[starlark_module]` declares next to a
-/// module `foo_methods`.
-pub struct LateMemberTable<const S: usize>(UnsafeCell<Members<[Member; S]>>);
+/// `T` is the type of every member's receiver, as for a [`MemberTable`]: the table becomes the
+/// table of a type that `T` takes, and it takes the members of a table whose type takes `T`.
+pub struct LateMemberTable<T, const S: usize> {
+    receiver: PhantomData<fn(&T)>,
+    members: UnsafeCell<Members<[Member; S]>>,
+}
 
 // SAFETY: The table is written only by `extend`, whose caller answers for nothing else reading
 // or writing it then.
-unsafe impl<const S: usize> Sync for LateMemberTable<S> {}
+unsafe impl<T, const S: usize> Sync for LateMemberTable<T, S> {}
 
-impl<const S: usize> LateMemberTable<S> {
+impl<T, const S: usize> LateMemberTable<T, S> {
     /// An empty table. `S` is a power of two and at least twice the number of members the
     /// table is going to have.
-    pub const fn new() -> LateMemberTable<S> {
-        LateMemberTable(UnsafeCell::new(Members::of(None, [Member::EMPTY; S], 0)))
+    pub const fn new() -> LateMemberTable<T, S> {
+        LateMemberTable {
+            receiver: PhantomData,
+            members: UnsafeCell::new(Members::of(None, [Member::EMPTY; S], 0)),
+        }
     }
 
-    /// The table, for the type's `MEMBERS`.
-    pub const fn table<X: ?Sized>(&'static self) -> MemberTableRef<X> {
-        let table: *mut Members = self.0.get();
+    /// The table as the table of the type `X`, which `T` has to take.
+    /// `#[starlark_value(methods = ..)]` writes this, as it does for a [`MemberTable`].
+    #[doc(hidden)]
+    pub const fn for_type<'v, X, Path>(&'static self) -> MemberTableRef<X>
+    where
+        X: ProvidesStaticType<'v>,
+        X::StaticType: Sized,
+        T: Accepts<'static, X::StaticType, Path>,
+    {
+        let table: *mut Members = self.members.get();
         // SAFETY: A pointer to a `static` is not null.
         MemberTableRef(unsafe { NonNull::new_unchecked(table) }, PhantomData)
     }
 
-    /// Adds the members of `module` after the ones the table has.
+    /// Adds the members of `members` after the ones the table has. Their receivers are of
+    /// this table's type, so the type they are declared for has to take it.
     ///
     /// # Safety
     ///
     /// Nothing reads the table during the call, and no member that was found in it before the
     /// call is used after. Both hold where the program starts, before any Starlark is
     /// evaluated.
-    pub unsafe fn extend(&'static self, module: &'static Members) {
+    pub unsafe fn extend<T2, Path, const N: usize>(
+        &'static self,
+        members: &'static MemberTable<T2, [Member; N]>,
+    ) where
+        T2: Accepts<'static, T, Path>,
+    {
         // SAFETY: The caller says that nothing else has access to the table now.
-        let table = unsafe { &mut *self.0.get() };
-        let mut members = [Member::EMPTY; S];
+        let table = unsafe { &mut *self.members.get() };
+        let mut all = [Member::EMPTY; S];
         let mut len = 0;
-        for member in table.declared().into_iter().chain(module.declared()) {
+        for member in table
+            .declared()
+            .into_iter()
+            .chain(members.members.declared())
+        {
             assert!(len < S, "a `LateMemberTable` with too few slots");
-            members[len] = *member;
+            all[len] = *member;
             len += 1;
         }
-        let docstring = module.docstring.or(table.docstring);
-        *table = Members::of(docstring, members, len);
+        *table = Members::of(None, all, len);
     }
 }
 

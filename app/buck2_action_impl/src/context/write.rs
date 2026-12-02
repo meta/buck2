@@ -39,9 +39,9 @@ use dupe::Dupe;
 use either::Either;
 use sha1::Digest;
 use sha1::Sha1;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::AllocValue;
 use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
@@ -149,8 +149,8 @@ impl<'v> CommandLineArtifactVisitor<'v> for CommandLineInputVisitor {
     }
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static WRITE_METHODS: MemberTable<AnalysisActions> = {
     /// Returns an `artifact` whose contents are `content` written as a JSON value.
     ///
     /// * `output`: can be a string, or an existing artifact created with `declare_output`
@@ -175,6 +175,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     /// * `exec_group` (optional): the execution group whose platform the written paths are for,
     ///   such as the path separator. Pass the group of the actions that read the output. Defaults
     ///   to the default execution group.
+    #[starlark(method)]
     fn write_json<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -271,6 +272,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     /// * `exec_group` (optional): the execution group whose platform the written paths are for,
     ///   such as the path separator. Pass the group of the actions that read the output. Defaults
     ///   to the default execution group.
+    #[starlark(method)]
     fn _write_hmap<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -331,6 +333,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     /// The content is often a string, but can be any `CmdArgsLike` value. This is occasionally useful
     /// for generating scripts to run as a part of another action. `cmd_args` in the content are
     /// newline separated unless another delimiter is explicitly specified.
+    #[starlark(method)]
     fn write<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -557,7 +560,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
             Ok(Either::Left(value))
         }
     }
-}
+};
 
 /// Names a write action in registration errors: its identifier is the path of its output.
 fn write_action_name<'v>(

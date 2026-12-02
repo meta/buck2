@@ -18,9 +18,9 @@ use buck2_build_api::interpreter::rule_defs::digest_config::StarlarkDigestConfig
 use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSet;
 use buck2_build_api::interpreter::rule_defs::transitive_set::TransitiveSetDefinitionView;
 use buck2_core::fs::buck_out_path::BuckOutPathKind;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::Absent;
 use starlark::values::EmptyList;
 use starlark::values::Heap;
@@ -31,8 +31,8 @@ use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::typing::StarlarkIter;
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_unsorted(builder: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static UNSORTED_METHODS: MemberTable<AnalysisActions> = {
     /// Returns an unbound `artifact`, representing where a file will go, which must be bound before analysis terminates.
     /// The usual way of binding an artifact is with `ctx.actions.run`. As an example:
     ///
@@ -52,6 +52,7 @@ pub(crate) fn analysis_actions_methods_unsorted(builder: &mut MethodsBuilder) {
     /// name `output.o`, but will be located at `directory/output.o`.
     ///
     /// The `dir` argument should be set to `True` if the binding will be a directory.
+    #[starlark(method)]
     fn declare_output<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] prefix: &str,
@@ -95,6 +96,7 @@ pub(crate) fn analysis_actions_methods_unsorted(builder: &mut MethodsBuilder) {
     }
 
     /// Creates a new transitive set. For details, see https://buck2.build/docs/rule_authors/transitive_sets/.
+    #[starlark(method)]
     fn tset<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] definition: TransitiveSetDefinitionView<'v>,
@@ -116,6 +118,7 @@ pub(crate) fn analysis_actions_methods_unsorted(builder: &mut MethodsBuilder) {
     /// `tag.tag_artifacts()`, then pass the tag to `ctx.actions.run(dep_files = ...)`. See
     /// [Dep Files](https://buck2.build/docs/rule_authors/dep_files/) for an example and the
     /// format.
+    #[starlark(method)]
     fn artifact_tag<'v>(
         this: &AnalysisActions<'v>,
         heap: Heap<'v>,
@@ -129,6 +132,7 @@ pub(crate) fn analysis_actions_methods_unsorted(builder: &mut MethodsBuilder) {
     /// Obtain this daemon's digest configuration. This allows rules to discover what digests the
     /// daemon may be able to e.g. defer download because they conform to its RE backend's expected
     /// digest format.
+    #[starlark(method)]
     fn digest_config<'v>(
         this: &AnalysisActions<'v>,
         heap: Heap<'v>,
@@ -140,4 +144,4 @@ pub(crate) fn analysis_actions_methods_unsorted(builder: &mut MethodsBuilder) {
             },
         ))
     }
-}
+};

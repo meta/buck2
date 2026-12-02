@@ -47,9 +47,9 @@ use either::Either;
 use host_sharing::WeightClass;
 use host_sharing::WeightPercentage;
 use mini_vec::MiniBoxSlice;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::EmptyDict;
 use starlark::values::EmptyList;
 use starlark::values::StringValue;
@@ -126,8 +126,8 @@ pub(crate) enum RunActionError {
     ExpectEligibleForDedupeWithIneligibleInput { input: ArtifactGroup },
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
     /// Run a command to produce one or more artifacts.
     ///
     /// * `arguments`: must be of type `cmd_args`, or a type convertible to such (such as a list of
@@ -260,6 +260,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
     ///
     /// Output artifacts must be declared locally (within the same analysis),
     /// and must not be already bound. Output artifacts become "bound" after this call.
+    #[starlark(method)]
     fn run<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] arguments: StarlarkCommandLineValueUnpack<'v>,
@@ -734,4 +735,4 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         )?;
         Ok(NoneType)
     }
-}
+};

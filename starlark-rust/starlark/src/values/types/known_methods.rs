@@ -21,6 +21,7 @@ use std::sync::LazyLock;
 use dupe::Dupe;
 use hashbrown::HashMap;
 
+use crate::environment::NativeMethod;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::StarlarkDeserialize;
@@ -32,7 +33,6 @@ use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::dict::value::FrozenDict;
 use crate::values::function::NativeMethFn;
-use crate::values::function::NativeMethod;
 use crate::values::layout::vtable::AValueVTable;
 use crate::values::list::value::FrozenList;
 use crate::values::set::value::FrozenSet;

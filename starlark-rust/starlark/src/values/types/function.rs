@@ -17,8 +17,6 @@
 
 //! Function types, including native functions and `object.member` functions.
 
-use std::sync::OnceLock;
-
 use allocative::Allocative;
 use derivative::Derivative;
 use derive_more::Display;
@@ -29,10 +27,9 @@ use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
-use crate::__derive_refs::components::NativeCallableComponents;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
-use crate::docs::DocMember;
+use crate::environment::NativeMethod;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
@@ -237,82 +234,6 @@ pub type NativeMethFn = for<'v> fn(
     this: Value<'v>,
     args: &Arguments<'v, '_>,
 ) -> crate::Result<Value<'v>>;
-
-/// A method of a type, before it is bound to an instance.
-///
-/// It holds nothing that needs a heap or is built eagerly, so that it can be a `static`: the
-/// function, the name, and a function that says what its parameters and result are, from which
-/// its type and its documentation are computed when the typechecker or the docs ask.
-#[derive(
-    Derivative,
-    Display,
-    NoSerialize,
-    ProvidesStaticType,
-    Allocative,
-    crate::StarlarkPagable
-)]
-#[derivative(Debug)]
-#[display("{}", name)]
-pub(crate) struct NativeMethod {
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)] // Not general enough
-    #[starlark_pagable(skip = "{ |_a, _b, _c| { unimplemented!() } }")]
-    pub(crate) function: NativeMethFn,
-    #[starlark_pagable(skip = "\"\"")]
-    pub(crate) name: &'static str,
-    /// Safe to evaluate speculatively.
-    pub(crate) speculative_exec_safe: bool,
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)]
-    #[starlark_pagable(skip = "{ || { unimplemented!() } }")]
-    components: fn() -> NativeCallableComponents,
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)]
-    #[starlark_pagable(skip = "OnceLock::new()")]
-    ty: OnceLock<Ty>,
-}
-
-impl NativeMethod {
-    pub(crate) const fn new(
-        name: &'static str,
-        speculative_exec_safe: bool,
-        components: fn() -> NativeCallableComponents,
-        function: NativeMethFn,
-    ) -> NativeMethod {
-        NativeMethod {
-            function,
-            name,
-            speculative_exec_safe,
-            components,
-            ty: OnceLock::new(),
-        }
-    }
-
-    /// What the method's parameters and result are.
-    pub(crate) fn components(&self) -> NativeCallableComponents {
-        (self.components)()
-    }
-
-    /// The type of the method as a callable.
-    pub(crate) fn ty(&self) -> &Ty {
-        self.ty.get_or_init(|| self.components().make_type(None))
-    }
-
-    pub(crate) fn documentation(&self) -> DocMember {
-        DocMember::Function(self.components().into_function_docs())
-    }
-}
-
-#[starlark_value(type = "native_method")]
-impl<'v> StarlarkValue<'v> for NativeMethod {
-    fn documentation(this: &Self) -> DocItem {
-        DocItem::Member(this.documentation())
-    }
-
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.ty().clone())
-    }
-}
 
 /// A wrapper for a method with a self object already bound.
 #[derive(

@@ -20,7 +20,9 @@
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
+use derivative::Derivative;
 use dupe::Dupe;
 use starlark_map::Hashed;
 use starlark_map::StarlarkHashValue;
@@ -38,48 +40,62 @@ use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
-use crate::pagable::StaticValueRegistered;
 use crate::typing::Ty;
-use crate::values::AllocStaticSimple;
 use crate::values::Heap;
 use crate::values::Value;
 use crate::values::function::BoundMethod;
 use crate::values::function::NativeMethFn;
-use crate::values::function::NativeMethod;
 use crate::values::type_expr::Accepts;
-
-// SAFETY: A `MethodStatic` is declared by `#[starlark_methods]`, which registers it next to its
-// declaration.
-unsafe impl StaticValueRegistered for NativeMethod {}
 
 /// The function behind a `#[starlark(attribute)]`: the attribute of its argument.
 #[doc(hidden)]
 pub type NativeAttributeFn = for<'v> fn(Value<'v>, Heap<'v>) -> crate::Result<Value<'v>>;
 
-/// A native method as a `static`. `#[starlark_methods]` declares one for each method.
+/// A native method of a type, before it is bound to a value. `#[starlark_methods]` declares
+/// one for each method.
+///
+/// It is not a Starlark value: what a program holds is the method bound to a value, a
+/// [`BoundMethod`]. It holds nothing that needs a heap or is built eagerly: the function, the
+/// name, and a function that says what its parameters and result are, from which its type and
+/// its documentation are computed when the typechecker or the docs ask.
 #[doc(hidden)]
-pub struct MethodStatic(AllocStaticSimple<NativeMethod>);
+#[derive(Derivative)]
+#[derivative(Debug)]
+pub struct NativeMethod {
+    #[derivative(Debug = "ignore")]
+    pub(crate) function: NativeMethFn,
+    pub(crate) name: &'static str,
+    /// Safe to evaluate speculatively.
+    pub(crate) speculative_exec_safe: bool,
+    #[derivative(Debug = "ignore")]
+    components: fn() -> NativeCallableComponents,
+    #[derivative(Debug = "ignore")]
+    ty: OnceLock<Ty>,
+}
 
-impl MethodStatic {
-    /// `components` says what the method's parameters and result are; its type and its
-    /// documentation are computed from it when they are asked for.
+impl NativeMethod {
     pub const fn new(
         name: &'static str,
         speculative_exec_safe: bool,
         components: fn() -> NativeCallableComponents,
         function: NativeMethFn,
-    ) -> MethodStatic {
-        MethodStatic(AllocStaticSimple::alloc(NativeMethod::new(
+    ) -> NativeMethod {
+        NativeMethod {
+            function,
             name,
             speculative_exec_safe,
             components,
-            function,
-        )))
+            ty: OnceLock::new(),
+        }
     }
 
-    /// The method as a value, for the registry of static values.
-    pub fn value(&'static self) -> Value<'static> {
-        self.0.unpack().to_value()
+    /// The type of the method as a callable.
+    fn ty(&self) -> &Ty {
+        self.ty.get_or_init(|| (self.components)().make_type(None))
+    }
+
+    pub(crate) fn documentation(&self) -> DocMember {
+        DocMember::Function((self.components)().into_function_docs())
     }
 }
 
@@ -122,8 +138,8 @@ enum MemberKind {
     /// A slot of a table that holds no member.
     Empty,
     Method {
-        value: &'static MethodStatic,
-        /// The function is here as well as in the value: a call does not read the value.
+        method: &'static NativeMethod,
+        /// The function is here as well as in the method: a call does not read the method.
         function: NativeMethFn,
     },
     Attribute(&'static NativeAttribute),
@@ -166,17 +182,17 @@ impl Member {
         }
     }
 
-    /// A method. `function` is the function `value` was declared with.
+    /// A method. `name` and `function` are the ones `method` was declared with.
     #[doc(hidden)]
     pub const fn method(
         name: &'static str,
-        value: &'static MethodStatic,
+        method: &'static NativeMethod,
         function: NativeMethFn,
     ) -> Member {
         Member {
             name,
             head: name_head(name),
-            kind: MemberKind::Method { value, function },
+            kind: MemberKind::Method { method, function },
             index: 0,
             short_len: Self::short_len(name),
         }
@@ -203,7 +219,7 @@ impl Member {
     #[inline(always)]
     pub(crate) fn as_method(&'static self) -> Option<&'static NativeMethod> {
         match self.kind {
-            MemberKind::Method { value, .. } => Some(value.0.as_payload()),
+            MemberKind::Method { method, .. } => Some(method),
             _ => None,
         }
     }
@@ -218,11 +234,11 @@ impl Member {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
         match self.kind {
-            MemberKind::Method { value, function } => eval.with_call_stack(
-                FrameFunction::Method(value.0.as_payload()),
-                Some(span),
-                |eval| function(eval, this, args),
-            ),
+            MemberKind::Method { method, function } => {
+                eval.with_call_stack(FrameFunction::Method(method), Some(span), |eval| {
+                    function(eval, this, args)
+                })
+            }
             MemberKind::Attribute(attribute) => {
                 let value = (attribute.get)(this, eval.heap())?;
                 value.invoke_with_loc(Some(span), args, eval)
@@ -239,8 +255,8 @@ impl Member {
         heap: Heap<'v>,
     ) -> crate::Result<Value<'v>> {
         match self.kind {
-            MemberKind::Method { value, .. } => {
-                Ok(heap.alloc_complex(BoundMethod::new(this, value.0.as_payload())))
+            MemberKind::Method { method, .. } => {
+                Ok(heap.alloc_complex(BoundMethod::new(this, method)))
             }
             MemberKind::Attribute(attribute) => (attribute.get)(this, heap),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
@@ -250,7 +266,7 @@ impl Member {
     /// The documentation of the member: a method as a function, an attribute as a property.
     fn documentation(&self) -> DocMember {
         match self.kind {
-            MemberKind::Method { value, .. } => value.0.as_payload().documentation(),
+            MemberKind::Method { method, .. } => method.documentation(),
             MemberKind::Attribute(attribute) => attribute.documentation(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
@@ -259,7 +275,7 @@ impl Member {
     /// The type of `this.name`: what an attribute evaluates to, or a method as a callable.
     pub(crate) fn ty(&self) -> Ty {
         match self.kind {
-            MemberKind::Method { value, .. } => value.0.as_payload().ty().dupe(),
+            MemberKind::Method { method, .. } => method.ty().dupe(),
             MemberKind::Attribute(attribute) => (attribute.typ)(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }

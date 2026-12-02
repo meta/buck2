@@ -43,10 +43,9 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
         stmts,
         generics,
     } = x;
-    let module_name = input.sig.ident.to_string();
     let stmts: Vec<_> = stmts
         .into_iter()
-        .map(|s| render_stmt(s, &generics, &module_name))
+        .map(|s| render_stmt(s, &generics))
         .collect::<syn::Result<_>>()?;
     let set_docstring = docstring.map(|ds| quote!(globals_builder.set_docstring(#ds);));
 
@@ -106,10 +105,9 @@ pub(crate) fn render_table(x: StarTable) -> syn::Result<TokenStream> {
         members,
     } = x;
     let generics = StarGenerics::new(syn::Generics::default());
-    let table_name = name.to_string();
     let members: Vec<syn::Expr> = members
         .into_iter()
-        .map(|s| render_stmt(s, &generics, &table_name))
+        .map(|s| render_stmt(s, &generics))
         .collect::<syn::Result<_>>()?;
     let slots = member_table_slots(members.len());
     // `MemberTable<T>` becomes `MemberTable<T, [Member; slots]>`.
@@ -128,11 +126,11 @@ pub(crate) fn render_table(x: StarTable) -> syn::Result<TokenStream> {
     })
 }
 
-fn render_stmt(x: StarStmt, generics: &StarGenerics, module_name: &str) -> syn::Result<syn::Expr> {
+fn render_stmt(x: StarStmt, generics: &StarGenerics) -> syn::Result<syn::Expr> {
     match x {
         StarStmt::Const(x) => Ok(render_const(x)),
         StarStmt::Attr(x) => Ok(render_attr(x, generics)),
-        StarStmt::Fun(x) => render_fun(x, module_name),
+        StarStmt::Fun(x) => render_fun(x),
         StarStmt::BuilderCall(x) => Ok(syn::Expr::MethodCall(x)),
     }
 }

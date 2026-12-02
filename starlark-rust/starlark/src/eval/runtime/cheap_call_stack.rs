@@ -23,6 +23,7 @@ use dupe::Dupe;
 use starlark_syntax::ErrorKind;
 use starlark_syntax::codemap::FileSpan;
 
+use crate::environment::NativeMethod;
 use crate::errors::Frame;
 use crate::eval::CallStack;
 use crate::eval::runtime::frame_span::FrameSpan;
@@ -31,7 +32,6 @@ use crate::hint::unlikely;
 use crate::values::Trace;
 use crate::values::Tracer;
 use crate::values::Value;
-use crate::values::function::NativeMethod;
 
 /// What a frame is the call of.
 #[derive(Clone, Copy, Dupe, Debug)]

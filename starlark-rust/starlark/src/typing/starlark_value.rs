@@ -29,6 +29,7 @@ use dupe::Dupe;
 use starlark_map::Hashed;
 use starlark_syntax::codemap::Span;
 
+use crate::environment::NativeMethod;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TypingBinOp;
@@ -42,7 +43,6 @@ use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::dict::value::FrozenDict;
 use crate::values::float::StarlarkFloat;
-use crate::values::function::NativeMethod;
 use crate::values::list::value::FrozenList;
 use crate::values::none::NoneType;
 use crate::values::predicate::AnyRepresentation;

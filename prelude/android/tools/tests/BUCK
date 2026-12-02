@@ -69,3 +69,11 @@ prelude.python_test(
         "prelude//android/tools:merge_sequence_lib",
     ],
 )
+
+prelude.python_test(
+    name = "test_view_binding",
+    srcs = ["test_view_binding.py"],
+    deps = [
+        "prelude//android/tools:view_binding_lib",
+    ],
+)

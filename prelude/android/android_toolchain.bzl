@@ -107,6 +107,8 @@ AndroidToolchainInfo = provider(
         "sort_pre_dexed_files": provider_field(typing.Any),
         "target_stats_tools": provider_field(typing.Any, default = None),
         "unpack_aar": provider_field(typing.Any, default = None),
+        # Generates the `[view_binding]` sources of an `android_resource`.
+        "view_binding_generator": provider_field(typing.Any, default = None),
         "zipalign": provider_field(typing.Any, default = None),
     },
 )

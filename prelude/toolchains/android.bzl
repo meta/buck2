@@ -175,6 +175,7 @@ def system_android_toolchain(name, android_sdk_tools_target, jdk_system_image, *
     # 1024 made every few classes their own dex (plus one canary class compile each).
     kwargs["secondary_dex_weight_limit"] = int(read_root_config("android", "secondary_dex_weight_limit", str(12 * 1024 * 1024)))
     kwargs["unpack_aar"] = "prelude//android/tools:unpack_aar"
+    kwargs["view_binding_generator"] = "prelude//android/tools:view_binding"
     kwargs["zipalign"] = "{}[zipalign]".format(android_sdk_tools_target)
 
     system_android_toolchain_rule(name = name, **kwargs)
@@ -256,6 +257,7 @@ def system_android_toolchain_rule_impl(ctx):
             secondary_dex_weight_limit = ctx.attrs.secondary_dex_weight_limit,
             sort_pre_dexed_files = ctx.attrs.sort_pre_dexed_files,
             unpack_aar = ctx.attrs.unpack_aar,
+            view_binding_generator = ctx.attrs.view_binding_generator,
             zipalign = ctx.attrs.zipalign,
         ),
     ]
@@ -318,6 +320,7 @@ system_android_toolchain_rule = rule(
         "sort_pre_dexed_files": attrs.exec_dep(providers = [RunInfo]),
         "target_stats_tools": attrs.option(attrs.exec_dep(providers = [TargetStatsToolsInfo]), default = None),
         "unpack_aar": attrs.exec_dep(providers = [RunInfo]),
+        "view_binding_generator": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
         "zipalign": attrs.exec_dep(providers = [RunInfo]),
         "_java_toolchain": attrs.toolchain_dep(default = "toolchains//:java", providers = [JavaToolchainInfo]),
     },

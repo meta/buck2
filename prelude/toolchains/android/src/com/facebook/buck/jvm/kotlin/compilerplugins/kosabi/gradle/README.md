@@ -41,6 +41,36 @@ plugins { kotlin("jvm"); id("com.facebook.kosabi") }
 `kosabiAbi` builds a module's ABI (`build/kosabi/abi.jar`, `build/kosabi/abi-classes`);
 `kosabiCompareAbi` compares it with the ABI of the real classes (CompareABI, as Buck's tests do).
 
+### Keep the plugin off the root project's buildscript classpath
+
+Apply the plugin to the Kotlin modules, never to the root project, and put its jars on their
+buildscript classpaths alone. A jar on the **root** project's buildscript classpath — an init
+script that adds one there is the usual way it happens — makes the Kotlin plugin's in-process
+Build Tools API compiles cold for the whole build: on a JetBrains Kotlin build, `build-tools-api`
+compiled in 13-35 s that way against 2-3 s with the root classpath untouched.
+
+The `plugins { id("com.facebook.kosabi") }` route above leaves the root project alone. A build
+that cannot change its scripts can apply the plugin from an init script instead, project by
+project:
+
+```groovy
+// -Pkosabi.pluginJars=<plugin jar>:<its runtime jars: asm, kotlin-metadata-jvm>
+def jars = (gradle.startParameter.projectProperties["kosabi.pluginJars"] ?: "").tokenize(File.pathSeparator)
+gradle.allprojects { p ->
+  if (p == p.rootProject || jars.isEmpty()) return
+  p.buildscript.dependencies.add("classpath", p.files(jars))
+  p.pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
+    p.pluginManager.apply(p.buildscript.classLoader.loadClass("com.facebook.kosabi.gradle.KosabiPlugin"))
+  }
+}
+```
+
+A project whose buildscript classpath differs from its siblings' then holds its own copy of the
+plugin's classes; Gradle shares one copy between the projects whose classpaths are identical.
+Either way it costs nothing: the compiler classloaders live in the JVM, not in those copies, so
+one compiler of a version serves every copy in a build, and the next build of that daemon reuses
+it.
+
 ## Per-module modes (`kosabi-modes.properties` in the root project, or `kosabi.modesFile`)
 
 Keys are project paths without the leading `:` (`compiler\:frontend=flatsi`); unlisted modules are `flat`.

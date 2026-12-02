@@ -233,6 +233,40 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       }
     }
 
+    private const val PLUGIN_SERVICES = "META-INF/services/org.jetbrains.kotlin.compiler.plugin."
+
+    /**
+     * A jar holding [plugin]'s compiler-plugin service entries alone, written to [out].
+     *
+     * kotlinc scans what `-Xplugin` names for service entries on every compilation, and holds it
+     * open for the run. With the plugin jar on the compiler classpath those entries are all it
+     * needs from the jar -- the loader it builds is parent-first, so the registrar's classes come
+     * from the compiler's loader either way -- and the scan reads a kilobyte instead of the whole
+     * jar. Returns [plugin] when it declares no such service, or cannot be read.
+     */
+    internal fun servicesJar(plugin: Path, out: Path): Path {
+      try {
+        ZipFile(plugin.toFile()).use { z ->
+          val services =
+              Collections.list(z.entries()).filter { e -> e.name.startsWith(PLUGIN_SERVICES) }
+          if (services.isEmpty()) return plugin
+          Files.createDirectories(out.parent)
+          // One jar holding the entries alone, written beside the compilation's own work.
+          ZipOutputStream(Files.newOutputStream(out)).use { o ->
+            for (e in services) {
+              o.putNextEntry(ZipEntry(e.name))
+              z.getInputStream(e).transferTo(o)
+              o.closeEntry()
+            }
+          }
+        }
+      } catch (e: IOException) {
+        // Let kotlinc report what it makes of the jar.
+        return plugin
+      }
+      return out
+    }
+
     internal fun deleteRecursively(dir: Path) {
       if (!Files.exists(dir)) return
       try {
@@ -382,7 +416,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     // for: abi-gen reports any type it cannot resolve.
     val runStubsgen = !p.completeClasspath.get() && (!standIns || selected)
     val stubArgs = common(p, classpath)
-    stubArgs.add("-Xplugin=" + p.stubsgenPlugin.get().asFile.absolutePath)
+    stubArgs.add("-Xplugin=" + plugin(p, p.stubsgenPlugin.get().asFile, work, "stubsgen"))
     stubArgs.add("-P")
     stubArgs.add("$STUBSGEN:stubsgen-dir=$stubs")
     stubArgs.add("-P")
@@ -405,7 +439,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         p,
         if (classpath.isEmpty()) stubsJar.toString() else classpath + File.pathSeparator + stubsJar,
     )
-    abiArgs.add("-Xplugin=" + p.abiGenPlugin.get().asFile.absolutePath)
+    abiArgs.add("-Xplugin=" + plugin(p, p.abiGenPlugin.get().asFile, work, "abigen"))
     abiArgs.add("-P")
     abiArgs.add("$ABI_GEN:outputDir=$abi")
     val draft = p.draft.getOrElse(false)
@@ -632,6 +666,17 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     }
   }
 
+  /**
+   * What `-Xplugin` names for [jar]: its service entries alone when the compiler classpath already
+   * carries it, so its classes load once per compiler; else the jar itself.
+   */
+  private fun plugin(p: Params, jar: File, work: Path, step: String): String {
+    val onCompilerClasspath =
+        p.compilerClasspath.files.any { f -> f.absolutePath == jar.absolutePath }
+    if (!onCompilerClasspath) return jar.absolutePath
+    return servicesJar(jar.toPath(), work.resolve("$step-services.jar")).toString()
+  }
+
   private fun common(p: Params, classpath: String): MutableList<String> {
     val args = ArrayList<String>()
     args.add("-no-stdlib")
@@ -647,7 +692,12 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
 
   private fun compile(step: String, args: List<String>, doneMarker: String, work: Path) {
     val t0 = System.nanoTime()
-    val cl = CompilerLoaders.get(ArrayList(parameters.compilerClasspath.files))
+    val loaded = CompilerLoaders.load(ArrayList(parameters.compilerClasspath.files))
+    val cl = loaded.loader
+    write(
+        work.resolve("$step.loader"),
+        (if (loaded.fresh) "created" else "reused") + " one of " + loaded.count + "\n",
+    )
     val bytes = ByteArrayOutputStream()
     val code: Int
     try {

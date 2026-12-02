@@ -17,12 +17,8 @@
 
 pub(crate) mod param;
 
-use std::convert::Infallible;
-use std::fmt;
 use std::fmt::Debug;
-use std::fmt::Formatter;
 use std::marker::PhantomData;
-use std::sync::atomic::AtomicPtr;
 
 use allocative::Allocative;
 use dupe::Dupe;
@@ -46,16 +42,10 @@ use crate::typing::TyBasic;
 use crate::typing::callable::TyCallable;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
-use crate::values::AllocValue;
 use crate::values::Allocator;
-use crate::values::Freeze;
-use crate::values::FreezeResult;
-use crate::values::Freezer;
 use crate::values::FrozenAllocator;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
-use crate::values::Trace;
-use crate::values::Tracer;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
@@ -171,42 +161,18 @@ impl<'v> StarlarkValue<'v> for TypingCallableAt2 {
     }
 }
 
-/// Marker for a callable value. Can be used in function signatures
-/// for better documentation and type checking.
-#[derive(Allocative, StarlarkPagable)]
-#[allocative(bound = "")]
+/// `typing.Callable[P, R]`, a type expression: a value of it is a
+/// `ValueOf<'v, StarlarkCallable<'v, P, R>>`, which [invokes](ValueOf::invoke) it.
+///
+/// The check is that the value can be called. `P` and `R` are what a signature shows and what
+/// the typechecker holds a caller to; at runtime nothing has compared them with the callable
+/// until [`check_signature`](ValueOf::check_signature) is asked to.
 pub struct StarlarkCallable<
     'v,
     P: StarlarkCallableParamSpec = StarlarkCallableParamAny,
     R: StarlarkTypeExpr<'static> = Value<'static>,
->(
-    /// A callable. Only this module builds a `StarlarkCallable`, and only from a value it has
-    /// checked or from another `StarlarkCallable`, which is what lets one be turned into a
-    /// [`ValueOf`] without checking again.
-    Value<'v>,
-    PhantomData<PhantomData<AtomicPtr<(P, R)>>>,
-);
+>(PhantomData<(&'v (), fn() -> (P, R))>);
 
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Copy
-    for StarlarkCallable<'v, P, R>
-{
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Clone
-    for StarlarkCallable<'v, P, R>
-{
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Dupe
-    for StarlarkCallable<'v, P, R>
-{
-}
-
-// SAFETY: the static type is the same type with the heap lifetime erased; `P` and `R` only
-// describe the signature and carry no heap lifetime.
 unsafe impl<'v, P: StarlarkCallableParamSpec + 'static, R: StarlarkTypeExpr<'static> + 'static>
     ProvidesStaticType<'v> for StarlarkCallable<'v, P, R>
 {
@@ -219,113 +185,29 @@ impl<P: StarlarkCallableParamSpec + 'static, R: StarlarkTypeExpr<'static> + 'sta
     type Reinfect<'lt> = StarlarkCallable<'lt, P, R>;
 }
 
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Debug
-    for StarlarkCallable<'v, P, R>
-{
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("StarlarkCallable").field(&self.0).finish()
-    }
-}
-
-// TODO(nga): implement `#[trace(bound = "")]`.
-unsafe impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Trace<'v>
-    for StarlarkCallable<'v, P, R>
-{
-    fn trace(&mut self, tracer: &Tracer<'v>) {
-        self.0.trace(tracer);
-    }
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkCallable<'v, P, R> {
-    /// Wrap a value that is callable.
-    fn unchecked_new(value: Value<'v>) -> Self {
-        StarlarkCallable(value, PhantomData)
-    }
-
-    /// The value.
-    pub fn to_value(self) -> Value<'v> {
-        self.0
-    }
-
-    /// Erase parameter and return types.
-    pub fn erase(self) -> StarlarkCallable<'v> {
-        self.with_signature()
-    }
-
-    /// The same callable under another signature. The signature is not looked at when a
-    /// value is read as a `typing.Callable`, so this checks nothing.
-    pub fn with_signature<P2: StarlarkCallableParamSpec, R2: StarlarkTypeExpr<'static>>(
-        self,
-    ) -> StarlarkCallable<'v, P2, R2> {
-        StarlarkCallable::unchecked_new(self.0)
-    }
-}
-
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkTypeExpr<'v>
     for StarlarkCallable<'v, P, R>
 {
-    type Get = Self;
+    /// The handle, which is what is invoked.
+    type Get = ValueOf<'v, Self>;
 
     fn starlark_type_repr() -> Ty {
-        // TODO(nga): implement the same machinery for `typing.Callable`.
         Ty::callable(P::params(), R::starlark_type_repr())
     }
 
-    fn get(value: Value<'v>) -> Option<Self> {
+    fn get(value: Value<'v>) -> Option<Self::Get> {
         value
             .vtable()
             .starlark_value
             .ty
             .HAS_invoke
-            .then(|| StarlarkCallable::unchecked_new(value))
+            .then(|| ValueOf::new_unchecked(value))
     }
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkTypeExprStable<'v>
     for StarlarkCallable<'v, P, R>
 {
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> UnpackValue<'v>
-    for StarlarkCallable<'v, P, R>
-{
-    type Type = Self;
-    type Error = Infallible;
-
-    #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
-        Ok(get)
-    }
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> AllocValue<'v>
-    for StarlarkCallable<'v, P, R>
-{
-    type Type = Self;
-
-    fn alloc_value(self, _heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
-        ValueOf::new_unchecked(self.0)
-    }
-}
-
-fn _assert_sync_send() {
-    fn _assert<T: Sync + Send>() {}
-    // Type-repr parameters inside a `Freeze` carrier are written at `'static`, since the
-    // carrier's `Frozen<'fv>` passes them through unchanged; frozen values are `Send + Sync`,
-    // so the marker has to be both at that brand.
-    _assert::<StarlarkCallable<'static, (Value,), Value>>();
-}
-
-impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Freeze<'v>
-    for StarlarkCallable<'v, P, R>
-{
-    type Frozen<'fv> = StarlarkCallable<'fv, P, R>;
-
-    fn freeze<'fv>(self, freezer: &Freezer<'v, 'fv>) -> FreezeResult<Self::Frozen<'fv>> {
-        Ok(StarlarkCallable::unchecked_new(Freeze::freeze(
-            self.0, freezer,
-        )?))
-    }
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
@@ -471,8 +353,11 @@ def bar():
 
     #[starlark_module]
     fn my_module(globals: &mut GlobalsBuilder) {
-        fn accept_f(
-            #[starlark(require=pos)] _x: StarlarkCallable<(StarlarkStr,), IntView<'static>>,
+        fn accept_f<'v>(
+            #[starlark(require=pos)] _x: ValueOf<
+                'v,
+                StarlarkCallable<'v, (StarlarkStr,), IntView<'static>>,
+            >,
         ) -> anyhow::Result<NoneType> {
             Ok(NoneType)
         }

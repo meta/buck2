@@ -81,19 +81,11 @@ fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2:
     );
     let error_type = nest(&errors, syn::parse_quote! { std::convert::Infallible });
 
-    // Variant `i` of `n` is `Right` `i` times and then `Left`, the last without the `Left`.
+    // The enum converts as the `Either`s of its variants' conversions do, nested as the union
+    // is, and names what they give: variant `i` of `n` is `Right` `i` times and then `Left`, the
+    // last without the `Left`.
     let n = input.enum_variants.len();
-    let wrap = |i: usize, inner: proc_macro2::TokenStream| -> proc_macro2::TokenStream {
-        let mut x = if i + 1 == n {
-            inner
-        } else {
-            quote::quote! { either::Either::Left(#inner) }
-        };
-        for _ in 0..i {
-            x = quote::quote! { either::Either::Right(#x) };
-        }
-        x
-    };
+    let conversions: Vec<syn::Type> = input.enum_variants.iter().map(|(_, t)| t.clone()).collect();
     let arms: Vec<proc_macro2::TokenStream> = input
         .enum_variants
         .iter()
@@ -103,23 +95,29 @@ fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2:
                 Some(variant) => quote::quote! { #ident::#variant },
                 None => quote::quote! { #ident },
             };
-            let pattern = wrap(i, quote::quote! { get });
-            let error = wrap(i, quote::quote! { e });
+            let mut converted = if i + 1 == n {
+                quote::quote! { x }
+            } else {
+                quote::quote! { either::Either::Left(x) }
+            };
+            for _ in 0..i {
+                converted = quote::quote! { either::Either::Right(#converted) };
+            }
             quote::quote_spanned! { t.span() =>
-                #pattern => match <#t as starlark::values::UnpackValue<'v>>::unpack(
-                    starlark::values::ValueOf::new_unchecked(value.to_value()),
-                    get,
-                ) {
-                    std::result::Result::Ok(x) => std::result::Result::Ok(#variant(x)),
-                    std::result::Result::Err(e) => std::result::Result::Err(#error),
-                },
+                std::result::Result::Ok(#converted) => std::result::Result::Ok(#variant(x)),
             }
         })
         .collect();
     let body = if n == 0 {
         quote::quote! { let _ = value; match get {} }
     } else {
-        quote::quote! { match get { #(#arms)* } }
+        let conversion = nest(&conversions, syn::parse_quote! { std::convert::Infallible });
+        quote::quote! {
+            match <#conversion as starlark::values::UnpackValue<'v>>::unpack(value, get) {
+                #(#arms)*
+                std::result::Result::Err(e) => std::result::Result::Err(e),
+            }
+        }
     };
 
     Ok(quote::quote_spanned! { span =>

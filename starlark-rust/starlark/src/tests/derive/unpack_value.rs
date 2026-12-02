@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 
+// What `#[derive(UnpackValue)]` writes into a crate has no `unsafe` in it.
+#![forbid(unsafe_code)]
+
 use either::Either;
 
 use crate as starlark;

@@ -440,6 +440,7 @@ impl<'v, TLeft: UnpackValue<'v>, TRight: UnpackValue<'v>> UnpackValue<'v>
     type Type = Either<TLeft::Type, TRight::Type>;
     type Error = Either<TLeft::Error, TRight::Error>;
 
+    #[inline]
     fn unpack(
         value: ValueOf<'v, Self::Type>,
         get: <Self::Type as StarlarkTypeExpr<'v>>::Get,

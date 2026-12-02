@@ -20,7 +20,6 @@ use std::fmt::Debug;
 use allocative::Allocative;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use pagable::typetag::PagableStableName;
 use pagable::typetag::PagableTagged;
 use starlark_derive::type_matcher;
 
@@ -67,10 +66,7 @@ impl<T> TypeMatcherBase for T where T: Allocative + Debug + Clone + Sized + Send
 
 /// Runtime type matcher. E.g. when `isinstance(1, int)` is called,
 /// implementation of `TypeMatcher` for `int` is used.
-/// `PagableStableName` is a supertrait so generic matcher wrappers can
-/// compose their persisted typetags from their argument matchers' stable
-/// names; any matcher deriving `Pagable` gets it automatically.
-pub trait TypeMatcher: TypeMatcherBase + Pagable + PagableTagged + PagableStableName {
+pub trait TypeMatcher: TypeMatcherBase + Pagable + PagableTagged {
     /// Check if the value matches the type.
     fn matches(&self, value: Value) -> bool;
     /// True if this matcher matches any value.

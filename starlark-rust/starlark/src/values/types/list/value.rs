@@ -483,7 +483,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         Ok(if let Some(xs) = StarlarkList::from_value(a.to_value()) {
             heap.alloc_list(xs.content())
         } else {
-            let it = a.to_value().iterate(heap)?;
+            let it = a.iterate(heap)?;
             heap.alloc(AllocList(it))
         })
     }
@@ -670,7 +670,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
             // But we can do something smarter to double the elements
             res.double(heap);
         } else {
-            let it = other.to_value().iterate(heap)?;
+            let it = other.iterate(heap)?;
             res.extend(it, heap);
         }
         Ok(NoneType)

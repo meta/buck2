@@ -327,7 +327,7 @@ impl<'v> SetFromValue<'v> {
             Some(v) => Ok(SetFromValue::Ref(v.borrowed())),
             _ => {
                 let mut set = SmallSet::default();
-                for elem in value.to_value().iterate(heap)? {
+                for elem in value.iterate(heap)? {
                     set.insert_hashed(elem.get_hashed()?);
                 }
                 Ok(SetFromValue::Set(set))
@@ -406,7 +406,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
         let set = match StarlarkSet::from_value(arg.to_value()) {
             Some(set) => (set.borrowed().aref).clone(),
             None => {
-                let it = arg.to_value().iterate(heap)?;
+                let it = arg.iterate(heap)?;
                 let mut data = SetData::default();
                 for el in it {
                     let el = el.get_hashed()?;
@@ -930,7 +930,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
                 other_var = other;
                 Either::Left(other_var.aref.content.iter_hashed().map(|v| Ok(v.copied())))
             }
-            _ => Either::Right(other.to_value().iterate(heap)?.map(|v| v.get_hashed())),
+            _ => Either::Right(other.iterate(heap)?.map(|v| v.get_hashed())),
         };
 
         for elem in other {
@@ -958,7 +958,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     ) -> starlark::Result<bool> {
         let this = this.borrowed();
         if this.aref.content.is_empty() {
-            other.to_value().iterate(heap)?;
+            other.iterate(heap)?;
             return Ok(true);
         }
         let rhs = SetFromValue::from_value(other, heap)?;

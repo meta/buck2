@@ -95,7 +95,7 @@ pub(crate) fn register_zip(globals: &mut GlobalsBuilder) {
         let mut first = true;
         for arg in args.iter() {
             let mut idx = 0;
-            for e in arg?.to_value().iterate(heap)? {
+            for e in arg?.iterate(heap)? {
                 if first {
                     v.push(heap.alloc((e,)).to_value());
                     idx += 1;

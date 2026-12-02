@@ -165,7 +165,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] x: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<bool> {
-        for i in x.to_value().iterate(heap)? {
+        for i in x.iterate(heap)? {
             if i.to_bool() {
                 return Ok(true);
             }
@@ -195,7 +195,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] x: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<bool> {
-        for i in x.to_value().iterate(heap)? {
+        for i in x.iterate(heap)? {
             if !i.to_bool() {
                 return Ok(false);
             }
@@ -245,7 +245,6 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<impl AllocValue<'v>> {
         let v = it
-            .to_value()
             .iterate(heap)?
             .enumerate()
             .map(move |(k, v)| (k as i64 + start as i64, v));
@@ -394,7 +393,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
-        let mut v: Vec<Value> = a.to_value().iterate(heap)?.collect();
+        let mut v: Vec<Value> = a.iterate(heap)?.collect();
         v.reverse();
         Ok(AllocList(v))
     }
@@ -429,7 +428,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] reverse: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<impl IntoIterator<Item = Value<'v>> + use<'v>>> {
-        let it = x.to_value().iterate(eval.heap())?;
+        let it = x.iterate(eval.heap())?;
         let mut it: Vec<(Value, Value)> = match key {
             None => it.map(|x| (x, x)).collect(),
             Some(key) => {

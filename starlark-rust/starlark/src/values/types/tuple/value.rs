@@ -181,7 +181,7 @@ impl<'v> StarlarkType<'v> for StarlarkTuple<'v> {
             return Ok(tuple);
         }
 
-        let it = a.to_value().iterate(heap)?;
+        let it = a.iterate(heap)?;
         Ok(heap.alloc_tuple_iter(it.map(ValueOf::from)))
     }
 

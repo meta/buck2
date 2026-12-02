@@ -52,7 +52,7 @@ pub fn filter(builder: &mut GlobalsBuilder) {
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
         let mut res = Vec::new();
 
-        for v in seq.to_value().iterate(eval.heap())? {
+        for v in seq.iterate(eval.heap())? {
             match func {
                 NoneOr::None => {
                     if !v.is_none() {
@@ -85,7 +85,7 @@ pub fn map(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] seq: ValueOf<'v, StarlarkIter<Value<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
-        let it = seq.to_value().iterate(eval.heap())?;
+        let it = seq.iterate(eval.heap())?;
         let mut res = Vec::with_capacity(it.size_hint().0);
         for v in it {
             res.push(func.to_value().invoke_pos(&[v], eval)?);

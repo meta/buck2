@@ -688,7 +688,7 @@ pub(crate) static STRING_METHODS: MemberTable<StarlarkStr> = {
             StringValue::unpack_named_param(x, "to_join")
         }
 
-        let mut it = to_join.to_value().iterate(heap)?;
+        let mut it = to_join.iterate(heap)?;
         match it.next() {
             None => Ok(StringValue::default()),
             Some(x1) => {

@@ -166,6 +166,34 @@ fn main() -> io::Result<()> {
             "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
         )
         .field_attribute(
+            "InvocationStats.first_action_execution",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.last_action_execution_end",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_command_execution_start",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_analysis",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_build_file_load",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_test_discovery",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
+            "InvocationStats.first_test_run",
+            "#[serde(default, with = \"::buck2_proto_serde::serialize_timestamp\")]",
+        )
+        .field_attribute(
             "suspend_duration",
             "#[serde(default, with = \"::buck2_proto_serde::serialize_duration_as_micros\")]",
         )

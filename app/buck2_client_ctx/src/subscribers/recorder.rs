@@ -54,7 +54,7 @@ use buck2_error::source_location::SourceLocation;
 use buck2_event_log::ttl::manifold_event_log_ttl;
 use buck2_event_observer::action_stats::ActionStats;
 use buck2_event_observer::cache_hit_rate::total_cache_hit_rate;
-use buck2_event_observer::last_command_execution_kind::get_last_command_execution_time;
+use buck2_event_observer::invocation_stats::InvocationStats;
 use buck2_events::BuckEvent;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::metadata;
@@ -63,7 +63,6 @@ use buck2_events::sink::remote::new_remote_event_sink_if_enabled;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_path::AbsPathBuf;
-use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::IntentionallyStdHashMap;
 use buck2_util::network_speed_average::NetworkSpeedAverage;
@@ -160,43 +159,25 @@ pub struct InvocationRecorder {
     critical_path_page_in: Option<Duration>,
     tags: Vec<String>,
     action_stats: ActionStats,
-    /// Dep-file cache work for this command, summed from its own events.
-    dep_file_db_probes: u64,
-    dep_file_db_probe_duration_us: u64,
-    dep_file_db_fetches: u64,
-    dep_file_db_fetch_duration_us: u64,
-    dep_file_db_hits: u64,
-    dep_file_db_writes_queued: u64,
+    /// What is counted from the events that a command emits for every action, analysis and
+    /// load.
+    stats: InvocationStats,
     first_snapshot: Option<buck2_data::Snapshot>,
     last_snapshot: Option<buck2_data::Snapshot>,
     min_attempted_build_count_since_rebase: u64,
     min_build_count_since_rebase: u64,
-    cache_upload_count: u64,
-    cache_upload_attempt_count: u64,
-    re_action_cache_query_error_count: u64,
-    dep_file_upload_count: u64,
-    dep_file_upload_attempt_count: u64,
     parsed_target_patterns: Option<buck2_data::ParsedTargetPatterns>,
     filesystem: Option<String>,
     watchman_version: Option<String>,
     eden_version: Option<String>,
     test_info: Option<String>,
-    eligible_for_full_hybrid: bool,
     max_event_client_delay: Option<Duration>,
     client_cpu: ClientCpuPercents,
     max_malloc_bytes_active: Option<u64>,
     max_malloc_bytes_allocated: Option<u64>,
-    event_count: u64,
-    time_to_first_action_execution: Option<Duration>,
-    materialization_output_size: u64,
     initial_materializer_entries_from_sqlite: Option<u64>,
     time_to_command_start: Option<Duration>,
     time_to_command_critical_section: Option<Duration>,
-    time_to_first_analysis: Option<Duration>,
-    time_to_load_first_build_file: Option<Duration>,
-    time_to_first_command_execution_start: Option<Duration>,
-    time_to_first_test_discovery: Option<Duration>,
-    time_to_first_test_run: Option<Duration>,
     // We want to track the time to first arrival of each test result type
     // to better understand the user-experience around test execution
     time_to_first_pass_test_result: Option<Duration>,
@@ -211,17 +192,13 @@ pub struct InvocationRecorder {
     paging_summary: Option<buck2_data::PagingSummary>,
     file_watcher_stats: Option<buck2_data::FileWatcherStats>,
     file_watcher_duration: Option<Duration>,
-    time_to_last_action_execution_end: Option<Duration>,
     initial_sink_success_count: Option<u64>,
     initial_sink_failure_count: Option<u64>,
     initial_sink_dropped_count: Option<u64>,
     initial_sink_bytes_written: Option<u64>,
     sink_max_buffer_depth: u64,
     soft_error_categories: BuckMutSet<SoftError>,
-    concurrent_command_blocking_duration: Option<Duration>,
     metadata: IntentionallyStdHashMap<String, String>,
-    analysis_count: u64,
-    load_count: u64,
     restarted_trace_id: Option<TraceId>,
     preemptible: Option<PreemptibleWhen>,
     has_command_result: bool,
@@ -259,7 +236,6 @@ pub struct InvocationRecorder {
     initial_hedwig_upload_queries: Option<u64>,
     initial_hedwig_upload_bytes: Option<u64>,
     concurrent_command_ids: BuckMutSet<String>,
-    re_exceeded_quotas: BuckMutSet<String>,
     daemon_connection_failure: bool,
     /// Daemon started by this command.
     daemon_was_started: Option<buck2_data::DaemonWasStartedReason>,
@@ -294,31 +270,19 @@ pub struct InvocationRecorder {
     initial_local_cache_hits_bytes: Option<i64>,
     initial_local_cache_misses_files: Option<i64>,
     initial_local_cache_misses_bytes: Option<i64>,
-    materialization_files: u64,
     previous_uuid_with_mismatched_config: Option<String>,
     file_watcher: Option<String>,
     health_check_tags_receiver: Option<Receiver<Vec<String>>>,
     health_check_tags: BuckMutSet<String>,
-    exec_time_ms: u64,
     initial_local_cache_hits_files_from_memory_cache: Option<i64>,
     initial_local_cache_hits_files_from_filesystem_cache: Option<i64>,
     initial_local_cache_lookups: Option<i64>,
     initial_local_cache_lookup_latency_microseconds: Option<i64>,
     max_dice_in_progress_keys: u64,
     max_dice_compute_keys: u64,
-    current_in_progress_actions: u64,
-    max_in_progress_actions: u64,
-    current_in_progress_local_actions: u64,
-    max_in_progress_local_actions: u64,
-    current_in_progress_remote_actions: u64,
-    max_in_progress_remote_actions: u64,
-    current_in_progress_remote_uploads: u64,
-    max_in_progress_remote_uploads: u64,
     // Execution-only intervals of each executed action, used to compute the
     // action-concurrency distribution emitted on the InvocationRecord.
     action_intervals: Vec<ActionInterval>,
-    // Track executor stage types by span ID to know which counter to decrement on end
-    executor_stages_by_span: BuckMutMap<u64, ExecutorStageType>,
     // Track maximum buck2 daemon anon memory usage
     memory_max_anon_allprocs: Option<u64>,
     // Track maximum buck2 forkserver anon memory usage
@@ -357,13 +321,6 @@ pub struct InvocationRecorder {
     repo_path: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-enum ExecutorStageType {
-    LocalAction,
-    RemoteAction,
-    RemoteUpload,
-}
-
 impl InvocationRecorder {
     pub fn new(
         trace_id: TraceId,
@@ -391,42 +348,23 @@ impl InvocationRecorder {
             critical_path_page_in: None,
             tags: vec![],
             action_stats: ActionStats::default(),
-            dep_file_db_probes: 0,
-            dep_file_db_probe_duration_us: 0,
-            dep_file_db_fetches: 0,
-            dep_file_db_fetch_duration_us: 0,
-            dep_file_db_hits: 0,
-            dep_file_db_writes_queued: 0,
+            stats: InvocationStats::default(),
             first_snapshot: None,
             last_snapshot: None,
             min_attempted_build_count_since_rebase: 0,
             min_build_count_since_rebase: 0,
-            cache_upload_count: 0,
-            cache_upload_attempt_count: 0,
-            re_action_cache_query_error_count: 0,
-            dep_file_upload_count: 0,
-            dep_file_upload_attempt_count: 0,
             parsed_target_patterns: None,
             filesystem: None,
             watchman_version: None,
             eden_version: None,
             test_info: None,
-            eligible_for_full_hybrid: false,
             max_event_client_delay: None,
             client_cpu: ClientCpuPercents::default(),
             max_malloc_bytes_active: None,
             max_malloc_bytes_allocated: None,
-            event_count: 0,
-            time_to_first_action_execution: None,
-            materialization_output_size: 0,
             initial_materializer_entries_from_sqlite: None,
             time_to_command_start: None,
             time_to_command_critical_section: None,
-            time_to_first_analysis: None,
-            time_to_load_first_build_file: None,
-            time_to_first_command_execution_start: None,
-            time_to_first_test_discovery: None,
-            time_to_first_test_run: None,
             time_to_first_pass_test_result: None,
             time_to_first_fail_test_result: None,
             time_to_first_fatal_test_result: None,
@@ -438,19 +376,15 @@ impl InvocationRecorder {
             paging_summary: None,
             file_watcher_stats: None,
             file_watcher_duration: None,
-            time_to_last_action_execution_end: None,
             initial_sink_success_count: None,
             initial_sink_failure_count: None,
             initial_sink_dropped_count: None,
             initial_sink_bytes_written: None,
             sink_max_buffer_depth: 0,
             soft_error_categories: BuckMutSet::default(),
-            concurrent_command_blocking_duration: None,
             // Use a null daemon_id here initially - if we later get metadata back from the daemon,
             // we'll overwrite this then
             metadata: buck2_events::metadata::collect(&DaemonId::null()),
-            analysis_count: 0,
-            load_count: 0,
             restarted_trace_id,
             preemptible: None,
             has_command_result: false,
@@ -485,7 +419,6 @@ impl InvocationRecorder {
             initial_hedwig_upload_queries: None,
             initial_hedwig_upload_bytes: None,
             concurrent_command_ids: BuckMutSet::default(),
-            re_exceeded_quotas: BuckMutSet::default(),
             daemon_connection_failure: false,
             daemon_was_started: None,
             settings_hash: None,
@@ -526,28 +459,17 @@ impl InvocationRecorder {
             initial_local_cache_hits_bytes: None,
             initial_local_cache_misses_files: None,
             initial_local_cache_misses_bytes: None,
-            materialization_files: 0,
             previous_uuid_with_mismatched_config: None,
             file_watcher: None,
             health_check_tags_receiver: None,
             health_check_tags: BuckMutSet::default(),
-            exec_time_ms: 0,
             initial_local_cache_hits_files_from_memory_cache: None,
             initial_local_cache_hits_files_from_filesystem_cache: None,
             initial_local_cache_lookups: None,
             initial_local_cache_lookup_latency_microseconds: None,
             max_dice_in_progress_keys: 0,
             max_dice_compute_keys: 0,
-            current_in_progress_actions: 0,
-            max_in_progress_actions: 0,
             action_intervals: Vec::new(),
-            current_in_progress_local_actions: 0,
-            max_in_progress_local_actions: 0,
-            current_in_progress_remote_actions: 0,
-            max_in_progress_remote_actions: 0,
-            current_in_progress_remote_uploads: 0,
-            max_in_progress_remote_uploads: 0,
-            executor_stages_by_span: BuckMutMap::default(),
             memory_max_anon_allprocs: None,
             memory_max_anon_forkserver_actions: None,
             memory_max_total_allprocs: None,
@@ -1184,44 +1106,42 @@ impl InvocationRecorder {
             last_snapshot: self.last_snapshot.take(),
             min_attempted_build_count_since_rebase: self.min_attempted_build_count_since_rebase,
             min_build_count_since_rebase: self.min_build_count_since_rebase,
-            cache_upload_count: self.cache_upload_count,
-            cache_upload_attempt_count: self.cache_upload_attempt_count,
-            re_action_cache_query_error_count: Some(self.re_action_cache_query_error_count),
-            dep_file_upload_count: self.dep_file_upload_count,
-            dep_file_upload_attempt_count: self.dep_file_upload_attempt_count,
+            cache_upload_count: self.stats.counted.cache_upload_count,
+            cache_upload_attempt_count: self.stats.counted.cache_upload_attempt_count,
+            re_action_cache_query_error_count: Some(
+                self.stats.counted.re_action_cache_query_error_count,
+            ),
+            dep_file_upload_count: self.stats.counted.dep_file_upload_count,
+            dep_file_upload_attempt_count: self.stats.counted.dep_file_upload_attempt_count,
             parsed_target_patterns: self.parsed_target_patterns.take(),
             filesystem: self.filesystem.take().unwrap_or("default".to_owned()),
             watchman_version: self.watchman_version.take(),
             eden_version: self.eden_version.take(),
             test_info: self.test_info.take(),
-            eligible_for_full_hybrid: Some(self.eligible_for_full_hybrid),
+            eligible_for_full_hybrid: Some(self.stats.counted.eligible_for_full_hybrid),
             max_event_client_delay_ms: self.max_event_client_delay.and_then(duration_as_millis),
             max_client_cpu_percents: self.client_cpu.max(),
             avg_client_cpu_percents: self.client_cpu.avg(),
             max_malloc_bytes_active: self.max_malloc_bytes_active.take(),
             max_malloc_bytes_allocated: self.max_malloc_bytes_allocated.take(),
             run_command_failure_count: Some(self.action_stats.command_failures),
-            event_count: Some(self.event_count),
+            event_count: Some(self.stats.counted.event_count),
             time_to_first_action_execution_ms: self
-                .time_to_first_action_execution
-                .and_then(duration_as_millis),
-            materialization_output_size: Some(self.materialization_output_size),
+                .millis_since_start(self.stats.counted.first_action_execution),
+            materialization_output_size: Some(self.stats.counted.materialization_output_size),
             initial_materializer_entries_from_sqlite: self.initial_materializer_entries_from_sqlite,
             time_to_command_start_ms: self.time_to_command_start.and_then(duration_as_millis),
             time_to_command_critical_section_ms: self
                 .time_to_command_critical_section
                 .and_then(duration_as_millis),
-            time_to_first_analysis_ms: self.time_to_first_analysis.and_then(duration_as_millis),
+            time_to_first_analysis_ms: self.millis_since_start(self.stats.counted.first_analysis),
             time_to_load_first_build_file_ms: self
-                .time_to_load_first_build_file
-                .and_then(duration_as_millis),
+                .millis_since_start(self.stats.counted.first_build_file_load),
             time_to_first_command_execution_start_ms: self
-                .time_to_first_command_execution_start
-                .and_then(duration_as_millis),
+                .millis_since_start(self.stats.counted.first_command_execution_start),
             time_to_first_test_discovery_ms: self
-                .time_to_first_test_discovery
-                .and_then(duration_as_millis),
-            time_to_first_test_run_ms: self.time_to_first_test_run.and_then(duration_as_millis),
+                .millis_since_start(self.stats.counted.first_test_discovery),
+            time_to_first_test_run_ms: self.millis_since_start(self.stats.counted.first_test_run),
             time_to_first_pass_test_result_ms: self
                 .time_to_first_pass_test_result
                 .and_then(duration_as_millis),
@@ -1253,15 +1173,14 @@ impl InvocationRecorder {
             file_watcher_stats: self.file_watcher_stats.take(),
             file_watcher_duration_ms: self.file_watcher_duration.and_then(duration_as_millis),
             time_to_last_action_execution_end_ms: self
-                .time_to_last_action_execution_end
-                .and_then(duration_as_millis),
+                .millis_since_start(self.stats.counted.last_action_execution_end),
             isolation_dir: self.isolation_dir.take(),
-            dep_file_db_probes: Some(self.dep_file_db_probes),
-            dep_file_db_probe_duration_us: Some(self.dep_file_db_probe_duration_us),
-            dep_file_db_fetches: Some(self.dep_file_db_fetches),
-            dep_file_db_fetch_duration_us: Some(self.dep_file_db_fetch_duration_us),
-            dep_file_db_hits: Some(self.dep_file_db_hits),
-            dep_file_db_writes_queued: Some(self.dep_file_db_writes_queued),
+            dep_file_db_probes: Some(self.stats.counted.dep_file_db_probes),
+            dep_file_db_probe_duration_us: Some(self.stats.counted.dep_file_db_probe_duration_us),
+            dep_file_db_fetches: Some(self.stats.counted.dep_file_db_fetches),
+            dep_file_db_fetch_duration_us: Some(self.stats.counted.dep_file_db_fetch_duration_us),
+            dep_file_db_hits: Some(self.stats.counted.dep_file_db_hits),
+            dep_file_db_writes_queued: Some(self.stats.counted.dep_file_db_writes_queued),
             sink_success_count,
             sink_failure_count,
             sink_dropped_count,
@@ -1271,10 +1190,11 @@ impl InvocationRecorder {
                 .into_iter()
                 .collect(),
             concurrent_command_blocking_duration: self
-                .concurrent_command_blocking_duration
-                .and_then(|x| x.try_into().ok()),
-            analysis_count: Some(self.analysis_count),
-            load_count: Some(self.load_count),
+                .stats
+                .counted
+                .concurrent_command_blocking_duration,
+            analysis_count: Some(self.stats.counted.analysis_count),
+            load_count: Some(self.stats.counted.load_count),
             restarted_trace_id: self.restarted_trace_id.as_ref().map(|t| t.to_string()),
             has_command_result: Some(self.has_command_result),
             has_end_of_stream: Some(self.has_end_of_stream),
@@ -1295,9 +1215,7 @@ impl InvocationRecorder {
             concurrent_command_ids: std::mem::take(&mut self.concurrent_command_ids)
                 .into_iter()
                 .collect(),
-            re_exceeded_quotas: std::mem::take(&mut self.re_exceeded_quotas)
-                .into_iter()
-                .collect(),
+            re_exceeded_quotas: std::mem::take(&mut self.stats.counted.re_exceeded_quotas),
             page_out_started: self
                 .paging_summary
                 .as_ref()
@@ -1377,10 +1295,10 @@ impl InvocationRecorder {
             local_cache_hits_bytes,
             local_cache_misses_files,
             local_cache_misses_bytes,
-            materialization_files: Some(self.materialization_files),
+            materialization_files: Some(self.stats.counted.materialization_files),
             previous_uuid_with_mismatched_config: self.previous_uuid_with_mismatched_config.take(),
             file_watcher: self.file_watcher.take(),
-            exec_time_ms: self.exec_time_ms,
+            exec_time_ms: self.stats.counted.exec_time_ms,
             exit_code: self.exit_code.take(),
             exit_result_name: self.exit_result_name.take(),
             outcome: self.outcome.take().map(|out| out.into()),
@@ -1396,10 +1314,10 @@ impl InvocationRecorder {
                 }),
             max_dice_in_progress_keys: Some(self.max_dice_in_progress_keys),
             max_dice_compute_keys: Some(self.max_dice_compute_keys),
-            max_in_progress_actions: Some(self.max_in_progress_actions),
-            max_in_progress_local_actions: Some(self.max_in_progress_local_actions),
-            max_in_progress_remote_actions: Some(self.max_in_progress_remote_actions),
-            max_in_progress_remote_uploads: Some(self.max_in_progress_remote_uploads),
+            max_in_progress_actions: Some(self.stats.counted.max_in_progress_actions),
+            max_in_progress_local_actions: Some(self.stats.counted.max_in_progress_local_actions),
+            max_in_progress_remote_actions: Some(self.stats.counted.max_in_progress_remote_actions),
+            max_in_progress_remote_uploads: Some(self.stats.counted.max_in_progress_remote_uploads),
             action_concurrency_percentiles: action_parallelism
                 .percentiles
                 .iter()
@@ -1678,67 +1596,17 @@ impl InvocationRecorder {
         Ok(())
     }
 
-    fn handle_action_execution_start(
-        &mut self,
-        _action: &buck2_data::ActionExecutionStart,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        if self.time_to_first_action_execution.is_none() {
-            self.time_to_first_action_execution =
-                Some(duration_since(event.timestamp(), self.start_time));
-        }
-
-        // Increment current in-progress actions counter
-        self.current_in_progress_actions = self.current_in_progress_actions.saturating_add(1);
-
-        // Track the maximum in-progress actions
-        self.max_in_progress_actions = max(
-            self.max_in_progress_actions,
-            self.current_in_progress_actions,
-        );
-
-        Ok(())
-    }
-    /// Accumulates one dep-file lookup. The times are absent when the persisted store was not
-    /// consulted, which is the common case once the in-memory cache is warm.
-    fn handle_match_dep_files_end(
-        &mut self,
-        match_dep_files: &buck2_data::MatchDepFilesEnd,
-    ) -> buck2_error::Result<()> {
-        if let Some(probe_us) = match_dep_files.persisted_probe_us {
-            self.dep_file_db_probes += 1;
-            self.dep_file_db_probe_duration_us += probe_us;
-        }
-        if let Some(fetches) = match_dep_files.persisted_fetches {
-            self.dep_file_db_fetches += fetches;
-            self.dep_file_db_fetch_duration_us +=
-                match_dep_files.persisted_fetch_us.unwrap_or_default();
-        }
-        if match_dep_files.outcome == buck2_data::DepFileLookupOutcome::Persisted as i32 {
-            self.dep_file_db_hits += 1;
-        }
-        Ok(())
+    /// How long after the command's start `time` is, in milliseconds.
+    fn millis_since_start(&self, time: Option<prost_types::Timestamp>) -> Option<u64> {
+        let time = SystemTime::try_from(time?).ok()?;
+        duration_as_millis(duration_since(time, self.start_time))
     }
 
     fn handle_action_execution_end(
         &mut self,
         action: &buck2_data::ActionExecutionEnd,
-        event: &BuckEvent,
     ) -> buck2_error::Result<()> {
-        self.dep_file_db_writes_queued += action.dep_file_db_writes_queued.unwrap_or_default();
-        // Decrement current in-progress actions counter
-        self.current_in_progress_actions = self.current_in_progress_actions.saturating_sub(1);
-
         self.action_stats.update(action);
-
-        if action.eligible_for_full_hybrid.unwrap_or_default() {
-            self.eligible_for_full_hybrid = true;
-        }
-
-        self.time_to_last_action_execution_end =
-            Some(duration_since(event.timestamp(), self.start_time));
-
-        self.exec_time_ms += get_last_command_execution_time(action).exec_time_ms;
 
         // Accumulate the execution-only interval for the action-concurrency
         // distribution (cache hits / no-command actions are excluded by
@@ -1750,141 +1618,6 @@ impl InvocationRecorder {
         Ok(())
     }
 
-    fn handle_analysis_start(
-        &mut self,
-        _analysis: &buck2_data::AnalysisStart,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        self.time_to_first_analysis
-            .get_or_insert_with(|| duration_since(event.timestamp(), self.start_time));
-        Ok(())
-    }
-
-    fn handle_load_start(
-        &mut self,
-        _eval: &buck2_data::LoadBuildFileStart,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        self.time_to_load_first_build_file
-            .get_or_insert_with(|| duration_since(event.timestamp(), self.start_time));
-        Ok(())
-    }
-
-    fn handle_executor_stage_start(
-        &mut self,
-        executor_stage: &buck2_data::ExecutorStageStart,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        let span_id = if let Some(span_id) = event.span_id() {
-            span_id
-        } else {
-            return Ok(());
-        };
-
-        match &executor_stage.stage {
-            Some(buck2_data::executor_stage_start::Stage::Re(re_stage)) => match &re_stage.stage {
-                Some(buck2_data::re_stage::Stage::Execute(_)) => {
-                    self.executor_stages_by_span
-                        .insert(span_id.into(), ExecutorStageType::RemoteAction);
-                    self.current_in_progress_remote_actions =
-                        self.current_in_progress_remote_actions.saturating_add(1);
-                    self.max_in_progress_remote_actions = max(
-                        self.max_in_progress_remote_actions,
-                        self.current_in_progress_remote_actions,
-                    );
-                    self.time_to_first_command_execution_start
-                        .get_or_insert_with(|| duration_since(event.timestamp(), self.start_time));
-                }
-                Some(buck2_data::re_stage::Stage::WorkerUpload(_))
-                | Some(buck2_data::re_stage::Stage::WorkerDownload(_)) => {
-                    self.executor_stages_by_span
-                        .insert(span_id.into(), ExecutorStageType::RemoteUpload);
-                    self.current_in_progress_remote_uploads =
-                        self.current_in_progress_remote_uploads.saturating_add(1);
-                    self.max_in_progress_remote_uploads = max(
-                        self.max_in_progress_remote_uploads,
-                        self.current_in_progress_remote_uploads,
-                    );
-                }
-                Some(buck2_data::re_stage::Stage::QueueOverQuota(over_quota)) => {
-                    self.re_exceeded_quotas
-                        .extend(over_quota.exceeded_quotas.iter().cloned());
-                }
-                _ => {}
-            },
-            Some(buck2_data::executor_stage_start::Stage::Local(local_stage)) => {
-                if let Some(buck2_data::local_stage::Stage::Execute(_)) = &local_stage.stage {
-                    self.executor_stages_by_span
-                        .insert(span_id.into(), ExecutorStageType::LocalAction);
-                    self.current_in_progress_local_actions =
-                        self.current_in_progress_local_actions.saturating_add(1);
-                    self.max_in_progress_local_actions = max(
-                        self.max_in_progress_local_actions,
-                        self.current_in_progress_local_actions,
-                    );
-                    self.time_to_first_command_execution_start
-                        .get_or_insert_with(|| duration_since(event.timestamp(), self.start_time));
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_executor_stage_end(
-        &mut self,
-        executor_stage: &buck2_data::ExecutorStageEnd,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        if executor_stage.cache_query_error.is_some() {
-            self.re_action_cache_query_error_count += 1;
-        }
-        // Look up the stage type from the span ID and decrement the appropriate counter
-        if let Some(span_id) = event.span_id() {
-            if let Some(stage_type) = self.executor_stages_by_span.remove(&span_id.into()) {
-                match stage_type {
-                    ExecutorStageType::LocalAction => {
-                        self.current_in_progress_local_actions =
-                            self.current_in_progress_local_actions.saturating_sub(1);
-                    }
-                    ExecutorStageType::RemoteAction => {
-                        self.current_in_progress_remote_actions =
-                            self.current_in_progress_remote_actions.saturating_sub(1);
-                    }
-                    ExecutorStageType::RemoteUpload => {
-                        self.current_in_progress_remote_uploads =
-                            self.current_in_progress_remote_uploads.saturating_sub(1);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn handle_cache_upload_end(
-        &mut self,
-        cache_upload: &buck2_data::CacheUploadEnd,
-        _event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        if cache_upload.success {
-            self.cache_upload_count += 1;
-        }
-        self.cache_upload_attempt_count += 1;
-        Ok(())
-    }
-
-    fn handle_dep_file_upload_end(
-        &mut self,
-        upload: &buck2_data::DepFileUploadEnd,
-        _event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        if upload.success {
-            self.dep_file_upload_count += 1;
-        }
-        self.dep_file_upload_attempt_count += 1;
-        Ok(())
-    }
-
     fn handle_re_session_created(
         &mut self,
         session: &buck2_data::RemoteExecutionSessionCreated,
@@ -1893,16 +1626,6 @@ impl InvocationRecorder {
         self.re_session_id = Some(session.session_id.clone());
         self.re_experiment_name = Some(session.experiment_name.clone());
         self.persistent_cache_mode = session.persistent_cache_mode.clone();
-        Ok(())
-    }
-
-    fn handle_materialization_end(
-        &mut self,
-        materialization: &buck2_data::MaterializationEnd,
-        _event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        self.materialization_output_size += materialization.total_bytes;
-        self.materialization_files += materialization.file_count;
         Ok(())
     }
 
@@ -1965,26 +1688,6 @@ impl InvocationRecorder {
             Some(buck2_data::test_discovery::Data::Tests(..)) | None => {}
         }
 
-        Ok(())
-    }
-
-    fn handle_test_discovery_start(
-        &mut self,
-        _test_discovery: &buck2_data::TestDiscoveryStart,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        self.time_to_first_test_discovery
-            .get_or_insert_with(|| duration_since(event.timestamp(), self.start_time));
-        Ok(())
-    }
-
-    fn handle_test_run_start(
-        &mut self,
-        _test_run: &buck2_data::TestRunStart,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        self.time_to_first_test_run
-            .get_or_insert_with(|| duration_since(event.timestamp(), self.start_time));
         Ok(())
     }
 
@@ -2503,60 +2206,6 @@ impl InvocationRecorder {
         Ok(())
     }
 
-    fn handle_dice_block_concurrent_command_end(
-        &mut self,
-        _command: &buck2_data::DiceBlockConcurrentCommandEnd,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        let block_concurrent_command = match event.data() {
-            buck2_data::buck_event::Data::SpanEnd(end) => end.clone(),
-            _ => {
-                return Err(buck2_error!(
-                    ErrorTag::InvalidEvent,
-                    "handle_dice_block_concurrent_command_end was passed a DiceBlockConcurrentCommandEnd not contained in a SpanEndEvent"
-                ));
-            }
-        };
-
-        let mut duration = self
-            .concurrent_command_blocking_duration
-            .unwrap_or_default();
-        if let Some(d) = &block_concurrent_command.duration {
-            duration += d.try_into_duration()?;
-        }
-
-        self.concurrent_command_blocking_duration = Some(duration);
-
-        Ok(())
-    }
-
-    fn handle_dice_cleanup_end(
-        &mut self,
-        _command: buck2_data::DiceCleanupEnd,
-        event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        let dice_cleanup_end = match event.data() {
-            buck2_data::buck_event::Data::SpanEnd(end) => end.clone(),
-            _ => {
-                return Err(buck2_error!(
-                    ErrorTag::InvalidEvent,
-                    "handle_dice_cleanup_end was passed a DiceCleanupEnd not contained in a SpanEndEvent"
-                ));
-            }
-        };
-
-        let mut duration = self
-            .concurrent_command_blocking_duration
-            .unwrap_or_default();
-        if let Some(d) = &dice_cleanup_end.duration {
-            duration += d.try_into_duration()?;
-        }
-
-        self.concurrent_command_blocking_duration = Some(duration);
-
-        Ok(())
-    }
-
     fn handle_version_control(
         &mut self,
         revision: &buck2_data::VersionControlRevision,
@@ -2585,7 +2234,7 @@ impl InvocationRecorder {
             self.max_event_client_delay =
                 Some(max(self.max_event_client_delay.unwrap_or_default(), delay));
         }
-        self.event_count += 1;
+        self.stats.update(event)?;
 
         match event.data() {
             buck2_data::buck_event::Data::SpanStart(start) => {
@@ -2595,24 +2244,6 @@ impl InvocationRecorder {
                     }
                     buck2_data::span_start_event::Data::CommandCritical(command) => {
                         self.handle_command_critical_start(command, event)
-                    }
-                    buck2_data::span_start_event::Data::ActionExecution(action) => {
-                        self.handle_action_execution_start(action, event)
-                    }
-                    buck2_data::span_start_event::Data::Analysis(analysis) => {
-                        self.handle_analysis_start(analysis, event)
-                    }
-                    buck2_data::span_start_event::Data::Load(eval) => {
-                        self.handle_load_start(eval, event)
-                    }
-                    buck2_data::span_start_event::Data::ExecutorStage(stage) => {
-                        self.handle_executor_stage_start(stage, event)
-                    }
-                    buck2_data::span_start_event::Data::TestDiscovery(test_discovery) => {
-                        self.handle_test_discovery_start(test_discovery, event)
-                    }
-                    buck2_data::span_start_event::Data::TestRun(test_start) => {
-                        self.handle_test_run_start(test_start, event)
                     }
                     buck2_data::span_start_event::Data::FileWatcher(file_watcher) => {
                         self.handle_file_watcher_start(*file_watcher)
@@ -2629,40 +2260,10 @@ impl InvocationRecorder {
                         self.handle_command_critical_end(command, event)
                     }
                     buck2_data::span_end_event::Data::ActionExecution(action) => {
-                        self.handle_action_execution_end(action, event)
-                    }
-                    buck2_data::span_end_event::Data::MatchDepFiles(match_dep_files) => {
-                        self.handle_match_dep_files_end(match_dep_files)
+                        self.handle_action_execution_end(action)
                     }
                     buck2_data::span_end_event::Data::FileWatcher(file_watcher) => {
                         self.handle_file_watcher_end(file_watcher, end.duration.as_ref(), event)
-                    }
-                    buck2_data::span_end_event::Data::CacheUpload(cache_upload) => {
-                        self.handle_cache_upload_end(cache_upload, event)
-                    }
-                    buck2_data::span_end_event::Data::DepFileUpload(dep_file_upload) => {
-                        self.handle_dep_file_upload_end(dep_file_upload, event)
-                    }
-                    buck2_data::span_end_event::Data::Materialization(materialization) => {
-                        self.handle_materialization_end(materialization, event)
-                    }
-                    buck2_data::span_end_event::Data::Analysis(..) => {
-                        self.analysis_count += 1;
-                        Ok(())
-                    }
-                    buck2_data::span_end_event::Data::Load(..) => {
-                        self.load_count += 1;
-                        Ok(())
-                    }
-                    buck2_data::span_end_event::Data::DiceBlockConcurrentCommand(
-                        block_concurrent_command,
-                    ) => self
-                        .handle_dice_block_concurrent_command_end(block_concurrent_command, event),
-                    buck2_data::span_end_event::Data::DiceCleanup(dice_cleanup_end) => {
-                        self.handle_dice_cleanup_end(*dice_cleanup_end, event)
-                    }
-                    buck2_data::span_end_event::Data::ExecutorStage(executor_stage) => {
-                        self.handle_executor_stage_end(executor_stage, event)
                     }
                     buck2_data::span_end_event::Data::BxlEnsureArtifacts(_bxl_ensure_artifacts) => {
                         self.handle_bxl_ensure_artifacts_end(*_bxl_ensure_artifacts, event)

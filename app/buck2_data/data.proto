@@ -1374,6 +1374,48 @@ message DaemonEventLog {
   string path = 1;
 }
 
+// What an invocation record takes from the events that a command emits for
+// every action, analysis and load, counted up to some point of the command.
+message InvocationStats {
+  // How many events the command emitted.
+  uint64 event_count = 1;
+  // When the first of each started.
+  google.protobuf.Timestamp first_action_execution = 2;
+  // Of the action that ended last so far.
+  google.protobuf.Timestamp last_action_execution_end = 3;
+  // The first local or remote execution of a command.
+  google.protobuf.Timestamp first_command_execution_start = 4;
+  google.protobuf.Timestamp first_analysis = 5;
+  google.protobuf.Timestamp first_build_file_load = 6;
+  google.protobuf.Timestamp first_test_discovery = 7;
+  google.protobuf.Timestamp first_test_run = 8;
+  // The most that were in progress at once.
+  uint64 max_in_progress_actions = 9;
+  uint64 max_in_progress_local_actions = 10;
+  uint64 max_in_progress_remote_actions = 11;
+  uint64 max_in_progress_remote_uploads = 12;
+  uint64 analysis_count = 13;
+  uint64 load_count = 14;
+  uint64 exec_time_ms = 15;
+  uint64 cache_upload_count = 16;
+  uint64 cache_upload_attempt_count = 17;
+  uint64 dep_file_upload_count = 18;
+  uint64 dep_file_upload_attempt_count = 19;
+  uint64 dep_file_db_probes = 20;
+  uint64 dep_file_db_probe_duration_us = 21;
+  uint64 dep_file_db_fetches = 22;
+  uint64 dep_file_db_fetch_duration_us = 23;
+  uint64 dep_file_db_hits = 24;
+  uint64 dep_file_db_writes_queued = 25;
+  uint64 re_action_cache_query_error_count = 26;
+  repeated string re_exceeded_quotas = 27;
+  uint64 materialization_output_size = 28;
+  uint64 materialization_files = 29;
+  bool eligible_for_full_hybrid = 30;
+  // Unset if the command did not wait for a command that ran at the same time.
+  google.protobuf.Duration concurrent_command_blocking_duration = 31;
+}
+
 // A snapshot of current system state, with useful info.
 message Snapshot {
   reserved 102, 120;

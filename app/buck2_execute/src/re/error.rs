@@ -92,7 +92,7 @@ pub struct MissingInputBlobs {
 impl TypedContext for MissingInputBlobs {
     fn eq(&self, other: &dyn TypedContext) -> bool {
         match (other as &dyn std::any::Any).downcast_ref::<Self>() {
-            Some(right) => self.eq(right),
+            Some(right) => self == right,
             None => false,
         }
     }

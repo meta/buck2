@@ -651,6 +651,7 @@ async fn test_an_input_the_server_lost_is_uploaded_again_once_execute_names_it_m
         let blobs: [(&[u8], &TDigest); 2] = [(b"action", &action), (b"input", &input)];
         server.needing(&action, &[input.clone()]);
         run_action(&client, &blobs).await?;
+        // The client is told the server has both, and keeps that.
         assert_eq!(missing(&client, &[&action, &input]).await?, HashSet::new());
 
         // The server loses the input after the client was told it has it, so the client

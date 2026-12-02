@@ -783,10 +783,18 @@ mod tests {
         command.update_expires(later);
         let elsewhere = TrackedFileDigest::from_content(b"not the action's", cas).to_re();
 
+        let root = input_dir.fingerprint().dupe();
+        root.update_expires(later);
+
         let (found, unknown) = Uploader::select_reupload(
             &input_dir,
             &blobs,
-            &[file.to_re(), command.to_re(), elsewhere.clone()],
+            &[
+                file.to_re(),
+                command.to_re(),
+                root.to_re(),
+                elsewhere.clone(),
+            ],
         );
 
         assert_eq!(unknown, vec![elsewhere]);
@@ -799,13 +807,17 @@ mod tests {
             uploads,
             vec![(command.to_re(), b"a command the CAS lost".to_vec())]
         );
-        let from_inputs: Vec<&TrackedFileDigest> = found.missing_digests.into_iter().collect();
-        assert_eq!(from_inputs, vec![&file]);
-        assert_eq!(found.digests_missing, 2);
+        let mut from_inputs: Vec<&TrackedFileDigest> = found.missing_digests.into_iter().collect();
+        from_inputs.sort_by_key(|digest| digest.to_re().hash);
+        let mut expected = vec![&file, &root];
+        expected.sort_by_key(|digest| digest.to_re().hash);
+        assert_eq!(from_inputs, expected);
+        assert_eq!(found.digests_missing, 3);
         // Every holder of the digests now asks the CAS about them before relying on them.
         let now = Timestamp::now();
         assert!(file.expires()? <= now);
         assert!(command.expires()? <= now);
+        assert!(root.expires()? <= now);
         Ok(())
     }
 

@@ -59,8 +59,9 @@ async fn forwarded(buck: &Buck) -> anyhow::Result<Vec<Value>> {
         .collect()
 }
 
-#[buck_test]
-async fn test_a_triggered_command_reaches_the_helper(buck: &mut Buck) -> anyhow::Result<()> {
+/// Turns event forwarding on for the project of `buck`, with [`HELPER`] as its helper, for
+/// the commands that are run with `TEST_FORWARDING_SESSION` set.
+fn forward_events(buck: &mut Buck) -> anyhow::Result<()> {
     let (helper, script) = HELPER;
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
@@ -82,9 +83,15 @@ trigger_client_metadata = ["forwarding_session"]
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))?;
     }
-    // Only the variable below gives a command the trigger key.
+    // Only the variable gives a command the trigger key.
     buck.remove_env("TEST_FORWARDING_SESSION");
     buck.remove_env("BUCK2_CLIENT_METADATA");
+    Ok(())
+}
+
+#[buck_test]
+async fn test_a_triggered_command_reaches_the_helper(buck: &mut Buck) -> anyhow::Result<()> {
+    forward_events(buck)?;
 
     buck.audit(&["cell"]).await?;
     buck.audit(&["cell"])
@@ -113,5 +120,33 @@ trigger_client_metadata = ["forwarding_session"]
     // A helper of the command without the variable would have started before the one above.
     let started = std::fs::read_to_string(buck.cwd().join("started.txt"))?;
     assert_eq!(started.lines().count(), 1, "{started}");
+    Ok(())
+}
+
+/// A command that fails because the daemon cannot open the copy of the event log it asked for
+/// gives the helper its result, as one that fails later does.
+#[buck_test]
+async fn test_a_command_whose_event_log_copy_cannot_be_opened_reaches_the_helper(
+    buck: &mut Buck,
+) -> anyhow::Result<()> {
+    forward_events(buck)?;
+    // A file where the copy's directory goes.
+    let file = buck.cwd().join("file");
+    std::fs::write(&file, "")?;
+    let copy = file.join("copy.json-lines");
+
+    buck.audit(&[
+        "cell",
+        "--setting=event_log.written_by_daemon=true",
+        "--event-log",
+        copy.to_str().expect("the path is UTF-8"),
+    ])
+    .env("TEST_FORWARDING_SESSION", "session-1")
+    .await
+    .expect_failure();
+
+    let records = forwarded(buck).await?;
+    let result = records.last().expect("the helper is sent the result");
+    assert!(result.get("Result").is_some(), "{result}");
     Ok(())
 }

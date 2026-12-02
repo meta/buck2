@@ -121,23 +121,15 @@ fn update_events_ctx<T: StreamingCommand>(
             subscribers.push(Box::new(re_log_subscriber));
         }
 
-        if !event_log_opts.no_event_log {
-            // The daemon otherwise writes the command's log.
-            let log = ctx
-                .daemon_event_log
-                .is_none()
-                .then(|| command_event_log::<T>(ctx, paths));
-            let copies = event_log_copies(cmd, ctx);
-            if log.is_some() || copies.is_some() {
-                subscribers.push(Box::new(EventLog::new(
-                    log,
-                    copies,
-                    ctx.working_dir.clone(),
-                    cmd.sanitize_argv(ctx.argv.clone()),
-                    ctx.start_time,
-                    log_size_counter_bytes.clone(),
-                )));
-            }
+        if !event_log_opts.no_event_log && ctx.daemon_event_log.is_none() {
+            subscribers.push(Box::new(EventLog::new(
+                command_event_log::<T>(ctx, paths),
+                event_log_copies(cmd, ctx),
+                ctx.working_dir.clone(),
+                cmd.sanitize_argv(ctx.argv.clone()),
+                ctx.start_time,
+                log_size_counter_bytes.clone(),
+            )));
         }
     }
     if let Some(build_id_writer) = get_build_id_writer(cmd.event_log_opts(), ctx) {
@@ -345,6 +337,10 @@ impl<T: StreamingCommand> BuckSubcommand for T {
 
     fn event_log_opts(&self) -> &CommonEventLogOptions {
         self.event_log_opts()
+    }
+
+    fn user_event_log(&self) -> &Option<PathArg> {
+        self.user_event_log()
     }
 
     fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {

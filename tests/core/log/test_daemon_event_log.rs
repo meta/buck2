@@ -177,3 +177,90 @@ async fn test_daemon_event_log_header(buck: &Buck) -> anyhow::Result<()> {
     assert!(time(&log[0]["start_time"]) <= time(&log[1]["Event"]["timestamp"]));
     Ok(())
 }
+
+/// The daemon also writes the copy of the log that `--event-log` asks for.
+#[buck_test]
+async fn test_daemon_writes_a_copy_of_the_event_log(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let copy = tmp_path.join("copy.json-lines");
+    buck.build(&["--event-log", copy.to_str().unwrap(), WRITTEN_BY_DAEMON])
+        .await?;
+    // The daemon ends the copy before the log.
+    finished_log(buck).await;
+
+    let copy = std::fs::read_to_string(&copy)?;
+    let lines: Vec<Value> = copy
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert!(lines[0].get("command_line_args").is_some());
+    assert!(lines.last().unwrap().get("Result").is_some());
+    Ok(())
+}
+
+/// A copy of the log can be in the log directory, where the daemon removes old logs to make
+/// room for the command's log. Here it keeps none of them.
+#[buck_test]
+async fn test_daemon_writes_a_copy_of_the_event_log_in_the_log_directory(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    let log_dir = buck.cwd().join("buck-out").join("v2").join("log");
+    let copy = log_dir.join("copy.json-lines");
+    let copy_arg = copy.to_string_lossy();
+    buck.build(&[
+        "--setting=event_log.retained_logs=1",
+        "--event-log",
+        &copy_arg,
+        WRITTEN_BY_DAEMON,
+    ])
+    .await?;
+
+    // The daemon ends the copy before the log.
+    finished_log(buck).await;
+
+    assert!(copy.exists(), "The copy is where it was asked for");
+    let copy = std::fs::read_to_string(&copy)?;
+    let last: Value = serde_json::from_str(copy.lines().last().unwrap())?;
+    assert!(
+        last.get("Result").is_some(),
+        "The copy ends with the result"
+    );
+    Ok(())
+}
+
+/// A command whose copy of the log cannot be opened fails, where one whose log cannot be
+/// opened runs without a log.
+#[buck_test]
+async fn test_copy_of_the_event_log_that_cannot_be_opened(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let file = tmp_path.join("file");
+    std::fs::write(&file, "")?;
+    let copy = file.join("copy.json-lines");
+
+    buck.build(&["--event-log", copy.to_str().unwrap(), WRITTEN_BY_DAEMON])
+        .await
+        .expect_failure();
+    Ok(())
+}
+
+/// `/dev/stdout` is here the pipe that this test reads the command's output from. The daemon
+/// has no path to open it by, and would write the copy to its own standard output. The
+/// client refuses it.
+#[buck_test(skip_for_os = ["darwin", "windows"])]
+async fn test_copy_of_the_event_log_to_a_pipe_of_the_clients(buck: &Buck) -> anyhow::Result<()> {
+    let failed = buck
+        .build(&["--event-log", "/dev/stdout", WRITTEN_BY_DAEMON])
+        .await
+        .expect_failure();
+
+    assert!(
+        failed.stderr.contains("only the buck2 client has open"),
+        "{}",
+        failed.stderr
+    );
+    Ok(())
+}

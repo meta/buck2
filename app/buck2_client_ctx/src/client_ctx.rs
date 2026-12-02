@@ -30,7 +30,11 @@ use buck2_common::invocation_paths_result::InvocationPathsResult;
 use buck2_core::error::buck2_hard_error_env;
 use buck2_core::error::buck2_show_soft_errors_env;
 use buck2_error::BuckErrorContext;
+use buck2_error::ErrorTag;
+use buck2_error::buck2_error;
 use buck2_event_observer::verbosity::Verbosity;
+use buck2_fs::fs_util;
+use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::working_dir::AbsWorkingDir;
 use buck2_settings::BuckSettings;
@@ -60,6 +64,7 @@ use crate::daemon_constraints::get_possibly_nested_invocation_daemon_uuid;
 use crate::events_ctx::EventsCtx;
 use crate::exit_result::ExitResult;
 use crate::immediate_config::ImmediateConfigContext;
+use crate::path_arg::PathArg;
 use crate::streaming::StreamingCommand;
 
 pub struct ClientCommandContext<'a> {
@@ -88,9 +93,34 @@ pub struct ClientCommandContext<'a> {
 }
 
 /// What the daemon is given to write a command's event log: the command line for the log's
-/// header.
+/// header, and the copies of the log that the command's arguments ask for.
 pub(crate) struct DaemonEventLog {
     argv: SanitizedArgv,
+    event_log: Option<AbsPathBuf>,
+    user_event_log: Option<AbsPathBuf>,
+}
+
+/// The path that the daemon is given for a copy of the event log at `path`: `path` with its
+/// symlinks resolved.
+///
+/// `/dev/stdout` and `/dev/fd/N` are symlinks to what this process has open, and lead to
+/// the daemon's own files in the daemon. Resolved, they are the path of the file itself.
+/// A pipe has no path: its link (`pipe:[1234]`) leads nowhere, so it exists but does not
+/// resolve, and is refused. Linux only: on macOS these are not symlinks.
+fn resolve_event_log_copy_path(path: AbsPathBuf) -> buck2_error::Result<AbsPathBuf> {
+    match fs_util::canonicalize(&path) {
+        Ok(resolved) => Ok(resolved.into_abs_path_buf()),
+        // It exists and does not resolve: a pipe.
+        Err(_) if matches!(fs_util::try_exists(&path), Ok(true)) => Err(buck2_error!(
+            ErrorTag::Input,
+            "The daemon writes the copies of this command's event log, and cannot open `{}`: \
+             it is a pipe, or another file that only the buck2 client has open. Give the \
+             path of a file.",
+            path.display()
+        )),
+        // The daemon creates it, or reports why it cannot.
+        Err(_) => Ok(path),
+    }
 }
 
 /// A client-side guard's verdict on one operation, together with what to record about it.
@@ -313,8 +343,17 @@ impl<'a> ClientCommandContext<'a> {
     ) -> ExitResult {
         // The daemon writes the log of a command that has one, if the setting says so.
         if !cmd.event_log_opts().no_event_log && self.event_log_written_by_daemon() {
+            let copy = |path: &Option<PathArg>| {
+                path.as_ref()
+                    .map(|p| resolve_event_log_copy_path(p.resolve(&self.working_dir)))
+                    .transpose()
+            };
+            let event_log = copy(&cmd.event_log_opts().event_log)?;
+            let user_event_log = copy(cmd.user_event_log())?;
             self.daemon_event_log = Some(DaemonEventLog {
                 argv: cmd.sanitize_argv(self.argv.clone()),
+                event_log,
+                user_event_log,
             });
         }
         cmd.update_events_ctx(matches, &self, events_ctx);
@@ -460,13 +499,21 @@ impl<'a> ClientCommandContext<'a> {
             agent_context: self.agent_context().to_proto(),
             tenant_identity,
             invocation_settings: None,
-            daemon_event_log: self.daemon_event_log.as_ref().map(|log| {
-                let expanded_argv = log.argv.expanded_argv.args();
-                DaemonEventLogRequest {
-                    command_line_args: log.argv.argv.clone(),
-                    expanded_command_line_args: expanded_argv.map(str::to_owned).collect(),
+            daemon_event_log: match &self.daemon_event_log {
+                Some(log) => {
+                    let path = |path: &Option<AbsPathBuf>| {
+                        path.as_ref().map(|p| p.to_str().map(str::to_owned))
+                    };
+                    let expanded_argv = log.argv.expanded_argv.args();
+                    Some(DaemonEventLogRequest {
+                        command_line_args: log.argv.argv.clone(),
+                        expanded_command_line_args: expanded_argv.map(str::to_owned).collect(),
+                        event_log_copy: path(&log.event_log).transpose()?,
+                        user_event_log_copy: path(&log.user_event_log).transpose()?,
+                    })
                 }
-            }),
+                None => None,
+            },
             dice_settings: None,
             coding_agent_metadata: coding_agent_metadata_env()?.map(str::to_owned),
         })
@@ -535,7 +582,67 @@ pub trait BuckSubcommand {
         CommonEventLogOptions::no_event_log_ref()
     }
 
+    fn user_event_log(&self) -> &Option<PathArg> {
+        &None
+    }
+
     fn sanitize_argv(&self, argv: Argv) -> SanitizedArgv {
         argv.no_need_to_sanitize()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn abs(path: &std::path::Path) -> AbsPathBuf {
+        AbsPathBuf::new(path).unwrap()
+    }
+
+    #[test]
+    fn test_copy_that_does_not_exist_is_given_as_it_is() -> buck2_error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = abs(&dir.path().join("copy.json-lines"));
+        assert_eq!(resolve_event_log_copy_path(path.clone())?, path);
+
+        // Nor does a path under a file. The daemon reports it when it opens the copy.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "")?;
+        let under_file = abs(&file.join("copy.json-lines"));
+        assert_eq!(resolve_event_log_copy_path(under_file.clone())?, under_file);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_copy_is_given_as_what_its_links_lead_to() -> buck2_error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().canonicalize()?.join("file");
+        std::fs::write(&file, "")?;
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link)?;
+
+        assert_eq!(resolve_event_log_copy_path(abs(&link))?, abs(&file));
+        // A device has a path of its own.
+        let null = abs(std::path::Path::new("/dev/null"));
+        assert_eq!(resolve_event_log_copy_path(null.clone())?, null);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_copy_to_a_pipe_of_this_process_is_refused() -> buck2_error::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let (_reader, writer) = std::io::pipe()?;
+        let path = format!("/proc/self/fd/{}", writer.as_raw_fd());
+
+        let error = resolve_event_log_copy_path(abs(std::path::Path::new(&path))).unwrap_err();
+
+        assert!(
+            format!("{error:?}").contains("only the buck2 client has open"),
+            "{error:?}"
+        );
+        Ok(())
     }
 }

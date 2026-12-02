@@ -1050,7 +1050,7 @@ impl BuckdServer {
                 && let Some(request) = &client_ctx.daemon_event_log
                 && let Some(event_log) = event_log_events
                     .write(client_ctx, request, &repo.paths)
-                    .await
+                    .await?
             {
                 dispatch.instant_event(event_log);
             }
@@ -2495,7 +2495,7 @@ impl DaemonApi for BuckdServer {
                 && let Some(request) = &client_ctx.daemon_event_log
                 && let Some(event_log) = event_log_events
                     .write(client_ctx, request, &tenant.repo.paths)
-                    .await
+                    .await?
             {
                 dispatcher.instant_event(event_log);
             }

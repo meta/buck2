@@ -36,6 +36,7 @@ use buck2_event_log::write::WriteEventLog;
 use buck2_events::Event;
 use buck2_events::EventSink;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
+use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_fs::working_dir::AbsWorkingDir;
 use buck2_settings::InvocationBuckSettings;
@@ -169,21 +170,26 @@ impl EventSink for DaemonEventLogSink {
 }
 
 impl DaemonEventLogEvents {
-    /// Opens the command's event log under the tenant's output directory and starts writing
-    /// the events to it. Returns the event that tells the client where the log is, or `None`
-    /// if the log cannot be opened: the command then runs without an event log.
+    /// Opens the command's event log under the tenant's output directory, and the copies of
+    /// it that `request` asks for, and starts writing the events to them. Returns the event
+    /// that tells the client where the log is.
+    ///
+    /// A command that asks for copies fails if one of the files cannot be opened. A command
+    /// that does not runs without an event log, which is `None`.
     pub(crate) async fn write(
         self,
         client_ctx: &ClientContext,
         request: &DaemonEventLogRequest,
         paths: &TenantPaths,
-    ) -> Option<buck2_data::DaemonEventLog> {
+    ) -> buck2_error::Result<Option<buck2_data::DaemonEventLog>> {
         let soft_errors = self.soft_errors.dupe();
+        let has_copies = request.event_log_copy.is_some() || request.user_event_log_copy.is_some();
         match self.open(client_ctx, request, paths).await {
-            Ok(event_log) => Some(event_log),
+            Ok(event_log) => Ok(Some(event_log)),
+            Err(e) if has_copies => Err(e),
             Err(e) => {
                 report_incomplete(&soft_errors, e);
-                None
+                Ok(None)
             }
         }
     }
@@ -199,7 +205,20 @@ impl DaemonEventLogEvents {
         // A command that sends no settings has their defaults.
         let settings =
             InvocationBuckSettings::from_request(client_ctx.invocation_settings.as_deref())?;
-        let files = EventLogFiles::Command {
+        // The copies come first: they are then ended before the log is, whose writer lock
+        // tells the client that all of the files are written.
+        let mut logs = Vec::new();
+        let copy = |path: &Option<String>| path.as_ref().map(AbsPathBuf::new).transpose();
+        let event_log = copy(&request.event_log_copy)?;
+        let user_event_log = copy(&request.user_event_log_copy)?;
+        if event_log.is_some() || user_event_log.is_some() {
+            let copies = EventLogFiles::Copies {
+                event_log,
+                user_event_log,
+            };
+            logs.push(writer(copies, client_ctx, request, start_time, None)?);
+        }
+        let log = EventLogFiles::Command {
             logdir: paths
                 .buck_out_path()
                 .join(ForwardRelativePath::unchecked_new("log")),
@@ -207,14 +226,27 @@ impl DaemonEventLogEvents {
             retained_event_logs: settings.event_log.retained_logs(),
         };
         let written_bytes = Some(self.written_bytes.dupe());
-        let mut log = writer(files, client_ctx, request, start_time, written_bytes)?;
-        log.open(trace_id, start_time).await?;
-        let path = log
-            .command_log()
+        logs.push(writer(log, client_ctx, request, start_time, written_bytes)?);
+
+        // The log is opened first, and the copies after it: opening the log removes the old
+        // logs of its directory, and that is every file there, so a copy in that directory
+        // has to be created after.
+        for i in (0..logs.len()).rev() {
+            if let Err(e) = logs[i].open(trace_id.dupe(), start_time).await {
+                // The files that are open have their header. They are ended there.
+                for log in &mut logs[i + 1..] {
+                    log.exit().await;
+                }
+                return Err(e);
+            }
+        }
+        let path = logs
+            .last()
+            .and_then(|log| log.command_log())
             .internal_error("The command's event log is open")?
             .display()
             .to_string();
-        tokio::spawn(write_events(log, self));
+        tokio::spawn(write_events(logs, self));
 
         Ok(buck2_data::DaemonEventLog { path })
     }
@@ -249,50 +281,62 @@ fn writer(
     ))
 }
 
-/// Writes `batch` to `log`. Returns false once it holds the command's result.
-async fn write_batch(log: &mut WriteEventLog, batch: Vec<Queued>) -> buck2_error::Result<bool> {
+/// Writes `batch` to `logs`. Returns false once they hold the command's result.
+async fn write_batch(logs: &mut [WriteEventLog], batch: Vec<Queued>) -> buck2_error::Result<bool> {
     let mut buck_events = Vec::with_capacity(batch.len());
     for queued in batch {
         match queued {
             Queued::Event(Event::Buck(event)) => buck_events.push(Arc::new(event)),
             Queued::Event(Event::PartialResult(..)) => {}
             Queued::Event(Event::CommandResult(result)) => {
-                log.write_events(&buck_events).await?;
-                log.write_result(&result).await?;
+                for log in logs.iter_mut() {
+                    log.write_events(&buck_events).await?;
+                    log.write_result(&result).await?;
+                }
                 return Ok(false);
             }
             Queued::Flush(flushed) => {
                 let events = mem::take(&mut buck_events);
-                log.write_events(&events).await?;
-                log.flush_files().await?;
+                for log in logs.iter_mut() {
+                    log.write_events(&events).await?;
+                    log.flush_files().await?;
+                }
                 let _ignored = flushed.send(());
             }
         }
     }
-    log.write_events(&buck_events).await?;
+    for log in logs.iter_mut() {
+        log.write_events(&buck_events).await?;
+    }
     Ok(true)
 }
 
-/// Writes events to `log` up to the command's result, or until no more can be queued.
-async fn write_events(mut log: WriteEventLog, mut events: DaemonEventLogEvents) {
+/// Writes events to `logs` up to the command's result, or until no more can be queued.
+async fn write_events(mut logs: Vec<WriteEventLog>, mut events: DaemonEventLogEvents) {
     let res: buck2_error::Result<()> = try {
         let mut flush = tokio::time::interval(FLUSH_INTERVAL);
         let mut batch = Vec::new();
         loop {
             tokio::select! {
                 more = events.recv(&mut batch) => {
-                    if !more || !write_batch(&mut log, mem::take(&mut batch)).await? {
+                    if !more || !write_batch(&mut logs, mem::take(&mut batch)).await? {
                         break;
                     }
                 }
-                _ = flush.tick() => log.flush_files().await?,
+                _ = flush.tick() => {
+                    for log in &mut logs {
+                        log.flush_files().await?;
+                    }
+                }
             }
         }
     };
     if let Err(e) = res {
         report_incomplete(&events.soft_errors, e);
     }
-    log.exit().await;
+    for log in &mut logs {
+        log.exit().await;
+    }
 }
 
 /// Reports to a command that the daemon's event log of it lacks events, or does not exist.
@@ -427,7 +471,7 @@ mod tests {
             SystemTime::now(),
             Some(written_bytes.dupe()),
         )?;
-        tokio::spawn(write_events(log, events));
+        tokio::spawn(write_events(vec![log], events));
         sink.send(event("a"));
 
         flusher.flush().await;

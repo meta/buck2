@@ -147,6 +147,11 @@ message DaemonEventLogRequest {
   // of logs: as it was given, and with its argfiles expanded.
   repeated string command_line_args = 1;
   repeated string expanded_command_line_args = 2;
+  // Copies of the log that the daemon also writes, as `--event-log` and
+  // `--user-event-log` ask: of all of it, and of its user events. Absolute
+  // paths on the daemon's host.
+  optional string event_log_copy = 3;
+  optional string user_event_log_copy = 4;
 }
 
 message ClientContext {

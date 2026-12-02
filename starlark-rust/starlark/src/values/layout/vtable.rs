@@ -36,7 +36,7 @@ use crate::collections::Hashed;
 use crate::collections::StarlarkHashValue;
 use crate::collections::StarlarkHasher;
 use crate::docs::DocItem;
-use crate::environment::MemberTable;
+use crate::environment::Members;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::DeserTypeId;
@@ -332,7 +332,7 @@ impl AValueVTable {
 
     /// The type's table of members, for a type that has methods or attributes.
     #[inline(always)]
-    pub(crate) fn members(&'static self) -> Option<&'static MemberTable> {
+    pub(crate) fn members(&'static self) -> Option<&'static Members> {
         match self.starlark_value.ty.members {
             Some(members) => Some(members.table()),
             None => None,

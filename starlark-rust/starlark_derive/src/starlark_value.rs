@@ -505,10 +505,10 @@ impl ImplStarlarkValue {
                 );
                 (
                     quote! {
-                        static #members: starlark::environment::MemberTable<
+                        static #members: starlark::environment::Members<
                             [starlark::environment::Member;
                                 starlark::environment::concat_slots(#first_slots, #second_slots)],
-                        > = starlark::environment::MemberTable::concat(
+                        > = starlark::environment::Members::concat(
                             &#first_members,
                             &#second_members,
                         );

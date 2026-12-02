@@ -143,8 +143,8 @@ fn render_methods(
         #vis const #slots_name: usize = #slots;
 
         #vis static #table_name:
-            starlark::environment::MemberTable<[starlark::environment::Member; #slots_name]> =
-            starlark::environment::MemberTable::new(#docstring, [ #( #members ),* ]);
+            starlark::environment::Members<[starlark::environment::Member; #slots_name]> =
+            starlark::environment::Members::new(#docstring, [ #( #members ),* ]);
 
         #input
     })

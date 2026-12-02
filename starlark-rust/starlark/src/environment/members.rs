@@ -127,7 +127,7 @@ enum MemberKind {
     },
 }
 
-/// A method or an attribute of a type: one slot of a [`MemberTable`].
+/// A method or an attribute of a type: one slot of a [`Members`].
 ///
 /// A slot is one cache line, and it holds what a lookup compares and what a call needs, so
 /// that finding a member and calling it reads nothing else of the table.
@@ -265,7 +265,7 @@ impl Member {
     }
 }
 
-/// A number of slots that is enough for [`MemberTable::concat`] of two tables with `first` and
+/// A number of slots that is enough for [`Members::concat`] of two tables with `first` and
 /// `second` slots.
 #[doc(hidden)]
 pub const fn concat_slots(first: usize, second: usize) -> usize {
@@ -280,7 +280,7 @@ pub const fn concat_slots(first: usize, second: usize) -> usize {
 /// of one that is; a name of up to sixteen bytes is compared as its length and two words,
 /// which the slot and the [`Symbol`] both hold in place, with no pointer followed.
 #[repr(C)]
-pub struct MemberTable<S: ?Sized = [Member]> {
+pub struct Members<S: ?Sized = [Member]> {
     multiplier: u32,
     /// `32 - log2(number of slots)`.
     shift: u32,
@@ -288,7 +288,7 @@ pub struct MemberTable<S: ?Sized = [Member]> {
     slots: S,
 }
 
-impl<const S: usize> MemberTable<[Member; S]> {
+impl<const S: usize> Members<[Member; S]> {
     /// The table of `members`, in `S` slots.
     ///
     /// `S` is a power of two that leaves the table at most half full; `#[starlark_module]`
@@ -298,7 +298,7 @@ impl<const S: usize> MemberTable<[Member; S]> {
     pub const fn new<const N: usize>(
         docstring: Option<&'static str>,
         members: [Member; N],
-    ) -> MemberTable<[Member; S]> {
+    ) -> Members<[Member; S]> {
         assert!(S >= N);
         let mut all = [Member::EMPTY; S];
         let mut i = 0;
@@ -313,9 +313,9 @@ impl<const S: usize> MemberTable<[Member; S]> {
     /// whose methods are declared by two modules. As for [`new`](Self::new), `S` is a power of
     /// two that leaves the table at most half full.
     pub const fn concat<const A: usize, const B: usize>(
-        first: &MemberTable<[Member; A]>,
-        second: &MemberTable<[Member; B]>,
-    ) -> MemberTable<[Member; S]> {
+        first: &Members<[Member; A]>,
+        second: &Members<[Member; B]>,
+    ) -> Members<[Member; S]> {
         // The documentation is the second module's, or else the first's.
         let docstring = match second.docstring {
             Some(docstring) => Some(docstring),
@@ -360,7 +360,7 @@ impl<const S: usize> MemberTable<[Member; S]> {
         docstring: Option<&'static str>,
         members: [Member; S],
         len: usize,
-    ) -> MemberTable<[Member; S]> {
+    ) -> Members<[Member; S]> {
         assert!(S.is_power_of_two() && S >= 2 && S >= 2 * len);
         let shift = 32 - S.trailing_zeros();
 
@@ -409,7 +409,7 @@ impl<const S: usize> MemberTable<[Member; S]> {
             i += 1;
         }
 
-        MemberTable {
+        Members {
             multiplier,
             shift,
             docstring,
@@ -421,10 +421,10 @@ impl<const S: usize> MemberTable<[Member; S]> {
 /// A type's table of members, as [`StarlarkType::MEMBERS`](crate::values::StarlarkType::MEMBERS)
 /// holds it.
 ///
-/// It is a pointer and not a `&'static MemberTable` because of [`LateMemberTable`]: a reference
+/// It is a pointer and not a `&'static Members` because of [`LateMemberTable`]: a reference
 /// in a constant would say that the table is never written.
 #[derive(Clone, Copy)]
-pub struct MemberTableRef(NonNull<MemberTable>);
+pub struct MemberTableRef(NonNull<Members>);
 
 // SAFETY: It points to a `static`, which is only written as `LateMemberTable::extend` allows.
 unsafe impl Send for MemberTableRef {}
@@ -434,12 +434,12 @@ unsafe impl Sync for MemberTableRef {}
 impl MemberTableRef {
     /// `#[starlark_value(methods = ..)]` writes this.
     #[doc(hidden)]
-    pub const fn new(table: &'static MemberTable) -> MemberTableRef {
+    pub const fn new(table: &'static Members) -> MemberTableRef {
         MemberTableRef(NonNull::from_ref(table))
     }
 
     #[inline(always)]
-    pub(crate) fn table(self) -> &'static MemberTable {
+    pub(crate) fn table(self) -> &'static Members {
         // SAFETY: It points to a `static`, and a `LateMemberTable` is not written while it is
         // read.
         unsafe { self.0.as_ref() }
@@ -467,7 +467,7 @@ impl MemberTableRef {
 ///
 /// where `FOO_METHODS_MEMBERS` is the static that `#[starlark_module]` declares next to a
 /// module `foo_methods`.
-pub struct LateMemberTable<const S: usize>(UnsafeCell<MemberTable<[Member; S]>>);
+pub struct LateMemberTable<const S: usize>(UnsafeCell<Members<[Member; S]>>);
 
 // SAFETY: The table is written only by `extend`, whose caller answers for nothing else reading
 // or writing it then.
@@ -477,16 +477,12 @@ impl<const S: usize> LateMemberTable<S> {
     /// An empty table. `S` is a power of two and at least twice the number of members the
     /// table is going to have.
     pub const fn new() -> LateMemberTable<S> {
-        LateMemberTable(UnsafeCell::new(MemberTable::of(
-            None,
-            [Member::EMPTY; S],
-            0,
-        )))
+        LateMemberTable(UnsafeCell::new(Members::of(None, [Member::EMPTY; S], 0)))
     }
 
     /// The table, for the type's `MEMBERS`.
     pub const fn table(&'static self) -> MemberTableRef {
-        let table: *mut MemberTable = self.0.get();
+        let table: *mut Members = self.0.get();
         // SAFETY: A pointer to a `static` is not null.
         MemberTableRef(unsafe { NonNull::new_unchecked(table) })
     }
@@ -498,7 +494,7 @@ impl<const S: usize> LateMemberTable<S> {
     /// Nothing reads the table during the call, and no member that was found in it before the
     /// call is used after. Both hold where the program starts, before any Starlark is
     /// evaluated.
-    pub unsafe fn extend(&'static self, module: &'static MemberTable) {
+    pub unsafe fn extend(&'static self, module: &'static Members) {
         // SAFETY: The caller says that nothing else has access to the table now.
         let table = unsafe { &mut *self.0.get() };
         let mut members = [Member::EMPTY; S];
@@ -509,11 +505,11 @@ impl<const S: usize> LateMemberTable<S> {
             len += 1;
         }
         let docstring = module.docstring.or(table.docstring);
-        *table = MemberTable::of(docstring, members, len);
+        *table = Members::of(docstring, members, len);
     }
 }
 
-impl<S: ?Sized + AsRef<[Member]>> MemberTable<S> {
+impl<S: ?Sized + AsRef<[Member]>> Members<S> {
     /// The members, in the order they were declared.
     pub fn members(&'static self) -> Vec<&'static Member> {
         self.declared()
@@ -532,7 +528,7 @@ impl<S: ?Sized + AsRef<[Member]>> MemberTable<S> {
     }
 }
 
-impl MemberTable {
+impl Members {
     #[inline(always)]
     fn slot(&'static self, hash: StarlarkHashValue) -> &'static Member {
         let slot = (hash.get().wrapping_mul(self.multiplier) >> self.shift) as usize;

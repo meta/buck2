@@ -29,7 +29,7 @@
 /// ```
 ///
 /// The module is a `static` table of its members, a
-/// [`MemberTable`](crate::environment::MemberTable). Nothing is built, so there is no value of
+/// [`Members`](crate::environment::Members). Nothing is built, so there is no value of
 /// this type and the function is never called.
 #[allow(clippy::empty_enums)]
 pub enum MethodsBuilder {}

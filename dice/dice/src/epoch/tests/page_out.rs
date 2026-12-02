@@ -445,6 +445,86 @@ impl ValueSerialize for UnreadableValueSerialize {
     }
 }
 
+/// Where the reads of [`ReadTogetherKey`] values meet.
+struct ReadsTogether {
+    /// How many reads have started.
+    started: Mutex<usize>,
+    another_started: Condvar,
+    /// Whether a read gave up waiting for another to start.
+    read_alone: AtomicBool,
+}
+
+static READS_TOGETHER: ReadsTogether = ReadsTogether {
+    started: Mutex::new(0),
+    another_started: Condvar::new(),
+    read_alone: AtomicBool::new(false),
+};
+
+impl ReadsTogether {
+    /// Blocks the read that calls it until a second read has started, or 5 seconds are up.
+    fn wait_for_another_read(&self) {
+        let mut started = self.started.lock().expect("lock should not be poisoned");
+        *started += 1;
+        self.another_started.notify_all();
+        let (_started, timed_out) = self
+            .another_started
+            .wait_timeout_while(started, Duration::from_secs(5), |started| *started < 2)
+            .expect("lock should not be poisoned");
+        if timed_out.timed_out() {
+            self.read_alone.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct ReadTogetherValueSerialize;
+
+impl ValueSerialize for ReadTogetherValueSerialize {
+    type Value = u64;
+
+    fn pagable_serialize_value(
+        &self,
+        value: &u64,
+        serializer: &mut dyn PagableSerializer,
+    ) -> Option<pagable::Result<()>> {
+        Some(value.pagable_serialize(serializer))
+    }
+
+    fn pagable_deserialize_value<'de, D: PagableDeserializer<'de> + ?Sized>(
+        &self,
+        deserializer: &mut D,
+    ) -> pagable::Result<u64> {
+        READS_TOGETHER.wait_for_another_read();
+        u64::pagable_deserialize(deserializer)
+    }
+}
+
+/// A key whose value, read back from storage, waits for the value of another such key to be
+/// read at the same time.
+#[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
+#[pagable_typetag(DiceKeyDyn)]
+struct ReadTogetherKey(u8);
+
+#[async_trait]
+impl Key for ReadTogetherKey {
+    type Value = u64;
+
+    async fn compute(
+        &self,
+        _ctx: &mut DiceComputations,
+        _cancellations: &CancellationContext,
+    ) -> u64 {
+        u64::from(self.0)
+    }
+
+    fn equality_behavior() -> EqualityBehavior<u64> {
+        EqualityBehavior::Compare(|x, y| x == y)
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = u64> {
+        ReadTogetherValueSerialize
+    }
+}
+
 #[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
 #[pagable_typetag(DiceKeyDyn)]
 struct UnreadablePagableKey;
@@ -1236,6 +1316,34 @@ async fn paged_out_value_is_hydrated_on_next_lookup() -> anyhow::Result<()> {
         "second lookup should hydrate from storage, not recompute"
     );
 
+    Ok(())
+}
+
+/// A task that asks for two paged-out values at once, as a query's traversal does, has them
+/// read at the same time, not one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn values_one_task_demands_together_are_read_at_the_same_time() -> anyhow::Result<()> {
+    let storage = InMemoryPagableStorage::new();
+    let (dice, root) = make_dice(DiceStorage::new(storage.handle())).await;
+    let tx = dice.updater(root).commit().await;
+    tx.compute(&ReadTogetherKey(1)).await?;
+    tx.compute(&ReadTogetherKey(2)).await?;
+    drop(tx);
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+    assert_eq!(dice.pagable_status().await.paged_out_count, 2);
+
+    let tx = dice.updater(root).commit().await;
+    let (first, second) = tokio::join!(
+        tx.compute(&ReadTogetherKey(1)),
+        tx.compute(&ReadTogetherKey(2))
+    );
+    assert_eq!((*first?, *second?), (1, 2));
+    assert_eq!(page_in_count::<ReadTogetherKey>(&dice), 2);
+    assert!(
+        !READS_TOGETHER.read_alone.load(Ordering::SeqCst),
+        "a value was read while the read of the other had not started"
+    );
     Ok(())
 }
 

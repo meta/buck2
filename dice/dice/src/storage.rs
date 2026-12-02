@@ -31,7 +31,10 @@ use allocative::Allocative;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use dice_error::storage::PagableStorageBackendParseError;
+use dice_futures::spawn::spawn_dropcancel;
+use dice_futures::spawner::TokioSpawner;
 use dupe::Dupe;
+use futures::FutureExt;
 use pagable::DataKey;
 use pagable::DeferredReadFailures;
 use pagable::StorageContext;
@@ -980,7 +983,7 @@ impl DiceStorage {
                     .collect();
                 tokio::spawn(async move {
                     for (dice_key, key_dyn, data_key) in &items {
-                        let hydrated = storage.hydrate(key_dyn, *data_key).await?;
+                        let hydrated = storage.hydrate_on_this_task(key_dyn, *data_key).await?;
                         state_handle.rehydrate(*dice_key, *data_key, hydrated);
                     }
                     Ok::<_, anyhow::Error>(())
@@ -1004,8 +1007,33 @@ impl DiceStorage {
     }
 
     /// Deserialize the value at `data_key` back into a `DiceValidValue` via `key_dyn`'s
-    /// `ValueSerialize`.
+    /// `ValueSerialize`, on a task of its own.
+    ///
+    /// The read does not yield. On the caller's task it would hold up whatever else that
+    /// task has in progress: a task that asks for many values at once, as a query's
+    /// traversal does, would read them one at a time.
+    ///
+    /// Dropping the returned future skips a read that has not started.
     pub(crate) async fn hydrate(
+        &self,
+        key_dyn: &DiceKeyErased,
+        data_key: DataKey,
+    ) -> anyhow::Result<HydratedValue> {
+        let storage = self.dupe();
+        let key_dyn = key_dyn.dupe();
+        spawn_dropcancel(
+            move |_cancellations| {
+                async move { storage.hydrate_on_this_task(&key_dyn, data_key).await }.boxed()
+            },
+            &TokioSpawner,
+            &(),
+        )
+        .await
+    }
+
+    /// [`hydrate`](Self::hydrate) on the caller's task, for a caller that reads one value
+    /// at a time.
+    async fn hydrate_on_this_task(
         &self,
         key_dyn: &DiceKeyErased,
         data_key: DataKey,

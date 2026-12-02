@@ -32,6 +32,7 @@ use crate::values::ParamDefault;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::layout::avalue::TrailingValues;
 use crate::values::record::Record;
 use crate::values::record::field::Field;
 use crate::values::record::record_type::FrozenRecordType;
@@ -75,6 +76,9 @@ use crate::values::typing::type_compiled::compiled::TypeCompiled;
 ///   `StarlarkList<'v, IpAddress<'v>>`.
 /// - The struct allocates a record: it is an [`AllocValue`](crate::values::AllocValue) and
 ///   an [`AllocFrozenValue`], so a native function returns one.
+/// - The struct is what a record of the type is read as: a parameter `address: IpAddress<'v>`
+///   takes a record of the type, and `ValueOf<'v, IpAddress<'v>>::get` gives the struct. It
+///   is a copy of the record's fields, each a handle.
 /// - [`GlobalsBuilder::record_type`] sets the type as a global, for a Starlark program to
 ///   call and to write in a type annotation.
 ///
@@ -112,6 +116,11 @@ pub trait DeclaredRecord<'v>: StarlarkTypeExpr<'v> {
     /// The values of the fields, in the order of the fields of [`TYPE`](Self::TYPE).
     #[doc(hidden)]
     fn field_values(&self) -> impl AsRef<[Value<'v>]>;
+
+    /// The record whose fields have `values`, in the order of [`field_values`](Self::field_values),
+    /// if there is one value for each field.
+    #[doc(hidden)]
+    fn from_field_values(values: &[Value<'v>]) -> Option<Self>;
 }
 
 /// A field of a [`DeclaredRecord`]: a `ValueOf<'v, T>`, whose Starlark type is `T`.
@@ -126,6 +135,10 @@ pub trait DeclaredRecordField<'v> {
 
     /// The field's value.
     fn value(&self) -> Value<'v>;
+
+    /// The field of a record, from its value. The value is of the field's type by the
+    /// record's type: it was checked when the record was made.
+    fn of_record(value: Value<'v>) -> Self;
 }
 
 impl<'v, T: StarlarkTypeExpr<'v>> DeclaredRecordField<'v> for ValueOf<'v, T> {
@@ -133,6 +146,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> DeclaredRecordField<'v> for ValueOf<'v, T> {
 
     fn value(&self) -> Value<'v> {
         self.to_value()
+    }
+
+    fn of_record(value: Value<'v>) -> Self {
+        ValueOf::new_unchecked(value)
     }
 }
 
@@ -238,15 +255,17 @@ pub fn ty<'v, R: DeclaredRecord<'v>>() -> Ty {
         .dupe()
 }
 
-/// Whether `value` is an `R`: a record whose type is the record type of `R`. There is one
-/// such type object in the process, so this is what a type annotation of `R` accepts.
+/// [`StarlarkTypeExpr::get`] of `R`: `value` as an `R`, if it is a record whose type is the
+/// record type of `R`. There is one such type object in the process, so this is what a type
+/// annotation of `R` accepts.
 #[doc(hidden)]
 #[inline]
-pub fn is_instance<'v, R: DeclaredRecord<'v>>(value: Value<'v>) -> bool {
-    match Record::from_value(value) {
-        Some(record) => record.typ.ptr_eq(record_type::<R>()),
-        None => false,
+pub fn get<'v, R: DeclaredRecord<'v>>(value: Value<'v>) -> Option<R> {
+    let record = Record::from_value(value)?;
+    if !record.typ.ptr_eq(record_type::<R>()) {
+        return None;
     }
+    R::from_field_values(record.content())
 }
 
 /// Allocates `record` as a record of its type. The fields are of their types by the claim of

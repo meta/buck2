@@ -64,7 +64,7 @@ fn parse_field(field: &syn::Field) -> syn::Result<RecordField> {
 }
 
 /// `starlark::values::record::DeclaredRecord` and what goes with it: the type expression, the
-/// allocation, and the static heap that holds the record type.
+/// conversion and the allocation, and the static heap that holds the record type.
 fn derive_record_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let span = input.ident.span();
     let name = &input.ident;
@@ -138,6 +138,9 @@ fn derive_record_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::Token
         }
     });
 
+    let field_names: Vec<&syn::Ident> = fields.iter().map(|field| &field.name).collect();
+    let field_types: Vec<&syn::Type> = fields.iter().map(|field| &field.ty).collect();
+
     Ok(quote_spanned! { span =>
         const _: () = {
             starlark::globals_static!(
@@ -158,22 +161,48 @@ fn derive_record_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::Token
                 fn field_values(&self) -> impl std::convert::AsRef<[starlark::values::Value<'v>]> {
                     [ #(#field_values,)* ]
                 }
+
+                #[inline]
+                fn from_field_values(
+                    values: &[starlark::values::Value<'v>],
+                ) -> std::option::Option<Self> {
+                    let [ #(#field_names,)* ] = values else {
+                        return std::option::Option::None;
+                    };
+                    std::option::Option::Some(#name {
+                        #(
+                            #field_names:
+                                <#field_types as #declared::DeclaredRecordField<'v>>::of_record(
+                                    *#field_names,
+                                ),
+                        )*
+                    })
+                }
             }
 
             impl<'v> starlark::values::type_expr::StarlarkTypeExpr<'v> for #name<'v> {
-                type Get = starlark::values::ValueOf<'v, Self>;
+                type Get = Self;
 
                 fn starlark_type_repr() -> starlark::typing::Ty {
                     #declared::ty::<Self>()
                 }
 
                 #[inline]
-                fn get(value: starlark::values::Value<'v>) -> std::option::Option<Self::Get> {
-                    if #declared::is_instance::<Self>(value) {
-                        std::option::Option::Some(starlark::values::ValueOf::new_unchecked(value))
-                    } else {
-                        std::option::Option::None
-                    }
+                fn get(value: starlark::values::Value<'v>) -> std::option::Option<Self> {
+                    #declared::get::<Self>(value)
+                }
+            }
+
+            impl<'v> starlark::values::UnpackValue<'v> for #name<'v> {
+                type Type = Self;
+                type Error = std::convert::Infallible;
+
+                #[inline]
+                fn unpack(
+                    _value: starlark::values::ValueOf<'v, Self>,
+                    get: Self,
+                ) -> std::result::Result<Self, std::convert::Infallible> {
+                    std::result::Result::Ok(get)
                 }
             }
 

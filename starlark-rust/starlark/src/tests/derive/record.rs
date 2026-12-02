@@ -56,6 +56,20 @@ fn rec_functions(globals: &mut GlobalsBuilder) {
         Ok(rec)
     }
 
+    /// Reads the fields of a record that is a parameter.
+    fn rec_url<'v>(rec: Rec<'v>) -> anyhow::Result<String> {
+        Ok(format!(
+            "{}:{}",
+            rec.host.get().as_str(),
+            rec.port.to_value()
+        ))
+    }
+
+    /// Reads a field of a record that is held as a handle.
+    fn rec_host<'v>(rec: ValueOf<'v, Rec<'v>>) -> anyhow::Result<ValueOf<'v, StarlarkStr>> {
+        Ok(rec.get().host)
+    }
+
     /// A declared record is an arm of a union next to the type of every record. A `Rec` is of
     /// both, and goes to the arm that comes first.
     fn which_record<'v>(
@@ -121,6 +135,29 @@ assert_eq(which_record(Other(host = "a")), "record")
         assert!(ValueOf::<Rec>::new(frozen).is_some());
         assert!(allocated.to_value().equals(frozen).unwrap());
     });
+}
+
+/// Rust reads the fields of a record of a declared type.
+#[test]
+fn test_record_that_rust_reads() {
+    let mut a = Assert::new();
+    a.globals_add(rec_globals);
+    a.pass(
+        r#"
+assert_eq(rec_url(Rec(host = "a")), "a:80")
+assert_eq(rec_url(make_rec("b", 81)), "b:81")
+assert_eq(rec_host(Rec(host = "a")), "a")
+"#,
+    );
+    a.fail(
+        "def f():\n    rec_url(1)",
+        "Expected type `Rec` but got `int`",
+    );
+    a.disable_static_typechecking();
+    a.fail(
+        "Other = record(host = str, port = field(int, 80))\nrec_url(Other(host = 'a'))",
+        "Type of parameter `rec` doesn't match, expected `Rec`, actual `record (repr: record[Other](host=\"a\", port=80))`",
+    );
 }
 
 /// A parameter that is a declared record takes what a parameter annotated with the type

@@ -225,7 +225,13 @@ class PrivateMetadataStripper : BytecodeTransformer {
   private val privateVisibilities =
       setOf(Visibility.PRIVATE, Visibility.PRIVATE_TO_THIS, Visibility.LOCAL)
 
-  override fun transform(bytes: ByteArray): ByteArray? {
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes) {}
+
+  /**
+   * As [transform], and passes [onMetadata] the metadata of the class that this returns (the input
+   * class when this returns null), when this read it.
+   */
+  fun transform(bytes: ByteArray, onMetadata: (KotlinClassMetadata) -> Unit): ByteArray? {
     val reader = ClassReader(bytes)
 
     // First pass: collect metadata annotation values
@@ -344,6 +350,7 @@ class PrivateMetadataStripper : BytecodeTransformer {
 
     // If nothing was modified, skip rewriting the class file
     if (!modified) {
+      onMetadata(metadata)
       return null
     }
 
@@ -396,6 +403,7 @@ class PrivateMetadataStripper : BytecodeTransformer {
         }
 
     reader.accept(visitor, 0)
+    onMetadata(metadata)
     return writer.toByteArray()
   }
 }
@@ -532,7 +540,12 @@ class NumberingDonorStubber : BytecodeTransformer {
  * readable Kotlin metadata.
  */
 class StubLineNumberStripper : BytecodeTransformer {
-  override fun transform(bytes: ByteArray): ByteArray? {
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes, metadata = null)
+
+  /**
+   * As [transform], with the Kotlin [metadata] of the class when the caller has already read it.
+   */
+  fun transform(bytes: ByteArray, metadata: KotlinClassMetadata?): ByteArray? {
     // The attribute's name is in the constant pool of every class with a line number.
     if (!contains(bytes, LINE_NUMBER_TABLE)) return null
     val node = ClassNode()
@@ -541,7 +554,7 @@ class StubLineNumberStripper : BytecodeTransformer {
     if (node.outerClass != null) {
       return null
     }
-    val isKept = keptInlineMethodPredicate(node) ?: return null
+    val isKept = keptInlineMethodPredicate(node, metadata) ?: return null
     var stripped = false
     for (method in node.methods) {
       if (isKept(method.name, method.desc)) {
@@ -568,8 +581,11 @@ class StubLineNumberStripper : BytecodeTransformer {
    * function or accessor, or the `$default` or `$$forInline` method of one. Null leaves the class
    * unchanged.
    */
-  internal fun keptInlineMethodPredicate(node: ClassNode): ((String, String) -> Boolean)? {
-    val inline = inlineSignatures(node) ?: return null
+  internal fun keptInlineMethodPredicate(
+      node: ClassNode,
+      metadata: KotlinClassMetadata? = null,
+  ): ((String, String) -> Boolean)? {
+    val inline = inlineSignatures(node, metadata ?: readMetadata(node)) ?: return null
     val signatures = inline.mapTo(HashSet()) { it.name + it.descriptor }
     val names = inline.mapTo(HashSet()) { it.name }
     return { name, descriptor ->
@@ -579,9 +595,12 @@ class StubLineNumberStripper : BytecodeTransformer {
   }
 
   /** The inline functions and accessors of [node], or null to leave the class unchanged. */
-  private fun inlineSignatures(node: ClassNode): Set<JvmMethodSignature>? {
+  private fun inlineSignatures(
+      node: ClassNode,
+      metadata: KotlinClassMetadata?,
+  ): Set<JvmMethodSignature>? {
     val container: KmDeclarationContainer =
-        when (val metadata = readMetadata(node)) {
+        when (metadata) {
           is KotlinClassMetadata.Class -> metadata.kmClass
           is KotlinClassMetadata.FileFacade -> metadata.kmPackage
           is KotlinClassMetadata.MultiFileClassPart -> metadata.kmPackage

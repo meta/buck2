@@ -19,6 +19,7 @@ package com.facebook
 
 import java.io.File
 import java.util.jar.JarFile
+import kotlin.metadata.jvm.KotlinClassMetadata
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
@@ -1366,10 +1367,20 @@ internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) 
   /** Transform class bytecode in-memory, applying all sanitization transformers. */
   fun transform(bytes: ByteArray): ByteArray {
     var result = bytes
+    // The Kotlin metadata of `result` once PrivateMetadataStripper has read it, until another
+    // transformer rewrites the class. StubLineNumberStripper reads it then instead of parsing it
+    // again.
+    var metadata: KotlinClassMetadata? = null
     for (transformer in transformers) {
-      val transformed = transformer.transform(result)
+      val transformed =
+          when (transformer) {
+            is PrivateMetadataStripper -> transformer.transform(result) { metadata = it }
+            is StubLineNumberStripper -> transformer.transform(result, metadata)
+            else -> transformer.transform(result)
+          }
       if (transformed != null) {
         result = transformed
+        if (transformer !is PrivateMetadataStripper) metadata = null
       }
     }
     return result

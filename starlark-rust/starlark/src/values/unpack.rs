@@ -225,6 +225,11 @@ pub(crate) fn unpack_then<'v, T: UnpackValue<'v>, R>(
     }
 }
 
+/// The type that the conversion `C` converts from, for where a type is written: a value that
+/// `C` converts is held as a `ValueOf<'v, TypeOf<'v, C>>`, and a list of them is a
+/// `StarlarkList<'v, TypeOf<'v, C>>`.
+pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
+
 /// A conversion from a Starlark type to a Rust type: how a parameter of a
 /// [`#[starlark_module]`](macro@crate::starlark_module) function is bound.
 ///

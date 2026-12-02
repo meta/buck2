@@ -3630,6 +3630,16 @@ message ActionConcurrencyPercentile {
   uint64 concurrency = 2;
 }
 
+// How many of a command's actions executed at the same time, over the time
+// that at least one did.
+message ActionConcurrency {
+  repeated ActionConcurrencyPercentile percentiles = 1;
+  // The mean, weighted by time.
+  double avg_concurrency = 2;
+  // How long at least one action was executing.
+  uint64 active_duration_ms = 3;
+}
+
 // See `Caller` in buck2_client_ctx/src/agent_detection.rs.
 enum CallerKind {
   CALLER_KIND_UNKNOWN = 0;

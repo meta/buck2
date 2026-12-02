@@ -78,6 +78,25 @@ impl ParallelismResult {
     }
 }
 
+impl From<&ParallelismResult> for buck2_data::ActionConcurrency {
+    fn from(result: &ParallelismResult) -> Self {
+        Self {
+            percentiles: result
+                .percentiles
+                .iter()
+                .map(
+                    |&(percentile, concurrency)| buck2_data::ActionConcurrencyPercentile {
+                        percentile,
+                        concurrency,
+                    },
+                )
+                .collect(),
+            avg_concurrency: result.avg_concurrency,
+            active_duration_ms: (result.total_active_duration_us.max(0) / 1000) as u64,
+        }
+    }
+}
+
 /// Extract the execution-only interval for an action from its terminal
 /// `ActionExecutionEnd`, or `None` if the action did not actually execute (cache
 /// hit / no command) or is missing timing metadata.
@@ -250,6 +269,23 @@ mod tests {
             (100, 2),
         ];
         assert_eq!(r.percentiles, expected);
+    }
+
+    #[test]
+    fn result_as_an_invocation_record_holds_it() {
+        // 5s at level 1 and 3s at level 2, as in `overlapping_actions_reach_level_two`.
+        let r = compute(&[iv(0, 5_000_000), iv(2_000_000, 8_000_000)], &[50, 100]);
+        let concurrency = buck2_data::ActionConcurrency::from(&r);
+        let percentile = |percentile, concurrency| buck2_data::ActionConcurrencyPercentile {
+            percentile,
+            concurrency,
+        };
+        assert_eq!(
+            concurrency.percentiles,
+            vec![percentile(50, 1), percentile(100, 2)]
+        );
+        assert_eq!(concurrency.avg_concurrency, 1.375);
+        assert_eq!(concurrency.active_duration_ms, 8_000);
     }
 
     #[test]

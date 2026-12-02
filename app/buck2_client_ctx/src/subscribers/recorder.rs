@@ -1045,10 +1045,11 @@ impl InvocationRecorder {
 
         let errors = self.finalize_errors();
 
-        let action_parallelism = buck2_action_parallelism::compute(
-            &std::mem::take(&mut self.action_intervals),
-            &buck2_action_parallelism::PERCENTILES,
-        );
+        let action_concurrency =
+            buck2_data::ActionConcurrency::from(&buck2_action_parallelism::compute(
+                &std::mem::take(&mut self.action_intervals),
+                &buck2_action_parallelism::PERCENTILES,
+            ));
 
         let agent_invocation_info = std::mem::take(&mut self.agent_invocation_info);
         let agent_context = agent_invocation_info.agent_context().to_proto();
@@ -1311,20 +1312,9 @@ impl InvocationRecorder {
             max_in_progress_local_actions: Some(self.stats.counted.max_in_progress_local_actions),
             max_in_progress_remote_actions: Some(self.stats.counted.max_in_progress_remote_actions),
             max_in_progress_remote_uploads: Some(self.stats.counted.max_in_progress_remote_uploads),
-            action_concurrency_percentiles: action_parallelism
-                .percentiles
-                .iter()
-                .map(
-                    |&(percentile, concurrency)| buck2_data::ActionConcurrencyPercentile {
-                        percentile,
-                        concurrency,
-                    },
-                )
-                .collect(),
-            action_avg_concurrency: Some(action_parallelism.avg_concurrency),
-            action_active_duration_ms: Some(
-                (action_parallelism.total_active_duration_us.max(0) / 1000) as u64,
-            ),
+            action_concurrency_percentiles: action_concurrency.percentiles,
+            action_avg_concurrency: Some(action_concurrency.avg_concurrency),
+            action_active_duration_ms: Some(action_concurrency.active_duration_ms),
             memory_max_anon_allprocs: self.memory_max_anon_allprocs,
             memory_max_anon_forkserver_actions: self.memory_max_anon_forkserver_actions,
             memory_max_total_allprocs: self.memory_max_total_allprocs,

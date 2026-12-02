@@ -808,3 +808,18 @@ fn crate_doc_example() {
     assert_eq!(dir.entries()[1].name(), "bin");
     assert_eq!(dir.entries().len(), 2);
 }
+
+#[test]
+fn dyn_slice_search() {
+    let words = ["ant", "bee", "cat", "dog", "eel"];
+    let s: Box<DynSlice<str>> = alloc_box(words.to_vec());
+    assert_eq!(s.binary_search_by(|w| w.cmp("cat")), Ok(2));
+    assert_eq!(s.binary_search_by(|w| w.cmp("cow")), Err(3));
+    assert_eq!(s.binary_search_by(|w| w.cmp("")), Err(0));
+    assert_eq!(s.binary_search_by(|w| w.cmp("zzz")), Err(5));
+    assert_eq!(s.binary_search("dog"), Ok(3));
+    assert_eq!(s.partition_point(|w| w < "c"), 2);
+    assert_eq!(s.partition_point(|w| w.starts_with(|c: char| c < 'z')), 5);
+    let empty: Box<DynSlice<str>> = alloc_box(Vec::<&str>::new());
+    assert_eq!(empty.binary_search("x"), Err(0));
+}

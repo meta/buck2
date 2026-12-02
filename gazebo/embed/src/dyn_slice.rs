@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -136,6 +137,61 @@ impl<T: ?Sized + Embed> DynSlice<T> {
     pub fn last(&self) -> Option<&T> {
         self.get(self.len().checked_sub(1)?)
     }
+
+    /// Binary search by a comparator, as [`slice::binary_search_by`]: the elements must be
+    /// sorted consistently with `f`.
+    pub fn binary_search_by<'a, F>(&'a self, mut f: F) -> Result<usize, usize>
+    where
+        F: FnMut(&'a T) -> Ordering,
+    {
+        let ends = self.ends();
+        let (mut lo, mut hi) = (0, ends.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match f(self.element(ends, mid)) {
+                Ordering::Less => lo = mid + 1,
+                Ordering::Greater => hi = mid,
+                Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    /// Binary search for an element, as [`slice::binary_search`]: the elements must be sorted.
+    pub fn binary_search(&self, x: &T) -> Result<usize, usize>
+    where
+        T: Ord,
+    {
+        self.binary_search_by(|e| e.cmp(x))
+    }
+
+    /// The index of the first element for which `pred` is false, as
+    /// [`slice::partition_point`]: `pred` must be true for a prefix and false for the rest.
+    pub fn partition_point<'a, P>(&'a self, mut pred: P) -> usize
+    where
+        P: FnMut(&'a T) -> bool,
+    {
+        let ends = self.ends();
+        let (mut lo, mut hi) = (0, ends.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.element(ends, mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Element `i`, given the end table already read.
+    #[inline]
+    fn element<'a>(&'a self, ends: &[u32], i: usize) -> &'a T {
+        let end = ends[i] as usize;
+        let start = Self::start(ends.len(), ends, i);
+        // SAFETY: element `i` was emplaced at `[start, end)`.
+        unsafe { &*T::ptr_from_raw(self.base().add(start), end - start) }
+    }
 }
 
 impl<T: ?Sized + Embed> Index<usize> for DynSlice<T> {
@@ -165,23 +221,13 @@ pub struct DynSliceIter<'a, T: ?Sized + Embed> {
     range: Range<usize>,
 }
 
-impl<'a, T: ?Sized + Embed> DynSliceIter<'a, T> {
-    #[inline]
-    fn element(&self, i: usize) -> &'a T {
-        let end = self.ends[i] as usize;
-        let start = DynSlice::<T>::start(self.ends.len(), self.ends, i);
-        // SAFETY: as in `DynSlice::get`.
-        unsafe { &*T::ptr_from_raw(self.slice.base().add(start), end - start) }
-    }
-}
-
 impl<'a, T: ?Sized + Embed> Iterator for DynSliceIter<'a, T> {
     type Item = &'a T;
 
     #[inline]
     fn next(&mut self) -> Option<&'a T> {
         let i = self.range.next()?;
-        Some(self.element(i))
+        Some(self.slice.element(self.ends, i))
     }
 
     #[inline]
@@ -194,7 +240,7 @@ impl<T: ?Sized + Embed> DoubleEndedIterator for DynSliceIter<'_, T> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         let i = self.range.next_back()?;
-        Some(self.element(i))
+        Some(self.slice.element(self.ends, i))
     }
 }
 

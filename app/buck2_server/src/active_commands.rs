@@ -330,7 +330,8 @@ impl ActiveCommand {
 }
 
 /// `cargo test` runs the tests of this crate on threads of one process, which has one registry
-/// of active commands. A test that registers a command holds this until the command is gone.
+/// of active commands and one list of the event logs that it is writing. A test that registers
+/// a command or a log holds this until the command or the log is gone.
 #[cfg(test)]
 pub(crate) static REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 

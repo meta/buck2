@@ -141,6 +141,7 @@ use crate::ctx::ServerCommandContext;
 use crate::daemon::crash::crash;
 use crate::daemon::dice::TenantDiceProvider;
 use crate::daemon::event_log::daemon_event_log;
+use crate::daemon::event_log::end_logs;
 use crate::daemon::multi_event_stream::MultiEventStream;
 use crate::daemon::server_allocative::spawn_allocative;
 use crate::daemon::state::DaemonState;
@@ -910,6 +911,7 @@ impl BuckdServer {
         let shutdown_deadline = shutdown_deadline
             .await
             .unwrap_or_else(|_| tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT);
+        end_logs(shutdown_deadline).await;
         if timeout_at(shutdown_deadline, daemon_state.data().wait_for_dice_idle())
             .await
             .is_err()

@@ -16,6 +16,7 @@
 
 use std::mem;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -50,6 +51,7 @@ use prost::Message;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 /// How often the events written so far are flushed to the log, as the client does for its own.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
@@ -70,6 +72,45 @@ enum Queued {
     /// A request to flush the log once what was queued before this is written. It is
     /// answered when that is done.
     Flush(oneshot::Sender<()>),
+}
+
+/// The event logs that the daemon is writing.
+static ACTIVE_LOGS: LazyLock<watch::Sender<ActiveLogs>> =
+    LazyLock::new(|| watch::Sender::new(ActiveLogs::default()));
+
+#[derive(Default)]
+struct ActiveLogs {
+    logs: Vec<TraceId>,
+}
+
+/// Lists an event log among those that the daemon is writing, until this is dropped.
+struct ActiveLog(TraceId);
+
+impl ActiveLog {
+    fn new(trace_id: &TraceId) -> Self {
+        ACTIVE_LOGS.send_modify(|active| active.logs.push(trace_id.dupe()));
+        Self(trace_id.dupe())
+    }
+}
+
+impl Drop for ActiveLog {
+    fn drop(&mut self) {
+        ACTIVE_LOGS.send_modify(|active| {
+            // One entry: commands can have the same trace id, and each has its own log.
+            if let Some(i) = active.logs.iter().position(|log| *log == self.0) {
+                active.logs.swap_remove(i);
+            }
+        });
+    }
+}
+
+/// Waits for the event logs that the daemon is writing to be ended, though not past
+/// `deadline`. A log is ended after its command's result is sent, so a daemon whose commands
+/// are over may still be writing their logs.
+pub(crate) async fn end_logs(deadline: tokio::time::Instant) {
+    let mut logs = ACTIVE_LOGS.subscribe();
+    let ended = logs.wait_for(|active| active.logs.is_empty());
+    let _ignored = tokio::time::timeout_at(deadline, ended).await;
 }
 
 /// What the two ends of the queue of events to write share.
@@ -239,6 +280,7 @@ impl DaemonEventLogEvents {
         paths: &TenantPaths,
     ) -> buck2_error::Result<buck2_data::DaemonEventLog> {
         let trace_id: TraceId = client_ctx.trace_id.parse()?;
+        let active = ActiveLog::new(&trace_id);
         let start_time = self.started;
         // A command that sends no settings has their defaults.
         let settings =
@@ -285,7 +327,7 @@ impl DaemonEventLogEvents {
             .display()
             .to_string();
         let logs = Logs::new(logs, &self.soft_errors);
-        tokio::spawn(write_events(logs, self));
+        tokio::spawn(write_events(logs, self, active));
 
         Ok(buck2_data::DaemonEventLog { path })
     }
@@ -413,8 +455,9 @@ async fn write_batch(logs: &mut Logs, batch: Vec<Queued>) -> bool {
 }
 
 /// Writes events to `logs` up to the command's result, or until no more can be queued or
-/// none of `logs` can be written.
-async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents) {
+/// none of `logs` can be written, and ends the logs. `_active` lists the log as one that the
+/// daemon is writing until then.
+async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents, _active: ActiveLog) {
     let mut flush = tokio::time::interval(FLUSH_INTERVAL);
     let mut batch = Vec::new();
     let mut reported_large_queue = false;
@@ -465,9 +508,15 @@ fn report_incomplete(soft_errors: &Arc<SoftErrorContext>, e: buck2_error::Error)
 
 #[cfg(test)]
 mod tests {
+    use buck2_event_log::read::EventLogPathBuf;
+    use buck2_event_log::stream_value::StreamValue;
     use buck2_events::source::ChannelEventSource;
+    use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
+    use buck2_fs::paths::abs_path::AbsPathBuf;
+    use futures::TryStreamExt;
 
     use super::*;
+    use crate::active_commands::REGISTRY_TEST_LOCK;
 
     fn event(message: &str) -> Event {
         let message = buck2_data::ConsoleMessage {
@@ -501,6 +550,48 @@ mod tests {
             Event::CommandResult(..) => "result",
             Event::PartialResult(..) => "partial result",
         }
+    }
+
+    /// The command's log in `dir`, which is open.
+    async fn open_writer(
+        dir: &tempfile::TempDir,
+        events: &DaemonEventLogEvents,
+        trace_id: &TraceId,
+    ) -> buck2_error::Result<Logs> {
+        let dir = AbsNormPathBuf::try_from(dir.path().canonicalize()?)?;
+        let client_ctx = ClientContext {
+            working_dir: dir.to_string(),
+            ..Default::default()
+        };
+        let files = EventLogFiles::Command {
+            logdir: dir,
+            command_name: "build".to_owned(),
+            retained_event_logs: 2,
+        };
+        let written_bytes = Some(events.queue.written_bytes.dupe());
+        let request = DaemonEventLogRequest::default();
+        let mut log = writer(
+            files,
+            &client_ctx,
+            &request,
+            SystemTime::now(),
+            written_bytes,
+        )?;
+        log.open(trace_id.dupe(), SystemTime::now()).await?;
+        Ok(Logs::new(vec![log], &events.soft_errors))
+    }
+
+    /// The one log in `dir`.
+    fn log_file(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let logs: Vec<_> = std::fs::read_dir(dir.path().canonicalize().unwrap())
+            .unwrap()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.is_file())
+            .collect();
+        let [log] = logs.as_slice() else {
+            panic!("Not one log: {logs:?}");
+        };
+        log.clone()
     }
 
     fn encoded_len(event: &Event) -> usize {
@@ -574,42 +665,91 @@ mod tests {
     /// result then carries is the size of the file.
     #[tokio::test]
     async fn test_flush_writes_what_is_queued_to_the_file() -> buck2_error::Result<()> {
+        let _guard = REGISTRY_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir()?;
         let (sink, events, _client) = sink(10);
         let flusher = sink.sender.flusher();
         let written_bytes = events.queue.written_bytes.dupe();
-        let files = EventLogFiles::Command {
-            logdir: AbsNormPathBuf::try_from(dir.path().canonicalize()?)?,
-            command_name: "build".to_owned(),
-            retained_event_logs: 2,
-        };
-        let client_ctx = ClientContext {
-            working_dir: dir.path().canonicalize()?.to_str().unwrap().to_owned(),
-            ..Default::default()
-        };
-        let log = writer(
-            files,
-            &client_ctx,
-            &DaemonEventLogRequest::default(),
-            SystemTime::now(),
-            Some(written_bytes.dupe()),
-        )?;
-        let logs = Logs::new(vec![log], &events.soft_errors);
-        tokio::spawn(write_events(logs, events));
+        let trace_id = TraceId::new();
+        let active = ActiveLog::new(&trace_id);
+        let writing = tokio::spawn(write_events(
+            open_writer(&dir, &events, &trace_id).await?,
+            events,
+            active,
+        ));
         sink.send(event("a"));
 
         flusher.flush().await;
 
-        let logs: Vec<_> = std::fs::read_dir(dir.path())?
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| path.is_file())
-            .collect();
-        let [log] = logs.as_slice() else {
-            panic!("Not one log: {logs:?}");
-        };
-        let file_bytes = log.metadata()?.len();
+        let file_bytes = log_file(&dir).metadata()?.len();
         assert!(file_bytes > 0);
         assert_eq!(written_bytes.load(Ordering::Relaxed), file_bytes);
+        // The log ends once nothing can queue more for it.
+        drop(flusher);
+        drop(sink);
+        writing.await?;
+        Ok(())
+    }
+
+    /// The names of what the log in `dir` holds, once it is ended.
+    async fn written(dir: &tempfile::TempDir) -> buck2_error::Result<Vec<String>> {
+        let log = EventLogPathBuf::infer(AbsPathBuf::new(log_file(dir))?)?;
+        let (_invocation, values) = log.unpack_stream().await?;
+        let values: Vec<StreamValue> = values.try_collect().await?;
+        let written = values.iter().map(|value| match value {
+            StreamValue::Event(event) => match &event.data {
+                Some(buck2_data::buck_event::Data::Instant(instant)) => match &instant.data {
+                    Some(buck2_data::instant_event::Data::ConsoleMessage(message)) => {
+                        message.message.clone()
+                    }
+                    data => panic!("Unexpected event: {data:?}"),
+                },
+                data => panic!("Unexpected event: {data:?}"),
+            },
+            StreamValue::Result(..) => "result".to_owned(),
+            StreamValue::PartialResult(..) => "partial result".to_owned(),
+        });
+        Ok(written.collect())
+    }
+
+    /// Commands can have the same trace id. The log of one stays listed when the log of the
+    /// other is ended.
+    #[tokio::test]
+    async fn test_log_stays_listed_when_another_ends() {
+        let _guard = REGISTRY_TEST_LOCK.lock().await;
+        let trace_id = TraceId::new();
+        let listed = || {
+            let active = ACTIVE_LOGS.borrow();
+            active.logs.iter().filter(|log| **log == trace_id).count()
+        };
+        let first = ActiveLog::new(&trace_id);
+        let _second = ActiveLog::new(&trace_id);
+        assert_eq!(listed(), 2);
+
+        drop(first);
+
+        assert_eq!(listed(), 1);
+    }
+
+    /// `end_logs` waits for the logs that the daemon is writing to be ended.
+    #[tokio::test]
+    async fn test_logs_are_ended_before_the_daemon_exits() -> buck2_error::Result<()> {
+        let _guard = REGISTRY_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir()?;
+        let (sink, events, _client) = sink(10);
+        let trace_id = TraceId::new();
+        let active = ActiveLog::new(&trace_id);
+        tokio::spawn(write_events(
+            open_writer(&dir, &events, &trace_id).await?,
+            events,
+            active,
+        ));
+
+        sink.send(event("a"));
+        sink.send(Event::CommandResult(Box::default()));
+        end_logs(tokio::time::Instant::now() + Duration::from_secs(60)).await;
+
+        assert_eq!(written(&dir).await?, ["a", "result"]);
         Ok(())
     }
 

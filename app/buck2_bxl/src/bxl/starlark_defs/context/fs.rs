@@ -37,6 +37,7 @@ use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::StringValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::none::NoneOr;
@@ -240,7 +241,9 @@ impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {
     fn source(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
-        #[starlark(default = NoneType)] target_hint: NoneOr<ValueOf<'v, TargetListExprArg<'v>>>,
+        #[starlark(default = NoneType)] target_hint: NoneOr<
+            ValueOf<'v, TypeOf<'v, TargetListExprArg<'v>>>,
+        >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
         let buck_path = this.ctx.via_dice(eval, |dice| {
@@ -259,7 +262,7 @@ impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {
                         }
                         NoneOr::Other(target_hint) => {
                             let target_expr = TargetListExpr::<'v, TargetNode>::unpack(
-                                target_hint.try_get()?,
+                                target_hint.convert()?,
                                 &this.ctx,
                                 dice,
                             )

@@ -52,6 +52,7 @@ use starlark::values::StaticFreezePlan;
 use starlark::values::StringValue;
 use starlark::values::ThinBoxSliceValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueError;
@@ -835,11 +836,14 @@ impl<'v> StarlarkType<'v> for StarlarkCmdArgsView<'v> {
         #[starlark(default = NoneType)] absolute_suffix: NoneOr<StringValue<'v>>,
         #[starlark(default = 0)] parent: u32,
         #[starlark(default = NoneType)] relative_to: NoneOr<
-            Either<ValueOf<'v, RelativeOrigin<'v>>, (ValueOf<'v, RelativeOrigin<'v>>, u32)>,
+            Either<
+                ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>,
+                (ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>, u32),
+            >,
         >,
         #[starlark(default = EmptyList)] replace_regex: Either<
             (CmdArgsRegex<'v>, StringValue<'v>),
-            ValueOf<'v, StarlarkList<'v, (CmdArgsRegex<'v>, StarlarkStr)>>,
+            ValueOf<'v, StarlarkList<'v, (TypeOf<'v, CmdArgsRegex<'v>>, StarlarkStr)>>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCmdArgsView<'v>>> {
@@ -932,7 +936,7 @@ impl<'v> StarlarkType<'v> for StarlarkCmdArgsView<'v> {
     #[starlark(method)]
     fn relative_to(
         mut this: StarlarkCommandLineMut<'v>,
-        #[starlark(require = pos)] directory: ValueOf<'v, RelativeOrigin<'v>>,
+        #[starlark(require = pos)] directory: ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>,
         #[starlark(require = named, default = 0)] parent: u32,
     ) -> starlark::Result<StarlarkCommandLineMut<'v>> {
         this.borrow.options_mut().relative_to = Some((directory, parent));

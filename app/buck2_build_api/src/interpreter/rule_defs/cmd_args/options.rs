@@ -32,6 +32,7 @@ use starlark::values::Freezer;
 use starlark::values::StarlarkPagable;
 use starlark::values::StringValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
@@ -98,7 +99,7 @@ pub(crate) trait CommandLineOptionsTrait<'v> {
 #[repr(C)]
 pub(crate) struct CommandLineOptions<'v> {
     // These impact how artifacts are rendered
-    pub(crate) relative_to: Option<(ValueOf<'v, RelativeOrigin<'v>>, u32)>,
+    pub(crate) relative_to: Option<(ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>, u32)>,
     pub(crate) absolute_prefix: Option<StringValue<'v>>,
     pub(crate) absolute_suffix: Option<StringValue<'v>>,
     pub(crate) parent: u32,
@@ -160,7 +161,7 @@ impl<'v, 'a> Serialize for OptionsReplacementsRef<'v, 'a> {
 #[derive(Default, Serialize)]
 pub(crate) struct CommandLineOptionsRef<'v, 'a> {
     #[serde(serialize_with = "serialize_opt_display")]
-    pub(crate) relative_to: Option<(ValueOf<'v, RelativeOrigin<'v>>, u32)>,
+    pub(crate) relative_to: Option<(ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>, u32)>,
     pub(crate) absolute_prefix: Option<StringValue<'v>>,
     pub(crate) absolute_suffix: Option<StringValue<'v>>,
     pub(crate) parent: u32,
@@ -224,7 +225,7 @@ impl<'v> CommandLineOptionsTrait<'v> for CommandLineOptions<'v> {
 
 #[derive(Debug, Allocative, StarlarkPagable)]
 enum FrozenCommandLineOption<'v> {
-    RelativeTo(ValueOf<'v, RelativeOrigin<'v>>, u32),
+    RelativeTo(ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>, u32),
     AbsolutePrefix(StringValue<'v>),
     AbsoluteSuffix(StringValue<'v>),
     Parent(u32),

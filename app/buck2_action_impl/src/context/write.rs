@@ -43,6 +43,7 @@ use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
 use starlark::starlark_methods;
 use starlark::values::AllocValue;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
@@ -179,7 +180,7 @@ pub(crate) static WRITE_METHODS: MemberTable<AnalysisActions> = {
     fn write_json<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
-        #[starlark(require = pos)] content: ValueOf<'v, JsonUnpack<'v>>,
+        #[starlark(require = pos)] content: ValueOf<'v, TypeOf<'v, JsonUnpack<'v>>>,
         #[starlark(require = named, default = false)] with_inputs: bool,
         #[starlark(require = named, default = false)]
         dep_files_fingerprint_using_canonical_paths: bool,

@@ -31,6 +31,7 @@ use buck2_util::strong_hasher::Blake3StrongHasher;
 use buck2_util::strong_hasher::StrongHash128;
 use dupe::Dupe;
 use regex::Regex;
+use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use strong_hash::StrongHash;
 
@@ -65,10 +66,10 @@ fn path_popn(path: &mut ProjectRelativePathBuf, parents: u32) -> buck2_error::Re
 }
 
 fn unpack_relative_origin<'v>(
-    t: ValueOf<'v, RelativeOrigin<'v>>,
+    t: ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>,
     parents: u32,
 ) -> buck2_error::Result<RelativeToOption> {
-    Ok(match t.get() {
+    Ok(match t.read::<RelativeOrigin>() {
         RelativeOrigin::OutputArtifact(artifact) => {
             let value = match artifact {
                 StarlarkOutputArtifactView::Frozen(value) => value,
@@ -142,7 +143,7 @@ fn finish_relative_to_path(
 }
 
 pub(crate) fn compute_relative_to_path<'v>(
-    t: ValueOf<'v, RelativeOrigin<'v>>,
+    t: ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>,
     parents: u32,
     fs: &ArtifactFs,
     artifact_path_mapping: &'_ dyn ArtifactPathMapper,

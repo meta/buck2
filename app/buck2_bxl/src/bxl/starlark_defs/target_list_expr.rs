@@ -42,6 +42,7 @@ use dupe::Dupe;
 use dupe::IterDupedExt;
 use either::Either;
 use starlark::values::Heap;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
@@ -144,14 +145,14 @@ pub(crate) enum ConfiguredTargetNodeArg<'v> {
 #[derive(UnpackValue)]
 pub(crate) enum TargetSetOrTargetList<'v> {
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
-    TargetList(ValueOf<'v, StarlarkList<'v, TargetNodeOrTargetLabelOrStr<'v>>>),
+    TargetList(ValueOf<'v, StarlarkList<'v, TypeOf<'v, TargetNodeOrTargetLabelOrStr<'v>>>>),
 }
 
 #[derive(UnpackValue)]
 pub(crate) enum ConfiguredTargetListArg<'v> {
     ConfiguredTargetSet(ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>),
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
-    TargetList(ValueOf<'v, StarlarkList<'v, ConfiguredTargetNodeArg<'v>>>),
+    TargetList(ValueOf<'v, StarlarkList<'v, TypeOf<'v, ConfiguredTargetNodeArg<'v>>>>),
 }
 
 #[derive(UnpackValue)]
@@ -163,7 +164,7 @@ pub(crate) enum TargetListExprArg<'v> {
 #[derive(UnpackValue)]
 pub(crate) enum ConfiguredTargetListExprArg<'v> {
     Target(ConfiguredTargetNodeArg<'v>),
-    List(ValueOf<'v, ConfiguredTargetListArg<'v>>),
+    List(ValueOf<'v, TypeOf<'v, ConfiguredTargetListArg<'v>>>),
 }
 
 impl<'v> TargetListExpr<'v, TargetNode> {
@@ -404,13 +405,13 @@ impl<'v> TargetListExpr<'v, ConfiguredTargetNode> {
     }
 
     async fn unpack_iterable(
-        value: ValueOf<'v, ConfiguredTargetListArg<'v>>,
+        value: ValueOf<'v, TypeOf<'v, ConfiguredTargetListArg<'v>>>,
         global_cfg_options: &GlobalCfgOptions,
         ctx: &BxlContext<'_>,
         dice: &mut DiceComputations<'_>,
         keep_going: bool,
     ) -> buck2_error::Result<TargetListExpr<'v, ConfiguredTargetNode>> {
-        match value.try_get()? {
+        match value.convert::<ConfiguredTargetListArg>()? {
             ConfiguredTargetListArg::ConfiguredTargetSet(s) => {
                 Ok(Self::TargetSet(Cow::Borrowed(s.as_ref())))
             }
@@ -539,7 +540,7 @@ impl<'v> TargetListExpr<'v, TargetNode> {
 
                 for item in items.iter() {
                     let item = item?;
-                    let unpacked = Self::unpack_literal(item.get(), ctx, dice).await?;
+                    let unpacked = Self::unpack_literal(item.convert()?, ctx, dice).await?;
 
                     match unpacked {
                         TargetListExpr::One(node) => resolved.push(node),
@@ -829,7 +830,7 @@ impl OwnedTargetListExprArg {
                 TargetSetOrTargetList::TargetList(list) => {
                     let owned_targets = list
                         .iter()
-                        .map(|item| buck2_error::Ok(OwnedTargetNodeArg::from_ref(&item?.get())))
+                        .map(|item| buck2_error::Ok(OwnedTargetNodeArg::from_ref(&item?.read())))
                         .collect::<buck2_error::Result<_>>()?;
                     OwnedTargetListExprArg::TargetList(owned_targets)
                 }

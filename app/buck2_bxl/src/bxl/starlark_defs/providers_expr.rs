@@ -27,6 +27,7 @@ use buck2_node::target_calculation::ConfiguredTargetCalculation;
 use dice::DiceComputations;
 use dupe::Dupe;
 use itertools::Either;
+use starlark::values::TypeOf;
 use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
 use starlark::values::list::StarlarkList;
@@ -57,7 +58,7 @@ pub(crate) enum ProvidersLabelArg<'v> {
 
 #[derive(UnpackValue)]
 pub(crate) enum ProvidersLabelListArg<'v> {
-    List(ValueOf<'v, StarlarkList<'v, ProvidersLabelArg<'v>>>),
+    List(ValueOf<'v, StarlarkList<'v, TypeOf<'v, ProvidersLabelArg<'v>>>>),
     TargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
 }
 
@@ -80,7 +81,7 @@ pub(crate) enum ConfiguredProvidersLabelArg<'v> {
 /// a list of configured provider labels
 #[derive(UnpackValue)]
 pub(crate) enum ConfiguredProvidersLabelListArg<'v> {
-    List(ValueOf<'v, StarlarkList<'v, ConfiguredProvidersLabelArg<'v>>>),
+    List(ValueOf<'v, StarlarkList<'v, TypeOf<'v, ConfiguredProvidersLabelArg<'v>>>>),
     TargetSet(ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>),
 }
 
@@ -104,7 +105,7 @@ pub(crate) enum AnyProvidersLabelArg<'v> {
 pub(crate) enum AnyProvidersLabelListArg<'v> {
     StarlarkTargetSet(ValueOf<'v, StarlarkTargetSet<TargetNode>>),
     StarlarkConfiguredTargetSet(ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>),
-    List(ValueOf<'v, StarlarkList<'v, AnyProvidersLabelArg<'v>>>),
+    List(ValueOf<'v, StarlarkList<'v, TypeOf<'v, AnyProvidersLabelArg<'v>>>>),
 }
 
 #[derive(UnpackValue)]

@@ -16,6 +16,7 @@ use dupe::Dupe;
 use starlark::environment::MemberTable;
 use starlark::values::Heap;
 use starlark::values::StringValue;
+use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use starlark::values::none::NoneOr;
 use starlark::values::string::AllocStrConcat;
@@ -45,7 +46,9 @@ impl<'v> EitherStarlarkInputArtifact<'v> {
 /// What an `Artifact` and an `OutputArtifact` both have. Each type's block names this table and
 /// holds the type's own methods.
 #[starlark_methods]
-pub(crate) static ANY_ARTIFACT_METHODS: MemberTable<ArtifactOrOutputArtifact> = {
+pub(crate) static ANY_ARTIFACT_METHODS: MemberTable<
+    TypeOf<'static, ArtifactOrOutputArtifact<'static>>,
+> = {
     /// The base name of this artifact. e.g. for an artifact at `foo/bar`, this is `bar`
     #[starlark(attribute)]
     fn basename<'v>(

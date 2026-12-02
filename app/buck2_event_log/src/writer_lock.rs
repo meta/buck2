@@ -16,6 +16,7 @@
 
 use std::fs::TryLockError;
 use std::io;
+use std::time::Duration;
 
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
@@ -84,6 +85,20 @@ pub async fn is_writer_finished(log: &AbsPath) -> buck2_error::Result<bool> {
     }
 }
 
+/// Waits until no process writes `log` any more, for at most `limit`. Whether that came.
+pub async fn wait_for_writer(log: &AbsPath, limit: Duration) -> buck2_error::Result<bool> {
+    let finished = async {
+        while !is_writer_finished(log).await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        buck2_error::Ok(())
+    };
+    match tokio::time::timeout(limit, finished).await {
+        Ok(finished) => finished.map(|()| true),
+        Err(_) => Ok(false),
+    }
+}
+
 /// Removes the lock file of `log`: its writer is done with it, or the log is being removed
 /// and its writer died.
 pub(crate) async fn remove_lock_file(log: &AbsPath) {
@@ -104,7 +119,9 @@ fn lock_file(log: &AbsPath) -> buck2_error::Result<AbsPathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     use super::*;
 
@@ -126,6 +143,34 @@ mod tests {
 
         lock.release().await;
         assert!(is_writer_finished(&log).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_writer() -> buck2_error::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log = log(&dir);
+        let lock = WriterLock::acquire(log.clone()).await?;
+        assert!(
+            !wait_for_writer(&log, Duration::from_millis(50)).await?,
+            "The writer holds the lock"
+        );
+
+        let releasing = Arc::new(AtomicBool::new(false));
+        let release = tokio::spawn({
+            let releasing = releasing.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                releasing.store(true, Ordering::SeqCst);
+                lock.release().await;
+            }
+        });
+        assert!(wait_for_writer(&log, Duration::from_secs(60)).await?);
+        assert!(
+            releasing.load(Ordering::SeqCst),
+            "The wait ended before the writer released the lock"
+        );
+        release.await?;
         Ok(())
     }
 

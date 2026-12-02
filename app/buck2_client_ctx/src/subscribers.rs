@@ -12,6 +12,7 @@ pub(crate) mod build_graph_stats;
 pub(crate) mod build_id_writer;
 pub(crate) mod classify_server_stderr;
 pub(crate) mod console_output_limit;
+pub(crate) mod daemon_event_log_upload;
 pub(crate) mod emit_event;
 pub(crate) mod errorconsole;
 pub mod event_log;

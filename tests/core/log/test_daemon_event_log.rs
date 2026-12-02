@@ -9,7 +9,6 @@
  */
 
 use std::path::Path;
-use std::time::Duration;
 
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::filter_events;
@@ -30,17 +29,15 @@ async fn events(buck: &Buck) -> Vec<Value> {
         .collect()
 }
 
-/// The last command's event log, once the daemon has finished it: it does so after it has
-/// sent the command's result.
+/// The last command's event log. It is whole when the command returns: the daemon finishes it
+/// after it has sent the command's result, and the client waits for that.
 async fn finished_log(buck: &Buck) -> Vec<Value> {
-    for _ in 0..100 {
-        let log = events(buck).await;
-        if log.last().is_some_and(|e| e.get("Result").is_some()) {
-            return log;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("The daemon did not finish the event log");
+    let log = events(buck).await;
+    assert!(
+        log.last().is_some_and(|e| e.get("Result").is_some()),
+        "The event log does not end with the command's result"
+    );
+    log
 }
 
 /// A command that asks the daemon for the event log has one log, where the client's would be,
@@ -187,8 +184,7 @@ async fn test_daemon_writes_a_copy_of_the_event_log(
     let copy = tmp_path.join("copy.json-lines");
     buck.build(&["--event-log", copy.to_str().unwrap(), WRITTEN_BY_DAEMON])
         .await?;
-    // The daemon ends the copy before the log.
-    finished_log(buck).await;
+    // The command returns once the daemon has ended the log, which it does after the copy.
 
     let copy = std::fs::read_to_string(&copy)?;
     let lines: Vec<Value> = copy

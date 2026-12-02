@@ -49,6 +49,7 @@ use crate::restarter::RestartState;
 use crate::signal_handler::with_simple_sigint_handler;
 use crate::subscribers::build_graph_stats::BuildGraphStats;
 use crate::subscribers::build_id_writer::BuildIdWriter;
+use crate::subscribers::daemon_event_log_upload::DaemonEventLogUpload;
 use crate::subscribers::event_log::EventLog;
 use crate::subscribers::health_check_subscriber::HealthCheckSubscriber;
 #[cfg(fbcode_build)]
@@ -121,15 +122,19 @@ fn update_events_ctx<T: StreamingCommand>(
             subscribers.push(Box::new(re_log_subscriber));
         }
 
-        if !event_log_opts.no_event_log && ctx.daemon_event_log.is_none() {
-            subscribers.push(Box::new(EventLog::new(
-                command_event_log::<T>(ctx, paths),
-                event_log_copies(cmd, ctx),
-                ctx.working_dir.clone(),
-                cmd.sanitize_argv(ctx.argv.clone()),
-                ctx.start_time,
-                log_size_counter_bytes.clone(),
-            )));
+        if !event_log_opts.no_event_log {
+            if ctx.daemon_event_log.is_some() {
+                subscribers.push(Box::<DaemonEventLogUpload>::default());
+            } else {
+                subscribers.push(Box::new(EventLog::new(
+                    command_event_log::<T>(ctx, paths),
+                    event_log_copies(cmd, ctx),
+                    ctx.working_dir.clone(),
+                    cmd.sanitize_argv(ctx.argv.clone()),
+                    ctx.start_time,
+                    log_size_counter_bytes.clone(),
+                )));
+            }
         }
     }
     if let Some(build_id_writer) = get_build_id_writer(cmd.event_log_opts(), ctx) {

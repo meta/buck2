@@ -101,18 +101,9 @@ impl<T: Debug + 'static> Drop for AnyArray<T> {
 // This struct has zero length array of `T`, so check it actually declares it has drop.
 const _: () = assert!(mem::needs_drop::<AnyArray<String>>());
 
-/// Marker trait certifying that `T` has a registered typing vtable entry
-/// for `AnyArray<T>`. Implemented per-`T` by
-/// [`register_any_array!`][crate::register_any_array].
-///
-/// Same orphan-rule workaround as `StarlarkAnyRegistered`.
-pub(crate) trait AnyArrayRegistered: Debug + 'static {
-    /// Typing vtable entry for `AnyArray<Self>`.
-    #[allow(dead_code)] // Only read by the `pagable`-gated `HasTyVTable` impl below.
-    const TY_VTABLE_STATIC: pagable::StaticValue<
-        crate::typing::starlark_value::TyStarlarkValueVTable,
-    >;
-}
+/// Marker trait of an element type of an [`AnyArray`], which
+/// [`register_any_array!`][crate::register_any_array] implements.
+pub(crate) trait AnyArrayRegistered: Debug + 'static {}
 
 // Only ever allocated in frozen heaps (see `AValueAnyArray`), whose contents are not frozen
 // again; the impl is what lets a `ValueTyped<'v, AnyArray<T>>` be a field of a frozen type.
@@ -124,31 +115,14 @@ impl<'v, T: Debug + 'static> Freeze<'v> for AnyArray<T> {
     }
 }
 
-#[cfg(feature = "pagable")]
-impl<T> crate::typing::HasTyVTable for AnyArray<T>
-where
-    T: AnyArrayRegistered,
-{
-    const TY_VTABLE_STATIC: pagable::StaticValue<
-        crate::typing::starlark_value::TyStarlarkValueVTable,
-    > = <T as AnyArrayRegistered>::TY_VTABLE_STATIC;
-}
-
 #[starlark_value(type = "AnyArray")]
 impl<'v, T: AnyArrayRegistered> StarlarkValue<'v> for AnyArray<T> {}
 
-/// Register a typing vtable entry for `AnyArray<T>`.
+/// Implements `AnyArrayRegistered` for `T`.
 #[macro_export]
 macro_rules! register_any_array {
     ($t:ty) => {
-        const _: () = {
-            $crate::__declare_ty_vtable_static!($crate::values::types::any_array::AnyArray<$t>);
-            impl $crate::values::types::any_array::AnyArrayRegistered for $t {
-                const TY_VTABLE_STATIC: pagable::StaticValue<
-                    $crate::__derive_refs::TyStarlarkValueVTable,
-                > = VTABLE_STATIC;
-            }
-        };
+        impl $crate::values::types::any_array::AnyArrayRegistered for $t {}
     };
 }
 

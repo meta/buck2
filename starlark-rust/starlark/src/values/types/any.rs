@@ -84,7 +84,6 @@ use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::typing::starlark_value::TyStarlarkValueVTable;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
 use crate::values::Allocator;
@@ -128,32 +127,15 @@ impl<'fv, T: StarlarkAnyRegistered> crate::pagable::StarlarkDeserialize<'fv> for
     }
 }
 
-/// Marker trait certifying that `T` has been registered for the typing
-/// vtable (`HasTyVTable` for `StarlarkAny<T>`).
-///
-/// This indirection exists to work around the orphan rule: downstream
-/// crates can't `impl HasTyVTable for StarlarkAny<LocalT>` directly (both
-/// trait and outer type are foreign), but they can impl this marker on
-/// their local `T`.
+/// Marker trait of a type that can be wrapped in a [`StarlarkAny`], which
+/// [`register_starlark_any!`](macro@crate::register_starlark_any) implements.
 ///
 /// # Safety
 ///
-/// None to uphold. Use the [`register_starlark_any!`](macro@crate::register_starlark_any)
-/// macro instead of implementing this trait manually.
+/// None to uphold.
 pub unsafe trait StarlarkAnyRegistered:
     Debug + Send + Sync + 'static + for<'fv> crate::pagable::StarlarkPagable<'fv>
 {
-    /// Typing vtable entry for `StarlarkAny<Self>`.
-    const TY_VTABLE_STATIC: pagable::StaticValue<TyStarlarkValueVTable>;
-}
-
-#[cfg(feature = "pagable")]
-impl<T> crate::typing::HasTyVTable for StarlarkAny<T>
-where
-    T: StarlarkAnyRegistered,
-{
-    const TY_VTABLE_STATIC: pagable::StaticValue<TyStarlarkValueVTable> =
-        <T as StarlarkAnyRegistered>::TY_VTABLE_STATIC;
 }
 
 #[starlark_value(type = "any")]
@@ -162,19 +144,12 @@ impl<'v, T: StarlarkAnyRegistered> StarlarkValue<'v> for StarlarkAny<T> {}
 /// Register a type for use with [`StarlarkAny`].
 ///
 /// Call once per concrete `T` that is wrapped in `StarlarkAny`. This macro implements
-/// [`StarlarkAnyRegistered`] for `T`, providing the typing vtable entry for `StarlarkAny<T>`.
+/// [`StarlarkAnyRegistered`] for `T`.
 #[macro_export]
 macro_rules! register_starlark_any {
     ($t:ty) => {
-        const _: () = {
-            $crate::__declare_ty_vtable_static!($crate::values::any::StarlarkAny<$t>);
-            // SAFETY: Nothing to uphold.
-            unsafe impl $crate::values::any::StarlarkAnyRegistered for $t {
-                const TY_VTABLE_STATIC: pagable::StaticValue<
-                    $crate::__derive_refs::TyStarlarkValueVTable,
-                > = VTABLE_STATIC;
-            }
-        };
+        // SAFETY: Nothing to uphold.
+        unsafe impl $crate::values::any::StarlarkAnyRegistered for $t {}
     };
 }
 

@@ -26,8 +26,6 @@ use std::marker::PhantomData;
 
 use allocative::Allocative;
 use dupe::Dupe;
-#[cfg(feature = "pagable")]
-use pagable::StaticValue;
 use starlark_map::Hashed;
 use starlark_syntax::codemap::Span;
 
@@ -77,63 +75,119 @@ pub struct TyStarlarkValueVTable {
     /// What the vtable of a representation holds: the typechecker reads the list that the
     /// runtime check reads.
     memberships: &'static [Membership<AnyRepresentation>],
+    /// Never called: a function whose compilation emits the program constructor that
+    /// registers this vtable for paging, see [`registry`]. Being named here is what keeps it
+    /// in a binary that has the vtable.
+    #[cfg(feature = "pagable")]
+    #[allow(dead_code)]
+    registration: extern "C" fn(),
 }
 
-// `StarlarkTypeVTable` contains function pointers which don't implement `Ord`,
-// so we derive identity from `starlark_type_id`.
-impl PartialEq for TyStarlarkValueVTable {
-    fn eq(&self, other: &Self) -> bool {
-        self.starlark_type_id == other.starlark_type_id
-    }
-}
-impl Eq for TyStarlarkValueVTable {}
-impl PartialOrd for TyStarlarkValueVTable {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for TyStarlarkValueVTable {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.starlark_type_id.cmp(&other.starlark_type_id)
-    }
-}
-
-// Declare static TyStarlarkValueVTable for pagable serialization.
-pagable::declare_static_value_type!(TyStarlarkValueVTable, TyStarlarkValueVTableStaticEntry);
-
-/// Trait linking a type to its registered `StaticValue` of
-/// `TyStarlarkValueVTable`, used for pagable round-trip by stable index.
-///
-/// `#[starlark_value]` implements this automatically for:
-/// 1. plain types (e.g. `Foo`)
-/// 2. lifetime-only types (e.g. `Foo<'v>`)
-///
-/// For any other shape — type or const parameters — call
-/// [`register_ty_starlark_value!`][crate::register_ty_starlark_value]
-/// once per concrete instantiation.
-///
-/// When the `pagable` feature is disabled this is just an empty marker trait
-/// with a blanket impl.
-#[cfg(feature = "pagable")]
-#[diagnostic::on_unimplemented(
-    message = "`{Self}` is not registered for TyVTable lookup",
-    label = "missing `starlark::register_ty_starlark_value!({Self})`",
-    note = "call `starlark::register_ty_starlark_value!({Self})` once per concrete instantiation. \
-            `#[starlark_value]` does this automatically for plain and lifetime-only types — \
-            otherwise register manually."
-)]
-pub trait HasTyVTable {
-    /// Handle to the type's `TyStarlarkValueVTable` entry, used for pagable
-    /// round-trip of [`TyStarlarkValue`] by stable index.
-    const TY_VTABLE_STATIC: StaticValue<TyStarlarkValueVTable>;
-}
-
-/// Empty marker trait when the `pagable` feature is disabled
-#[cfg(not(feature = "pagable"))]
+/// A bound that every type meets.
 pub trait HasTyVTable {}
 
-#[cfg(not(feature = "pagable"))]
 impl<T: ?Sized> HasTyVTable for T {}
+
+/// The typing vtables that are in the binary, by index: a [`TyStarlarkValue`] is paged as
+/// the index of its vtable.
+///
+/// A vtable gets here by itself. There is no entry point to register it from, as there is
+/// for the vtable of a value: a vtable is made in a `const fn`, mostly in a constant. So the
+/// vtable holds the address of [`anchor`], which is never called. A vtable that is in the
+/// binary keeps the function in it, and compiling the function emits a program constructor,
+/// one per monomorphization, that pushes the vtable when the image loads.
+#[cfg(feature = "pagable")]
+mod registry {
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+    use std::sync::Mutex;
+
+    use crate::typing::starlark_value::TyStarlarkValueVTable;
+    use crate::typing::starlark_value::TyStarlarkValueVTableGet;
+    use crate::values::StarlarkValue;
+    use crate::values::starlark_type_id::StarlarkTypeId;
+
+    /// What the constructors push. [`REGISTRY`] drains it when it is first built, strictly
+    /// after constructors have run.
+    static ACCUMULATOR: Mutex<Vec<&'static TyStarlarkValueVTable>> = Mutex::new(Vec::new());
+
+    extern "C" fn register<'v, T: StarlarkValue<'v>>() {
+        ACCUMULATOR
+            .lock()
+            .expect("typing vtable accumulator mutex should not be poisoned")
+            .push(&TyStarlarkValueVTableGet::<T>::VTABLE);
+    }
+
+    #[inline(never)]
+    pub(super) extern "C" fn anchor<'v, T: StarlarkValue<'v>>() {
+        pagable::__pagable_emit_generic_typetag_registration!(register::<'v, T>);
+    }
+
+    struct Registry {
+        /// Index → vtable.
+        vtables: Vec<&'static TyStarlarkValueVTable>,
+        /// Type → index.
+        indices: HashMap<StarlarkTypeId, u32>,
+    }
+
+    static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
+        // One vtable per type. A type is pushed more than once: by each of its
+        // representations, whose vtables are equal to the typechecker, and by each crate that
+        // instantiated one.
+        let mut by_type: HashMap<StarlarkTypeId, &'static TyStarlarkValueVTable> = HashMap::new();
+        let pushed = std::mem::take(
+            &mut *ACCUMULATOR
+                .lock()
+                .expect("typing vtable accumulator mutex should not be poisoned"),
+        );
+        for vtable in pushed {
+            by_type.entry(vtable.starlark_type_id).or_insert(vtable);
+        }
+        // Sorted so that an index depends only on the set of types, which makes it stable
+        // across runs of the same binary.
+        let mut vtables: Vec<&'static TyStarlarkValueVTable> = by_type.into_values().collect();
+        vtables.sort_unstable_by_key(|vtable| vtable.starlark_type_id);
+        let indices = vtables
+            .iter()
+            .enumerate()
+            .map(|(index, vtable)| (vtable.starlark_type_id, index as u32))
+            .collect();
+        Registry { vtables, indices }
+    });
+
+    /// The index of the vtable's type.
+    ///
+    /// A vtable that did not register is found out here and not when the registry is built:
+    /// the registry never hears of one. The error names the type.
+    pub(super) fn index_of(vtable: &TyStarlarkValueVTable) -> anyhow::Result<u32> {
+        REGISTRY
+            .indices
+            .get(&vtable.starlark_type_id)
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "The typing vtable of `{}` is not registered for paging; {} are. A vtable \
+                     registers itself through a program constructor when the binary is loaded, \
+                     so this one's did not run",
+                    vtable.type_name,
+                    REGISTRY.vtables.len(),
+                )
+            })
+    }
+
+    pub(super) fn by_index(index: u32) -> anyhow::Result<&'static TyStarlarkValueVTable> {
+        REGISTRY
+            .vtables
+            .get(index as usize)
+            .copied()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "No typing vtable is registered for paging at index {index}; {} are",
+                    REGISTRY.vtables.len(),
+                )
+            })
+    }
+}
 
 #[doc(hidden)]
 pub struct TyStarlarkValueVTableGet<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
@@ -147,22 +201,8 @@ impl<'v, T: StarlarkValue<'v>> TyStarlarkValueVTableGet<'v, T> {
         vtable: StarlarkTypeVTableGet::<T::Type>::VTABLE,
         starlark_type_id: StarlarkTypeId::of::<T>(),
         memberships: Membership::in_vtable(<T::Type as Memberships<'v, T>>::MEMBERSHIPS),
-    };
-}
-
-/// Internal: inside a `const _: () = { ... };` block, emit a `VTABLE` static
-/// containing `TyStarlarkValueVTableGet::<$frozen_ty>::VTABLE` and
-/// a pagable `VTABLE_STATIC` entry pointing at it.
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __declare_ty_vtable_static {
-    ($frozen_ty:ty) => {
-        static VTABLE: $crate::__derive_refs::TyStarlarkValueVTable =
-            $crate::__derive_refs::TyStarlarkValueVTableGet::<$frozen_ty>::VTABLE;
-        $crate::__derive_refs::static_value!(
-            pub VTABLE_STATIC: $crate::__derive_refs::TyStarlarkValueVTable = &VTABLE,
-            $crate::__derive_refs::TyStarlarkValueVTableStaticEntry
-        );
+        #[cfg(feature = "pagable")]
+        registration: registry::anchor::<'v, T>,
     };
 }
 
@@ -181,58 +221,17 @@ macro_rules! __starlark_pagable_only {
     ($($body:tt)*) => {};
 }
 
-/// Register a `TyStarlarkValueVTable` for pagable round-trip of
-/// [`TyStarlarkValue`][crate::typing::starlark_value::TyStarlarkValue].
-///
-/// `#[starlark_value]` invokes this automatically for plain and lifetime-only
-/// types. Otherwise call it manually, once per concrete instantiation. See
-/// [`HasTyVTable`] for the full rule.
-///
-/// When the `pagable` feature is disabled this macro expands to nothing
+/// Expands to nothing: the typing vtable of a type registers itself.
 #[macro_export]
 macro_rules! register_ty_starlark_value {
-    // Register a type `$ty`. `$ty` can be a simple type (e.g. `NoneType`) or
-    // a lifetime-parameterized type written with `'_` (e.g.
-    // `StarlarkPromise<'_>`).
-    ($ty:ty) => {
-        $crate::__starlark_pagable_only! {
-            const _: () = {
-                $crate::__declare_ty_vtable_static!($ty);
-                impl $crate::__derive_refs::HasTyVTable for $ty {
-                    const TY_VTABLE_STATIC: $crate::__derive_refs::StaticValue<
-                        $crate::__derive_refs::TyStarlarkValueVTable,
-                    > = VTABLE_STATIC;
-                }
-            };
-        }
-    };
-    // V-parameterized unfrozen variant. `$elided_ty` supplies the VTABLE
-    // content, which is `'static` and doesn't depend on the original
-    // lifetime; `$impl_ty` is the `impl Self` type with explicit `$lt`
-    // lifetimes, needed when multi-lifetime unfrozen types (e.g.
-    // `StructGen<'v, Value<'v>>`) must tie both args to `'v`.
-    (generic = < $($lt:lifetime),* >, elided_ty = $elided_ty:ty, impl_ty = $impl_ty:ty) => {
-        $crate::__starlark_pagable_only! {
-            const _: () = {
-                $crate::__declare_ty_vtable_static!($elided_ty);
-                impl< $($lt),* > $crate::__derive_refs::HasTyVTable for $impl_ty {
-                    const TY_VTABLE_STATIC: $crate::__derive_refs::StaticValue<
-                        $crate::__derive_refs::TyStarlarkValueVTable,
-                    > = VTABLE_STATIC;
-                }
-            };
-        }
-    };
+    ($ty:ty) => {};
+    (generic = < $($lt:lifetime),* >, elided_ty = $elided_ty:ty, impl_ty = $impl_ty:ty) => {};
 }
 
 /// Type implementation where typing is handled by the `StarlarkValue` trait implementation.
 #[derive(Allocative, Clone, Copy, Dupe)]
 pub struct TyStarlarkValue {
     #[allocative(skip)]
-    #[cfg(feature = "pagable")]
-    vtable: StaticValue<TyStarlarkValueVTable>,
-    #[allocative(skip)]
-    #[cfg(not(feature = "pagable"))]
     vtable: &'static TyStarlarkValueVTable,
 }
 
@@ -292,7 +291,7 @@ impl pagable::PagableSerialize for TyStarlarkValue {
     ) -> pagable::Result<()> {
         #[cfg(feature = "pagable")]
         {
-            self.vtable.pagable_serialize(serializer)
+            registry::index_of(self.vtable)?.pagable_serialize(serializer)
         }
         #[cfg(not(feature = "pagable"))]
         {
@@ -308,10 +307,9 @@ impl<'de> pagable::PagableDeserialize<'de> for TyStarlarkValue {
     ) -> pagable::Result<Self> {
         #[cfg(feature = "pagable")]
         {
+            let index = u32::pagable_deserialize(deserializer)?;
             Ok(TyStarlarkValue {
-                vtable: pagable::StaticValue::<TyStarlarkValueVTable>::pagable_deserialize(
-                    deserializer,
-                )?,
+                vtable: registry::by_index(index)?,
             })
         }
         #[cfg(not(feature = "pagable"))]
@@ -324,14 +322,8 @@ impl<'de> pagable::PagableDeserialize<'de> for TyStarlarkValue {
 
 impl TyStarlarkValue {
     /// Create a type instance from a representation of the type.
-    /// When `pagable` is enabled, requires `T` to have been
-    /// registered via [`register_ty_starlark_value!`]; otherwise the bound is
-    /// trivially satisfied by the blanket impl on [`HasTyVTable`].
-    pub const fn new<'v, T: StarlarkValue<'v> + HasTyVTable>() -> TyStarlarkValue {
+    pub const fn new<'v, T: StarlarkValue<'v>>() -> TyStarlarkValue {
         TyStarlarkValue {
-            #[cfg(feature = "pagable")]
-            vtable: <T as HasTyVTable>::TY_VTABLE_STATIC,
-            #[cfg(not(feature = "pagable"))]
             vtable: &TyStarlarkValueVTableGet::<T>::VTABLE,
         }
     }
@@ -680,5 +672,49 @@ mod tests {
         assert_eq!(restored_none, none_ty);
         assert_eq!(restored_tuple, tuple_ty);
         assert_ne!(restored_none, restored_tuple);
+    }
+
+    /// A type whose `TyStarlarkValue` is made in a constant and nowhere else. Its block
+    /// writes `get_type_starlark_repr`, so `#[starlark_value]` does not write the one call of
+    /// `TyStarlarkValue::new` that runs for an ordinary type.
+    mod made_in_a_constant {
+        use allocative::Allocative;
+        use starlark_derive::NoSerialize;
+        use starlark_derive::ProvidesStaticType;
+        use starlark_derive::StarlarkPagable;
+        use starlark_derive::starlark_value;
+
+        use crate as starlark;
+        use crate::typing::Ty;
+        use crate::typing::starlark_value::TyStarlarkValue;
+        use crate::values::StarlarkValue;
+
+        #[derive(
+            Debug,
+            derive_more::Display,
+            Allocative,
+            ProvidesStaticType,
+            NoSerialize,
+            StarlarkPagable
+        )]
+        #[display("MadeInAConstant")]
+        struct MadeInAConstant;
+
+        #[starlark_value(type = "MadeInAConstant")]
+        impl<'v> StarlarkValue<'v> for MadeInAConstant {
+            fn get_type_starlark_repr() -> Ty {
+                Ty::any()
+            }
+        }
+
+        static MADE_IN_A_CONSTANT: TyStarlarkValue = TyStarlarkValue::new::<MadeInAConstant>();
+
+        /// The vtable is in the binary as the data of the static, and no code that runs
+        /// makes it. It is registered all the same: this is the case that a registration
+        /// from where the vtable is made, in the `const fn`, would miss.
+        #[test]
+        fn test_round_trip_type_made_only_in_a_constant() {
+            assert_eq!(super::round_trip(MADE_IN_A_CONSTANT), MADE_IN_A_CONSTANT);
+        }
     }
 }

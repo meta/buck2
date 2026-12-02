@@ -50,7 +50,6 @@ use crate::pagable::starlark_serialization_state_retained_bytes;
 use crate::pagable::starlark_serialize_context::StarlarkSerState;
 use crate::singleton_heap_name;
 use crate::starlark_simple_value;
-use crate::typing::HasTyVTable;
 use crate::values::AllocFrozenValue;
 use crate::values::Deferred;
 use crate::values::FrozenHeap;
@@ -559,7 +558,8 @@ fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
 }
 
 /// A value type whose block is generic over a Rust type. No line registers the frozen vtable of
-/// an instantiation: it is registered because the instantiation is allocated.
+/// an instantiation: it is registered because the instantiation is allocated. The block names
+/// no instantiation and nothing is written per instantiation.
 #[derive(
     Debug,
     Display,
@@ -577,11 +577,9 @@ impl GenericPayload for u32 {}
 
 #[starlark_value(type = "GenericData")]
 impl<'v, T: GenericPayload> StarlarkValue<'v> for GenericData<T> where
-    Self: HasTyVTable + crate::any::ProvidesStaticType<'v>
+    Self: crate::any::ProvidesStaticType<'v>
 {
 }
-
-crate::register_ty_starlark_value!(GenericData<u32>);
 
 #[test]
 fn test_generic_value_round_trip() -> crate::Result<()> {
@@ -592,6 +590,25 @@ fn test_generic_value_round_trip() -> crate::Result<()> {
     let restored = round_trip_owned(heap_ref, root)?;
     let data: &GenericData<u32> = restored.as_ref().value().downcast_ref().unwrap();
     assert_eq!(data.0, 17);
+
+    Ok(())
+}
+
+/// Nor does a line register the typing vtable of an instantiation: it is registered because
+/// it is in the binary.
+#[test]
+fn test_generic_value_type_round_trip() -> crate::Result<()> {
+    use crate::typing::starlark_value::TyStarlarkValue;
+
+    let ty = TyStarlarkValue::new::<GenericData<u32>>();
+    let mut ser = pagable::testing::TestingSerializer::new();
+    ty.pagable_serialize(&mut ser)
+        .map_err(crate::Error::new_other)?;
+    let bytes = ser.finish();
+    let mut de = pagable::testing::TestingDeserializer::new(&bytes);
+    let restored =
+        TyStarlarkValue::pagable_deserialize(&mut de).map_err(crate::Error::new_other)?;
+    assert_eq!(ty, restored);
 
     Ok(())
 }

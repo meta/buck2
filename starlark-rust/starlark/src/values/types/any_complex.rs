@@ -23,13 +23,11 @@ use std::fmt::Debug;
 use std::fmt::Display;
 
 use allocative::Allocative;
-use pagable::StaticValue;
 use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::typing::starlark_value::TyStarlarkValueVTable;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
 use crate::values::Allocator;
@@ -104,34 +102,14 @@ impl<T> Display for StarlarkAnyComplex<T> {
     }
 }
 
-/// Marker trait certifying that `T` has a registered typing vtable entry
-/// for `StarlarkAnyComplex<T>`. Implemented per-`T` by
-/// [`register_starlark_any_complex!`][crate::register_starlark_any_complex].
+/// Marker trait of a payload of a [`StarlarkAnyComplex`], which
+/// [`register_starlark_any_complex!`][crate::register_starlark_any_complex] implements.
 ///
-/// This indirection exists to work around the orphan rule: downstream
-/// crates can't `impl HasTyVTable for StarlarkAnyComplex<LocalT>` directly
-/// (both trait and outer type are foreign), but they can impl this marker on
-/// their local `T`. A blanket impl in this crate then provides `HasTyVTable`
-/// for the corresponding `StarlarkAnyComplex<T>`.
-///
-/// A `T` that lives on the frozen heap (`register_starlark_any_complex!(frozen ..)`) must also
-/// be [`StarlarkPagable`](crate::pagable::StarlarkPagable) at its brand, which the registration
-/// checks. Types that never actually round-trip can derive
-/// [`StarlarkPagablePanic`](starlark_derive::StarlarkPagablePanic) to satisfy the bound with
-/// panicking stubs.
-pub trait StarlarkAnyComplexHasTyVTable {
-    /// Typing vtable entry for `StarlarkAnyComplex<Self>`.
-    const TY_VTABLE_STATIC: StaticValue<TyStarlarkValueVTable>;
-}
-
-#[cfg(feature = "pagable")]
-impl<T> crate::typing::HasTyVTable for StarlarkAnyComplex<T>
-where
-    T: StarlarkAnyComplexHasTyVTable,
-{
-    const TY_VTABLE_STATIC: StaticValue<TyStarlarkValueVTable> =
-        <T as StarlarkAnyComplexHasTyVTable>::TY_VTABLE_STATIC;
-}
+/// A `T` that lives on the frozen heap must also be
+/// [`StarlarkPagable`](crate::pagable::StarlarkPagable) at its brand. Types that never actually
+/// round-trip can derive [`StarlarkPagablePanic`](starlark_derive::StarlarkPagablePanic) to
+/// satisfy the bound with panicking stubs.
+pub trait StarlarkAnyComplexHasTyVTable {}
 
 #[starlark_value(type = "any_complex")]
 impl<'v, T> StarlarkValue<'v> for StarlarkAnyComplex<T>
@@ -164,7 +142,7 @@ impl<'fv, T: crate::pagable::StarlarkDeserialize<'fv>> crate::pagable::StarlarkD
     }
 }
 
-/// Register the typing vtable of `StarlarkAnyComplex<T>`.
+/// Implements [`StarlarkAnyComplexHasTyVTable`] for the payload types it names.
 ///
 /// Three forms, which do the same for each type they name:
 /// - `register_starlark_any_complex!(T)`
@@ -188,16 +166,7 @@ macro_rules! register_starlark_any_complex {
         $crate::register_starlark_any_complex!($t);
     };
     ($t:ty) => {
-        const _: () = {
-            $crate::__declare_ty_vtable_static!(
-                $crate::values::any_complex::StarlarkAnyComplex<$t>
-            );
-            impl $crate::values::any_complex::StarlarkAnyComplexHasTyVTable for $t {
-                const TY_VTABLE_STATIC: pagable::StaticValue<
-                    $crate::__derive_refs::TyStarlarkValueVTable,
-                > = VTABLE_STATIC;
-            }
-        };
+        impl $crate::values::any_complex::StarlarkAnyComplexHasTyVTable for $t {}
     };
 }
 

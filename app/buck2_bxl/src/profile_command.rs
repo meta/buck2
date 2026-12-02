@@ -119,6 +119,7 @@ impl ServerCommandTemplate for BxlProfileServerCommand {
             bxl_label.clone(),
             bxl_args,
             /* force print stacktrace */ false,
+            /* fail_fast */ false,
             global_cfg_options,
         );
 

@@ -19,6 +19,7 @@ rust_library(
     unittests_miri = True,
     deps = [
         "//buck2/allocative/allocative:allocative",
+        "//buck2/gazebo/dupe:dupe",
         "//buck2/gazebo/embed_derive:embed_derive",
         "//buck2/shed/mini_map:mini_map",
         "//buck2/shed/mini_vec:mini_vec",

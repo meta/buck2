@@ -28,7 +28,8 @@
 //!   exact-size iterators emplace `[T]`; `String` and `&str` emplace `str`; a mutable
 //!   `mini_map` map emplaces a fixed one; the macro generates a `FooBuilder` for every `Foo`.
 //! - **Handles** own the allocation: [`alloc_box`], [`alloc_arc`] and [`alloc_rc`] produce the
-//!   std types directly, with no custom pointer type and no copy.
+//!   std types directly, with no custom pointer type and no copy; [`ThinArc`] is a one-word
+//!   shared handle for when the two words of an `Arc` to an unsized value matter.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -100,6 +101,7 @@ mod alloc;
 mod dyn_slice;
 mod map;
 mod slice;
+mod thin_arc;
 mod traits;
 
 #[doc(hidden)]
@@ -116,6 +118,9 @@ pub use crate::map::InsertionMap;
 pub use crate::map::SortedMap;
 pub use crate::map::UniqueHashed;
 pub use crate::slice::FromIter;
+pub use crate::thin_arc::ErasedThinArc;
+pub use crate::thin_arc::ThinArc;
+pub use crate::thin_arc::alloc_thin_arc;
 pub use crate::traits::AlignOf;
 pub use crate::traits::Embed;
 pub use crate::traits::Emplace;

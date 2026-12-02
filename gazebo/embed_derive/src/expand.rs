@@ -364,8 +364,8 @@ impl Model {
         let doc = format!(
             "Builder for [`{ident}`]: the same fields, each holding anything that can be emplaced \
              as it: a sized field's value, and for a dynamic field any `embed::Emplace` builder \
-             for its type (`Vec<T>` for a `[T]`, say). Convert with `Box::from` or `Arc::from`, \
-             or pass to any `embed` allocation function."
+             for its type (`Vec<T>` for a `[T]`, say). Convert with `Box::from`, `Arc::from` or \
+             `ThinArc::from`, or pass to any `embed` allocation function."
         );
         quote! {
             #[doc = #doc]
@@ -631,6 +631,13 @@ impl Model {
             impl #impl_generics ::core::convert::From<#builder #builder_ty_generics> for ::std::sync::Arc<#ident #ty_generics> #where_clause {
                 fn from(builder: #builder #builder_ty_generics) -> Self {
                     ::embed::alloc_arc(builder)
+                }
+            }
+
+            #[automatically_derived]
+            impl #impl_generics ::core::convert::From<#builder #builder_ty_generics> for ::embed::ThinArc<#ident #ty_generics> #where_clause {
+                fn from(builder: #builder #builder_ty_generics) -> Self {
+                    ::embed::alloc_thin_arc(builder)
                 }
             }
         }

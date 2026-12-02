@@ -5022,6 +5022,7 @@ name = "embed"
 version = "0.1.0"
 dependencies = [
  "allocative",
+ "dupe",
  "embed_derive",
  "mini_map",
  "mini_vec",

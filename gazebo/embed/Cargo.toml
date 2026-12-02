@@ -11,6 +11,7 @@ license.workspace = true
 
 [dependencies]
 allocative.workspace = true
+dupe.workspace = true
 embed_derive.workspace = true
 mini_map.workspace = true
 mini_vec.workspace = true

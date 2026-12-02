@@ -123,7 +123,7 @@ pub fn alloc_rc<T: ?Sized + Embed>(builder: impl Emplace<T>) -> Rc<T> {
     unsafe { Rc::from_raw(T::ptr_from_raw(raw, size)) }
 }
 
-fn checked_size<T: ?Sized + Embed>(builder: &impl Emplace<T>) -> usize {
+pub(crate) fn checked_size<T: ?Sized + Embed>(builder: &impl Emplace<T>) -> usize {
     let size = builder.size();
     assert!(
         size % T::ALIGN == 0,

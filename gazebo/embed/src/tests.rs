@@ -22,10 +22,12 @@ use mini_map::MiniMutInsertionMap;
 use crate::DynSlice;
 use crate::Embed;
 use crate::Emplace;
+use crate::ErasedThinArc;
 use crate::FromIter;
 use crate::InsertionMap;
 use crate::SelfDescribing;
 use crate::SortedMap;
+use crate::ThinArc;
 use crate::alloc_arc;
 use crate::alloc_box;
 use crate::alloc_rc;
@@ -699,7 +701,7 @@ fn generic_over_unsized() {
         tags: [Tag],
         values: DynSlice<T>,
     }
-    let t: Box<Tagged<str, u8>> = TaggedBuilder {
+    let t: ThinArc<Tagged<str, u8>> = TaggedBuilder {
         tags: vec![1u8, 2],
         values: vec!["a", "bc"],
     }
@@ -807,6 +809,85 @@ fn crate_doc_example() {
     assert_eq!(dir.sizes(), &[1, 2, 3]);
     assert_eq!(dir.entries()[1].name(), "bin");
     assert_eq!(dir.entries().len(), 2);
+}
+
+#[test]
+fn thin_arc() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let a: ThinArc<Bar> = BarBuilder { x: 3, name: "thin" }.into();
+    assert_eq!(mem::size_of::<ThinArc<Bar>>(), mem::size_of::<usize>());
+    assert_eq!(a.x, 3);
+    assert_eq!(a.name(), "thin");
+    let b = a.clone();
+    assert!(ThinArc::ptr_eq(&a, &b));
+    assert_eq!(ThinArc::strong_count(&a), 2);
+    assert_eq!(a, b);
+    assert_eq!(format!("{a:?}"), "Bar { x: 3, name: \"thin\" }");
+    drop(a);
+    assert_eq!(ThinArc::strong_count(&b), 1);
+    assert_eq!(b.name(), "thin");
+
+    let s: ThinArc<str> = ThinArc::new("a string");
+    assert_eq!(&*s, "a string");
+    let empty: ThinArc<[u64]> = ThinArc::new(Vec::new());
+    assert!(empty.is_empty());
+
+    let c = ThinArc::<[Counted]>::new(vec![Counted(counter.clone()), Counted(counter.clone())]);
+    let c2 = c.clone();
+    drop(c);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(c2);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn thin_arc_borrowed_drop() {
+    struct Borrowed<'a>(&'a AtomicUsize);
+
+    impl Drop for Borrowed<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn borrowed(counter: &AtomicUsize) -> ThinArc<[Borrowed<'_>]> {
+        ThinArc::new(vec![Borrowed(counter)])
+    }
+
+    let counter = AtomicUsize::new(0);
+    let arc = borrowed(&counter);
+    let arc2 = arc.clone();
+    drop(arc);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(arc2);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn erased_thin_arc() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    #[embed]
+    struct Named {
+        tag: Counted,
+        name: str,
+    }
+    let a: ThinArc<Named> = NamedBuilder {
+        tag: Counted(counter.clone()),
+        name: "hello world",
+    }
+    .into();
+    let offset = ThinArc::offset_of(&a, a.name().as_ptr()).unwrap();
+    assert!(ThinArc::offset_of(&a, std::ptr::without_provenance(1)).is_none());
+    let erased = ThinArc::erase(a);
+    assert_eq!(unsafe { erased.bytes(offset, 5) }, b"hello");
+    let erased2 = erased.clone();
+    assert!(ErasedThinArc::ptr_eq(&erased, &erased2));
+    assert_eq!(ErasedThinArc::strong_count(&erased), 2);
+    drop(erased);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    assert_eq!(unsafe { erased2.bytes(offset + 6, 5) }, b"world");
+    drop(erased2);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
 }
 
 #[test]

@@ -15,48 +15,22 @@
  * limitations under the License.
  */
 
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
-
 use allocative::Allocative;
 use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 
 use crate::codemap::Span;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
+use crate::typing::TyStruct;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
-use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::oracle::ctx::TypingOracleCtx;
+use crate::typing::structs::TyStructKind;
 use crate::util::arc_str::ArcStr;
-use crate::values::Value;
-use crate::values::starlark_type_id::StarlarkTypeId;
-use crate::values::types::namespace::value::Namespace;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
-
-#[derive(Allocative, Eq, PartialEq, Hash, Debug, Clone, Copy, Dupe, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-struct NamespaceMatcher;
-
-impl TypeMatcher for NamespaceMatcher {
-    fn matches(&self, value: Value) -> bool {
-        value.starlark_type_id() == StarlarkTypeId::of::<Namespace<'static>>()
-    }
-
-    fn is_stable(&self) -> bool {
-        true
-    }
-}
 
 #[derive(
     Allocative, Clone, Copy, Dupe, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Pagable
@@ -74,7 +48,8 @@ impl TyCustomFunctionImpl for TyNamespaceFunction {
         // TODO(nga): this should be obtained from function signature from function definition.
         TyCallable::new(
             ParamSpec::kwargs(Ty::any()),
-            Ty::custom(TyNamespace {
+            Ty::ty_struct(TyStruct {
+                kind: TyStructKind::Namespace,
                 fields: Default::default(),
                 extra: true,
             }),
@@ -96,58 +71,10 @@ impl TyCustomFunctionImpl for TyNamespaceFunction {
             fields.push((ArcStr::from(*name), ty.clone()));
         }
         let extra = args.kwargs.is_some();
-        Ok(Ty::custom(TyNamespace {
+        Ok(Ty::ty_struct(TyStruct {
+            kind: TyStructKind::Namespace,
             fields: MiniFixedSortedMap::from_iter(fields),
             extra,
         }))
-    }
-}
-
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Allocative, Pagable
-)]
-#[pagable_typetag(TyCustomDyn)]
-pub(super) struct TyNamespace {
-    pub(super) fields: MiniFixedSortedMap<ArcStr, Ty>,
-    /// [`true`] if there might be additional fields not captured above,
-    /// [`false`] if this struct has no extra members.
-    pub(super) extra: bool,
-}
-
-impl TyCustomImpl for TyNamespace {
-    fn as_name(&self) -> Option<&str> {
-        Some("namespace")
-    }
-
-    fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
-        match self.fields.get(attr) {
-            Some(ty) => Ok(ty.dupe()),
-            None => {
-                if self.extra {
-                    Ok(Ty::any())
-                } else {
-                    Err(TypingNoContextError)
-                }
-            }
-        }
-    }
-
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        factory.alloc(NamespaceMatcher)
-    }
-}
-
-impl Display for TyNamespace {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let TyNamespace { fields, extra } = self;
-        display_container::fmt_container(
-            f,
-            "namespace(",
-            ")",
-            display_container::iter_display_chain(
-                fields.iter().map(|(k, v)| format!("{k} = {v}")),
-                extra.then_some(".."),
-            ),
-        )
     }
 }

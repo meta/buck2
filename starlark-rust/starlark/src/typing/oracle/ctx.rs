@@ -42,7 +42,6 @@ use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::starlark_value::TyStarlarkValue;
-use crate::typing::structs::TyStruct;
 use crate::typing::tuple::TyTuple;
 use crate::values::dict::value::MutableDict;
 use crate::values::list::value::List;
@@ -706,7 +705,7 @@ impl<'a> TypingOracleCtx<'a> {
                 bin_op => TyStarlarkValue::new::<MutableDict>().bin_op(bin_op, rhs.node, self),
             },
             TyBasic::Custom(lhs) => Ok(lhs.0.bin_op_dyn(bin_op, rhs.node, self)?),
-            lhs @ TyBasic::Struct(_) => TyStruct::bin_op(lhs, bin_op, rhs.node, self),
+            lhs @ TyBasic::Struct(x) => x.bin_op(lhs, bin_op, rhs.node, self),
             TyBasic::Set(elem) => match bin_op {
                 TypingBinOp::In => {
                     if self.intersects(&Self::widen_numeric(&Ty::basic(rhs.node.dupe())), elem)? {

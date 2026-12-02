@@ -291,11 +291,6 @@ impl TyCustom {
         self.0.as_name_dyn()
     }
 
-    /// The name of the Rust type of the implementation, which custom types are ordered by.
-    pub(crate) fn rust_type_name(&self) -> &'static str {
-        self.0.cmp_token().1
-    }
-
     pub(crate) fn union2(x: TyCustom, y: TyCustom) -> Result<TyCustom, (TyCustom, TyCustom)> {
         x.0.union2_dyn(y.0)
             .map(TyCustom)

@@ -34,6 +34,8 @@ use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::util::arc_str::ArcStr;
 use crate::values::Value;
+use crate::values::namespace::Namespace;
+use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::structs::Struct;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 use crate::values::typing::type_compiled::matcher::TypeMatcher;
@@ -53,11 +55,35 @@ impl TypeMatcher for StructMatcher {
     }
 }
 
-/// Struct type.
+#[derive(Allocative, Eq, PartialEq, Hash, Debug, Clone, Copy, Dupe, Pagable)]
+#[pagable_typetag(TypeMatcherDyn)]
+struct NamespaceMatcher;
+
+impl TypeMatcher for NamespaceMatcher {
+    fn matches(&self, value: Value) -> bool {
+        value.starlark_type_id() == StarlarkTypeId::of::<Namespace<'static>>()
+    }
+
+    fn is_stable(&self) -> bool {
+        true
+    }
+}
+
+/// The Starlark type whose values the values of a [`TyStruct`] are.
+#[derive(
+    Debug, Clone, Copy, Dupe, PartialEq, Eq, Hash, PartialOrd, Ord, Allocative, Pagable
+)]
+pub(crate) enum TyStructKind {
+    Struct,
+    Namespace,
+}
+
+/// The type of a struct or of a namespace, by the fields it has.
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Allocative, Pagable
 )]
 pub struct TyStruct {
+    pub(crate) kind: TyStructKind,
     /// The fields that are definitely present in the struct, with their types.
     pub(crate) fields: MiniFixedSortedMap<ArcStr, Ty>,
     /// [`true`] if there might be additional fields not captured above,
@@ -69,6 +95,7 @@ impl TyStruct {
     /// Any struct.
     pub fn any() -> TyStruct {
         TyStruct {
+            kind: TyStructKind::Struct,
             fields: MiniFixedSortedMap::new(),
             extra: true,
         }
@@ -77,18 +104,23 @@ impl TyStruct {
 
 impl TyStruct {
     pub(crate) fn as_name(&self) -> &'static str {
-        "struct"
+        match self.kind {
+            TyStructKind::Struct => "struct",
+            TyStructKind::Namespace => "namespace",
+        }
     }
 
     /// The type of `this op rhs`, where `this` is this type.
     pub(crate) fn bin_op(
+        &self,
         this: &TyBasic,
         bin_op: TypingBinOp,
         rhs: &TyBasic,
         ctx: &TypingOracleCtx,
     ) -> Result<Ty, TypingNoContextOrInternalError> {
-        match bin_op {
-            TypingBinOp::Less => {
+        match (self.kind, bin_op) {
+            // A struct is ordered, a namespace is not.
+            (TyStructKind::Struct, TypingBinOp::Less) => {
                 if ctx.intersects_basic(this, rhs)? {
                     Ok(Ty::bool())
                 } else {
@@ -110,23 +142,29 @@ impl TyStruct {
     /// Whether a value of this type may be of `other`, as far as this type knows. Not asked
     /// of a type and itself.
     pub(crate) fn intersects_one_side(&self, other: &TyBasic) -> bool {
-        // Not by the fields: any two struct types are taken to share a value.
-        matches!(other, TyBasic::Struct(_))
+        // Not by the fields: any two types of structs are taken to share a value, and any
+        // two of namespaces.
+        matches!(other, TyBasic::Struct(other) if other.kind == self.kind)
     }
 
-    /// The union of the two as one type, if they have the same fields: each field is then of
-    /// either's type.
+    /// The union of the two as one type, if they are types of structs with the same fields:
+    /// each field is then of either's type.
     pub(crate) fn union2(a: Arc<Self>, b: Arc<Self>) -> Result<Arc<Self>, (Arc<Self>, Arc<Self>)> {
         if a == b {
             // Fast path.
             Ok(a)
-        } else if a.extra == b.extra && itertools::equal(a.fields.keys(), b.fields.keys()) {
+        } else if a.kind == TyStructKind::Struct
+            && b.kind == TyStructKind::Struct
+            && a.extra == b.extra
+            && itertools::equal(a.fields.keys(), b.fields.keys())
+        {
             let mut fields = Vec::new();
             for ((a_k, a_v), (b_k, b_v)) in a.fields.iter().zip(&b.fields) {
                 assert_eq!(a_k, b_k);
                 fields.push((a_k.dupe(), Ty::union2(a_v.clone(), b_v.clone())));
             }
             Ok(Arc::new(TyStruct {
+                kind: TyStructKind::Struct,
                 fields: MiniFixedSortedMap::from_iter(fields),
                 extra: a.extra,
             }))
@@ -136,16 +174,26 @@ impl TyStruct {
     }
 
     pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        factory.alloc(StructMatcher)
+        match self.kind {
+            TyStructKind::Struct => factory.alloc(StructMatcher),
+            TyStructKind::Namespace => factory.alloc(NamespaceMatcher),
+        }
     }
 }
 
 impl Display for TyStruct {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let TyStruct { fields, extra } = self;
+        let TyStruct {
+            kind,
+            fields,
+            extra,
+        } = self;
         display_container::fmt_container(
             f,
-            "struct(",
+            match kind {
+                TyStructKind::Struct => "struct(",
+                TyStructKind::Namespace => "namespace(",
+            },
             ")",
             display_container::iter_display_chain(
                 fields.iter().map(|(k, v)| format!("{k} = {v}")),

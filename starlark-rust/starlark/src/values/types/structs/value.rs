@@ -40,6 +40,7 @@ use crate::eval::Arguments;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
 use crate::typing::TyStruct;
+use crate::typing::structs::TyStructKind;
 use crate::util::arc_str::ArcStr;
 use crate::values::Heap;
 use crate::values::StarlarkPagable;
@@ -96,6 +97,7 @@ impl<'v> Struct<'v> {
 
     fn self_ty(&self) -> Ty {
         Ty::ty_struct(TyStruct {
+            kind: TyStructKind::Struct,
             fields: self
                 .fields
                 .iter()

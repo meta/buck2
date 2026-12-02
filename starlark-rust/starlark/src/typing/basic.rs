@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 
-use std::any;
 use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Display;
@@ -35,6 +34,7 @@ use crate::typing::predicate::TyPredicate;
 use crate::typing::recursive::TyRecursive;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::structs::TyStruct;
+use crate::typing::structs::TyStructKind;
 use crate::typing::tuple::TyTuple;
 use crate::typing::ty::TypeRenderConfig;
 use crate::typing::user::TyUser;
@@ -69,7 +69,7 @@ pub enum TyBasic {
     Predicate(TyPredicate),
     /// A recursive type.
     Recursive(TyRecursive),
-    /// The type of a struct.
+    /// The type of a struct or of a namespace.
     Struct(Arc<TyStruct>),
     /// A set.
     Set(ArcTy),
@@ -84,7 +84,7 @@ impl PartialOrd for TyBasic {
 /// The order of the alternatives of a union, which is the order they are printed in.
 impl Ord for TyBasic {
     fn cmp(&self, other: &Self) -> Ordering {
-        /// What a type is ordered by.
+        /// What a type is ordered by. The variants are in the order of the alternatives.
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Key<'a> {
             Any,
@@ -95,21 +95,13 @@ impl Ord for TyBasic {
             List(&'a ArcTy),
             Tuple(&'a TyTuple),
             Dict(&'a ArcTy, &'a ArcTy),
-            /// A custom type, and a type that has the place of one, by the name of a Rust type
-            /// first: a user-defined type has the place of a custom type whose Rust type is
-            /// `TyUser`, and a predicate type, a recursive type and the type of a struct that
-            /// of one whose Rust type is theirs.
-            Custom(&'static str, CustomKey<'a>),
-            Set(&'a ArcTy),
-        }
-
-        #[derive(PartialEq, Eq, PartialOrd, Ord)]
-        enum CustomKey<'a> {
             Custom(&'a TyCustom),
-            User(&'a TyUser),
             Predicate(&'a TyPredicate),
             Recursive(&'a TyRecursive),
             Struct(&'a TyStruct),
+            User(&'a TyUser),
+            Namespace(&'a TyStruct),
+            Set(&'a ArcTy),
         }
 
         fn key(ty: &TyBasic) -> Key<'_> {
@@ -117,7 +109,7 @@ impl Ord for TyBasic {
                 TyBasic::Any => Key::Any,
                 TyBasic::Nominal(x) => match x.as_user() {
                     None => Key::StarlarkValue(x.base()),
-                    Some(user) => Key::Custom(any::type_name::<TyUser>(), CustomKey::User(user)),
+                    Some(user) => Key::User(user),
                 },
                 TyBasic::Iter(x) => Key::Iter(x),
                 TyBasic::Callable(x) => Key::Callable(x),
@@ -125,16 +117,13 @@ impl Ord for TyBasic {
                 TyBasic::List(x) => Key::List(x),
                 TyBasic::Tuple(x) => Key::Tuple(x),
                 TyBasic::Dict(k, v) => Key::Dict(k, v),
-                TyBasic::Custom(x) => Key::Custom(x.rust_type_name(), CustomKey::Custom(x)),
-                TyBasic::Predicate(x) => {
-                    Key::Custom(any::type_name::<TyPredicate>(), CustomKey::Predicate(x))
-                }
-                TyBasic::Recursive(x) => {
-                    Key::Custom(any::type_name::<TyRecursive>(), CustomKey::Recursive(x))
-                }
-                TyBasic::Struct(x) => {
-                    Key::Custom(any::type_name::<TyStruct>(), CustomKey::Struct(x))
-                }
+                TyBasic::Custom(x) => Key::Custom(x),
+                TyBasic::Predicate(x) => Key::Predicate(x),
+                TyBasic::Recursive(x) => Key::Recursive(x),
+                TyBasic::Struct(x) => match x.kind {
+                    TyStructKind::Struct => Key::Struct(x),
+                    TyStructKind::Namespace => Key::Namespace(x),
+                },
                 TyBasic::Set(x) => Key::Set(x),
             }
         }

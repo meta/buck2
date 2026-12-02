@@ -115,6 +115,8 @@ class NumberingPlaceholderRemover : BytecodeTransformer {
  */
 class ThrowsAnnotationStripper : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // An annotation's descriptor is in the constant pool of every class that it annotates.
+    if (THROWS_DESCRIPTORS.none { contains(bytes, it) }) return null
     val reader = ClassReader(bytes)
     val writer = ClassWriter(0) // Don't compute frames/maxs, just copy
 
@@ -197,6 +199,11 @@ class ThrowsAnnotationStripper : BytecodeTransformer {
 
     reader.accept(visitor, 0)
     return if (found) writer.toByteArray() else null
+  }
+
+  private companion object {
+    val THROWS_DESCRIPTORS =
+        listOf("Lkotlin/jvm/Throws;", "Lkotlin/Throws;").map { it.toByteArray(Charsets.UTF_8) }
   }
 }
 
@@ -402,6 +409,8 @@ class PrivateMetadataStripper : BytecodeTransformer {
  */
 class SuspendInlineDispatchStubber : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // The name of every `$$forInline` twin is in the constant pool of its class.
+    if (!contains(bytes, FOR_INLINE_SUFFIX_BYTES)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // The inliner copies local and anonymous classes (which have an EnclosingMethod attribute) to
@@ -445,6 +454,7 @@ class SuspendInlineDispatchStubber : BytecodeTransformer {
 
   private companion object {
     const val FOR_INLINE_SUFFIX = "\$\$forInline"
+    val FOR_INLINE_SUFFIX_BYTES = FOR_INLINE_SUFFIX.toByteArray(Charsets.UTF_8)
   }
 }
 
@@ -523,6 +533,8 @@ class NumberingDonorStubber : BytecodeTransformer {
  */
 class StubLineNumberStripper : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // The attribute's name is in the constant pool of every class with a line number.
+    if (!contains(bytes, LINE_NUMBER_TABLE)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // Only local and anonymous classes have an EnclosingMethod attribute.
@@ -609,6 +621,7 @@ class StubLineNumberStripper : BytecodeTransformer {
 
   private companion object {
     val VARIANT_SUFFIXES = listOf("\$default", "\$\$forInline")
+    val LINE_NUMBER_TABLE = "LineNumberTable".toByteArray(Charsets.UTF_8)
   }
 }
 

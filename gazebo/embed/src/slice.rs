@@ -56,8 +56,10 @@ unsafe impl Embed for str {
     }
 }
 
+/// The bytes a `[T]` of `len` elements embeds as. Panics if that is too large to embed, or if
+/// `T` is zero-sized and `len` is not zero.
 #[inline]
-fn slice_size<T>(len: usize) -> usize {
+pub fn slice_size<T>(len: usize) -> usize {
     assert!(
         len == 0 || mem::size_of::<T>() != 0,
         "embed: a slice of zero-sized elements can only be embedded empty: its length is not stored"

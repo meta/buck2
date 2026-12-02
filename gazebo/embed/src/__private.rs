@@ -12,12 +12,14 @@
 
 use std::marker::PhantomData;
 use std::mem;
+use std::mem::ManuallyDrop;
 use std::ptr;
 
 pub use allocative;
 
 use crate::Embed;
 use crate::Transparent;
+pub use crate::slice::slice_size;
 pub use crate::thin_arc::VTable as ThinArcVTable;
 
 /// Round `x` up to a multiple of `align`, a power of two. Must not overflow, which holds for
@@ -205,4 +207,81 @@ pub trait PlainThinArcVTable {
 
 impl<T: ?Sized + Embed> PlainThinArcVTable for ThinArcVTableOf<T> {
     const VTABLE: &'static ThinArcVTable = &ThinArcVTable::plain::<T>();
+}
+
+/// A type that is `[E]` underneath: `[E]`, or [`Transparent`] over one that is.
+///
+/// `slice_newtype!` checks at compile time that its newtype is one, which is what lets it cast
+/// between a pointer to the newtype and a pointer to an `[E]`. Not for use outside that macro.
+///
+/// # Safety
+///
+/// A pointer to a value of the type is a pointer to an `[E]`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not known to be a newtype over `[{E}]`",
+    label = "derive `embed::Transparent` on it, as a `#[repr(transparent)]` newtype over `[{E}]`"
+)]
+pub unsafe trait SliceNewtype<E> {}
+
+// SAFETY: it is one.
+unsafe impl<E> SliceNewtype<E> for [E] {}
+
+// SAFETY: `repr(transparent)` over a type a pointer to which is a pointer to an `[E]`.
+unsafe impl<E, T: ?Sized + Transparent> SliceNewtype<E> for T where T::Inner: SliceNewtype<E> {}
+
+/// Compiles only for a [`SliceNewtype`]. `slice_newtype!` calls it on its newtype.
+pub const fn assert_slice_newtype<E, T: ?Sized + SliceNewtype<E>>() {}
+
+/// An owned slice this crate reads and takes apart without running its owner's code: a
+/// `Vec<E>`, or [`Transparent`] over one that is.
+///
+/// `slice_newtype!` reads its newtype's owned counterpart through this, so that the elements
+/// it sizes an allocation for are the elements it then moves in. Not for use outside that
+/// macro.
+///
+/// # Safety
+///
+/// `as_slice` returns the same elements every time it is called on one value, and `into_vec`
+/// returns those elements.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not known to be a newtype over `Vec<{E}>`",
+    label = "derive `embed::Transparent` on it, as a `#[repr(transparent)]` newtype over `Vec<{E}>`"
+)]
+pub unsafe trait SliceBuf<E>: Sized {
+    fn as_slice(&self) -> &[E];
+    fn into_vec(self) -> Vec<E>;
+}
+
+// SAFETY: the elements it holds.
+unsafe impl<E> SliceBuf<E> for Vec<E> {
+    #[inline]
+    fn as_slice(&self) -> &[E] {
+        self
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<E> {
+        self
+    }
+}
+
+// SAFETY: the elements of the one value it wraps.
+unsafe impl<E, T: Transparent> SliceBuf<E> for T
+where
+    T::Inner: SliceBuf<E>,
+{
+    #[inline]
+    fn as_slice(&self) -> &[E] {
+        // SAFETY: `T` is `repr(transparent)` over `T::Inner`.
+        let inner = unsafe { &*ptr::from_ref(self).cast::<T::Inner>() };
+        inner.as_slice()
+    }
+
+    #[inline]
+    fn into_vec(self) -> Vec<E> {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `T` is `repr(transparent)` over `T::Inner`, and the value is not used again.
+        let inner = unsafe { ptr::from_ref::<T>(&this).cast::<T::Inner>().read() };
+        inner.into_vec()
+    }
 }

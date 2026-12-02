@@ -1090,6 +1090,64 @@ fn str_newtype() {
     assert_eq!(empty.as_ref(), Name::new(""));
 }
 
+mod bytes_newtype {
+    #[derive(Debug, PartialEq, Eq, crate::Transparent)]
+    #[repr(transparent)]
+    pub struct Bytes([u8]);
+
+    impl Bytes {
+        pub fn new(b: &[u8]) -> &Bytes {
+            // SAFETY: `repr(transparent)`.
+            unsafe { &*(b as *const [u8] as *const Bytes) }
+        }
+
+        pub fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    /// The only source of a `Bytes`.
+    #[derive(crate::Transparent)]
+    #[repr(transparent)]
+    pub struct BytesBuf(Vec<u8>);
+
+    impl BytesBuf {
+        pub fn new(b: Vec<u8>) -> BytesBuf {
+            BytesBuf(b)
+        }
+    }
+
+    crate::slice_newtype!(Bytes, u8, BytesBuf);
+}
+
+#[test]
+fn slice_newtype() {
+    use bytes_newtype::Bytes;
+    use bytes_newtype::BytesBuf;
+
+    #[embed(derive(Debug, PartialEq))]
+    struct Blob {
+        n: u16,
+        #[embed]
+        body: Bytes,
+    }
+    let b: Box<Blob> = BlobBuilder {
+        n: 7,
+        body: BytesBuf::new(vec![1u8, 2, 3]),
+    }
+    .into();
+    assert_eq!(b.body(), Bytes::new(&[1, 2, 3]));
+    let thin: ThinArc<Bytes> = ThinArc::new(BytesBuf::new(vec![9u8]));
+    assert_eq!(thin.as_slice(), &[9]);
+    let many: Box<DynSlice<Bytes>> = alloc_box(vec![
+        BytesBuf::new(vec![1u8]),
+        BytesBuf::new(vec![]),
+        BytesBuf::new(vec![2u8, 3]),
+    ]);
+    assert_eq!(many.len(), 3);
+    assert_eq!(many[2].as_slice(), &[2, 3]);
+}
+
 #[cfg(feature = "pagable_dep")]
 mod pagable_tests {
     use std::sync::Arc;

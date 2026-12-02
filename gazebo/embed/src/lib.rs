@@ -130,6 +130,7 @@ mod map;
 pub mod pagable;
 mod slice;
 mod slice2;
+mod slice_newtype;
 mod str_newtype;
 #[cfg(feature = "strong_hash")]
 mod strong_hash;

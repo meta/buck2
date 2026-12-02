@@ -30,6 +30,9 @@ use crate::any::ProvidesStaticType;
 use crate::collections::symbol::symbol::Symbol;
 use crate::collections::symbol::symbol::name_head;
 use crate::docs::DocMember;
+use crate::docs::DocProperty;
+use crate::docs::DocString;
+use crate::docs::DocStringKind;
 use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -42,21 +45,17 @@ use crate::values::Heap;
 use crate::values::HeapEdge;
 use crate::values::Value;
 use crate::values::function::BoundMethod;
-use crate::values::function::NativeAttribute;
 use crate::values::function::NativeMethFn;
 use crate::values::function::NativeMethod;
 use crate::values::type_expr::Accepts;
 
-// SAFETY: A `MethodStatic` or an `AttributeStatic` is declared by `#[starlark_methods]`, which
-// registers it next to its declaration.
+// SAFETY: A `MethodStatic` is declared by `#[starlark_methods]`, which registers it next to its
+// declaration.
 unsafe impl StaticValueRegistered for NativeMethod {}
-// SAFETY: As above.
-unsafe impl StaticValueRegistered for NativeAttribute {}
 
-/// The function behind a `#[starlark(attribute)]`. The first argument is always `None`.
+/// The function behind a `#[starlark(attribute)]`: the attribute of its argument.
 #[doc(hidden)]
-pub type NativeAttributeFn =
-    for<'v> fn(Option<Value<'v>>, Value<'v>, Heap<'v>) -> crate::Result<Value<'v>>;
+pub type NativeAttributeFn = for<'v> fn(Value<'v>, Heap<'v>) -> crate::Result<Value<'v>>;
 
 /// A native method as a `static`. `#[starlark_methods]` declares one for each method.
 #[doc(hidden)]
@@ -91,29 +90,37 @@ impl MethodStatic {
     }
 }
 
-/// A native attribute as a `static`. `#[starlark_methods]` declares one for each attribute.
+/// A native attribute of a type. `#[starlark_methods]` declares one for each attribute.
+///
+/// It is not a Starlark value: no program holds an attribute before it is read.
 #[doc(hidden)]
-pub struct AttributeStatic(AllocStaticSimple<NativeAttribute>);
+pub struct NativeAttribute {
+    docstring: Option<&'static str>,
+    /// The type the attribute evaluates to.
+    typ: fn() -> Ty,
+    get: NativeAttributeFn,
+}
 
-impl AttributeStatic {
+impl NativeAttribute {
     pub const fn new(
-        speculative_exec_safe: bool,
         docstring: Option<&'static str>,
         typ: fn() -> Ty,
         get: NativeAttributeFn,
-    ) -> AttributeStatic {
-        AttributeStatic(AllocStaticSimple::alloc(NativeAttribute::new(
-            speculative_exec_safe,
+    ) -> NativeAttribute {
+        NativeAttribute {
             docstring,
             typ,
-            None,
             get,
-        )))
+        }
     }
 
-    /// The attribute as a value, for the registry of static values.
-    pub fn value(&'static self) -> Value<'static> {
-        self.0.unpack().to_value()
+    fn documentation(&self) -> DocMember {
+        DocMember::Property(DocProperty {
+            docs: self
+                .docstring
+                .and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds)),
+            typ: (self.typ)(),
+        })
     }
 }
 
@@ -126,9 +133,7 @@ enum MemberKind {
         /// The function is here as well as in the value: a call does not read the value.
         function: NativeMethFn,
     },
-    Attribute {
-        value: &'static AttributeStatic,
-    },
+    Attribute(&'static NativeAttribute),
 }
 
 /// A method or an attribute of a type: one slot of a [`MemberTable`].
@@ -186,11 +191,11 @@ impl Member {
 
     /// An attribute.
     #[doc(hidden)]
-    pub const fn attribute(name: &'static str, value: &'static AttributeStatic) -> Member {
+    pub const fn attribute(name: &'static str, attribute: &'static NativeAttribute) -> Member {
         Member {
             name,
             head: name_head(name),
-            kind: MemberKind::Attribute { value },
+            kind: MemberKind::Attribute(attribute),
             index: 0,
             short_len: Self::short_len(name),
         }
@@ -225,8 +230,8 @@ impl Member {
             MemberKind::Method { value, function } => {
                 eval.with_call_stack(value.at(), Some(span), |eval| function(eval, this, args))
             }
-            MemberKind::Attribute { value } => {
-                let value = value.0.as_payload().invoke(this, eval.heap())?;
+            MemberKind::Attribute(attribute) => {
+                let value = (attribute.get)(this, eval.heap())?;
                 value.invoke_with_loc(Some(span), args, eval)
             }
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
@@ -245,16 +250,7 @@ impl Member {
                 let method = FrozenValueTyped::new(value.at()).expect("a static method");
                 Ok(heap.alloc_complex(BoundMethod::new(this, method)))
             }
-            MemberKind::Attribute { value } => value.0.as_payload().invoke(this, heap),
-            MemberKind::Empty => unreachable!("an empty slot is not handed out"),
-        }
-    }
-
-    /// The method before it is bound, or the attribute before it is read.
-    pub(crate) fn value<'v>(&'static self) -> Value<'v> {
-        match self.kind {
-            MemberKind::Method { value, .. } => value.at(),
-            MemberKind::Attribute { value } => HeapEdge::immortal().rebrand(value.value()),
+            MemberKind::Attribute(attribute) => (attribute.get)(this, heap),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }
@@ -263,7 +259,7 @@ impl Member {
     fn documentation(&self) -> DocMember {
         match self.kind {
             MemberKind::Method { value, .. } => value.0.as_payload().documentation(),
-            MemberKind::Attribute { value } => value.0.as_payload().documentation(),
+            MemberKind::Attribute(attribute) => attribute.documentation(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }
@@ -272,7 +268,7 @@ impl Member {
     pub(crate) fn ty(&self) -> Ty {
         match self.kind {
             MemberKind::Method { value, .. } => value.0.as_payload().ty().dupe(),
-            MemberKind::Attribute { value } => value.0.as_payload().ty(),
+            MemberKind::Attribute(attribute) => (attribute.typ)(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }

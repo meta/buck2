@@ -455,7 +455,6 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
             heap,
             attrs,
             return_type,
-            speculative_exec_safe,
             body: *func.block,
             docstring,
         }))

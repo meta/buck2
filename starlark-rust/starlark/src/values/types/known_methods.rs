@@ -124,7 +124,8 @@ impl KnownMethods {
             let mut has_at_least_one_method = false;
             for member in table.members() {
                 // Take methods, ignore attributes.
-                if let Some(method) = ValueTyped::<NativeMethod>::new(member.value()) {
+                if let Some(method) = member.as_method() {
+                    let method = method.to_value_typed();
                     // First wins, e. g. `list.clear` is hit, and `dict.clear` is miss.
                     methods.entry(member.name()).or_insert(KnownMethod {
                         type_members: ptr::from_ref(table).addr(),

@@ -31,9 +31,6 @@ use crate::__derive_refs::components::NativeCallableComponents;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
 use crate::docs::DocMember;
-use crate::docs::DocProperty;
-use crate::docs::DocString;
-use crate::docs::DocStringKind;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
@@ -46,7 +43,6 @@ use crate::typing::tuple::TyTuple;
 use crate::values::Freeze;
 use crate::values::FrozenValueTyped;
 use crate::values::Heap;
-use crate::values::HeapEdge;
 use crate::values::StarlarkValue;
 use crate::values::Trace;
 use crate::values::Value;
@@ -309,91 +305,6 @@ impl<'v> StarlarkValue<'v> for NativeMethod {
 
     fn typechecker_ty(this: &Self) -> Option<Ty> {
         Some(this.ty().clone())
-    }
-}
-
-/// Used by the `#[starlark(attribute)]` tag of a type's block or of a
-/// [`#[starlark_methods]`](macro@crate::starlark_methods) table to define a function that
-/// pretends to be an attribute.
-///
-/// Like [`NativeMethod`] it can be a `static`.
-#[derive(
-    Derivative,
-    Display,
-    NoSerialize,
-    ProvidesStaticType,
-    Allocative,
-    crate::StarlarkPagable
-)]
-#[display("Attribute")]
-#[derivative(Debug)]
-pub(crate) struct NativeAttribute {
-    /// Safe to evaluate speculatively.
-    pub(crate) speculative_exec_safe: bool,
-    #[starlark_pagable(skip = "None")]
-    pub(crate) docstring: Option<&'static str>,
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)]
-    #[starlark_pagable(skip = "{ || { unimplemented!() } }")]
-    typ: fn() -> Ty,
-    /// Essentially a `&dyn Fn(Value, Heap) -> Result<Value>`, but expanded out by hand, and
-    /// with the `Self` hardcoded to always be `Option<Value>`
-    ///
-    /// We don't use a enum over whether the callable below requires a `data` argument as that
-    /// would introduce an additional branch when calling the attribute
-    #[starlark_pagable(skip = "None")]
-    pub(crate) data: Option<Value<'static>>,
-    #[allocative(skip)] // "Not general enough"
-    #[starlark_pagable(skip = "{ |_a, _b, _c| { unimplemented!() } }")]
-    pub(crate) callable:
-        for<'v2> fn(Option<Value<'v2>>, Value<'v2>, Heap<'v2>) -> crate::Result<Value<'v2>>,
-}
-
-impl NativeAttribute {
-    pub(crate) const fn new(
-        speculative_exec_safe: bool,
-        docstring: Option<&'static str>,
-        typ: fn() -> Ty,
-        data: Option<Value<'static>>,
-        callable: for<'v2> fn(
-            Option<Value<'v2>>,
-            Value<'v2>,
-            Heap<'v2>,
-        ) -> crate::Result<Value<'v2>>,
-    ) -> NativeAttribute {
-        NativeAttribute {
-            speculative_exec_safe,
-            docstring,
-            typ,
-            data,
-            callable,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn invoke<'v>(&self, this: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.callable)(HeapEdge::immortal().rebrand(self.data), this, heap)
-    }
-
-    /// The type the attribute evaluates to.
-    pub(crate) fn ty(&self) -> Ty {
-        (self.typ)()
-    }
-
-    pub(crate) fn documentation(&self) -> DocMember {
-        DocMember::Property(DocProperty {
-            docs: self
-                .docstring
-                .and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds)),
-            typ: self.ty(),
-        })
-    }
-}
-
-#[starlark_value(type = "attribute")]
-impl<'v> StarlarkValue<'v> for NativeAttribute {
-    fn documentation(this: &Self) -> DocItem {
-        DocItem::Member(this.documentation())
     }
 }
 

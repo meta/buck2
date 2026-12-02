@@ -131,7 +131,7 @@ pub(crate) fn render_table(x: StarTable) -> syn::Result<TokenStream> {
 fn render_stmt(x: StarStmt, generics: &StarGenerics, module_name: &str) -> syn::Result<syn::Expr> {
     match x {
         StarStmt::Const(x) => Ok(render_const(x)),
-        StarStmt::Attr(x) => Ok(render_attr(x, generics, module_name)),
+        StarStmt::Attr(x) => Ok(render_attr(x, generics)),
         StarStmt::Fun(x) => render_fun(x, module_name),
         StarStmt::BuilderCall(x) => Ok(syn::Expr::MethodCall(x)),
     }
@@ -146,14 +146,13 @@ fn render_const(x: StarConst) -> syn::Expr {
 }
 
 /// A block with the attribute's items in it, whose value is the `Member`.
-fn render_attr(x: StarAttr, generics: &StarGenerics, module_name: &str) -> syn::Expr {
+fn render_attr(x: StarAttr, generics: &StarGenerics) -> syn::Expr {
     let StarAttr {
         name,
         this,
         heap,
         attrs,
         return_type,
-        speculative_exec_safe,
         body,
         docstring,
     } = x;
@@ -200,7 +199,6 @@ fn render_attr(x: StarAttr, generics: &StarGenerics, module_name: &str) -> syn::
     let outer: syn::ItemFn = syn::parse_quote! {
         #[allow(non_snake_case)]
         fn #name #generic_decls(
-            _ignored: std::option::Option<starlark::values::Value<'v>>,
             #this_value: starlark::values::Value<'v>,
             heap: starlark::values::Heap<'v>,
         ) -> starlark::Result<starlark::values::Value<'v>>
@@ -211,26 +209,17 @@ fn render_attr(x: StarAttr, generics: &StarGenerics, module_name: &str) -> syn::
         }
     };
 
-    let registered_as = format!("{module_name}::{name_str}");
     syn::parse_quote! {
         {
             #inner
             #outer
 
-            static __STARLARK_MEMBER: starlark::environment::AttributeStatic =
-                starlark::environment::AttributeStatic::new(
-                    #speculative_exec_safe,
+            static __STARLARK_MEMBER: starlark::environment::NativeAttribute =
+                starlark::environment::NativeAttribute::new(
                     #docstring,
                     || starlark::values::type_expr::type_repr_from_attr_impl(#name_inner #turbofish),
                     #name #turbofish,
                 );
-            starlark::__derive_refs::inventory::submit! {
-                starlark::__derive_refs::StaticValueEntry::new(
-                    concat!(file!(), "::", #registered_as),
-                    line!(),
-                    || __STARLARK_MEMBER.value(),
-                )
-            }
             starlark::environment::Member::attribute(#name_str, &__STARLARK_MEMBER)
         }
     }

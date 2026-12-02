@@ -543,6 +543,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Return a new set with the elements of the set and of all the others. Without an
     /// argument, a copy of the set.
+    ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// set([1, 2, 3]).union([3, 4, 5]) == set([1, 2, 3, 4, 5])
@@ -565,6 +566,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Return a new set with the elements the set and all the others have in common.
     /// Without an argument, a copy of the set.
+    ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// set([1, 2, 3]).intersection([3, 4, 5]) == set([3])
@@ -593,6 +595,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     }
 
     /// Returns a new set with elements in either the set or the specified iterable but not both.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3])
@@ -615,6 +618,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     }
 
     /// Add an item to the set.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3])
@@ -632,6 +636,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Update the set by adding the elements of all the others. Without an argument, the
     /// set is unchanged.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 3, 2])
@@ -673,6 +678,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     /// ```
     /// A subsequent call to `x.remove(2)` would yield an error because the
     /// element won't be found.
+    ///
     /// ```
     /// # starlark::assert::fail(r#"
     /// x = set([1, 2, 3])
@@ -709,6 +715,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     /// # "#)
     /// ```
     /// A subsequent call to `x.discard(2)` would do nothing.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3])
@@ -757,6 +764,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Return a new set with the elements of the set that are in none of the others.
     /// Without an argument, a copy of the set.
+    ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// set([1, 2, 3]).difference([3, 4, 5]) == set([1, 2])
@@ -786,6 +794,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Remove from the set the elements found in any of the others. Without an argument,
     /// the set is unchanged.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3, 4])
@@ -816,6 +825,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Remove from the set the elements that are not in all of the others. Without an
     /// argument, the set is unchanged.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3, 4])
@@ -851,6 +861,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
     /// Update the set to the elements that are in the set or in the other collection, but
     /// not in both.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2])
@@ -877,6 +888,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     }
 
     /// Test whether the set and the other collection have no element in common.
+    ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// set([1, 2, 3]).isdisjoint([4, 5])
@@ -899,6 +911,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     }
 
     /// Test whether every element other iterable is in the set.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3])
@@ -934,6 +947,7 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
     }
 
     /// Test whether every element in the set is in other iterable.
+    ///
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 2, 3])

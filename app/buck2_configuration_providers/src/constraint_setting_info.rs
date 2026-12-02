@@ -23,6 +23,7 @@ use buck2_core::configuration::constraints::ConstraintValue;
 use buck2_interpreter::types::configured_providers_label::StarlarkProvidersLabel;
 use buck2_interpreter::types::target_label::StarlarkTargetLabel;
 use dupe::Dupe;
+use either::Either;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::starlark_module;
@@ -31,7 +32,6 @@ use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
 use starlark::values::Trace;
 use starlark::values::ValueOf;
-use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 
 /// Provider that signals that a target can be used as a constraint key. This is the only provider
@@ -49,7 +49,7 @@ use starlark::values::none::NoneType;
 pub(crate) struct ConstraintSettingInfo<'v> {
     label: ValueOf<'v, StarlarkTargetLabel>,
     // TODO(nero): Remove NoneOr when we migrate to unified constraint
-    default: Option<ValueOf<'v, StarlarkProvidersLabel>>,
+    default: ValueOf<'v, Either<NoneType, StarlarkProvidersLabel>>,
 }
 
 impl<'v> ConstraintSettingInfo<'v> {
@@ -58,7 +58,7 @@ impl<'v> ConstraintSettingInfo<'v> {
     }
 
     pub(crate) fn default(&self) -> Option<ValueOf<'v, StarlarkProvidersLabel>> {
-        self.default
+        self.default.into_option()
     }
 
     /// Convert to a ConstraintKey for use in configuration data.
@@ -76,7 +76,10 @@ impl<'v> ConstraintSettingInfo<'v> {
         label: ValueOf<'v, StarlarkTargetLabel>,
         default: Option<ValueOf<'v, StarlarkProvidersLabel>>,
     ) -> ConstraintSettingInfo<'v> {
-        ConstraintSettingInfo { label, default }
+        ConstraintSettingInfo {
+            label,
+            default: ValueOf::from_option(default),
+        }
     }
 }
 
@@ -84,11 +87,12 @@ impl<'v> ConstraintSettingInfo<'v> {
 fn constraint_info_creator(globals: &mut GlobalsBuilder) {
     fn ConstraintSettingInfo<'v>(
         #[starlark(require = named)] label: ValueOf<'v, StarlarkTargetLabel>,
-        #[starlark(require = named, default = NoneType)] default: NoneOr<
-            ValueOf<'v, StarlarkProvidersLabel>,
+        #[starlark(require = named, default = NoneType)] default: ValueOf<
+            'v,
+            Either<NoneType, StarlarkProvidersLabel>,
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, ConstraintSettingInfo<'v>>> {
-        Ok(heap.alloc(ConstraintSettingInfo::new(label, default.into_option())))
+        Ok(heap.alloc(ConstraintSettingInfo { label, default }))
     }
 }

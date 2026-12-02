@@ -47,6 +47,7 @@ use crate::typing::small_arc_vec::SmallArcVec1;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::structs::TyStruct;
 use crate::typing::tuple::TyTuple;
+use crate::typing::user::TyUser;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::types::bool::value::StarlarkBool;
@@ -404,6 +405,11 @@ impl Ty {
         } else {
             Ty::unions(vec![a, b])
         }
+    }
+
+    /// A user-defined type.
+    pub fn user(t: TyUser) -> Self {
+        Ty::custom(t)
     }
 
     /// Create a custom type.

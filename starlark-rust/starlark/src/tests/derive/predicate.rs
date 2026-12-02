@@ -313,7 +313,7 @@ impl<'v> StarlarkValue<'v> for Outline {
     fn starlark_type_repr() -> Ty {
         static TY: OnceLock<Ty> = OnceLock::new();
         TY.get_or_init(|| {
-            Ty::custom(
+            Ty::user(
                 TyUser::new(
                     "Outline".to_owned(),
                     TyStarlarkValue::new::<Outline>(),

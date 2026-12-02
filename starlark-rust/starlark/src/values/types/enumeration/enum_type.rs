@@ -336,7 +336,7 @@ fn named_type_data<'a>(
     id: TypeInstanceId,
     elements: impl Iterator<Item = &'a str>,
 ) -> crate::Result<Arc<TyEnumData>> {
-    let ty_enum_value = Ty::custom(TyUser::new(
+    let ty_enum_value = Ty::user(TyUser::new(
         name.to_owned(),
         TyStarlarkValue::new::<EnumValue>(),
         id,
@@ -349,7 +349,7 @@ fn named_type_data<'a>(
         .map(|element| (element.to_owned(), ty_enum_value.dupe()))
         .collect();
 
-    let ty_enum_type = Ty::custom(TyUser::new(
+    let ty_enum_type = Ty::user(TyUser::new(
         format!("enum[{name}]"),
         TyStarlarkValue::new::<EnumType>(),
         TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &id),

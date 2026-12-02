@@ -392,7 +392,7 @@ mod tests {
     #[starlark_value(type = "coin")]
     impl<'v> StarlarkValue<'v> for Coin {
         fn starlark_type_repr() -> Ty {
-            Ty::custom(
+            Ty::user(
                 TyUser::new(
                     "Coin".to_owned(),
                     TyStarlarkValue::new::<Coin>(),
@@ -411,7 +411,7 @@ mod tests {
     #[starlark_module]
     fn globals(globals: &mut GlobalsBuilder) {
         fn fruit<'v>(name: &str, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, FruitCallable>> {
-            let ty_fruit = Ty::custom(TyUser::new(
+            let ty_fruit = Ty::user(TyUser::new(
                 name.to_owned(),
                 TyStarlarkValue::new::<Fruit>(),
                 TypeInstanceId::for_test(&("fruit", name)),
@@ -420,7 +420,7 @@ mod tests {
                     ..TyUserParams::default()
                 },
             )?);
-            let ty_fruit_callable = Ty::custom(TyUser::new(
+            let ty_fruit_callable = Ty::user(TyUser::new(
                 format!("fruit[{name}]"),
                 TyStarlarkValue::new::<FruitCallable>(),
                 TypeInstanceId::for_test(&("fruit_callable", name)),

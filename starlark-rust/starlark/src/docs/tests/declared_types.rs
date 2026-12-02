@@ -162,7 +162,7 @@ impl<'v> StarlarkValue<'v> for Parcel {
     fn starlark_type_repr() -> Ty {
         static TY: OnceLock<Ty> = OnceLock::new();
         TY.get_or_init(|| {
-            Ty::custom(
+            Ty::user(
                 TyUser::new(
                     "Parcel".to_owned(),
                     TyStarlarkValue::new::<Parcel>(),

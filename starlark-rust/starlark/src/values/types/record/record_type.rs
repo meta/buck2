@@ -241,7 +241,7 @@ impl<'v, V: RecordVariant> RecordTypeGen<'v, V> {
             .map(|(name, field)| (name.clone(), field.ty()))
             .collect();
 
-        let ty_record = Ty::custom(TyUser::new(
+        let ty_record = Ty::user(TyUser::new(
             name.to_owned(),
             TyStarlarkValue::new::<Record>(),
             id,
@@ -251,7 +251,7 @@ impl<'v, V: RecordVariant> RecordTypeGen<'v, V> {
             },
         )?);
 
-        let ty_record_type = Ty::custom(TyUser::new(
+        let ty_record_type = Ty::user(TyUser::new(
             format!("record[{name}]"),
             TyStarlarkValue::new::<RecordType>(),
             TypeInstanceId::from_identity(StarlarkTypeIdDomain::RecordTypeOfType, &id),

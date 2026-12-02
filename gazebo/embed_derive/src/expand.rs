@@ -28,6 +28,7 @@ use quote::quote;
 use quote::quote_spanned;
 use syn::Attribute;
 use syn::Error;
+use syn::Expr;
 use syn::Fields;
 use syn::GenericParam;
 use syn::Generics;
@@ -101,6 +102,30 @@ struct Field {
     /// Whether the field lives in the tail. Set by `#[embed]` on the field, or by the type being
     /// syntactically unsized.
     dynamic: bool,
+    /// `#[pagable(discard = "expr")]`: the field is not paged out, and is `expr` when paged
+    /// back in. Sized fields only.
+    discard: Option<Expr>,
+}
+
+/// Parses `#[pagable(discard = "expr")]`, the one `#[pagable]` option a field takes.
+fn parse_discard(attr: &Attribute) -> Result<Expr> {
+    const USAGE: &str = "`#[pagable]` on an `#[embed]` field takes `discard = \"expr\"`";
+    let Meta::List(list) = &attr.meta else {
+        return Err(Error::new_spanned(attr, USAGE));
+    };
+    let nv: syn::MetaNameValue =
+        parse2(list.tokens.clone()).map_err(|_| Error::new_spanned(attr, USAGE))?;
+    if !nv.path.is_ident("discard") {
+        return Err(Error::new_spanned(&nv.path, USAGE));
+    }
+    let Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+    }) = &nv.value
+    else {
+        return Err(Error::new_spanned(&nv.value, USAGE));
+    };
+    lit.parse()
 }
 
 /// Which traits `#[embed(derive(..))]` asked for.
@@ -165,9 +190,21 @@ impl Model {
             let ident = field.ident.expect("named field");
             let builder_param = unique_builder_param(&ident, &mut taken);
             let mut dynamic = is_syntactically_unsized(&field.ty);
+            let mut discard = None;
             let mut attrs = Vec::new();
             for attr in field.attrs {
-                if attr.path().is_ident("embed") {
+                if attr.path().is_ident("pagable") {
+                    if !derives.pagable {
+                        return Err(Error::new_spanned(
+                            &attr,
+                            "`#[pagable(..)]` needs `#[embed(derive(Pagable))]`",
+                        ));
+                    }
+                    if discard.is_some() {
+                        return Err(Error::new_spanned(&attr, "`discard` was set twice"));
+                    }
+                    discard = Some(parse_discard(&attr)?);
+                } else if attr.path().is_ident("embed") {
                     match &attr.meta {
                         Meta::Path(_) => dynamic = true,
                         _ => {
@@ -181,6 +218,12 @@ impl Model {
                     attrs.push(attr);
                 }
             }
+            if dynamic && discard.is_some() {
+                return Err(Error::new_spanned(
+                    &field.ty,
+                    "`discard` is for sized fields; a dynamic field is always paged",
+                ));
+            }
             fields.push(Field {
                 attrs,
                 vis: field.vis,
@@ -188,6 +231,7 @@ impl Model {
                 ty: field.ty,
                 builder_param,
                 dynamic,
+                discard,
             });
         }
 
@@ -849,18 +893,37 @@ impl Model {
         let ident = &self.ident;
         let builder = self.builder_ident();
         let (impl_generics, ty_generics, _) = self.generics.split_for_impl();
-        let ser_where = self.where_with_field_bounds(quote!(::pagable::PagableSerialize));
-        let refs = self.field_refs(quote!(self));
+        let names = self.generic_names();
+        let paged = |f: &&Field| f.discard.is_none();
+        let mut ser_where = self
+            .generics
+            .where_clause
+            .clone()
+            .unwrap_or_else(|| parse_quote!(where));
+        for f in self.fields.iter().filter(paged) {
+            let ty = &f.ty;
+            if mentions_any(&ty.to_token_stream(), &names) {
+                ser_where
+                    .predicates
+                    .push(parse_quote!(#ty: ::pagable::PagableSerialize));
+            }
+        }
+        let refs: Vec<_> = self
+            .fields
+            .iter()
+            .zip(self.field_refs(quote!(self)))
+            .filter(|(f, _)| f.discard.is_none())
+            .map(|(_, r)| r)
+            .collect();
 
         let de = syn::Lifetime::new("'__de", Span::call_site());
         let mut generics = self.generics.clone();
         generics.params.insert(0, parse_quote!(#de));
-        let names = self.generic_names();
         let mut de_where = generics
             .where_clause
             .take()
             .unwrap_or_else(|| parse_quote!(where));
-        for f in &self.fields {
+        for f in self.fields.iter().filter(paged) {
             let ty = &f.ty;
             if !mentions_any(&ty.to_token_stream(), &names) {
                 continue;
@@ -886,7 +949,11 @@ impl Model {
         });
         let reads = self.fields.iter().map(|f| {
             let Field { ident, ty, .. } = f;
-            if f.dynamic {
+            if let Some(discard) = &f.discard {
+                quote! {
+                    let #ident: #ty = #discard;
+                }
+            } else if f.dynamic {
                 quote! {
                     let #ident = <#ty as ::embed::pagable::PagableEmbedDeserialize<#de>>::pagable_deserialize_builder(deserializer)?;
                 }

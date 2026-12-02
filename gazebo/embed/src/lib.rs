@@ -110,6 +110,10 @@
 //! that does not support it fails to compile on the attribute, unless another derive in the
 //! list declares it; then it is the layout's own field types, which implement nothing, that
 //! reject the derive rather than letting it derive over the layout.
+//!
+//! `Pagable` takes `#[pagable(discard = "expr")]` on a sized field, as pagable's own derive
+//! does: the field is not paged out and is `expr` when the value is paged back in. A cache the
+//! value can rebuild goes there.
 
 #![deny(missing_docs)]
 #![cfg_attr(test, feature(offset_of_slice))]

@@ -1121,6 +1121,28 @@ mod pagable_tests {
     }
 
     #[test]
+    fn discarded_field_is_rebuilt_on_page_in() {
+        #[embed(derive(Debug, PartialEq, Pagable))]
+        struct WithCache {
+            kept: u32,
+            #[pagable(discard = "u32::MAX")]
+            cache: u32,
+            xs: [u8],
+        }
+
+        let w: Box<WithCache> = WithCacheBuilder {
+            kept: 1,
+            cache: 2,
+            xs: vec![3, 4],
+        }
+        .into();
+        let b: Box<WithCache> = roundtrip(&*w);
+        assert_eq!(b.kept, 1);
+        assert_eq!(b.cache, u32::MAX, "a discarded field is not paged");
+        assert_eq!(b.xs(), &[3, 4]);
+    }
+
+    #[test]
     fn thin_arc_identity_survives_paging() {
         let shared: ThinArc<Root> = root().into();
         let other: ThinArc<Root> = root().into();

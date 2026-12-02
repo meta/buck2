@@ -782,6 +782,7 @@ def bad(s: str, b: bytes, r: range, t: tuple[int, ...], i: int):
     {s: i}[i]
     i in [s]
     i in {s: i}
+    set([s])[s]
 "#,
         );
 }

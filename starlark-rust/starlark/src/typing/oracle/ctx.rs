@@ -423,12 +423,8 @@ impl<'a> TypingOracleCtx<'a> {
                 }
                 Ok((**v).dupe())
             }
-            TyBasic::Set(item) => {
-                if !self.intersects(&Ty::basic(index.node.dupe()), item)? {
-                    return Err(TypingNoContextOrInternalError::Typing);
-                }
-                Ok((**item).dupe())
-            }
+            // A set has no `[]`.
+            TyBasic::Set(_) => Err(TypingNoContextOrInternalError::Typing),
             TyBasic::StarlarkValue(array) => array.index(index.node, self),
             TyBasic::Custom(c) => Ok(c.0.index_dyn(index.node, self)?),
         }

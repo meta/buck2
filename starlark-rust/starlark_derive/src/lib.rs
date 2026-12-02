@@ -30,6 +30,7 @@ mod members;
 mod membership;
 mod module;
 mod pagable_brand;
+mod record;
 mod representations;
 mod serde;
 mod starlark_pagable;
@@ -231,6 +232,16 @@ pub fn derive_no_serialize(input: proc_macro::TokenStream) -> proc_macro::TokenS
 #[proc_macro_derive(UnpackValue)]
 pub fn derive_unpack_value(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     unpack_value::derive_unpack_value(input)
+}
+
+/// Declares a record in Rust: on a struct whose fields are `ValueOf<'v, T>` handles, the
+/// record type with those fields, which a Starlark program cannot tell from one made by
+/// `record(..)`. `#[record(default = ..)]` on a field gives it a default.
+///
+/// See `starlark::values::record::DeclaredRecord`.
+#[proc_macro_derive(Record, attributes(record))]
+pub fn derive_record(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    record::derive_record(input)
 }
 
 /// Derive the glue of a Starlark type's view over its representations: an enum with one

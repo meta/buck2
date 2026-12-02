@@ -25,7 +25,6 @@ use crate::collections::maybe_uninit_backport::maybe_uninit_write_slice;
 use crate::pagable::StarlarkSerialize;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
-#[cfg(test)]
 use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::Tracer;
@@ -44,7 +43,6 @@ fn record_avalue<'v>(typ: Value<'v>, len: usize) -> AValueImpl<'v, AValueRecord>
     AValueImpl::<AValueRecord>::new(unsafe { Record::new_header(typ, len) })
 }
 
-#[cfg(test)]
 fn frozen_record_avalue<'fv>(typ: Value<'fv>, len: usize) -> AValueImpl<'fv, AValueFrozenRecord> {
     AValueImpl::<AValueFrozenRecord>::new(unsafe { Record::new_header(typ, len) })
 }
@@ -173,7 +171,6 @@ impl<'v> Heap<'v> {
     }
 }
 
-#[cfg(test)]
 impl<'fh> FrozenHeap<'fh> {
     /// Allocate a record of type `typ` holding `content`, without checking it
     /// against the type.

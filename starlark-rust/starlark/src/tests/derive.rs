@@ -20,6 +20,7 @@ mod freeze;
 mod macro_item;
 mod module;
 mod predicate;
+mod record;
 mod trace;
 mod typed_behaviour;
 mod unpack_value;

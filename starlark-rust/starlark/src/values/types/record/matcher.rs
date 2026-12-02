@@ -28,7 +28,7 @@ use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
 
 /// The runtime [`TypeMatcher`] for a specific `record` type.
 ///
-/// Matches exactly the [`Record`]s produced by one `record()` definition, and no
+/// Matches exactly the [`struct@Record`]s produced by one `record()` definition, and no
 /// others. Matching is by the record type's identity, not its field shape, so two
 /// structurally identical record types (for example, the same fields defined in
 /// two different files) never match each other.

@@ -760,10 +760,17 @@ impl GlobalsStatic {
         HeapEdge::immortal().rebrand(function)
     }
 
+    /// Copy all the globals and the docstring into another builder; for the values, see
+    /// [`populate_values`](Self::populate_values).
+    pub fn populate(&'static self, out: &mut GlobalsBuilder) {
+        self.populate_values(out);
+        out.docstring = self.globals().0.docstring.clone();
+    }
+
     /// Copy all the globals into another builder. The values stay owned by
     /// the static's heap; `out`'s heap takes a reference so the dependency is
     /// recorded for downstream consumers (e.g. pagable serialization).
-    pub fn populate(&'static self, out: &mut GlobalsBuilder) {
+    pub(crate) fn populate_values(&'static self, out: &mut GlobalsBuilder) {
         let globals = self.globals();
         out.heap.with(|heap| heap.add_reference(globals.heap()));
         globals.0.data.by_ref(|data| {
@@ -776,7 +783,6 @@ impl GlobalsStatic {
                 }
             }
         });
-        out.docstring = globals.0.docstring.clone();
     }
 }
 

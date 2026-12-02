@@ -2195,52 +2195,31 @@ fn test_globals_static_heap_value_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
-starlark::globals_static!(
-    PAGABLE_TEST_DECLARED_RECORD = |globals| {
-        use crate::typing::Ty;
-        use crate::values::record::declared::DeclaredField;
-        use crate::values::record::declared::DeclaredRecordType;
-
-        globals.set(
-            "Point",
-            DeclaredRecordType {
-                name: "Point",
-                identity: "starlark::pagable::tests::Point",
-                fields: &[
-                    DeclaredField {
-                        name: "x",
-                        ty: Ty::int,
-                        default: None,
-                    },
-                    DeclaredField {
-                        name: "y",
-                        ty: Ty::string,
-                        default: None,
-                    },
-                ],
-            },
-        );
-    }
-);
+/// A record that is declared in Rust: its type lives in a static heap.
+#[derive(crate::values::record::Record)]
+struct PagableTestPoint<'v> {
+    x: ValueOf<'v, crate::values::int::IntView<'v>>,
+    y: ValueOf<'v, crate::values::string::StarlarkStr>,
+}
 
 /// A record whose type lives in a static heap comes back from a page as a record of that
 /// type object, not of a copy of it.
 #[test]
 fn test_record_of_a_type_in_a_static_heap_round_trip() -> crate::Result<()> {
     use crate::values::layout::avalue::TrailingValues;
+    use crate::values::record::DeclaredRecord;
     use crate::values::record::Record;
     use crate::values::record::record_type::FrozenRecordType;
 
-    let globals = PAGABLE_TEST_DECLARED_RECORD.globals();
-    let typ = erase(globals.get_ref("Point").unwrap().value());
-
     let heap = ErasingHeap::new();
-    let x = heap.alloc(7);
-    let y = heap.alloc_str("seven");
     let record = heap.with(|heap| {
-        let typ = ErasingHeap::restore_one(heap, typ);
-        let values = ErasingHeap::restore(heap, &[x, y]);
-        erase(heap.alloc_record(typ, &values))
+        erase(
+            heap.alloc(PagableTestPoint {
+                x: ValueOf::alloc_frozen(heap, 7),
+                y: ValueOf::alloc_frozen(heap, "seven"),
+            })
+            .to_value(),
+        )
     });
 
     let heap_ref = heap.into_ref_named(TestHeapName::heap_name(
@@ -2250,6 +2229,7 @@ fn test_record_of_a_type_in_a_static_heap_round_trip() -> crate::Result<()> {
     let owned = unsafe { OwnedFrozen::from_erased(heap_ref, record) };
     let restored = round_trip_owned_pagable_ser_de_impl(owned)?;
 
+    let typ: Value = PagableTestPoint::type_static().function();
     let record = Record::from_value(restored.as_ref().value()).expect("a record comes back");
     assert_eq!(
         record.typ.ptr_value().ptr_value_untagged(),
@@ -2260,7 +2240,7 @@ fn test_record_of_a_type_in_a_static_heap_round_trip() -> crate::Result<()> {
     assert_eq!(record.content()[1].unpack_str(), Some("seven"));
     assert_eq!(
         restored.as_ref().value().to_repr(),
-        "record[Point](x=7, y=\"seven\")"
+        "record[PagableTestPoint](x=7, y=\"seven\")"
     );
     Ok(())
 }

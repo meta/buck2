@@ -783,14 +783,14 @@ fn is_int_literal(default: &Expr) -> bool {
     )
 }
 
-/// The default a parameter was given, as an expression of a type that is a
-/// `starlark::values::ParamDefault`. That is what the author wrote, except for two literals
+/// The default a parameter or a field of a declared record was given, as an expression of a
+/// type that is a `starlark::values::ParamDefault`. That is what the author wrote, except for two literals
 /// that only a macro can do something for:
 ///
 /// - A string literal: a `&str` is not a Starlark value, and the macro makes the static string.
 /// - An integer literal: not every `i32` is an `int` that exists without a heap on every
 ///   target, and in a constant one that is not fails to compile.
-fn render_default(default: &Expr) -> syn::Expr {
+pub(crate) fn render_default(default: &Expr) -> syn::Expr {
     match default {
         Expr::Lit(ExprLit {
             lit: Lit::Str(_), ..

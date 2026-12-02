@@ -17,7 +17,7 @@
 
 pub(crate) mod param_spec;
 pub(crate) mod parse;
-mod render;
+pub(crate) mod render;
 pub(crate) mod simple_param;
 mod typ;
 pub(crate) mod util;

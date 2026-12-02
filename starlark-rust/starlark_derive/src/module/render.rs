@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-mod fun;
+pub(crate) mod fun;
 
 use proc_macro2::TokenStream;
 use quote::format_ident;

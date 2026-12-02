@@ -53,7 +53,7 @@ class WhenMappingsOrderMethodRemover : BytecodeTransformer {
 
   override fun transform(bytes: ByteArray): ByteArray? {
     // The name is in the constant pool of every class that has the method.
-    if (!contains(bytes, name)) return null
+    if (!containsBytes(bytes, name)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     if (!node.methods.removeIf { it.name == WHEN_MAPPINGS_ORDER_METHOD }) return null
@@ -63,15 +63,15 @@ class WhenMappingsOrderMethodRemover : BytecodeTransformer {
   }
 }
 
-private fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
-  outer@ for (start in 0..haystack.size - needle.size) {
-    for (i in needle.indices) {
-      if (haystack[start + i] != needle[i]) continue@outer
-    }
-    return true
-  }
-  return false
-}
+/**
+ * Whether [needle] occurs in [haystack]. ISO-8859-1 maps each byte to one char, so this is a byte
+ * search that runs in the JDK's `String.indexOf`, which is compiled by the time a plugin class
+ * loaded for this compilation is.
+ */
+internal fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
+    needle.isNotEmpty() &&
+        haystack.size >= needle.size &&
+        String(haystack, Charsets.ISO_8859_1).indexOf(String(needle, Charsets.ISO_8859_1)) >= 0
 
 /**
  * Removes the private placeholder that [InlineBodyStage] adds before a kept inline function so that
@@ -85,7 +85,7 @@ class NumberingPlaceholderRemover : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
     // The marker is in the constant pool of every class that has the placeholder: it names the
     // placeholder's parameter in its LocalVariableTable.
-    if (!contains(bytes, marker)) return null
+    if (!containsBytes(bytes, marker)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     val removed =
@@ -116,7 +116,7 @@ class NumberingPlaceholderRemover : BytecodeTransformer {
 class ThrowsAnnotationStripper : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
     // An annotation's descriptor is in the constant pool of every class that it annotates.
-    if (THROWS_DESCRIPTORS.none { contains(bytes, it) }) return null
+    if (THROWS_DESCRIPTORS.none { containsBytes(bytes, it) }) return null
     val reader = ClassReader(bytes)
     val writer = ClassWriter(0) // Don't compute frames/maxs, just copy
 
@@ -418,7 +418,7 @@ class PrivateMetadataStripper : BytecodeTransformer {
 class SuspendInlineDispatchStubber : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
     // The name of every `$$forInline` twin is in the constant pool of its class.
-    if (!contains(bytes, FOR_INLINE_SUFFIX_BYTES)) return null
+    if (!containsBytes(bytes, FOR_INLINE_SUFFIX_BYTES)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // The inliner copies local and anonymous classes (which have an EnclosingMethod attribute) to
@@ -547,7 +547,7 @@ class StubLineNumberStripper : BytecodeTransformer {
    */
   fun transform(bytes: ByteArray, metadata: KotlinClassMetadata?): ByteArray? {
     // The attribute's name is in the constant pool of every class with a line number.
-    if (!contains(bytes, LINE_NUMBER_TABLE)) return null
+    if (!containsBytes(bytes, LINE_NUMBER_TABLE)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // Only local and anonymous classes have an EnclosingMethod attribute.

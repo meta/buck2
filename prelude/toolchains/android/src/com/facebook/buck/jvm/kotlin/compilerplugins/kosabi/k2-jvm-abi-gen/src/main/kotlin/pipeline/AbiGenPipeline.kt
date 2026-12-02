@@ -2009,18 +2009,6 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     }
   }
 
-  private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
-    if (needle.isEmpty() || haystack.size < needle.size) return false
-    val last = haystack.size - needle.size
-    outer@ for (start in 0..last) {
-      for (offset in needle.indices) {
-        if (haystack[start + offset] != needle[offset]) continue@outer
-      }
-      return true
-    }
-    return false
-  }
-
   private fun collectEmittedTypeReferences(
       outputFiles: List<AbiValidationOutputFile>,
   ): Set<EmittedTypeReference> {

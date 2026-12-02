@@ -247,26 +247,26 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 /// Generate missing elements of `StarlarkValue` trait when this attribute
 /// is applied to an impl block of `StarlarkValue`.
 ///
-/// `#[starlark_value(type = "name", ...)]` accepts these flags after the required `type`:
-/// - `skip_vtable`: the type is an unfrozen one whose frozen form is another type, so it is
-///   not allocated in a frozen heap. For a type without lifetime parameters, which is
-///   otherwise taken to be its own frozen form.
-/// - `no_freeze`: the type is never frozen. It need not be `StarlarkPagable`, and is
-///   allocated with `alloc_complex_no_freeze`.
-/// - `frozen_vtable`: `T<'v>` is its own frozen form, freezing to `T<'static>`, so it can be
-///   allocated in a frozen heap. Requires `T<'static>: StarlarkPagable`. Without the flag a
-///   lifetime-parameterized `T` is taken for the unfrozen half of a frozen/unfrozen pair,
-///   which has the same shape.
+/// `#[starlark_value(type = "name", ...)]` accepts these after the required `type`:
 /// - `alloc = simple | complex | complex_and_frozen | frozen | by_hand`: how the
 ///   representation is allocated, which writes its `AllocRepresentation` and
-///   `AllocFrozenRepresentation` impls. Without it the shape decides: no lifetimes is `simple`
-///   (both heaps), lifetimes is `complex` (the unfrozen heap; both with `frozen_vtable`),
-///   `frozen_vtable` alone is `frozen` (the frozen heap). `complex_and_frozen` is a `T<'v>`
-///   that is its own frozen form: `complex` on the unfrozen heap and `frozen` on the frozen
-///   heap. `by_hand` writes nothing, for a representation that is built from a recipe rather
-///   than by value. A block that is generic over a Rust type gets nothing without it; with
-///   it, the impls are written for the block's parameters with their bounds, and not with
-///   its `where` clause.
+///   `AllocFrozenRepresentation` impls:
+///   - `simple`: a `'static` representation, on either heap. A type without lifetime
+///     parameters is `simple` when it says nothing.
+///   - `complex`: an unfrozen type whose frozen form is another type; on the unfrozen heap
+///     only. A type with lifetime parameters is `complex` when it says nothing, and one
+///     without them that is the unfrozen half of such a pair says so.
+///   - `complex_and_frozen`: `T<'v>` is its own frozen form, freezing to `T<'static>`:
+///     `complex` on the unfrozen heap and `frozen` on the frozen heap.
+///   - `frozen`: a frozen form; on the frozen heap only.
+///   - `by_hand`: nothing is written, for a representation that is built from a recipe
+///     rather than by value.
+///
+///   A block that is generic over a Rust type gets nothing when it says nothing; with
+///   `alloc`, the impls are written for the block's parameters with their bounds, and not
+///   with its `where` clause.
+/// - `no_freeze`: the type is never frozen. It need not be `StarlarkPagable`, and is
+///   allocated with `alloc_complex_no_freeze`. Not together with `alloc`.
 /// - `type_expr = by_hand`: do not write the type's `StarlarkTypeExpr`,
 ///   `StarlarkTypeExprStable` and `Keyed` impls. For a type that writes them
 ///   itself because its Rust type is generic and only one instantiation is the `StarlarkType`:
@@ -274,9 +274,6 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 ///
 /// - `methods = TABLE`: a [`#[starlark_methods]`](macro@starlark_methods) table of members of
 ///   the type that are declared apart from the block.
-///
-/// At most one of `skip_vtable`, `no_freeze`, `frozen_vtable` may be given, and at most one
-/// of `no_freeze` and `alloc`.
 ///
 /// A function of the block that is marked `#[starlark(method)]` or `#[starlark(attribute)]`
 /// is a method or an attribute of the type, and not a function of the trait, whatever its

@@ -52,7 +52,6 @@ struct StarlarkValueAttrs {
     /// The `type()` string. Required unless the impl is a representation that names its
     /// `Type`, whose string it is then.
     typ: Option<syn::Expr>,
-    frozen_form: FrozenForm,
     alloc: AllocMode,
     /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr` and
     /// `StarlarkTypeExprStable` impls. A container does: its Rust type is
@@ -68,38 +67,23 @@ struct StarlarkValueAttrs {
 /// `ImplStarlarkValue::alloc_impls`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum AllocMode {
-    /// Decided by the shape of `Self`'s generics and what the type freezes into.
+    /// Decided by the shape of `Self`'s generics.
     Default,
     /// `alloc = simple`: a `'static` representation, on either heap.
     Simple,
-    /// `alloc = complex`: traced and frozen by its `Freeze` impl; also on the frozen heap when
-    /// `frozen_vtable` says the type is its own frozen form.
+    /// `alloc = complex`: an unfrozen type whose frozen form is another type. Traced, frozen
+    /// by its `Freeze` impl, and only on the unfrozen heap.
     Complex,
     /// `alloc = complex_and_frozen`: a `T<'v>` that is its own frozen form, as `complex` on
     /// the unfrozen heap and as `frozen` on the frozen heap.
     ComplexAndFrozen,
-    /// `no_freeze`: traced, never frozen, and only on the unfrozen heap.
+    /// `no_freeze`: traced, never frozen, and only on the unfrozen heap. It need not be
+    /// `StarlarkPagable + Sync`.
     ComplexNoFreeze,
     /// `alloc = frozen`: a frozen form, only on the frozen heap.
     Frozen,
     /// `alloc = by_hand`: the representation writes its own impls, as an inline one must.
     ByHand,
-}
-
-/// What the type freezes into, which decides the allocation impls without an `alloc = ...`,
-/// see `ImplStarlarkValue::alloc_impls`. At most one of the flags may be given.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum FrozenForm {
-    /// Decided by the shape of `Self`'s generics.
-    Default,
-    /// `skip_vtable`: an unfrozen type whose frozen form is another type.
-    Other,
-    /// `no_freeze`: the type is never frozen, and is allocated so, and need not be
-    /// `StarlarkPagable + Sync`.
-    Never,
-    /// `frozen_vtable`: a lifetime-parameterized `T<'v>` is its own frozen form, and is
-    /// allocated in a frozen heap. Requires `T<'static>: StarlarkPagable + Sync`.
-    Itself,
 }
 
 impl StarlarkValueAttrs {
@@ -111,17 +95,6 @@ impl StarlarkValueAttrs {
             ));
         }
         self.alloc = mode;
-        Ok(())
-    }
-
-    fn set_frozen_form(&mut self, name: &syn::Ident, mode: FrozenForm) -> syn::Result<()> {
-        if self.frozen_form != FrozenForm::Default {
-            return Err(syn::Error::new_spanned(
-                name,
-                "at most one of `skip_vtable`, `no_freeze`, `frozen_vtable` may be given",
-            ));
-        }
-        self.frozen_form = mode;
         Ok(())
     }
 }
@@ -137,7 +110,6 @@ impl syn::parse::Parse for StarlarkValueAttrs {
         };
         let mut attrs = StarlarkValueAttrs {
             typ,
-            frozen_form: FrozenForm::Default,
             alloc: AllocMode::Default,
             type_expr_by_hand: false,
             methods: None,
@@ -155,13 +127,8 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                 }
             }
             let name = input.parse::<syn::Ident>()?;
-            if name == "skip_vtable" {
-                attrs.set_frozen_form(&name, FrozenForm::Other)?;
-            } else if name == "no_freeze" {
-                attrs.set_frozen_form(&name, FrozenForm::Never)?;
+            if name == "no_freeze" {
                 attrs.set_alloc_mode(&name, AllocMode::ComplexNoFreeze)?;
-            } else if name == "frozen_vtable" {
-                attrs.set_frozen_form(&name, FrozenForm::Itself)?;
             } else if name == "methods" {
                 input.parse::<syn::Token![=]>()?;
                 if attrs.methods.is_some() {
@@ -198,7 +165,7 @@ impl syn::parse::Parse for StarlarkValueAttrs {
             } else {
                 return Err(syn::Error::new_spanned(
                     name,
-                    "unknown attribute, allowed attributes are `skip_vtable`, `no_freeze`, `frozen_vtable`, `alloc = ...`, `methods = ...`, `type_expr = by_hand`",
+                    "unknown attribute, allowed attributes are `no_freeze`, `alloc = ...`, `methods = ...`, `type_expr = by_hand`",
                 ));
             }
         }
@@ -876,56 +843,40 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// Refuses a flag that does not fit the type.
-    fn check_flags(&self) -> syn::Result<()> {
-        let err = |msg: &str| Err(syn::Error::new_spanned(&self.input.self_ty, msg));
-        match (self.generics_shape(), self.attrs.frozen_form) {
-            (GenericsShape::Other, FrozenForm::Itself) => {
-                err("`frozen_vtable` needs a self type that is concrete apart from lifetimes")
-            }
-            (GenericsShape::None, FrozenForm::Itself) => err(
-                "`frozen_vtable` is redundant: a type without lifetime parameters is \
-                 its own frozen form by default",
-            ),
-            (GenericsShape::LifetimesOnly, FrozenForm::Itself) if self.has_fn("is_special") => err(
-                "`frozen_vtable` cannot be combined with a custom `is_special`: a \
-                 special type is not allocated as a simple value",
-            ),
-            _ => Ok(()),
+    /// Refuses an `alloc = ...` or a `no_freeze` that would be ignored.
+    fn check_alloc(&self) -> syn::Result<()> {
+        let ignored = !matches!(self.attrs.alloc, AllocMode::Default | AllocMode::ByHand);
+        if ignored && self.has_fn("is_special") {
+            return Err(syn::Error::new_spanned(
+                &self.input.self_ty,
+                "`alloc = ...` and `no_freeze` do nothing next to a custom `is_special`: a \
+                 special type has its own allocation",
+            ));
         }
+        Ok(())
     }
 
     /// The `AllocRepresentation` and `AllocFrozenRepresentation` impls for `Self`, from
-    /// `alloc = ...`, or failing that from the shape of `Self`'s generics and the flags: a
-    /// type without lifetimes is simple, one with lifetimes is complex, a
-    /// `frozen_vtable` type is a frozen form, `no_freeze` and `is_special` say what they say.
-    /// `skip_vtable` on a type without lifetimes is an unfrozen type whose frozen form is
-    /// another type, so it is complex too. A block that is generic over a type gets nothing
-    /// unless it says `alloc = ...`.
+    /// `alloc = ...` or `no_freeze`, or failing that from the shape of `Self`'s generics: a
+    /// type without lifetimes is simple, and one with lifetimes is complex. A block that is
+    /// generic over a type gets nothing unless it says `alloc = ...`, and neither does a
+    /// type with a custom `is_special`.
     fn alloc_impls(&self) -> proc_macro2::TokenStream {
         if self.impl_of == ImplOf::Type || self.has_fn("is_special") {
             return proc_macro2::TokenStream::new();
         }
         let mode = match self.attrs.alloc {
-            AllocMode::Default => match (self.generics_shape(), self.attrs.frozen_form) {
-                (GenericsShape::Other, _) => return proc_macro2::TokenStream::new(),
-                (GenericsShape::None, FrozenForm::Default) => AllocMode::Simple,
-                (GenericsShape::None, FrozenForm::Other)
-                | (GenericsShape::LifetimesOnly, FrozenForm::Default | FrozenForm::Other) => {
-                    AllocMode::Complex
-                }
-                (_, FrozenForm::Never) => AllocMode::ComplexNoFreeze,
-                (_, FrozenForm::Itself) => AllocMode::Frozen,
+            AllocMode::Default => match self.generics_shape() {
+                GenericsShape::Other => return proc_macro2::TokenStream::new(),
+                GenericsShape::None => AllocMode::Simple,
+                GenericsShape::LifetimesOnly => AllocMode::Complex,
             },
             mode => mode,
         };
         let (unfrozen, frozen): (Option<syn::Ident>, bool) = match mode {
             AllocMode::ByHand => return proc_macro2::TokenStream::new(),
             AllocMode::Simple => (Some(syn::parse_quote!(alloc_simple)), true),
-            AllocMode::Complex => (
-                Some(syn::parse_quote!(alloc_complex)),
-                self.attrs.frozen_form == FrozenForm::Itself,
-            ),
+            AllocMode::Complex => (Some(syn::parse_quote!(alloc_complex)), false),
             AllocMode::ComplexAndFrozen => (Some(syn::parse_quote!(alloc_complex)), true),
             AllocMode::ComplexNoFreeze => (Some(syn::parse_quote!(alloc_complex_no_freeze)), false),
             AllocMode::Frozen => (None, true),
@@ -1218,12 +1169,12 @@ fn derive_starlark_value_impl(
 
     if impl_starlark_value.impl_of == ImplOf::Type {
         // A type whose representations are elsewhere: nothing is allocated as it, so there is
-        // nothing to say about freezing and nothing to unpack.
-        if impl_starlark_value.attrs.frozen_form != FrozenForm::Default {
+        // nothing to say about allocation and nothing to unpack.
+        if impl_starlark_value.attrs.alloc != AllocMode::Default {
             return Err(syn::Error::new_spanned(
                 &input.self_ty,
-                "an `impl StarlarkType` takes only `type = ...`; how a value freezes is the \
-                 representations'",
+                "an `impl StarlarkType` takes no `alloc = ...` and no `no_freeze`; how a value \
+                 is allocated is the representations'",
             ));
         }
         return impl_starlark_value.type_impl(input.items.clone());
@@ -1239,7 +1190,7 @@ fn derive_starlark_value_impl(
         .any(|item| matches!(item, syn::ImplItem::Type(t) if t.ident == "Type"));
 
     let please_use_starlark_type_macro = impl_starlark_value.please_use_starlark_type_macro()?;
-    impl_starlark_value.check_flags()?;
+    impl_starlark_value.check_alloc()?;
     let alloc_impls = impl_starlark_value.alloc_impls();
     let mut rep_impl = input.clone();
     rep_impl.items = rep_items;

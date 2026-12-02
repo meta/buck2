@@ -206,59 +206,65 @@ impl<'v, V: RecordVariant> RecordTypeGen<'v, V> {
     /// What `export_as` does: give the type its name, once.
     fn export_as(&self, variable_name: &str) -> crate::Result<()> {
         V::get_or_init_ty(&self.ty_record_data, || {
-            let fields: MiniFixedSortedMap<String, Ty> = self
-                .fields
-                .iter()
-                .map(|(name, field)| (name.clone(), field.ty()))
-                .collect();
-
-            let ty_record = Ty::custom(TyUser::new(
-                variable_name.to_owned(),
-                TyStarlarkValue::new::<Record>(),
-                self.id,
-                TyUserParams {
-                    matcher: Some(TypeMatcherFactory::new(RecordTypeMatcher { id: self.id })),
-                    fields: TyUserFields {
-                        known: fields,
-                        unknown: false,
-                    },
-                    ..TyUserParams::default()
-                },
-            )?);
-
-            let ty_record_type = Ty::custom(TyUser::new(
-                format!("record[{variable_name}]"),
-                TyStarlarkValue::new::<RecordType>(),
-                TypeInstanceId::from_identity(StarlarkTypeIdDomain::RecordTypeOfType, &self.id),
-                TyUserParams {
-                    callable: Some(TyCallable::new(
-                        ParamSpec::new_named_only(self.fields.iter().map(|(name, field)| {
-                            (
-                                ArcStr::from(name.as_str()),
-                                if field.default.is_some() {
-                                    ParamIsRequired::No
-                                } else {
-                                    ParamIsRequired::Yes
-                                },
-                                field.ty(),
-                            )
-                        }))?,
-                        ty_record.dupe(),
-                    )),
-                    ..TyUserParams::default()
-                },
-            )?);
-
-            Ok(Arc::new(TyRecordData {
-                name: variable_name.to_owned(),
-                ty_record,
-                ty_record_type,
-                parameter_spec_prototype: Self::make_parameter_spec_prototype(
-                    variable_name,
-                    &self.fields,
-                ),
-            }))
+            Self::named_type_data(variable_name, self.id, &self.fields)
         })
+    }
+
+    /// What a record type called `name` knows once it has the name: the name, the types of
+    /// an instance and of the type itself, and the constructor's signature.
+    fn named_type_data(
+        name: &str,
+        id: TypeInstanceId,
+        fields: &SmallMap<String, Field<'_>>,
+    ) -> crate::Result<Arc<TyRecordData>> {
+        let field_types: MiniFixedSortedMap<String, Ty> = fields
+            .iter()
+            .map(|(name, field)| (name.clone(), field.ty()))
+            .collect();
+
+        let ty_record = Ty::custom(TyUser::new(
+            name.to_owned(),
+            TyStarlarkValue::new::<Record>(),
+            id,
+            TyUserParams {
+                matcher: Some(TypeMatcherFactory::new(RecordTypeMatcher { id })),
+                fields: TyUserFields {
+                    known: field_types,
+                    unknown: false,
+                },
+                ..TyUserParams::default()
+            },
+        )?);
+
+        let ty_record_type = Ty::custom(TyUser::new(
+            format!("record[{name}]"),
+            TyStarlarkValue::new::<RecordType>(),
+            TypeInstanceId::from_identity(StarlarkTypeIdDomain::RecordTypeOfType, &id),
+            TyUserParams {
+                callable: Some(TyCallable::new(
+                    ParamSpec::new_named_only(fields.iter().map(|(name, field)| {
+                        (
+                            ArcStr::from(name.as_str()),
+                            if field.default.is_some() {
+                                ParamIsRequired::No
+                            } else {
+                                ParamIsRequired::Yes
+                            },
+                            field.ty(),
+                        )
+                    }))?,
+                    ty_record.dupe(),
+                )),
+                ..TyUserParams::default()
+            },
+        )?);
+
+        Ok(Arc::new(TyRecordData {
+            name: name.to_owned(),
+            ty_record,
+            ty_record_type,
+            parameter_spec_prototype: Self::make_parameter_spec_prototype(name, fields),
+        }))
     }
 
     pub(super) fn instance_ty(&self) -> Ty {

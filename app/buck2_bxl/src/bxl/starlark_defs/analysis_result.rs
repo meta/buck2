@@ -17,9 +17,7 @@ use buck2_build_api::interpreter::rule_defs::provider::dependency::Dependency;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::FrozenValueTyped;
 use starlark::values::Heap;
@@ -57,12 +55,9 @@ impl StarlarkAnalysisResult {
 
 starlark_simple_value!(StarlarkAnalysisResult);
 
-#[starlark_value(type = "bxl.AnalysisResult", methods = starlark_analysis_result_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAnalysisResult {}
-
 /// The result of running an analysis in bxl.
-#[starlark_module]
-fn starlark_analysis_result_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.AnalysisResult")]
+impl<'v> StarlarkValue<'v> for StarlarkAnalysisResult {
     /// Access the providers of the rule. Returns a `ProviderCollection` the same as accessing
     /// providers of dependencies within a rule implementation.
     ///
@@ -75,7 +70,8 @@ fn starlark_analysis_result_methods(builder: &mut MethodsBuilder) {
     ///     providers = ctx.analysis("//:bin").providers()
     ///     ctx.output.print(providers[FooInfo])
     /// ```
-    fn providers<'v>(
+    #[starlark(method)]
+    fn providers(
         this: &'v StarlarkAnalysisResult,
         heap: Heap<'v>,
     ) -> starlark::Result<FrozenValueTyped<'v, ProviderCollection<'v>>> {
@@ -102,7 +98,8 @@ fn starlark_analysis_result_methods(builder: &mut MethodsBuilder) {
     ///         ctx.output.print(info.path)
     ///         ctx.output.print(info.value)
     /// ```
-    fn providers_info<'v>(
+    #[starlark(method)]
+    fn providers_info(
         this: &'v StarlarkAnalysisResult,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -137,7 +134,8 @@ fn starlark_analysis_result_methods(builder: &mut MethodsBuilder) {
     ///         if analysis:
     ///             ctx.output.print(analysis.label())
     /// ```
-    fn label<'v>(
+    #[starlark(method)]
+    fn label(
         this: &StarlarkAnalysisResult,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredProvidersLabel>> {
@@ -160,7 +158,8 @@ fn starlark_analysis_result_methods(builder: &mut MethodsBuilder) {
     ///     node = ctx.configured_targets("root//bin:the_binary")
     ///     dependency = ctx.analysis(node).as_dependency()
     /// ```
-    fn as_dependency<'v>(
+    #[starlark(method)]
+    fn as_dependency(
         this: &'v StarlarkAnalysisResult,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, Dependency<'v>>> {

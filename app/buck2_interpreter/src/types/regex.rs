@@ -16,7 +16,6 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Freeze;
@@ -93,22 +92,11 @@ impl StarlarkBuckRegex {
     }
 }
 
-#[starlark_value(type = "BuckRegex", methods = regex_methods)] // "regex" is used for "experimental_regex" in starlark-rust.
-impl<'v> StarlarkValue<'v> for StarlarkBuckRegex {}
-
-impl Display for StarlarkBuckRegex {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        // TODO(nga): should use starlark string repr.
-        write!(f, "regex({:?})", self.as_str())
-    }
-}
-
-starlark_simple_value!(StarlarkBuckRegex);
-
 /// Type created by the [`regex`](../#regex) function.
-#[starlark_module]
-fn regex_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "BuckRegex")] // "regex" is used for "experimental_regex" in starlark-rust.
+impl<'v> StarlarkValue<'v> for StarlarkBuckRegex {
     /// Determine if the regex matches any substring of the given string.
+    #[starlark(method)]
     fn r#match(
         this: &StarlarkBuckRegex,
         #[starlark(require = pos)] str: &str,
@@ -122,7 +110,8 @@ fn regex_methods(builder: &mut MethodsBuilder) {
     ///
     /// Behaves like calling `match` on each element, but is significantly faster on large
     /// lists because it crosses from Starlark into native code only once.
-    fn any_match<'v>(
+    #[starlark(method)]
+    fn any_match(
         this: &StarlarkBuckRegex,
         #[starlark(require = pos)] strings: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
     ) -> starlark::Result<bool> {
@@ -135,7 +124,8 @@ fn regex_methods(builder: &mut MethodsBuilder) {
     ///
     /// Behaves like calling `match` on each element, but is significantly faster on large
     /// lists because it crosses from Starlark into native code only once.
-    fn all_match<'v>(
+    #[starlark(method)]
+    fn all_match(
         this: &StarlarkBuckRegex,
         #[starlark(require = pos)] strings: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,
     ) -> starlark::Result<bool> {
@@ -155,6 +145,7 @@ fn regex_methods(builder: &mut MethodsBuilder) {
     /// result = regex_pattern.replace_all("foo bar foo", "baz")
     /// ```
     /// `result` equals `"baz bar baz"` in this example
+    #[starlark(method)]
     fn r#replace_all(
         this: &StarlarkBuckRegex,
         #[starlark(require = pos)] haystack: &str,
@@ -163,6 +154,15 @@ fn regex_methods(builder: &mut MethodsBuilder) {
         Ok(this.replace_all(haystack, replacement).into_owned())
     }
 }
+
+impl Display for StarlarkBuckRegex {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // TODO(nga): should use starlark string repr.
+        write!(f, "regex({:?})", self.as_str())
+    }
+}
+
+starlark_simple_value!(StarlarkBuckRegex);
 
 #[starlark_module]
 pub fn register_buck_regex(builder: &mut GlobalsBuilder) {

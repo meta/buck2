@@ -23,7 +23,6 @@ use pagable::Pagable;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -103,7 +102,13 @@ impl fmt::Display for ArtifactTag {
 
 starlark_simple_value!(ArtifactTag);
 
-#[starlark_value(type = "ArtifactTag", methods = artifact_tag_methods)]
+/// An `ArtifactTag` is used to associate inputs and outputs in an action.
+/// Tags are typically used with dependency files (dep files) to track which inputs are actually used
+/// during action execution, enabling more accurate incremental builds.
+///
+/// For complete documentation including examples and the full workflow, see
+/// [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
+#[starlark_value(type = "ArtifactTag")]
 impl<'v> StarlarkValue<'v> for ArtifactTag {
     fn equals(this: &Self, other: &Self) -> bool {
         this == other
@@ -112,16 +117,7 @@ impl<'v> StarlarkValue<'v> for ArtifactTag {
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         Hash::hash(this, hasher);
     }
-}
 
-/// An `ArtifactTag` is used to associate inputs and outputs in an action.
-/// Tags are typically used with dependency files (dep files) to track which inputs are actually used
-/// during action execution, enabling more accurate incremental builds.
-///
-/// For complete documentation including examples and the full workflow, see
-/// [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
-#[starlark_module]
-fn artifact_tag_methods(_: &mut MethodsBuilder) {
     /// Tag both input and output artifacts with this tag.
     ///
     /// When artifacts are tagged, artifact visitors (like those used during action execution)
@@ -136,7 +132,8 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     /// Returns:
     ///     The tagged value. If `inner` is command-line-like, returns a tagged command line;
     ///     otherwise returns a tagged value.
-    fn tag_artifacts<'v>(
+    #[starlark(method)]
+    fn tag_artifacts(
         this: &ArtifactTag,
         inner: Value<'v>,
         heap: Heap<'v>,
@@ -167,7 +164,8 @@ fn artifact_tag_methods(_: &mut MethodsBuilder) {
     /// Returns:
     ///     The tagged value with tags applied only to inputs. If `inner` is command-line-like,
     ///     returns a tagged command line; otherwise returns a tagged value.
-    fn tag_inputs<'v>(
+    #[starlark(method)]
+    fn tag_inputs(
         this: &ArtifactTag,
         inner: Value<'v>,
         heap: Heap<'v>,

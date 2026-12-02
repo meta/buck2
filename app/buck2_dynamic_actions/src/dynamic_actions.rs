@@ -12,8 +12,6 @@ use std::cell::RefCell;
 
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::values::FrozenValueTyped;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -43,11 +41,6 @@ pub struct StarlarkDynamicActions<'v> {
 }
 
 // TODO(nero): the type name is not aligan with the registered type `DynamicActions`, fix it.
-#[starlark_value(type = "DynamicAction", no_freeze, methods = dynamic_actions_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkDynamicActions<'v> {
-    // Used to add type documentation to the generated documentation
-}
-
 /// A dynamic action ready to be passed to `ctx.actions.dynamic_output_new()`.
 ///
 /// `DynamicActions` represents a deferred computation that will read artifact contents and produce
@@ -68,5 +61,5 @@ impl<'v> StarlarkValue<'v> for StarlarkDynamicActions<'v> {
 /// ```
 ///
 /// See `dynamic_actions()` and `DynamicActionsCallable` for details on creating the factory function.
-#[starlark_module]
-fn dynamic_actions_methods(builder: &mut MethodsBuilder) {}
+#[starlark_value(type = "DynamicAction", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkDynamicActions<'v> {}

@@ -46,9 +46,7 @@ use dupe::Dupe;
 use either::Either;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -408,25 +406,9 @@ impl StarlarkLazy {
     }
 }
 
-#[starlark_value(type = "bxl.Lazy", methods = lazy_operation_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkLazy {}
-
-async fn analysis(
-    dice: &mut DiceComputations<'_>,
-    label: &ConfiguredProvidersLabel,
-) -> buck2_error::Result<StarlarkAnalysisResult> {
-    let maybe_result = dice.get_analysis_result(label.target()).await.ok()?;
-    match maybe_result {
-        MaybeCompatible::Incompatible(reason) => Err(reason.to_err()),
-        MaybeCompatible::Compatible(result) => {
-            Ok(StarlarkAnalysisResult::new(result.lookup(label)?))
-        }
-    }
-}
-
 /// bxl.Lazy can be resolved to the actual result. The computation only happens when called `.resolve()` or `.catch().resolve()`.
-#[starlark_module]
-fn lazy_operation_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.Lazy")]
+impl<'v> StarlarkValue<'v> for StarlarkLazy {
     /// Resolve the operation to the final result.
     /// When called via `.catch().resolve()`, the error will be caught and returned as a [`bxl.Result`](../Result).
     /// Otherwise, it will return the raw type without catching the error.
@@ -437,7 +419,8 @@ fn lazy_operation_methods(builder: &mut MethodsBuilder) {
     ///     target = ctx.configured_targets("cell//path/to:target")
     ///     analysis_result = ctx.lazy.analysis(target).resolve()
     /// ```
-    fn resolve<'v>(
+    #[starlark(method)]
+    fn resolve(
         this: &StarlarkLazy,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -459,11 +442,22 @@ fn lazy_operation_methods(builder: &mut MethodsBuilder) {
     ///     target = ctx.configured_targets("cell//path/to:target")
     ///     analysis_result = ctx.lazy.analysis(target).catch().resolve()
     /// ```
-    fn catch<'v>(
-        this: &StarlarkLazy,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
+    #[starlark(method)]
+    fn catch(this: &StarlarkLazy, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         let lazy = Arc::new(LazyOperation::Catch(this.lazy.dupe()));
         Ok(ValueOf::alloc(heap, StarlarkLazy { lazy }))
+    }
+}
+
+async fn analysis(
+    dice: &mut DiceComputations<'_>,
+    label: &ConfiguredProvidersLabel,
+) -> buck2_error::Result<StarlarkAnalysisResult> {
+    let maybe_result = dice.get_analysis_result(label.target()).await.ok()?;
+    match maybe_result {
+        MaybeCompatible::Incompatible(reason) => Err(reason.to_err()),
+        MaybeCompatible::Compatible(result) => {
+            Ok(StarlarkAnalysisResult::new(result.lookup(label)?))
+        }
     }
 }

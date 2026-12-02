@@ -14,7 +14,6 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Freeze;
 use starlark::values::FreezeError;
 use starlark::values::Heap;
@@ -140,7 +139,7 @@ fn validate_validation_spec<'v>(spec: &StarlarkValidationSpec<'v>) -> buck2_erro
     Ok(())
 }
 
-#[starlark_value(type = "ValidationSpec", methods = validation_spec_methods)]
+#[starlark_value(type = "ValidationSpec")]
 impl<'v> StarlarkValue<'v> for StarlarkValidationSpec<'v> {
     #[starlark(constructor)]
     fn ValidationSpec(
@@ -157,23 +156,17 @@ impl<'v> StarlarkValue<'v> for StarlarkValidationSpec<'v> {
         validate_validation_spec(&result)?;
         Ok(heap.alloc(result))
     }
-}
 
-#[starlark_module]
-fn validation_spec_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
     /// Unique name identifying this validation within its `ValidationInfo`.
-    fn name<'v>(
-        this: &'v StarlarkValidationSpec,
-        heap: Heap<'v>,
-    ) -> starlark::Result<StringValue<'v>> {
+    fn name(this: &'v StarlarkValidationSpec, heap: Heap<'v>) -> starlark::Result<StringValue<'v>> {
         Ok(heap.alloc(AllocStrIntern(this.name())))
     }
 
     #[starlark(attribute)]
     /// Whether this validation is skipped by default (only run when explicitly
     /// enabled via `--enable-optional-validations <name>`).
-    fn optional<'v>(this: &'v StarlarkValidationSpec) -> starlark::Result<bool> {
+    fn optional(this: &'v StarlarkValidationSpec) -> starlark::Result<bool> {
         Ok(this.optional())
     }
 
@@ -212,7 +205,7 @@ fn validation_spec_methods(builder: &mut MethodsBuilder) {
     ///
     /// See [Writing the validator](https://buck2.build/docs/rule_authors/validation/#writing-the-validator)
     /// in the Validations guide for end-to-end examples.
-    fn validation_result<'v>(
+    fn validation_result(
         this: &'v StarlarkValidationSpec,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {

@@ -26,9 +26,7 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
@@ -73,8 +71,194 @@ pub(crate) struct StarlarkAQueryCtx<'v> {
     global_cfg_options_override: GlobalCfgOptions,
 }
 
-#[starlark_value(type = "bxl.AqueryContext", no_freeze, methods = aquery_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {}
+/// The context for performing `aquery` operations in bxl. The functions offered on this ctx are
+/// the same behaviour as the query functions available within aquery command.
+///
+/// An instance may be obtained with [`bxl.Context.aquery()`](../Context/#contextaquery).
+///
+/// Query results are `target_set`s of `action_query_node`s, which supports iteration,
+/// indexing, `len()`, set addition/subtraction, and `equals()`.
+///
+/// Actions can be specified as:
+/// - Target expressions (configured targets/providers)
+/// - Existing action query nodes or target sets
+/// - `bxl.Action` objects (obtained from `ctx.audit().output()`)
+#[starlark_value(type = "bxl.AqueryContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAQueryCtx<'v> {
+    /// The deps query for finding the transitive closure of dependencies.
+    #[starlark(method)]
+    fn deps(
+        this: &StarlarkAQueryCtx<'v>,
+        // TODO(nga): parameters should be either positional or named, not both.
+        universe: UnpackActionNodes<'v>,
+        #[starlark(default = NoneType)] depth: NoneOr<i32>,
+        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this
+            .ctx
+            .via_dice(eval, |dice| {
+                dice.via(|dice| {
+                    async {
+                        let filter = filter
+                            .into_option()
+                            .map(buck2_query_parser::parse_expr)
+                            .transpose()?;
+
+                        let universe = unpack_action_nodes(this, dice, universe).await?;
+
+                        let aquery_env =
+                            get_aquery_env(&this.ctx, &this.global_cfg_options_override).await?;
+                        aquery_env
+                            .deps(
+                                dice,
+                                &universe,
+                                depth.into_option().into(),
+                                filter
+                                    .as_ref()
+                                    .map(|span| CapturedExpr { expr: span })
+                                    .as_ref(),
+                            )
+                            .await
+                    }
+                    .boxed_local()
+                })
+            })
+            .map(StarlarkTargetSet::from)?;
+        Ok(eval.heap().alloc(set))
+    }
+
+    /// Obtain all the actions declared within the analysis of a given target.
+    ///
+    /// This operation only makes sense on a target literal (it is a simple passthrough when passed
+    /// an action).
+    #[starlark(method)]
+    fn all_actions(
+        this: &StarlarkAQueryCtx<'v>,
+        // TODO(nga): parameters should be either positional or named, not both.
+        targets: UnpackActionNodes<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this
+            .ctx
+            .via_dice(eval, |dice| {
+                dice.via(|dice| {
+                    async {
+                        let targets = unpack_action_nodes(this, dice, targets).await?;
+                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
+                            .await?
+                            .all_actions(dice, &targets)
+                            .await
+                    }
+                    .boxed_local()
+                })
+            })
+            .map(StarlarkTargetSet::from)?;
+        Ok(eval.heap().alloc(set))
+    }
+
+    /// Obtain the actions for all the outputs provided by the `DefaultInfo` for the targets passed
+    /// as input. This includes both the `default_outputs` and `other_outputs`.
+    ///
+    /// This operation only makes sense on a target literal (it does nothing if passed something
+    /// else).
+    #[starlark(method)]
+    fn all_outputs(
+        this: &StarlarkAQueryCtx<'v>,
+        // TODO(nga): parameters should be either positional or named, not both.
+        targets: UnpackActionNodes<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this
+            .ctx
+            .via_dice(eval, |dice| {
+                dice.via(|dice| {
+                    async {
+                        let targets = unpack_action_nodes(this, dice, targets).await?;
+
+                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
+                            .await?
+                            .all_outputs(dice, &targets)
+                            .await
+                    }
+                    .boxed_local()
+                })
+            })
+            .map(StarlarkTargetSet::from)?;
+        Ok(eval.heap().alloc(set))
+    }
+
+    /// The attrfilter query for rule attribute filtering.
+    #[starlark(method)]
+    fn attrfilter(
+        this: &StarlarkAQueryCtx<'v>,
+        // TODO(nga): parameters should be either positional or named, not both.
+        attr: &str,
+        value: &str,
+        targets: UnpackActionNodes<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
+        let set = this.ctx.via_dice(eval, |dice| {
+            dice.via(|dice| {
+                async {
+                    let targets = unpack_action_nodes(this, dice, targets).await?;
+
+                    targets
+                        .attrfilter(attr, &|v| Ok(v == value))
+                        .map(StarlarkTargetSet::from)
+                }
+                .boxed_local()
+            })
+        })?;
+        Ok(eval.heap().alloc(set))
+    }
+
+    /// Evaluates some general query string. `query_args` can be a target_set of unconfigured nodes, or
+    /// a list of strings. Returns a `dict` of target labels mapped to their `target_set` results if `query_args`
+    /// was passed in, otherwise returns a single `target_set`.
+    ///
+    /// Sample usage:
+    /// ```python
+    /// def _impl_eval(ctx):
+    ///     result = ctx.aquery().eval(":foo")
+    ///     ctx.output.print(result)
+    /// ```
+    #[starlark(method)]
+    fn eval(
+        this: &StarlarkAQueryCtx<'v>,
+        query: &'v str,
+        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let query_args = match query_args {
+            NoneOr::None => Vec::new(),
+            NoneOr::Other(query_args) => query_args.into_strings()?,
+        };
+
+        let heap = eval.heap();
+
+        Ok(this.ctx.via_dice(eval, |dice| {
+            dice.via(|dice| {
+                async {
+                    parse_query_evaluation_result(
+                        QUERY_FRONTEND
+                            .get()?
+                            .eval_aquery(
+                                dice,
+                                &this.ctx.working_dir()?,
+                                query,
+                                &query_args,
+                                this.global_cfg_options_override.clone(),
+                            )
+                            .await?,
+                        heap,
+                    )
+                }
+                .boxed_local()
+            })
+        })?)
+    }
+}
 
 impl<'v> StarlarkAQueryCtx<'v> {
     pub(crate) fn new(
@@ -173,187 +357,4 @@ async fn unpack_action_nodes<'v>(
     }
 
     Ok(result)
-}
-/// The context for performing `aquery` operations in bxl. The functions offered on this ctx are
-/// the same behaviour as the query functions available within aquery command.
-///
-/// An instance may be obtained with [`bxl.Context.aquery()`](../Context/#contextaquery).
-///
-/// Query results are `target_set`s of `action_query_node`s, which supports iteration,
-/// indexing, `len()`, set addition/subtraction, and `equals()`.
-///
-/// Actions can be specified as:
-/// - Target expressions (configured targets/providers)
-/// - Existing action query nodes or target sets
-/// - `bxl.Action` objects (obtained from `ctx.audit().output()`)
-#[starlark_module]
-fn aquery_methods(builder: &mut MethodsBuilder) {
-    /// The deps query for finding the transitive closure of dependencies.
-    fn deps<'v>(
-        this: &StarlarkAQueryCtx<'v>,
-        // TODO(nga): parameters should be either positional or named, not both.
-        universe: UnpackActionNodes<'v>,
-        #[starlark(default = NoneType)] depth: NoneOr<i32>,
-        #[starlark(default = NoneType)] filter: NoneOr<&'v str>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
-        let set = this
-            .ctx
-            .via_dice(eval, |dice| {
-                dice.via(|dice| {
-                    async {
-                        let filter = filter
-                            .into_option()
-                            .map(buck2_query_parser::parse_expr)
-                            .transpose()?;
-
-                        let universe = unpack_action_nodes(this, dice, universe).await?;
-
-                        let aquery_env =
-                            get_aquery_env(&this.ctx, &this.global_cfg_options_override).await?;
-                        aquery_env
-                            .deps(
-                                dice,
-                                &universe,
-                                depth.into_option().into(),
-                                filter
-                                    .as_ref()
-                                    .map(|span| CapturedExpr { expr: span })
-                                    .as_ref(),
-                            )
-                            .await
-                    }
-                    .boxed_local()
-                })
-            })
-            .map(StarlarkTargetSet::from)?;
-        Ok(eval.heap().alloc(set))
-    }
-
-    /// Obtain all the actions declared within the analysis of a given target.
-    ///
-    /// This operation only makes sense on a target literal (it is a simple passthrough when passed
-    /// an action).
-    fn all_actions<'v>(
-        this: &StarlarkAQueryCtx<'v>,
-        // TODO(nga): parameters should be either positional or named, not both.
-        targets: UnpackActionNodes<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
-        let set = this
-            .ctx
-            .via_dice(eval, |dice| {
-                dice.via(|dice| {
-                    async {
-                        let targets = unpack_action_nodes(this, dice, targets).await?;
-                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
-                            .await?
-                            .all_actions(dice, &targets)
-                            .await
-                    }
-                    .boxed_local()
-                })
-            })
-            .map(StarlarkTargetSet::from)?;
-        Ok(eval.heap().alloc(set))
-    }
-
-    /// Obtain the actions for all the outputs provided by the `DefaultInfo` for the targets passed
-    /// as input. This includes both the `default_outputs` and `other_outputs`.
-    ///
-    /// This operation only makes sense on a target literal (it does nothing if passed something
-    /// else).
-    fn all_outputs<'v>(
-        this: &StarlarkAQueryCtx<'v>,
-        // TODO(nga): parameters should be either positional or named, not both.
-        targets: UnpackActionNodes<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
-        let set = this
-            .ctx
-            .via_dice(eval, |dice| {
-                dice.via(|dice| {
-                    async {
-                        let targets = unpack_action_nodes(this, dice, targets).await?;
-
-                        get_aquery_env(&this.ctx, &this.global_cfg_options_override)
-                            .await?
-                            .all_outputs(dice, &targets)
-                            .await
-                    }
-                    .boxed_local()
-                })
-            })
-            .map(StarlarkTargetSet::from)?;
-        Ok(eval.heap().alloc(set))
-    }
-
-    /// The attrfilter query for rule attribute filtering.
-    fn attrfilter<'v>(
-        this: &StarlarkAQueryCtx<'v>,
-        // TODO(nga): parameters should be either positional or named, not both.
-        attr: &str,
-        value: &str,
-        targets: UnpackActionNodes<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ActionQueryNode>>> {
-        let set = this.ctx.via_dice(eval, |dice| {
-            dice.via(|dice| {
-                async {
-                    let targets = unpack_action_nodes(this, dice, targets).await?;
-
-                    targets
-                        .attrfilter(attr, &|v| Ok(v == value))
-                        .map(StarlarkTargetSet::from)
-                }
-                .boxed_local()
-            })
-        })?;
-        Ok(eval.heap().alloc(set))
-    }
-
-    /// Evaluates some general query string. `query_args` can be a target_set of unconfigured nodes, or
-    /// a list of strings. Returns a `dict` of target labels mapped to their `target_set` results if `query_args`
-    /// was passed in, otherwise returns a single `target_set`.
-    ///
-    /// Sample usage:
-    /// ```python
-    /// def _impl_eval(ctx):
-    ///     result = ctx.aquery().eval(":foo")
-    ///     ctx.output.print(result)
-    /// ```
-    fn eval<'v>(
-        this: &StarlarkAQueryCtx<'v>,
-        query: &'v str,
-        #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        let query_args = match query_args {
-            NoneOr::None => Vec::new(),
-            NoneOr::Other(query_args) => query_args.into_strings()?,
-        };
-
-        let heap = eval.heap();
-
-        Ok(this.ctx.via_dice(eval, |dice| {
-            dice.via(|dice| {
-                async {
-                    parse_query_evaluation_result(
-                        QUERY_FRONTEND
-                            .get()?
-                            .eval_aquery(
-                                dice,
-                                &this.ctx.working_dir()?,
-                                query,
-                                &query_args,
-                                this.global_cfg_options_override.clone(),
-                            )
-                            .await?,
-                        heap,
-                    )
-                }
-                .boxed_local()
-            })
-        })?)
-    }
 }

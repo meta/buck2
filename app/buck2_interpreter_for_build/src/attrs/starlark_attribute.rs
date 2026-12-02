@@ -15,8 +15,6 @@ use buck2_node::attrs::attr_type::AttrType;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -92,13 +90,8 @@ impl ToolMarks {
 starlark_simple_value!(StarlarkAttribute);
 
 /// Type of the attribute object returned by methods under [`attrs`](../attrs) namespace, e. g. `attrs.string()`.
-#[starlark_module]
-fn starlark_attribute_methods(builder: &mut MethodsBuilder) {}
-
-#[starlark_value(type = "Attr", methods = starlark_attribute_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAttribute {
-    // Used to add type documentation to the generated documentation
-}
+#[starlark_value(type = "Attr")]
+impl<'v> StarlarkValue<'v> for StarlarkAttribute {}
 
 impl StarlarkAttribute {
     pub(crate) fn new(attr: Attribute, tool_marks: ToolMarks) -> Self {

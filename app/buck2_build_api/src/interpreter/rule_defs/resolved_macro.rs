@@ -24,7 +24,6 @@ use either::Either;
 use mini_vec::MiniBoxSlice;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
 use starlark::values::Freeze;
 use starlark::values::FrozenValueTyped;
@@ -314,7 +313,7 @@ impl<'v> CommandLineArgLike<'v> for ResolvedStringWithMacros<'v> {
     }
 }
 
-#[starlark_value(type = "ResolvedStringWithMacros", methods = resolved_string_with_macros_methods)]
+#[starlark_value(type = "ResolvedStringWithMacros")]
 impl<'v> StarlarkValue<'v> for ResolvedStringWithMacros<'v> {
     fn equals(this: &Self, other: Either<&Self, &str>) -> bool {
         match other {
@@ -327,11 +326,9 @@ impl<'v> StarlarkValue<'v> for ResolvedStringWithMacros<'v> {
     fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
         this
     }
-}
 
-#[starlark_module]
-fn resolved_string_with_macros_methods(builder: &mut MethodsBuilder) {
-    fn startswith<'v>(
+    #[starlark(method)]
+    fn startswith(
         this: &ResolvedStringWithMacros<'v>,
         #[starlark(require = pos)] prefix: &str,
     ) -> starlark::Result<bool> {

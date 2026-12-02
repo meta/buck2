@@ -12,7 +12,6 @@ use allocative::Allocative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -46,7 +45,7 @@ pub struct StarlarkRequiredTestLocalResource {
 
 starlark_simple_value!(StarlarkRequiredTestLocalResource);
 
-#[starlark_value(type = "RequiredTestLocalResource", methods = required_test_local_resource_methods)]
+#[starlark_value(type = "RequiredTestLocalResource")]
 impl<'v> StarlarkValue<'v> for StarlarkRequiredTestLocalResource {
     #[starlark(constructor)]
     fn RequiredTestLocalResource(
@@ -70,29 +69,26 @@ impl<'v> StarlarkValue<'v> for StarlarkRequiredTestLocalResource {
             },
         ))
     }
-}
 
-pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
-    builder.type_symbol::<StarlarkRequiredTestLocalResource>();
-}
-
-#[starlark_module]
-fn required_test_local_resource_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
     /// Local resource type
-    fn name<'v>(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<&'v str> {
         Ok(&this.name)
     }
 
     #[starlark(attribute)]
     /// Is this resource type needed for test listing?
-    fn listing<'v>(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
+    fn listing(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
         Ok(this.listing)
     }
 
     #[starlark(attribute)]
     /// Is this resource type needed for test execution?
-    fn execution<'v>(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
+    fn execution(this: &'v StarlarkRequiredTestLocalResource) -> starlark::Result<bool> {
         Ok(this.execution)
     }
+}
+
+pub fn register_required_test_local_resource(builder: &mut GlobalsBuilder) {
+    builder.type_symbol::<StarlarkRequiredTestLocalResource>();
 }

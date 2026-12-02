@@ -20,8 +20,6 @@ use buck2_node::nodes::unconfigured::TargetNode;
 use derive_more::Display;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -57,21 +55,9 @@ pub(crate) struct StarlarkTargetNode(pub(crate) TargetNode);
 
 starlark_simple_value!(StarlarkTargetNode);
 
-#[starlark_value(type = "bxl.UnconfiguredTargetNode", methods = target_node_value_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkTargetNode {}
-
-impl<'v> UnpackValue<'v> for StarlarkTargetNode {
-    type Type = Self;
-    type Error = Infallible;
-
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(Self(get.as_ref().0.dupe()))
-    }
-}
-
 /// Methods for unconfigured target node.
-#[starlark_module]
-fn target_node_value_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.UnconfiguredTargetNode")]
+impl<'v> StarlarkValue<'v> for StarlarkTargetNode {
     /// Gets the coerced attributes from the unconfigured target node. Returns a struct.
     /// Right now, it is not recommended to use this method. Instead, use `get_attr` and `get_attrs` methods.
     /// We will deprecate this method in the future.
@@ -83,7 +69,7 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.attrs.my_attr)
     /// ```
     #[starlark(attribute)]
-    fn attrs<'v>(this: StarlarkTargetNode, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    fn attrs(this: StarlarkTargetNode, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let attrs_iter = this.0.owned_attrs(AttrInspectOptions::All);
         let special_attrs_iter = this.0.special_attrs();
         let pkg = this.0.label().pkg();
@@ -115,7 +101,8 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.get_attr('my_attr'))
     /// ```
-    fn get_attr<'v>(
+    #[starlark(method)]
+    fn get_attr(
         this: &StarlarkTargetNode,
         #[starlark(require=pos)] key: &str,
         heap: Heap<'v>,
@@ -132,7 +119,8 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.get_attrs())
     /// ```
-    fn get_attrs<'v>(
+    #[starlark(method)]
+    fn get_attrs(
         this: &StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocDict<BuckMutInsertionMap<StringValue<'v>, Value<'v>>>> {
@@ -152,7 +140,8 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.has_attr('my_attr'))
     /// ```
-    fn has_attr<'v>(
+    #[starlark(method)]
+    fn has_attr(
         this: &StarlarkTargetNode,
         #[starlark(require=pos)] key: &str,
     ) -> starlark::Result<bool> {
@@ -168,7 +157,7 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.label)
     /// ```
     #[starlark(attribute)]
-    fn label<'v>(
+    fn label(
         this: &StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetLabel>> {
@@ -187,7 +176,7 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.buildfile_path)
     /// ```
     #[starlark(attribute)]
-    fn buildfile_path<'v>(
+    fn buildfile_path(
         this: &StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkFileNode>> {
@@ -207,7 +196,7 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.rule_type)
     /// ```
     #[starlark(attribute)]
-    fn rule_type<'v>(
+    fn rule_type(
         this: &'v StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -226,7 +215,7 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.rule_kind)
     /// ```
     #[starlark(attribute)]
-    fn rule_kind<'v>(
+    fn rule_kind(
         this: &'v StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -242,7 +231,7 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.oncall)
     /// ```
     #[starlark(attribute)]
-    fn oncall<'v>(
+    fn oncall(
         this: &'v StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<StringValue<'v>>> {
@@ -261,7 +250,8 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.deps())
     /// ```
-    fn deps<'v>(
+    #[starlark(method)]
+    fn deps(
         this: &'v StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<impl IntoIterator<Item = ValueOf<'v, StarlarkTargetLabel>> + 'v>>
@@ -280,7 +270,8 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.inputs())
     /// ```
-    fn inputs<'v>(
+    #[starlark(method)]
+    fn inputs(
         this: &'v StarlarkTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<impl IntoIterator<Item = ValueOf<'v, StarlarkCellPath>> + 'v>>
@@ -288,5 +279,14 @@ fn target_node_value_methods(builder: &mut MethodsBuilder) {
         Ok(AllocList(this.0.inputs().map(move |path| {
             ValueOf::alloc(heap, StarlarkCellPath(path))
         })))
+    }
+}
+
+impl<'v> UnpackValue<'v> for StarlarkTargetNode {
+    type Type = Self;
+    type Error = Infallible;
+
+    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
+        Ok(Self(get.as_ref().0.dupe()))
     }
 }

@@ -108,17 +108,15 @@ impl Display for StarlarkAnonTarget<'_> {
     }
 }
 
-#[starlark_value(type = "AnonTarget", no_freeze, methods = anon_target_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAnonTarget<'v> {}
-
 /// Accessors to the promise of the anon rule and the promised artifacts associated with the rule.
-#[starlark_module]
-fn anon_target_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "AnonTarget", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAnonTarget<'v> {
     /// Returns a dict where the key is the promise artifact's name, and the value is the `StarlarkPromiseArtifact`.
     ///
     /// To get a promise artifact where the short path is accessible, call `ctx.actions.assert_short_path(...)` and
     /// pass in the artifact retrieved from this dict.
-    fn artifacts<'v>(
+    #[starlark(method)]
+    fn artifacts(
         this: &StarlarkAnonTarget<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -147,7 +145,8 @@ fn anon_target_methods(builder: &mut MethodsBuilder) {
 
     /// Gets a specific `StarlarkPromiseArtifact` by name. Returns an error if the name was not found in the
     /// registered promise artifacts for the anon target.
-    fn artifact<'v>(
+    #[starlark(method)]
+    fn artifact(
         this: &StarlarkAnonTarget<'v>,
         name: &'v str,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -172,7 +171,7 @@ fn anon_target_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the promise that maps to the result of the anon rule.
     #[starlark(attribute)]
-    fn promise<'v>(
+    fn promise(
         this: &StarlarkAnonTarget<'v>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         Ok(this.promise)
@@ -200,18 +199,12 @@ impl Display for StarlarkAnonTargets<'_> {
     }
 }
 
-#[starlark_value(type = "AnonTargets", no_freeze, methods = anon_targets_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAnonTargets<'v> {}
-
 /// Accessors to the all the anon targets created, as well as the joined promise of these targets.
-#[starlark_module]
-fn anon_targets_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "AnonTargets", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAnonTargets<'v> {
     /// Returns a list of `StarlarkAnonTarget`s.
     #[starlark(attribute)]
-    fn anon_targets<'v>(
-        this: &StarlarkAnonTargets<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<Value<'v>> {
+    fn anon_targets(this: &StarlarkAnonTargets<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         Ok(heap
             .alloc(AllocList(
                 this.anon_targets
@@ -223,7 +216,7 @@ fn anon_targets_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the promise that maps to the result of the joined anon rules.
     #[starlark(attribute)]
-    fn promise<'v>(
+    fn promise(
         this: &StarlarkAnonTargets<'v>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         Ok(this.promise)

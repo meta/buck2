@@ -39,8 +39,6 @@ use pagable::Pagable;
 use serde::Serialize;
 use starlark::__derive_refs::serde::Serializer;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
@@ -91,12 +89,9 @@ impl Serialize for StarlarkCoercedAttr {
 }
 
 // Coerced attr from an unconfigured target node.
-#[starlark_value(type = "CoercedAttr", methods = coerced_attr_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkCoercedAttr {}
-
 /// Methods on configured target node's attributes.
-#[starlark_module]
-fn coerced_attr_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "CoercedAttr")]
+impl<'v> StarlarkValue<'v> for StarlarkCoercedAttr {
     /// Returns the type name of the attribute
     ///
     /// Sample usage:
@@ -108,7 +103,7 @@ fn coerced_attr_methods(builder: &mut MethodsBuilder) {
     // FIXME(JakobDegen): Strings as types are mostly dead, users should be getting the value and
     // using `isinstance` instead. Remove this.
     #[starlark(attribute)]
-    fn r#type<'v>(this: &StarlarkCoercedAttr, heap: Heap<'v>) -> starlark::Result<&'v str> {
+    fn r#type(this: &StarlarkCoercedAttr, heap: Heap<'v>) -> starlark::Result<&'v str> {
         Ok(this.0.to_value(this.1.dupe(), heap)?.get_type())
     }
 
@@ -121,7 +116,8 @@ fn coerced_attr_methods(builder: &mut MethodsBuilder) {
     ///     node = ctx.uquery().owner("bin/TARGETS")[0]
     ///     ctx.output.print(node.attrs.name.value())
     /// ```
-    fn value<'v>(this: &StarlarkCoercedAttr, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    #[starlark(method)]
+    fn value(this: &StarlarkCoercedAttr, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         Ok(this.0.to_value(this.1.dupe(), heap)?)
     }
 }

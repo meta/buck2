@@ -10,8 +10,6 @@
 
 use allocative::Allocative;
 use buck2_build_api::bxl::build_result::BxlBuildResult;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -37,9 +35,11 @@ use crate::bxl::starlark_defs::context::build::StarlarkProvidersArtifactIterable
 )]
 pub(crate) struct StarlarkBxlBuildResult(pub(crate) BxlBuildResult);
 
+starlark_simple_value!(StarlarkBxlBuildResult);
+
 /// The result of building in bxl.
-#[starlark_module]
-fn starlark_build_result_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.BuildResult")]
+impl<'v> StarlarkValue<'v> for StarlarkBxlBuildResult {
     /// Returns an optional iterable of artifacts that was successfully built.
     ///
     /// Sample usage:
@@ -49,7 +49,8 @@ fn starlark_build_result_methods(builder: &mut MethodsBuilder) {
     ///     for target, value in ctx.build(ctx.cli_args.target).items():
     ///         ctx.output.print(value.artifacts())
     /// ```
-    fn artifacts<'v>(
+    #[starlark(method)]
+    fn artifacts(
         this: ValueTyped<'v, StarlarkBxlBuildResult>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvidersArtifactIterable<'v>>>> {
@@ -71,7 +72,8 @@ fn starlark_build_result_methods(builder: &mut MethodsBuilder) {
     ///     for target, value in ctx.build(ctx.cli_args.target).items():
     ///         ctx.output.print(value.failures())
     /// ```
-    fn failures<'v>(
+    #[starlark(method)]
+    fn failures(
         this: ValueTyped<'v, StarlarkBxlBuildResult>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkFailedArtifactIterable<'v>>>> {
@@ -84,8 +86,3 @@ fn starlark_build_result_methods(builder: &mut MethodsBuilder) {
         }
     }
 }
-
-starlark_simple_value!(StarlarkBxlBuildResult);
-
-#[starlark_value(type = "bxl.BuildResult", methods = starlark_build_result_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkBxlBuildResult {}

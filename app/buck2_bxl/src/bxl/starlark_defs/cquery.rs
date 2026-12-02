@@ -22,9 +22,7 @@ use dice::DiceComputations;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
@@ -66,53 +64,6 @@ pub(crate) struct StarlarkCQueryCtx<'v> {
     global_cfg_options_override: GlobalCfgOptions,
 }
 
-#[starlark_value(type = "bxl.CqueryContext", no_freeze, methods = cquery_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkCQueryCtx<'v> {}
-
-pub(crate) async fn get_cquery_env(
-    ctx: &BxlContext<'_>,
-    global_cfg_options_override: &GlobalCfgOptions,
-) -> buck2_error::Result<Box<dyn BxlCqueryFunctions>> {
-    (NEW_BXL_CQUERY_FUNCTIONS.get()?)(
-        global_cfg_options_override.clone(),
-        ctx.project_root().dupe(),
-        ctx.cell_name(),
-        ctx.cell_resolver().dupe(),
-    )
-    .await
-}
-
-async fn unpack_targets<'v>(
-    this: &StarlarkCQueryCtx<'v>,
-    dice: &mut DiceComputations<'_>,
-    targets: ConfiguredTargetListExprArg<'v>,
-) -> buck2_error::Result<TargetSet<ConfiguredTargetNode>> {
-    filter_incompatible(
-        TargetListExpr::<'v, ConfiguredTargetNode>::unpack(
-            targets,
-            &this.global_cfg_options_override,
-            &this.ctx,
-            dice,
-        )
-        .await?
-        .get(dice)
-        .await?,
-        &*this.ctx,
-    )
-}
-
-impl<'v> StarlarkCQueryCtx<'v> {
-    pub(crate) fn new(
-        ctx: ValueTyped<'v, BxlContext<'v>>,
-        global_cfg_options: GlobalCfgOptions,
-    ) -> buck2_error::Result<StarlarkCQueryCtx<'v>> {
-        Ok(Self {
-            ctx,
-            global_cfg_options_override: global_cfg_options,
-        })
-    }
-}
-
 /// The context for performing `cquery` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the query functions available within cquery command.
 ///
@@ -120,10 +71,11 @@ impl<'v> StarlarkCQueryCtx<'v> {
 ///
 /// Query results are `target_set`s of `target_node`s, which supports iteration,
 /// indexing, `len()`, set addition/subtraction, and `equals()`.
-#[starlark_module]
-fn cquery_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.CqueryContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkCQueryCtx<'v> {
     /// The `allpaths` query for computing all dependency paths.
-    fn allpaths<'v>(
+    #[starlark(method)]
+    fn allpaths(
         this: &StarlarkCQueryCtx<'v>,
         from: ConfiguredTargetListExprArg<'v>,
         to: ConfiguredTargetListExprArg<'v>,
@@ -157,7 +109,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     }
 
     // The somepath query.
-    fn somepath<'v>(
+    #[starlark(method)]
+    fn somepath(
         this: &StarlarkCQueryCtx<'v>,
         from: ConfiguredTargetListExprArg<'v>,
         to: ConfiguredTargetListExprArg<'v>,
@@ -192,7 +145,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The attrfilter query for rule attribute filtering.
-    fn attrfilter<'v>(
+    #[starlark(method)]
+    fn attrfilter(
         this: &StarlarkCQueryCtx<'v>,
         attr: &str,
         value: &str,
@@ -215,7 +169,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
 
     /// The nattrfilter query for rule attribute filtering.
     /// It is the opposite of `attrfilter`, i.e. it filters targets by attribute but excludes those that match.
-    fn nattrfilter<'v>(
+    #[starlark(method)]
+    fn nattrfilter(
         this: &StarlarkCQueryCtx<'v>,
         attr: &str,
         value: &str,
@@ -245,7 +200,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     kind = ctx.cquery().kind("cpp.*", "bin/libs/...")
     ///     ctx.output.print(nodes)
     /// ```
-    fn kind<'v>(
+    #[starlark(method)]
+    fn kind(
         this: &StarlarkCQueryCtx<'v>,
         regex: &str,
         targets: ConfiguredTargetListExprArg<'v>,
@@ -273,7 +229,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     filtered = ctx.cquery().attrregexfilter("foo", "he.lo", "bin/kind/...")
     ///     ctx.output.print(filtered)
     /// ```
-    fn attrregexfilter<'v>(
+    #[starlark(method)]
+    fn attrregexfilter(
         this: &StarlarkCQueryCtx<'v>,
         attribute: &str,
         value: &str,
@@ -305,7 +262,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     owner = ctx.cquery().owner("bin/TARGETS.fixture", "foo//target/universe/...")
     ///     ctx.output.print(owner)
     /// ```
-    fn owner<'v>(
+    #[starlark(method)]
+    fn owner(
         this: &StarlarkCQueryCtx<'v>,
         files: FileSetExpr,
         #[starlark(default = NoneType)] universe: NoneOr<ConfiguredTargetListExprArg<'v>>,
@@ -345,7 +303,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().deps("root//bin:the_binary", 1)
     ///     ctx.output.print(result)
     /// ```
-    fn deps<'v>(
+    #[starlark(method)]
+    fn deps(
         this: &StarlarkCQueryCtx<'v>,
         universe: ConfiguredTargetListExprArg<'v>,
         #[starlark(default = NoneType)] depth: NoneOr<i32>,
@@ -389,7 +348,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().filter(".*the_binary", "root//...")
     ///     ctx.output.print(result)
     /// ```
-    fn filter<'v>(
+    #[starlark(method)]
+    fn filter(
         this: &StarlarkCQueryCtx<'v>,
         regex: &str,
         targets: ConfiguredTargetListExprArg<'v>,
@@ -419,7 +379,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().inputs("root//bin:the_binary")
     ///     ctx.output.print(result)
     /// ```
-    fn inputs<'v>(
+    #[starlark(method)]
+    fn inputs(
         this: &StarlarkCQueryCtx<'v>,
         targets: ConfiguredTargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -435,7 +396,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The testsof query for listing the tests of the specified targets.
-    fn testsof<'v>(
+    #[starlark(method)]
+    fn testsof(
         this: &StarlarkCQueryCtx<'v>,
         targets: ConfiguredTargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -460,7 +422,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
 
     /// The testsof query for listing the tests of the specified targets. Performs default target platform
     /// resolution under the hood for the tests found.
-    fn testsof_with_default_target_platform<'v>(
+    #[starlark(method)]
+    fn testsof_with_default_target_platform(
         this: &StarlarkCQueryCtx<'v>,
         targets: ConfiguredTargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -494,7 +457,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().rdeps("root//bin:the_binary", "//lib:file1", 100)
     ///     ctx.output.print(result)
     /// ```
-    fn rdeps<'v>(
+    #[starlark(method)]
+    fn rdeps(
         this: &StarlarkCQueryCtx<'v>,
         universe: ConfiguredTargetListExprArg<'v>,
         from: ConfiguredTargetListExprArg<'v>,
@@ -544,7 +508,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result2 = ctx.cquery().eval("inputs(%s)", query_args = ["cell//path/to/file:target"])
     ///     ctx.output.print(result2)
     /// ```
-    fn eval<'v>(
+    #[starlark(method)]
+    fn eval(
         this: &StarlarkCQueryCtx<'v>,
         query: &'v str,
         #[starlark(default = NoneType)] query_args: NoneOr<UnpackUnconfiguredQueryArgs<'v>>,
@@ -602,7 +567,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().buildfile(owner)
     ///     ctx.output.print(result)
     /// ```
-    fn buildfile<'v>(
+    #[starlark(method)]
+    fn buildfile(
         this: &StarlarkCQueryCtx<'v>,
         targets: ConfiguredTargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -629,7 +595,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().allbuildfiles("root//bin:the_binary")
     ///     ctx.output.print(result)
     /// ```
-    fn allbuildfiles<'v>(
+    #[starlark(method)]
+    fn allbuildfiles(
         this: &StarlarkCQueryCtx<'v>,
         universe: ConfiguredTargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -659,7 +626,8 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
     ///     result = ctx.cquery().rbuildfiles("bin/TARGETS", "bin/defs.bzl")
     ///     ctx.output.print(result)
     /// ```
-    fn rbuildfiles<'v>(
+    #[starlark(method)]
+    fn rbuildfiles(
         this: &StarlarkCQueryCtx<'v>,
         universe: FileSetExpr,
         argset: FileSetExpr,
@@ -683,5 +651,49 @@ fn cquery_methods(builder: &mut MethodsBuilder) {
                 })
             })
             .map(|files| ValueOf::alloc(eval.heap(), StarlarkFileSet::from(files)))?)
+    }
+}
+
+pub(crate) async fn get_cquery_env(
+    ctx: &BxlContext<'_>,
+    global_cfg_options_override: &GlobalCfgOptions,
+) -> buck2_error::Result<Box<dyn BxlCqueryFunctions>> {
+    (NEW_BXL_CQUERY_FUNCTIONS.get()?)(
+        global_cfg_options_override.clone(),
+        ctx.project_root().dupe(),
+        ctx.cell_name(),
+        ctx.cell_resolver().dupe(),
+    )
+    .await
+}
+
+async fn unpack_targets<'v>(
+    this: &StarlarkCQueryCtx<'v>,
+    dice: &mut DiceComputations<'_>,
+    targets: ConfiguredTargetListExprArg<'v>,
+) -> buck2_error::Result<TargetSet<ConfiguredTargetNode>> {
+    filter_incompatible(
+        TargetListExpr::<'v, ConfiguredTargetNode>::unpack(
+            targets,
+            &this.global_cfg_options_override,
+            &this.ctx,
+            dice,
+        )
+        .await?
+        .get(dice)
+        .await?,
+        &*this.ctx,
+    )
+}
+
+impl<'v> StarlarkCQueryCtx<'v> {
+    pub(crate) fn new(
+        ctx: ValueTyped<'v, BxlContext<'v>>,
+        global_cfg_options: GlobalCfgOptions,
+    ) -> buck2_error::Result<StarlarkCQueryCtx<'v>> {
+        Ok(Self {
+            ctx,
+            global_cfg_options_override: global_cfg_options,
+        })
     }
 }

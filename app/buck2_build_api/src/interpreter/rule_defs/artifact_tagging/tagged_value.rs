@@ -12,9 +12,7 @@ use allocative::Allocative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_complex_value;
-use starlark::starlark_module;
 use starlark::values::Freeze;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -67,15 +65,12 @@ impl<'v> StarlarkTaggedValue<'v> {
 
 starlark_complex_value!(pub StarlarkTaggedValue);
 
-#[starlark_value(type = "TaggedValue", methods = tagged_value_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkTaggedValue<'v> {}
-
 /// Opaque type returned by [`ArtifactTag.tag_artifacts()`](../ArtifactTag#artifacttagtag_artifacts)
 /// or [`ArtifactTag.tag_inputs()`](../ArtifactTag#artifacttagtag_inputs) for non-command-line like values.
 ///
 /// For complete documentation, see [Dep Files](https://buck2.build/docs/rule_authors/dep_files/).
-#[starlark_module]
-fn tagged_value_methods(_: &mut MethodsBuilder) {}
+#[starlark_value(type = "TaggedValue")]
+impl<'v> StarlarkValue<'v> for StarlarkTaggedValue<'v> {}
 
 impl<'v> StarlarkTaggedValue<'v> {
     pub fn value(&self) -> Value<'v> {

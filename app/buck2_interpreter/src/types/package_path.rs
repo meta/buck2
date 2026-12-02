@@ -19,8 +19,6 @@ use serde::Serialize;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
@@ -58,7 +56,8 @@ impl StarlarkPackagePath {
     }
 }
 
-#[starlark_value(type = "PackagePath", methods = package_path_methods)]
+/// A PackagePath represents a Buck package like package `root//foo/bar`
+#[starlark_value(type = "PackagePath")]
 impl<'v> StarlarkValue<'v> for StarlarkPackagePath {
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         this.hash(hasher);
@@ -71,11 +70,7 @@ impl<'v> StarlarkValue<'v> for StarlarkPackagePath {
     fn compare(this: &Self, other: &Self) -> std::cmp::Ordering {
         this.pkg.cmp(&other.pkg)
     }
-}
 
-/// A PackagePath represents a Buck package like package `root//foo/bar`
-#[starlark_module]
-fn package_path_methods(builder: &mut MethodsBuilder) {
     /// Returns the name of the cell of the package
     ///
     /// # Examples
@@ -85,7 +80,7 @@ fn package_path_methods(builder: &mut MethodsBuilder) {
     /// package_path.cell  # Returns: "root"
     /// ```
     #[starlark(attribute)]
-    fn cell<'v>(this: &'v StarlarkPackagePath) -> starlark::Result<&'v str> {
+    fn cell(this: &'v StarlarkPackagePath) -> starlark::Result<&'v str> {
         Ok(this.pkg.cell_name().as_str())
     }
 }

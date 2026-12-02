@@ -17,7 +17,6 @@ use buck2_data::CommandExecution;
 use console::strip_ansi_codes;
 use derive_more::Display;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::starlark_module;
 use starlark::typing::Ty;
 use starlark::values::Heap;
@@ -89,9 +88,6 @@ impl<'v> StarlarkActionErrorContext<'v> {
     }
 }
 
-#[starlark_value(type = "ActionErrorCtx", no_freeze, methods = action_error_context_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkActionErrorContext<'v> {}
-
 /// Context object passed to action error handlers containing information about the failed action.
 ///
 /// `ActionErrorCtx` provides access to the stdout, stderr, and optionally output artifacts
@@ -155,19 +151,19 @@ impl<'v> StarlarkValue<'v> for StarlarkActionErrorContext<'v> {}
 ///     )
 ///     return [DefaultInfo(default_output = out)]
 /// ```
-#[starlark_module]
-fn action_error_context_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "ActionErrorCtx", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkActionErrorContext<'v> {
     /// Retrieve the stderr of the failed action.
     /// Can use string/regex matching to identify the error in order to categorize it.
     #[starlark(attribute)]
-    fn stderr<'v>(this: &'v StarlarkActionErrorContext) -> starlark::Result<&'v str> {
+    fn stderr(this: &'v StarlarkActionErrorContext) -> starlark::Result<&'v str> {
         Ok(&this.stderr)
     }
 
     /// Retrieve the stdout of the failed action.
     /// Can use string/regex matching to identify the patterns in order to categorize it.
     #[starlark(attribute)]
-    fn stdout<'v>(this: &'v StarlarkActionErrorContext) -> starlark::Result<&'v str> {
+    fn stdout(this: &'v StarlarkActionErrorContext) -> starlark::Result<&'v str> {
         Ok(&this.stdout)
     }
 
@@ -177,7 +173,7 @@ fn action_error_context_methods(builder: &mut MethodsBuilder) {
     /// This is also the recommended way to retrieve file path and line number, as reliably extracting that information
     /// from stdout/stderr can be challenging
     #[starlark(attribute)]
-    fn output_artifacts<'v>(
+    fn output_artifacts(
         this: &'v StarlarkActionErrorContext<'v>,
     ) -> starlark::Result<NoneOr<OutputArtifacts<'v>>> {
         Ok(NoneOr::from_option(this.output_artifacts))
@@ -205,7 +201,8 @@ fn action_error_context_methods(builder: &mut MethodsBuilder) {
     ///
     /// The message will be emitted to the build report, and to the stderr in the error diagnostics
     /// section.
-    fn new_sub_error<'v>(
+    #[starlark(method)]
+    fn new_sub_error(
         #[starlark(this)] _this: &'v StarlarkActionErrorContext,
         #[starlark(require = named)] category: &str,
         #[starlark(require = named, default = NoneType)] message: NoneOr<&str>,
@@ -254,7 +251,8 @@ fn action_error_context_methods(builder: &mut MethodsBuilder) {
     ///
     /// Returns a list of ActionSubError objects with structured error information including
     /// file locations when successfully parsed from the error text.
-    fn parse_with_errorformat<'v>(
+    #[starlark(method)]
+    fn parse_with_errorformat(
         #[starlark(this)] _this: &'v StarlarkActionErrorContext,
         #[starlark(require = named)] category: &str,
         #[starlark(require = named)] error: &str,
@@ -404,7 +402,15 @@ impl StarlarkActionSubError {
     }
 }
 
-#[starlark_value(type = "ActionSubError", no_freeze, methods = action_sub_error_methods)]
+/// Represents a structured action sub-error.
+///
+/// `ActionSubError` captures detailed information about errors that occur during build actions,
+/// including location information (file, line, column), error messages, and categorization.
+/// These objects are created in error handlers (`error_handler` in [`AnalysisActions.run`](../AnalysisActions/#analysisactionsrun)) and are used to provide better error diagnostics.
+///
+/// ActionSubError objects are typically created using [`ActionErrorCtx.new_sub_error`](../ActionErrorCtx/#actionerrorctxnew_sub_error)
+/// or parsed from error output using [`ActionErrorCtx.parse_with_errorformat`](../ActionErrorCtx/#actionerrorctxparse_with_errorformat).
+#[starlark_value(type = "ActionSubError", no_freeze)]
 impl<'v> StarlarkValue<'v> for StarlarkActionSubError {
     fn set_attr(this: &Self, attribute: &str, new_value: Value<'v>) -> starlark::Result<()> {
         match attribute {
@@ -437,27 +443,16 @@ impl<'v> StarlarkValue<'v> for StarlarkActionSubError {
     fn equals(this: &Self, other: &Self) -> bool {
         this.eq(other)
     }
-}
 
-/// Represents a structured action sub-error.
-///
-/// `ActionSubError` captures detailed information about errors that occur during build actions,
-/// including location information (file, line, column), error messages, and categorization.
-/// These objects are created in error handlers (`error_handler` in [`AnalysisActions.run`](../AnalysisActions/#analysisactionsrun)) and are used to provide better error diagnostics.
-///
-/// ActionSubError objects are typically created using [`ActionErrorCtx.new_sub_error`](../ActionErrorCtx/#actionerrorctxnew_sub_error)
-/// or parsed from error output using [`ActionErrorCtx.parse_with_errorformat`](../ActionErrorCtx/#actionerrorctxparse_with_errorformat).
-#[starlark_module]
-fn action_sub_error_methods(builder: &mut MethodsBuilder) {
     /// A more granular category for the action error.
     #[starlark(attribute)]
-    fn category<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<String> {
+    fn category(this: &'v StarlarkActionSubError) -> starlark::Result<String> {
         Ok(this.category.borrow().clone())
     }
 
     /// An optional message to be displayed with the error, used to provide additional context
     #[starlark(attribute)]
-    fn message<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<&'v str>> {
+    fn message(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<&'v str>> {
         Ok(match &this.message {
             Some(message) => NoneOr::Other(message.as_str()),
             None => NoneOr::None,
@@ -466,7 +461,7 @@ fn action_sub_error_methods(builder: &mut MethodsBuilder) {
 
     /// File path for the error location.
     #[starlark(attribute)]
-    fn file<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<&'v str>> {
+    fn file(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<&'v str>> {
         Ok(match &this.file {
             Some(file) => NoneOr::Other(file.as_str()),
             None => NoneOr::None,
@@ -475,31 +470,31 @@ fn action_sub_error_methods(builder: &mut MethodsBuilder) {
 
     /// Line number for the error location.
     #[starlark(attribute)]
-    fn lnum<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
+    fn lnum(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
         Ok(NoneOr::from_option(this.lnum))
     }
 
     /// End line number for multi-line error spans.
     #[starlark(attribute)]
-    fn end_lnum<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
+    fn end_lnum(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
         Ok(NoneOr::from_option(this.end_lnum))
     }
 
     /// Column number for the error location.
     #[starlark(attribute)]
-    fn col<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
+    fn col(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
         Ok(NoneOr::from_option(this.col))
     }
 
     /// End column number for error ranges.
     #[starlark(attribute)]
-    fn end_col<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
+    fn end_col(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
         Ok(NoneOr::from_option(this.end_col))
     }
 
     /// Type of error (e.g., error, warning, info).
     #[starlark(attribute)]
-    fn error_type<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<&'v str>> {
+    fn error_type(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<&'v str>> {
         Ok(match &this.error_type {
             Some(error_type) => NoneOr::Other(error_type.as_str()),
             None => NoneOr::None,
@@ -508,25 +503,25 @@ fn action_sub_error_methods(builder: &mut MethodsBuilder) {
 
     /// Numeric error code (e.g., 404, 500).
     #[starlark(attribute)]
-    fn error_number<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
+    fn error_number(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<u64>> {
         Ok(NoneOr::from_option(this.error_number))
     }
 
     /// Whether to show this error in stderr.
     #[starlark(attribute)]
-    fn show_in_stderr<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<bool> {
+    fn show_in_stderr(this: &'v StarlarkActionSubError) -> starlark::Result<bool> {
         Ok(*this.show_in_stderr.borrow())
     }
 
     /// Optional subcategory for finer-grained error categorization
     #[starlark(attribute)]
-    fn subcategory<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<String>> {
+    fn subcategory(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<String>> {
         Ok(NoneOr::from_option(this.subcategory.borrow().clone()))
     }
 
     /// Optional remediation steps for the error
     #[starlark(attribute)]
-    fn remediation<'v>(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<String>> {
+    fn remediation(this: &'v StarlarkActionSubError) -> starlark::Result<NoneOr<String>> {
         Ok(NoneOr::from_option(this.remediation.borrow().clone()))
     }
 }

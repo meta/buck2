@@ -18,9 +18,7 @@ use derive_more::Display;
 use dupe::Dupe;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -56,30 +54,12 @@ pub(crate) struct StarlarkTargetUniverse<'v> {
     ctx: ValueTyped<'v, BxlContext<'v>>,
 }
 
-#[starlark_value(type = "bxl.TargetUniverse", no_freeze, methods = target_universe_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkTargetUniverse<'v> {}
-
-impl<'v> StarlarkTargetUniverse<'v> {
-    pub(crate) async fn new(
-        ctx: ValueTyped<'v, BxlContext<'v>>,
-        target_set: TargetSet<ConfiguredTargetNode>,
-    ) -> buck2_error::Result<Self> {
-        let target_universe = CqueryUniverse::build(&target_set)?;
-        let target_set = target_universe
-            .get_from_targets(target_set.iter().map(|i| i.label().unconfigured().dupe()));
-        Ok(StarlarkTargetUniverse {
-            target_universe,
-            target_set,
-            ctx,
-        })
-    }
-}
-
 /// Target universe in BXL. Used for looking up valid configured targets to use in cquery. This is not needed for uquery.
-#[starlark_module]
-fn target_universe_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.TargetUniverse", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkTargetUniverse<'v> {
     /// The target set of the nodes used to construct the target universe.
-    fn target_set<'v>(
+    #[starlark(method)]
+    fn target_set(
         this: &'v StarlarkTargetUniverse<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
@@ -87,7 +67,8 @@ fn target_universe_methods(builder: &mut MethodsBuilder) {
     }
 
     /// The target set of the entire target universe.
-    fn universe_target_set<'v>(
+    #[starlark(method)]
+    fn universe_target_set(
         this: &'v StarlarkTargetUniverse<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetSet<ConfiguredTargetNode>>> {
@@ -101,7 +82,8 @@ fn target_universe_methods(builder: &mut MethodsBuilder) {
 
     /// Looks up valid configured target nodes within the universe. The targets passed in are either string literals,
     /// unconfigured target nodes, or unconfigured target labels.
-    fn lookup<'v>(
+    #[starlark(method)]
+    fn lookup(
         this: &'v StarlarkTargetUniverse<'v>,
         targets: TargetListExprArg<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -125,5 +107,21 @@ fn target_universe_methods(builder: &mut MethodsBuilder) {
                 .boxed_local()
             })
         })?)
+    }
+}
+
+impl<'v> StarlarkTargetUniverse<'v> {
+    pub(crate) async fn new(
+        ctx: ValueTyped<'v, BxlContext<'v>>,
+        target_set: TargetSet<ConfiguredTargetNode>,
+    ) -> buck2_error::Result<Self> {
+        let target_universe = CqueryUniverse::build(&target_set)?;
+        let target_set = target_universe
+            .get_from_targets(target_set.iter().map(|i| i.label().unconfigured().dupe()));
+        Ok(StarlarkTargetUniverse {
+            target_universe,
+            target_set,
+            ctx,
+        })
     }
 }

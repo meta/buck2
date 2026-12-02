@@ -66,9 +66,7 @@ use pagable::Pagable;
 use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -289,20 +287,8 @@ impl StarlarkConfiguredTargetNode {
 
 starlark_simple_value!(StarlarkConfiguredTargetNode);
 
-#[starlark_value(type = "bxl.ConfiguredTargetNode", methods = configured_target_node_value_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkConfiguredTargetNode {}
-
-impl<'v> UnpackValue<'v> for StarlarkConfiguredTargetNode {
-    type Type = Self;
-    type Error = Infallible;
-
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(get.as_ref().dupe())
-    }
-}
-
-#[starlark_module]
-fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.ConfiguredTargetNode")]
+impl<'v> StarlarkValue<'v> for StarlarkConfiguredTargetNode {
     /// Gets the configured target label of this target node.
     ///
     /// Note that you cannot get a non-configured label from a configured target node because the
@@ -315,7 +301,7 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(node.label)
     /// ```
     #[starlark(attribute)]
-    fn label<'v>(
+    fn label(
         this: &StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredTargetLabel>> {
@@ -334,7 +320,7 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.buildfile_path)
     /// ```
     #[starlark(attribute)]
-    fn buildfile_path<'v>(
+    fn buildfile_path(
         this: &StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkFileNode>> {
@@ -355,7 +341,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.get_attr('my_attr'))
     /// ```
-    fn get_attr<'v>(
+    #[starlark(method)]
+    fn get_attr(
         this: &StarlarkConfiguredTargetNode,
         #[starlark(require=pos)] key: &str,
         heap: Heap<'v>,
@@ -372,7 +359,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.get_attrs())
     /// ```
-    fn get_attrs<'v>(
+    #[starlark(method)]
+    fn get_attrs(
         this: &StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocDict<BuckMutInsertionMap<StringValue<'v>, Value<'v>>>> {
@@ -391,7 +379,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.has_attr('my_attr'))
     /// ```
-    fn has_attr<'v>(
+    #[starlark(method)]
+    fn has_attr(
         this: &StarlarkConfiguredTargetNode,
         #[starlark(require=pos)] key: &str,
     ) -> starlark::Result<bool> {
@@ -424,7 +413,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(attrs)
     ///     # do more stuff with attrs
     /// ```
-    fn attrs_eager<'v>(
+    #[starlark(method)]
+    fn attrs_eager(
         this: &StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<Value<'v>> {
@@ -470,7 +460,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(attrs.get("some_attributes").value())
     ///     ctx.output.print(attrs.get("some_attribute").label)
     /// ```
-    fn attrs_lazy<'v>(
+    #[starlark(method)]
+    fn attrs_lazy(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazyAttrs<'v>>> {
@@ -499,7 +490,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(attrs.get("some_attributes").value())
     ///     ctx.output.print(attrs.get("some_attribute").label)
     /// ```
-    fn resolved_attrs_lazy<'v>(
+    #[starlark(method)]
+    fn resolved_attrs_lazy(
         this: ValueTyped<'v, StarlarkConfiguredTargetNode>,
         ctx: ValueOf<'v, BxlContext<'v>>,
         heap: Heap<'v>,
@@ -532,7 +524,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(attrs)
     ///     # do more stuff with attrs
     /// ```
-    fn resolved_attrs_eager<'v>(
+    #[starlark(method)]
+    fn resolved_attrs_eager(
         this: &'v StarlarkConfiguredTargetNode,
         ctx: ValueOf<'v, BxlContext<'v>>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -580,7 +573,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     node = ctx.configured_targets("my_cell//bin:the_binary")
     ///     actual_node = node.unwrap_forward()
     /// ```
-    fn unwrap_forward<'v>(
+    #[starlark(method)]
+    fn unwrap_forward(
         this: ValueTyped<'v, StarlarkConfiguredTargetNode>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredTargetNode>> {
@@ -600,7 +594,7 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(node.rule_type)
     /// ```
     #[starlark(attribute)]
-    fn rule_type<'v>(
+    fn rule_type(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -619,7 +613,7 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(node.rule_kind)
     /// ```
     #[starlark(attribute)]
-    fn rule_kind<'v>(
+    fn rule_kind(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -635,7 +629,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     node = ctx.configured_targets("my_cell//bin:the_binary")
     ///     ctx.output.print(node.sources())
     /// ```
-    fn sources<'v>(
+    #[starlark(method)]
+    fn sources(
         this: &StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<ValueOf<'v, StarlarkArtifactView<'v>>>>> {
@@ -678,7 +673,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     artifact = owner.sources()[0]
     ///     ctx.output.print(artifact)
     /// ```
-    fn get_source<'v>(
+    #[starlark(method)]
+    fn get_source(
         this: &StarlarkConfiguredTargetNode,
         path: &str,
         ctx: ValueOf<'v, BxlContext<'v>>,
@@ -744,7 +740,7 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(target_node.oncall)
     /// ```
     #[starlark(attribute)]
-    fn oncall<'v>(
+    fn oncall(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<StringValue<'v>>> {
@@ -763,7 +759,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.uquery().eval("//foo:bar")[0]
     ///     ctx.output.print(target_node.deps())
     /// ```
-    fn deps<'v>(
+    #[starlark(method)]
+    fn deps(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<
@@ -787,7 +784,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.configured_targets("//foo:bar")
     ///     ctx.output.print(target_node.target_deps())
     /// ```
-    fn target_deps<'v>(
+    #[starlark(method)]
+    fn target_deps(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<
@@ -809,7 +807,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.configured_targets("//foo:bar")
     ///     ctx.output.print(target_node.exec_deps())
     /// ```
-    fn exec_deps<'v>(
+    #[starlark(method)]
+    fn exec_deps(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<
@@ -830,7 +829,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.configured_targets("//foo:bar")
     ///     ctx.output.print(target_node.toolchain_deps())
     /// ```
-    fn toolchain_deps<'v>(
+    #[starlark(method)]
+    fn toolchain_deps(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<
@@ -853,7 +853,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///     target_node = ctx.configured_targets("//foo:bar")
     ///     ctx.output.print(target_node.configuration_deps())
     /// ```
-    fn configuration_deps<'v>(
+    #[starlark(method)]
+    fn configuration_deps(
         this: &'v StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<
@@ -880,7 +881,8 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
     ///         for setting, value in cfg_info.constraints.items():
     ///             ctx.output.print(str(setting) + "=" + str(value))
     /// ```
-    fn configuration_info<'v>(
+    #[starlark(method)]
+    fn configuration_info(
         this: &StarlarkConfiguredTargetNode,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
@@ -891,6 +893,15 @@ fn configured_target_node_value_methods(builder: &mut MethodsBuilder) {
         let data = cfg.data()?;
         let info = ConfigurationInfo::from_configuration_data(data, heap);
         Ok(NoneOr::Other(heap.alloc(info).to_value()))
+    }
+}
+
+impl<'v> UnpackValue<'v> for StarlarkConfiguredTargetNode {
+    type Type = Self;
+    type Error = Infallible;
+
+    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
+        Ok(get.as_ref().dupe())
     }
 }
 
@@ -934,12 +945,9 @@ impl Serialize for StarlarkConfiguredAttr {
 
 starlark_simple_value!(StarlarkConfiguredAttr);
 
-#[starlark_value(type = "bxl.ConfiguredAttr", methods = configured_attr_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkConfiguredAttr {}
-
 /// Methods on configured target node's attributes.
-#[starlark_module]
-fn configured_attr_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.ConfiguredAttr")]
+impl<'v> StarlarkValue<'v> for StarlarkConfiguredAttr {
     /// Returns the type name of the attribute
     ///
     /// Sample usage:
@@ -952,7 +960,7 @@ fn configured_attr_methods(builder: &mut MethodsBuilder) {
     // FIXME(JakobDegen): Strings as types are mostly dead, users should be getting the value and
     // using `isinstance` instead. Remove this.
     #[starlark(attribute)]
-    fn r#type<'v>(this: &StarlarkConfiguredAttr, heap: Heap<'v>) -> starlark::Result<&'v str> {
+    fn r#type(this: &StarlarkConfiguredAttr, heap: Heap<'v>) -> starlark::Result<&'v str> {
         Ok(this
             .0
             .to_value(PackageLabelOption::PackageLabel(this.1.dupe()), heap)?
@@ -968,7 +976,8 @@ fn configured_attr_methods(builder: &mut MethodsBuilder) {
     ///     attrs = node.attrs_eager()
     ///     ctx.output.print(attrs.name.value())
     /// ```
-    fn value<'v>(this: &StarlarkConfiguredAttr, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+    #[starlark(method)]
+    fn value(this: &StarlarkConfiguredAttr, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         Ok(this
             .0
             .to_value(PackageLabelOption::PackageLabel(this.1.dupe()), heap)?)
@@ -993,7 +1002,8 @@ fn configured_attr_methods(builder: &mut MethodsBuilder) {
     ///     # Without configuration: $(exe <dep>)
     ///     ctx.output.print(attrs.bash.strip_cfg())
     /// ```
-    fn strip_cfg<'v>(
+    #[starlark(method)]
+    fn strip_cfg(
         this: &StarlarkConfiguredAttr,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCoercedAttr>> {
@@ -1024,22 +1034,9 @@ pub(crate) struct StarlarkLazyAttrs<'v> {
     configured_target_node: &'v StarlarkConfiguredTargetNode,
 }
 
-#[starlark_value(type = "bxl.LazyAttrs", no_freeze, methods = lazy_attrs_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkLazyAttrs<'v> {}
-
-impl<'v> StarlarkLazyAttrs<'v> {
-    pub(crate) fn new(
-        configured_target_node: &'v StarlarkConfiguredTargetNode,
-    ) -> StarlarkLazyAttrs<'v> {
-        Self {
-            configured_target_node,
-        }
-    }
-}
-
 /// The context for getting attrs lazily on a `target_node`.
-#[starlark_module]
-fn lazy_attrs_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.LazyAttrs", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkLazyAttrs<'v> {
     /// Gets a single attribute. Returns an optional `[configured_attr]`.
     ///
     /// ```python
@@ -1049,7 +1046,8 @@ fn lazy_attrs_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(attrs.get("some_attributes").value())
     ///     ctx.output.print(attrs.get("some_attribute").label)
     /// ```
-    fn get<'v>(
+    #[starlark(method)]
+    fn get(
         this: &StarlarkLazyAttrs<'v>,
         attr: &str,
         heap: Heap<'v>,
@@ -1072,6 +1070,16 @@ fn lazy_attrs_methods(builder: &mut MethodsBuilder) {
     }
 }
 
+impl<'v> StarlarkLazyAttrs<'v> {
+    pub(crate) fn new(
+        configured_target_node: &'v StarlarkConfiguredTargetNode,
+    ) -> StarlarkLazyAttrs<'v> {
+        Self {
+            configured_target_node,
+        }
+    }
+}
+
 #[derive(
     ProvidesStaticType,
     Derivative,
@@ -1091,8 +1099,47 @@ pub(crate) struct StarlarkLazyResolvedAttrs<'v> {
     resolution_ctx_data: RefCell<LazyAttrResolutionCache>,
 }
 
-#[starlark_value(type = "bxl.LazyResolvedAttrs", no_freeze, methods = lazy_resolved_attrs_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkLazyResolvedAttrs<'v> {}
+/// The context for getting resolved attrs lazily on a `target_node`.
+#[starlark_value(type = "bxl.LazyResolvedAttrs", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkLazyResolvedAttrs<'v> {
+    /// Gets a single resolved attribute. Returns an optional configured attribute.
+    ///
+    /// Gets a single attribute.
+    ///
+    /// ```python
+    /// def _impl_resolved_attrs_lazy(ctx):
+    ///     node = ctx.cquery().owner("cell//path/to/TARGETS")[0]
+    ///     attrs = node.resolved_attrs_lazy(ctx) # cache once
+    ///     ctx.output.print(attrs.get("some_attribute").value())
+    ///     ctx.output.print(attrs.get("some_attribute").label)
+    /// ```
+    #[starlark(method)]
+    fn get(
+        this: &StarlarkLazyResolvedAttrs<'v>,
+        attr: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NoneOr<Value<'v>>> {
+        let body = this.configured_node.body()?;
+        Ok(match body.get(attr, AttrInspectOptions::All) {
+            Some(attr) => NoneOr::Other(attr.value.resolve_single(
+                this.configured_node.0.label().pkg(),
+                &mut this.resolution_ctx(eval)?,
+            )?),
+            None => {
+                // Check special attrs
+                let special_attrs = body.special_attrs().collect::<BuckMutMap<_, _>>();
+                let attr = special_attrs.get(attr);
+                match attr {
+                    None => NoneOr::None,
+                    Some(attr) => NoneOr::Other(attr.resolve_single(
+                        this.configured_node.0.label().pkg(),
+                        &mut this.resolution_ctx(eval)?,
+                    )?),
+                }
+            }
+        })
+    }
+}
 
 impl<'v> StarlarkLazyResolvedAttrs<'v> {
     pub(crate) fn new(
@@ -1122,47 +1169,6 @@ impl<'v> StarlarkLazyResolvedAttrs<'v> {
             execution_platform_resolution: node.body()?.execution_platform_resolution(),
             ctx: self.bxl_context.as_ref(),
             cache: self.resolution_ctx_data.borrow_mut(),
-        })
-    }
-}
-
-/// The context for getting resolved attrs lazily on a `target_node`.
-#[starlark_module]
-fn lazy_resolved_attrs_methods(builder: &mut MethodsBuilder) {
-    /// Gets a single resolved attribute. Returns an optional configured attribute.
-    ///
-    /// Gets a single attribute.
-    ///
-    /// ```python
-    /// def _impl_resolved_attrs_lazy(ctx):
-    ///     node = ctx.cquery().owner("cell//path/to/TARGETS")[0]
-    ///     attrs = node.resolved_attrs_lazy(ctx) # cache once
-    ///     ctx.output.print(attrs.get("some_attribute").value())
-    ///     ctx.output.print(attrs.get("some_attribute").label)
-    /// ```
-    fn get<'v>(
-        this: &StarlarkLazyResolvedAttrs<'v>,
-        attr: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NoneOr<Value<'v>>> {
-        let body = this.configured_node.body()?;
-        Ok(match body.get(attr, AttrInspectOptions::All) {
-            Some(attr) => NoneOr::Other(attr.value.resolve_single(
-                this.configured_node.0.label().pkg(),
-                &mut this.resolution_ctx(eval)?,
-            )?),
-            None => {
-                // Check special attrs
-                let special_attrs = body.special_attrs().collect::<BuckMutMap<_, _>>();
-                let attr = special_attrs.get(attr);
-                match attr {
-                    None => NoneOr::None,
-                    Some(attr) => NoneOr::Other(attr.resolve_single(
-                        this.configured_node.0.label().pkg(),
-                        &mut this.resolution_ctx(eval)?,
-                    )?),
-                }
-            }
         })
     }
 }

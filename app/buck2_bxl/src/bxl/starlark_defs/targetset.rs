@@ -27,12 +27,10 @@ use starlark::any::IsStaticType;
 use starlark::any::ProvidesStaticType;
 use starlark::docs::DocItem;
 use starlark::docs::DocType;
-use starlark::environment::MethodsBuilder;
 use starlark::pagable::StarlarkDeserialize;
 use starlark::pagable::StarlarkDeserializeContext;
 use starlark::pagable::StarlarkSerialize;
 use starlark::pagable::StarlarkSerializeContext;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::typing::HasTyVTable;
 use starlark::typing::Ty;
@@ -189,7 +187,58 @@ where
     }
 }
 
-#[starlark_value(type = "target_set", methods = starlark_target_set_methods)]
+/// A set-like object for managing buck2 target nodes.
+///
+/// It can be obtained from several functions in [`bxl.Context`](../Context) and
+/// [`bxl.UqueryContext`](../UqueryContext)/[`bxl.CqueryContext`](../CqueryContext)/[`bxl.AqueryContext`](../AqueryContext),
+/// among other places.
+///
+/// The node kind is part of the type, written `bxl.TargetSet[<node type>]`:
+/// * `bxl.TargetSet[bxl.ConfiguredTargetNode]`, also available as [`bxl.ConfiguredTargetSet`](../ConfiguredTargetSet), contains [`ConfiguredTargetNode`](../ConfiguredTargetNode)s
+/// * `bxl.TargetSet[bxl.UnconfiguredTargetNode]`, also available as [`bxl.UnconfiguredTargetSet`](../UnconfiguredTargetSet), contains [`UnconfiguredTargetNode`](../UnconfiguredTargetNode)s
+/// * `bxl.TargetSet[bxl.ActionQueryNode]` contains [`ActionQueryNode`](../ActionQueryNode)s
+///
+/// `bxl.TargetSet` on its own matches a target set of any kind. `type()` returns `"target_set"` for all of them.
+///
+/// It provides common set operations for target nodes.
+/// It supports iteration, indexing, addition (union), subtraction (difference), equality comparison, and intersection operations.
+///
+/// Operations:
+/// * `+`  : Union of two TargetSets
+/// * `-`  : Difference between two TargetSets
+/// * `==` : Equality comparison
+/// * `&` : Intersection of two TargetSets
+/// * `[]` : Index access
+/// * `len()`: Number of targets in set
+/// * `iter()`: Iteration over targets
+/// * constructor: [`bxl.ctarget_set()`](../#ctarget_set) for `ConfiguredTargetSet` and [`bxl.utarget_set()`](../#utarget_set) for `UnconfiguredTargetSet`
+///
+/// Example:
+/// ```python
+/// # Combine sets
+/// all_targets = targets1 + targets2  # Union
+///
+/// # Remove targets
+/// remaining = targets1 - targets2    # Difference
+///
+/// # Check if sets are equal
+/// if targets1 == targets2:
+///     print("Sets contain same targets")
+///
+/// # Iterate through targets
+/// for target in targets1:
+///    print(target)
+///
+///  # Get target by index
+/// first_target = targets1[0]
+///
+/// # Get number of targets
+/// count = len(targets1)
+///
+/// # Intersection of sets
+/// common = targets1 & targets2
+/// ```
+#[starlark_value(type = "target_set")]
 impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node>
 where
     Self: HasTyVTable,
@@ -335,60 +384,6 @@ impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
         })
     }
 }
-
-/// A set-like object for managing buck2 target nodes.
-///
-/// It can be obtained from several functions in [`bxl.Context`](../Context) and
-/// [`bxl.UqueryContext`](../UqueryContext)/[`bxl.CqueryContext`](../CqueryContext)/[`bxl.AqueryContext`](../AqueryContext),
-/// among other places.
-///
-/// The node kind is part of the type, written `bxl.TargetSet[<node type>]`:
-/// * `bxl.TargetSet[bxl.ConfiguredTargetNode]`, also available as [`bxl.ConfiguredTargetSet`](../ConfiguredTargetSet), contains [`ConfiguredTargetNode`](../ConfiguredTargetNode)s
-/// * `bxl.TargetSet[bxl.UnconfiguredTargetNode]`, also available as [`bxl.UnconfiguredTargetSet`](../UnconfiguredTargetSet), contains [`UnconfiguredTargetNode`](../UnconfiguredTargetNode)s
-/// * `bxl.TargetSet[bxl.ActionQueryNode]` contains [`ActionQueryNode`](../ActionQueryNode)s
-///
-/// `bxl.TargetSet` on its own matches a target set of any kind. `type()` returns `"target_set"` for all of them.
-///
-/// It provides common set operations for target nodes.
-/// It supports iteration, indexing, addition (union), subtraction (difference), equality comparison, and intersection operations.
-///
-/// Operations:
-/// * `+`  : Union of two TargetSets
-/// * `-`  : Difference between two TargetSets
-/// * `==` : Equality comparison
-/// * `&` : Intersection of two TargetSets
-/// * `[]` : Index access
-/// * `len()`: Number of targets in set
-/// * `iter()`: Iteration over targets
-/// * constructor: [`bxl.ctarget_set()`](../#ctarget_set) for `ConfiguredTargetSet` and [`bxl.utarget_set()`](../#utarget_set) for `UnconfiguredTargetSet`
-///
-/// Example:
-/// ```python
-/// # Combine sets
-/// all_targets = targets1 + targets2  # Union
-///
-/// # Remove targets
-/// remaining = targets1 - targets2    # Difference
-///
-/// # Check if sets are equal
-/// if targets1 == targets2:
-///     print("Sets contain same targets")
-///
-/// # Iterate through targets
-/// for target in targets1:
-///    print(target)
-///
-///  # Get target by index
-/// first_target = targets1[0]
-///
-/// # Get number of targets
-/// count = len(targets1)
-///
-/// # Intersection of sets
-/// common = targets1 & targets2
-/// ```
-#[starlark_module]
-fn starlark_target_set_methods(builder: &mut MethodsBuilder) {}
 
 starlark::__starlark_pagable_only! {
     #[cfg(test)]

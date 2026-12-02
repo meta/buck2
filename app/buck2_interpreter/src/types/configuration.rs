@@ -12,8 +12,6 @@ use allocative::Allocative;
 use buck2_core::configuration::data::ConfigurationData;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
@@ -33,18 +31,15 @@ pub struct StarlarkConfiguration(#[starlark_pagable(pagable)] pub ConfigurationD
 
 starlark_simple_value!(StarlarkConfiguration);
 
-#[starlark_value(type = "Configuration", methods = configuration_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkConfiguration {}
-
-#[starlark_module]
-fn configuration_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "Configuration")]
+impl<'v> StarlarkValue<'v> for StarlarkConfiguration {
     #[starlark(attribute)]
-    fn name<'v>(this: &'v StarlarkConfiguration) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkConfiguration) -> starlark::Result<&'v str> {
         Ok(this.0.short_name())
     }
 
     #[starlark(attribute)]
-    fn hash<'v>(this: &'v StarlarkConfiguration) -> starlark::Result<&'v str> {
+    fn hash(this: &'v StarlarkConfiguration) -> starlark::Result<&'v str> {
         Ok(this.0.output_hash().as_str())
     }
 }

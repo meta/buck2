@@ -34,7 +34,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Arguments;
 use starlark::static_starlark_value;
 use starlark::values::AllocValue;
@@ -714,7 +713,11 @@ impl<'v> StarlarkCmdArgsView<'v> {
     }
 }
 
-#[starlark_value(type = "cmd_args", methods = cmd_args_methods)]
+/// The `cmd_args` type is created by `cmd_args()` and is consumed by `ctx.actions.run`.
+/// The type is a mutable collection of strings and `artifact` values.
+/// In general, command lines, artifacts, strings, `RunInfo` and lists thereof can be added to or used to construct a `cmd_args` value.
+/// All these methods operate mutably on `cmd` and return that value too.
+#[starlark_value(type = "cmd_args")]
 impl<'v> StarlarkType<'v> for StarlarkCmdArgsView<'v> {
     #[starlark(constructor)]
     /// The `cmd_args` type is created by this function and is consumed by `ctx.actions.run`.
@@ -895,6 +898,126 @@ impl<'v> StarlarkType<'v> for StarlarkCmdArgsView<'v> {
     #[starlark(implements = StarlarkCmdArgsLike)]
     fn cmd_args_like(this: Self) -> &'v dyn CommandLineArgLike<'v> {
         this.as_command_line_arg_like()
+    }
+
+    /// A list of arguments to be added to the command line, which may including `cmd_args`, artifacts, strings, `RunInfo` or lists thereof.
+    /// Note that this operation mutates the input `cmd_args`.
+    #[starlark(method)]
+    fn add(
+        mut this: StarlarkCommandLineMut<'v>,
+        heap: Heap<'v>,
+        args: &Arguments<'v, '_>,
+    ) -> starlark::Result<StarlarkCommandLineMut<'v>> {
+        args.no_named_args()?;
+        let values = args.positions(heap)?;
+        this.borrow.add_from_iterator(values)?;
+        Ok(this)
+    }
+
+    /// Make all artifact paths relative to a given location. Typically used when the command
+    /// you are running changes directory.
+    ///
+    /// By default, the paths are relative to the artifacts themselves (equivalent to
+    /// `parent = 0`). Use `parent` to make the paths relative to an ancestor directory.
+    /// For example `parent = 1` would make all paths relative to the containing dirs
+    /// of any artifacts in the `cmd_args`.
+    ///
+    /// ```python
+    /// dir = symlinked_dir(...)
+    /// script = [
+    ///     cmd_args(cmd_args(dir, format = "cd {}"),
+    ///     original_script.relative_to(dir)
+    /// ]
+    /// ```
+    #[starlark(method)]
+    fn relative_to(
+        mut this: StarlarkCommandLineMut<'v>,
+        #[starlark(require = pos)] directory: ValueOf<'v, RelativeOrigin<'v>>,
+        #[starlark(require = named, default = 0)] parent: u32,
+    ) -> starlark::Result<StarlarkCommandLineMut<'v>> {
+        this.borrow.options_mut().relative_to = Some((directory, parent));
+        Ok(this)
+    }
+
+    /// Returns a copy of the `cmd_args` such that any modifications to the original or the returned value will not impact each other.
+    /// Note that this is a shallow copy, so any inner `cmd_args` can still be modified.
+    #[starlark(method)]
+    fn copy(
+        this: StarlarkCmdArgsView<'v>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkCmdArgsView<'v>>> {
+        Ok(heap.alloc(this.fields().copy()))
+    }
+
+    /// Collect all the inputs (including hidden) referenced by this command line.
+    ///
+    /// The returned collection is opaque and primarily useful for:
+    /// - Checking if the command has any artifact dependencies
+    /// - Comparing input sets between different `cmd_args` objects
+    ///
+    /// The collection supports `len()` and equality comparisons but cannot be iterated.
+    ///
+    /// Example:
+    /// ```python
+    /// def _impl(ctx):
+    ///     cmd = cmd_args(ctx.attrs.srcs)
+    ///
+    ///     # Check if command has any inputs
+    ///     if len(cmd.inputs) > 0:
+    ///         pass
+    ///
+    ///     # Compare input sets
+    ///     other_cmd = cmd_args(ctx.attrs.headers, hidden = ctx.attrs.resources)
+    ///     if cmd.inputs == other_cmd.inputs:
+    ///         pass
+    /// ```
+    #[starlark(attribute)]
+    fn inputs(
+        this: StarlarkCmdArgsView<'v>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkCommandLineInputs>> {
+        let mut visitor = SimpleCommandLineArtifactVisitor::new();
+        this.fields().visit_artifacts(&mut visitor)?;
+        Ok(ValueOf::alloc(
+            heap,
+            StarlarkCommandLineInputs {
+                inputs: visitor.inputs,
+            },
+        ))
+    }
+
+    /// Collect all the outputs (including hidden) referenced by this command line.
+    #[starlark(attribute)]
+    fn outputs(
+        this: StarlarkCmdArgsView<'v>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<AllocList<Vec<ValueOf<'v, StarlarkOutputArtifactView<'v>>>>> {
+        let mut visitor = SimpleCommandLineArtifactVisitor::new();
+        this.fields().visit_artifacts(&mut visitor)?;
+        let mut outputs =
+            Vec::with_capacity(visitor.declared_outputs.len() + visitor.frozen_outputs.len());
+        for out in visitor.declared_outputs {
+            let declared = heap.alloc_representation(StarlarkDeclaredArtifact::new(
+                None,
+                (*out).dupe(),
+                AssociatedArtifacts::new(),
+            ));
+            outputs.push(heap.alloc(StarlarkOutputArtifact::new(declared)));
+        }
+        // FIXME(JakobDegen): We should probably not be allowing people to get an `OutputArtifact`
+        // for an artifact declared in a downstream action??
+        for out in visitor.frozen_outputs {
+            let declared = heap.alloc_representation(StarlarkDeclaredArtifact::new(
+                None,
+                (*out
+                    .allocate_new_output_artifact_for(heap)
+                    .internal_error("Expecting artifact to be output artifact")?)
+                .dupe(),
+                AssociatedArtifacts::new(),
+            ));
+            outputs.push(heap.alloc(StarlarkOutputArtifact::new(declared)));
+        }
+        Ok(AllocList(outputs))
     }
 }
 
@@ -1257,133 +1380,9 @@ impl<'v> AllocValue<'v> for StarlarkCommandLineMut<'v> {
     }
 }
 
-/// The `cmd_args` type is created by `cmd_args()` and is consumed by `ctx.actions.run`.
-/// The type is a mutable collection of strings and `artifact` values.
-/// In general, command lines, artifacts, strings, `RunInfo` and lists thereof can be added to or used to construct a `cmd_args` value.
-/// All these methods operate mutably on `cmd` and return that value too.
 // TODO(nga): `cmd_args` should be immutable, so that all parameters should be
 //   either set in constructor, or operations like `hidden` should return a copy
 //   rather than modify this. https://fburl.com/workplace/ihkplvbn
-#[starlark_module]
-fn cmd_args_methods(builder: &mut MethodsBuilder) {
-    /// A list of arguments to be added to the command line, which may including `cmd_args`, artifacts, strings, `RunInfo` or lists thereof.
-    /// Note that this operation mutates the input `cmd_args`.
-    fn add<'v>(
-        mut this: StarlarkCommandLineMut<'v>,
-        heap: Heap<'v>,
-        args: &Arguments<'v, '_>,
-    ) -> starlark::Result<StarlarkCommandLineMut<'v>> {
-        args.no_named_args()?;
-        let values = args.positions(heap)?;
-        this.borrow.add_from_iterator(values)?;
-        Ok(this)
-    }
-
-    /// Make all artifact paths relative to a given location. Typically used when the command
-    /// you are running changes directory.
-    ///
-    /// By default, the paths are relative to the artifacts themselves (equivalent to
-    /// `parent = 0`). Use `parent` to make the paths relative to an ancestor directory.
-    /// For example `parent = 1` would make all paths relative to the containing dirs
-    /// of any artifacts in the `cmd_args`.
-    ///
-    /// ```python
-    /// dir = symlinked_dir(...)
-    /// script = [
-    ///     cmd_args(cmd_args(dir, format = "cd {}"),
-    ///     original_script.relative_to(dir)
-    /// ]
-    /// ```
-    fn relative_to<'v>(
-        mut this: StarlarkCommandLineMut<'v>,
-        #[starlark(require = pos)] directory: ValueOf<'v, RelativeOrigin<'v>>,
-        #[starlark(require = named, default = 0)] parent: u32,
-    ) -> starlark::Result<StarlarkCommandLineMut<'v>> {
-        this.borrow.options_mut().relative_to = Some((directory, parent));
-        Ok(this)
-    }
-
-    /// Returns a copy of the `cmd_args` such that any modifications to the original or the returned value will not impact each other.
-    /// Note that this is a shallow copy, so any inner `cmd_args` can still be modified.
-    fn copy<'v>(
-        this: StarlarkCmdArgsView<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkCmdArgsView<'v>>> {
-        Ok(heap.alloc(this.fields().copy()))
-    }
-
-    /// Collect all the inputs (including hidden) referenced by this command line.
-    ///
-    /// The returned collection is opaque and primarily useful for:
-    /// - Checking if the command has any artifact dependencies
-    /// - Comparing input sets between different `cmd_args` objects
-    ///
-    /// The collection supports `len()` and equality comparisons but cannot be iterated.
-    ///
-    /// Example:
-    /// ```python
-    /// def _impl(ctx):
-    ///     cmd = cmd_args(ctx.attrs.srcs)
-    ///
-    ///     # Check if command has any inputs
-    ///     if len(cmd.inputs) > 0:
-    ///         pass
-    ///
-    ///     # Compare input sets
-    ///     other_cmd = cmd_args(ctx.attrs.headers, hidden = ctx.attrs.resources)
-    ///     if cmd.inputs == other_cmd.inputs:
-    ///         pass
-    /// ```
-    #[starlark(attribute)]
-    fn inputs<'v>(
-        this: StarlarkCmdArgsView<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkCommandLineInputs>> {
-        let mut visitor = SimpleCommandLineArtifactVisitor::new();
-        this.fields().visit_artifacts(&mut visitor)?;
-        Ok(ValueOf::alloc(
-            heap,
-            StarlarkCommandLineInputs {
-                inputs: visitor.inputs,
-            },
-        ))
-    }
-
-    /// Collect all the outputs (including hidden) referenced by this command line.
-    #[starlark(attribute)]
-    fn outputs<'v>(
-        this: StarlarkCmdArgsView<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<AllocList<Vec<ValueOf<'v, StarlarkOutputArtifactView<'v>>>>> {
-        let mut visitor = SimpleCommandLineArtifactVisitor::new();
-        this.fields().visit_artifacts(&mut visitor)?;
-        let mut outputs =
-            Vec::with_capacity(visitor.declared_outputs.len() + visitor.frozen_outputs.len());
-        for out in visitor.declared_outputs {
-            let declared = heap.alloc_representation(StarlarkDeclaredArtifact::new(
-                None,
-                (*out).dupe(),
-                AssociatedArtifacts::new(),
-            ));
-            outputs.push(heap.alloc(StarlarkOutputArtifact::new(declared)));
-        }
-        // FIXME(JakobDegen): We should probably not be allowing people to get an `OutputArtifact`
-        // for an artifact declared in a downstream action??
-        for out in visitor.frozen_outputs {
-            let declared = heap.alloc_representation(StarlarkDeclaredArtifact::new(
-                None,
-                (*out
-                    .allocate_new_output_artifact_for(heap)
-                    .internal_error("Expecting artifact to be output artifact")?)
-                .dupe(),
-                AssociatedArtifacts::new(),
-            ));
-            outputs.push(heap.alloc(StarlarkOutputArtifact::new(declared)));
-        }
-        Ok(AllocList(outputs))
-    }
-}
-
 #[starlark_module]
 pub fn register_cmd_args(builder: &mut GlobalsBuilder) {
     const CmdArgsLike: StarlarkValueAsType<StarlarkCmdArgsLike> = StarlarkCmdArgsLike::global();
@@ -1415,7 +1414,11 @@ impl Display for StarlarkCommandLineInputs {
     }
 }
 
-#[starlark_value(type = "CommandLineInputs", methods = command_line_inputs_methods)]
+/// An opaque collection of input artifacts referenced by a `cmd_args` object.
+///
+/// Returned by the [`.inputs`](../cmd_args/#cmd_argsinputs) attribute. Supports `len()` and equality comparisons.
+/// See the [`.inputs`](../cmd_args/#cmd_argsinputs) attribute documentation for usage examples.
+#[starlark_value(type = "CommandLineInputs")]
 impl<'v> StarlarkValue<'v> for StarlarkCommandLineInputs {
     fn length(this: &Self) -> starlark::Result<i32> {
         this.inputs
@@ -1427,15 +1430,6 @@ impl<'v> StarlarkValue<'v> for StarlarkCommandLineInputs {
     fn equals(this: &Self, other: &Self) -> bool {
         this.inputs.eq_unordered(&other.inputs)
     }
-}
-
-/// An opaque collection of input artifacts referenced by a `cmd_args` object.
-///
-/// Returned by the [`.inputs`](../cmd_args/#cmd_argsinputs) attribute. Supports `len()` and equality comparisons.
-/// See the [`.inputs`](../cmd_args/#cmd_argsinputs) attribute documentation for usage examples.
-#[starlark_module]
-fn command_line_inputs_methods(_builder: &mut MethodsBuilder) {
-    // No methods currently - this type only supports len() and equality via StarlarkValue trait
 }
 
 pub(crate) fn register_command_line_inputs(globals: &mut GlobalsBuilder) {

@@ -23,8 +23,6 @@ use buck2_util::arc_str::PackedStringSlice;
 use derive_more::Display;
 use display_container::fmt_container;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -121,7 +119,9 @@ pub(crate) struct StarlarkFileSet(
 
 starlark_simple_value!(StarlarkFileSet);
 
-#[starlark_value(type = "bxl.FileSet", methods = register_file_set)]
+/// A set of `file_node`s. Supports union (`|`), intersection (`&`), difference (`-`), length,
+/// iteration and equality.
+#[starlark_value(type = "bxl.FileSet")]
 impl<'v> StarlarkValue<'v> for StarlarkFileSet {
     fn iterate_collect(this: &Self, heap: Heap<'v>) -> starlark::Result<Vec<Value<'v>>> {
         Ok(this
@@ -156,11 +156,6 @@ impl<'v> StarlarkValue<'v> for StarlarkFileSet {
     }
 }
 
-/// A set of `file_node`s. Supports union (`|`), intersection (`&`), difference (`-`), length,
-/// iteration and equality.
-#[starlark_module]
-pub(crate) fn register_file_set(globals: &mut MethodsBuilder) {}
-
 impl From<FileSet> for StarlarkFileSet {
     fn from(v: FileSet) -> Self {
         Self(v)
@@ -181,21 +176,18 @@ pub(crate) struct StarlarkFileNode(#[starlark_pagable(pagable)] pub(crate) CellP
 
 starlark_simple_value!(StarlarkFileNode);
 
-#[starlark_value(type = "bxl.FileNode", methods = file_node_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkFileNode {}
-
 /// Wrapper around the cell relative path to the file or directory.
-#[starlark_module]
-pub(crate) fn file_node_methods(methods: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.FileNode")]
+impl<'v> StarlarkValue<'v> for StarlarkFileNode {
     /// The cell relative path as a string.
     #[starlark(attribute)]
-    fn path<'v>(this: &'v StarlarkFileNode) -> starlark::Result<&'v str> {
+    fn path(this: &'v StarlarkFileNode) -> starlark::Result<&'v str> {
         Ok(this.0.path().as_str())
     }
 
     /// The cell name for the file_node.
     #[starlark(attribute)]
-    fn cell<'v>(this: &StarlarkFileNode) -> starlark::Result<&'v str> {
+    fn cell(this: &StarlarkFileNode) -> starlark::Result<&'v str> {
         Ok(this.0.cell().as_str())
     }
 }

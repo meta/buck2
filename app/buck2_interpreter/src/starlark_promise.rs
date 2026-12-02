@@ -18,9 +18,7 @@ use derivative::Derivative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -276,13 +274,11 @@ impl<'v> StarlarkPromise<'v> {
     }
 }
 
-#[starlark_value(type = "Promise", no_freeze, methods = promise_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkPromise<'v> {}
-
-#[starlark_module]
-fn promise_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "Promise", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkPromise<'v> {
     /// Given a promise, apply a function to the value it contains, producing a promise with the resulting value.
-    fn map<'v>(
+    #[starlark(method)]
+    fn map(
         this: ValueTyped<'v, StarlarkPromise<'v>>,
         #[starlark(require = pos)] func: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -295,7 +291,8 @@ fn promise_methods(builder: &mut MethodsBuilder) {
     /// Given a series of promises, `p4 = p1.join(p2, p3)` will produce a promise
     /// where the value is promise that resolves to a tuple containing the three values,
     /// those from `p1`, `p2` and `p3` respectively.
-    fn join<'v>(
+    #[starlark(method)]
+    fn join(
         this: ValueTyped<'v, StarlarkPromise<'v>>,
         #[starlark(args)] args: ValueOf<'v, StarlarkTuple<'v, StarlarkPromise<'v>>>,
         heap: Heap<'v>,
@@ -318,6 +315,7 @@ mod tests {
     use buck2_error::buck2_error;
     use starlark::any::ProvidesStaticType;
     use starlark::environment::Module;
+    use starlark::starlark_module;
     use starlark::syntax::AstModule;
     use starlark::values::none::NoneType;
     use starlark::values::tuple::StarlarkTuple;

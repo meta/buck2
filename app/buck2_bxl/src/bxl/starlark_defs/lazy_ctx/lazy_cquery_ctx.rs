@@ -14,8 +14,6 @@ use derivative::Derivative;
 use derive_more::Display;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -60,15 +58,12 @@ impl StarlarkLazyCqueryCtx {
 
 starlark_simple_value!(StarlarkLazyCqueryCtx);
 
-#[starlark_value(type = "bxl.LazyCqueryContext", methods = lazy_cquery_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkLazyCqueryCtx {}
-
 /// The context for performing lazy `cquery` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the query functions available within cquery command.
 ///
 /// An instance may be obtained with [`bxl.LazyContext.cquery()`](../LazyContext#lazycontextcquery).
-#[starlark_module]
-fn lazy_cquery_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.LazyCqueryContext")]
+impl<'v> StarlarkValue<'v> for StarlarkLazyCqueryCtx {
     /// Evaluates some general query string. `query_args` can be a target_set of unconfigured nodes, or
     /// a list of strings. Returns a `dict` of target labels mapped to their `target_set` results if `query_args`
     /// was passed in, otherwise returns a single `target_set`.
@@ -82,7 +77,8 @@ fn lazy_cquery_methods(builder: &mut MethodsBuilder) {
     ///     result2 = ctx.lazy.cquery().eval("inputs(%s)", query_args = ["cell//path/to/file:target"]).resolve()
     ///     ctx.output.print(result2)
     /// ```
-    fn eval<'v>(
+    #[starlark(method)]
+    fn eval(
         this: &StarlarkLazyCqueryCtx,
         #[starlark(require = pos)] query: &'v str,
         #[starlark(require = named, default = NoneType)] query_args: NoneOr<

@@ -24,8 +24,6 @@ use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::collections::StarlarkHasher;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Freeze;
 use starlark::values::Heap;
@@ -94,7 +92,8 @@ impl StarlarkConfiguredProvidersLabel {
     }
 }
 
-#[starlark_value(type = "Label", methods = configured_label_methods)]
+/// A label is used to represent a configured target.
+#[starlark_value(type = "Label")]
 impl<'v> StarlarkValue<'v> for StarlarkConfiguredProvidersLabel
 where
     Self: ProvidesStaticType<'v>,
@@ -106,20 +105,10 @@ where
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         hasher.write_u64(this.hash);
     }
-}
 
-fn label_hash(label: &ConfiguredProvidersLabel) -> u64 {
-    let mut hasher = StarlarkHasher::new();
-    label.hash(&mut hasher);
-    hasher.finish()
-}
-
-/// A label is used to represent a configured target.
-#[starlark_module]
-fn configured_label_methods(builder: &mut MethodsBuilder) {
     /// For the label `fbcode//buck2/hello:world (ovr_config//platform/linux:x86_64-fbcode-46b26edb4b80a905)` this gives back `buck2/hello`
     #[starlark(attribute)]
-    fn package<'v>(
+    fn package(
         this: &'v StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -130,12 +119,12 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
 
     /// For the label `fbcode//buck2/hello:world (ovr_config//platform/linux:x86_64-fbcode-46b26edb4b80a905)` this gives back `world`
     #[starlark(attribute)]
-    fn name<'v>(this: &'v StarlarkConfiguredProvidersLabel) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkConfiguredProvidersLabel) -> starlark::Result<&'v str> {
         Ok(this.label.target().name().as_str())
     }
 
     #[starlark(attribute)]
-    fn sub_target<'v>(
+    fn sub_target(
         this: &'v StarlarkConfiguredProvidersLabel,
     ) -> starlark::Result<NoneOr<AllocList<Vec<&'v str>>>> {
         Ok(match this.label.name() {
@@ -150,7 +139,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
 
     /// For the label `fbcode//buck2/hello:world (ovr_config//platform/linux:x86_64-fbcode-46b26edb4b80a905)` this gives back `fbcode//buck2/hello`
     #[starlark(attribute)]
-    fn path<'v>(
+    fn path(
         this: &StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCellPath>> {
@@ -162,13 +151,13 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
 
     /// For the label `fbcode//buck2/hello:world (ovr_config//platform/linux:x86_64-fbcode-46b26edb4b80a905)` this gives back `fbcode`
     #[starlark(attribute)]
-    fn cell<'v>(this: &'v StarlarkConfiguredProvidersLabel) -> starlark::Result<&'v str> {
+    fn cell(this: &'v StarlarkConfiguredProvidersLabel) -> starlark::Result<&'v str> {
         Ok(this.label.target().pkg().cell_name().as_str())
     }
 
     /// Returns the PackagePath for this configured providers label.
     #[starlark(attribute)]
-    fn package_path<'v>(
+    fn package_path(
         this: &StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkPackagePath>> {
@@ -181,7 +170,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     /// Obtain a reference to this target label's cell root. This can be used as if it were an
     /// artifact in places that expect one, such as `cmd_args().relative_to`.
     #[starlark(attribute)]
-    fn cell_root<'v>(
+    fn cell_root(
         this: &StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, CellRoot>> {
@@ -194,7 +183,7 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     /// Obtain a reference to the project's root. This can be used as if it were an artifact in
     /// places that expect one, such as `cmd_args().relative_to`.
     #[starlark(attribute)]
-    fn project_root<'v>(
+    fn project_root(
         this: &StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkProjectRoot>> {
@@ -202,7 +191,8 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     }
 
     /// For the label `fbcode//buck2/hello:world (ovr_config//platform/linux:x86_64-fbcode-46b26edb4b80a905)` this returns the unconfigured underlying target label (`fbcode//buck2/hello:world`)
-    fn raw_target<'v>(
+    #[starlark(method)]
+    fn raw_target(
         this: &StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetLabel>> {
@@ -213,7 +203,8 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Returns the underlying configured target label, dropping the sub target
-    fn configured_target<'v>(
+    #[starlark(method)]
+    fn configured_target(
         this: &StarlarkConfiguredProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkConfiguredTargetLabel>> {
@@ -222,6 +213,12 @@ fn configured_label_methods(builder: &mut MethodsBuilder) {
             StarlarkConfiguredTargetLabel::new((*this.label.target()).dupe()),
         ))
     }
+}
+
+fn label_hash(label: &ConfiguredProvidersLabel) -> u64 {
+    let mut hasher = StarlarkHasher::new();
+    label.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl StarlarkProvidersLabel {
@@ -260,7 +257,7 @@ impl StarlarkProvidersLabel {
     }
 }
 
-#[starlark_value(type = "ProvidersLabel", methods = label_methods)]
+#[starlark_value(type = "ProvidersLabel")]
 impl<'v> StarlarkValue<'v> for StarlarkProvidersLabel
 where
     Self: ProvidesStaticType<'v>,
@@ -272,17 +269,14 @@ where
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         this.label.hash(hasher);
     }
-}
 
-#[starlark_module]
-fn label_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
-    fn name<'v>(this: &'v StarlarkProvidersLabel) -> starlark::Result<&'v str> {
+    fn name(this: &'v StarlarkProvidersLabel) -> starlark::Result<&'v str> {
         Ok(this.label.target().name().as_str())
     }
 
     #[starlark(attribute)]
-    fn sub_target<'v>(
+    fn sub_target(
         this: &'v StarlarkProvidersLabel,
     ) -> starlark::Result<NoneOr<AllocList<Vec<&'v str>>>> {
         Ok(match this.label.name() {
@@ -296,7 +290,7 @@ fn label_methods(builder: &mut MethodsBuilder) {
     }
 
     #[starlark(attribute)]
-    fn path<'v>(
+    fn path(
         this: &StarlarkProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCellPath>> {
@@ -307,13 +301,13 @@ fn label_methods(builder: &mut MethodsBuilder) {
     }
 
     #[starlark(attribute)]
-    fn cell<'v>(this: &'v StarlarkProvidersLabel) -> starlark::Result<&'v str> {
+    fn cell(this: &'v StarlarkProvidersLabel) -> starlark::Result<&'v str> {
         let cell = this.label.target().pkg().cell_name().as_str();
         Ok(cell)
     }
 
     #[starlark(attribute)]
-    fn package<'v>(
+    fn package(
         this: &'v StarlarkProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<StringValue<'v>> {
@@ -324,7 +318,7 @@ fn label_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the PackagePath for this providers label.
     #[starlark(attribute)]
-    fn package_path<'v>(
+    fn package_path(
         this: &StarlarkProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkPackagePath>> {
@@ -335,7 +329,8 @@ fn label_methods(builder: &mut MethodsBuilder) {
     }
 
     /// Returns the unconfigured underlying target label.
-    fn raw_target<'v>(
+    #[starlark(method)]
+    fn raw_target(
         this: &StarlarkProvidersLabel,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkTargetLabel>> {

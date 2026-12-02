@@ -33,8 +33,6 @@ use starlark::__derive_refs::serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::const_frozen_string;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::StarlarkPagable;
@@ -155,22 +153,6 @@ impl StarlarkSelectDict {
 
 starlark_simple_value!(StarlarkSelectDict);
 
-#[starlark_value(type = "bxl.SelectDict", methods = select_dict_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkSelectDict {}
-
-#[inline(always)]
-fn target_key<'v>(label: &ProvidersLabel, heap: Heap<'v>) -> SelectDictKey<'v> {
-    Either::Left(ValueOf::alloc(
-        heap,
-        StarlarkProvidersLabel::new(label.dupe()),
-    ))
-}
-
-#[inline(always)]
-fn default_key<'v>() -> SelectDictKey<'v> {
-    Either::Right(const_frozen_string!(CoercedSelectorKeyRef::DEFAULT_KEY_STR).at())
-}
-
 /// In bxl, `Select = bxl.SelectDict | bxl.SelectConcat`. `bxl.SelectDict` is a dict-like object that represents a select.
 /// One example of this type is:
 ///
@@ -188,8 +170,8 @@ fn default_key<'v>() -> SelectDictKey<'v> {
 /// * Iterate over key-value pairs using select_dict.select_items() (e.g., `for key, value in select_dict.select_items():`).
 /// * Get the select entry with a string or a ProvidersLabel (e.g., `select_dict.get_select_entry("root//constraints:a")`).
 /// * Check its type using `isinstance(select_dict, bxl.SelectDict)``.
-#[starlark_module]
-fn select_dict_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.SelectDict")]
+impl<'v> StarlarkValue<'v> for StarlarkSelectDict {
     /// Return the key-value pairs of the select. The key is either a string (for `DEFAULT`) or a `ProvidersLabel`.
     ///
     /// Sample usage:
@@ -200,7 +182,8 @@ fn select_dict_methods(builder: &mut MethodsBuilder) {
     ///     for key, value in attr.select_items():
     ///         ctx.output.print(f"{key} -> {value}")
     /// ```
-    fn select_items<'v>(
+    #[starlark(method)]
+    fn select_items(
         this: &'v StarlarkSelectDict,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<(SelectDictKey<'v>, Value<'v>)>>> {
@@ -232,7 +215,8 @@ fn select_dict_methods(builder: &mut MethodsBuilder) {
     ///     for key in attr.select_keys():
     ///         ctx.output.print(key)
     /// ```
-    fn select_keys<'v>(
+    #[starlark(method)]
+    fn select_keys(
         this: &'v StarlarkSelectDict,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<SelectDictKey<'v>>>> {
@@ -257,13 +241,27 @@ fn select_dict_methods(builder: &mut MethodsBuilder) {
     ///    # provider_label's type here is `ProvidersLabel`
     ///    ctx.output.print(attr.get_select_entry(provider_label))
     /// ```
-    fn get_select_entry<'v>(
+    #[starlark(method)]
+    fn get_select_entry(
         this: &'v StarlarkSelectDict,
         #[starlark(require = pos)] key: SelectDictKeyArg<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneOr<Value<'v>>> {
         Ok(this.get(key, heap)?)
     }
+}
+
+#[inline(always)]
+fn target_key<'v>(label: &ProvidersLabel, heap: Heap<'v>) -> SelectDictKey<'v> {
+    Either::Left(ValueOf::alloc(
+        heap,
+        StarlarkProvidersLabel::new(label.dupe()),
+    ))
+}
+
+#[inline(always)]
+fn default_key<'v>() -> SelectDictKey<'v> {
+    Either::Right(const_frozen_string!(CoercedSelectorKeyRef::DEFAULT_KEY_STR).at())
 }
 
 #[derive(
@@ -324,13 +322,6 @@ impl Display for StarlarkSelectConcat {
 
 starlark_simple_value!(StarlarkSelectConcat);
 
-#[starlark_value(type = "bxl.SelectConcat", methods = select_concat_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkSelectConcat {
-    fn length(this: &Self) -> starlark::Result<i32> {
-        Ok(this.items()?.len() as i32)
-    }
-}
-
 /// In bxl, `Select = bxl.SelectDict | bxl.SelectConcat`. `bxl.SelectConcat` is a list-like object that represents a select.
 /// One example of this type is:
 ///
@@ -361,8 +352,12 @@ impl<'v> StarlarkValue<'v> for StarlarkSelectConcat {
 ///             ctx.output.print(value)
 ///     ctx.output.print(attr[0])
 /// ```
-#[starlark_module]
-fn select_concat_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.SelectConcat")]
+impl<'v> StarlarkValue<'v> for StarlarkSelectConcat {
+    fn length(this: &Self) -> starlark::Result<i32> {
+        Ok(this.items()?.len() as i32)
+    }
+
     /// Return the values of the SelectConcat.
     ///
     /// Sample usage:
@@ -373,7 +368,8 @@ fn select_concat_methods(builder: &mut MethodsBuilder) {
     ///     for value in attr.select_iter():
     ///         ctx.output.print(value)
     /// ```
-    fn select_iter<'v>(
+    #[starlark(method)]
+    fn select_iter(
         this: &'v StarlarkSelectConcat,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {

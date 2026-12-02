@@ -20,7 +20,6 @@ use serde::Serializer;
 use serde::ser::SerializeMap;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
 use starlark::starlark_complex_value;
 use starlark::starlark_module;
@@ -245,176 +244,6 @@ impl<'v> StarlarkSelector<'v> {
         } else {
             invoke(eval, func, val)
         }
-    }
-}
-
-#[starlark_value(type = "Select", methods = selector_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkSelector<'v> {
-    fn to_bool(_this: &Self) -> bool {
-        true
-    }
-
-    fn radd(
-        this: ValueOf<'v, Self>,
-        left: Value<'v>,
-        heap: Heap<'v>,
-    ) -> Option<starlark::Result<Value<'v>>> {
-        Some(Ok(StarlarkSelector::sum(left, this.to_value(), heap)))
-    }
-
-    fn add(
-        this: ValueOf<'v, Self>,
-        other: Value<'v>,
-        heap: Heap<'v>,
-    ) -> Option<starlark::Result<Value<'v>>> {
-        Some(Ok(StarlarkSelector::sum(this.to_value(), other, heap)))
-    }
-
-    // used to provide the type documentation here
-}
-
-#[starlark_module]
-pub fn register_select(globals: &mut GlobalsBuilder) {
-    fn select<'v>(
-        #[starlark(require = pos)] d: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkSelector<'v>>> {
-        Ok(ValueOf::alloc(heap, StarlarkSelector::new(d)))
-    }
-
-    /// Create a value to be used in select() statements to indicate a failure case.
-    ///
-    /// This function is used within a `select()` statement to provide a clear error message
-    /// when a particular configuration condition is selected but should not be valid.
-    ///
-    /// # Example
-    /// ```python
-    /// # Fail with a custom message if the build is configured for iOS but the feature is not supported
-    /// some_attr = select({
-    ///     "//conditions:is_android": "android_value",
-    ///     "//conditions:is_ios": select_fail("This feature is not supported on iOS"),
-    ///     "DEFAULT": "default_value",
-    /// })
-    /// ```
-    ///
-    /// During configuration, if the iOS case is selected, the build will fail with a message that includes
-    /// "This feature is not supported on iOS". If the target is loaded but never configured, it's not an error
-    /// and if the target is configured such that the iOS case is not selected, the build will not fail.
-    fn select_fail<'v>(
-        #[starlark(require = pos)] msg: StringValue<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkSelectFail<'v>>> {
-        Ok(ValueOf::alloc(heap, StarlarkSelectFail::new(msg)))
-    }
-
-    /// Create a value to be used in select() statements to mark a target as incompatible.
-    ///
-    /// This function is used within a `select()` statement to indicate that the target is
-    /// incompatible with the platform when a particular configuration condition is selected.
-    /// The target will be skipped gracefully, just like targets with unsatisfied
-    /// `target_compatible_with` constraints.
-    ///
-    /// # Example
-    /// ```python
-    /// # Mark the target as incompatible when building for iOS
-    /// some_attr = select({
-    ///     "//conditions:is_android": "android_value",
-    ///     "//conditions:is_ios": select_incompatible("This target is not supported on iOS"),
-    ///     "DEFAULT": "default_value",
-    /// })
-    /// ```
-    ///
-    /// During configuration, if the iOS case is selected, the target will be skipped as
-    /// incompatible rather than causing a build error. If the target is loaded but never
-    /// configured, it's not an error, and if the target is configured such that the iOS case
-    /// is not selected, the target will build normally.
-    fn select_incompatible<'v>(
-        #[starlark(require = pos)] msg: StringValue<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkSelectIncompatible<'v>>> {
-        Ok(ValueOf::alloc(heap, StarlarkSelectIncompatible::new(msg)))
-    }
-
-    /// Maps a selector.
-    ///
-    /// For selector additions values:
-    ///
-    ///   Each value on each side of an addition is always passed to select_map
-    ///   recursively.
-    ///
-    /// For selector maps values, for each value within a selector:
-    ///
-    ///   If recurse is False, the value will be passed to the mapping function.
-    ///   This may be a selector, or not.
-    ///
-    ///   If recurse is True, the value will be passed to select_map()
-    ///   recursively
-    ///
-    /// For non-selector value, the value will be passed to the mapping
-    /// function.
-    ///
-    /// Generally the returned selector will have the same key/depth structure
-    /// as the input selector. In the recurse=False case a mapping function that
-    /// turns a selector into a non-selector may prune the structure. In the
-    /// recurse=True case, the mapping functino cannot change the existing
-    /// structure. In either case the mapping function can return a selector for
-    /// a non-selector input, causing the selector structure to get deeper.
-    ///
-    /// The mapping is not applied to `select_fail()` or `select_incompatible()` values.
-    ///
-    /// Ex:
-    /// ```python
-    /// def increment_items(a):
-    ///     return [v + 1 for v in a]
-    ///
-    /// select_map([1, 2] + select({"c": [2]}), increment_items, False) == [2, 3] + select({"c": [3]})
-    ///
-    /// select_apply([1, 2] + select({"c": select({"d": [2]}}), increment_items, True) == [2, 3] + select({"c": select("d": [3]})})
-    /// ```
-    fn select_map<'v>(
-        #[starlark(require = pos)] d: Value<'v>,
-        #[starlark(require = pos)] func: Value<'v>,
-        // TODO(T245559941): change the default to recurse=true
-        #[starlark(require = named, default = false)] recurse: bool,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        if recurse {
-            StarlarkSelector::select_map::<true>(eval, d, func)
-        } else {
-            StarlarkSelector::select_map::<false>(eval, d, func)
-        }
-    }
-
-    /// Test values in the select expression using the given function.
-    ///
-    /// Returns True, if any value in the select passes, else False. The function is not tested against select_fail or select_incompatible values.
-    ///
-    /// Ex:
-    /// ```python
-    /// select_test([1] + select({"c": [1]}), lambda a: len(a) > 1) == False
-    /// select_test([1, 2] + select({"c": [1]}), lambda a: len(a) > 1) == True
-    /// select_test([1] + select({"c": [1, 2]}), lambda a: len(a) > 1) == True
-    /// select_test(select({"c": select_fail("")}), lambda a: True) == False
-    /// ```
-    fn select_test<'v>(
-        #[starlark(require = pos)] d: Value<'v>,
-        #[starlark(require = pos)] func: Value<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<bool> {
-        StarlarkSelector::select_test(d, eval, func)
-    }
-
-    globals.type_symbol::<StarlarkSelector>();
-}
-#[starlark_module]
-pub fn register_select_internal(globals: &mut GlobalsBuilder) {
-    /// Tests that two selects are equal to each other. For testing use only.
-    /// We simply compare their string representations.
-    fn select_equal<'v>(
-        #[starlark(require = pos)] left: Value<'v>,
-        #[starlark(require = pos)] right: Value<'v>,
-    ) -> starlark::Result<bool> {
-        Ok(left.to_repr() == right.to_repr())
     }
 }
 
@@ -669,5 +498,170 @@ pub fn register_select_internal(globals: &mut GlobalsBuilder) {
 /// - `select_test()` - Tests if any value passes a predicate
 /// - `target_compatible_with` - Platform compatibility filtering
 /// - Buck2 docs: "Configurations By Example"
+#[starlark_value(type = "Select")]
+impl<'v> StarlarkValue<'v> for StarlarkSelector<'v> {
+    fn to_bool(_this: &Self) -> bool {
+        true
+    }
+
+    fn radd(
+        this: ValueOf<'v, Self>,
+        left: Value<'v>,
+        heap: Heap<'v>,
+    ) -> Option<starlark::Result<Value<'v>>> {
+        Some(Ok(StarlarkSelector::sum(left, this.to_value(), heap)))
+    }
+
+    fn add(
+        this: ValueOf<'v, Self>,
+        other: Value<'v>,
+        heap: Heap<'v>,
+    ) -> Option<starlark::Result<Value<'v>>> {
+        Some(Ok(StarlarkSelector::sum(this.to_value(), other, heap)))
+    }
+}
+
 #[starlark_module]
-fn selector_methods(builder: &mut MethodsBuilder) {}
+pub fn register_select(globals: &mut GlobalsBuilder) {
+    fn select<'v>(
+        #[starlark(require = pos)] d: ValueOf<'v, StarlarkDict<'v, StarlarkStr, Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkSelector<'v>>> {
+        Ok(ValueOf::alloc(heap, StarlarkSelector::new(d)))
+    }
+
+    /// Create a value to be used in select() statements to indicate a failure case.
+    ///
+    /// This function is used within a `select()` statement to provide a clear error message
+    /// when a particular configuration condition is selected but should not be valid.
+    ///
+    /// # Example
+    /// ```python
+    /// # Fail with a custom message if the build is configured for iOS but the feature is not supported
+    /// some_attr = select({
+    ///     "//conditions:is_android": "android_value",
+    ///     "//conditions:is_ios": select_fail("This feature is not supported on iOS"),
+    ///     "DEFAULT": "default_value",
+    /// })
+    /// ```
+    ///
+    /// During configuration, if the iOS case is selected, the build will fail with a message that includes
+    /// "This feature is not supported on iOS". If the target is loaded but never configured, it's not an error
+    /// and if the target is configured such that the iOS case is not selected, the build will not fail.
+    fn select_fail<'v>(
+        #[starlark(require = pos)] msg: StringValue<'v>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkSelectFail<'v>>> {
+        Ok(ValueOf::alloc(heap, StarlarkSelectFail::new(msg)))
+    }
+
+    /// Create a value to be used in select() statements to mark a target as incompatible.
+    ///
+    /// This function is used within a `select()` statement to indicate that the target is
+    /// incompatible with the platform when a particular configuration condition is selected.
+    /// The target will be skipped gracefully, just like targets with unsatisfied
+    /// `target_compatible_with` constraints.
+    ///
+    /// # Example
+    /// ```python
+    /// # Mark the target as incompatible when building for iOS
+    /// some_attr = select({
+    ///     "//conditions:is_android": "android_value",
+    ///     "//conditions:is_ios": select_incompatible("This target is not supported on iOS"),
+    ///     "DEFAULT": "default_value",
+    /// })
+    /// ```
+    ///
+    /// During configuration, if the iOS case is selected, the target will be skipped as
+    /// incompatible rather than causing a build error. If the target is loaded but never
+    /// configured, it's not an error, and if the target is configured such that the iOS case
+    /// is not selected, the target will build normally.
+    fn select_incompatible<'v>(
+        #[starlark(require = pos)] msg: StringValue<'v>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkSelectIncompatible<'v>>> {
+        Ok(ValueOf::alloc(heap, StarlarkSelectIncompatible::new(msg)))
+    }
+
+    /// Maps a selector.
+    ///
+    /// For selector additions values:
+    ///
+    ///   Each value on each side of an addition is always passed to select_map
+    ///   recursively.
+    ///
+    /// For selector maps values, for each value within a selector:
+    ///
+    ///   If recurse is False, the value will be passed to the mapping function.
+    ///   This may be a selector, or not.
+    ///
+    ///   If recurse is True, the value will be passed to select_map()
+    ///   recursively
+    ///
+    /// For non-selector value, the value will be passed to the mapping
+    /// function.
+    ///
+    /// Generally the returned selector will have the same key/depth structure
+    /// as the input selector. In the recurse=False case a mapping function that
+    /// turns a selector into a non-selector may prune the structure. In the
+    /// recurse=True case, the mapping functino cannot change the existing
+    /// structure. In either case the mapping function can return a selector for
+    /// a non-selector input, causing the selector structure to get deeper.
+    ///
+    /// The mapping is not applied to `select_fail()` or `select_incompatible()` values.
+    ///
+    /// Ex:
+    /// ```python
+    /// def increment_items(a):
+    ///     return [v + 1 for v in a]
+    ///
+    /// select_map([1, 2] + select({"c": [2]}), increment_items, False) == [2, 3] + select({"c": [3]})
+    ///
+    /// select_apply([1, 2] + select({"c": select({"d": [2]}}), increment_items, True) == [2, 3] + select({"c": select("d": [3]})})
+    /// ```
+    fn select_map<'v>(
+        #[starlark(require = pos)] d: Value<'v>,
+        #[starlark(require = pos)] func: Value<'v>,
+        // TODO(T245559941): change the default to recurse=true
+        #[starlark(require = named, default = false)] recurse: bool,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        if recurse {
+            StarlarkSelector::select_map::<true>(eval, d, func)
+        } else {
+            StarlarkSelector::select_map::<false>(eval, d, func)
+        }
+    }
+
+    /// Test values in the select expression using the given function.
+    ///
+    /// Returns True, if any value in the select passes, else False. The function is not tested against select_fail or select_incompatible values.
+    ///
+    /// Ex:
+    /// ```python
+    /// select_test([1] + select({"c": [1]}), lambda a: len(a) > 1) == False
+    /// select_test([1, 2] + select({"c": [1]}), lambda a: len(a) > 1) == True
+    /// select_test([1] + select({"c": [1, 2]}), lambda a: len(a) > 1) == True
+    /// select_test(select({"c": select_fail("")}), lambda a: True) == False
+    /// ```
+    fn select_test<'v>(
+        #[starlark(require = pos)] d: Value<'v>,
+        #[starlark(require = pos)] func: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<bool> {
+        StarlarkSelector::select_test(d, eval, func)
+    }
+
+    globals.type_symbol::<StarlarkSelector>();
+}
+#[starlark_module]
+pub fn register_select_internal(globals: &mut GlobalsBuilder) {
+    /// Tests that two selects are equal to each other. For testing use only.
+    /// We simply compare their string representations.
+    fn select_equal<'v>(
+        #[starlark(require = pos)] left: Value<'v>,
+        #[starlark(require = pos)] right: Value<'v>,
+    ) -> starlark::Result<bool> {
+        Ok(left.to_repr() == right.to_repr())
+    }
+}

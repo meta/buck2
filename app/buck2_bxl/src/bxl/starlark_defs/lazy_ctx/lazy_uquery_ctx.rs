@@ -12,8 +12,6 @@ use allocative::Allocative;
 use derivative::Derivative;
 use derive_more::Display;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -57,22 +55,20 @@ impl StarlarkLazyUqueryCtx {
 
 starlark_simple_value!(StarlarkLazyUqueryCtx);
 
-#[starlark_value(type = "bxl.LazyUqueryContext", methods = lazy_uquery_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkLazyUqueryCtx {}
-
 /// The context for performing lazy `uquery` operations in bxl. The functions offered on this ctx are
 /// the same behaviour as the query functions available within uquery command.
 ///
 /// An instance may be obtained with [`bxl.LazyContext.uquery()`](../LazyContext#lazycontextuquery).
-#[starlark_module]
-fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.LazyUqueryContext")]
+impl<'v> StarlarkValue<'v> for StarlarkLazyUqueryCtx {
     /// Computes all dependency paths from `from` to `to`, with optional filter.
     ///
     /// Example:
     /// ```python
     /// res = ctx.lazy.uquery().allpaths("//:foo", "//:bar", filter = "attrfilter('name', 'some_name', target_deps()")).catch().resolve()
     /// ```
-    fn allpaths<'v>(
+    #[starlark(method)]
+    fn allpaths(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] from: TargetListExprArg<'v>,
         #[starlark(require = pos)] to: TargetListExprArg<'v>,
@@ -95,7 +91,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().somepath("//:foo", "//:bar", filter = "attrfilter('name', 'some_name', target_deps()")).catch().resolve()
     /// ```
-    fn somepath<'v>(
+    #[starlark(method)]
+    fn somepath(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] from: TargetListExprArg<'v>,
         #[starlark(require = pos)] to: TargetListExprArg<'v>,
@@ -118,7 +115,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().attrfilter("name", "some_name", "//:foo").catch().resolve()
     /// ```
-    fn attrfilter<'v>(
+    #[starlark(method)]
+    fn attrfilter(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] attr: &'v str,
         #[starlark(require = pos)] value: &'v str,
@@ -145,7 +143,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().inputs("//:foo").catch().resolve()
     /// ```
-    fn inputs<'v>(
+    #[starlark(method)]
+    fn inputs(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] targets: TargetListExprArg<'v>,
         heap: Heap<'v>,
@@ -164,7 +163,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().kind("cpp.*", "//:foo").catch().resolve()
     /// ```
-    fn kind<'v>(
+    #[starlark(method)]
+    fn kind(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] regex: &'v str,
         #[starlark(require = pos)] targets: TargetListExprArg<'v>,
@@ -185,7 +185,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().deps("//:foo", 1, filter = "attrfilter('name', 'some_name', target_deps())").catch().resolve()
     /// ```
-    fn deps<'v>(
+    #[starlark(method)]
+    fn deps(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] universe: TargetListExprArg<'v>,
         #[starlark(require = pos, default = NoneType)] depth: NoneOr<i32>,
@@ -212,7 +213,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().rdeps("//:universe", "//:from", 1, filter = "attrfilter('name', 'some_name', target_deps())").catch().resolve()
     /// ```
-    fn rdeps<'v>(
+    #[starlark(method)]
+    fn rdeps(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] universe: TargetListExprArg<'v>,
         #[starlark(require = pos)] from: TargetListExprArg<'v>,
@@ -242,7 +244,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().filter(".*the_binary", "//:foo").catch().resolve()
     /// ```
-    fn filter<'v>(
+    #[starlark(method)]
+    fn filter(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] regex: &'v str,
         #[starlark(require = pos)] targets: TargetListExprArg<'v>,
@@ -271,7 +274,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     ///         err = res.unwrap_err()
     ///         ctx.output.print(err)
     /// ```
-    fn testsof<'v>(
+    #[starlark(method)]
+    fn testsof(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] expr: TargetListExprArg<'v>,
         heap: Heap<'v>,
@@ -290,7 +294,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().buildfile("//:foo").catch().resolve()
     /// ```
-    fn buildfile<'v>(
+    #[starlark(method)]
+    fn buildfile(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] targets: TargetListExprArg<'v>,
         heap: Heap<'v>,
@@ -309,7 +314,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().allbuildfiles("//:foo").catch().resolve()
     /// ```
-    fn allbuildfiles<'v>(
+    #[starlark(method)]
+    fn allbuildfiles(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] universe: TargetListExprArg<'v>,
         heap: Heap<'v>,
@@ -328,7 +334,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().rbuildfiles("bin/TARGETS", "bin/defs.bzl").catch().resolve()
     /// ```
-    fn rbuildfiles<'v>(
+    #[starlark(method)]
+    fn rbuildfiles(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] universe: FileSetExpr<'v>,
         #[starlark(require = pos)] argset: FileSetExpr<'v>,
@@ -350,7 +357,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// res = ctx.lazy.uquery().owner("bin/TARGETS.fixture").catch().resolve()
     /// res = ctx.lazy.uquery().owner(["bin/TARGET", "bin/kind"]).catch().resolve()
     /// ```
-    fn owner<'v>(
+    #[starlark(method)]
+    fn owner(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] files: FileSetExpr<'v>,
         heap: Heap<'v>,
@@ -370,7 +378,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// res = ctx.lazy.uquery().targets_in_buildfile("bin/TARGETS.fixture").catch().resolve()
     /// res = ctx.lazy.uquery().targets_in_buildfile(["bin/TARGETS", "lib/TARGETS"]).catch().resolve()
     /// ```
-    fn targets_in_buildfile<'v>(
+    #[starlark(method)]
+    fn targets_in_buildfile(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] files: FileSetExpr<'v>,
         heap: Heap<'v>,
@@ -389,7 +398,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// ```python
     /// res = ctx.lazy.uquery().attrregexfilter("name", "he.*lo", "//:foo").catch().resolve()
     /// ```
-    fn attrregexfilter<'v>(
+    #[starlark(method)]
+    fn attrregexfilter(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] attr: &'v str,
         #[starlark(require = pos)] value: &'v str,
@@ -417,7 +427,8 @@ fn lazy_uquery_methods(builder: &mut MethodsBuilder) {
     /// res = ctx.lazy.uquery().eval("inputs(cell//path/to/file:target)").catch().resolve()
     /// res = ctx.lazy.uquery().eval("inputs(%s)", query_args = ["cell//path/to/file:target"]).catch().resolve()
     /// ```
-    fn eval<'v>(
+    #[starlark(method)]
+    fn eval(
         #[starlark(this)] this: &'v StarlarkLazyUqueryCtx,
         #[starlark(require = pos)] query: &'v str,
         #[starlark(require = named, default = NoneType)] query_args: NoneOr<

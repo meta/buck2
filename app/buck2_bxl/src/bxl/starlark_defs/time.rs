@@ -11,8 +11,6 @@
 use std::time::Instant;
 
 use allocative::Allocative;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
 use starlark::values::NoSerialize;
 use starlark::values::ProvidesStaticType;
@@ -32,9 +30,11 @@ use starlark::values::starlark_value;
 #[display("{:?}", _0)]
 pub(crate) struct StarlarkInstant(pub(crate) Instant);
 
+starlark_simple_value!(StarlarkInstant);
+
 /// Instant methods, to aid in debugging/timing individual pieces of the bxl script.
-#[starlark_module]
-fn starlark_instant_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.Instant")]
+impl<'v> StarlarkValue<'v> for StarlarkInstant {
     /// Elapsed time in secs as a float
     ///
     /// Sample usage:
@@ -48,6 +48,7 @@ fn starlark_instant_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(time_a)
     ///     ctx.output.print(time_b)
     /// ```
+    #[starlark(method)]
     fn elapsed_secs(this: &StarlarkInstant) -> starlark::Result<f64> {
         let secs = (Instant::now() - this.0).as_secs() as f64;
 
@@ -67,14 +68,10 @@ fn starlark_instant_methods(builder: &mut MethodsBuilder) {
     ///     ctx.output.print(time_a)
     ///     ctx.output.print(time_b)
     /// ```
+    #[starlark(method)]
     fn elapsed_millis(this: &StarlarkInstant) -> starlark::Result<f64> {
         let millis = (Instant::now() - this.0).as_millis() as f64;
 
         Ok(millis)
     }
 }
-
-starlark_simple_value!(StarlarkInstant);
-
-#[starlark_value(type = "bxl.Instant", methods = starlark_instant_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkInstant {}

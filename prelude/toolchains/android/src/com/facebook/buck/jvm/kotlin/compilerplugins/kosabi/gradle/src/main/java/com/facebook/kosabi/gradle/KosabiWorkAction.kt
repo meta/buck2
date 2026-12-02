@@ -76,6 +76,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     /** Sibling typealias summaries (KosabiAliasesTask outputs); flat mode only. */
     val depAliases: ConfigurableFileCollection
 
+    /** The `<project path>=<jar>` `kosabi.abiClasspathSubstitutions` entries on the classpath. */
+    val substitutions: ListProperty<String>
+
     val abiJar: RegularFileProperty
 
     val abiDir: DirectoryProperty
@@ -717,7 +720,14 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val ok = code == 0 || (code == 2 && log.contains(doneMarker))
     if (!ok) {
       val head = if (log.length > 6000) log.substring(0, 6000) + "\n..." else log
-      throw GradleException("kosabi $step failed (exit $code):\n$head")
+      val subs = parameters.substitutions.getOrElse(emptyList())
+      val hint =
+          if (subs.isEmpty() || !log.contains("unresolved", ignoreCase = true)) ""
+          else
+              "\nThis ABI reads the ${KosabiPlugin.ABI_SUBSTITUTIONS} jars ${subs.joinToString()}. " +
+                  "A declaration this module uses may be missing from one of them: build that jar " +
+                  "from the project's current sources, or drop its substitution."
+      throw GradleException("kosabi $step failed (exit $code):\n$head$hint")
     }
   }
 }

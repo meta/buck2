@@ -107,6 +107,15 @@ abstract class KosabiAbiTask : DefaultTask() {
   @get:PathSensitive(PathSensitivity.NONE)
   abstract val fallbackJar: RegularFileProperty
 
+  /**
+   * The `kosabi.abiClasspathSubstitutions` projects this ABI reads as it would without the
+   * substitution, each with the reason.
+   */
+  @get:Internal abstract val substitutionFallbacks: ListProperty<String>
+
+  /** The `<project path>=<jar>` substitutions this ABI reads. */
+  @get:Internal abstract val substitutions: ListProperty<String>
+
   /** "process" (default): reused worker JVMs. "classloader": inside the Gradle daemon. */
   @get:Internal abstract val isolation: Property<String>
 
@@ -127,6 +136,9 @@ abstract class KosabiAbiTask : DefaultTask() {
     // "process": the same, inside reused Gradle worker processes.
     val queue: WorkQueue =
         if (isolation.get() == "process") processQueue() else getWorkerExecutor().noIsolation()
+    for (f in substitutionFallbacks.get()) {
+      logger.warn("kosabi: {} does not substitute {}", path, f)
+    }
     queue.submit(KosabiWorkAction::class.java) { p ->
       p.sources.from(sources)
       p.javaSources.from(javaSources)
@@ -143,6 +155,7 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.completeClasspath.set(completeClasspath)
       p.compilerClasspath.from(compilerClasspath)
       p.depAliases.from(depAliases)
+      p.substitutions.set(substitutions)
       if (standInList.isPresent) p.standInList.set(standInList)
       p.abiJar.set(abiJar)
       p.abiDir.set(abiDir)

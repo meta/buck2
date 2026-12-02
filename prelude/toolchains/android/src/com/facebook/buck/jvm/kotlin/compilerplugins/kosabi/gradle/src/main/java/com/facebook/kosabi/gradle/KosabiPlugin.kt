@@ -26,6 +26,7 @@ import org.gradle.api.artifacts.result.ResolvedDependencyResult
 import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.file.Directory
 import org.gradle.api.model.ObjectFactory
+import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.TaskProvider
@@ -33,6 +34,8 @@ import org.gradle.api.tasks.compile.JavaCompile
 import org.gradle.jvm.tasks.Jar
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmCompilerOptions
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
+import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 
@@ -353,6 +356,64 @@ abstract class KosabiPlugin : Plugin<Project> {
       return found
     }
 
+    /**
+     * The classifiers that [projectPath]'s main sources declare and [jar] lacks, read once per
+     * build for all modules. A configuration input: it is read again before a configuration cache
+     * entry is reused.
+     */
+    private fun substitutionMissing(
+        project: Project,
+        projectPath: String,
+        jar: File,
+    ): Provider<List<String>> {
+      val extra = project.rootProject.extensions.extraProperties
+      val key = "kosabi.substitutionMissing $projectPath $jar"
+      synchronized(extra) {
+        if (extra.has(key)) {
+          @Suppress("UNCHECKED_CAST")
+          return extra.get(key) as Provider<List<String>>
+        }
+        val substituted = project.rootProject.project(projectPath)
+        val missing =
+            project.providers.of(Substitutions.Missing::class.java) { s ->
+              s.parameters.sources.from(project.provider { mainSources(substituted) })
+              s.parameters.jar.set(jar)
+            }
+        extra.set(key, missing)
+        return missing
+      }
+    }
+
+    /**
+     * The source sets of [p]'s JVM main compilation (Kotlin JVM or multiplatform) and its Java main
+     * source set. Read when the task graph is built, after every project is configured.
+     */
+    private fun mainSources(p: Project): List<Any> {
+      val out = ArrayList<Any>()
+      when (val kotlin = p.extensions.findByName("kotlin")) {
+        is KotlinJvmProjectExtension ->
+            kotlin.target.compilations.getByName("main").allKotlinSourceSets.mapTo(out) {
+              it.kotlin
+            }
+        is KotlinMultiplatformExtension ->
+            for (t in kotlin.targets) {
+              if (t.platformType != KotlinPlatformType.jvm) continue
+              t.compilations.getByName("main").allKotlinSourceSets.mapTo(out) { it.kotlin }
+            }
+      }
+      val java = p.extensions.findByType(JavaPluginExtension::class.java)
+      java?.sourceSets?.findByName("main")?.let { out.add(it.allJava) }
+      if (out.isEmpty()) {
+        p.logger.warn(
+            "kosabi: {} has no Kotlin JVM, Kotlin multiplatform or Java main sources that this " +
+                "plugin can read, so its {} jar is not checked",
+            p.path,
+            ABI_SUBSTITUTIONS,
+        )
+      }
+      return out
+    }
+
     internal fun path(files: Iterable<File>): String {
       val sb = StringBuilder()
       for (f in files) {
@@ -534,6 +595,35 @@ abstract class KosabiPlugin : Plugin<Project> {
       substitutedProject(project.rootProject, projectPath)
       substitutionJar(project.rootDir, projectPath, jar)
     }
+    // A module whose sources use a classifier that a substitution jar lacks reads that project's
+    // own output instead, and waits for it (Substitutions); the other modules keep the jar.
+    val missingBySubstitution: Map<String, Provider<List<String>>> =
+        abiSubstitutionJars.mapValues { (projectPath, jar) ->
+          substitutionMissing(project, projectPath, jar)
+        }
+    val ownSources = project.files(kotlinSources, main.java)
+    // Per substituted project, the missing classifiers this module's sources use; read only for the
+    // projects on this module's classpath.
+    val usedMissing: Map<String, Lazy<List<String>>> =
+        missingBySubstitution.mapValues { (_, missing) ->
+          lazy {
+            val names = missing.get()
+            if (names.isEmpty()) {
+              emptyList()
+            } else {
+              project.providers
+                  .of(Substitutions.Used::class.java) { s ->
+                    s.parameters.sources.from(ownSources)
+                    s.parameters.missing.set(names)
+                  }
+                  .get()
+            }
+          }
+        }
+    val substituted = { projectPath: String ->
+      val used = usedMissing[projectPath]
+      used != null && used.value.isEmpty()
+    }
     val self = project.path
     val siblings: Provider<Set<String>> =
         compileClasspath.incoming.resolutionResult.rootComponent.map { root ->
@@ -549,7 +639,9 @@ abstract class KosabiPlugin : Plugin<Project> {
           project.files()
         } else {
           project.files(
-              project.provider { siblings.get().mapNotNull { abiSubstitutionJars[it] } },
+              project.provider {
+                siblings.get().filter(substituted).mapNotNull { abiSubstitutionJars[it] }
+              },
           )
         }
     val depAliases =
@@ -570,7 +662,7 @@ abstract class KosabiPlugin : Plugin<Project> {
                 // none of them needs alias summaries.
                 v.componentFilter { id ->
                   id is ProjectComponentIdentifier &&
-                      !abiSubstitutions.containsKey(id.projectPath) &&
+                      !substituted(id.projectPath) &&
                       !sourceOnlyAbiDeps.contains(id.projectPath) &&
                       hasKosabiAbi(siblingModes, id.projectPath)
                 }
@@ -593,7 +685,7 @@ abstract class KosabiPlugin : Plugin<Project> {
               }
               v.componentFilter { id ->
                 id !is ProjectComponentIdentifier ||
-                    (!abiSubstitutions.containsKey(id.projectPath) &&
+                    (!substituted(id.projectPath) &&
                         (fullClasspath ||
                             sourceOnlyAbiDeps.contains(id.projectPath) ||
                             !hasKosabiAbi(siblingModes, id.projectPath)))
@@ -610,9 +702,7 @@ abstract class KosabiPlugin : Plugin<Project> {
         } else {
           siblings.map { found ->
             found.none { s ->
-              !abiSubstitutions.containsKey(s) &&
-                  !sourceOnlyAbiDeps.contains(s) &&
-                  hasKosabiAbi(siblingModes, s)
+              !substituted(s) && !sourceOnlyAbiDeps.contains(s) && hasKosabiAbi(siblingModes, s)
             }
           }
         }
@@ -701,8 +791,7 @@ abstract class KosabiPlugin : Plugin<Project> {
                         )
                       }
                       v.componentFilter { id ->
-                        id is ProjectComponentIdentifier &&
-                            !abiSubstitutions.containsKey(id.projectPath)
+                        id is ProjectComponentIdentifier && !substituted(id.projectPath)
                       }
                       v.isLenient = true
                     }
@@ -728,7 +817,7 @@ abstract class KosabiPlugin : Plugin<Project> {
                   )
                 }
                 v.componentFilter { id ->
-                  id !is ProjectComponentIdentifier || !abiSubstitutions.containsKey(id.projectPath)
+                  id !is ProjectComponentIdentifier || !substituted(id.projectPath)
                 }
               }
               .files
@@ -738,6 +827,13 @@ abstract class KosabiPlugin : Plugin<Project> {
             base.execute(t)
             t.description = "Level $k: draft ABI against the siblings' level ${k - 1}."
             t.classpath.from(prev)
+            t.substitutions.set(
+                project.provider {
+                  siblings.get().filter(substituted).map {
+                    "$it=${abiSubstitutionJars.getValue(it)}"
+                  }
+                },
+            )
             t.completeClasspath.set(true)
             t.standIns.set(false)
             t.draft.set(true)
@@ -755,6 +851,22 @@ abstract class KosabiPlugin : Plugin<Project> {
           t.description = "Builds this module's Kotlin source-only ABI jar with Kosabi."
           t.classpath.from(reducedClasspath)
           t.depAliases.from(depAliases)
+          t.substitutionFallbacks.set(
+              project.provider {
+                siblings
+                    .get()
+                    .filter { usedMissing[it]?.value?.isNotEmpty() == true }
+                    .map { p ->
+                      val names = usedMissing.getValue(p).value.joinToString()
+                      "$p, because ${abiSubstitutionJars.getValue(p)} lacks $names"
+                    }
+              },
+          )
+          t.substitutions.set(
+              project.provider {
+                siblings.get().filter(substituted).map { "$it=${abiSubstitutionJars.getValue(it)}" }
+              },
+          )
           if (selectedStandIns != null) {
             t.standInList.set(selectedStandIns)
             t.standInFiles.from(project.provider { lines(selectedStandIns) })

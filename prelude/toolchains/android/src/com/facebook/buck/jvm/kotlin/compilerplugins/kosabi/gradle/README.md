@@ -166,12 +166,23 @@ Kosabi ABI of its own is already off its consumers' classpaths, so substituting 
 -- it only replaces the stubs Kosabi would have written with a jar. A project named here and in a
 consumer's `sourceOnlyAbiDeps` (mode `flat:<p1>,<p2>`) is read as the jar, not as its Kosabi ABI.
 
-Substitute a project only with a jar whose declarations match the ones its consumers' sources are
-compiled against. A stale jar does not fail the build: the ABI is built from the jar's
-declarations, so a constant the jar holds is folded into its consumers' ABIs even though no
-compile of this build ever produced that value. `kosabiCompareAbi` (which `check` runs) compares
-each ABI against the real classes and is what reports the mismatch, so run it when enabling the
-property.
+Before the ABIs run, each jar is checked against the sources of the project it replaces: the
+top-level classes, interfaces, objects and typealiases that the project's JVM main sources (Kotlin
+JVM or multiplatform, and Java) declare and the jar lacks. A module whose sources hold the simple
+name of one of them as a word does not substitute that project: it reads the project as it would
+without this property (as its class jar, its Kosabi ABI or stubs, by mode), so it may wait for the
+project, and logs `kosabi: <task> does not substitute <project>, because <jar> lacks <names>`. The
+other modules keep the jar. The check reads only sources, so it does not wait for the project's
+compile, and it is a configuration input: a configuration cache entry is reused only while its
+result stays the same.
+
+The check does not see nested classes, members, top-level functions and properties, or constant
+values, and it reads only the module's own sources, not the ABIs of its siblings. A missing one
+usually fails the ABI with an unresolved type or reference, and the error names the substitution
+jars the ABI read. Some differences do not fail: a constant whose value differs is folded into the
+consumers' ABIs from the jar, and a call can resolve to another overload or extension than the
+project's sources declare. `kosabiCompareAbi` (which `check` runs) compares each ABI with the real
+classes and reports these mismatches, so run it when enabling the property.
 
 ## Results
 

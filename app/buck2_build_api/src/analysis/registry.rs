@@ -694,8 +694,6 @@ pub struct RecordedAnalysisValues {
     actions: RecordedActions,
 }
 
-starlark::register_starlark_any_complex!(AnalysisValueStorage<'_>, frozen FrozenAnalysisValueStorage<'_>);
-
 impl RecordedAnalysisValues {
     /// Creates a minimal RecordedAnalysisValues for testing action lookups only.
     /// This version doesn't require DYNAMIC_LAMBDA_PARAMS_STORAGES to be initialized.

@@ -142,8 +142,6 @@ pub(crate) struct UserProviderCallableData<'v> {
     pub(crate) fields: BuckMutInsertionMap<String, TypeCompiled<'v>>,
 }
 
-starlark::register_starlark_any_complex!(frozen UserProviderCallableData<'_>);
-
 /// A [`UserProviderCallableData`] as the value it is allocated as, at the brand of the heap that
 /// holds it.
 pub(crate) type UserProviderCallableDataValue<'v> =

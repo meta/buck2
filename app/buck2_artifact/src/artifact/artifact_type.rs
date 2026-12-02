@@ -516,8 +516,6 @@ enum DeclaredArtifactKind {
 #[repr(transparent)]
 pub struct DeclaredArtifactCell(RefCell<DeclaredArtifactKind>);
 
-starlark::register_starlark_any_complex!(DeclaredArtifactCell);
-
 impl DeclaredArtifactKind {
     pub fn is_bound(&self) -> bool {
         match self {

@@ -53,8 +53,6 @@ pub(crate) struct FrozenInterpreterExtraValue<'v> {
     pub(crate) package_extra: Option<FrozenPackageFileExtra<'v>>,
 }
 
-starlark::register_starlark_any_complex!(InterpreterExtraValue<'_>, frozen FrozenInterpreterExtraValue<'_>);
-
 impl<'v> Freeze<'v> for InterpreterExtraValue<'v> {
     type Frozen<'fv> = FrozenInterpreterExtraValue<'fv>;
 

@@ -32,7 +32,6 @@ use starlark::pagable::StarlarkDeserializeContext;
 use starlark::pagable::StarlarkSerialize;
 use starlark::pagable::StarlarkSerializeContext;
 use starlark::starlark_simple_value;
-use starlark::typing::HasTyVTable;
 use starlark::typing::Ty;
 use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
@@ -90,10 +89,7 @@ impl TargetSetNode for ActionQueryNode {
 /// All node kinds share one generic `StarlarkValue` impl, and with it the `target_set` type
 /// name, so the node kind is carried by this `TyUser` instead. That gives each kind a distinct
 /// name in signatures and type errors, and types iterating and indexing as the node.
-fn new_target_set_ty<Node: NodeLike>() -> Ty
-where
-    StarlarkTargetSet<Node>: HasTyVTable,
-{
+fn new_target_set_ty<Node: NodeLike>() -> Ty {
     let node_ty = Node::starlark_ty();
     let name = format!("bxl.TargetSet[{node_ty}]");
     let id = TypeInstanceId::from_identity(Buck2TypeIdDomain::BxlTargetSet, &name.as_str());
@@ -153,10 +149,7 @@ impl<'v, Node: QueryTarget> Freeze<'v> for StarlarkTargetSet<Node> {
 }
 
 // A type with type parameters gets no allocation impls from `#[starlark_value]`.
-impl<'v, Node: NodeLike> AllocRepresentation<'v> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
+impl<'v, Node: NodeLike> AllocRepresentation<'v> for StarlarkTargetSet<Node> {
     type Repr = Self;
 
     fn alloc(self, allocator: Allocator<'v>) -> ValueTyped<'v, Self> {
@@ -164,10 +157,7 @@ where
     }
 }
 
-impl<'fv, Node: NodeLike> AllocFrozenRepresentation<'fv> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
+impl<'fv, Node: NodeLike> AllocFrozenRepresentation<'fv> for StarlarkTargetSet<Node> {
     type Repr = Self;
 
     fn alloc_frozen(self, allocator: FrozenAllocator<'fv>) -> ValueTyped<'fv, Self> {
@@ -227,10 +217,7 @@ where
 /// common = targets1 & targets2
 /// ```
 #[starlark_value(type = "target_set")]
-impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
+impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node> {
     fn get_type_starlark_repr() -> Ty {
         Node::target_set_ty()
     }
@@ -272,11 +259,6 @@ where
         Ok(Self(intersect))
     }
 }
-
-// Register each concrete type of TargetSet for HasTyVTable
-starlark::register_ty_starlark_value!(StarlarkTargetSet<TargetNode>);
-starlark::register_ty_starlark_value!(StarlarkTargetSet<ConfiguredTargetNode>);
-starlark::register_ty_starlark_value!(StarlarkTargetSet<ActionQueryNode>);
 
 impl<Node: QueryTarget> From<TargetSet<Node>> for StarlarkTargetSet<Node> {
     fn from(v: TargetSet<Node>) -> Self {

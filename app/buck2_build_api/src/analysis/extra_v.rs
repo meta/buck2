@@ -53,8 +53,6 @@ pub struct FrozenAnalysisExtraValue<'fv> {
         Option<ValueTyped<'fv, StarlarkAnyComplex<FrozenAnalysisValueStorage<'fv>>>>,
 }
 
-starlark::register_starlark_any_complex!(AnalysisExtraValue<'_>, frozen FrozenAnalysisExtraValue<'_>);
-
 impl<'v> Freeze<'v> for AnalysisExtraValue<'v> {
     type Frozen<'fv> = FrozenAnalysisExtraValue<'fv>;
 

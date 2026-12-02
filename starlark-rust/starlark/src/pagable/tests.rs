@@ -6753,6 +6753,89 @@ fn test_bound_method_of_type_without_typing_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
+pagable::static_str!(TEST_USER_TYPE_CHECK_HEAP_NAME = "test_user_type_check");
+
+/// The run-time check of a record type and of an enum type, in a function's signature, is
+/// paged out and back: it still takes a value of the type and still refuses another.
+#[test]
+fn test_check_of_user_defined_type_round_trip_via_module() -> crate::Result<()> {
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+    use crate::syntax::AstModule;
+    use crate::syntax::Dialect;
+
+    let code = r#"
+Rec = record(a = int)
+Other = record(a = int)
+Color = enum("red", "green")
+
+def takes_record(r: Rec):
+    return r.a
+
+def takes_enum(c: Color):
+    return c.index
+
+rec = Rec(a = 7)
+other = Other(a = 8)
+green = Color("green")
+"#;
+
+    let ast = AstModule::parse(
+        "test_user_type_check.star",
+        code.to_owned(),
+        &Dialect::Extended,
+    )?;
+    let globals = GlobalsBuilder::extended().build_named(GlobalFrozenHeapName {
+        name: TEST_USER_TYPE_CHECK_HEAP_NAME,
+    });
+    let frozen_module = Module::with_temp_heap(|module| {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).unwrap();
+        }
+        module.freeze_named(TestHeapName::heap_name("test_user_type_check"))
+    })?;
+
+    let restored = page_out_in_module(&frozen_module)?;
+
+    Module::with_temp_heap(|call_module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&call_module);
+        let get = |name: &str| {
+            let value = restored.get(name)?;
+            crate::Result::Ok(
+                call_module
+                    .frozen_heap(|fh, edge| edge.rebrand(value.as_ref().add_to_frozen_heap(fh))),
+            )
+        };
+
+        let takes_record = get("takes_record")?;
+        let takes_enum = get("takes_enum")?;
+        assert_eq!(
+            eval.eval_function(takes_record, &[get("rec")?], &[])?
+                .unpack_i32(),
+            Some(7)
+        );
+        assert_eq!(
+            eval.eval_function(takes_enum, &[get("green")?], &[])?
+                .unpack_i32(),
+            Some(1)
+        );
+        // A record of another record type with the same fields, and a value of another type.
+        assert!(
+            eval.eval_function(takes_record, &[get("other")?], &[])
+                .is_err()
+        );
+        assert!(
+            eval.eval_function(takes_record, &[get("green")?], &[])
+                .is_err()
+        );
+        assert!(eval.eval_function(takes_enum, &[get("rec")?], &[]).is_err());
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
 /// Independent compilations should assign the same index to the module root.
 /// This checks the top-level record, not the bytecode in its out-of-line heap.
 #[test]

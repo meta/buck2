@@ -703,6 +703,15 @@ impl<'v> StarlarkCmdArgsView<'v> {
             StarlarkCmdArgsView::Frozen(x) => x.as_ref(),
         }
     }
+
+    fn fields(self) -> FieldsRef<'v, impl Fields<'v>> {
+        match self {
+            StarlarkCmdArgsView::Unfrozen(x) => {
+                FieldsRef(Either::Left(x.as_ref().0.borrow()), PhantomData)
+            }
+            StarlarkCmdArgsView::Frozen(x) => FieldsRef(Either::Right(x.as_ref()), PhantomData),
+        }
+    }
 }
 
 #[starlark_value(type = "cmd_args", methods = cmd_args_methods)]
@@ -1248,16 +1257,6 @@ impl<'v> AllocValue<'v> for StarlarkCommandLineMut<'v> {
     }
 }
 
-fn cmd_args<'v>(x: Value<'v>) -> FieldsRef<'v, impl Fields<'v>> {
-    if let Some(x) = x.downcast_ref::<StarlarkCmdArgs>() {
-        FieldsRef(Either::Left(x.0.borrow()), PhantomData)
-    } else if let Some(x) = x.downcast_ref::<FrozenStarlarkCmdArgs>() {
-        FieldsRef(Either::Right(x), PhantomData)
-    } else {
-        unreachable!("This parameter must always be a type of command args")
-    }
-}
-
 /// The `cmd_args` type is created by `cmd_args()` and is consumed by `ctx.actions.run`.
 /// The type is a mutable collection of strings and `artifact` values.
 /// In general, command lines, artifacts, strings, `RunInfo` and lists thereof can be added to or used to construct a `cmd_args` value.
@@ -1307,10 +1306,10 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
     /// Returns a copy of the `cmd_args` such that any modifications to the original or the returned value will not impact each other.
     /// Note that this is a shallow copy, so any inner `cmd_args` can still be modified.
     fn copy<'v>(
-        this: Value<'v>,
+        this: StarlarkCmdArgsView<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCmdArgsView<'v>>> {
-        Ok(heap.alloc(cmd_args(this).copy()))
+        Ok(heap.alloc(this.fields().copy()))
     }
 
     /// Collect all the inputs (including hidden) referenced by this command line.
@@ -1337,11 +1336,11 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
     /// ```
     #[starlark(attribute)]
     fn inputs<'v>(
-        this: Value<'v>,
+        this: StarlarkCmdArgsView<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkCommandLineInputs>> {
         let mut visitor = SimpleCommandLineArtifactVisitor::new();
-        cmd_args(this).visit_artifacts(&mut visitor)?;
+        this.fields().visit_artifacts(&mut visitor)?;
         Ok(ValueOf::alloc(
             heap,
             StarlarkCommandLineInputs {
@@ -1353,11 +1352,11 @@ fn cmd_args_methods(builder: &mut MethodsBuilder) {
     /// Collect all the outputs (including hidden) referenced by this command line.
     #[starlark(attribute)]
     fn outputs<'v>(
-        this: Value<'v>,
+        this: StarlarkCmdArgsView<'v>,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<ValueOf<'v, StarlarkOutputArtifactView<'v>>>>> {
         let mut visitor = SimpleCommandLineArtifactVisitor::new();
-        cmd_args(this).visit_artifacts(&mut visitor)?;
+        this.fields().visit_artifacts(&mut visitor)?;
         let mut outputs =
             Vec::with_capacity(visitor.declared_outputs.len() + visitor.frozen_outputs.len());
         for out in visitor.declared_outputs {

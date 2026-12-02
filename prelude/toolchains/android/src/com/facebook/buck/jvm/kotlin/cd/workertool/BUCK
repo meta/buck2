@@ -51,7 +51,6 @@ buck_java_library(
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java:support",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java/abi:abi",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin:steps",
-        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics:analytics",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics/logger:logger",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/workertool/postexecutors:postexecutors",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/kotlinc/incremental:incremental",
@@ -60,6 +59,10 @@ buck_java_library(
         "prelude//toolchains/android/third-party:infer-annotations",
         "prelude//toolchains/android/third-party:jspecify",
         "prelude//toolchains/android/third-party:protobuf-util",
+    ],
+    exported_deps = [
+        # Exported so that the entry points can call `WorkerWarmth.CURRENT.mainStarted`.
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/kotlin/cd/analytics:analytics",
     ],
 )
 

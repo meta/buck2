@@ -11,6 +11,7 @@
 package com.facebook.buck.jvm.cd;
 
 import com.facebook.infer.annotation.Nullsafe;
+import java.io.Closeable;
 import java.io.IOException;
 
 /** A single compilation action created from command line or worker args */
@@ -23,6 +24,14 @@ public interface JvmCDCommand {
   String getActionId();
 
   int getLoggingLevel();
+
+  /**
+   * Called when {@link CompilerDaemonRunner} starts to execute this command. The runner closes the
+   * result when the execution ends, whether or not it succeeds.
+   */
+  default Closeable startAction() {
+    return () -> {};
+  }
 
   void postExecute() throws IOException;
 }

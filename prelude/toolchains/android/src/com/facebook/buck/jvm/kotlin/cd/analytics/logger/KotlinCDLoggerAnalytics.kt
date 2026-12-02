@@ -12,11 +12,15 @@ package com.facebook.buck.jvm.kotlin.cd.analytics.logger
 
 import com.facebook.buck.core.util.log.Logger
 import com.facebook.buck.jvm.cd.command.kotlin.LanguageVersionForLogs
+import com.facebook.buck.jvm.kotlin.cd.analytics.ActionHost
+import com.facebook.buck.jvm.kotlin.cd.analytics.ActionWarmth
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDLoggingContext
 import com.facebook.buck.jvm.kotlin.cd.analytics.ModeParam
+import com.facebook.buck.jvm.kotlin.cd.analytics.WorkerWarmth
 import com.facebook.buck.jvm.kotlin.cd.analytics.logger.model.KotlinCDLogEntry
 import com.google.common.util.concurrent.ThreadFactoryBuilder
+import java.io.Closeable
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
@@ -37,15 +41,35 @@ constructor(
     private val numJavaFiles: Long,
     private val numKotlinFiles: Long,
     private val incremental: Boolean,
+    private val actionHost: ActionHost? = null,
     private val clock: Clock = Clock.systemDefaultZone(),
     private val executor: Executor = defaultLoggingExecutor,
+    private val workerWarmth: WorkerWarmth = WorkerWarmth.CURRENT,
 ) : KotlinCDAnalytics() {
+
+  // Written once when the action starts; the steps can log from other threads.
+  @Volatile private var actionWarmth: ActionWarmth? = null
+
+  override fun startAction(): Closeable {
+    // Nothing is logged without a build id, so neither read the JVM nor count the action. A JVM
+    // gets a build id for all of its actions or for none of them.
+    if (buildUuid == null && !LOG.isDebugEnabled) {
+      return Closeable {}
+    }
+    val warmth = warmthOrNull { workerWarmth.startAction() } ?: return Closeable {}
+    actionWarmth = warmth
+    return warmth
+  }
 
   override fun log(context: KotlinCDLoggingContext) {
     if (buildUuid == null) {
-      LOG.debug(
-          "No operation performed. This is expected when running an action downloaded from RE.",
-      )
+      if (LOG.isDebugEnabled) {
+        LOG.debug(
+            "No operation performed. This is expected when running an action downloaded from RE." +
+                " Extras: %s",
+            buildJson(extrasWithWarmth(context)),
+        )
+      }
       return
     }
 
@@ -101,7 +125,7 @@ constructor(
         classpathChanges = context.classpathChangesParam?.value,
         step = context.step.value,
         languageVersion = context.languageVersion.valueForLogs,
-        extras = buildJson(context.extras),
+        extras = buildJson(extrasWithWarmth(context)),
         addedAndModifiedFiles = addedAndModifiedFiles,
         removedFiles = removedFiles,
         numKotlinTokens = context.numKotlinTokens.takeIf { it > 0 },
@@ -109,6 +133,27 @@ constructor(
         durationMs = context.durationMs,
     )
   }
+
+  private fun extrasWithWarmth(context: KotlinCDLoggingContext): Map<String, List<String>> {
+    val warmth = actionWarmth?.let { warmthOrNull { it.extras() } }.orEmpty()
+    val added = actionHost?.extras().orEmpty() + warmth
+    if (added.isEmpty()) {
+      return context.extras
+    }
+    return context.extras + added.map { (key, value) -> key to listOf(value) }
+  }
+
+  /** Telemetry must not fail the action: a failure to read the JVM drops the warmth extras. */
+  private inline fun <T : Any> warmthOrNull(read: () -> T): T? =
+      try {
+        read()
+      } catch (e: Exception) {
+        LOG.debug(e, "Failed to read the KotlinCD worker warmth")
+        null
+      } catch (e: LinkageError) {
+        LOG.debug(e, "Failed to read the KotlinCD worker warmth")
+        null
+      }
 
   private fun buildJson(extras: Map<String, List<String>>): String? {
     if (extras.isEmpty()) {

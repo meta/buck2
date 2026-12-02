@@ -32,6 +32,7 @@ import com.facebook.buck.jvm.kotlin.ApplicabilityClasspathState;
 import com.facebook.buck.jvm.kotlin.ApplicabilityLedgerFiles;
 import com.facebook.buck.jvm.kotlin.ApplicabilityRoundMarker;
 import com.facebook.buck.jvm.kotlin.KotlinStepsBuilder;
+import com.facebook.buck.jvm.kotlin.cd.analytics.ActionHost;
 import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
 import com.facebook.buck.jvm.kotlin.cd.analytics.logger.KotlinCDLogger;
 import com.facebook.buck.jvm.kotlin.cd.analytics.logger.KotlinCDLoggerAnalytics;
@@ -49,6 +50,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.protobuf.util.JsonFormat;
+import java.io.Closeable;
 import java.io.File;
 import java.io.FileReader;
 import java.io.IOException;
@@ -98,6 +100,7 @@ public class KotlinCDCommand implements JvmCDCommand {
 
   @Nullable private final String buildUuid;
   private final String executionPlatform;
+  private final ActionHost actionHost;
   private final Path scratchDir;
 
   private final KotlinStepsBuilder stepsBuilder;
@@ -107,6 +110,7 @@ public class KotlinCDCommand implements JvmCDCommand {
   private final Logger logger;
   private final SkippedCompilationTracker kotlinClassesTracker;
   private final SkippedCompilationTracker jvmAbiTracker;
+  private final KotlinCDAnalytics kotlinCDAnalytics;
 
   public KotlinCDCommand(String[] args, ImmutableMap<String, String> env)
       throws CmdLineException, IOException {
@@ -145,7 +149,8 @@ public class KotlinCDCommand implements JvmCDCommand {
         buildKotlinCommand.getBaseJarCommand().getBuildCellRootPath().getPath());
     this.buildUuid = env.get("BUCK_BUILD_ID");
     this.executionPlatform = env.get("INSIDE_RE_WORKER") != null ? "remote_execution" : "local";
-    KotlinCDAnalytics kotlinCDAnalytics = initKotlinCDAnalytics();
+    this.actionHost = ActionHost.fromEnv(env);
+    this.kotlinCDAnalytics = initKotlinCDAnalytics();
     cleanupOldPostBuildOutputs();
     reclaimPreviousOutputs();
 
@@ -237,7 +242,8 @@ public class KotlinCDCommand implements JvmCDCommand {
         executionPlatform,
         numJavaFiles,
         numKotlinFiles,
-        buildKotlinCommand.getKotlinExtraParams().getShouldKotlincRunIncrementally());
+        buildKotlinCommand.getKotlinExtraParams().getShouldKotlincRunIncrementally(),
+        actionHost);
   }
 
   private static long countSourceFiles(
@@ -440,6 +446,11 @@ public class KotlinCDCommand implements JvmCDCommand {
   @Override
   public int getLoggingLevel() {
     return loggingLevel;
+  }
+
+  @Override
+  public Closeable startAction() {
+    return kotlinCDAnalytics.startAction();
   }
 
   @Override

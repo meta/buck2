@@ -252,7 +252,7 @@ impl<'v> TestCommandMember<'v> {
 }
 
 // The field types `ExternalRunnerTestInfo` and `InternalRunnerTestInfo` share, and the readers
-// over them. (The provider macro reads field types syntactically, so the structs spell them out.)
+// over them.
 
 /// The handle of `None | T`, where `H` is the handle of `T`: what an optional field holds.
 pub(super) type OrNone<'v, H> = ValueOf<'v, Either<NoneType, TypeOf<'v, H>>>;

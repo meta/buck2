@@ -14,6 +14,7 @@ use quote::ToTokens;
 use quote::format_ident;
 use quote::quote;
 use syn::ext::IdentExt;
+use syn::spanned::Spanned;
 
 pub(crate) struct InternalProviderArgs {
     creator_func: syn::Ident,
@@ -62,14 +63,16 @@ impl syn::parse::Parse for InternalProviderArgs {
 ///
 /// A field is a `ValueOf<'v, T>`: a value checked to be a `T` when the provider is constructed,
 /// for any type `T`. A field that may be `None` says so in its type, as
-/// `ValueOf<'v, Either<NoneType, T>>`.
+/// `ValueOf<'v, Either<NoneType, T>>`. The generated code reads a field through
+/// `BuiltinProviderField`, which only a `ValueOf` implements, so the field's type may be
+/// written through an alias, as `StringValue<'v>` is one.
 struct Field {
     /// The name of the field
     name: syn::Ident,
     /// The docstring for the field, if present
     docstring: syn::Expr,
-    /// The `T` of the field's `ValueOf<'v, T>`: its Starlark type.
-    field_type: syn::Type,
+    /// The type the field is declared with.
+    ty: syn::Type,
 }
 
 impl Field {
@@ -80,44 +83,23 @@ impl Field {
 
     /// Expression which produces `Ty` for the field.
     fn field_type_ty(&self) -> syn::Expr {
-        let field_type = &self.field_type;
-        syn::parse_quote_spanned! { self.name.span() =>
-            <#field_type as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
+        let ty = &self.ty;
+        // Spanned to the field's type, as `value` is: a field that is not a `ValueOf` is
+        // reported there.
+        syn::parse_quote_spanned! { ty.span() =>
+            <#ty as buck2_build_api::interpreter::rule_defs::provider::BuiltinProviderField<'v>>::ty()
         }
     }
 
     /// Expression which produces the field's `Value`, given an expression for the provider.
     fn value(&self, this: &syn::Expr) -> syn::Expr {
         let name = &self.name;
-        syn::parse_quote_spanned! { name.span() =>
-            #this.#name.to_value()
+        syn::parse_quote_spanned! { self.ty.span() =>
+            buck2_build_api::interpreter::rule_defs::provider::BuiltinProviderField::value(
+                &#this.#name,
+            )
         }
     }
-}
-
-/// Split `Wrapper<..>` into the wrapper's name and its generic arguments.
-fn generic_segment(ty: &syn::Type) -> Option<(&syn::Ident, &syn::AngleBracketedGenericArguments)> {
-    let syn::Type::Path(syn::TypePath {
-        attrs: _,
-        qself: None,
-        path: syn::Path {
-            leading_colon: None,
-            segments,
-        },
-    }) = ty
-    else {
-        return None;
-    };
-    let [
-        syn::PathSegment {
-            ident,
-            arguments: syn::PathArguments::AngleBracketed(args),
-        },
-    ] = Vec::from_iter(segments).as_slice()
-    else {
-        return None;
-    };
-    Some((ident, args))
 }
 
 struct ProviderCodegen {
@@ -219,29 +201,6 @@ impl ProviderCodegen {
             ));
         }
 
-        let error = "Field type must be `ValueOf<'v, SomeType>` or `StringValue<'v>`";
-        let err = || syn::Error::new_spanned(field, error);
-
-        let (ident, args) = generic_segment(&field.ty).ok_or_else(err)?;
-        // `StringValue<'v>` is `ValueOf<'v, StarlarkStr>` under its usual name.
-        let field_type: syn::Type = if ident == "StringValue" {
-            let [syn::GenericArgument::Lifetime(_)] = Vec::from_iter(&args.args).as_slice() else {
-                return Err(err());
-            };
-            syn::parse_quote! { starlark::values::string::StarlarkStr }
-        } else if ident == "ValueOf" {
-            let [
-                syn::GenericArgument::Lifetime(_),
-                syn::GenericArgument::Type(field_type),
-            ] = Vec::from_iter(&args.args).as_slice()
-            else {
-                return Err(err());
-            };
-            field_type.clone()
-        } else {
-            return Err(err());
-        };
-
         let name = field.ident.as_ref().unwrap().to_owned();
 
         let docstring = self.get_docstring_impl(&field.attrs);
@@ -249,7 +208,7 @@ impl ProviderCodegen {
         Ok(Field {
             name,
             docstring,
-            field_type,
+            ty: field.ty.clone(),
         })
     }
 

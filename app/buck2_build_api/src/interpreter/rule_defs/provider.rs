@@ -62,9 +62,11 @@ use buck2_core::provider::id::ProviderId;
 use buck2_interpreter::late_binding_ty::ProviderReprLate;
 use starlark::any::IsStaticType;
 use starlark::starlark_predicate_type;
+use starlark::typing::Ty;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
+use starlark::values::ValueOf;
 
 use crate::interpreter::rule_defs::provider::builtin::default_info::DefaultInfo;
 use crate::interpreter::rule_defs::provider::builtin::default_info::DefaultInfoCallable;
@@ -88,6 +90,31 @@ pub trait ProviderLike<'v>: Debug {
     /// Returns a list of all the keys and values.
     // TODO(cjhopman): I'd rather return an iterator. I couldn't get that to work, though.
     fn items(&self) -> Vec<(&str, Value<'v>)>;
+}
+
+/// A field of a builtin provider: a `ValueOf<'v, T>`, whose Starlark type is `T`.
+/// `#[internal_provider]` reads each field through this.
+#[diagnostic::on_unimplemented(
+    message = "a field of a builtin provider is a `ValueOf<'v, T>`, and `{Self}` is not",
+    label = "not a `ValueOf<'v, T>`",
+    note = "a field that may be `None` is a `ValueOf<'v, Either<NoneType, T>>`"
+)]
+pub trait BuiltinProviderField<'v> {
+    /// The field's type.
+    fn ty() -> Ty;
+
+    /// The field's value.
+    fn value(&self) -> Value<'v>;
+}
+
+impl<'v, T: StarlarkTypeExpr<'v>> BuiltinProviderField<'v> for ValueOf<'v, T> {
+    fn ty() -> Ty {
+        T::starlark_type_repr()
+    }
+
+    fn value(&self) -> Value<'v> {
+        self.to_value()
+    }
 }
 
 /// Implemented by the frozen form of builtin providers.

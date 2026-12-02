@@ -17,9 +17,11 @@ mini_map.workspace = true
 mini_vec.workspace = true
 pagable = { path = "../../pagable", optional = true }
 serde.workspace = true
+strong_hash = { workspace = true, optional = true }
 
 [features]
 pagable_dep = ["dep:pagable"]
+strong_hash = ["dep:strong_hash"]
 
 [lints]
 workspace = true

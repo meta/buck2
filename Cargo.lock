@@ -5037,6 +5037,7 @@ dependencies = [
  "mini_vec",
  "pagable",
  "serde",
+ "strong_hash",
 ]
 
 [[package]]

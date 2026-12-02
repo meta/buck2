@@ -116,6 +116,8 @@ mod map;
 pub mod pagable;
 mod slice;
 mod str_newtype;
+#[cfg(feature = "strong_hash")]
+mod strong_hash;
 mod thin_arc;
 mod thin_box;
 mod traits;

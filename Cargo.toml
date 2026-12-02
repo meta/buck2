@@ -369,7 +369,7 @@ egui = "0.36.2"
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
 either = "1.19.0"
 elf = "0.8"
-embed = { path = "gazebo/embed", features = ["pagable_dep"] }
+embed = { path = "gazebo/embed", features = ["pagable_dep", "strong_hash"] }
 embed_derive = { path = "gazebo/embed_derive" }
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"

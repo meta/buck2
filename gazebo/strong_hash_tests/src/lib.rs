@@ -146,4 +146,13 @@ fn test_embed() {
     };
     assert_eq!(hash(&*embedded), hash(&plain));
     assert_ne!(hash(&*embedded), hash(&Plain { a: 2, ..plain }));
+
+    // The thin handles hash as the value does.
+    let builder = || EmbeddedBuilder {
+        a: 1,
+        xs: &[2u64, 3][..],
+        name: "four",
+    };
+    assert_eq!(hash(&builder().into_thin_arc()), hash(&plain));
+    assert_eq!(hash(&builder().into_thin_box()), hash(&plain));
 }

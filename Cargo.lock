@@ -1848,6 +1848,7 @@ dependencies = [
  "digest 0.11.3",
  "dirs",
  "dupe",
+ "embed",
  "fbinit",
  "futures 0.3.34",
  "globset",

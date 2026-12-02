@@ -35,6 +35,7 @@ dice_futures.workspace = true
 digest.workspace = true
 dirs.workspace = true
 dupe.workspace = true
+embed.workspace = true
 fbinit.workspace = true
 futures.workspace = true
 globset.workspace = true

@@ -8,41 +8,47 @@
  * above-listed licenses.
  */
 
-use allocative::Allocative;
 use buck2_core::package::package_relative_path::PackageRelativePath;
-use buck2_util::arc_str::PackedStr;
-use buck2_util::arc_str::PackedStringSlice;
-use dupe::Dupe;
-use pagable::Pagable;
+use buck2_util::arc_str::sorted_prefix_range;
+use embed::DynSlice;
+use embed::embed;
 
-#[derive(Clone, Dupe, Eq, PartialEq, Debug, Allocative, Pagable)]
+/// The files of a package, sorted by path. It lives inside a
+/// [`PackageListing`](crate::package_listing::listing::PackageListing)'s allocation, which is
+/// also where long-lived handles to its entries come from.
+#[embed(derive(Debug, PartialEq, Eq, Allocative, Pagable))]
 pub struct PackageFileListing {
     /// Sorted by path content for efficient prefix matching.
-    pub(crate) files: PackedStringSlice<PackageRelativePath>,
+    pub files: DynSlice<PackageRelativePath>,
 }
 
 impl PackageFileListing {
-    pub fn files(&self) -> impl ExactSizeIterator<Item = &PackageRelativePath> {
-        self.files.iter()
+    /// The listing's own copy of `file`, if it has one.
+    pub fn get(&self, file: &PackageRelativePath) -> Option<&PackageRelativePath> {
+        let files = self.files();
+        files.binary_search(file).ok().map(|i| &files[i])
     }
 
-    /// Files at or under `prefix`. Yields long-lived handles that share the
-    /// listing's bytes buffer.
+    pub fn contains(&self, file: &PackageRelativePath) -> bool {
+        self.files().binary_search(file).is_ok()
+    }
+
+    /// Files at or under `prefix`.
     pub(crate) fn files_within<'a>(
         &'a self,
         prefix: &PackageRelativePath,
-    ) -> impl Iterator<Item = PackedStr<PackageRelativePath>> + 'a {
+    ) -> impl Iterator<Item = &'a PackageRelativePath> + 'a {
         let prefix_len = prefix.as_str().len();
-        let range = self.files.prefix_range(prefix.as_str());
-        range.filter_map(move |i| {
-            let s = self.files.get(i);
+        let files = self.files();
+        sorted_prefix_range(files, prefix.as_str()).filter_map(move |i| {
+            let s = &files[i];
             // Same logic as PackageRelativePath::starts_with, but skipping the
-            // prefix recheck since `prefix_range` already confirmed it.
+            // prefix recheck since `sorted_prefix_range` already confirmed it.
             if prefix_len == 0
                 || prefix_len == s.as_str().len()
                 || s.as_str().as_bytes()[prefix_len] == b'/'
             {
-                Some(self.files.get_handle(i))
+                Some(s)
             } else {
                 None
             }
@@ -53,46 +59,25 @@ impl PackageFileListing {
         &'a self,
         prefix: &str,
     ) -> impl Iterator<Item = &'a PackageRelativePath> + 'a {
-        self.files
-            .prefix_range(prefix)
-            .map(move |i| self.files.get(i))
-    }
-
-    pub fn get_file(&self, file: &PackageRelativePath) -> Option<PackedStr<PackageRelativePath>> {
-        if let Ok(i) = self.files.binary_search(file) {
-            return Some(self.files.get_handle(i));
-        }
-        // We don't have the file directly, but we might have a symlink file that covers this file
-        // so check for that. Would be much nicer if we didn't have random symlinks.
-        // These random symlinks are NOT checked for changes etc, so are pretty dangerous.
-        // The config `project.read_only_paths` is the allow-list of where such symlinks can exist in v1.
-        let mut current = file;
-        while let Some(parent) = current.parent() {
-            current = parent;
-            if self.files.contains(current) {
-                return Some(PackedStr::new(file));
-            }
-        }
-        None
+        let files = self.files();
+        sorted_prefix_range(files, prefix).map(move |i| &files[i])
     }
 }
 
 pub mod testing {
     use buck2_core::package::package_relative_path::PackageRelativePath;
-    use buck2_util::arc_str::PackedStringSliceBuilder;
 
     use crate::package_listing::file_listing::PackageFileListing;
+    use crate::package_listing::file_listing::PackageFileListingBuilder;
 
     impl PackageFileListing {
-        pub fn testing_new(files: &[&str]) -> PackageFileListing {
-            let mut builder: PackedStringSliceBuilder<PackageRelativePath> =
-                PackedStringSliceBuilder::with_capacity(files.len());
-            for f in files {
-                builder.push(PackageRelativePath::new(*f).unwrap(), ());
-            }
-            PackageFileListing {
-                files: builder.sort_and_build(),
-            }
+        pub fn testing_new(files: &[&str]) -> Box<PackageFileListing> {
+            let mut files: Vec<&PackageRelativePath> = files
+                .iter()
+                .map(|f| PackageRelativePath::new(*f).unwrap())
+                .collect();
+            files.sort_unstable();
+            PackageFileListingBuilder { files }.into_box()
         }
     }
 }

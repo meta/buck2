@@ -11,6 +11,7 @@
 //! Common core components of buck2
 
 #![feature(map_try_insert)]
+#![feature(offset_of_slice)]
 
 pub mod argv;
 pub mod buckd_connection;

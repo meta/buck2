@@ -83,6 +83,7 @@ import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
+import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.ConstantDynamic
 import org.jetbrains.org.objectweb.asm.FieldVisitor
 import org.jetbrains.org.objectweb.asm.Handle
@@ -1420,6 +1421,24 @@ private data class EmittedTypeReference(
 private const val NON_EXISTENT_CLASS_INTERNAL_NAME = "error/NonExistentClass"
 
 /**
+ * An empty public class `error.NonExistentClass`, for a draft ABI whose signatures name it: javac
+ * and kotlinc reject a call whose signature names a class missing from the classpath.
+ */
+internal fun nonExistentClassPlaceholder(): AbiValidationOutputFile {
+  val writer = ClassWriter(0)
+  writer.visit(
+      Opcodes.V1_8,
+      Opcodes.ACC_PUBLIC or Opcodes.ACC_SUPER,
+      NON_EXISTENT_CLASS_INTERNAL_NAME,
+      null,
+      "java/lang/Object",
+      null,
+  )
+  writer.visitEnd()
+  return AbiValidationOutputFile("$NON_EXISTENT_CLASS_INTERNAL_NAME.class", writer.toByteArray())
+}
+
+/**
  * Validation stage.
  *
  * Answers a single question: does the ABI about to be published differ from what a class-ABI build
@@ -1459,7 +1478,14 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       inputs: AbiValidationInputs,
       keptBodyStubCheck: Boolean = true,
       uncomputedApplierSeverity: String? = null,
+      draft: Boolean = false,
   ) {
+    // A draft ABI only has to serve signature resolution for consumers whose own ABI is checked
+    // again: the findings about types and constants a missing dependency would provide are
+    // warnings there.
+    fun missingDependency(severity: CompilerMessageSeverity): CompilerMessageSeverity =
+        if (draft && severity == CompilerMessageSeverity.ERROR) CompilerMessageSeverity.WARNING
+        else severity
     for (output in inputs.outputFiles) {
       if (!output.relativePath.endsWith(".class")) continue
       for (problem in enumConsumerMetadataProblems(output.bytes)) {
@@ -1486,7 +1512,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     for (reference in emittedTypeReferences) {
       if (reference.internalName != NON_EXISTENT_CLASS_INTERNAL_NAME) continue
       messageCollector.report(
-          CompilerMessageSeverity.ERROR,
+          missingDependency(CompilerMessageSeverity.ERROR),
           "Kosabi ABI validation: `${reference.owner}` emits `${reference.site}` referencing " +
               "literal `$NON_EXISTENT_CLASS_INTERNAL_NAME`. The final ABI bytecode contains an " +
               "unresolved type and no consumer can link against it. " +
@@ -1503,9 +1529,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // from the target that published it.
     // As for Assertion 2, warn mode reports this as a warning, which `-Werror` still makes fatal.
     // The switch is buckconfig `kotlin.kosabi_kept_body_stub_check` (default on).
-    val keptBodySeverity =
+    val keptBodySeverity = missingDependency(
         if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-        else CompilerMessageSeverity.ERROR
+        else CompilerMessageSeverity.ERROR,
+    )
     val keptBodyReferences =
         if (keptBodyStubCheck) {
           findKeptInlineBodyStubReferences(inputs, messageCollector, keptBodySeverity)
@@ -1554,8 +1581,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
           // Escape hatch: warn mode downgrades this to a warning (buckconfig
           // `kotlin.kosabi_abi_validation_mode` or per-target `abiValidationMode=warn`).
           // Every other mode fails loud: a valueless public const is never a correct ABI.
-          if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-          else CompilerMessageSeverity.ERROR,
+          missingDependency(
+              if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
+              else CompilerMessageSeverity.ERROR,
+          ),
           "Kosabi ABI validation: `${cleared.owner}` is a const val whose initializer could not " +
               "be resolved ($symbolText) and was discarded. It will be emitted without a " +
               "ConstantValue attribute, so consumers that constant-fold it fail during their own " +
@@ -1722,7 +1751,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // `Lerror/NonExistentClass;` and no consumer can link against it.
     for (m in repairLog.errorTypedApiMembers) {
       messageCollector.report(
-          severity,
+          missingDependency(severity),
           "Kosabi ABI validation: `${m.owner}.${m.member}` has an unresolved ${m.where}, so its " +
               "descriptor was emitted with `error/NonExistentClass` and no consumer can link " +
               "against it. The referenced type is not on the source-only ABI classpath. Add the " +
@@ -1738,10 +1767,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
             inputs,
             emittedTypeReferences,
             messageCollector,
-            severity,
+            missingDependency(severity),
         )) {
       messageCollector.report(
-          severity,
+          missingDependency(severity),
           "Kosabi ABI validation: `${leak.owner}` emits `${leak.site}` with stub-only type " +
               "`${leak.internalName.replace('/', '.')}`. Kosabi generated a stub for that class, " +
               "but neither this ABI jar nor any non-stub classpath root provides it. This usually " +
@@ -1954,7 +1983,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
    * not contain it cannot reference it - which lets the unconditional invariant skip the ASM walk
    * on every clean build.
    */
-  private fun mentionsLiteralErrorType(outputFiles: List<AbiValidationOutputFile>): Boolean {
+  fun mentionsLiteralErrorType(outputFiles: List<AbiValidationOutputFile>): Boolean {
     val needle = NON_EXISTENT_CLASS_INTERNAL_NAME.toByteArray(Charsets.US_ASCII)
     return outputFiles.any { outputFile ->
       outputFile.relativePath.endsWith(".class") && containsBytes(outputFile.bytes, needle)

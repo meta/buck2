@@ -112,7 +112,10 @@ fun generateCodeFromIrCompat(
         irInput.irActualizedResult?.actualizedExpectDeclarations?.extractFirDeclarations(),
     ),
 ): GenerationState {
-  replaceErrorTypesForMetadata(irInput.irModuleFragment)
+  replaceErrorTypesForMetadata(
+      irInput.irModuleFragment,
+      draft = irInput.configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
+  )
   val generationState = GenerationState(
       environment.projectEnvironment.project,
       irInput.irModuleFragment.descriptor,

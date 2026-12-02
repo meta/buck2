@@ -85,6 +85,7 @@ import org.jetbrains.kotlin.ir.builders.irBlockBody
 import org.jetbrains.kotlin.ir.builders.irBranch
 import org.jetbrains.kotlin.ir.builders.irEquals
 import org.jetbrains.kotlin.ir.builders.irGet
+import org.jetbrains.kotlin.ir.builders.irNull
 import org.jetbrains.kotlin.ir.builders.irTemporary
 import org.jetbrains.kotlin.ir.builders.irUnit
 import org.jetbrains.kotlin.ir.builders.irWhen
@@ -117,6 +118,7 @@ import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetEnumValueImpl
+import org.jetbrains.kotlin.ir.expressions.impl.IrThrowImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
 import org.jetbrains.kotlin.ir.types.IrSimpleType
@@ -182,6 +184,16 @@ internal class InlineBodyStage : AbiGenStage {
   val numberingDonorMethods = LinkedHashSet<DonorMethod>()
 
   private val whenMappingsOrders = mutableListOf<WhenMappingsOrder>()
+
+  /**
+   * Draft ABI (`draft=true`): a body that cannot be kept is reported as a warning and the function
+   * gets a throwing body, instead of failing the compilation.
+   */
+  var draft: Boolean = false
+
+  /** The functions whose bodies a draft ABI replaces with a throwing body. */
+  private val draftThrowingBodies: MutableSet<FirFunction> =
+      Collections.newSetFromMap(IdentityHashMap())
 
   /**
    * Kept functions and the numbers that their placeholders take (see [addNumberingPlaceholder]).
@@ -252,7 +264,7 @@ internal class InlineBodyStage : AbiGenStage {
               when (val scan = rule.transitiveNumberingDonors(it)) {
                 is InlineBodyKeepability.NumberingDonorScan.None -> kept += it
                 is InlineBodyKeepability.NumberingDonorScan.Unmappable ->
-                    skipBody(messageCollector, functionDisplayName(it), scan.reason)
+                    skipBody(messageCollector, functionDisplayName(it), scan.reason, it)
                 is InlineBodyKeepability.NumberingDonorScan.Found -> {
                   val methods =
                       scan.donors.mapNotNull { donor ->
@@ -268,6 +280,7 @@ internal class InlineBodyStage : AbiGenStage {
                         messageCollector,
                         functionDisplayName(it),
                         culprit.reason,
+                        it,
                     )
                   } else {
                     kept += it
@@ -286,6 +299,7 @@ internal class InlineBodyStage : AbiGenStage {
                     messageCollector,
                     functionDisplayName(it),
                     rule.keepRejectReason(it) ?: "unresolved or not lowerable",
+                    it,
                 )
           }
         }
@@ -427,6 +441,40 @@ internal class InlineBodyStage : AbiGenStage {
       }
 
   /**
+   * Replaces the bodies of the inline functions that a [draft] ABI could not keep with `throw
+   * null`, the body jvm-abi-gen gives the state machine of a suspend inline function. Runs after
+   * every other inline-body extension, which can still give up on a body.
+   */
+  fun createDraftThrowingBodyExtension(): IrGenerationExtension =
+      object : IrGenerationExtension {
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          if (draftThrowingBodies.isEmpty()) return
+          moduleFragment.acceptChildren(
+              object : IrElementVisitorVoidCompat() {
+                override fun visitElement(element: IrElement) {
+                  element.acceptChildren(this, null)
+                }
+
+                override fun visitSimpleFunction(declaration: IrSimpleFunction) {
+                  if (firFunctionOf(declaration) !in draftThrowingBodies) return
+                  declaration.body =
+                      DeclarationIrBuilder(pluginContext, declaration.symbol).irBlockBody {
+                        +IrThrowImpl(
+                            startOffset,
+                            endOffset,
+                            context.irBuiltIns.nothingType,
+                            irNull(),
+                        )
+                      }
+                  restoredIrFunctions -= declaration
+                }
+              },
+              null,
+          )
+        }
+      }
+
+  /**
    * Adds the methods that replay the `$WhenMappings` order recorded by [recordWhenMappingsOrders],
    * and the placeholders that take the numbers of earlier same-named bodies the ABI does not keep
    * (see [addNumberingPlaceholder]). Runs after the IR stripper, which would drop a private method,
@@ -495,11 +543,13 @@ internal class InlineBodyStage : AbiGenStage {
             clashes ||
             !isInModule(function, moduleFragment, null)
     ) {
+      val firFunction = firFunctionOf(function) ?: return
       skipBody(
           messageCollector,
-          functionDisplayName(firFunctionOf(function) ?: return),
+          functionDisplayName(firFunction),
           "not lowerable: the source-only ABI cannot replay the numbers that earlier " +
               "`${function.name}` bodies take",
+          firFunction,
       )
       return
     }
@@ -696,6 +746,7 @@ internal class InlineBodyStage : AbiGenStage {
               messageCollector,
               functionDisplayName(firFunction),
               (donors.firstOrNull { !isDonorReady(it) } ?: donors.first()).reason,
+              firFunction,
           )
         }
         return
@@ -710,7 +761,8 @@ internal class InlineBodyStage : AbiGenStage {
           when {
             isKosabiCompilerInternalsFailure(e) ->
                 reportCompilerInternalsFailure(messageCollector, cause)
-            e is Exception -> skipBody(messageCollector, name, "converting it to IR failed: $cause")
+            e is Exception ->
+                skipBody(messageCollector, name, "converting it to IR failed: $cause", firFunction)
             else -> throw e
           }
           return
@@ -726,7 +778,7 @@ internal class InlineBodyStage : AbiGenStage {
         null,
     )
     if (hasError) {
-      skipBody(messageCollector, name, "its IR contains error expressions")
+      skipBody(messageCollector, name, "its IR contains error expressions", firFunction)
       return
     }
     foldOwnConsts(body)
@@ -751,7 +803,7 @@ internal class InlineBodyStage : AbiGenStage {
     if (identity == null) {
       for ((kept, reason) in consumers) {
         keptFirFunctions -= kept
-        skipBody(messageCollector, functionDisplayName(kept), reason)
+        skipBody(messageCollector, functionDisplayName(kept), reason, kept)
       }
       donorConverted[firFunction] = false
       return true
@@ -767,7 +819,7 @@ internal class InlineBodyStage : AbiGenStage {
           } else if (e is Exception) {
             for ((kept, reason) in consumers) {
               if (keptFirFunctions.remove(kept)) {
-                skipBody(messageCollector, functionDisplayName(kept), reason)
+                skipBody(messageCollector, functionDisplayName(kept), reason, kept)
               }
             }
           } else {
@@ -789,7 +841,7 @@ internal class InlineBodyStage : AbiGenStage {
     if (hasError) {
       for ((kept, reason) in consumers) {
         if (keptFirFunctions.remove(kept)) {
-          skipBody(messageCollector, functionDisplayName(kept), reason)
+          skipBody(messageCollector, functionDisplayName(kept), reason, kept)
         }
       }
       donorConverted[firFunction] = false
@@ -945,13 +997,23 @@ internal class InlineBodyStage : AbiGenStage {
       return true
     }
     if (firDefaults.size != regularParameters(function, firFunction).size) {
-      skipBody(messageCollector, name, "its parameter list changed shape during conversion")
+      skipBody(
+          messageCollector,
+          name,
+          "its parameter list changed shape during conversion",
+          firFunction,
+      )
       return false
     }
     val converter =
         defaultExpressionConverter()
             ?: run {
-              skipBody(messageCollector, name, "its default values need a newer fir2ir bridge")
+              skipBody(
+                  messageCollector,
+                  name,
+                  "its default values need a newer fir2ir bridge",
+                  firFunction,
+              )
               return false
             }
     val restored =
@@ -962,14 +1024,19 @@ internal class InlineBodyStage : AbiGenStage {
           if (isKosabiCompilerInternalsFailure(e)) {
             reportCompilerInternalsFailure(messageCollector, cause)
           } else if (e is Exception) {
-            skipBody(messageCollector, name, "converting a default value to IR failed: $cause")
+            skipBody(
+                messageCollector,
+                name,
+                "converting a default value to IR failed: $cause",
+                firFunction,
+            )
           } else {
             throw e
           }
           return false
         }
     if (!restored) {
-      skipBody(messageCollector, name, "a default value did not convert cleanly")
+      skipBody(messageCollector, name, "a default value did not convert cleanly", firFunction)
       return false
     }
     return true
@@ -1596,11 +1663,8 @@ internal class InlineBodyStage : AbiGenStage {
     if (!replayed) return
     reason?.let { rejected ->
       for (function in keptWithEnumWhens) {
-        skipBody(
-            messageCollector,
-            functionDisplayName(firFunctionOf(function) ?: continue),
-            rejected,
-        )
+        val firFunction = firFunctionOf(function) ?: continue
+        skipBody(messageCollector, functionDisplayName(firFunction), rejected, firFunction)
       }
       return
     }
@@ -1654,6 +1718,7 @@ internal class InlineBodyStage : AbiGenStage {
             functionDisplayName(firFunction),
             "not lowerable: when over enum; the `\$WhenMappings` class has a table for " +
                 "`${dropped.kotlinFqName}`, which the source-only ABI does not carry",
+            firFunction,
         )
       }
       return
@@ -1724,9 +1789,24 @@ internal class InlineBodyStage : AbiGenStage {
 
   /**
    * The one decision for a body that cannot be kept: an empty body would miscompile every caller,
-   * so the compilation fails.
+   * so the compilation fails. A [draft] ABI gives the function a throwing body instead (see
+   * [createDraftThrowingBodyExtension]).
    */
-  private fun skipBody(messageCollector: MessageCollector, name: String, reason: String) {
+  private fun skipBody(
+      messageCollector: MessageCollector,
+      name: String,
+      reason: String,
+      function: FirFunction,
+  ) {
+    if (draft) {
+      draftThrowingBodies += function
+      messageCollector.report(
+          CompilerMessageSeverity.WARNING,
+          "Kosabi inline bodies: the body of inline function `$name` cannot be kept in the " +
+              "source-only ABI: $reason. The draft ABI gives it a throwing body.",
+      )
+      return
+    }
     messageCollector.report(
         CompilerMessageSeverity.ERROR,
         "Kosabi inline bodies: the body of inline function `$name` cannot be kept in the " +

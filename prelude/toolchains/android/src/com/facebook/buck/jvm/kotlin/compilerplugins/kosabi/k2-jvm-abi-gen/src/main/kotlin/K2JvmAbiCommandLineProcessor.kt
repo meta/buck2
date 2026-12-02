@@ -149,6 +149,17 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "dropping them.",
         false,
     )
+
+    val DRAFT_OPTION: CliOption = CliOption(
+        "draft",
+        "true|false",
+        "Write a draft ABI that consumers can resolve signatures against, even when the module's " +
+            "dependencies are missing from the classpath: unresolved types and kept bodies that " +
+            "name stub-only classes are reported as warnings, unresolved types are written as " +
+            "`error.NonExistentClass` (and a placeholder class of that name is written), and an " +
+            "inline function whose body cannot be kept gets a throwing body. Default is false.",
+        false,
+    )
   }
 
   override val pluginId: String
@@ -171,6 +182,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         STAND_IN_SOURCES_OPTION,
         STAND_IN_CLASSES_DIR_OPTION,
         LAZY_STAND_INS_OPTION,
+        DRAFT_OPTION,
     )
 
   override fun processOption(
@@ -218,6 +230,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.LAZY_STAND_INS, value.toBoolean())
       STAND_IN_CLASSES_DIR_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR, value)
+      DRAFT_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.DRAFT, value == "true")
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }

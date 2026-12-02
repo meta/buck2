@@ -261,6 +261,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       )
 
       // Decide before any FIR cleanup below rewrites declarations.
+      pipeline.inlineBodies.draft = updatedConfiguration.get(K2JvmAbiConfigurationKeys.DRAFT, false)
       pipeline.inlineBodies.decide(
           analysisResults,
           sourceFiles,
@@ -673,6 +674,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       if (pipeline.inlineBodies.keptFirFunctions.isNotEmpty()) {
         add(pipeline.inlineBodies.createWhenMappingsOrderExtension(configuration.messageCollector))
       }
+      if (pipeline.inlineBodies.draft) add(pipeline.inlineBodies.createDraftThrowingBodyExtension())
       // The calls in the restored inline bodies and in the constructor delegations the sanitizer
       // synthesizes name the remapped Compose signatures.
       if (composeAbiEnabled) {
@@ -840,7 +842,16 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         keptBodyStubCheck = configuration.get(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, true),
         uncomputedApplierSeverity =
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
+        draft = configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
     )
+    if (
+        configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false) &&
+            pipeline.validator.mentionsLiteralErrorType(outputFiles)
+    ) {
+      configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY]?.let { outputDir ->
+        writeOutputs(outputDir, listOf(nonExistentClassPlaceholder()))
+      }
+    }
 
     // Generate .kotlin_module file, in place of the one the compiler wrote
     val compilerModuleFile =
@@ -1674,9 +1685,16 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     // A fabricated constant is never correct under any policy: the placeholder cannot match the
     // real declaration, so this runs unconditionally rather than behind `abiValidationMode`.
+    // A draft ABI only serves consumers' signature resolution; see `ValidationStage.validate`.
+    val severity =
+        if (configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false)) {
+          CompilerMessageSeverity.WARNING
+        } else {
+          CompilerMessageSeverity.ERROR
+        }
     for (constant in state.fabricatedConstants) {
       configuration.messageCollector.report(
-          CompilerMessageSeverity.ERROR,
+          severity,
           "Kosabi source-only ABI: the value of constant `${constant.classId}.${constant.name}` " +
               "is not available, because no target on the source-only ABI classpath declares it. " +
               "A placeholder of type `${constant.emittedType}` " +

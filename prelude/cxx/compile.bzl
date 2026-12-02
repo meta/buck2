@@ -2651,6 +2651,9 @@ def _mk_argsfiles(
     return CompileArgsfile(
         file = argsfile,
         cmd_form = cmd_form,
+        compdb_cmd_form = cmd_args(argsfile, format = argsfile_format, hidden = file_args)
+        if not is_nasm and not is_xcode_argsfile and read_root_config("cxx", "batch_compilation_database", "false") == "true"
+        else None,
         cmd_form_with_header_units = cmd_form_with_header_units,
         cmd_form_cuda_dryrun = cmd_form_cuda_dryrun,
         args = args,

@@ -9,6 +9,7 @@
 load("@prelude//:paths.bzl", "paths")
 load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxInternalTools", "CxxPlatformInfo", "CxxToolchainInfo")
 load("@prelude//utils:argfile.bzl", "at_argfile")
+load("@prelude//utils:lazy.bzl", "lazy")
 load(
     ":compile_types.bzl",
     "CxxSrcCompileCommand",  # @unused Used as a type
@@ -149,7 +150,47 @@ _dynamic_compilation_database_rule = dynamic_actions(
     },
 )
 
+def _create_batched_compilation_database(ctx: AnalysisContext, src_compile_cmds: list[CxxSrcCompileCommand], identifier: str) -> DefaultInfo:
+    actions = ctx.actions
+    entries = []
+    other_outputs = []
+    seen = set()
+    for entry in src_compile_cmds:
+        src = entry.src
+        key = _comp_database_entry_path(identifier, src.short_path)
+        if key in seen:
+            continue
+        seen.add(key)
+        compile_cmd = entry.cxx_compile_cmd
+        entries.append({
+            "arguments": cmd_args(compile_cmd.base_compile_cmd, compile_cmd.argsfile.compdb_cmd_form, entry.args),
+            "directory": cmd_args(src, parent = 1),
+            "filename": src.basename,
+        })
+        other_outputs.extend([src, compile_cmd.base_compile_cmd, compile_cmd.argsfile.cmd_form, cmd_args(entry.args)])
+
+    manifest = actions.write_json(paths.join(identifier, "entries.json"), entries, with_inputs = True)
+    db = actions.declare_output(paths.join(identifier, "compile_commands.json"), has_content_based_path = False)
+    actions.run(
+        cmd_args(
+            get_cxx_toolchain_info(ctx).internal_tools.make_comp_db,
+            "batch",
+            cmd_args(db.as_output(), format = "--output={}"),
+            manifest,
+        ),
+        category = "cxx_compilation_database_batch",
+        identifier = identifier,
+    )
+    return DefaultInfo(default_output = db, other_outputs = other_outputs)
+
 def create_compilation_database(ctx: AnalysisContext, src_compile_cmds: list[CxxSrcCompileCommand], identifier: str) -> DefaultInfo:
+    if (
+        identifier == "full-compilation-database"
+        and read_root_config("cxx", "batch_compilation_database", "false") == "true"
+        and lazy.is_all(lambda entry: entry.cxx_compile_cmd.argsfile.compdb_cmd_form != None, src_compile_cmds)
+    ):
+        return _create_batched_compilation_database(ctx, src_compile_cmds, identifier)
+
     actions = ctx.actions
 
     # Generate the per-source compilation DB entries.

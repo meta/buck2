@@ -30,13 +30,74 @@ import json
 import os
 import shlex
 import sys
-from typing import List
+from collections.abc import Sequence
+from pathlib import Path
+from typing import List, TextIO, TypedDict
 
 GEN_BATCH_CMD_SEPARATOR = "--mk-comp-db-cmd"
 GEN_BATCH_ENTRY_SEPARATOR = "--mk-comp-db-entry"
 
 
-def process_arguments(arguments: List[str]) -> List[str]:
+class BatchEntry(TypedDict):
+    filename: str
+    directory: list[str]
+    arguments: list[str]
+
+
+class ResponseFileExpansion:
+    """Expand and memoize response files for one build action."""
+
+    def __init__(self) -> None:
+        self._expanded: dict[str, list[str]] = {}
+        self._active: set[str] = set()
+
+    def expand(self, arguments: Sequence[str]) -> list[str]:
+        result: list[str] = []
+        for arg in arguments:
+            if not arg.startswith("@"):
+                result.append(arg)
+                continue
+            result.extend(self._expand_file(arg[1:]))
+        return result
+
+    def _expand_file(self, filename: str) -> list[str]:
+        if filename in self._expanded:
+            return self._expanded[filename]
+        if filename in self._active:
+            raise ValueError(f"recursive compiler argument file: {filename}")
+        self._active.add(filename)
+        try:
+            with open(filename) as argsfile:
+                lines = [" ".join(shlex.split(line)) for line in argsfile]
+            expanded = self.expand(lines)
+            self._expanded[filename] = expanded
+            return expanded
+        finally:
+            self._active.remove(filename)
+
+
+def write_batch(rows: Sequence[BatchEntry], output: TextIO) -> None:
+    expansion = ResponseFileExpansion()
+    entries = []
+    for row in rows:
+        (directory,) = row["directory"]
+        entries.append(
+            {
+                "file": directory + "/" + row["filename"],
+                "directory": ".",
+                "arguments": expansion.expand(row["arguments"]),
+            }
+        )
+    json.dump(entries, output, indent=2)
+
+
+def batch(args: argparse.Namespace) -> None:
+    with Path(args.manifest).open() as manifest:
+        write_batch(json.load(manifest), args.output)
+    args.output.close()
+
+
+def process_arguments(arguments: Sequence[str]) -> list[str]:
     """
     Process arguments to expand argsfiles.
     """
@@ -156,7 +217,7 @@ def merge(args: argparse.Namespace) -> None:
     args.output.close()
 
 
-def main(argv: List[str]) -> int:
+def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers()
 
@@ -179,6 +240,13 @@ def main(argv: List[str]) -> int:
     )
     parser_merge.add_argument("entries", nargs="*")
     parser_merge.set_defaults(func=merge)
+
+    parser_batch = subparsers.add_parser("batch")
+    parser_batch.add_argument(
+        "--output", type=argparse.FileType("w"), default=sys.stdout
+    )
+    parser_batch.add_argument("manifest")
+    parser_batch.set_defaults(func=batch)
 
     args = parser.parse_args(argv[1:])
     args.func(args)

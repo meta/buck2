@@ -6,13 +6,17 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+import io
 import json
 import os
+import shlex
 import tempfile
 import unittest
 from argparse import Namespace
+from pathlib import Path
 
 import make_comp_db
+from make_comp_db import BatchEntry, main, write_batch
 
 
 class GenBatchTest(unittest.TestCase):
@@ -60,3 +64,80 @@ class GenBatchTest(unittest.TestCase):
             for got, want in ((entry, gen_entry), (db, merge_db)):
                 with open(got, "rb") as g, open(want, "rb") as w:
                     self.assertEqual(g.read(), w.read())
+
+
+class BatchCompilationDatabaseTest(unittest.TestCase):
+    def test_matches_gen_and_merge_with_nested_response_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "generated flags"
+            nested.write_text("'-Igenerated headers'\n'-DVALUE=two words'\n")
+            argsfile = root / "outer.args"
+            argsfile.write_text(shlex.quote(f"@{nested}") + "\n-DFEATURE=1\n")
+            rows: list[BatchEntry] = [
+                {
+                    "filename": name,
+                    "directory": ["generated sources"],
+                    "arguments": ["clang++", f"@{argsfile}", "-c", name],
+                }
+                for name in ("first.cpp", "second.cpp")
+            ]
+            parts = []
+            for i, row in enumerate(rows):
+                entry = root / f"entry_{i}.json"
+                parts.append(str(entry))
+                main(
+                    [
+                        "make_comp_db",
+                        "gen",
+                        f"--output={entry}",
+                        row["filename"],
+                        *row["directory"],
+                        "--",
+                        *row["arguments"],
+                    ]
+                )
+            stock = root / "stock.json"
+            main(["make_comp_db", "merge", f"--output={stock}", *parts])
+            manifest = root / "entries.json"
+            manifest.write_text(json.dumps(rows))
+            output = root / "batch.json"
+            self.assertEqual(
+                0, main(["make_comp_db", "batch", f"--output={output}", str(manifest)])
+            )
+            batch = output.read_text()
+            self.assertEqual(stock.read_text(), batch)
+            self.assertEqual(
+                json.loads(batch)[0]["arguments"],
+                [
+                    "clang++",
+                    "-Igenerated headers",
+                    "-DVALUE=two words",
+                    "-DFEATURE=1",
+                    "-c",
+                    "first.cpp",
+                ],
+            )
+
+    def test_invalid_response_file_does_not_publish_partial_database(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            loop = Path(tmp) / "recursive.args"
+            loop.write_text(shlex.quote(f"@{loop}") + "\n")
+            output = io.StringIO()
+            with self.assertRaisesRegex(ValueError, "recursive compiler argument file"):
+                write_batch(
+                    [
+                        {
+                            "filename": "first.cpp",
+                            "directory": ["."],
+                            "arguments": ["-c"],
+                        },
+                        {
+                            "filename": "second.cpp",
+                            "directory": ["."],
+                            "arguments": [f"@{loop}"],
+                        },
+                    ],
+                    output,
+                )
+            self.assertEqual(output.getvalue(), "")

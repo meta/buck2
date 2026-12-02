@@ -1839,6 +1839,11 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
   ): Set<KeptBodyReference> {
     val (stubRoots, realRoots) = inputs.classpathRoots.partition { it.isStubClasspathRoot() }
     if (stubRoots.isEmpty()) return emptySet()
+    // A stub classpath that declares no class (chained mode) leaves no candidate: skip the scan of
+    // the emitted classes. Read quietly: a root that cannot be read is reported below, only if a
+    // kept body references a class missing from this ABI.
+    val quietStubDeclared = collectClassesFromClasspath(stubRoots, MessageCollector.NONE, severity)
+    if (quietStubDeclared?.isEmpty() == true) return emptySet()
     val classFiles = inputs.outputFiles.filter { it.relativePath.endsWith(".class") }
     val emitted = classFiles.mapTo(HashSet()) { classNameFromRelativePath(it.relativePath) }
     emitted += inputs.providedClassNames
@@ -1849,7 +1854,8 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     if (references.isEmpty()) return emptySet()
     val checkName = "the kept inline body check"
     val stubDeclared =
-        collectClassesFromClasspath(stubRoots, messageCollector, severity, checkName)
+        quietStubDeclared
+            ?: collectClassesFromClasspath(stubRoots, messageCollector, severity, checkName)
             ?: return emptySet()
     val candidates = references.filterTo(linkedSetOf()) { it.className in stubDeclared }
     if (candidates.isEmpty()) return emptySet()

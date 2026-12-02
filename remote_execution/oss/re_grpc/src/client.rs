@@ -101,6 +101,9 @@ use crate::pool::ChannelPool;
 use crate::pool::PoolConfig;
 use crate::pool::PooledChannel;
 use crate::pool::create_channel;
+use crate::precondition::MissingBlobs;
+use crate::precondition::missing_blobs;
+use crate::precondition::missing_blobs_of_call;
 use crate::request::*;
 use crate::response::*;
 
@@ -135,6 +138,36 @@ fn check_status(status: Status) -> Result<(), REClientError> {
         message: status.message,
         group: TCodeReasonGroup::UNKNOWN,
     })
+}
+
+/// The error of an execution that a server finished with `status`, which is not `OK`. It says
+/// which blobs the server is missing, if the server says so: see [`MissingBlobs`].
+fn execution_status_error(status: Status) -> anyhow::Error {
+    let missing = missing_blobs(&status);
+    let error = anyhow::Error::new(REClientError {
+        code: TCode(status.code),
+        message: status.message,
+        group: TCodeReasonGroup::UNKNOWN,
+    });
+    match missing {
+        Some(missing) => error.context(missing),
+        None => error,
+    }
+}
+
+/// Adds the blobs that the server says are missing to the error of an `Execute` call that the
+/// server failed, unless they are there already.
+fn with_missing_blobs(err: anyhow::Error) -> anyhow::Error {
+    if err.downcast_ref::<MissingBlobs>().is_some() {
+        return err;
+    }
+    let missing = err
+        .chain()
+        .find_map(|cause| missing_blobs_of_call(cause.downcast_ref::<tonic::Status>()?));
+    match missing {
+        Some(missing) => err.context(missing),
+        None => err,
+    }
 }
 
 fn ttimestamp_to(ts: &TTimestamp) -> ::prost_types::Timestamp {
@@ -553,6 +586,13 @@ impl FindMissingCache {
         self.clear_if_ttl_expires();
         self.cache.put(digest, state);
     }
+
+    /// Drops what is known of `digests`, so that the next check asks the server.
+    fn forget(&mut self, digests: &[TDigest]) {
+        for digest in digests {
+            self.cache.pop(digest);
+        }
+    }
 }
 
 pub struct REClient {
@@ -561,7 +601,7 @@ pub struct REClient {
     capabilities: RECapabilities,
     names: BlobNames,
     // buck2 calls find_missing for same blobs
-    find_missing_cache: Mutex<FindMissingCache>,
+    find_missing_cache: Arc<Mutex<FindMissingCache>>,
     bystream_compressor: Option<Compressor>,
     max_decoding_msg_size: usize,
     interceptor: InjectHeadersInterceptor,
@@ -819,16 +859,14 @@ fn decode_execute_operation(
         .result
         .context("Missing `result` when message was `done`")?
     {
-        OpResult::Error(rpc_status) => Err(REClientError {
-            code: TCode(rpc_status.code),
-            message: rpc_status.message,
-            group: TCodeReasonGroup::UNKNOWN,
-        }
-        .into()),
+        OpResult::Error(rpc_status) => Err(execution_status_error(rpc_status)),
         OpResult::Response(any) => {
             let execute_response_grpc: GExecuteResponse = GExecuteResponse::decode(&any.value[..])?;
 
-            check_status(execute_response_grpc.status.unwrap_or_default())?;
+            let status = execute_response_grpc.status.unwrap_or_default();
+            if status.code != Code::Ok as i32 {
+                return Err(execution_status_error(status));
+            }
 
             let action_result = execute_response_grpc
                 .result
@@ -1088,11 +1126,11 @@ impl REClient {
             pool: Arc::new(pool),
             capabilities,
             names,
-            find_missing_cache: Mutex::new(FindMissingCache {
+            find_missing_cache: Arc::new(Mutex::new(FindMissingCache {
                 cache: LruCache::new(NonZeroUsize::new(500_000).unwrap()),
                 ttl: Duration::from_secs(cas_ttl_secs.max(0) as u64),
                 last_check: Instant::now(),
-            }),
+            })),
             bystream_compressor,
             max_decoding_msg_size,
             interceptor,
@@ -1227,8 +1265,17 @@ impl REClient {
             }
         };
 
-        let stream = execution_progress_stream(open, self.runtime_opts.cas_ttl_secs)
-            .map_err(normalize_re_error);
+        // A server that says it is missing blobs it was earlier said to have has lost them, so
+        // the next check asks it again rather than answering from what it said before.
+        let find_missing_cache = self.find_missing_cache.dupe();
+        let stream =
+            execution_progress_stream(open, self.runtime_opts.cas_ttl_secs).map_err(move |err| {
+                let err = with_missing_blobs(err);
+                if let Some(missing) = err.downcast_ref::<MissingBlobs>() {
+                    find_missing_cache.lock().unwrap().forget(&missing.digests);
+                }
+                normalize_re_error(err)
+            });
 
         // We fill in the action digest a little later here. We do it this way so we don't have to
         // clone the execute_request into every future we create above.

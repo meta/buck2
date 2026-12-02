@@ -84,6 +84,8 @@ use tonic::transport::Server;
 
 use crate::digest::DigestFunction;
 use crate::digest::TDigest;
+use crate::precondition::PreconditionFailure;
+use crate::precondition::Violation;
 
 /// The digest of `data` under `function`.
 pub(crate) fn digest_of(function: DigestFunction, data: &[u8]) -> TDigest {
@@ -118,24 +120,6 @@ pub(crate) enum MissingInputsReport {
     ExecuteResponse,
     /// The `error` of the finished operation.
     OperationError,
-}
-
-/// `google.rpc.PreconditionFailure`, from `google/rpc/error_details.proto`.
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct PreconditionFailure {
-    #[prost(message, repeated, tag = "1")]
-    pub(crate) violations: Vec<Violation>,
-}
-
-/// `google.rpc.PreconditionFailure.Violation`.
-#[derive(Clone, PartialEq, prost::Message)]
-pub(crate) struct Violation {
-    #[prost(string, tag = "1")]
-    pub(crate) r#type: String,
-    #[prost(string, tag = "2")]
-    pub(crate) subject: String,
-    #[prost(string, tag = "3")]
-    pub(crate) description: String,
 }
 
 /// A `FAILED_PRECONDITION` status with `violations` as its `PreconditionFailure` detail.

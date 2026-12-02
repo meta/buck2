@@ -17,15 +17,13 @@
 
 //! Proc macro for `#[type_matcher]` attribute.
 //!
-//! This attribute is placed on `impl TypeMatcher for X` blocks and generates:
-//! 1. `unsafe impl TypeMatcherRegistered for X {}` - for both generic and non-generic impls
-//! 2. For non-generic types only: an inventory vtable registration for
-//!    `TypeCompiledImplAsStarlarkValue<X>`
+//! This attribute is placed on `impl TypeMatcher for X` blocks and generates
+//! `unsafe impl TypeMatcherRegistered for X {}`.
 //!
-//! Generic matchers (e.g., `impl<T: TypeMatcher> TypeMatcher for IsListOf<T>`)
-//! need no per-instantiation registration: every monomorphization linked into
-//! the binary registers its frozen AValue vtable through a load-time constructor,
-//! as every kind of value in a frozen heap does, and its typetag through
+//! A matcher needs no registration of its own: every monomorphization of its compiled type
+//! that is linked into the binary registers its frozen AValue vtable through a load-time
+//! constructor, as every kind of value in a frozen heap does. A generic matcher (e.g.
+//! `impl<T: TypeMatcher> TypeMatcher for IsListOf<T>`) registers its typetag through
 //! `#[pagable_typetag(TypeMatcherDyn)]` on the wrapper struct definition.
 
 use proc_macro2::TokenStream;
@@ -66,9 +64,6 @@ fn derive_type_matcher_impl(_attr: TokenStream, input: TokenStream) -> syn::Resu
     // Get the generics from the impl block
     let generics = &item_impl.generics;
 
-    // Check if the impl block has generic type parameters (not just lifetimes)
-    let has_type_params = generics.type_params().next().is_some();
-
     let (impl_generics, _ty_generics, where_clause) = generics.split_for_impl();
 
     // Generate TypeMatcherRegistered impl for both generic and non-generic types.
@@ -82,22 +77,10 @@ fn derive_type_matcher_impl(_attr: TokenStream, input: TokenStream) -> syn::Resu
         {}
     };
 
-    // Concrete matchers also register their vtable via inventory here.
-    let vtable_registration = if has_type_params {
-        quote! {}
-    } else {
-        quote! {
-            starlark::register_simple_vtable_entry!(
-                starlark::values::typing::TypeCompiledImplAsStarlarkValue<#self_ty>
-            );
-        }
-    };
-
     // Return the original impl block plus the generated code
     Ok(quote! {
         #item_impl
         #registered_impl
-        #vtable_registration
     })
 }
 

@@ -249,12 +249,12 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 /// is applied to an impl block of `StarlarkValue`.
 ///
 /// `#[starlark_value(type = "name", ...)]` accepts these flags after the required `type`:
-/// - `skip_vtable`: register no vtable at all, neither the pagable `AValue` one nor the typing
-///   one. For types whose frozen canonical form is what gets serialized.
+/// - `skip_vtable`: the type is not allocated in a frozen heap and its typing vtable is not
+///   registered. For an unfrozen type whose frozen form is another type.
 /// - `no_freeze`: the type is never frozen. Register only the typing vtable, so it need not be
 ///   `StarlarkPagable`, and allocate it with `alloc_complex_no_freeze`.
-/// - `frozen_vtable`: `T<'v>` is its own frozen form, freezing to `T<'static>`; register the
-///   frozen `AValue` vtable too, which implements `VtableRegistered` for every `T<'v>`.
+/// - `frozen_vtable`: `T<'v>` is its own frozen form, freezing to `T<'static>`, so it can be
+///   allocated in a frozen heap: `VtableRegistered` is implemented for every `T<'v>`.
 ///   Requires `T<'static>: StarlarkPagable`. Without the flag a lifetime-parameterized `T`
 ///   gets only the typing vtable, because that shape is also what the unfrozen half of a
 ///   frozen/unfrozen pair looks like.
@@ -381,9 +381,7 @@ pub fn derive_starlark_deserialize(input: proc_macro::TokenStream) -> proc_macro
 
 /// Attribute macro for `impl TypeMatcher for X` blocks.
 ///
-/// This macro generates:
-/// 1. `impl TypeMatcherRegistered for X {}` - marks the type as registered
-/// 2. For non-generic types: vtable registration via `register_avalue_simple_frozen!`
+/// This macro generates `impl TypeMatcherRegistered for X {}`.
 ///
 /// Example:
 /// ```ignore

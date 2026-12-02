@@ -19,7 +19,6 @@ use allocative::Key;
 use allocative::Visitor;
 
 use crate::collections::maybe_uninit_backport::maybe_uninit_write_slice;
-use crate::pagable::vtable_register::register_special_avalue_frozen;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 use crate::values::FrozenHeap;
@@ -247,4 +246,3 @@ impl<'v> Heap<'v> {
 }
 
 // Register vtable for Tuple (special type not handled by #[starlark_value] macro).
-register_special_avalue_frozen!(Tuple<'static>, AValueFrozenTuple);

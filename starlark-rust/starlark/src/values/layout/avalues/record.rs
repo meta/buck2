@@ -23,7 +23,6 @@ use allocative::Visitor;
 
 use crate::collections::maybe_uninit_backport::maybe_uninit_write_slice;
 use crate::pagable::StarlarkSerialize;
-use crate::pagable::vtable_register::register_special_avalue_frozen;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 #[cfg(test)]
@@ -189,4 +188,3 @@ impl<'fh> FrozenHeap<'fh> {
 }
 
 // Register vtable for Record (special type not handled by #[starlark_value] macro).
-register_special_avalue_frozen!(Record<'static>, AValueFrozenRecord);

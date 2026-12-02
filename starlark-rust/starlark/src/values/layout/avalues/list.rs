@@ -24,7 +24,6 @@ use allocative::Visitor;
 use pagable::PagableDeserialize;
 use pagable::PagableSerialize;
 
-use crate::pagable::vtable_register::register_special_avalue_frozen;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 use crate::values::FrozenHeap;
@@ -253,4 +252,3 @@ impl<'v> Heap<'v> {
 }
 
 // Register vtable for FrozenList (special type not handled by #[starlark_value] macro).
-register_special_avalue_frozen!(crate::values::list::value::FrozenList, AValueFrozenList);

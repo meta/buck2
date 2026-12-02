@@ -104,8 +104,7 @@ impl Display for DeserTypeId {
 }
 
 /// Registry entry for vtable lookup during deserialization.
-#[derive(Clone, Copy)]
-pub struct VTableRegistryEntry {
+struct VTableRegistryEntry {
     /// Deserialization type identifier (from `std::any::type_name`).
     /// Used as the key for vtable lookup during deserialization.
     deser_type_id: DeserTypeId,
@@ -117,9 +116,7 @@ pub struct VTableRegistryEntry {
 
 impl VTableRegistryEntry {
     /// The entry for the vtable of the kind `A`.
-    #[doc(hidden)]
-    #[allow(private_bounds)]
-    pub const fn new<'v, A: AValue<'v>>() -> VTableRegistryEntry {
+    fn new<'v, A: AValue<'v>>() -> VTableRegistryEntry {
         VTableRegistryEntry {
             deser_type_id: DeserTypeId::of::<A::StarlarkValue>(),
             vtable: AValueVTable::new::<A>(),
@@ -128,24 +125,22 @@ impl VTableRegistryEntry {
     }
 }
 
-inventory::collect!(VTableRegistryEntry);
-
 /// Accumulator for the vtable entries that program constructors push when the image loads;
 /// see [`ensure_vtable_registered`]. [`VTABLE_REGISTRY`] drains it when it is first built,
 /// strictly after constructors have run.
-pub(crate) struct GenericVtableAccumulator {
+struct GenericVtableAccumulator {
     // Pushes happen in program constructors and the drain happens later
     // inside the `LazyLock` build, so contention is not expected; the mutex
     // makes the static safe to touch from safe code regardless.
     entries: Mutex<Vec<VTableRegistryEntry>>,
 }
 
-pub(crate) static GENERIC_VTABLE_ACCUMULATOR: GenericVtableAccumulator = GenericVtableAccumulator {
+static GENERIC_VTABLE_ACCUMULATOR: GenericVtableAccumulator = GenericVtableAccumulator {
     entries: Mutex::new(Vec::new()),
 };
 
 impl GenericVtableAccumulator {
-    pub(crate) fn push(&self, entry: VTableRegistryEntry) {
+    fn push(&self, entry: VTableRegistryEntry) {
         self.entries
             .lock()
             .expect("generic vtable accumulator mutex should not be poisoned")
@@ -208,8 +203,8 @@ pub(crate) fn ensure_vtable_registered<'v, A: AValue<'v>>() {
 /// Bidirectional registry of all registered vtable entries, built once on first use.
 ///
 /// Each type gets a dense index, assigned by sorting type names so it depends
-/// only on the *set* of registered types (not inventory order) and is stable
-/// across runs of the same binary. This is what lets the serialized form refer
+/// only on the *set* of registered types (not the order the constructors ran in) and is
+/// stable across runs of the same binary. This is what lets the serialized form refer
 /// to a type by index instead of by its full name.
 struct VtableRegistry {
     /// Type id → vtable. Backs [`lookup_vtable`].
@@ -222,8 +217,8 @@ struct VtableRegistry {
 
 impl VtableRegistry {
     fn new(entries: impl Iterator<Item = VTableRegistryEntry>) -> VtableRegistry {
-        // A type is registered more than once: by `inventory` and by a load-time
-        // constructor, and by one constructor per crate that instantiated the kind.
+        // A type is registered more than once: by one constructor per crate that
+        // instantiated its kind.
         let mut by_type: HashMap<DeserTypeId, &'static AValueVTable> = HashMap::new();
         let mut kinds: HashMap<DeserTypeId, &'static str> = HashMap::new();
         for entry in entries {
@@ -257,13 +252,8 @@ impl VtableRegistry {
 }
 
 /// Lookup tables for vtable resolution, built lazily.
-static VTABLE_REGISTRY: LazyLock<VtableRegistry> = LazyLock::new(|| {
-    VtableRegistry::new(
-        inventory::iter::<VTableRegistryEntry>()
-            .copied()
-            .chain(GENERIC_VTABLE_ACCUMULATOR.drain()),
-    )
-});
+static VTABLE_REGISTRY: LazyLock<VtableRegistry> =
+    LazyLock::new(|| VtableRegistry::new(GENERIC_VTABLE_ACCUMULATOR.drain().into_iter()));
 
 /// Look up a vtable by its deserialization type id.
 /// Returns an error if the type is not registered.
@@ -302,6 +292,7 @@ mod tests {
     use crate as starlark;
     use crate::starlark_complex_value;
     use crate::starlark_simple_value;
+    use crate::values::FrozenHeap;
     use crate::values::ProvidesStaticType;
     use crate::values::StarlarkValue;
     use crate::values::Value;
@@ -345,6 +336,21 @@ mod tests {
     #[starlark_value(type = "TestComplex")]
     impl<'v> StarlarkValue<'v> for TestComplex<'v> {}
 
+    /// A type that only the test of two kinds for one payload names.
+    #[derive(
+        Debug,
+        Display,
+        ProvidesStaticType,
+        NoSerialize,
+        Allocative,
+        StarlarkPagable
+    )]
+    #[display("TestTwoKinds")]
+    struct TestTwoKinds;
+
+    #[starlark_value(type = "TestTwoKinds")]
+    impl<'v> StarlarkValue<'v> for TestTwoKinds {}
+
     #[test]
     #[should_panic(expected = "two kinds of `AValue` are registered for the payload")]
     fn test_two_kinds_for_one_payload_are_refused() {
@@ -354,8 +360,8 @@ mod tests {
         // The unfrozen kind of a simple value has the payload of the frozen kind.
         VtableRegistry::new(
             [
-                VTableRegistryEntry::new::<AValueFrozen<TestSimpleType>>(),
-                VTableRegistryEntry::new::<AValueSimple<TestSimpleType>>(),
+                VTableRegistryEntry::new::<AValueFrozen<TestTwoKinds>>(),
+                VTableRegistryEntry::new::<AValueSimple<TestTwoKinds>>(),
             ]
             .into_iter(),
         );
@@ -427,7 +433,11 @@ mod tests {
 
     #[test]
     fn test_simple_type_is_registered() {
-        // Verify that our simple test type was registered
+        // What registers the vtable is that the binary can allocate the type in a frozen
+        // heap. This is the one place that does.
+        FrozenHeap::temp(|heap| {
+            heap.alloc_simple(TestSimpleType);
+        });
         let deser_type_id = DeserTypeId::of::<TestSimpleType>();
         let vtable = lookup_vtable(deser_type_id);
         assert!(
@@ -441,7 +451,12 @@ mod tests {
 
     #[test]
     fn test_complex_type_frozen_is_registered() {
-        // Verify that the frozen variant of complex type was registered
+        // As for the simple type: the frozen form is registered because it can be allocated.
+        FrozenHeap::temp(|heap| {
+            heap.alloc_simple(TestComplex {
+                _value: Value::new_none(),
+            });
+        });
         let type_id = DeserTypeId::of::<TestComplex<'static>>();
         let vtable = lookup_vtable(type_id);
         assert!(

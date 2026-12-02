@@ -495,5 +495,7 @@ impl<'v> ErrorPrinter for BxlContext<'v> {
     }
 }
 
-#[starlark_value(type = "bxl.Context", no_freeze, methods = methods::bxl_context_methods)]
+/// The bxl context that the top level bxl implementation receives as parameter.
+/// This context contains all the core bxl functions to query, build, create actions, etc.
+#[starlark_value(type = "bxl.Context", no_freeze, methods = methods::BXL_CONTEXT_METHODS)]
 impl<'v> StarlarkValue<'v> for BxlContext<'v> {}

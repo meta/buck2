@@ -27,11 +27,11 @@ use starlark::values::OwnedFrozen;
 use starlark::values::StarlarkPagable;
 use starlark::values::StringValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::dict::StarlarkDict;
 use starlark::values::list_or_tuple::StarlarkListOrTuple;
-use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 
@@ -64,30 +64,30 @@ pub struct ExternalRunnerTestInfo<'v> {
 
     /// The command for this test. The external test runner is what gives meaning to this
     /// command.
-    command: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkCmdArgsLike>>>,
+    command: ValueOf<'v, Either<NoneType, StarlarkListOrTuple<'v, StarlarkCmdArgsLike>>>,
 
     /// The environment for this test. Here again, the external test runner is what gives this
     /// meaning.
-    env: Option<ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>>,
+    env: ValueOf<'v, Either<NoneType, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>>,
 
     /// The labels for this test.
-    labels: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>>,
+    labels: ValueOf<'v, Either<NoneType, StarlarkListOrTuple<'v, StarlarkStr>>>,
 
     /// The contacts for this test. This is largely expected to be an oncall, though it's not
     /// validated in any way.
-    contacts: Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkStr>>>,
+    contacts: ValueOf<'v, Either<NoneType, StarlarkListOrTuple<'v, StarlarkStr>>>,
 
     /// Whether this test should use relative paths
-    use_project_relative_paths: Option<ValueOf<'v, bool>>,
+    use_project_relative_paths: ValueOf<'v, Either<NoneType, bool>>,
 
     /// Whether this test should run from the project root, as opposed to the cell root
     ///
     /// Defaults to `True`.
-    run_from_project_root: Option<ValueOf<'v, bool>>,
+    run_from_project_root: ValueOf<'v, Either<NoneType, bool>>,
 
     /// Default executor to use to run tests. If none is
     /// passed we will default to the execution platform.
-    default_executor: Option<ValueOf<'v, StarlarkCommandExecutorConfig>>,
+    default_executor: ValueOf<'v, Either<NoneType, StarlarkCommandExecutorConfig>>,
 
     /// The execution group whose execution platform runs the tests when the test runner does not
     /// request an executor. When the analysis of a rule that declares the group creates the test
@@ -99,19 +99,20 @@ pub struct ExternalRunnerTestInfo<'v> {
     /// field works in any rule. A rule that declares named groups but not `DefaultExecGroup` must
     /// set `exec_group` or `default_executor`; `executor_overrides` does not replace them, as the
     /// tests run in the default group whenever no override is picked.
-    exec_group: Option<ValueOf<'v, StarlarkExecutionGroupView<'v>>>,
+    exec_group: ValueOf<'v, Either<NoneType, StarlarkExecutionGroupView<'v>>>,
 
     /// Executors that Tpx can use to override the default executor.
     executor_overrides:
-        Option<ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCommandExecutorConfig>>>,
+        ValueOf<'v, Either<NoneType, StarlarkDict<'v, StarlarkStr, StarlarkCommandExecutorConfig>>>,
 
     /// Mapping from a local resource type to a target with a corresponding provider.
     /// Required types are passed from test runner.
     /// If the value for a corresponding type is omitted it means local resource
     /// should be ignored when executing tests even if those are passed as required from test runner.
-    local_resources: Option<
-        ValueOf<
-            'v,
+    local_resources: ValueOf<
+        'v,
+        Either<
+            NoneType,
             StarlarkDict<'v, StarlarkStr, Either<NoneType, StarlarkConfiguredProvidersLabel>>,
         >,
     >,
@@ -119,14 +120,14 @@ pub struct ExternalRunnerTestInfo<'v> {
     /// List of local resource types which should be set up additionally to those which are
     /// passed from test runner. Allows specifying local resources on a per-rule basis.
     required_local_resources:
-        Option<ValueOf<'v, StarlarkListOrTuple<'v, StarlarkRequiredTestLocalResource>>>,
+        ValueOf<'v, Either<NoneType, StarlarkListOrTuple<'v, StarlarkRequiredTestLocalResource>>>,
 
     /// Configuration needed to spawn a new worker. This worker will be used to run every single
     /// command related to test execution, including listing.
-    worker: Option<ValueOf<'v, WorkerInfo<'v>>>,
+    worker: ValueOf<'v, Either<NoneType, WorkerInfo<'v>>>,
 
     /// Whether test execution results can be read from the remote action cache.
-    supports_test_execution_caching: Option<ValueOf<'v, bool>>,
+    supports_test_execution_caching: ValueOf<'v, Either<NoneType, bool>>,
 }
 
 /// An `ExternalRunnerTestInfo` kept alive by its owning frozen heap; usable across threads and
@@ -140,46 +141,49 @@ impl<'v> ExternalRunnerTestInfo<'v> {
     }
 
     pub fn command(&self) -> impl Iterator<Item = buck2_error::Result<TestCommandMember<'v>>> + 'v {
-        command_members(self.command)
+        command_members(self.command.into_option())
     }
 
     pub fn env(
         &self,
     ) -> impl Iterator<Item = buck2_error::Result<(&'v str, &'v dyn CommandLineArgLike<'v>)>> + 'v
     {
-        env_entries(self.env)
+        env_entries(self.env.into_option())
     }
 
     pub fn labels(&self) -> impl Iterator<Item = buck2_error::Result<&'v str>> + 'v {
-        str_items(self.labels)
+        str_items(self.labels.into_option())
     }
 
     pub fn contacts(&self) -> impl Iterator<Item = buck2_error::Result<&'v str>> + 'v {
-        str_items(self.contacts)
+        str_items(self.contacts.into_option())
     }
 
     pub fn use_project_relative_paths(&self) -> bool {
         self.use_project_relative_paths
+            .into_option()
             .map_or_else(buck2_core::is_open_source, |v| v.get())
     }
 
     pub fn run_from_project_root(&self) -> bool {
-        self.run_from_project_root.is_none_or(|v| v.get())
+        self.run_from_project_root
+            .into_option()
+            .is_none_or(|v| v.get())
     }
 
     pub fn default_executor(&self) -> Option<&'v StarlarkCommandExecutorConfig> {
-        self.default_executor.map(|v| v.as_ref())
+        self.default_executor.into_option().map(|v| v.as_ref())
     }
 
     pub fn execution_group(&self) -> buck2_error::Result<Option<ExecutionGroup>> {
-        match self.exec_group {
+        match self.exec_group.into_option() {
             None => Ok(None),
             Some(exec_group) => Ok(Some(exec_group.get().expect_bound()?)),
         }
     }
 
     pub fn has_executor_overrides(&self) -> bool {
-        self.executor_overrides.is_some()
+        self.executor_overrides.into_option().is_some()
     }
 
     /// Access a specific executor override.
@@ -187,28 +191,29 @@ impl<'v> ExternalRunnerTestInfo<'v> {
         &self,
         key: &str,
     ) -> buck2_error::Result<Option<&'v StarlarkCommandExecutorConfig>> {
-        lookup_executor_override(self.executor_overrides, key)
+        lookup_executor_override(self.executor_overrides.into_option(), key)
     }
 
     pub fn local_resources(
         &self,
     ) -> buck2_error::Result<BuckMutInsertionMap<&'v str, Option<&'v ConfiguredProvidersLabel>>>
     {
-        collect_local_resources(self.local_resources)
+        collect_local_resources(self.local_resources.into_option())
     }
 
     pub fn required_local_resources(
         &self,
     ) -> impl Iterator<Item = buck2_error::Result<&'v StarlarkRequiredTestLocalResource>> + 'v {
-        required_local_resource_items(self.required_local_resources)
+        required_local_resource_items(self.required_local_resources.into_option())
     }
 
     pub fn worker(&self) -> Option<&'v WorkerInfo<'v>> {
-        self.worker.map(|v| v.as_ref())
+        self.worker.into_option().map(|v| v.as_ref())
     }
 
     pub fn supports_test_execution_caching(&self) -> bool {
         self.supports_test_execution_caching
+            .into_option()
             .is_some_and(|v| v.get())
     }
 
@@ -248,6 +253,9 @@ impl<'v> TestCommandMember<'v> {
 
 // The field types `ExternalRunnerTestInfo` and `InternalRunnerTestInfo` share, and the readers
 // over them. (The provider macro reads field types syntactically, so the structs spell them out.)
+
+/// The handle of `None | T`, where `H` is the handle of `T`: what an optional field holds.
+pub(super) type OrNone<'v, H> = ValueOf<'v, Either<NoneType, TypeOf<'v, H>>>;
 
 pub(super) type TestCommand<'v> = ValueOf<'v, StarlarkListOrTuple<'v, StarlarkCmdArgsLike>>;
 pub(super) type TestEnv<'v> = ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>;
@@ -360,7 +368,7 @@ pub(super) fn collect_local_resources<'v>(
             let (key, label) = entry?;
             Ok((
                 key.as_str(),
-                label.get().right().map(|label| label.as_ref().label()),
+                label.into_option().map(|label| label.as_ref().label()),
             ))
         })
         .collect()
@@ -420,48 +428,62 @@ pub(super) fn visit_env_artifacts<'v>(
 fn validate_external_runner_test_info<'v>(
     info: &ExternalRunnerTestInfo<'v>,
 ) -> buck2_error::Result<()> {
-    check_required_local_resources(info.local_resources, info.required_local_resources)
+    check_required_local_resources(
+        info.local_resources.into_option(),
+        info.required_local_resources.into_option(),
+    )
 }
 
 #[starlark_module]
 fn external_runner_test_info_creator(globals: &mut GlobalsBuilder) {
     fn ExternalRunnerTestInfo<'v>(
         #[starlark(require = named)] r#type: StringValue<'v>,
-        #[starlark(require = named, default = NoneType)] command: NoneOr<TestCommand<'v>>,
-        #[starlark(require = named, default = NoneType)] env: NoneOr<TestEnv<'v>>,
-        #[starlark(require = named, default = NoneType)] labels: NoneOr<StrSeq<'v>>,
-        #[starlark(require = named, default = NoneType)] contacts: NoneOr<StrSeq<'v>>,
-        #[starlark(require = named, default = NoneType)] use_project_relative_paths: NoneOr<
-            ValueOf<'v, bool>,
+        #[starlark(require = named, default = NoneType)] command: OrNone<'v, TestCommand<'v>>,
+        #[starlark(require = named, default = NoneType)] env: OrNone<'v, TestEnv<'v>>,
+        #[starlark(require = named, default = NoneType)] labels: OrNone<'v, StrSeq<'v>>,
+        #[starlark(require = named, default = NoneType)] contacts: OrNone<'v, StrSeq<'v>>,
+        #[starlark(require = named, default = NoneType)] use_project_relative_paths: ValueOf<
+            'v,
+            Either<NoneType, bool>,
         >,
-        #[starlark(require = named, default = NoneType)] run_from_project_root: NoneOr<
-            ValueOf<'v, bool>,
+        #[starlark(require = named, default = NoneType)] run_from_project_root: ValueOf<
+            'v,
+            Either<NoneType, bool>,
         >,
-        #[starlark(require = named, default = NoneType)] default_executor: NoneOr<
-            ValueOf<'v, StarlarkCommandExecutorConfig>,
+        #[starlark(require = named, default = NoneType)] default_executor: ValueOf<
+            'v,
+            Either<NoneType, StarlarkCommandExecutorConfig>,
         >,
-        #[starlark(require = named, default = NoneType)] exec_group: NoneOr<
-            ValueOf<'v, StarlarkExecutionGroupView<'v>>,
+        #[starlark(require = named, default = NoneType)] exec_group: ValueOf<
+            'v,
+            Either<NoneType, StarlarkExecutionGroupView<'v>>,
         >,
-        #[starlark(require = named, default = NoneType)] executor_overrides: NoneOr<
+        #[starlark(require = named, default = NoneType)] executor_overrides: OrNone<
+            'v,
             ExecutorOverrides<'v>,
         >,
-        #[starlark(require = named, default = NoneType)] local_resources: NoneOr<
+        #[starlark(require = named, default = NoneType)] local_resources: OrNone<
+            'v,
             LocalResources<'v>,
         >,
-        #[starlark(require = named, default = NoneType)] required_local_resources: NoneOr<
+        #[starlark(require = named, default = NoneType)] required_local_resources: OrNone<
+            'v,
             RequiredLocalResources<'v>,
         >,
-        #[starlark(require = named, default = NoneType)] worker: NoneOr<
-            ValueOf<'v, WorkerInfo<'v>>,
+        #[starlark(require = named, default = NoneType)] worker: ValueOf<
+            'v,
+            Either<NoneType, WorkerInfo<'v>>,
         >,
-        #[starlark(require = named, default = NoneType)] supports_test_execution_caching: NoneOr<
-            ValueOf<'v, bool>,
+        #[starlark(require = named, default = NoneType)] supports_test_execution_caching: ValueOf<
+            'v,
+            Either<NoneType, bool>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, ExternalRunnerTestInfo<'v>>> {
-        let exec_group = exec_group.into_option();
-        let group = exec_group.map(|g| g.get().expect_bound()).transpose()?;
+        let group = exec_group
+            .into_option()
+            .map(|g| g.get().expect_bound())
+            .transpose()?;
         let default_executor = default_executor_with_execution_group(
             group.as_ref(),
             default_executor.into_option(),
@@ -469,19 +491,19 @@ fn external_runner_test_info_creator(globals: &mut GlobalsBuilder) {
         )?;
         let res = ExternalRunnerTestInfo {
             test_type: r#type,
-            command: command.into_option(),
-            env: env.into_option(),
-            labels: labels.into_option(),
-            contacts: contacts.into_option(),
-            use_project_relative_paths: use_project_relative_paths.into_option(),
-            run_from_project_root: run_from_project_root.into_option(),
-            default_executor,
+            command,
+            env,
+            labels,
+            contacts,
+            use_project_relative_paths,
+            run_from_project_root,
+            default_executor: ValueOf::from_option(default_executor),
             exec_group,
-            executor_overrides: executor_overrides.into_option(),
-            local_resources: local_resources.into_option(),
-            required_local_resources: required_local_resources.into_option(),
-            worker: worker.into_option(),
-            supports_test_execution_caching: supports_test_execution_caching.into_option(),
+            executor_overrides,
+            local_resources,
+            required_local_resources,
+            worker,
+            supports_test_execution_caching,
         };
         validate_external_runner_test_info(&res)?;
         Ok(eval.heap().alloc(res))

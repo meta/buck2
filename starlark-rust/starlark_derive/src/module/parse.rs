@@ -17,7 +17,6 @@
 
 mod fun;
 
-use dupe::Dupe;
 use syn::Attribute;
 use syn::Expr;
 use syn::ExprLit;
@@ -43,12 +42,6 @@ use crate::module::typ::StarStmt;
 use crate::module::typ::StarTable;
 use crate::module::util::is_type_name;
 
-#[derive(Debug, Copy, Clone, Dupe, PartialEq, Eq)]
-pub(crate) enum ModuleKind {
-    Globals,
-    Methods,
-}
-
 pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
     let module_docstring = parse_module_docstring(&input)?;
 
@@ -61,25 +54,23 @@ pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
     let arg = input.sig.inputs.last_mut().unwrap();
     let arg_span = arg.span();
 
-    let (pat, module_kind) = match arg {
-        FnArg::Typed(PatType { ty, pat, .. }) if is_mut_globals_builder(ty) => {
-            (pat, ModuleKind::Globals)
-        }
-        FnArg::Typed(PatType { ty, pat, .. }) if is_mut_methods_builder(ty) => {
-            (pat, ModuleKind::Methods)
-        }
+    let pat = match arg {
+        FnArg::Typed(PatType { ty, pat, .. }) if is_mut_globals_builder(ty) => pat,
         _ => {
             return Err(syn::Error::new(
                 arg_span,
-                "Expected a mutable globals or methods builder",
+                "Expected a `&mut GlobalsBuilder`",
             ));
         }
     };
-    // FIXME(JakobDegen): Pick one form and enforce it
     let builder = match &**pat {
-        syn::Pat::Ident(ident) => Some(ident.ident.clone()),
-        syn::Pat::Wild(_) => None,
-        _ => return Err(syn::Error::new(pat.span(), "Expected ident")),
+        syn::Pat::Ident(ident) => ident.ident.clone(),
+        _ => {
+            return Err(syn::Error::new(
+                pat.span(),
+                "The builder is named: `builder: &mut GlobalsBuilder`",
+            ));
+        }
     };
     // Replace the argument with a known one - the user can't depend on it anyway
     **pat = syn::Pat::Ident(syn::PatIdent {
@@ -99,12 +90,11 @@ pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
     )
     .stmts
     .into_iter()
-    .map(|stmt| parse_stmt(stmt, module_kind, builder.as_ref()))
+    .map(|stmt| parse_stmt(stmt, &builder))
     .collect::<syn::Result<_>>()?;
 
     Ok(StarModule {
         generics: StarGenerics::new(input.sig.generics.clone()),
-        module_kind,
         input,
         docstring: module_docstring,
         stmts,
@@ -230,21 +220,16 @@ pub(crate) fn parse_docstring(attrs: &[Attribute]) -> syn::Result<Option<String>
     }
 }
 
-fn parse_stmt(
-    stmt: Stmt,
-    module_kind: ModuleKind,
-    builder: Option<&syn::Ident>,
-) -> syn::Result<StarStmt> {
+fn parse_stmt(stmt: Stmt, builder: &syn::Ident) -> syn::Result<StarStmt> {
     match stmt {
-        Stmt::Item(Item::Fn(x)) => parse_fun(x, module_kind),
+        Stmt::Item(Item::Fn(x)) => parse_fun(x),
         Stmt::Item(Item::Const(x)) => Ok(StarStmt::Const(parse_const(x)?)),
         // A call on the builder of globals, by the name the function gives it.
         Stmt::Expr(Expr::MethodCall(mut call), Some(_))
-            if module_kind == ModuleKind::Globals
-                && matches!(
-                    (&*call.receiver, builder),
-                    (Expr::Path(receiver), Some(builder)) if receiver.path.is_ident(builder)
-                ) =>
+            if matches!(
+                &*call.receiver,
+                Expr::Path(receiver) if receiver.path.is_ident(builder)
+            ) =>
         {
             call.receiver = syn::parse_quote! { globals_builder };
             Ok(StarStmt::BuilderCall(call))
@@ -308,9 +293,4 @@ pub(crate) fn is_ref_something(x: &Type, smth: &str) -> bool {
 // Is the type `&mut GlobalsBuilder`
 fn is_mut_globals_builder(x: &Type) -> bool {
     is_mut_something(x, "GlobalsBuilder")
-}
-
-// Is the type `&mut MethodsBuilder`
-fn is_mut_methods_builder(x: &Type) -> bool {
-    is_mut_something(x, "MethodsBuilder")
 }

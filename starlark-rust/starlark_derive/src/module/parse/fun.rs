@@ -32,7 +32,6 @@ use syn::parse::ParseStream;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
-use crate::module::parse::ModuleKind;
 use crate::module::parse::is_attribute_docstring;
 use crate::module::parse::is_mut_something;
 use crate::module::parse::is_ref_something;
@@ -311,30 +310,16 @@ fn is_anyhow_or_starlark_result(t: &Type) -> bool {
 /// A function of a `MemberTable<T>`: a method or an attribute, marked as the one or the other,
 /// whose receiver is of the type `table_type`.
 pub(crate) fn parse_member(func: ItemFn, table_type: &Type) -> syn::Result<StarStmt> {
-    let marked = Marked::Yes(table_type.clone());
-    parse_fun_marked(func, ModuleKind::Methods, marked)
+    parse_fun_of(func, Some(table_type))
 }
 
-// Add a function to the `GlobalsModule` named `globals_builder`.
-pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<StarStmt> {
-    parse_fun_marked(func, module_kind, Marked::No)
+/// A function of a `#[starlark_module]` of globals.
+pub(crate) fn parse_fun(func: ItemFn) -> syn::Result<StarStmt> {
+    parse_fun_of(func, None)
 }
 
-/// Whether a function says with a marker what it is.
-#[allow(clippy::large_enum_variant)]
-enum Marked {
-    /// In a `#[starlark_module]`: a function of a module of methods is a method unless it
-    /// says `attribute`.
-    No,
-    /// In a table of members for this type: `method` or `attribute`.
-    Yes(Type),
-}
-
-fn parse_fun_marked(
-    func: ItemFn,
-    module_kind: ModuleKind,
-    marked: Marked,
-) -> syn::Result<StarStmt> {
+/// `table_type` is the type of the table for a member of one, and `None` for a global.
+fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt> {
     parse_visibility(&func.vis)?;
 
     let sig_span = func.sig.span();
@@ -350,27 +335,25 @@ fn parse_fun_marked(
         attrs,
     } = parse_fn_attrs(func.span(), func.attrs)?;
 
-    let table_type = match marked {
-        Marked::No => {
+    match table_type {
+        None => {
             if is_method {
                 return Err(syn::Error::new(
                     sig_span,
                     "`#[starlark(method)]` marks a method of a `#[starlark_methods]` table or of \
-                     a `#[starlark_value]` block; in a `#[starlark_module]` it is not written",
+                     a `#[starlark_value]` block; a `#[starlark_module]` holds globals",
                 ));
             }
-            None
         }
-        Marked::Yes(table_type) => {
+        Some(_) => {
             if is_method == is_attribute {
                 return Err(syn::Error::new(
                     sig_span,
                     "a member is marked `#[starlark(method)]` or `#[starlark(attribute)]`",
                 ));
             }
-            Some(table_type)
         }
-    };
+    }
 
     let has_v = parse_fn_generics(&func.sig.generics)?;
 
@@ -385,7 +368,7 @@ fn parse_fun_marked(
     let mut args: Option<RegularParams> = None;
     for (i, arg) in func.sig.inputs.into_iter().enumerate() {
         let span = arg.span();
-        let parsed_arg = parse_arg(arg, has_v, seen_star, module_kind, i)?;
+        let parsed_arg = parse_arg(arg, has_v, seen_star, table_type, i)?;
         match parsed_arg {
             StarArgOrSpecial::Heap(special) => {
                 if heap.is_some() {
@@ -428,19 +411,8 @@ fn parse_fun_marked(
                     return Err(syn::Error::new(span, "Duplicate `&Arguments` parameter"));
                 }
             },
-            StarArgOrSpecial::This(this_param) => {
-                let expecting_this = module_kind == ModuleKind::Methods && i == 0;
-                if !expecting_this {
-                    return Err(syn::Error::new(
-                        span,
-                        "Receiver parameter can be only first",
-                    ));
-                }
-                if this.is_some() {
-                    return Err(syn::Error::new(span, "Repeated `this` parameter"));
-                }
-                this = Some(this_param);
-            }
+            // Only the first parameter is parsed as a receiver.
+            StarArgOrSpecial::This(this_param) => this = Some(this_param),
         }
     }
 
@@ -477,7 +449,6 @@ fn parse_fun_marked(
                 "Attribute function cannot types are not implemented",
             ));
         }
-        let this = ThisParam { table_type, ..this };
         Ok(StarStmt::Attr(StarAttr {
             name: func.sig.ident,
             this,
@@ -489,7 +460,7 @@ fn parse_fun_marked(
             docstring,
         }))
     } else {
-        let is_method = module_kind == ModuleKind::Methods;
+        let is_method = table_type.is_some();
         if is_method && this.is_none() {
             return Err(syn::Error::new(
                 sig_span,
@@ -510,7 +481,6 @@ fn parse_fun_marked(
             RegularParams::Unpack(args) => resolve_args(args)?,
         };
 
-        let this = this.map(|this| ThisParam { table_type, ..this });
         let fun = StarFun {
             name: func.sig.ident,
             as_type,
@@ -699,7 +669,11 @@ fn is_heap(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<Option<Spec
     }
 }
 
-fn parse_this_param(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<ThisParam> {
+fn parse_this_param(
+    param: &SimpleParam,
+    attrs: &FnParamAttrs,
+    table_type: &Type,
+) -> syn::Result<ThisParam> {
     let FnParamAttrs {
         default,
         this,
@@ -727,7 +701,7 @@ fn parse_this_param(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<Th
 
     Ok(ThisParam {
         param: param.clone(),
-        table_type: None,
+        table_type: table_type.clone(),
     })
 }
 
@@ -762,10 +736,12 @@ fn parse_arg(
     x: FnArg,
     has_v: bool,
     seen_star: bool,
-    module_kind: ModuleKind,
+    table_type: Option<&Type>,
     param_index: usize,
 ) -> syn::Result<StarArgOrSpecial> {
-    let this = module_kind == ModuleKind::Methods && param_index == 0;
+    // The first parameter of a member is its receiver.
+    let this_of = table_type.filter(|_| param_index == 0);
+    let this = this_of.is_some();
 
     let span = x.span();
 
@@ -798,10 +774,11 @@ fn parse_arg(
         },
     }
 
-    if this {
+    if let Some(table_type) = this_of {
         return Ok(StarArgOrSpecial::This(parse_this_param(
             &param,
             &param_attrs,
+            table_type,
         )?));
     } else {
         if param_attrs.this {

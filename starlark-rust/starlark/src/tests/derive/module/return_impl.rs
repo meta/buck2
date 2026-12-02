@@ -15,13 +15,16 @@
  * limitations under the License.
  */
 
+use starlark_derive::starlark_methods;
 use starlark_derive::starlark_module;
 
 use crate as starlark;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
+use crate::environment::MemberTable;
 use crate::values::AllocValue;
+use crate::values::StringValue;
 use crate::values::Value;
+use crate::values::string::StarlarkStr;
 
 #[starlark_module]
 fn _test_return_impl_alloc_value(globals: &mut GlobalsBuilder) {
@@ -30,10 +33,10 @@ fn _test_return_impl_alloc_value(globals: &mut GlobalsBuilder) {
     }
 }
 
-#[starlark_module]
-fn _test_return_impl_alloc_value_for_attr(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+static _TEST_RETURN_IMPL_ALLOC_VALUE_FOR_ATTR: MemberTable<StarlarkStr> = {
     #[starlark(attribute)]
-    fn attr<'v>(this: Value<'v>) -> starlark::Result<impl AllocValue<'v>> {
+    fn attr<'v>(this: StringValue<'v>) -> starlark::Result<impl AllocValue<'v>> {
         Ok(this)
     }
-}
+};

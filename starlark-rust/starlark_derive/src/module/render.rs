@@ -21,7 +21,6 @@ use proc_macro2::TokenStream;
 use quote::format_ident;
 use quote::quote;
 
-use crate::module::parse::ModuleKind;
 use crate::module::render::fun::render_fun;
 use crate::module::simple_param::SimpleParam;
 use crate::module::typ::SpecialParam;
@@ -42,13 +41,9 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
         mut input,
         docstring,
         stmts,
-        module_kind,
         generics,
     } = x;
     let module_name = input.sig.ident.to_string();
-    if module_kind == ModuleKind::Methods {
-        return render_methods(input, docstring, stmts, &generics, &module_name);
-    }
     let stmts: Vec<_> = stmts
         .into_iter()
         .map(|s| render_stmt(s, &generics, &module_name))
@@ -98,57 +93,6 @@ fn member_table_slots(members: usize) -> usize {
         .max(members * members / 8)
         .max(2)
         .next_power_of_two()
-}
-
-/// A module of methods is a `static` table of its members. The function the author wrote is
-/// kept, as what the block of a type names.
-fn render_methods(
-    mut input: syn::ItemFn,
-    docstring: Option<String>,
-    stmts: Vec<StarStmt>,
-    generics: &StarGenerics,
-    module_name: &str,
-) -> syn::Result<TokenStream> {
-    if !input.sig.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &input.sig.generics,
-            "a module of methods is a `static`, so it cannot be generic",
-        ));
-    }
-    let members: Vec<syn::Expr> = stmts
-        .into_iter()
-        .map(|s| render_stmt(s, generics, module_name))
-        .collect::<syn::Result<_>>()?;
-    let slots = member_table_slots(members.len());
-    let docstring: syn::Expr = match docstring {
-        Some(d) => render_some(syn::parse_quote! { #d }),
-        None => render_none(),
-    };
-
-    let vis = input.vis.clone();
-    let table_name = format_ident!("{}_MEMBERS", module_name.to_uppercase());
-    let slots_name = format_ident!("{}_SLOTS", module_name.to_uppercase());
-    // A static table is not built, so the function has nothing to do and cannot be called;
-    // it is kept as what `methods = path` names.
-    input.block = syn::parse_quote! { {} };
-    if let Some(syn::FnArg::Typed(arg)) = input.sig.inputs.first_mut() {
-        arg.pat = syn::parse_quote! { _ };
-    }
-    input.attrs.push(syn::parse_quote! { #[allow(dead_code)] });
-
-    Ok(quote! {
-        /// The number of slots of the module's table, for a table that is put together from
-        /// several modules.
-        #[doc(hidden)]
-        #[allow(dead_code)]
-        #vis const #slots_name: usize = #slots;
-
-        #vis static #table_name:
-            starlark::environment::Members<[starlark::environment::Member; #slots_name]> =
-            starlark::environment::Members::new(#docstring, [ #( #members ),* ]);
-
-        #input
-    })
 }
 
 /// A table of members is a `static`, as it is written. What the macro adds is the number of

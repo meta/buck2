@@ -30,7 +30,6 @@ use crate::docs::DocItem;
 use crate::docs::DocMember;
 use crate::docs::DocParam;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::runtime::params::display::PARAM_FMT_OPTIONAL;
@@ -177,12 +176,9 @@ def with_arguments(*args, **kwargs) -> int: pass
 #[display("obj")]
 struct Obj;
 
-#[starlark_value(type = "obj", methods = object)]
-impl<'v> StarlarkValue<'v> for Obj {}
-
 /// These are where the module docs go
-#[starlark_module]
-fn object(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "obj")]
+impl<'v> StarlarkValue<'v> for Obj {
     /// Docs for func1
     ///
     /// # Arguments
@@ -190,7 +186,8 @@ fn object(builder: &mut MethodsBuilder) {
     ///
     /// # Returns
     /// The string 'func1'
-    fn func1<'v>(this: Value<'v>, foo: &str) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func1(this: &Obj, foo: &str) -> anyhow::Result<String> {
         let _ignore = (this, foo);
         Ok("func1".to_owned())
     }

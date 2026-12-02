@@ -308,8 +308,9 @@ impl<'v> StarlarkValue<'v> for NativeMethod {
     }
 }
 
-/// Used by the `#[starlark(attribute)]` tag of [`#[starlark_module]`](macro@starlark_module)
-/// to define a function that pretends to be an attribute.
+/// Used by the `#[starlark(attribute)]` tag of a type's block or of a
+/// [`#[starlark_methods]`](macro@crate::starlark_methods) table to define a function that
+/// pretends to be an attribute.
 ///
 /// Like [`NativeMethod`] it can be a `static`.
 #[derive(

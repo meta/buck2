@@ -47,7 +47,7 @@ mod v_lifetime;
 mod visit_span;
 mod vtable;
 
-/// Write Starlark modules concisely in Rust syntax.
+/// Write the global functions of a Starlark environment concisely in Rust syntax.
 ///
 /// For example:
 ///
@@ -91,9 +91,6 @@ mod vtable;
 ///   is considered safe to execute speculatively: the function should have
 ///   no global side effects, should not panic, and should finish in reasonable time.
 ///   The evaluator may invoke such functions early to generate more efficient code.
-/// * `#[starlark(attribute)]` to turn the name into
-///   an attribute on the value. Such a function must take exactly one argument, namely a value
-///   of the type you have attached it to.
 ///
 /// Multiple attributes can be specified either separately `#[starlark(require = named)] #[starlark(default = "")]` or
 /// separated with a comman `#[starlark(require = named, default = "")]`.
@@ -106,30 +103,11 @@ mod vtable;
 /// * `heap: Heap<'v>` gives access to the Starlark heap, for allocating things.
 /// * `eval: &mut Evaluator<'v, '_, '_>` gives access to the Starlark evaluator, which can be used to look at interpreter state.
 ///
-/// A module can be used to define globals (with `GlobalsBuilder`) or methods on an object (with `MethodsBuilder`).
-/// In the case of methods, the first argument to each function will be the object itself, typically named `this`.
-///
-/// All these functions interoperate properly with `dir()`, `getattr()` and `hasattr()`.
-///
 /// If a desired function name is also a Rust keyword, use the `r#` prefix, e.g. `r#type`.
 ///
-/// As a more complex example:
-///
-/// ```ignore
-/// #[starlark_module]
-/// fn methods(builder: &mut MethodsBuilder) {
-///     fn r#enum<'v>(
-///         this: Value<'v>,
-///         #[starlark(require = named, default = 3)] index: i32,
-///         heap: Heap<'v>,
-///     ) -> anyhow::Result<StringValue<'v>> {
-///         Ok(heap.alloc(format!("{this} {index}")))
-///     }
-/// }
-/// ```
-///
-/// This defines a method such that when attached to an object `object.enum(index = 12)` will
-/// return the string of the object and the index.
+/// The methods and attributes of a type are functions of the same form. They are written in
+/// the type's `#[starlark_value]` block, or in a table of their own:
+/// [`#[starlark_methods]`](macro@starlark_methods).
 #[proc_macro_attribute]
 pub fn starlark_module(attr: TokenStream, input: TokenStream) -> TokenStream {
     module::starlark_module(attr, input)
@@ -164,7 +142,8 @@ pub fn starlark_module(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// the function's attributes and the doc comment are as for a function of
 /// [`#[starlark_module]`](macro@starlark_module).
 ///
-/// The members interoperate with `dir()`, `getattr()` and `hasattr()`.
+/// The members interoperate with `dir()`, `getattr()` and `hasattr()`. If a desired name is
+/// also a Rust keyword, use the `r#` prefix: a method `r#enum` is called as `object.enum()`.
 #[proc_macro_attribute]
 pub fn starlark_methods(attr: TokenStream, input: TokenStream) -> TokenStream {
     module::starlark_methods(attr, input)

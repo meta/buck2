@@ -23,7 +23,6 @@ use starlark_derive::Freeze;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::Trace;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
@@ -32,21 +31,10 @@ use crate::docs::DocMember;
 use crate::docs::DocString;
 use crate::docs::DocStringKind;
 use crate::docs::DocType;
-use crate::environment::MethodsBuilder;
 use crate::starlark_complex_value;
 use crate::starlark_simple_value;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-
-/// Main module docs
-#[starlark_module]
-fn object_docs_1(_: &mut MethodsBuilder) {
-    /// Returns the string "foo"
-    #[starlark(attribute)]
-    fn foo(this: &TestExample) -> starlark::Result<String> {
-        Ok("foo".to_owned())
-    }
-}
 
 #[derive(
     Debug,
@@ -60,8 +48,15 @@ struct TestExample {}
 
 starlark_simple_value!(TestExample);
 
-#[starlark_value(type = "TestExample", methods = object_docs_1)]
-impl<'v> StarlarkValue<'v> for TestExample {}
+/// Main module docs
+#[starlark_value(type = "TestExample")]
+impl<'v> StarlarkValue<'v> for TestExample {
+    /// Returns the string "foo"
+    #[starlark(attribute)]
+    fn foo(this: &Self) -> starlark::Result<String> {
+        Ok("foo".to_owned())
+    }
+}
 
 #[derive(
     Clone,
@@ -87,8 +82,18 @@ impl<'v> Serialize for ComplexTestExample<'v> {
 
 starlark_complex_value!(ComplexTestExample);
 
-#[starlark_value(type = "ComplexTestExample", alloc = by_hand, methods = object_docs_1)]
-impl<'v> StarlarkValue<'v> for ComplexTestExample<'v> where Self: ProvidesStaticType<'v> {}
+/// Main module docs
+#[starlark_value(type = "ComplexTestExample", alloc = by_hand)]
+impl<'v> StarlarkValue<'v> for ComplexTestExample<'v>
+where
+    Self: ProvidesStaticType<'v>,
+{
+    /// Returns the string "foo"
+    #[starlark(attribute)]
+    fn foo(this: &Self) -> starlark::Result<String> {
+        Ok("foo".to_owned())
+    }
+}
 
 #[test]
 fn test_derive_docs() {

@@ -63,12 +63,6 @@ pub fn parse_positional_kwargs_alloc<'v, 'a, const R: usize, const O: usize>(
     Ok((required, optional, kwargs))
 }
 
-/// Converts the receiver of a method to the type the method declares for it.
-#[inline(always)]
-pub fn check_this<'v, T: UnpackValue<'v>>(this: Value<'v>) -> crate::Result<T> {
-    T::unpack_named_param(this, "this")
-}
-
 /// The receiver of a member of a [`MemberTable<T>`](crate::environment::MemberTable), as the
 /// Rust type `X` the member declares it with, which has to be a conversion from `T`.
 ///
@@ -82,7 +76,7 @@ where
     T: StarlarkTypeExpr<'v>,
     X: UnpackValue<'v, Type = T>,
 {
-    check_this(this)
+    X::unpack_named_param(this, "this")
 }
 
 /// Not generic and out of line: `check_required` is inlined into every native function, once

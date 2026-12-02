@@ -37,7 +37,6 @@ use crate::docs::multipage::DocModuleInfo;
 use crate::docs::multipage::render_markdown_multipage;
 use crate::environment::Globals;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
 use crate::values::Absent;
 use crate::values::EmptyList;
 use crate::values::Heap;
@@ -242,20 +241,17 @@ struct Obj;
 
 starlark_simple_value!(Obj);
 
-#[starlark_value(type = "obj", methods = object)]
-impl<'v> StarlarkValue<'v> for Obj {}
-
 /// These are where the module docs go
-#[starlark_module]
-fn object(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "obj")]
+impl<'v> StarlarkValue<'v> for Obj {
     /// Docs for attr1
     #[starlark(attribute)]
-    fn attr1<'v>(this: Value<'v>) -> starlark::Result<String> {
+    fn attr1(this: &Obj) -> starlark::Result<String> {
         Ok("attr1".to_owned())
     }
 
     #[starlark(attribute)]
-    fn attr2<'v>(this: Value<'v>) -> starlark::Result<String> {
+    fn attr2(this: &Obj) -> starlark::Result<String> {
         Ok("attr2".to_owned())
     }
 
@@ -266,18 +262,21 @@ fn object(builder: &mut MethodsBuilder) {
     ///
     /// # Returns
     /// The string 'func1'
-    fn func1<'v>(this: Value<'v>, foo: &str) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func1(this: &Obj, foo: &str) -> anyhow::Result<String> {
         let _ignore = (this, foo);
         Ok("func1".to_owned())
     }
 
-    fn func2<'v>(this: Value<'v>) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func2(this: &Obj) -> anyhow::Result<String> {
         let _ = this;
         Ok("func2".to_owned())
     }
 
     /// Needs to be escaped when rendered in markdown.
-    fn __exported__<'v>(this: Value<'v>) -> anyhow::Result<NoneType> {
+    #[starlark(method)]
+    fn __exported__(this: &Obj) -> anyhow::Result<NoneType> {
         let _ = this;
         Ok(NoneType)
     }

@@ -58,10 +58,9 @@ struct StarlarkValueAttrs {
     /// `StarlarkTypeExprStable` and `UnionPayload` impls. A container does: its Rust type is
     /// generic over the item type and is the `StarlarkType` at one instantiation only.
     type_expr_by_hand: bool,
-    /// `methods = path`: the `#[starlark_module]` function whose members are the type's
-    /// methods and attributes. `methods = [path, path]` for a type that has the members of two
-    /// modules.
-    methods: Vec<syn::Path>,
+    /// `methods = TABLE`: a table of members that the type has besides the ones written in
+    /// its block.
+    methods: Option<syn::Path>,
 }
 
 /// How the representation is allocated, which decides the `AllocRepresentation` and
@@ -141,7 +140,7 @@ impl syn::parse::Parse for StarlarkValueAttrs {
             vtable: VtableMode::Default,
             alloc: AllocMode::Default,
             type_expr_by_hand: false,
-            methods: Vec::new(),
+            methods: None,
         };
 
         loop {
@@ -165,23 +164,10 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                 attrs.set_vtable_mode(&name, VtableMode::Frozen)?;
             } else if name == "methods" {
                 input.parse::<syn::Token![=]>()?;
-                if !attrs.methods.is_empty() {
+                if attrs.methods.is_some() {
                     return Err(syn::Error::new_spanned(name, "`methods` is given twice"));
                 }
-                if input.peek(syn::token::Bracket) {
-                    let list;
-                    syn::bracketed!(list in input);
-                    let modules = list.parse_terminated(syn::Path::parse, syn::Token![,])?;
-                    if modules.len() != 2 {
-                        return Err(syn::Error::new_spanned(
-                            name,
-                            "`methods = [..]` names two modules; a single one is named without brackets",
-                        ));
-                    }
-                    attrs.methods = modules.into_iter().collect();
-                } else {
-                    attrs.methods = vec![input.parse::<syn::Path>()?];
-                }
+                attrs.methods = Some(input.parse::<syn::Path>()?);
             } else if name == "alloc" {
                 input.parse::<syn::Token![=]>()?;
                 let kind = input.parse::<syn::Ident>()?;
@@ -475,37 +461,10 @@ impl ImplStarlarkValue {
         })
     }
 
-    /// `module` is a `#[starlark_module]` function; that macro declares, next to it, statics
-    /// named after it. This is the path of one of them.
-    fn module_static(module: &syn::Path, suffix: &str) -> syn::Path {
-        let mut path = module.clone();
-        let last = path.segments.last_mut().expect("a path has a segment");
-        last.ident = quote::format_ident!(
-            "{}_{}",
-            last.ident.to_string().to_uppercase(),
-            suffix,
-            span = last.ident.span()
-        );
-        path
-    }
-
-    /// Whether `methods = path` names a table of members, which is a `static`, and not the
-    /// function of a `#[starlark_module]`: by how a `static` is named.
-    fn names_table(path: &syn::Path) -> bool {
-        let name = path
-            .segments
-            .last()
-            .expect("a path has a segment")
-            .ident
-            .to_string();
-        name.chars().any(|c| c.is_ascii_uppercase())
-            && !name.chars().any(|c| c.is_ascii_lowercase())
-    }
-
-    /// The table of the type's members as its `MEMBERS`: the table or the modules that
-    /// `methods = ..` names, and `own`, the table of the members written in the block. Also
-    /// the items that go before the block: the function that says a table is this type's,
-    /// and for a type whose members come from two places the table of both.
+    /// The table of the type's members as its `MEMBERS`: the table that `methods = ..` names,
+    /// and `own`, the table of the members written in the block. Also the items that go
+    /// before the block: the function that says a table is this type's, and for a type whose
+    /// members come from two places the table of both.
     fn methods(
         &self,
         own: Option<&syn::Ident>,
@@ -526,7 +485,6 @@ impl ImplStarlarkValue {
             );
             std::hash::Hasher::finish(&hasher)
         };
-        let both = || quote::format_ident!("__STARLARK_MEMBERS_{:016X}", hash);
         // A table of members as the table of this type, which it is only if the type the table
         // is declared for takes this one. That is asked in a function outside of the block: a
         // `where Self: ProvidesStaticType<'v>` on the block would make the static type opaque
@@ -543,12 +501,12 @@ impl ImplStarlarkValue {
             };
             (function, members_const(syn::parse_quote! { #for_type() }))
         };
-        match (self.attrs.methods.as_slice(), own) {
-            ([], None) => Ok((proc_macro2::TokenStream::new(), Vec::new())),
-            ([], Some(own)) => Ok(for_this_type(own, own.span())),
-            ([table], None) if Self::names_table(table) => Ok(for_this_type(table, table.span())),
-            ([table], Some(own)) if Self::names_table(table) => {
-                let both = both();
+        match (&self.attrs.methods, own) {
+            (None, None) => Ok((proc_macro2::TokenStream::new(), Vec::new())),
+            (None, Some(own)) => Ok(for_this_type(own, own.span())),
+            (Some(table), None) => Ok(for_this_type(table, table.span())),
+            (Some(table), Some(own)) => {
+                let both = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", hash);
                 let static_ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
                 let concat: syn::Expr = syn::parse_quote_spanned! { table.span() =>
                     starlark::environment::MemberTable::concat(&#table, &#own)
@@ -568,53 +526,6 @@ impl ImplStarlarkValue {
                         #function
                     },
                     members,
-                ))
-            }
-            (modules, Some(_)) => Err(syn::Error::new_spanned(
-                &modules[0],
-                "a block with methods written in it can name one table of members besides, and \
-                 no `#[starlark_module]`",
-            )),
-            ([module], None) => {
-                let members = Self::module_static(module, "MEMBERS");
-                Ok((
-                    proc_macro2::TokenStream::new(),
-                    members_const(syn::parse_quote! {
-                        starlark::environment::MemberTableRef::new(&#members)
-                    }),
-                ))
-            }
-            (modules, None) => {
-                let (first, second) = (&modules[0], &modules[1]);
-                if let Some(table) = modules.iter().find(|m| Self::names_table(m)) {
-                    return Err(syn::Error::new_spanned(
-                        table,
-                        "`methods = [..]` names two `#[starlark_module]` functions; a table of \
-                         members is named alone",
-                    ));
-                }
-                let members = both();
-                let (first_members, second_members) = (
-                    Self::module_static(first, "MEMBERS"),
-                    Self::module_static(second, "MEMBERS"),
-                );
-                let (first_slots, second_slots) = (
-                    Self::module_static(first, "SLOTS"),
-                    Self::module_static(second, "SLOTS"),
-                );
-                Ok((
-                    quote! {
-                        static #members: starlark::environment::Members<
-                            [starlark::environment::Member;
-                                starlark::environment::concat_slots(#first_slots, #second_slots)],
-                        > = starlark::environment::Members::concat(
-                            &#first_members,
-                            &#second_members,
-                        );
-                    },
-                    members_const(syn::parse_quote! {
-                        starlark::environment::MemberTableRef::new(&#members)
-                    }),
                 ))
             }
         }

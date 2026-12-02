@@ -24,13 +24,11 @@ use syn::Expr;
 use syn::Type;
 use syn::spanned::Spanned;
 
-use crate::module::parse::ModuleKind;
 use crate::module::simple_param::SimpleParam;
 use crate::module::util::is_type_name;
 
 #[derive(Debug)]
 pub(crate) struct StarModule {
-    pub(crate) module_kind: ModuleKind,
     /// The input `ItemFn`, with the body replaced by an empty block, and the one parameter having
     /// been renamed to `globals_builder`
     pub(crate) input: syn::ItemFn,
@@ -178,28 +176,23 @@ pub(crate) enum StarArgPassStyle {
     Kwargs,
 }
 
-/// Method `this` parameter, always first.
+/// The `this` parameter of a member of a `MemberTable<T>`, always first.
 #[derive(Debug, Clone)]
 pub(crate) struct ThisParam {
     pub(crate) param: SimpleParam,
-    /// For a member of a `MemberTable<T>`: `T`, with `'v` for its lifetimes. The receiver is
-    /// then declared with a conversion from that type.
-    pub(crate) table_type: Option<Type>,
+    /// `T`, with `'v` for its lifetimes. The receiver is declared with a conversion from it.
+    pub(crate) table_type: Type,
 }
 
 impl ThisParam {
     pub(crate) fn render_prepare(&self, target: &syn::Ident, value: &syn::Ident) -> syn::Stmt {
         let ty = &self.param.ty;
-        match &self.table_type {
-            // Spanned to the parameter's type, which is what a receiver that is not a
-            // conversion from the table's type is an error about.
-            Some(table_type) => syn::parse_quote_spanned! { ty.span() =>
-                let #target: #ty =
-                    starlark::__derive_refs::parse_args::this_of::<#table_type, #ty>(#value)?;
-            },
-            None => syn::parse_quote! {
-                let #target: #ty = starlark::__derive_refs::parse_args::check_this(#value)?;
-            },
+        let table_type = &self.table_type;
+        // Spanned to the parameter's type, which is what a receiver that is not a conversion
+        // from the table's type is an error about.
+        syn::parse_quote_spanned! { ty.span() =>
+            let #target: #ty =
+                starlark::__derive_refs::parse_args::this_of::<#table_type, #ty>(#value)?;
         }
     }
 }

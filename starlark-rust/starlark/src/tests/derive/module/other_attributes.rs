@@ -18,12 +18,14 @@
 //! In these tests, parameters are declared as unused,
 //! attributes should be preserved and no warnings should be emitted.
 
+use starlark_derive::starlark_methods;
 use starlark_derive::starlark_module;
 
 use crate as starlark;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
+use crate::environment::MemberTable;
 use crate::values::none::NoneType;
+use crate::values::string::StarlarkStr;
 
 #[starlark_module]
 fn test_other_attributes_in_globals(globals: &mut GlobalsBuilder) {
@@ -32,23 +34,24 @@ fn test_other_attributes_in_globals(globals: &mut GlobalsBuilder) {
     }
 }
 
-#[starlark_module]
-fn test_other_attributes_in_methods(methods: &mut MethodsBuilder) {
-    fn test_method(#[allow(unused_variables)] this: u32) -> anyhow::Result<NoneType> {
+#[starlark_methods]
+static TEST_OTHER_ATTRIBUTES_IN_METHODS: MemberTable<StarlarkStr> = {
+    #[starlark(method)]
+    fn test_method(#[allow(unused_variables)] this: &str) -> anyhow::Result<NoneType> {
         Ok(NoneType)
     }
-}
+};
 
-#[starlark_module]
-fn test_other_attributes_in_atributes(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+static TEST_OTHER_ATTRIBUTES_IN_ATRIBUTES: MemberTable<StarlarkStr> = {
     #[starlark(attribute)]
     fn test_attribute(
         // TODO(nga): this marker is no-op.
-        #[allow(unused_variables)] this: u32,
+        #[allow(unused_variables)] this: &str,
     ) -> starlark::Result<NoneType> {
         Ok(NoneType)
     }
-}
+};
 
 #[cfg(test)]
 mod tests {
@@ -56,7 +59,7 @@ mod tests {
 
     #[test]
     fn statics_are_populated() {
-        let _ = &TEST_OTHER_ATTRIBUTES_IN_METHODS_MEMBERS;
-        let _ = &TEST_OTHER_ATTRIBUTES_IN_ATRIBUTES_MEMBERS;
+        let _ = &TEST_OTHER_ATTRIBUTES_IN_METHODS;
+        let _ = &TEST_OTHER_ATTRIBUTES_IN_ATRIBUTES;
     }
 }

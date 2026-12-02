@@ -28,6 +28,8 @@ android_binary(
     keystore = ":debug",
     manifest_skeleton = "src/main/AndroidManifest.xml",
     package_type = "release",
+    # ProGuard's optimizer starts a thread per CPU, and has hung on hosts with hundreds of them.
+    proguard_jvm_args = ["-Dparallel.threads=1"],
     use_split_dex = True,
     deps = [
         ":res",

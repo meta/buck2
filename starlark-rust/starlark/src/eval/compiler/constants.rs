@@ -51,7 +51,7 @@ impl BuiltinFn {
 
 /// The builtins the optimizer recognizes and synthesizes calls to.
 ///
-/// Each is a registered static (see the test): the six functions are `#[starlark_module]`
+/// Each is a registered static (see the test): the five functions are `#[starlark_module]`
 /// natives, allocated once in the static heaps that `globals_static!` registers, and
 /// `typing.Callable` is a `static_starlark_value!`; none lives in the heap this type builds. They
 /// reach the IR through [`HeapEdge::immortal`] rather than through a heap the module references,
@@ -60,7 +60,6 @@ impl BuiltinFn {
 pub(crate) struct Constants {
     pub(crate) fn_len: BuiltinFn,
     pub(crate) fn_type: BuiltinFn,
-    pub(crate) fn_list: BuiltinFn,
     pub(crate) fn_dict: BuiltinFn,
     pub(crate) fn_tuple: BuiltinFn,
     pub(crate) fn_isinstance: BuiltinFn,
@@ -76,7 +75,6 @@ impl Constants {
             Constants {
                 fn_len: builtin("len"),
                 fn_type: builtin("type"),
-                fn_list: builtin("list"),
                 fn_dict: builtin("dict"),
                 fn_tuple: builtin("tuple"),
                 fn_isinstance: builtin("isinstance"),
@@ -115,7 +113,6 @@ mod tests {
         for (name, f) in [
             ("len", &c.fn_len),
             ("type", &c.fn_type),
-            ("list", &c.fn_list),
             ("dict", &c.fn_dict),
             ("tuple", &c.fn_tuple),
             ("isinstance", &c.fn_isinstance),

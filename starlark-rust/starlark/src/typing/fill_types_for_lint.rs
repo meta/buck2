@@ -608,31 +608,20 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                 let i = self.from_type_expr_impl(i)?;
                 match self.eval_path(a)? {
                     Some(a) => {
-                        // Built-in generic types (list, set) are special-cased because they
-                        // are functions, not types, so they lack eval_type(). Their
-                        // parameterization is handled directly via Ty constructors.
-                        if Constants::get().fn_list.is(a) {
-                            Ok(Ty::list(i))
-                        } else {
-                            let i_compiled = TypeCompiled::from_ty(&i, self.heap);
-                            match a.get_ref().at(i_compiled.to_inner(), self.heap) {
-                                Ok(t) => match Ty::denoted_by(t) {
-                                    Ok(ty) => Ok(ty),
-                                    Err(_) => {
-                                        self.approximations.push(Approximation::new(
-                                            "TypeCompiled::new failed",
-                                            x,
-                                        ));
-                                        Ok(Ty::any())
-                                    }
-                                },
-                                Err(e) => {
-                                    self.approximations.push(Approximation::new(
-                                        "Type parameterization failed",
-                                        e,
-                                    ));
+                        let i_compiled = TypeCompiled::from_ty(&i, self.heap);
+                        match a.get_ref().at(i_compiled.to_inner(), self.heap) {
+                            Ok(t) => match Ty::denoted_by(t) {
+                                Ok(ty) => Ok(ty),
+                                Err(_) => {
+                                    self.approximations
+                                        .push(Approximation::new("TypeCompiled::new failed", x));
                                     Ok(Ty::any())
                                 }
+                            },
+                            Err(e) => {
+                                self.approximations
+                                    .push(Approximation::new("Type parameterization failed", e));
+                                Ok(Ty::any())
                             }
                         }
                     }

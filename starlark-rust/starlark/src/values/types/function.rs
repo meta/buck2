@@ -23,6 +23,8 @@ use allocative::Allocative;
 use derivative::Derivative;
 use derive_more::Display;
 use dupe::Dupe;
+use pagable::PagableDeserialize;
+use pagable::PagableSerialize;
 use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
@@ -34,14 +36,18 @@ use crate::docs::DocMember;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
+use crate::pagable::StarlarkDeserialize;
+use crate::pagable::StarlarkDeserializeContext;
+use crate::pagable::StarlarkSerialize;
+use crate::pagable::StarlarkSerializeContext;
 use crate::private::Private;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::arc_ty::ArcTy;
+use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::tuple::TyTuple;
 use crate::values::Freeze;
-use crate::values::FrozenValueTyped;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Trace;
@@ -317,23 +323,55 @@ impl<'v> StarlarkValue<'v> for NativeMethod {
     Freeze,
     NoSerialize,
     ProvidesStaticType,
-    Allocative,
-    crate::StarlarkPagable
+    Allocative
 )]
 #[repr(C)]
-#[display("{}", method)]
+#[display("{}", method.name)]
 pub(crate) struct BoundMethod<'v> {
-    pub(crate) method: FrozenValueTyped<'v, NativeMethod>,
+    #[trace(static)]
+    #[freeze(identity)]
+    #[allocative(skip)]
+    pub(crate) method: &'static NativeMethod,
     pub(crate) this: Value<'v>,
 }
 
 starlark_complex_value!(pub(crate) BoundMethod);
 
 impl<'v> BoundMethod<'v> {
-    /// Create a new [`BoundMethod`]. Given the expression `object.function`,
-    /// the first argument would be `object`, and the second would be `getattr(object, "function")`.
-    pub(crate) fn new(this: Value<'v>, method: FrozenValueTyped<'v, NativeMethod>) -> Self {
+    /// Create a new [`BoundMethod`]. Given the expression `object.function`, the first argument
+    /// is `object` and the second is the method called `function` of the type of `object`.
+    pub(crate) fn new(this: Value<'v>, method: &'static NativeMethod) -> Self {
         BoundMethod { method, this }
+    }
+}
+
+// A bound method is paged as the type of the value it is bound to, the name of the method, and
+// the value. The method is read back from the table of the type: it is found by what it is
+// called and not by where it is.
+//
+// The type is written with the bound method and not asked of the value when the bound method is
+// read back, because the value may not be finished then: a list can hold a method bound to it.
+impl StarlarkSerialize for BoundMethod<'_> {
+    fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
+        TyStarlarkValue::of_value(self.this).pagable_serialize(ctx.pagable())?;
+        self.method.name.to_owned().starlark_serialize(ctx)?;
+        ctx.serialize_value(self.this)
+    }
+}
+
+impl<'v> StarlarkDeserialize<'v> for BoundMethod<'v> {
+    fn starlark_deserialize(
+        ctx: &mut dyn StarlarkDeserializeContext<'_, 'v>,
+    ) -> crate::Result<Self> {
+        let ty = TyStarlarkValue::pagable_deserialize(ctx.pagable())?;
+        let name = String::starlark_deserialize(ctx)?;
+        let method = ty.method(&name).ok_or_else(|| {
+            crate::Error::new_other(anyhow::anyhow!(
+                "A bound method `{name}` of `{ty}` was paged out, and `{ty}` has no method `{name}`"
+            ))
+        })?;
+        let this = ctx.deserialize_value()?;
+        Ok(BoundMethod { method, this })
     }
 }
 
@@ -348,6 +386,6 @@ impl<'v> StarlarkValue<'v> for BoundMethod<'v> {
     }
 
     fn documentation(this: &Self) -> DocItem {
-        this.method.to_value().documentation()
+        DocItem::Member(this.method.documentation())
     }
 }

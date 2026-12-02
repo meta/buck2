@@ -44,6 +44,8 @@ use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
 use crate::pagable::starlark_serialize::StarlarkSerializeContext;
 use crate::private::Private;
 use crate::typing::Ty;
+#[cfg(feature = "pagable")]
+use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 use crate::values::Heap;
@@ -172,6 +174,12 @@ pub struct AValueVTable {
     #[cfg(feature = "pagable")]
     #[allow(dead_code)]
     registration: Option<extern "C" fn()>,
+    /// The type of the value to the typechecker; `None` in the sentinel. A bound method is
+    /// paged as the type of the value it is bound to and the name of the method. Being named
+    /// here is also what keeps the type's typing vtable, which registers itself for paging,
+    /// in a binary that has a value of the type.
+    #[cfg(feature = "pagable")]
+    typing: Option<TyStarlarkValue>,
 }
 
 struct GetTypeId<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
@@ -194,6 +202,14 @@ struct GetDeserTypeId<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
 
 impl<'v, T: StarlarkValue<'v>> GetDeserTypeId<'v, T> {
     const DESER_TYPE_ID: DeserTypeId = DeserTypeId::of::<T>();
+}
+
+#[cfg(feature = "pagable")]
+struct GetTyping<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
+
+#[cfg(feature = "pagable")]
+impl<'v, T: StarlarkValue<'v>> GetTyping<'v, T> {
+    const TYPING: Option<TyStarlarkValue> = Some(TyStarlarkValue::new::<T>());
 }
 
 /// Marker type for uninitialized deserialized values.
@@ -249,6 +265,8 @@ impl AValueVTable {
             starlark_value: StarlarkValueVTable::UNINITIALIZED_SENTINEL,
             #[cfg(feature = "pagable")]
             registration: None,
+            #[cfg(feature = "pagable")]
+            typing: None,
         };
         &SENTINEL
     }
@@ -326,7 +344,16 @@ impl AValueVTable {
             starlark_value: StarlarkValueVTableGet::<'v, T::StarlarkValue>::VTABLE,
             #[cfg(feature = "pagable")]
             registration: crate::pagable::VtableRegistration::<'v, T>::ANCHOR,
+            #[cfg(feature = "pagable")]
+            typing: GetTyping::<T::StarlarkValue>::TYPING,
         }
+    }
+
+    /// The type of the value to the typechecker.
+    #[cfg(feature = "pagable")]
+    pub(crate) fn typing(&'static self) -> TyStarlarkValue {
+        self.typing
+            .expect("a frozen value that has not been deserialized yet has no type")
     }
 
     #[inline]

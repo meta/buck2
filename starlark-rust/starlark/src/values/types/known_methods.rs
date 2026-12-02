@@ -30,7 +30,6 @@ use crate::pagable::StarlarkSerializeContext;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-use crate::values::ValueTyped;
 use crate::values::dict::value::FrozenDict;
 use crate::values::function::NativeMethFn;
 use crate::values::function::NativeMethod;
@@ -46,7 +45,7 @@ pub(crate) struct KnownMethod {
     /// names the same table has this method under this name.
     type_members: usize,
     /// The method.
-    method: ValueTyped<'static, NativeMethod>,
+    method: &'static NativeMethod,
     /// Copied here from `method` to faster invocation (one fewer deref).
     imp: NativeMethFn,
 }
@@ -59,7 +58,7 @@ impl Dupe for KnownMethod {}
 // `get_known_method` on deserialize.
 impl StarlarkSerialize for KnownMethod {
     fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
-        self.method.as_ref().name.to_owned().starlark_serialize(ctx)
+        self.method.name.to_owned().starlark_serialize(ctx)
     }
 }
 
@@ -90,7 +89,7 @@ impl KnownMethod {
 
     #[inline]
     pub(crate) fn method(&self) -> &'static NativeMethod {
-        self.method.as_ref()
+        self.method
     }
 
     #[inline]
@@ -121,12 +120,11 @@ impl KnownMethods {
             for member in table.members() {
                 // Take methods, ignore attributes.
                 if let Some(method) = member.as_method() {
-                    let method = method.to_value_typed();
                     // First wins, e. g. `list.clear` is hit, and `dict.clear` is miss.
                     methods.entry(member.name()).or_insert(KnownMethod {
                         type_members: ptr::from_ref(table).addr(),
                         method,
-                        imp: method.as_ref().function,
+                        imp: method.function,
                     });
                     has_at_least_one_method = true;
                 }

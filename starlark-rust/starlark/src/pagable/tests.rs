@@ -32,6 +32,7 @@ use starlark_derive::NoSerialize;
 use starlark_derive::ProvidesStaticType;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::StarlarkPagableUnsupported;
+use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_syntax::codemap::CodeMap;
 use starlark_syntax::codemap::FileSpan;
@@ -50,6 +51,7 @@ use crate::pagable::starlark_serialization_state_retained_bytes;
 use crate::pagable::starlark_serialize_context::StarlarkSerState;
 use crate::singleton_heap_name;
 use crate::starlark_simple_value;
+use crate::typing::Ty;
 use crate::values::AllocFrozenValue;
 use crate::values::Deferred;
 use crate::values::FrozenHeap;
@@ -6595,6 +6597,81 @@ cycle.append(cycle.index)
             "cycle[0](cycle[0])"
         );
 
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
+/// A type that nothing names to the typechecker: its block says another type for it. A bound
+/// method of it is paged all the same, as its type and the name of the method, because the
+/// vtable of a value names the type.
+#[derive(
+    Debug,
+    Display,
+    Allocative,
+    ProvidesStaticType,
+    NoSerialize,
+    StarlarkPagable
+)]
+#[display("Untyped")]
+struct Untyped;
+
+#[starlark_value(type = "Untyped")]
+impl<'v> StarlarkValue<'v> for Untyped {
+    fn get_type_starlark_repr() -> Ty {
+        Ty::any()
+    }
+
+    #[starlark(method)]
+    fn seven(this: &Self) -> starlark::Result<i32> {
+        let Untyped = this;
+        Ok(7)
+    }
+}
+
+#[starlark_module]
+fn untyped_globals(globals: &mut GlobalsBuilder) {
+    fn untyped() -> starlark::Result<Untyped> {
+        Ok(Untyped)
+    }
+}
+
+pagable::static_str!(TEST_UNTYPED_BOUND_METHOD_HEAP_NAME = "test_untyped_bound_method");
+
+#[test]
+fn test_bound_method_of_type_without_typing_round_trip() -> crate::Result<()> {
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+    use crate::syntax::AstModule;
+    use crate::syntax::Dialect;
+
+    let ast = AstModule::parse(
+        "test_untyped_bound_method.star",
+        "seven = untyped().seven".to_owned(),
+        &Dialect::Extended,
+    )?;
+    let globals = GlobalsBuilder::standard()
+        .with(untyped_globals)
+        .build_named(GlobalFrozenHeapName {
+            name: TEST_UNTYPED_BOUND_METHOD_HEAP_NAME,
+        });
+    let frozen_module = Module::with_temp_heap(|module| {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).unwrap();
+        }
+        module.freeze_named(TestHeapName::heap_name("test_untyped_bound_method"))
+    })?;
+
+    let restored = page_out_in_module(&frozen_module)?;
+
+    Module::with_temp_heap(|call_module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&call_module);
+        let seven = restored.get("seven")?;
+        let seven =
+            call_module.frozen_heap(|fh, edge| edge.rebrand(seven.as_ref().add_to_frozen_heap(fh)));
+        assert_eq!(eval.eval_function(seven, &[], &[])?.unpack_i32(), Some(7));
         Ok(())
     })?;
 

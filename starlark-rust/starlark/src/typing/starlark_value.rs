@@ -39,8 +39,10 @@ use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
+use crate::values::Value;
 use crate::values::dict::value::FrozenDict;
 use crate::values::float::StarlarkFloat;
+use crate::values::function::NativeMethod;
 use crate::values::list::value::FrozenList;
 use crate::values::none::NoneType;
 use crate::values::predicate::AnyRepresentation;
@@ -316,6 +318,22 @@ impl TyStarlarkValue {
         }
     }
 
+    /// The type of `value`.
+    ///
+    /// Only for paging: a value's vtable says its type to the typechecker in a build that
+    /// can page.
+    pub(crate) fn of_value(value: Value<'_>) -> TyStarlarkValue {
+        #[cfg(feature = "pagable")]
+        {
+            value.vtable().typing()
+        }
+        #[cfg(not(feature = "pagable"))]
+        {
+            let _ = value;
+            unreachable!("pagable serialization requires the `pagable` feature")
+        }
+    }
+
     #[inline]
     pub(crate) fn starlark_type_id(self) -> StarlarkTypeId {
         self.vtable.starlark_type_id
@@ -428,6 +446,16 @@ impl TyStarlarkValue {
             .memberships
             .iter()
             .any(|membership| is_predicate(membership.predicate(), predicate))
+    }
+
+    /// The method of the type that is called `name`.
+    pub(crate) fn method(self, name: &str) -> Option<&'static NativeMethod> {
+        self.vtable
+            .vtable
+            .members?
+            .table()
+            .get_str(Hashed::new(name))?
+            .as_method()
     }
 
     pub(crate) fn attr_from_methods(self, name: &str) -> Result<Ty, TypingNoContextError> {

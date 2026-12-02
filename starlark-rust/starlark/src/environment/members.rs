@@ -41,9 +41,7 @@ use crate::eval::runtime::frame_span::FrameSpan;
 use crate::pagable::StaticValueRegistered;
 use crate::typing::Ty;
 use crate::values::AllocStaticSimple;
-use crate::values::FrozenValueTyped;
 use crate::values::Heap;
-use crate::values::HeapEdge;
 use crate::values::Value;
 use crate::values::function::BoundMethod;
 use crate::values::function::NativeMethFn;
@@ -82,12 +80,6 @@ impl MethodStatic {
     /// The method as a value, for the registry of static values.
     pub fn value(&'static self) -> Value<'static> {
         self.0.unpack().to_value()
-    }
-
-    /// The method as a value at the brand of the heap in use.
-    #[inline(always)]
-    fn at<'v>(&'static self) -> Value<'v> {
-        HeapEdge::immortal().rebrand(self.value())
     }
 }
 
@@ -209,11 +201,9 @@ impl Member {
 
     /// The method, for a member that is one.
     #[inline(always)]
-    pub(crate) fn as_method<'v>(&'static self) -> Option<FrozenValueTyped<'v, NativeMethod>> {
+    pub(crate) fn as_method(&'static self) -> Option<&'static NativeMethod> {
         match self.kind {
-            MemberKind::Method { value, .. } => {
-                Some(FrozenValueTyped::new(value.at()).expect("a static method"))
-            }
+            MemberKind::Method { value, .. } => Some(value.0.as_payload()),
             _ => None,
         }
     }
@@ -250,8 +240,7 @@ impl Member {
     ) -> crate::Result<Value<'v>> {
         match self.kind {
             MemberKind::Method { value, .. } => {
-                let method = FrozenValueTyped::new(value.at()).expect("a static method");
-                Ok(heap.alloc_complex(BoundMethod::new(this, method)))
+                Ok(heap.alloc_complex(BoundMethod::new(this, value.0.as_payload())))
             }
             MemberKind::Attribute(attribute) => (attribute.get)(this, heap),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),

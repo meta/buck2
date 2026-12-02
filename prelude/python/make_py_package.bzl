@@ -1082,6 +1082,7 @@ def _make_py_package_live(
             metadata_path = "action_metadata-{}.json".format(name),
             category = "par",
             identifier = "make_live_par_incremental{}".format(output_suffix),
+            prefer_local = getattr(ctx.attrs, "prefer_local_inplace_packaging", False),
             no_outputs_cleanup = True,
             # Incremental action: its output is a function of the prior on-disk
             # state, not solely of its inputs, so uploading it to the cache is

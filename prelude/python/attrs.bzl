@@ -269,6 +269,10 @@ def python_executable_attrs() -> dict[str, Attr]:
             "optimize_for_action_throughput": attrs.bool(default = False),
             "package_split_dwarf_dwp": attrs.bool(default = False),
             "par_style": attrs.option(attrs.string(), default = None),
+            "prefer_local_inplace_packaging": attrs.bool(
+                default = False,
+                doc = "Prefer local execution when assembling the incremental in-place link tree.",
+            ),
             "resources": attrs.named_set(
                 attrs.one_of(attrs.dep(), attrs.source(allow_directory = True)),
                 sorted = True,

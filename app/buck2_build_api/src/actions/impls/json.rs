@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::convert::Infallible;
 use std::io::Write;
 use std::io::sink;
 use std::sync::Arc;
@@ -21,8 +22,11 @@ use buck2_interpreter::types::cell_path::StarlarkCellPath;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
 use buck2_interpreter::types::target_label::StarlarkTargetLabel;
 use buck2_util::threads::check_stack_overflow;
+use either::Either;
 use serde::Serialize;
 use serde::Serializer;
+use starlark::typing::Ty;
+use starlark::values::StarlarkTypeExpr;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
@@ -35,6 +39,7 @@ use starlark::values::record::Record;
 use starlark::values::string::StarlarkStr;
 use starlark::values::structs::Struct;
 use starlark::values::tuple::StarlarkTuple;
+use starlark::values::type_expr::OpenArm;
 
 use crate::artifact_groups::ArtifactGroup;
 use crate::bxl::select::StarlarkSelectConcat;
@@ -50,10 +55,12 @@ use crate::interpreter::rule_defs::cmd_args::CommandLineBuilder;
 use crate::interpreter::rule_defs::cmd_args::FrozenStarlarkCmdArgs;
 use crate::interpreter::rule_defs::cmd_args::InputProperties;
 use crate::interpreter::rule_defs::cmd_args::StarlarkCmdArgs;
+use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
 use crate::interpreter::rule_defs::cmd_args::path_format;
 use crate::interpreter::rule_defs::cmd_args::path_format_absolute;
 use crate::interpreter::rule_defs::cmd_args::value::CommandLineArg;
 use crate::interpreter::rule_defs::provider::ProviderLike;
+use crate::interpreter::rule_defs::provider::StarlarkProvider;
 use crate::interpreter::rule_defs::transitive_set::TransitiveSetJsonProjection;
 
 /// A wrapper with a Serialize instance so we can pass down the necessary context.
@@ -144,11 +151,57 @@ pub enum JsonUnpack<'v> {
     ConfiguredProvidersLabel(ValueOf<'v, StarlarkConfiguredProvidersLabel>),
     CellPath(ValueOf<'v, StarlarkCellPath>),
     Artifact(JsonArtifact<'v>),
-    CommandLine(CommandLineArg<'v>),
-    Provider(&'v dyn ProviderLike<'v>),
     TaggedValue(ValueOf<'v, StarlarkTaggedValue<'v>>),
     BxlSelectConcat(ValueOf<'v, StarlarkSelectConcat>),
     BxlSelectDict(ValueOf<'v, StarlarkSelectDict>),
+    CommandLineOrProvider(JsonCommandLineOrProvider<'v>),
+}
+
+/// What `JsonUnpack` takes besides the types it names: anything that goes on a command line,
+/// or else any provider. The two are asked in that order, which decides for a `RunInfo`: it is
+/// both, and is written as a command line.
+pub enum JsonCommandLineOrProvider<'v> {
+    CommandLine(CommandLineArg<'v>),
+    Provider(&'v dyn ProviderLike<'v>),
+}
+
+/// `CmdArgsLike | Provider`, as the one arm of `JsonUnpack` that values of any type may be of.
+/// A union has one such arm, its last, so that it need not ask a value which of two it is
+/// for. Here the question has an answer that the JSON depends on, so it is asked in one
+/// place, by this type, and `JsonCommandLineOrProvider` says what the answer was.
+pub struct StarlarkCmdArgsLikeOrProvider;
+
+impl<'v> StarlarkTypeExpr<'v> for StarlarkCmdArgsLikeOrProvider {
+    type Get = <Either<StarlarkCmdArgsLike, StarlarkProvider> as StarlarkTypeExpr<'v>>::Get;
+
+    fn starlark_type_repr() -> Ty {
+        Either::<StarlarkCmdArgsLike, StarlarkProvider>::starlark_type_repr()
+    }
+
+    #[inline]
+    fn get(value: Value<'v>) -> Option<Self::Get> {
+        Either::<StarlarkCmdArgsLike, StarlarkProvider>::get(value)
+    }
+}
+
+impl<'v> OpenArm<'v> for StarlarkCmdArgsLikeOrProvider {}
+
+impl<'v> UnpackValue<'v> for JsonCommandLineOrProvider<'v> {
+    type Type = StarlarkCmdArgsLikeOrProvider;
+    type Error = Infallible;
+
+    #[inline]
+    fn unpack(
+        value: ValueOf<'v, StarlarkCmdArgsLikeOrProvider>,
+        get: Either<&'v dyn CommandLineArgLike<'v>, &'v dyn ProviderLike<'v>>,
+    ) -> Result<Self, Infallible> {
+        Ok(match get {
+            Either::Left(_) => {
+                JsonCommandLineOrProvider::CommandLine(ValueOf::new_unchecked(value.to_value()))
+            }
+            Either::Right(provider) => JsonCommandLineOrProvider::Provider(provider),
+        })
+    }
 }
 
 impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
@@ -238,7 +291,7 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
                     }
                 }
             }
-            JsonUnpack::CommandLine(x) => {
+            JsonUnpack::CommandLineOrProvider(JsonCommandLineOrProvider::CommandLine(x)) => {
                 let singleton = is_singleton_cmdargs(*x);
                 match self.fs {
                     None => {
@@ -273,7 +326,7 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
                     }
                 }
             }
-            JsonUnpack::Provider(x) => {
+            JsonUnpack::CommandLineOrProvider(JsonCommandLineOrProvider::Provider(x)) => {
                 serializer.collect_map(x.items().iter().map(|(k, v)| (k, self.with_value(*v))))
             }
             JsonUnpack::TaggedValue(x) => self.with_value(x.value()).serialize(serializer),
@@ -382,8 +435,10 @@ pub fn visit_json_artifacts<'v>(
             // type.
             <&dyn CommandLineArgLike>::unpack_value_err(v)?.visit_artifacts(visitor)?;
         }
-        JsonUnpack::CommandLine(x) => x.get().visit_artifacts(visitor)?,
-        JsonUnpack::Provider(x) => {
+        JsonUnpack::CommandLineOrProvider(JsonCommandLineOrProvider::CommandLine(x)) => {
+            x.get().visit_artifacts(visitor)?
+        }
+        JsonUnpack::CommandLineOrProvider(JsonCommandLineOrProvider::Provider(x)) => {
             for (_, v) in x.items() {
                 visit_json_artifacts(v, visitor)?;
             }

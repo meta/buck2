@@ -8,22 +8,6 @@
 
 A module that makes a record type and an enum type.
 
-## Color
-
-```python
-Color: enum[Color]
-```
-
----
-
-## IpAddress
-
-```python
-IpAddress: record[IpAddress]
-```
-
----
-
 ## connect
 
 ```python

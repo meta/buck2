@@ -317,7 +317,10 @@ fn golden_docs_record_and_enum() {
         None,
         false,
     );
-    assert_eq!(vec![""], pages.keys().sorted().collect::<Vec<_>>());
+    assert_eq!(
+        vec!["", "Color", "IpAddress"],
+        pages.keys().sorted().collect::<Vec<_>>()
+    );
     for (path, page) in pages {
         let path = if path.is_empty() { "module" } else { &path };
         golden_test_template(

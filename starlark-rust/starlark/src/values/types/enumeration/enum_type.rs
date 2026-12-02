@@ -24,6 +24,7 @@ use std::sync::Arc;
 use allocative::Allocative;
 use display_container::fmt_container;
 use dupe::Dupe;
+use itertools::Itertools;
 use mini_map::MiniFixedSortedMap;
 use once_cell::unsync::OnceCell;
 use starlark_derive::NoSerialize;
@@ -34,6 +35,15 @@ use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
+use crate::docs::DocFunction;
+use crate::docs::DocItem;
+use crate::docs::DocMember;
+use crate::docs::DocParam;
+use crate::docs::DocParams;
+use crate::docs::DocProperty;
+use crate::docs::DocReturn;
+use crate::docs::DocString;
+use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
@@ -418,6 +428,44 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<()> {
         this.as_dyn().export_as(variable_name)
+    }
+
+    /// The type's page: its elements, what a value has, and how one is looked up.
+    fn documentation(this: Self) -> DocItem {
+        let this = this.as_dyn();
+        let Some(ty_enum_data) = this.ty_enum_data() else {
+            // An enum type that was never given a name is not a type to document.
+            return DocItem::Member(DocMember::Property(DocProperty {
+                docs: None,
+                typ: Self::get_type_starlark_repr(),
+            }));
+        };
+        let elements = this.elements().keys().map(|element| element.to_repr());
+        DocItem::Type(DocType {
+            docs: Some(DocString {
+                summary: format!("One of {}.", elements.map(|e| format!("`{e}`")).join(", ")),
+                details: None,
+                examples: None,
+            }),
+            ty: ty_enum_data.ty_enum_value.dupe(),
+            constructor: Some(DocFunction {
+                docs: None,
+                params: DocParams {
+                    pos_only: vec![DocParam {
+                        name: "value".to_owned(),
+                        docs: None,
+                        typ: Ty::any(),
+                        default_value: None,
+                    }],
+                    ..DocParams::default()
+                },
+                ret: DocReturn {
+                    docs: None,
+                    typ: ty_enum_data.ty_enum_value.dupe(),
+                },
+            }),
+            ..DocType::from_starlark_value::<EnumValue<'static>>()
+        })
     }
 
     #[starlark(attribute)]

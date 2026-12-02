@@ -34,6 +34,14 @@ use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
+use crate::docs::DocFunction;
+use crate::docs::DocItem;
+use crate::docs::DocMember;
+use crate::docs::DocParam;
+use crate::docs::DocParams;
+use crate::docs::DocProperty;
+use crate::docs::DocReturn;
+use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
@@ -392,6 +400,51 @@ impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<()> {
         with_record_type!(&this, |r| r.export_as(variable_name))
+    }
+
+    /// The type's page: its fields, and how an instance is made.
+    fn documentation(this: Self) -> DocItem {
+        let Some(ty_record_data) = this.ty_record_data() else {
+            // A record type that was never given a name makes no instance.
+            return DocItem::Member(DocMember::Property(DocProperty {
+                docs: None,
+                typ: Self::get_type_starlark_repr(),
+            }));
+        };
+        let fields = this.fields();
+        DocItem::Type(DocType {
+            docs: None,
+            members: fields
+                .iter()
+                .map(|(name, field)| {
+                    let property = DocProperty {
+                        docs: None,
+                        typ: field.ty(),
+                    };
+                    (name.clone(), DocMember::Property(property))
+                })
+                .collect(),
+            ty: ty_record_data.ty_record.dupe(),
+            constructor: Some(DocFunction {
+                docs: None,
+                params: DocParams {
+                    named_only: fields
+                        .iter()
+                        .map(|(name, field)| DocParam {
+                            name: name.clone(),
+                            docs: None,
+                            typ: field.ty(),
+                            default_value: field.default.map(|default| default.to_repr()),
+                        })
+                        .collect(),
+                    ..DocParams::default()
+                },
+                ret: DocReturn {
+                    docs: None,
+                    typ: ty_record_data.ty_record.dupe(),
+                },
+            }),
+        })
     }
 
     #[starlark(attribute)]

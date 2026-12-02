@@ -29,7 +29,6 @@ use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::pagable::vtable_register::VtableRegistered;
 use crate::typing::starlark_value::TyStarlarkValueVTable;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
@@ -165,18 +164,14 @@ impl<'fv, T: crate::pagable::StarlarkDeserialize<'fv>> crate::pagable::StarlarkD
     }
 }
 
-/// Register vtables for `StarlarkAnyComplex<T>`.
+/// Register the typing vtable of `StarlarkAnyComplex<T>`.
 ///
-/// Three forms:
-/// - `register_starlark_any_complex!(T)` — registers the typing vtable for
-///   `StarlarkAnyComplex<T>`. Use for a `T` that is never stored on a frozen heap: a `T` that
-///   freezes into another type, or one that is only ever allocated with
-///   [`Heap::alloc_complex_no_freeze`](crate::values::Heap::alloc_complex_no_freeze).
-/// - `register_starlark_any_complex!(frozen T)` — registers the typing vtable **and**
-///   the frozen-heap vtable. Use for a `T` that is stored on frozen heaps: one that is its own
-///   frozen form, or one that another type freezes into.
-/// - `register_starlark_any_complex!(T, frozen FrozenT)` — both of the above in one call, for
-///   a `T` that freezes into a different `FrozenT`. Such a `T` is allocated with
+/// Three forms, which do the same for each type they name:
+/// - `register_starlark_any_complex!(T)`
+/// - `register_starlark_any_complex!(frozen T)`, as a `T` that is stored on frozen heaps has
+///   been written: one that is its own frozen form, or one that another type freezes into.
+/// - `register_starlark_any_complex!(T, frozen FrozenT)`, for a `T` that freezes into a
+///   different `FrozenT`. Such a `T` is allocated with
 ///   [`StarlarkAnyComplex::alloc_retyped_by_freeze`].
 ///
 /// ```ignore
@@ -191,9 +186,6 @@ macro_rules! register_starlark_any_complex {
     };
     (frozen $t:ty) => {
         $crate::register_starlark_any_complex!($t);
-        // SAFETY: register_simple_vtable_entry! below registers the vtable.
-        unsafe impl $crate::values::any_complex::FrozenAnyComplexVtableRegistered for $t {}
-        $crate::register_simple_vtable_entry!($crate::values::any_complex::StarlarkAnyComplex<$t>);
     };
     ($t:ty) => {
         const _: () = {
@@ -270,20 +262,6 @@ where
         allocator.alloc_simple(self)
     }
 }
-
-/// Marker trait for frozen types that can be wrapped in `StarlarkAnyComplex`
-/// and are registered for vtable lookup.
-///
-/// # Safety
-///
-/// Implementors must also register the vtable entry for `StarlarkAnyComplex<Self>`
-/// using [`register_simple_vtable_entry!`](macro@crate::register_simple_vtable_entry). Use the
-/// [`register_starlark_any_complex!`](macro@crate::register_starlark_any_complex)
-/// macro with the `frozen` form instead of implementing this trait manually —
-/// it handles both the trait implementation and vtable registration.
-pub unsafe trait FrozenAnyComplexVtableRegistered {}
-
-unsafe impl<T> VtableRegistered for StarlarkAnyComplex<T> where T: FrozenAnyComplexVtableRegistered {}
 
 #[cfg(test)]
 mod tests {

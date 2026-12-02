@@ -83,20 +83,21 @@ enum AllocMode {
     ByHand,
 }
 
-/// What is emitted next to the impl for allocation in a frozen heap and for the typing vtable;
-/// see `ImplStarlarkValue::vtable_registration`. At most one of the flags may be given.
+/// Whether the typing vtable is registered next to the impl, see
+/// `ImplStarlarkValue::vtable_registration`, and what the allocation impls are without an
+/// `alloc = ...`, see `ImplStarlarkValue::alloc_impls`. At most one of the flags may be given.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum VtableMode {
     /// Decided by the shape of `Self`'s generics.
     Default,
-    /// `skip_vtable`: emit nothing. For an unfrozen type whose frozen form is another type.
+    /// `skip_vtable`: do not register the typing-side vtable. For an unfrozen type whose
+    /// frozen form is another type.
     Skip,
-    /// `no_freeze`: register only the typing-side vtable (`TyStarlarkValueVTable`). The type
-    /// is never frozen, and is allocated so, and need not be `StarlarkPagable + Sync`.
+    /// `no_freeze`: the type is never frozen, and is allocated so, and need not be
+    /// `StarlarkPagable + Sync`.
     TyOnly,
-    /// `frozen_vtable`: a lifetime-parameterized `T<'v>` is its own frozen form, so besides
-    /// the typing-side vtable every `T<'v>` is `VtableRegistered`. Requires
-    /// `T<'static>: StarlarkPagable + Sync`.
+    /// `frozen_vtable`: a lifetime-parameterized `T<'v>` is its own frozen form, and is
+    /// allocated in a frozen heap. Requires `T<'static>: StarlarkPagable + Sync`.
     Frozen,
 }
 
@@ -872,24 +873,19 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// Emit the `VtableRegistered` impl, which says the type can be allocated in a frozen
-    /// heap, and the registration of the typing vtable. The shape of `Self`'s generics
-    /// determines which instantiations get them:
+    /// Emit the registration of the typing vtable. The shape of `Self`'s generics determines
+    /// which instantiations get it:
     ///
-    /// | Generics on `Self`                   | `VtableRegistered`         | Ty                                                     |
-    /// |--------------------------------------|----------------------------|--------------------------------------------------------|
-    /// | none, e.g. `Foo`                     | `Foo`                      | `Foo`                                                  |
-    /// | lifetimes only, e.g. `Foo<'v>`       | none                       | `Foo<'_>`                                              |
-    /// | lifetimes only + `frozen_vtable`     | every `Foo<'v>`            | `Foo<'_>`                                              |
-    /// | otherwise (const or type params)     | none: the caller writes both for each instantiation    |
+    /// | Generics on `Self`                   | Ty                                                    |
+    /// |--------------------------------------|-------------------------------------------------------|
+    /// | none, e.g. `Foo`                     | `Foo`                                                 |
+    /// | lifetimes only, e.g. `Foo<'v>`       | `Foo<'_>`                                             |
+    /// | otherwise (const or type params)     | none: the caller registers each instantiation by hand |
     ///
-    /// The lifetimes-only row is the shape both of a type that freezes to a different type
-    /// and of one that is its own frozen form; only the flag tells them apart.
-    /// For the first two rows, `skip_vtable` drops both and `no_freeze` the
-    /// `VtableRegistered` impl.
+    /// For the first two rows, `skip_vtable` drops it.
     ///
-    /// `is_special` (user-defined `fn is_special`) suppresses the `VtableRegistered` impl: a
-    /// special type is not allocated as a simple value.
+    /// The flags also say how the type is allocated, see `alloc_impls`, and this is where a
+    /// flag that does not fit the type is refused.
     fn vtable_registration(&self) -> syn::Result<Option<proc_macro2::TokenStream>> {
         let is_special = self.has_fn("is_special");
         let shape = self.generics_shape();
@@ -904,17 +900,12 @@ impl ImplStarlarkValue {
                 "`frozen_vtable` is redundant: a type without lifetime parameters is \
                  its own frozen form by default",
             ),
-            (GenericsShape::LifetimesOnly, VtableMode::Frozen) => {
-                if is_special {
-                    return frozen_vtable_err(
-                        "`frozen_vtable` cannot be combined with a custom `is_special`: a \
-                         special type is not allocated as a simple value",
-                    );
-                }
-                Ok(Some(self.emit_frozen_vtable_for_lifetimes_only()))
-            }
+            (GenericsShape::LifetimesOnly, VtableMode::Frozen) if is_special => frozen_vtable_err(
+                "`frozen_vtable` cannot be combined with a custom `is_special`: a \
+                 special type is not allocated as a simple value",
+            ),
             (_, VtableMode::Skip) => Ok(None),
-            (_, VtableMode::TyOnly) | (GenericsShape::LifetimesOnly, VtableMode::Default) => {
+            (_, VtableMode::Default | VtableMode::TyOnly | VtableMode::Frozen) => {
                 // Statics can't carry a real `'v`, so the Ty registration elides the
                 // lifetimes to `'_`.
                 let elided = self.self_ty_with_lifetime(syn::parse_quote! { '_ });
@@ -922,44 +913,6 @@ impl ImplStarlarkValue {
                     starlark::register_ty_starlark_value!(#elided);
                 }))
             }
-            (GenericsShape::None, VtableMode::Default) => {
-                let frozen_ty = (*self.input.self_ty).clone();
-                Ok(Some(self.emit_frozen_avalue_vtable_and_ty_vtable(
-                    is_special, &frozen_ty,
-                )))
-            }
-        }
-    }
-
-    /// Emit the `VtableRegistered` impl and the Ty vtable registration for the frozen form.
-    /// The impl is suppressed when the user supplies a custom `is_special`.
-    fn emit_frozen_avalue_vtable_and_ty_vtable(
-        &self,
-        is_special: bool,
-        frozen_ty: &syn::Type,
-    ) -> proc_macro2::TokenStream {
-        let avalue = if is_special {
-            proc_macro2::TokenStream::new()
-        } else {
-            quote! {
-                unsafe impl starlark::__derive_refs::VtableRegistered for #frozen_ty {}
-            }
-        };
-        quote! {
-            #avalue
-            starlark::register_ty_starlark_value!(#frozen_ty);
-        }
-    }
-
-    /// Emit the `VtableRegistered` impl and the Ty vtable registration for a lifetimes-only
-    /// `Self` that is its own frozen form.
-    fn emit_frozen_vtable_for_lifetimes_only(&self) -> proc_macro2::TokenStream {
-        let elided_ty = self.self_ty_with_lifetime(syn::parse_quote! { '_ });
-        let self_ty = &self.input.self_ty;
-        let (impl_generics, _, where_clause) = self.input.generics.split_for_impl();
-        quote! {
-            unsafe impl #impl_generics starlark::__derive_refs::VtableRegistered for #self_ty #where_clause {}
-            starlark::register_ty_starlark_value!(#elided_ty);
         }
     }
 

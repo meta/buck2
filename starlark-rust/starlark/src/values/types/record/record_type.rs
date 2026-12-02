@@ -153,11 +153,6 @@ pub type RecordType<'v> = RecordTypeGen<'v, RecordVariantUnfrozen>;
 /// Type of a record in a frozen heap.
 pub type FrozenRecordType<'v> = RecordTypeGen<'v, RecordVariantFrozen>;
 
-crate::register_simple_vtable_entry!(FrozenRecordType<'static>);
-// SAFETY: The vtable entry is registered above. The deser type id is
-// lifetime-erased, so the `'static` instantiation covers all heap lifetimes.
-unsafe impl<'v> crate::__derive_refs::VtableRegistered for FrozenRecordType<'v> {}
-
 impl<'v> RecordType<'v> {
     /// Creates a new `RecordType`.
     pub fn new(fields: SmallMap<String, Field<'v>>, id: TypeInstanceId) -> Self {

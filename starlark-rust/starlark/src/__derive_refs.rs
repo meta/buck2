@@ -51,8 +51,6 @@ pub use crate::pagable::StaticHeapEntry;
 pub use crate::pagable::StaticValueEntry;
 // Re-exports for error types.
 pub use crate::pagable::error::PagableError;
-// Re-exports for vtable registration macro.
-pub use crate::pagable::vtable_register::VtableRegistered;
 // Re-exports for TyStarlarkValue registration macro.
 pub use crate::typing::starlark_value::HasTyVTable;
 pub use crate::typing::starlark_value::TyStarlarkValueVTable;

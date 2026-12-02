@@ -29,9 +29,6 @@
 macro_rules! starlark_complex_value {
     ($v:vis $x:ident) => {
         const _: () = {
-            // SAFETY: The frozen vtable of a type registers itself.
-            unsafe impl<'v> $crate::__derive_refs::VtableRegistered for $x<'v> {}
-
             impl<'fv> $crate::values::AllocFrozenRepresentation<'fv> for $x<'fv> {
                 type Repr = Self;
 

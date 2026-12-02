@@ -48,7 +48,6 @@ use crate::pagable::starlark_deserialization_state_retained_bytes;
 use crate::pagable::starlark_deserialize_context::StarlarkDeserScope;
 use crate::pagable::starlark_serialization_state_retained_bytes;
 use crate::pagable::starlark_serialize_context::StarlarkSerState;
-use crate::pagable::vtable_register::VtableRegistered;
 use crate::singleton_heap_name;
 use crate::starlark_simple_value;
 use crate::typing::HasTyVTable;
@@ -581,9 +580,6 @@ impl<'v, T: GenericPayload> StarlarkValue<'v> for GenericData<T> where
     Self: HasTyVTable + crate::any::ProvidesStaticType<'v>
 {
 }
-
-// SAFETY: The frozen vtable of every instantiation registers itself.
-unsafe impl<T: GenericPayload> VtableRegistered for GenericData<T> {}
 
 crate::register_ty_starlark_value!(GenericData<u32>);
 

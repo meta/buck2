@@ -135,13 +135,6 @@ pub struct TypeCompiledImplAsStarlarkValue<T: 'static> {
     ty: Ty,
 }
 
-// SAFETY: A frozen vtable is registered by the load-time constructor of its kind, see
-// `ensure_vtable_registered`.
-unsafe impl<T: crate::values::typing::type_compiled::matcher::TypeMatcherRegistered>
-    crate::pagable::vtable_register::VtableRegistered for TypeCompiledImplAsStarlarkValue<T>
-{
-}
-
 // SAFETY: TypeCompiledImplAsStarlarkValue<T> is only statically allocated when T is
 // registered via static_type_compiled!, which ensures proper pagable registration.
 unsafe impl<T: TypeCompiledStaticRegistered> StaticValueRegistered

@@ -124,11 +124,6 @@ pub(crate) type MutableSet<'v> = SetGen<RefCell<SetData<'v>>>;
 /// mutation is possible, and nothing ever hands out a `&mut` to the frozen one.
 pub(crate) type FrozenSet = SetGen<SetData<'static>>;
 
-crate::register_simple_vtable_entry!(FrozenSet);
-// SAFETY: The vtable entry is registered above. The deser type id is
-// lifetime-erased, so the `'static` instantiation covers all heap lifetimes.
-unsafe impl<'v> crate::__derive_refs::VtableRegistered for SetGen<SetData<'v>> {}
-
 impl<'v> AllocValue<'v> for SetData<'v> {
     type Type = StarlarkSet<'v>;
 

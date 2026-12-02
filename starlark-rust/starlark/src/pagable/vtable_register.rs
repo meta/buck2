@@ -15,13 +15,11 @@
  * limitations under the License.
  */
 
-/// Marker trait of a type that can be allocated in a frozen heap, in the bound of
-/// `AValueSimpleBound`. `#[starlark_value]` implements it for a type that is not generic over
-/// a Rust type.
+/// A marker that nothing asks for: the frozen vtable of a type registers itself.
 ///
 /// # Safety
 ///
-/// None to uphold: the frozen vtable of a type registers itself.
+/// None to uphold.
 pub unsafe trait VtableRegistered {}
 
 /// Expands to nothing: the frozen vtable of a type registers itself.
@@ -30,21 +28,10 @@ macro_rules! register_simple_vtable_entry {
     ($type:ty) => {};
 }
 
-/// Implements [`VtableRegistered`] for a frozen value type and registers its typing vtable,
-/// for a type whose `#[starlark_value]` block does neither: one that is generic over a
-/// Rust type.
-///
-/// # Example
-///
-/// ```ignore
-/// register_avalue_simple_frozen!(FrozenDict);
-/// ```
+/// [`register_ty_starlark_value!`](crate::register_ty_starlark_value) under another name.
 #[macro_export]
 macro_rules! register_avalue_simple_frozen {
     ($type:ty) => {
-        // SAFETY: The frozen vtable of a type registers itself.
-        unsafe impl $crate::__derive_refs::VtableRegistered for $type {}
-
         $crate::register_ty_starlark_value!($type);
     };
 }

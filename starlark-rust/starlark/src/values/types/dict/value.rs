@@ -221,11 +221,6 @@ pub(crate) fn dict_entries_all_match<'v>(
     }
 }
 
-crate::register_simple_vtable_entry!(FrozenDict);
-// SAFETY: The vtable entry is registered above. The deser type id is
-// lifetime-erased, so the `'static` instantiation covers all heap lifetimes.
-unsafe impl<'v> crate::__derive_refs::VtableRegistered for DictGen<Dict<'v>> {}
-
 static_starlark_value!(
     pub(crate) VALUE_EMPTY_FROZEN_DICT: DictGen<Dict<'static>> = DictGen(Dict {
         content: SmallMap::new(),

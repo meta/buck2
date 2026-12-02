@@ -84,7 +84,6 @@ use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::pagable::vtable_register::VtableRegistered;
 use crate::typing::starlark_value::TyStarlarkValueVTable;
 use crate::values::AllocFrozenRepresentation;
 use crate::values::AllocRepresentation;
@@ -129,8 +128,7 @@ impl<'fv, T: StarlarkAnyRegistered> crate::pagable::StarlarkDeserialize<'fv> for
     }
 }
 
-/// Marker trait certifying that `T` has been registered for both the
-/// heap vtable (`StarlarkAny<T>` usable as a `Value`) and the typing
+/// Marker trait certifying that `T` has been registered for the typing
 /// vtable (`HasTyVTable` for `StarlarkAny<T>`).
 ///
 /// This indirection exists to work around the orphan rule: downstream
@@ -140,12 +138,8 @@ impl<'fv, T: StarlarkAnyRegistered> crate::pagable::StarlarkDeserialize<'fv> for
 ///
 /// # Safety
 ///
-/// Implementors must also register the heap vtable entry for
-/// `StarlarkAny<Self>` via
-/// [`register_simple_vtable_entry!`](macro@crate::register_simple_vtable_entry).
-/// Use the [`register_starlark_any!`](macro@crate::register_starlark_any) macro
-/// instead of implementing this trait manually — it handles both the trait
-/// impl and the vtable registration.
+/// None to uphold. Use the [`register_starlark_any!`](macro@crate::register_starlark_any)
+/// macro instead of implementing this trait manually.
 pub unsafe trait StarlarkAnyRegistered:
     Debug + Send + Sync + 'static + for<'fv> crate::pagable::StarlarkPagable<'fv>
 {
@@ -167,26 +161,20 @@ impl<'v, T: StarlarkAnyRegistered> StarlarkValue<'v> for StarlarkAny<T> {}
 
 /// Register a type for use with [`StarlarkAny`].
 ///
-/// Call once per concrete `T` that is wrapped in `StarlarkAny`. This macro:
-/// 1. Implements [`StarlarkAnyRegistered`] for `T`, providing the typing
-///    vtable entry for `StarlarkAny<T>`.
-/// 2. Registers the heap vtable entry for `StarlarkAny<T>` via
-///    [`register_simple_vtable_entry!`](macro@crate::register_simple_vtable_entry).
+/// Call once per concrete `T` that is wrapped in `StarlarkAny`. This macro implements
+/// [`StarlarkAnyRegistered`] for `T`, providing the typing vtable entry for `StarlarkAny<T>`.
 #[macro_export]
 macro_rules! register_starlark_any {
     ($t:ty) => {
         const _: () = {
             $crate::__declare_ty_vtable_static!($crate::values::any::StarlarkAny<$t>);
-            // SAFETY: the heap vtable entry is registered below via
-            // `register_simple_vtable_entry!`.
+            // SAFETY: Nothing to uphold.
             unsafe impl $crate::values::any::StarlarkAnyRegistered for $t {
                 const TY_VTABLE_STATIC: pagable::StaticValue<
                     $crate::__derive_refs::TyStarlarkValueVTable,
                 > = VTABLE_STATIC;
             }
         };
-
-        $crate::register_simple_vtable_entry!($crate::values::any::StarlarkAny<$t>);
     };
 }
 
@@ -254,12 +242,6 @@ pub trait StarlarkAnyBound: Debug + Send + Sync + 'static {}
 
 #[cfg(not(feature = "pagable"))]
 impl<T: Debug + Send + Sync + 'static> StarlarkAnyBound for T {}
-
-#[cfg(feature = "pagable")]
-unsafe impl<T: StarlarkAnyBound> VtableRegistered for StarlarkAny<T> {}
-
-#[cfg(not(feature = "pagable"))]
-unsafe impl<T: StarlarkAnyBound> VtableRegistered for StarlarkAny<T> {}
 
 /// Declare a static `StarlarkAny<T>` value with automatic pagable registration.
 ///

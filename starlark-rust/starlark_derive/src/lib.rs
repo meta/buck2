@@ -251,13 +251,12 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 /// `#[starlark_value(type = "name", ...)]` accepts these flags after the required `type`:
 /// - `skip_vtable`: the type is not allocated in a frozen heap and its typing vtable is not
 ///   registered. For an unfrozen type whose frozen form is another type.
-/// - `no_freeze`: the type is never frozen. Register only the typing vtable, so it need not be
-///   `StarlarkPagable`, and allocate it with `alloc_complex_no_freeze`.
+/// - `no_freeze`: the type is never frozen. It need not be `StarlarkPagable`, and is
+///   allocated with `alloc_complex_no_freeze`.
 /// - `frozen_vtable`: `T<'v>` is its own frozen form, freezing to `T<'static>`, so it can be
-///   allocated in a frozen heap: `VtableRegistered` is implemented for every `T<'v>`.
-///   Requires `T<'static>: StarlarkPagable`. Without the flag a lifetime-parameterized `T`
-///   gets only the typing vtable, because that shape is also what the unfrozen half of a
-///   frozen/unfrozen pair looks like.
+///   allocated in a frozen heap. Requires `T<'static>: StarlarkPagable`. Without the flag a
+///   lifetime-parameterized `T` is taken for the unfrozen half of a frozen/unfrozen pair,
+///   which has the same shape.
 /// - `alloc = simple | complex | frozen | by_hand`: how the representation is allocated, which
 ///   writes its `AllocRepresentation` and `AllocFrozenRepresentation` impls. Without it the
 ///   shape decides as it does for the vtables: no lifetimes is `simple` (both heaps), lifetimes

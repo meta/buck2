@@ -195,11 +195,6 @@ impl<'v> StarlarkDeserialize<'v> for FrozenEnumType<'v> {
     }
 }
 
-crate::register_simple_vtable_entry!(FrozenEnumType<'static>);
-// SAFETY: The vtable entry is registered above. The deser type id is
-// lifetime-erased, so the `'static` instantiation covers all heap lifetimes.
-unsafe impl<'v> crate::__derive_refs::VtableRegistered for FrozenEnumType<'v> {}
-
 impl<'v> EnumType<'v> {
     pub(super) fn new(
         elements: Vec<StringValue<'v>>,

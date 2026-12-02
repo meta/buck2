@@ -18,6 +18,7 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::marker::PhantomData;
 use std::mem;
+use std::mem::ManuallyDrop;
 use std::ops::Deref;
 use std::process::abort;
 use std::ptr;
@@ -210,6 +211,15 @@ impl<T: ?Sized + Embed> ThinArc<T> {
         (offset <= this.header().size as usize).then_some(offset)
     }
 
+    /// Borrows the handle as a [`ThinArcBorrow`].
+    #[inline]
+    pub fn borrow_arc(this: &Self) -> ThinArcBorrow<'_, T> {
+        ThinArcBorrow {
+            ptr: this.ptr,
+            _marker: PhantomData,
+        }
+    }
+
     /// Forgets the type, keeping the allocation alive. The value is reachable again only
     /// through pointers taken before erasing. The value must be `Send + Sync + 'static`: an
     /// erased handle is always both and carries no lifetime for borrowed data.
@@ -262,6 +272,74 @@ impl<T: ?Sized + Embed> Drop for ThinArc<T> {
     fn drop(&mut self) {
         // SAFETY: this handle's count; on zero nothing else refers to the allocation.
         unsafe { release(self.ptr) }
+    }
+}
+
+/// A borrowed [`ThinArc`]: the same one word, pointing at the value rather than at a handle,
+/// and holding no count. `Copy`, and what it dereferences to lives for `'a`, not for a borrow of
+/// the `ThinArcBorrow` itself. The counterpart of `triomphe::ArcBorrow`.
+pub struct ThinArcBorrow<'a, T: ?Sized + Embed> {
+    ptr: NonNull<Header>,
+    _marker: PhantomData<&'a ThinArc<T>>,
+}
+
+// SAFETY: as for `&ThinArc<T>`.
+unsafe impl<T: ?Sized + Embed + Send + Sync> Send for ThinArcBorrow<'_, T> {}
+unsafe impl<T: ?Sized + Embed + Send + Sync> Sync for ThinArcBorrow<'_, T> {}
+
+impl<T: ?Sized + Embed> Clone for ThinArcBorrow<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: ?Sized + Embed> Copy for ThinArcBorrow<'_, T> {}
+
+impl<T: ?Sized + Embed> Dupe for ThinArcBorrow<'_, T> {}
+
+impl<'a, T: ?Sized + Embed> ThinArcBorrow<'a, T> {
+    /// The handle this borrows, which the lender keeps alive for `'a`.
+    #[inline]
+    fn arc(self) -> ManuallyDrop<ThinArc<T>> {
+        ManuallyDrop::new(ThinArc {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        })
+    }
+
+    /// The value, for as long as the borrowed handle lives.
+    #[inline]
+    pub fn get(&self) -> &'a T {
+        // SAFETY: a `ThinArc` to the allocation is alive for `'a`, and so is the value.
+        unsafe { &*ThinArc::as_ptr(&self.arc()) }
+    }
+
+    /// A new counted handle to the same allocation.
+    #[inline]
+    pub fn clone_arc(this: &Self) -> ThinArc<T> {
+        ThinArc::clone(&this.arc())
+    }
+
+    /// Whether both point at the same allocation.
+    #[inline]
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        this.ptr == other.ptr
+    }
+}
+
+impl<T: ?Sized + Embed> Deref for ThinArcBorrow<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        self.get()
+    }
+}
+
+impl<T: ?Sized + Embed + fmt::Debug> fmt::Debug for ThinArcBorrow<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
     }
 }
 

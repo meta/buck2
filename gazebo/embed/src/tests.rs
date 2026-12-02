@@ -30,6 +30,7 @@ use crate::SelfDescribing;
 use crate::Slice2;
 use crate::SortedMap;
 use crate::ThinArc;
+use crate::ThinArcBorrow;
 use crate::ThinBox;
 use crate::alloc_arc;
 use crate::alloc_box;
@@ -981,6 +982,30 @@ fn thin_arc_borrowed_drop() {
     assert_eq!(counter.load(Ordering::SeqCst), 0);
     drop(arc2);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn thin_arc_borrow() {
+    let a: ThinArc<Bar> = BarBuilder { x: 3, name: "thin" }.into();
+    assert_eq!(
+        mem::size_of::<ThinArcBorrow<'_, Bar>>(),
+        mem::size_of::<usize>()
+    );
+    let name = {
+        let borrow = ThinArc::borrow_arc(&a);
+        assert_eq!(ThinArc::strong_count(&a), 1, "a borrow holds no count");
+        assert_eq!(borrow.x, 3);
+        let copy = borrow;
+        assert!(ThinArcBorrow::ptr_eq(&borrow, &copy));
+        // Outlives the borrow value, not the arc.
+        borrow.get().name()
+    };
+    assert_eq!(name, "thin");
+
+    let b = ThinArcBorrow::clone_arc(&ThinArc::borrow_arc(&a));
+    assert!(ThinArc::ptr_eq(&a, &b));
+    assert_eq!(ThinArc::strong_count(&a), 2);
+    assert_eq!(format!("{:?}", ThinArc::borrow_arc(&a)), format!("{a:?}"));
 }
 
 #[test]

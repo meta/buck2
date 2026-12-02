@@ -156,6 +156,7 @@ pub use crate::slice::FromIter;
 pub use crate::slice2::Slice2;
 pub use crate::thin_arc::ErasedThinArc;
 pub use crate::thin_arc::ThinArc;
+pub use crate::thin_arc::ThinArcBorrow;
 pub use crate::thin_arc::alloc_thin_arc;
 pub use crate::thin_box::ThinBox;
 pub use crate::thin_box::alloc_thin_box;

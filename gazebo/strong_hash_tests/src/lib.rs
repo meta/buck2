@@ -9,6 +9,7 @@
  */
 
 #![cfg(test)]
+#![feature(offset_of_slice)]
 
 use std::hash::Hasher;
 

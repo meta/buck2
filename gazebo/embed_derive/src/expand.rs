@@ -10,7 +10,7 @@
 
 //! Expansion of `#[embed]`.
 //!
-//! The input struct is rewritten into a `repr(C)` dynamically sized struct: its sized fields,
+//! The input struct is rewritten into a dynamically sized struct: its sized fields,
 //! then a `u32` end offset per dynamic field, then a `[MaybeUninit<u8>]` tail holding the dynamic
 //! fields' data. Alongside it go a builder struct, the `Embed`/`SelfDescribing`/`Emplace`/`Drop`
 //! impls, accessors for the dynamic fields, `From<Builder>` for `Box` and `Arc`, and the impls
@@ -153,7 +153,7 @@ impl Model {
             } else if attr.path().is_ident("repr") {
                 return Err(Error::new_spanned(
                     &attr,
-                    "`#[embed]` structs are `repr(C)`; remove the `repr` attribute",
+                    "`#[embed]` structs have a layout of their own; remove the `repr` attribute",
                 ));
             } else {
                 attrs.push(attr);
@@ -348,16 +348,24 @@ impl Model {
                 #attribute
             }
         });
-        quote! {
+        let statics: Vec<_> = statics.collect();
+        let static_tys: Vec<_> = static_tys.collect();
+        let head = quote! {
             #(#attrs)*
             #external_derives
-            #[repr(C)]
+        };
+        let fields = quote! {
+            __embed_align: (::embed::AlignOf<u32>, #(::embed::AlignOf<#static_tys>,)* #(<#dyn_tys as ::embed::Embed>::Align,)*),
+            __embed_marker: (#(::core::marker::PhantomData<#dyn_tys>,)*),
+            #(#statics,)*
+            __embed_ends: [u32; #n],
+        };
+        // The compiler lays out the sized fields; the tail's offset is asked of the tail itself
+        // (`offset_of_slice`), so no representation needs to be pinned.
+        quote! {
+            #head
             #vis struct #ident #generics #where_clause {
-                __embed_align: (::embed::AlignOf<u32>, #(::embed::AlignOf<#static_tys>,)* #(<#dyn_tys as ::embed::Embed>::Align,)*),
-                __embed_marker: (#(::core::marker::PhantomData<#dyn_tys>,)*),
-                #(#statics,)*
-                __embed_ends: [u32; #n],
-                __embed_tail_start: [u8; 0],
+                #fields
                 __embed_tail: [::core::mem::MaybeUninit<u8>],
             }
 
@@ -505,7 +513,7 @@ impl Model {
         quote! {
             #[automatically_derived]
             impl #impl_generics #ident #ty_generics #where_clause {
-                const __EMBED_TAIL_OFFSET: usize = ::core::mem::offset_of!(#ident #ty_generics, __embed_tail_start);
+                const __EMBED_TAIL_OFFSET: usize = ::core::mem::offset_of!(#ident #ty_generics, __embed_tail);
                 const __EMBED_ENDS_OFFSET: usize = ::core::mem::offset_of!(#ident #ty_generics, __embed_ends);
 
                 #(#accessors)*

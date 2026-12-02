@@ -32,6 +32,7 @@
 //!   are one-word handles for when the two words of a `Box` or `Arc` to an unsized value matter.
 //!
 //! ```
+//! # #![feature(offset_of_slice)]
 //! use std::sync::Arc;
 //!
 //! use embed::DynSlice;
@@ -86,6 +87,13 @@
 //! The cost per dynamic field is four bytes, against the pointer, length and allocation header a
 //! separate `Vec` or `Box<[T]>` would have, and a value is limited to 4 GiB.
 //!
+//! The tail's offset is what everything else is computed from. It comes from `offset_of!` on the
+//! tail itself (`offset_of_slice`, a nightly feature; buck2 builds on nightly everywhere), so
+//! the struct has the default representation and the compiler orders the sized fields. A crate
+//! that uses `#[embed]` enables the feature itself (`#![feature(offset_of_slice)]`), since the
+//! generated `offset_of!` is checked in the crate it expands in; without it the struct fails to
+//! compile with a `Sized` error on the tail.
+//!
 //! # Mutability
 //!
 //! Values are immutable in shape: nothing can grow, shrink or be reordered once emplaced. Sized
@@ -104,6 +112,7 @@
 //! reject the derive rather than letting it derive over the layout.
 
 #![deny(missing_docs)]
+#![cfg_attr(test, feature(offset_of_slice))]
 
 // Generated code names this crate as `::embed`; make that work for the tests in here too.
 #[cfg(test)]

@@ -79,8 +79,8 @@ struct Bar {
 
 #[embed(derive(Debug, Clone, PartialEq))]
 struct Foo {
-    a: u8,
     b: u64,
+    a: u8,
     xs: [u64],
     name: str,
     #[embed]

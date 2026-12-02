@@ -220,3 +220,40 @@ fn test_str_and_container_payloads() {
         Some(StrOrContainer::Set(s)) if s.iter().count() == 2
     ));
 }
+
+#[derive(UnpackValue)]
+#[expect(dead_code, reason = "only the conversion is used")]
+enum StrOrStrs<'v> {
+    Str(&'v str),
+    Strs(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
+}
+
+#[crate::starlark_module]
+fn union_functions(globals: &mut crate::environment::GlobalsBuilder) {
+    fn takes_str_or_strs<'v>(x: StrOrStrs<'v>) -> anyhow::Result<NoneType> {
+        match x {
+            StrOrStrs::Str(_) | StrOrStrs::Strs(_) => Ok(NoneType),
+        }
+    }
+}
+
+/// What the error says about an argument that is not of a parameter's union.
+#[test]
+fn test_error_for_a_value_that_is_not_of_the_union() {
+    let mut a = crate::assert::Assert::new();
+    a.globals_add(union_functions);
+    // A value of a type that no arm is for.
+    a.fail(
+        "takes_str_or_strs(1)",
+        "Type of parameter `x` doesn't match, expected `str | list[str]`, actual `int (repr: 1)`",
+    );
+    // A list, which one arm is for, with an item that is not a `str`.
+    a.fail(
+        r#"takes_str_or_strs(["a", 1])"#,
+        "Type of parameter `x` doesn't match, expected `str | list[str]`, actual `list (repr: [\"a\", 1])`",
+    );
+    a.fail(
+        r#""abc".startswith((1, "a"))"#,
+        "Type of parameter `prefix` doesn't match, expected `str | tuple[str, ...]`, actual `tuple (repr: (1, \"a\"))`",
+    );
+}

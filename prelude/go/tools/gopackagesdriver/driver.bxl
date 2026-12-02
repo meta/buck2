@@ -9,7 +9,7 @@
 load("@prelude//bxl:lazy.bxl", "catch_resolve_lazy_dict", "partition_results_dict")
 load("@prelude//go:cgo_builder.bzl", "project_go_and_c_files")
 load("@prelude//go:go_list.bzl", "GoListDynamicValue", "GoListOut")
-load("@prelude//go:packages.bzl", "GoPackageInfo")
+load("@prelude//go:packages.bzl", "GoPkgDriverInfo")
 load("@prelude//go:toolchain.bzl", "GoToolchainInfo")
 load("@prelude//utils:graph_utils.bzl", "depth_first_traversal_by")
 load("@prelude//utils:utils.bzl", "flatten")
@@ -66,7 +66,7 @@ def _driver(ctx):
     )
     errors.extend([{"Errors": [PackageError(Msg = error.message)], "ID": id} for id, error in analysis_errors.items()])
 
-    package_infos = {id: result.providers()[GoPackageInfo] for id, result in analysis_results.items()}
+    package_infos = {id: result.providers()[GoPkgDriverInfo] for id, result in analysis_results.items()}
 
     # Providers contain unhashable fields, so traverse their configured IDs.
     def get_package_deps(id):
@@ -126,7 +126,7 @@ def _driver(ctx):
     )
     ctx.output.print(ctx.output.ensure(output).abs_path())
 
-def _make_protocol_package(load_mode: LoadMode, go_list_out: GoListOut, info: GoPackageInfo, failures: dict[typing.Any, bxl.Error]) -> dict[str, typing.Any]:
+def _make_protocol_package(load_mode: LoadMode, go_list_out: GoListOut, info: GoPkgDriverInfo, failures: dict[typing.Any, bxl.Error]) -> dict[str, typing.Any]:
     errors = set()
     package = {"ID": str(info.label)}
     if load_mode.need_name:

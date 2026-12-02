@@ -13,7 +13,7 @@ load(
     "CGoBuildContext",  # @Unused used as type
     "build_cgo",
 )
-load(":compile.bzl", "GoPkgCompileInfo", "get_inherited_compile_pkgs", "infer_package_root")
+load(":compile.bzl", "get_inherited_compile_pkgs", "infer_package_root")
 load(
     ":coverage.bzl",
     "GoCoverageMode",  # @Unused used as type
@@ -22,7 +22,17 @@ load(
 load(":go_error_handler.bzl", "go_build_error_handler")
 load(":go_list.bzl", "GoListDynamicValue", "GoListOut", "go_list")
 load(":package_root.bzl", "strip_package_root")
-load(":packages.bzl", "GoPackageInfo", "GoPkg", "GoStdlib", "GoStdlibDynamicValue", "implicit_imports", "make_compile_importcfg", "merge_pkgs")
+load(
+    ":packages.bzl",
+    "GoPkg",
+    "GoPkgDriverInfo",
+    "GoStdlib",
+    "GoStdlibDynamicValue",
+    "get_inherited_driver_infos",
+    "implicit_imports",
+    "make_compile_importcfg",
+    "merge_pkgs",
+)
 load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
 
 GoBuildConfig = record(
@@ -51,7 +61,7 @@ def declare_package_build(
     pkgs: dict[str, GoPkg] = {},
     deps: list[Dependency] = [],
     cgo_gen_dir_name: str = "cgo_gen",
-) -> (GoPkg, GoPackageInfo, Artifact):
+) -> (GoPkg, GoPkgDriverInfo, Artifact):
     actions = ctx.actions
     target_label = ctx.label
     go_toolchain = ctx.attrs._go_toolchain[GoToolchainInfo]
@@ -115,10 +125,10 @@ def declare_package_build(
             export_file_shared = out_shared_x,
             coverage_instrumented = config.coverage_enabled and config.coverage_mode != None,
         ),
-        GoPackageInfo(
+        GoPkgDriverInfo(
             build_out = out_x,
             cgo_gen_dir = cgo_gen_dir,
-            deps = {d[GoPackageInfo].pkg_import_path: d[GoPackageInfo] for d in deps if GoPkgCompileInfo in d and GoPackageInfo in d},
+            deps = get_inherited_driver_infos(deps),
             label = target_label,
             pkg_import_path = pkg_import_path,
             go_list_value = go_list_value,

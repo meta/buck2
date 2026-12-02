@@ -28,7 +28,6 @@ use starlark_derive::starlark_value;
 use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::starlark_simple_value;
-use crate::typing::Ty;
 use crate::values::Absent;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
@@ -338,10 +337,6 @@ impl<'v> StarlarkValue<'v> for Range {
             Ok(((this.start as i64 - other as i64) as u64)
                 .is_multiple_of((this.step.get() as i64).unsigned_abs()))
         }
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::starlark_value::<Range>()
     }
 }
 

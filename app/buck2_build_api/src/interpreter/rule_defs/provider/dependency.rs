@@ -23,7 +23,6 @@ use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::starlark_complex_value;
-use starlark::typing::Ty;
 use starlark::values::Freeze;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
@@ -141,10 +140,6 @@ impl<'v> Dependency<'v> {
 /// ```
 #[starlark_value(type = "Dependency")]
 impl<'v> StarlarkValue<'v> for Dependency<'v> {
-    fn get_type_starlark_repr() -> Ty {
-        Ty::starlark_value::<Dependency>()
-    }
-
     fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
         this.collection()
             .require(index)

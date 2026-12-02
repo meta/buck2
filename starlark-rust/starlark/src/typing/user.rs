@@ -368,11 +368,7 @@ mod tests {
     enum AbstractPlant {}
 
     #[starlark_value(type = "plant")]
-    impl<'v> StarlarkValue<'v> for AbstractPlant {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::starlark_value::<Self>()
-        }
-    }
+    impl<'v> StarlarkValue<'v> for AbstractPlant {}
 
     #[derive(
         Debug,
@@ -393,10 +389,6 @@ mod tests {
 
     #[starlark_value(type = "fruit_callable")]
     impl<'v> StarlarkValue<'v> for FruitCallable {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::starlark_value::<Self>()
-        }
-
         fn typechecker_ty(this: &Self) -> Option<Ty> {
             Some(this.ty_fruit_callable.dupe())
         }
@@ -427,11 +419,7 @@ mod tests {
     }
 
     #[starlark_value(type = "fruit")]
-    impl<'v> StarlarkValue<'v> for Fruit {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::starlark_value::<Fruit>()
-        }
-    }
+    impl<'v> StarlarkValue<'v> for Fruit {}
 
     /// Value whose static type is a `TyUser`, and whose base only supports `+`, with a value
     /// of the same type.

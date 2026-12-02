@@ -1030,6 +1030,7 @@ fn str_newtype() {
 mod pagable_tests {
     use std::sync::Arc;
 
+    use dupe::Dupe;
     use mini_map::MiniMutInsertionMap;
     use pagable::PagableDeserialize;
     use pagable::PagableSerialize;
@@ -1040,6 +1041,7 @@ mod pagable_tests {
     use crate::InsertionMap;
     use crate::SortedMap;
     use crate::ThinArc;
+    use crate::ThinBox;
     use crate::embed;
 
     #[embed(derive(Debug, PartialEq, Pagable))]
@@ -1069,7 +1071,7 @@ mod pagable_tests {
         O::pagable_deserialize(&mut deserializer).unwrap()
     }
 
-    fn root() -> impl Into<Box<Root>> + Into<Arc<Root>> {
+    fn root() -> impl Into<Box<Root>> + Into<Arc<Root>> + Into<ThinArc<Root>> {
         let mut map = MiniMutInsertionMap::new();
         map.insert(2, "two".to_owned());
         map.insert(1, "one".to_owned());
@@ -1102,13 +1104,28 @@ mod pagable_tests {
         let a0: Arc<Root> = root().into();
         let a: Arc<Root> = roundtrip(&a0);
         assert_eq!(*a, *r);
-        let t: ThinArc<Root> = roundtrip(&*r);
+        // So does `ThinArc`.
+        let t0: ThinArc<Root> = root().into();
+        let t: ThinArc<Root> = roundtrip(&t0);
         assert_eq!(*t, *r);
-        let t2: ThinArc<Root> = roundtrip(&t);
-        assert_eq!(*t2, *t);
+        let tb: ThinBox<Root> = roundtrip(&*r);
+        assert_eq!(*tb, *r);
         let leaf: Box<Leaf> = roundtrip(r.leaf());
         assert_eq!(leaf, Box::<Leaf>::from(LeafBuilder { n: 1, s: "leaf" }));
         let words: Box<DynSlice<str>> = roundtrip(r.words());
         assert_eq!(&*words, r.words());
+    }
+
+    #[test]
+    fn thin_arc_identity_survives_paging() {
+        let shared: ThinArc<Root> = root().into();
+        let other: ThinArc<Root> = root().into();
+        let handles = vec![shared.dupe(), other, shared];
+        let restored: Vec<ThinArc<Root>> = roundtrip(&handles);
+        assert_eq!(restored.len(), 3);
+        assert!(ThinArc::ptr_eq(&restored[0], &restored[2]));
+        assert!(!ThinArc::ptr_eq(&restored[0], &restored[1]));
+        assert_eq!(ThinArc::strong_count(&restored[0]), 2);
+        assert_eq!(*restored[0], *restored[1]);
     }
 }

@@ -14,8 +14,11 @@
 //! the ordinary [`PagableDeserialize`], which returns the value by value and so needs it `Sized`:
 //! an embedded value is deserialized as its *builder* ([`PagableEmbedDeserialize`]), so that a
 //! nested value is built in place with its parent, and the outermost one is allocated once by
-//! whatever handle is being deserialized. `Box<T>`, `Arc<T>` and [`ThinArc<T>`] all do that.
+//! whatever handle is being deserialized. `Box<T>`, `Arc<T>`, [`ThinBox<T>`] and [`ThinArc<T>`]
+//! all do that. A [`ThinArc`] takes part in pagable's arc protocol ([`ArcErase`]), as an `Arc`
+//! does: every handle to one allocation pages out once and pages back in as one allocation.
 
+use dupe::Dupe;
 use mini_map::MiniFixedInsertionMap;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
@@ -24,6 +27,11 @@ use pagable::PagableDeserialize;
 use pagable::PagableDeserializer;
 use pagable::PagableSerialize;
 use pagable::PagableSerializer;
+use pagable::arc_erase::ArcErase;
+use pagable::arc_erase::ArcEraseType;
+use pagable::arc_erase::ArcSerializeOutcome;
+use pagable::arc_erase::StdArcEraseType;
+use pagable::arc_erase::deserialize_arc;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -154,20 +162,80 @@ impl<'de, K: Pagable + Ord, V: Pagable> PagableEmbedDeserialize<'de> for SortedM
     }
 }
 
-/// By value: two handles to one allocation page back in as two allocations.
-impl<T: ?Sized + Embed + PagableSerialize> PagableSerialize for ThinArc<T> {
-    #[inline]
-    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
-        (**self).pagable_serialize(serializer)
+/// What a value needs for a [`ThinArc`] to it to take part in pagable's arc protocol.
+pub trait ThinArcPagable:
+    Embed + PagableSerialize + for<'de> PagableEmbedDeserialize<'de> + Send + Sync + 'static
+{
+}
+
+impl<T> ThinArcPagable for T where
+    T: ?Sized
+        + Embed
+        + PagableSerialize
+        + for<'de> PagableEmbedDeserialize<'de>
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+/// Pagable's arc protocol: handles to one allocation page out once and page back in sharing
+/// one allocation, for as long as pagable's cache remembers it. There is no weak form, so the
+/// cache holds a strong handle and lets go only when its sweep finds it the last one. That
+/// sweep runs after a page-out, on the one thread that runs page-outs, so everything paged in
+/// through a `ThinArc` is freed in bulk there; if that shows up, pagable's sweep should drop
+/// what it holds across threads.
+impl<T: ?Sized + ThinArcPagable> ArcErase for ThinArc<T> {
+    type Weak = ();
+
+    fn dupe_strong(&self) -> Self {
+        self.dupe()
+    }
+
+    fn erase_type() -> impl ArcEraseType {
+        StdArcEraseType::<Self>::new()
+    }
+
+    fn identity(&self) -> usize {
+        ThinArc::as_ptr(self).addr()
+    }
+
+    fn downgrade(&self) -> Option<()> {
+        None
+    }
+
+    fn is_unique(&self) -> bool {
+        ThinArc::strong_count(self) == 1
+    }
+
+    fn serialize_inner(
+        &self,
+        ser: &mut dyn PagableSerializer,
+    ) -> pagable::Result<ArcSerializeOutcome> {
+        (**self).pagable_serialize(ser)?;
+        Ok(ArcSerializeOutcome::Serialized)
+    }
+
+    fn deserialize_inner<'de, D: PagableDeserializer<'de> + ?Sized>(
+        deser: &mut D,
+    ) -> pagable::Result<Self> {
+        Ok(ThinArc::new(T::pagable_deserialize_builder(deser)?))
     }
 }
 
-impl<'de, T: ?Sized + PagableEmbedDeserialize<'de>> PagableDeserialize<'de> for ThinArc<T> {
+impl<T: ?Sized + ThinArcPagable> PagableSerialize for ThinArc<T> {
+    #[inline]
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        serializer.serialize_arc(self)
+    }
+}
+
+impl<'de, T: ?Sized + ThinArcPagable> PagableDeserialize<'de> for ThinArc<T> {
     #[inline]
     fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
         deserializer: &mut D,
     ) -> pagable::Result<Self> {
-        Ok(ThinArc::new(T::pagable_deserialize_builder(deserializer)?))
+        deserialize_arc::<Self, _>(deserializer)
     }
 }
 

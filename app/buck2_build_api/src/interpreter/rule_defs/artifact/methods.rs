@@ -11,14 +11,12 @@
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::provider::label::ProvidersName;
-use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
 use dupe::Dupe;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::values::Heap;
 use starlark::values::StringValue;
 use starlark::values::ValueOf;
-use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::string::AllocStrConcat;
 
@@ -26,7 +24,6 @@ use crate::interpreter::rule_defs::artifact::starlark_artifact::StarlarkArtifact
 use crate::interpreter::rule_defs::artifact::starlark_artifact_like::ArtifactOrOutputArtifact;
 use crate::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use crate::interpreter::rule_defs::artifact::starlark_declared_artifact::StarlarkDeclaredArtifact;
-use crate::interpreter::rule_defs::artifact::starlark_output_artifact::StarlarkOutputArtifactView;
 use crate::interpreter::rule_defs::artifact::starlark_promise_artifact::StarlarkPromiseArtifact;
 
 pub enum EitherStarlarkInputArtifact<'v> {
@@ -45,8 +42,10 @@ impl<'v> EitherStarlarkInputArtifact<'v> {
     }
 }
 
-#[starlark_module]
-pub(crate) fn any_artifact_methods(builder: &mut MethodsBuilder) {
+/// What an `Artifact` and an `OutputArtifact` both have. Each type's block names this table and
+/// holds the type's own methods.
+#[starlark_methods]
+pub(crate) static ANY_ARTIFACT_METHODS: MemberTable<ArtifactOrOutputArtifact> = {
     /// The base name of this artifact. e.g. for an artifact at `foo/bar`, this is `bar`
     #[starlark(attribute)]
     fn basename<'v>(
@@ -111,64 +110,4 @@ pub(crate) fn any_artifact_methods(builder: &mut MethodsBuilder) {
             .as_artifact_like()
             .with_short_path(&|short_path| heap.alloc(short_path.as_str()))?)
     }
-}
-
-#[starlark_module]
-pub(crate) fn input_artifact_methods(builder: &mut MethodsBuilder) {
-    /// Returns an `OutputArtifact` instance, or fails if the artifact is
-    /// either an `Artifact`, or is a bound `Artifact` (You cannot bind twice)
-    fn as_output<'v>(
-        this: ValueOf<'v, StarlarkArtifactView<'v>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkOutputArtifactView<'v>>> {
-        Ok(heap.alloc(
-            this.get()
-                .as_input_artifact_like()
-                .as_output(this.to_value())?,
-        ))
-    }
-
-    /// Create an artifact that lives at path relative from this artifact.
-    ///
-    /// For example, if artifact foo is a directory containing a file bar, then `foo.project("bar")`
-    /// yields the file bar. It is possible for projected artifacts to hide the prefix in order to
-    /// have the short name of the resulting artifact only contain the projected path, by passing
-    /// `hide_prefix = True` to `project()`.
-    fn project<'v>(
-        this: StarlarkArtifactView<'v>,
-        #[starlark(require = pos)] path: &str,
-        #[starlark(require = named, default = false)] hide_prefix: bool,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
-        let path = ForwardRelativePath::new(path)?;
-        Ok(this
-            .as_input_artifact_like()
-            .project(path, hide_prefix)?
-            .alloc(heap))
-    }
-
-    /// Returns an `Artifact` instance which is identical to the original artifact, except
-    /// with no associated artifacts.
-    fn without_associated_artifacts<'v>(
-        this: StarlarkArtifactView<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
-        Ok(this
-            .as_input_artifact_like()
-            .without_associated_artifacts()?
-            .alloc(heap))
-    }
-
-    /// Returns an `Artifact` instance which is identical to the original artifact, but with
-    /// potentially additional artifacts. The artifacts must be bound.
-    fn with_associated_artifacts<'v>(
-        this: StarlarkArtifactView<'v>,
-        artifacts: ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
-        Ok(this
-            .as_input_artifact_like()
-            .with_associated_artifacts(artifacts)?
-            .alloc(heap))
-    }
-}
+};

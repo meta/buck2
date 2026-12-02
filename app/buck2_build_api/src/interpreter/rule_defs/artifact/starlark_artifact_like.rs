@@ -19,6 +19,7 @@ use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use dupe::Dupe;
 use starlark::collections::StarlarkHasher;
+use starlark::values::Heap;
 use starlark::values::StarlarkRepresentations;
 use starlark::values::StarlarkType;
 use starlark::values::StringValue;
@@ -161,10 +162,7 @@ enum NonPromiseArtifactError {
 
 #[starlark_value(
     type = "Artifact",
-    methods = [
-        crate::interpreter::rule_defs::artifact::methods::any_artifact_methods,
-        crate::interpreter::rule_defs::artifact::methods::input_artifact_methods,
-    ]
+    methods = crate::interpreter::rule_defs::artifact::methods::ANY_ARTIFACT_METHODS
 )]
 impl<'v> StarlarkType<'v> for StarlarkArtifactView<'v> {
     #[starlark(implements = StarlarkCmdArgsLike)]
@@ -182,6 +180,67 @@ impl<'v> StarlarkType<'v> for StarlarkArtifactView<'v> {
 
     fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
         StarlarkArtifactLike::write_hash(this.as_input_artifact_like(), hasher)
+    }
+
+    /// Returns an `OutputArtifact` instance, or fails if the artifact is
+    /// either an `Artifact`, or is a bound `Artifact` (You cannot bind twice)
+    #[starlark(method)]
+    fn as_output(
+        this: ValueOf<'v, Self>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkOutputArtifactView<'v>>> {
+        Ok(heap.alloc(
+            this.get()
+                .as_input_artifact_like()
+                .as_output(this.to_value())?,
+        ))
+    }
+
+    /// Create an artifact that lives at path relative from this artifact.
+    ///
+    /// For example, if artifact foo is a directory containing a file bar, then `foo.project("bar")`
+    /// yields the file bar. It is possible for projected artifacts to hide the prefix in order to
+    /// have the short name of the resulting artifact only contain the projected path, by passing
+    /// `hide_prefix = True` to `project()`.
+    #[starlark(method)]
+    fn project(
+        this: Self,
+        #[starlark(require = pos)] path: &str,
+        #[starlark(require = named, default = false)] hide_prefix: bool,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
+        let path = ForwardRelativePath::new(path)?;
+        Ok(this
+            .as_input_artifact_like()
+            .project(path, hide_prefix)?
+            .alloc(heap))
+    }
+
+    /// Returns an `Artifact` instance which is identical to the original artifact, except
+    /// with no associated artifacts.
+    #[starlark(method)]
+    fn without_associated_artifacts(
+        this: Self,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
+        Ok(this
+            .as_input_artifact_like()
+            .without_associated_artifacts()?
+            .alloc(heap))
+    }
+
+    /// Returns an `Artifact` instance which is identical to the original artifact, but with
+    /// potentially additional artifacts. The artifacts must be bound.
+    #[starlark(method)]
+    fn with_associated_artifacts(
+        this: Self,
+        artifacts: ValueOf<'v, StarlarkList<'v, StarlarkArtifactView<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
+        Ok(this
+            .as_input_artifact_like()
+            .with_associated_artifacts(artifacts)?
+            .alloc(heap))
     }
 }
 

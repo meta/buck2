@@ -208,3 +208,50 @@ fn test_dep_attr_providers_are_provider_types() {
         "Type of parameter `providers` doesn't match, expected `list[ProviderCallable]`, actual `list (repr: [DefaultInfo, 1])`: item 1 is `int (repr: 1)`, not a `ProviderCallable`",
     );
 }
+
+/// A function may choose between two provider types and call the one it chose with what that
+/// one takes.
+#[test]
+fn test_typechecker_tells_two_provider_types_apart() {
+    let mut tester = provider_tester();
+    tester
+        .run_starlark_bzl_test(indoc!(
+            r#"
+            def choose_run_info(c: bool):
+                info = RunInfo if c else DefaultInfo
+                return info(args = [])
+
+            def choose_default_info(c: bool):
+                info = RunInfo if c else DefaultInfo
+                return info(default_outputs = [])
+
+            def test():
+                choose_run_info(True)
+                choose_default_info(False)
+            "#
+        ))
+        .unwrap();
+    // FIXME: The typechecker takes every provider type of a `provider(..)` for the same type,
+    // and so refuses what only the second of the two takes.
+    tester.run_starlark_bzl_test_expecting_error(
+        indoc!(
+            r#"
+            FooInfo = provider(fields = {"foo": int})
+            BarInfo = provider(fields = {"bar": int})
+
+            def choose_foo_info(c: bool):
+                info = FooInfo if c else BarInfo
+                return info(foo = 1)
+
+            def choose_bar_info(c: bool):
+                info = FooInfo if c else BarInfo
+                return info(bar = 1)
+
+            def test():
+                choose_foo_info(True)
+                choose_bar_info(False)
+            "#
+        ),
+        "Unexpected parameter named `bar`",
+    );
+}

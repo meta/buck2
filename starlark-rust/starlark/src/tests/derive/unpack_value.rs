@@ -20,6 +20,7 @@ use either::Either;
 use crate as starlark;
 use crate::const_frozen_string;
 use crate::values::Heap;
+use crate::values::TypeOf;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
@@ -79,10 +80,10 @@ fn test_accepts() {
     takes::<NoneOr<IntView>, IntView, _>();
     takes::<Either<IntView, StarlarkStr>, StarlarkStr, _>();
     takes::<NoneOr<Either<IntView, StarlarkStr>>, StarlarkStr, _>();
-    takes::<IntOrStr, IntView, _>();
-    takes::<IntOrStr, StarlarkStr, _>();
-    takes::<TransparentIntOrStr, StarlarkStr, _>();
-    takes::<NoneOr<IntOrStrWhere>, StarlarkStr, _>();
+    takes::<TypeOf<IntOrStr>, IntView, _>();
+    takes::<TypeOf<IntOrStr>, StarlarkStr, _>();
+    takes::<TypeOf<TransparentIntOrStr>, StarlarkStr, _>();
+    takes::<NoneOr<TypeOf<IntOrStrWhere>>, StarlarkStr, _>();
     // The empty list and the empty dict.
     takes::<StarlarkList<StarlarkStr>, StarlarkList<StarlarkNever>, _>();
     takes::<NoneOr<StarlarkList<StarlarkStr>>, StarlarkList<StarlarkNever>, _>();
@@ -94,19 +95,22 @@ fn test_accepts() {
 fn test_starlark_type_repr() {
     assert_eq!(
         StarlarkNever::starlark_type_repr(),
-        EmptyEnum::starlark_type_repr()
+        TypeOf::<EmptyEnum>::starlark_type_repr()
     );
 
-    assert_eq!(IntView::starlark_type_repr(), JustInt::starlark_type_repr());
+    assert_eq!(
+        IntView::starlark_type_repr(),
+        TypeOf::<JustInt>::starlark_type_repr()
+    );
 
     assert_eq!(
         Either::<IntView, StarlarkStr>::starlark_type_repr(),
-        IntOrStr::starlark_type_repr()
+        TypeOf::<IntOrStr>::starlark_type_repr()
     );
 
     assert_eq!(
-        IntOrStr::starlark_type_repr(),
-        TransparentIntOrStr::starlark_type_repr(),
+        TypeOf::<IntOrStr>::starlark_type_repr(),
+        TypeOf::<TransparentIntOrStr>::starlark_type_repr(),
     );
 }
 
@@ -149,6 +153,30 @@ fn test_unpack_value() {
     assert_eq!("int 19", show(inner));
 }
 
+/// A variant holds any conversion, one that can fail included.
+#[derive(UnpackValue)]
+enum SmallIntOrStr<'v> {
+    Int(i32),
+    Str(&'v str),
+}
+
+#[test]
+fn test_variant_whose_conversion_fails() {
+    assert!(matches!(
+        SmallIntOrStr::unpack_value(Value::testing_new_int(7)),
+        Ok(Some(SmallIntOrStr::Int(7)))
+    ));
+    assert!(matches!(
+        SmallIntOrStr::unpack_value(const_frozen_string!("abc").at().to_value()),
+        Ok(Some(SmallIntOrStr::Str("abc")))
+    ));
+    Heap::temp(|heap| {
+        // An `int`, so of the union, and too large for the variant: the variant's error.
+        let big = heap.alloc(1i64 << 40).to_value();
+        assert!(SmallIntOrStr::unpack_value(big).is_err());
+    });
+}
+
 #[derive(UnpackValue)]
 enum StrOrContainer<'v> {
     Str(&'v str),
@@ -165,7 +193,7 @@ fn test_str_and_container_payloads() {
             Either<Either<StarlarkStr, StarlarkList>, StarlarkTuple>,
             Either<StarlarkDict, StarlarkSet>,
         >::starlark_type_repr(),
-        StrOrContainer::starlark_type_repr()
+        TypeOf::<StrOrContainer>::starlark_type_repr()
     );
 
     Heap::temp(|heap| {

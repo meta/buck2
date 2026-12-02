@@ -203,7 +203,26 @@ pub fn derive_no_serialize(input: proc_macro::TokenStream) -> proc_macro::TokenS
     serde::derive_no_serialize(input)
 }
 
-/// Derive the `UnpackValue` trait.
+/// Derives `UnpackValue` for an enum whose variants each hold one conversion: the conversion
+/// from the union of the types that the variants convert from.
+///
+/// ```ignore
+/// #[derive(UnpackValue)]
+/// enum StrOrStrs<'v> {
+///     Str(&'v str),
+///     Strs(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
+/// }
+/// ```
+///
+/// is a parameter of type `str | list[str]`. A value goes to the first variant, in the order
+/// written, whose type it is of, and that variant's conversion makes of it what the variant
+/// holds. A variant can hold another such enum.
+///
+/// The enum is not itself a type. Where a type is written, as in a `ValueOf` or as the item
+/// type of a list, the union is `TypeOf<'v, StrOrStrs<'v>>`, and a handle of it is read as
+/// the enum with `ValueOf::read` or `ValueOf::convert`.
+///
+/// A struct with one unnamed field derives the conversion of that field.
 #[proc_macro_derive(UnpackValue)]
 pub fn derive_unpack_value(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     unpack_value::derive_unpack_value(input)

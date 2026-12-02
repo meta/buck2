@@ -35,7 +35,7 @@ use crate::values::ValueOf;
 /// `bool` is the Rust `bool`), for which
 /// [`#[starlark_value]`](crate::values::starlark_value) writes this impl,
 /// `list[T]` is [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) and the other
-/// containers likewise, `A | B` is `Either<A, B>` or a `#[derive(UnpackValue)]` enum, `None | T` is
+/// containers likewise, `A | B` is `Either<A, B>`, `None | T` is
 /// [`NoneOr<T>`](crate::values::none::NoneOr), `typing.Any` is [`Value`], and so on. Each
 /// Starlark type has one implementer, so that two Rust spellings never have to be reconciled;
 /// unions are the exception, since a union can be spelled in several orders. The handles to a
@@ -151,8 +151,8 @@ impl<'v, TLeft: StarlarkTypeExprHashable<'v>, TRight: StarlarkTypeExprHashable<'
 ///
 /// It holds for a type and itself, and for a union and whatever one of its alternatives takes:
 /// [`NoneOr<T>`](crate::values::none::NoneOr) takes `None` and what `T` takes, `Either<A, B>`
-/// what `A` or `B` takes, a `#[derive(UnpackValue)]` union what a variant takes, and a
-/// [recursive type](crate::values::recursive_type) what its expression takes.
+/// what `A` or `B` takes, and a [recursive type](crate::values::recursive_type) what its
+/// expression takes.
 ///
 /// The one rule about values is for the empty list and dict, which are `list[typing.Never]`
 /// and `dict[typing.Never, typing.Never]`: every list type and every iterable takes the first,
@@ -183,8 +183,6 @@ pub mod accepts {
     pub struct InLeft<P>(PhantomData<P>);
     /// What `B` takes, of an `Either<A, B>`.
     pub struct InRight<P>(PhantomData<P>);
-    /// What variant `N` takes, of a `#[derive(UnpackValue)]` union.
-    pub struct InVariant<const N: usize, P>(PhantomData<P>);
     /// What the expression of a recursive type takes.
     pub struct Unfolded<P>(PhantomData<P>);
     /// The empty list or dict.

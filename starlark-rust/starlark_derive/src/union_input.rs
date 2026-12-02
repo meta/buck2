@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use syn::spanned::Spanned;
-
 /// The variants of a union enum (or the one field of a struct), each a single unnamed field.
 pub(crate) struct UnionInput {
     pub(crate) ident: syn::Ident,
@@ -73,27 +71,5 @@ impl UnionInput {
             generics: input.generics,
             enum_variants,
         })
-    }
-}
-
-pub(crate) fn union_type(input: &UnionInput) -> syn::Result<syn::Type> {
-    fn recurse(
-        (_, first): &(Option<syn::Ident>, syn::Type),
-        rest: &[(Option<syn::Ident>, syn::Type)],
-    ) -> syn::Result<syn::Type> {
-        match rest.split_first() {
-            None => Ok(first.clone()),
-            Some((next, rest)) => {
-                let next = recurse(next, rest)?;
-                Ok(syn::parse_quote_spanned! { first.span() => either::Either<#first, #next> })
-            }
-        }
-    }
-
-    match input.enum_variants.split_first() {
-        None => Ok(
-            syn::parse_quote_spanned! { input.ident.span() => starlark::values::typing::StarlarkNever },
-        ),
-        Some((first, rest)) => recurse(first, rest),
     }
 }

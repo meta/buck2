@@ -238,8 +238,8 @@ pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
 /// of it. A conversion can fail, but it cannot accept or reject differently from its type.
 ///
 /// Most Rust types are conversions from themselves: a [`StarlarkTypeExpr`] whose
-/// [`Get`](StarlarkTypeExpr::Get) is itself, such as a view, a `#[derive(UnpackValue)]` union
-/// or [`Value`], and `&T` for a type `T` with one representation, which a blanket impl covers.
+/// [`Get`](StarlarkTypeExpr::Get) is itself, such as a view or [`Value`], and `&T` for a
+/// type `T` with one representation, which a blanket impl covers.
 /// A Rust type that is not a type expression writes the impl:
 ///
 /// ```
@@ -264,6 +264,9 @@ pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
 ///     }
 /// }
 /// ```
+///
+/// An enum whose variants each hold a conversion derives the conversion from the union of
+/// their types: [`#[derive(UnpackValue)]`](macro@crate::values::UnpackValue).
 #[diagnostic::on_unimplemented(
     note = "an optional parameter of a native function is, in order of preference: a parameter with a default (`#[starlark(default = 0)] x: i32`); a `NoneOr<T>` with `default = NoneType`; an `Option<T>` with `default = Absent`, where `None` must not be accepted (see `starlark::values::Absent`)"
 )]

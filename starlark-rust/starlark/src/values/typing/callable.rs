@@ -446,6 +446,11 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> UnpackValue
     }
 }
 
+impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
+    crate::values::type_expr::OpenArm<'v> for StarlarkCallable<'v, P, R>
+{
+}
+
 #[cfg(test)]
 mod tests {
     use starlark_derive::starlark_module;

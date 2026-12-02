@@ -250,3 +250,20 @@ impl<'v, T1: UnpackValue<'v>, T2: UnpackValue<'v>, T3: UnpackValue<'v>> UnpackVa
         ))
     }
 }
+
+/// A tuple of fixed length is a tuple: its key is the type `tuple`.
+impl<'v, T1: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v> for (T1,) {
+    type Key = crate::values::tuple::StarlarkTuple<'v>;
+}
+
+impl<'v, T1: StarlarkTypeExpr<'v>, T2: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v>
+    for (T1, T2)
+{
+    type Key = crate::values::tuple::StarlarkTuple<'v>;
+}
+
+impl<'v, T1: StarlarkTypeExpr<'v>, T2: StarlarkTypeExpr<'v>, T3: StarlarkTypeExpr<'v>>
+    crate::values::type_expr::Keyed<'v> for (T1, T2, T3)
+{
+    type Key = crate::values::tuple::StarlarkTuple<'v>;
+}

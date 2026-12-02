@@ -201,6 +201,126 @@ impl<'v, D, P, TLeft: StarlarkTypeExpr<'v>, TRight: Accepts<'v, D, P>>
 {
 }
 
+/// A type expression whose values are all of one nominal type, its key. A nominal type is its
+/// own key, which [`#[starlark_value]`](crate::values::starlark_value) says for it, and a
+/// container at an item type has the container's: `list[str]` has the key `list`.
+///
+/// A union gives a value to an arm by the value's nominal type; what the arm then asks of
+/// the value, such as what a list's items are, is the arm's own check. So no two arms of a
+/// union have one key: [`DistinctArms`]. A `list[A] | list[B]` is written as one arm,
+/// `list[A | B]`, and what uses it asks the items which it is.
+///
+/// A type expression without a key is an [`OpenArm`].
+pub trait Keyed<'v>: StarlarkTypeExpr<'v> {
+    /// The nominal type every value of this type expression is of.
+    type Key;
+}
+
+/// A type expression that values of any nominal type may be of: a predicate type,
+/// `typing.Any`, an iterable, a callable. It has no [key](Keyed).
+pub trait OpenArm<'v>: StarlarkTypeExpr<'v> {}
+
+/// The paths of [`HasArm`] and [`DistinctArms`]. They are inferred: write `_`.
+pub mod arms {
+    use std::marker::PhantomData;
+
+    /// The type expression itself, which has a key.
+    pub struct Here;
+    /// The type expression itself, which is open.
+    pub struct HereOpen;
+    /// An arm of the left side of an `Either`.
+    pub struct Left<P>(PhantomData<P>);
+    /// An arm of the right side of an `Either`.
+    pub struct Right<P>(PhantomData<P>);
+    /// `None`, of a `NoneOr<T>`.
+    pub struct NoneArm;
+    /// An arm of `T`, of a `NoneOr<T>`.
+    pub struct Other<P>(PhantomData<P>);
+    /// An arm of the expression of a recursive type.
+    pub struct Unfolded<P>(PhantomData<P>);
+    /// Both sides of a union.
+    pub struct Both<A, B>(PhantomData<(A, B)>);
+}
+
+/// This type expression has an arm whose key is `K`, or an open arm that is `K`: itself, or
+/// for a union one of its alternatives. `P` says which arm; where two arms have the key
+/// there is nothing to infer it from, which is how [`DistinctArms`] fails.
+pub trait HasArm<'v, K, P> {}
+
+impl<'v, T: Keyed<'v>> HasArm<'v, T::Key, arms::Here> for T {}
+
+impl<'v, T: OpenArm<'v>> HasArm<'v, T, arms::HereOpen> for T {}
+
+impl<'v, K, P, A: HasArm<'v, K, P>, B> HasArm<'v, K, arms::Left<P>> for Either<A, B> {}
+
+impl<'v, K, P, A, B: HasArm<'v, K, P>> HasArm<'v, K, arms::Right<P>> for Either<A, B> {}
+
+/// Every arm of this type expression is the only arm of the union `U` with its key, and no
+/// open arm of it is in `U` twice. A union keeps the rule of [`Keyed`] when
+/// `U: DistinctArms<'v, U, _>`, which `#[derive(UnpackValue)]` asks of the union its enum
+/// converts from:
+///
+/// ```
+/// # use starlark::values::{UnpackValue, ValueOf};
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// # use either::Either;
+/// #[derive(UnpackValue)]
+/// enum StrOrList<'v> {
+///     Str(&'v str),
+///     List(ValueOf<'v, StarlarkList<'v, Either<StarlarkStr, IntView<'v>>>>),
+/// }
+/// ```
+///
+/// Two arms that are both a list do not compile:
+///
+/// ```compile_fail
+/// # use starlark::values::{UnpackValue, ValueOf};
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// #[derive(UnpackValue)]
+/// enum StrsOrInts<'v> {
+///     Strs(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
+///     Ints(ValueOf<'v, StarlarkList<'v, IntView<'v>>>),
+/// }
+/// ```
+///
+/// The rule is asked of a union whose alternatives are known. Nothing writes a union over a
+/// type parameter of its own, so there is no rule for one.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be an arm of a union: it says neither what its key is (`Keyed`) nor that it is open (`OpenArm`)",
+    label = "an arm of a union"
+)]
+pub trait DistinctArms<'v, U, P> {}
+
+impl<'v, U, P, T: Keyed<'v>> DistinctArms<'v, U, (arms::Here, P)> for T where
+    U: HasArm<'v, T::Key, P>
+{
+}
+
+impl<'v, U, P, T: OpenArm<'v>> DistinctArms<'v, U, (arms::HereOpen, P)> for T where
+    U: HasArm<'v, T, P>
+{
+}
+
+impl<'v, U, PA, PB, A: DistinctArms<'v, U, PA>, B: DistinctArms<'v, U, PB>>
+    DistinctArms<'v, U, arms::Both<PA, PB>> for Either<A, B>
+{
+}
+
+/// Compiles if the union `U` keeps the rule of [`DistinctArms`]. For
+/// `#[derive(UnpackValue)]`.
+#[doc(hidden)]
+pub const fn union_arms_have_distinct_keys<'v, U: DistinctArms<'v, U, P>, P>() {}
+
+impl<'v> OpenArm<'v> for Value<'v> {}
+
+impl<'v> Keyed<'v> for crate::values::typing::StarlarkNever {
+    type Key = Self;
+}
+
 /// `typing.Never`: nothing is of it, so its handle has no values either.
 impl<'v> StarlarkTypeExpr<'v> for crate::values::typing::StarlarkNever {
     type Get = Infallible;

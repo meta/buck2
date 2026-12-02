@@ -123,6 +123,17 @@ fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2:
     };
 
     Ok(quote::quote_spanned! { span =>
+        // No two arms of the union have one key: `starlark::values::type_expr::DistinctArms`.
+        const _: () = {
+            #[allow(dead_code)]
+            fn arms_have_distinct_keys #impl_generics () #where_clause {
+                starlark::values::type_expr::union_arms_have_distinct_keys::<
+                    <#ident #type_generics as starlark::values::UnpackValue<'v>>::Type,
+                    _,
+                >();
+            }
+        };
+
         impl #impl_generics starlark::values::UnpackValue<'v> for #ident #type_generics #where_clause {
             type Type = #union_type;
             type Error = #error_type;

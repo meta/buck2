@@ -438,6 +438,12 @@ impl ImplStarlarkValue {
             #where_clause
             {
             }
+
+            impl #impl_generics starlark::values::type_expr::Keyed<#lt> for #self_ty
+            #where_clause
+            {
+                type Key = Self;
+            }
         })
     }
 

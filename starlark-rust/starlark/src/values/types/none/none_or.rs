@@ -31,9 +31,12 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::none::NoneType;
 use crate::values::type_expr::Accepts;
+use crate::values::type_expr::DistinctArms;
+use crate::values::type_expr::HasArm;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::type_expr::accepts;
+use crate::values::type_expr::arms;
 
 /// Equivalent of a Rust [`Option`], where `None`
 /// is encoded as [`NoneType`](crate::values::none::NoneType).
@@ -97,6 +100,15 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for NoneOr<T> {
 }
 
 impl<'v, T: StarlarkTypeExprStable<'v>> StarlarkTypeExprStable<'v> for NoneOr<T> {}
+
+impl<'v, T> HasArm<'v, NoneType, arms::NoneArm> for NoneOr<T> {}
+
+impl<'v, K, P, T: HasArm<'v, K, P>> HasArm<'v, K, arms::Other<P>> for NoneOr<T> {}
+
+impl<'v, U, P, PT, T: DistinctArms<'v, U, PT>> DistinctArms<'v, U, arms::Both<P, PT>> for NoneOr<T> where
+    U: HasArm<'v, NoneType, P>
+{
+}
 
 impl<'v, T: StarlarkTypeExpr<'v>> Accepts<'v, NoneType, accepts::IsNone> for NoneOr<T> {}
 

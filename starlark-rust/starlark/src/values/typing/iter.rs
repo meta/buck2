@@ -142,6 +142,8 @@ impl<'fv> AllocFrozenRepresentation<'fv> for TypingIterable {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::OpenArm<'v> for StarlarkIter<T> {}
+
 #[cfg(test)]
 mod tests {
     use crate::assert;

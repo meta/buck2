@@ -209,6 +209,19 @@ macro_rules! starlark_recursive_type {
         $(#[doc = $docs])*
         $vis struct $marker;
 
+        // The arms of the type are those of its expression.
+        impl<$lt, K, P> $crate::values::type_expr::HasArm<$lt, K, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::HasArm<$lt, K, P>,
+        {
+        }
+
+        impl<$lt, U, P> $crate::values::type_expr::DistinctArms<$lt, U, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::DistinctArms<$lt, U, P>,
+        {
+        }
+
         impl<$lt> $crate::values::StarlarkTypeExpr<$lt> for $marker {
             type Get = <$unfolded as $crate::values::StarlarkTypeExpr<$lt>>::Get;
 

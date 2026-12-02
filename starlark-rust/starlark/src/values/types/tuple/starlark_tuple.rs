@@ -331,6 +331,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkTuple<'v, T>> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v> for StarlarkTuple<'v, T> {
+    type Key = StarlarkTuple<'v>;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::values::Heap;

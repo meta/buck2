@@ -54,6 +54,8 @@ impl<'v> UnpackValue<'v> for TypeType {
     }
 }
 
+impl<'v> crate::values::type_expr::OpenArm<'v> for TypeType {}
+
 #[cfg(test)]
 mod tests {
     use starlark_derive::starlark_module;

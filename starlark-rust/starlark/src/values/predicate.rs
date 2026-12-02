@@ -406,6 +406,8 @@ macro_rules! starlark_predicate_type {
         $(#[doc = $docs])*
         $vis struct $marker;
 
+        impl<$lt> $crate::values::type_expr::OpenArm<$lt> for $marker {}
+
         impl<$lt> $crate::values::StarlarkTypeExpr<$lt> for $marker {
             type Get = $handle;
 

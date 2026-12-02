@@ -379,6 +379,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkSet<'v, T>> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v> for StarlarkSet<'v, T> {
+    type Key = StarlarkSet<'v>;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::assert;

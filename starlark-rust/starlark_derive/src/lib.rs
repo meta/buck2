@@ -218,6 +218,9 @@ pub fn derive_no_serialize(input: proc_macro::TokenStream) -> proc_macro::TokenS
 /// written, whose type it is of, and that variant's conversion makes of it what the variant
 /// holds. A variant can hold another such enum.
 ///
+/// No two variants may be chosen by the same nominal type, so `list[A]` and `list[B]` are one
+/// variant, `list[A | B]`: see `starlark::values::type_expr::Keyed`.
+///
 /// The enum is not itself a type. Where a type is written, as in a `ValueOf` or as the item
 /// type of a list, the union is `TypeOf<'v, StrOrStrs<'v>>`, and a handle of it is read as
 /// the enum with `ValueOf::read` or `ValueOf::convert`.
@@ -258,8 +261,8 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 ///   is `complex` (the unfrozen heap; both with `frozen_vtable`), `frozen_vtable` alone is
 ///   `frozen` (the frozen heap). `by_hand` writes nothing, for a representation that is built
 ///   from a recipe rather than by value.
-/// - `type_expr = by_hand`: do not write the type's `StarlarkTypeExpr` and
-///   `StarlarkTypeExprStable` impls, nor make it a union payload. For a type that writes them
+/// - `type_expr = by_hand`: do not write the type's `StarlarkTypeExpr`,
+///   `StarlarkTypeExprStable` and `Keyed` impls. For a type that writes them
 ///   itself because its Rust type is generic and only one instantiation is the `StarlarkType`:
 ///   `StarlarkList<'v, T>` is `list[T]` for every `T` and the type `list` at `T = Value<'v>`.
 ///

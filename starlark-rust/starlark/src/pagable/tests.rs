@@ -48,8 +48,10 @@ use crate::pagable::starlark_deserialization_state_retained_bytes;
 use crate::pagable::starlark_deserialize_context::StarlarkDeserScope;
 use crate::pagable::starlark_serialization_state_retained_bytes;
 use crate::pagable::starlark_serialize_context::StarlarkSerState;
+use crate::pagable::vtable_register::VtableRegistered;
 use crate::singleton_heap_name;
 use crate::starlark_simple_value;
+use crate::typing::HasTyVTable;
 use crate::values::AllocFrozenValue;
 use crate::values::Deferred;
 use crate::values::FrozenHeap;
@@ -555,6 +557,48 @@ fn test_frozen_vtable_flag_round_trip() -> crate::Result<()> {
     assert_eq!(data.inner.unpack_str(), Some("inner"));
 
     Ok(())
+}
+
+/// A value type whose block is generic over a Rust type. No line registers the frozen vtable of
+/// an instantiation.
+#[derive(
+    Debug,
+    Display,
+    Allocative,
+    ProvidesStaticType,
+    NoSerialize,
+    StarlarkPagable
+)]
+#[display("GenericData({:?})", self.0)]
+struct GenericData<T: GenericPayload>(T);
+
+trait GenericPayload: std::fmt::Debug + Allocative + Send + Sync + 'static {}
+
+impl GenericPayload for u32 {}
+
+#[starlark_value(type = "GenericData")]
+impl<'v, T: GenericPayload> StarlarkValue<'v> for GenericData<T> where
+    Self: HasTyVTable + crate::any::ProvidesStaticType<'v>
+{
+}
+
+// SAFETY: A lie, which the test below shows: page-out does not find the vtable.
+unsafe impl<T: GenericPayload> VtableRegistered for GenericData<T> {}
+
+crate::register_ty_starlark_value!(GenericData<u32>);
+
+#[test]
+fn test_generic_value_round_trip() {
+    let heap = ErasingHeap::new();
+    let root = heap.alloc_simple(GenericData(17u32));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_generic_value"));
+
+    let error = round_trip_owned(heap_ref, root)
+        .expect_err("the vtable of a generic value is not registered");
+    assert!(
+        format!("{error:#}").contains("was not registered for serialization"),
+        "{error:#}"
+    );
 }
 
 /// A test type with a value field that references another value in the same heap.

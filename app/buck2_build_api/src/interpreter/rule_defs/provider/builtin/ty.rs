@@ -107,7 +107,11 @@ fn builtin_provider_typechecker_ty<'v, C: StarlarkValue<'v> + ProviderCallableLi
         .expect("creator func is not a function")
         .callable()
         .dupe();
-    ty_provider_callable::<C>(ty_callable).unwrap()
+    ty_provider_callable::<C>(
+        TypeInstanceId::from_identity(Buck2TypeIdDomain::BuiltinProvider, &(C::TYPE, "callable")),
+        ty_callable,
+    )
+    .unwrap()
 }
 
 /// For providers whose attributes come from a custom methods table.

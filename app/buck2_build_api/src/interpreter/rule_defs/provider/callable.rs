@@ -454,7 +454,13 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
             )?;
             // The frozen representation is the one with a registered typing vtable; both
             // representations' vtables are the type's.
-            let ty_callable = ty_provider_callable::<FrozenUserProviderCallable>(creator_func)?;
+            let ty_callable = ty_provider_callable::<FrozenUserProviderCallable>(
+                TypeInstanceId::from_identity(
+                    Buck2TypeIdDomain::UserProvider,
+                    &(&*provider_id, "callable"),
+                ),
+                creator_func,
+            )?;
             buck2_error::Ok(UserProviderCallableNamed {
                 id: provider_id.dupe(),
                 signature,

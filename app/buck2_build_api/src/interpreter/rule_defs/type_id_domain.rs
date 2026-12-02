@@ -18,7 +18,8 @@ use starlark::values::typing::TypeIdDomain;
 /// [`TypeIdDomain`]s for buck2-defined nominal types.
 #[derive(Copy, Clone, Dupe, Debug, Eq, PartialEq)]
 pub enum Buck2TypeIdDomain {
-    /// A user-defined `provider(...)` type.
+    /// A user-defined `provider(...)` type: the type of its instances and the type of its
+    /// callable. The identity passed to `from_identity` says which.
     UserProvider,
     /// A transitive set definition.
     TransitiveSet,

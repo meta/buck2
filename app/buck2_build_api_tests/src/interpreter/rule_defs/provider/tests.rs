@@ -231,10 +231,8 @@ fn test_typechecker_tells_two_provider_types_apart() {
             "#
         ))
         .unwrap();
-    // FIXME: The typechecker takes every provider type of a `provider(..)` for the same type,
-    // and so refuses what only the second of the two takes.
-    tester.run_starlark_bzl_test_expecting_error(
-        indoc!(
+    tester
+        .run_starlark_bzl_test(indoc!(
             r#"
             FooInfo = provider(fields = {"foo": int})
             BarInfo = provider(fields = {"bar": int})
@@ -251,7 +249,6 @@ fn test_typechecker_tells_two_provider_types_apart() {
                 choose_foo_info(True)
                 choose_bar_info(False)
             "#
-        ),
-        "Unexpected parameter named `bar`",
-    );
+        ))
+        .unwrap();
 }

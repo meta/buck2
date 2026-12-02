@@ -449,6 +449,13 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
                 "Attribute function cannot types are not implemented",
             ));
         }
+        if speculative_exec_safe {
+            return Err(syn::Error::new(
+                sig_span,
+                "`speculative_exec_safe` says nothing on an attribute: an attribute is not read \
+                 at compile time",
+            ));
+        }
         Ok(StarStmt::Attr(StarAttr {
             name: func.sig.ident,
             this,

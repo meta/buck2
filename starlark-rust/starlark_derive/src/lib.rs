@@ -139,8 +139,9 @@ pub fn starlark_module(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// Each function is marked `#[starlark(method)]` or `#[starlark(attribute)]`. Its first
 /// parameter is the receiver, named `this`, of a Rust type that converts from the table's
 /// type `T`: `&T`, `ValueTyped<'v, T>`, `ValueOf<'v, T>`, a view. An attribute has no other
-/// parameter but an optional `Heap<'v>`. The other parameters of a method, their attributes,
-/// the function's attributes and the doc comment are as for a function of
+/// parameter but an optional `Heap<'v>`, and is not marked `speculative_exec_safe`: it is not
+/// read at compile time. The other parameters of a method, their attributes, the function's
+/// attributes and the doc comment are as for a function of
 /// [`#[starlark_module]`](macro@starlark_module).
 ///
 /// The members interoperate with `dir()`, `getattr()` and `hasattr()`. If a desired name is

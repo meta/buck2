@@ -1227,6 +1227,23 @@ mod tests {
         assert::eq("x = set([1, 3, 2]); x.update(x); list(x)", "[1, 3, 2]")
     }
 
+    /// FIXME: The specification has these four take any number of collections, none included:
+    /// "`S.union(*others)`", "It is permissible to call `union` without any arguments; this
+    /// returns a copy of the set `S`."
+    #[test]
+    fn test_union_intersection_difference_and_update_take_one_collection() {
+        for method in ["union", "intersection", "difference", "update"] {
+            assert::fail(
+                &format!("set([1, 2, 3]).{method}()"),
+                "Wrong number of positional arguments, expected 1, got 0",
+            );
+            assert::fail(
+                &format!("set([1, 2, 3]).{method}([1], [2])"),
+                "Wrong number of positional arguments, expected 1, got 2",
+            );
+        }
+    }
+
     #[test]
     fn test_update_frozen_set_cannot_be_updated_with_self() {
         let mut a = Assert::new();

@@ -17,12 +17,16 @@
 
 //! Implementation of StarlarkSerializeContext.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::mem;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
 use allocative::size_of_reachable;
@@ -71,6 +75,46 @@ pub(crate) struct ChunkEntry {
     /// Sorted within-chunk byte offsets of each value payload pointer.
     /// `binary_search`able for O(log V_c) within-chunk lookup.
     payload_offsets: Box<[u32]>,
+    /// Set, with the write lock on [`StarlarkSerState::chunks`] held, when the index stops
+    /// holding this entry: its heap is gone, or the heap was registered again.
+    removed: AtomicBool,
+}
+
+/// A chunk that a pointer lookup on this thread found.
+struct RecentChunk {
+    /// [`StarlarkSerState::id`] of the state whose index held the chunk.
+    state: u64,
+    /// The chunk's addresses: from `base` up to, not including, `end`.
+    base: usize,
+    end: usize,
+    entry: Arc<ChunkEntry>,
+}
+
+/// How many chunks a thread remembers.
+const RECENT_CHUNKS: usize = 8;
+
+thread_local! {
+    /// The chunks this thread's lookups found last, the latest first.
+    ///
+    /// Serializing a value looks up every value it points to, and those are mostly in a few
+    /// chunks: the value's own, and those of what it was built from. Finding a chunk in the
+    /// index takes a lock that every serializing thread shares, so a thread asks the chunks
+    /// it found last before it asks the index.
+    ///
+    /// A thread keeps these entries alive until later lookups replace them.
+    static RECENT: RefCell<[Option<RecentChunk>; RECENT_CHUNKS]> =
+        const { RefCell::new([const { None }; RECENT_CHUNKS]) };
+}
+
+/// The next [`StarlarkSerState::id`].
+static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Where a chunk's entry says the index of one of its values is.
+enum ValueIndex {
+    /// Here, unless the pointer is to no value of the chunk.
+    Known(Option<u32>),
+    /// In the page-in recipe that this heap retains.
+    InRecipeOf(FrozenHeapPtr),
 }
 
 #[derive(Allocative)]
@@ -83,6 +127,8 @@ struct ResidentHeapEntry {
 /// Shared resident-heap state owned by the pagable storage backend.
 #[derive(Allocative)]
 pub(crate) struct StarlarkSerState {
+    /// Unlike that of any other state the process has had.
+    id: u64,
     /// Per-chunk index keyed by chunk base address.
     chunks: RwLock<BTreeMap<usize, Arc<ChunkEntry>>>,
     /// Exact heap registrations used when resolving pointers for serialization.
@@ -104,6 +150,7 @@ pub fn starlark_serialization_state_retained_bytes(storage: &StorageContext) -> 
 impl StarlarkSerState {
     pub(crate) fn new() -> Self {
         Self {
+            id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             chunks: RwLock::new(BTreeMap::new()),
             registered_heaps: DashMap::new(),
         }
@@ -128,6 +175,7 @@ impl StarlarkSerState {
                     uses_recipe_indices,
                     values_before: info.values_before,
                     payload_offsets: info.payload_offsets.into_boxed_slice(),
+                    removed: AtomicBool::new(false),
                 });
                 (base, entry)
             })
@@ -136,7 +184,9 @@ impl StarlarkSerState {
         {
             let mut chunks = self.chunks.write().expect("chunks lock poisoned");
             for (base, entry) in &chunks_by_value_index {
-                chunks.insert(base.addr(), entry.dupe());
+                if let Some(replaced) = chunks.insert(base.addr(), entry.dupe()) {
+                    replaced.removed.store(true, Ordering::Release);
+                }
             }
         }
         // Publish the heap after its chunks so a completed registration is
@@ -231,8 +281,9 @@ impl StarlarkSerState {
             if chunks
                 .get(&base)
                 .is_some_and(|entry| entry.heap_ptr == heap_ptr)
+                && let Some(removed) = chunks.remove(&base)
             {
-                chunks.remove(&base);
+                removed.removed.store(true, Ordering::Release);
             }
         }
     }
@@ -275,34 +326,64 @@ impl StarlarkSerState {
     /// retain their original recipe index because lazy allocation order can
     /// differ from serialized order.
     pub(crate) fn lookup_ptr(&self, raw_ptr: usize) -> Option<(HeapRefId, u32)> {
-        let (base, entry) = {
-            let chunks = self.chunks.read().expect("chunks lock poisoned");
-            let (&base, entry) = chunks.range(..=raw_ptr).next_back()?;
-            if raw_ptr >= base + entry.size as usize {
-                return None;
+        let (heap_id, value_index) = RECENT.with_borrow_mut(|recent| {
+            let found = recent.iter().position(|chunk| {
+                chunk.as_ref().is_some_and(|chunk| {
+                    (chunk.base..chunk.end).contains(&raw_ptr)
+                        && chunk.state == self.id
+                        && !chunk.entry.removed.load(Ordering::Acquire)
+                })
+            });
+            match found {
+                Some(found) => recent[..=found].rotate_right(1),
+                None => {
+                    let chunk = self.find_chunk(raw_ptr)?;
+                    recent.rotate_right(1);
+                    recent[0] = Some(chunk);
+                }
             }
-            (base, entry.dupe())
+            let RecentChunk { base, entry, .. } = recent[0].as_ref()?;
+            let value_index = if entry.uses_recipe_indices {
+                ValueIndex::InRecipeOf(entry.heap_ptr)
+            } else {
+                let within_chunk_offset = (raw_ptr - base) as u32;
+                // `FrozenFrozenHeap` uses `Arena<ChunkAllocator>` (`Up` direction):
+                // sorted-ascending offsets match allocation order, so the
+                // binary_search index is the within-chunk alloc index `k`.
+                let k = entry.payload_offsets.binary_search(&within_chunk_offset);
+                ValueIndex::Known(k.ok().map(|k| entry.values_before + k as u32))
+            };
+            Some((entry.heap_id, value_index))
+        })?;
+
+        let value_index = match value_index {
+            ValueIndex::Known(value_index) => value_index?,
+            ValueIndex::InRecipeOf(heap_ptr) => {
+                let heap = {
+                    let resident = self.registered_heaps.get(&heap_ptr)?;
+                    resident.heap.dupe()
+                }
+                .upgrade()?;
+                heap.deser_state()?.original_value_index(raw_ptr)?
+            }
         };
+        Some((heap_id, value_index))
+    }
 
-        if entry.uses_recipe_indices {
-            let heap = {
-                let resident = self.registered_heaps.get(&entry.heap_ptr)?;
-                resident.heap.dupe()
-            }
-            .upgrade()?;
-            let value_index = heap.deser_state()?.original_value_index(raw_ptr)?;
-            return Some((entry.heap_id, value_index));
+    /// The chunk that `raw_ptr` points into, from the index.
+    fn find_chunk(&self, raw_ptr: usize) -> Option<RecentChunk> {
+        let chunks = self.chunks.read().expect("chunks lock poisoned");
+        let (&base, entry) = chunks.range(..=raw_ptr).next_back()?;
+        let end = base + entry.size as usize;
+        if raw_ptr >= end {
+            return None;
         }
-
-        let within_chunk_offset = (raw_ptr - base) as u32;
-        // `FrozenFrozenHeap` uses `Arena<ChunkAllocator>` (`Up` direction):
-        // sorted-ascending offsets match allocation order, so the
-        // binary_search index is the within-chunk alloc index `k`.
-        let k = entry
-            .payload_offsets
-            .binary_search(&within_chunk_offset)
-            .ok()? as u32;
-        Some((entry.heap_id, entry.values_before + k))
+        Some(RecentChunk {
+            state: self.id,
+            base,
+            end,
+            entry: entry.dupe(),
+        })
     }
 
     /// A value reachable from the source heap may be owned by any transitive heap

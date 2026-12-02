@@ -36,7 +36,7 @@ use quote::format_ident;
 use quote::quote;
 
 /// The comma-separated arguments of a `#[starlark(..)]` attribute.
-fn attr_items(attr: &syn::Attribute) -> Vec<TokenStream> {
+pub(crate) fn attr_items(attr: &syn::Attribute) -> Vec<TokenStream> {
     let syn::Meta::List(list) = &attr.meta else {
         return Vec::new();
     };
@@ -119,7 +119,11 @@ fn with_turbofish(self_ty: &syn::Type) -> TokenStream {
 }
 
 /// `tokens` with `Self` named: `Self::Get` is the type's `Get`, and `Self` is `self_ty`.
-fn name_self(tokens: TokenStream, self_ty: &syn::Type, lt: &syn::Lifetime) -> TokenStream {
+pub(crate) fn name_self(
+    tokens: TokenStream,
+    self_ty: &syn::Type,
+    lt: &syn::Lifetime,
+) -> TokenStream {
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let mut out = TokenStream::new();
     let mut i = 0;

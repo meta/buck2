@@ -314,23 +314,32 @@ pub trait StarlarkType<'v>:
     /// These members have `dir`/`getattr`/`hasattr` properly implemented, so it is the
     /// preferred way to go if possible.
     ///
-    /// `#[starlark_value(methods = ..)]` sets it, from the `#[starlark_module]` it names:
+    /// [`#[starlark_value]`](crate::values::starlark_value) sets it, from the functions of
+    /// the block that are marked as a method or an attribute:
     ///
     /// ```ignore
-    /// #[starlark_module]
-    /// fn foo_methods(builder: &mut MethodsBuilder) {
+    /// #[starlark_value(type = "foo")]
+    /// impl<'v> StarlarkValue<'v> for Foo {
+    ///     /// The name.
     ///     #[starlark(attribute)]
-    ///     fn name<'v>(this: &'v Foo) -> starlark::Result<&'v str> {
+    ///     fn name(this: &'v Self) -> starlark::Result<&'v str> {
     ///         Ok(this.name.as_str())
     ///     }
-    /// }
     ///
-    /// #[starlark_value(type = "foo", methods = foo_methods)]
-    /// impl<'v> StarlarkValue<'v> for Foo {}
+    ///     /// The name, `n` times.
+    ///     #[starlark(method)]
+    ///     fn repeat(this: &Self, #[starlark(default = 2)] n: u32) -> starlark::Result<String> {
+    ///         Ok(this.name.repeat(n as usize))
+    ///     }
+    /// }
     /// ```
     ///
+    /// Members that are declared apart from the block are a
+    /// [`MemberTable`](crate::environment::MemberTable), which the block names with
+    /// `methods = TABLE`; a type can have both.
+    ///
     /// The vtable holds the table, and a lookup of `x.name` reads it from there, without a
-    /// call. A type whose modules are not in scope where it is defined has a
+    /// call. A type whose tables are not in scope where it is defined has a
     /// [`LateMemberTable`](crate::environment::LateMemberTable) here. When migrating from `StarlarkAttrs`, remove field-level `#[starlark(skip)]`
     /// and `#[starlark(clone)]` attributes. Omit getters for skipped fields, and
     /// return borrowed or preallocated values instead of cloning expensive fields.

@@ -26,6 +26,7 @@ mod any_lifetime;
 mod bc;
 mod constructor;
 mod freeze;
+mod members;
 mod membership;
 mod module;
 mod pagable_brand;
@@ -264,8 +265,18 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 ///   itself because its Rust type is generic and only one instantiation is the `StarlarkType`:
 ///   `StarlarkList<'v, T>` is `list[T]` for every `T` and the type `list` at `T = Value<'v>`.
 ///
+/// - `methods = TABLE`: a [`#[starlark_methods]`](macro@starlark_methods) table of members of
+///   the type that are declared apart from the block.
+///
 /// At most one of `skip_vtable`, `no_freeze`, `frozen_vtable` may be given, and at most one
 /// of `no_freeze` and `alloc`.
+///
+/// A function of the block that is marked `#[starlark(method)]` or `#[starlark(attribute)]`
+/// is a method or an attribute of the type, and not a function of the trait, whatever its
+/// name. It is written as in a `#[starlark_methods]` table, with `Self` for the type and the
+/// block's `'v`: its `this` is `&Self`, `Self::Get`, `ValueOf<'v, Self>` or another conversion
+/// from the type. A block that is generic over a type has no such functions, since their
+/// table is a `static`. The doc comment of the block is the type's documentation.
 ///
 /// `equals`, `compare`, `write_hash`, `at`, `is_in`, `length` and the operators (`add`, `mul`,
 /// `minus` and the rest) may be written in the block with a typed signature, in which case

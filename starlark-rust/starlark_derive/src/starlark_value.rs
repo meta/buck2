@@ -24,6 +24,9 @@ use syn::spanned::Spanned;
 
 use crate::constructor::constructor_module;
 use crate::constructor::take_constructor;
+use crate::members::is_declared_in_block;
+use crate::members::members_table;
+use crate::members::take_members;
 use crate::membership::memberships_impl;
 use crate::membership::take_memberships;
 use crate::typed_behaviour::Typing;
@@ -241,7 +244,7 @@ struct ImplStarlarkValue {
 fn is_get_item(item: &syn::ImplItem) -> bool {
     match item {
         syn::ImplItem::Type(t) => t.ident == "Get",
-        syn::ImplItem::Fn(f) => f.sig.ident == "get",
+        syn::ImplItem::Fn(f) => f.sig.ident == "get" && !is_declared_in_block(f),
         _ => false,
     }
 }
@@ -251,10 +254,12 @@ fn is_get_item(item: &syn::ImplItem) -> bool {
 fn is_representation_item(item: &syn::ImplItem) -> bool {
     match item {
         syn::ImplItem::Type(t) => t.ident == "Type",
-        syn::ImplItem::Fn(f) => matches!(
-            f.sig.ident.to_string().as_str(),
-            "type_matches_value" | "as_type_compiled_dyn" | "is_special" | "get_typed"
-        ),
+        syn::ImplItem::Fn(f) => {
+            matches!(
+                f.sig.ident.to_string().as_str(),
+                "type_matches_value" | "as_type_compiled_dyn" | "is_special" | "get_typed"
+            ) && !is_declared_in_block(f)
+        }
         _ => false,
     }
 }
@@ -497,10 +502,14 @@ impl ImplStarlarkValue {
             && !name.chars().any(|c| c.is_ascii_lowercase())
     }
 
-    /// For `methods = ..`: the table of the type's members as its `MEMBERS`. Also the items
-    /// that go before the block: the function that says a table is this type's, and for a
-    /// type with two modules the table of both.
-    fn methods(&self) -> syn::Result<(proc_macro2::TokenStream, Vec<syn::ImplItem>)> {
+    /// The table of the type's members as its `MEMBERS`: the table or the modules that
+    /// `methods = ..` names, and `own`, the table of the members written in the block. Also
+    /// the items that go before the block: the function that says a table is this type's,
+    /// and for a type whose members come from two places the table of both.
+    fn methods(
+        &self,
+        own: Option<&syn::Ident>,
+    ) -> syn::Result<(proc_macro2::TokenStream, Vec<syn::ImplItem>)> {
         let members_const = |members: syn::Expr| -> Vec<syn::ImplItem> {
             vec![syn::parse_quote! {
                 const MEMBERS: std::option::Option<starlark::environment::MemberTableRef<Self>> =
@@ -517,27 +526,56 @@ impl ImplStarlarkValue {
             );
             std::hash::Hasher::finish(&hasher)
         };
-        match self.attrs.methods.as_slice() {
-            [] => Ok((proc_macro2::TokenStream::new(), Vec::new())),
-            // A table of members is the table of this type only if the type the table is
-            // declared for takes this one. That is asked in a function outside of the block: a
-            // `where Self: ProvidesStaticType<'v>` on the block would make the static type
-            // opaque inside of it.
-            [table] if Self::names_table(table) => {
-                let for_type = quote::format_ident!("__starlark_members_{:016x}", hash);
-                let params = &self.input.generics.params;
-                let self_ty = &self.input.self_ty;
+        let both = || quote::format_ident!("__STARLARK_MEMBERS_{:016X}", hash);
+        // A table of members as the table of this type, which it is only if the type the table
+        // is declared for takes this one. That is asked in a function outside of the block: a
+        // `where Self: ProvidesStaticType<'v>` on the block would make the static type opaque
+        // inside of it.
+        let for_this_type = |table: &dyn ToTokens, span: proc_macro2::Span| {
+            let for_type = quote::format_ident!("__starlark_members_{:016x}", hash);
+            let params = &self.input.generics.params;
+            let self_ty = &self.input.self_ty;
+            let function = quote_spanned! { span =>
+                #[allow(unused_lifetimes)]
+                const fn #for_type<#params>() -> starlark::environment::MemberTableRef<#self_ty> {
+                    #table.for_type::<#self_ty, _>()
+                }
+            };
+            (function, members_const(syn::parse_quote! { #for_type() }))
+        };
+        match (self.attrs.methods.as_slice(), own) {
+            ([], None) => Ok((proc_macro2::TokenStream::new(), Vec::new())),
+            ([], Some(own)) => Ok(for_this_type(own, own.span())),
+            ([table], None) if Self::names_table(table) => Ok(for_this_type(table, table.span())),
+            ([table], Some(own)) if Self::names_table(table) => {
+                let both = both();
+                let static_ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
+                let concat: syn::Expr = syn::parse_quote_spanned! { table.span() =>
+                    starlark::environment::MemberTable::concat(&#table, &#own)
+                };
+                let (function, members) = for_this_type(&both, table.span());
                 Ok((
-                    quote_spanned! { table.span() =>
-                        #[allow(unused_lifetimes)]
-                        const fn #for_type<#params>() -> starlark::environment::MemberTableRef<#self_ty> {
-                            #table.for_type::<#self_ty, _>()
-                        }
+                    quote! {
+                        static #both: starlark::environment::MemberTable<
+                            #static_ty,
+                            [starlark::environment::Member;
+                                starlark::environment::concat_slots(
+                                    starlark::environment::slots(&#table),
+                                    starlark::environment::slots(&#own),
+                                )],
+                        > = #concat;
+
+                        #function
                     },
-                    members_const(syn::parse_quote! { #for_type() }),
+                    members,
                 ))
             }
-            [module] => {
+            (modules, Some(_)) => Err(syn::Error::new_spanned(
+                &modules[0],
+                "a block with methods written in it can name one table of members besides, and \
+                 no `#[starlark_module]`",
+            )),
+            ([module], None) => {
                 let members = Self::module_static(module, "MEMBERS");
                 Ok((
                     proc_macro2::TokenStream::new(),
@@ -546,7 +584,7 @@ impl ImplStarlarkValue {
                     }),
                 ))
             }
-            modules => {
+            (modules, None) => {
                 let (first, second) = (&modules[0], &modules[1]);
                 if let Some(table) = modules.iter().find(|m| Self::names_table(m)) {
                     return Err(syn::Error::new_spanned(
@@ -555,7 +593,7 @@ impl ImplStarlarkValue {
                          members is named alone",
                     ));
                 }
-                let members = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", hash);
+                let members = both();
                 let (first_members, second_members) = (
                     Self::module_static(first, "MEMBERS"),
                     Self::module_static(second, "MEMBERS"),
@@ -671,11 +709,12 @@ impl ImplStarlarkValue {
         Ok(flags)
     }
 
-    /// Find a function with given name.
+    /// Find the function of the trait with given name. A method, an attribute or the
+    /// constructor of that name is not it.
     fn find_fn(&self, name: &str) -> Option<syn::ImplItemFn> {
         self.input.items.iter().find_map(|item| {
             if let syn::ImplItem::Fn(fn_) = item {
-                if fn_.sig.ident == name {
+                if fn_.sig.ident == name && !is_declared_in_block(fn_) {
                     Some(fn_.clone())
                 } else {
                     None
@@ -1134,8 +1173,24 @@ impl ImplStarlarkValue {
         let type_expr_impl = self.type_expr_impl(get_items)?;
         let constructor = take_constructor(&mut items)?;
         let symbol = self.type_symbol(constructor.as_ref())?;
+        let members = take_members(&mut items);
         let memberships = take_memberships(&mut items)?;
-        let (before, members_const) = self.methods()?;
+        let (own_table, own) = if members.is_empty() {
+            (None, None)
+        } else {
+            if self.generics_shape() == GenericsShape::Other {
+                return Err(syn::Error::new_spanned(
+                    &members[0].sig.ident,
+                    "a block that is generic over a type cannot have methods written in it: a \
+                     table of members is a `static`. Write them as a `#[starlark_methods]` \
+                     table and name it with `methods = ..`",
+                ));
+            }
+            let static_ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
+            let (table, name) = members_table(&members, &self.input.self_ty, &static_ty, lt)?;
+            (Some(table), Some(name))
+        };
+        let (before, members_const) = self.methods(own.as_ref())?;
         let mut always_hashes = None;
         let mut typed = TypedMethods::new();
         for item in &mut items {
@@ -1216,6 +1271,8 @@ impl ImplStarlarkValue {
         }
         let memberships = memberships_impl(&memberships, &self.input, lt);
         Ok(quote! {
+            #own_table
+
             #before
 
             #symbol

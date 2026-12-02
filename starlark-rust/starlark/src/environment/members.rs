@@ -498,6 +498,25 @@ impl<T, const S: usize> MemberTable<T, [Member; S]> {
         }
     }
 
+    /// The table of the members of two tables, the first's before the second's, for a type
+    /// that both take: a type that names a table and has members written in its block.
+    /// `#[starlark_value]` writes this. As for [`new`](Self::new), `S` is a power of two that
+    /// leaves the table at most half full.
+    #[doc(hidden)]
+    pub const fn concat<T1, Path1, const A: usize, T2, Path2, const B: usize>(
+        first: &MemberTable<T1, [Member; A]>,
+        second: &MemberTable<T2, [Member; B]>,
+    ) -> MemberTable<T, [Member; S]>
+    where
+        T1: Accepts<'static, T, Path1>,
+        T2: Accepts<'static, T, Path2>,
+    {
+        MemberTable {
+            receiver: PhantomData,
+            members: Members::concat(&first.members, &second.members),
+        }
+    }
+
     /// The table as the table of the type `X`, which `T` has to take.
     ///
     /// `#[starlark_value(methods = ..)]` writes this. The types are compared without their
@@ -512,6 +531,13 @@ impl<T, const S: usize> MemberTable<T, [Member; S]> {
         let members: &'static Members = &self.members;
         MemberTableRef(NonNull::from_ref(members), PhantomData)
     }
+}
+
+/// The number of slots of `table`, for the type of a table that is put together from two.
+#[doc(hidden)]
+pub const fn slots<T, const S: usize>(table: &MemberTable<T, [Member; S]>) -> usize {
+    let _ = table;
+    S
 }
 
 /// The table of members of the type `X`, as

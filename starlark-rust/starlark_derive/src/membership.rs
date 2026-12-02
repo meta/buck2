@@ -50,9 +50,10 @@ impl syn::parse::Parse for Implements {
         if name != "implements" {
             return Err(syn::Error::new_spanned(
                 name,
-                "unknown attribute; in a `#[starlark_value]` block `#[starlark(implements = P)]` \
-                 marks a membership of the predicate type `P` and `#[starlark(constructor)]` \
-                 the type's constructor",
+                "unknown attribute; in a `#[starlark_value]` block `#[starlark(method)]` marks a \
+                 method, `#[starlark(attribute)]` an attribute, `#[starlark(constructor)]` the \
+                 type's constructor and `#[starlark(implements = P)]` a membership of the \
+                 predicate type `P`",
             ));
         }
         input.parse::<syn::Token![=]>()?;

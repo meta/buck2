@@ -16,6 +16,7 @@
  */
 
 use allocative::Allocative;
+use either::Either;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkPagable;
 use starlark_derive::starlark_methods;
@@ -263,4 +264,106 @@ fn test_a_type_has_the_members_of_modules_added_when_the_program_starts() {
         "dir(x)",
     );
     a.fail("x.six", "no attribute `six`");
+}
+
+#[derive(
+    Debug,
+    derive_more::Display,
+    ProvidesStaticType,
+    NoSerialize,
+    Allocative,
+    StarlarkPagable
+)]
+#[display("{:?}", self)]
+struct Shelf {
+    books: i32,
+}
+
+#[derive(
+    Debug,
+    derive_more::Display,
+    ProvidesStaticType,
+    NoSerialize,
+    Allocative,
+    StarlarkPagable
+)]
+#[display("{:?}", self)]
+struct Crate {
+    books: i32,
+}
+
+/// What a shelf and a crate both have.
+#[starlark_methods]
+static HOLDS_BOOKS: MemberTable<Either<Shelf, Crate>> = {
+    #[starlark(attribute)]
+    fn books(this: Either<&Shelf, &Crate>) -> anyhow::Result<i32> {
+        Ok(match this {
+            Either::Left(shelf) => shelf.books,
+            Either::Right(a_crate) => a_crate.books,
+        })
+    }
+};
+
+/// A shelf of books.
+#[starlark_value(type = "shelf", methods = HOLDS_BOOKS)]
+impl<'v> StarlarkValue<'v> for Shelf
+where
+    Self: ProvidesStaticType<'v>,
+{
+    fn length(this: &Self) -> crate::Result<i32> {
+        Ok(this.books)
+    }
+
+    /// An attribute that is named like the operator above.
+    #[starlark(attribute)]
+    fn length(this: &Self) -> anyhow::Result<String> {
+        Ok(format!("{} books", this.books))
+    }
+
+    /// A method that is named like the function of the type that reads a value.
+    #[starlark(method)]
+    fn get(this: &Self, #[starlark(default = 0)] more: i32) -> anyhow::Result<i32> {
+        Ok(this.books + more)
+    }
+
+    #[starlark(method)]
+    fn itself(this: ValueTyped<'v, Self>) -> anyhow::Result<ValueTyped<'v, Self>> {
+        Ok(this)
+    }
+}
+
+#[starlark_value(type = "crate", methods = HOLDS_BOOKS)]
+impl<'v> StarlarkValue<'v> for Crate {}
+
+#[test]
+fn test_methods_and_attributes_are_written_in_the_block() {
+    let mut a = Assert::new();
+    a.globals_add(|g| {
+        g.set("shelf", Shelf { books: 3 });
+        g.set("box", Crate { books: 5 });
+    });
+    // An operator and an attribute of one name are two things.
+    a.eq("3", "len(shelf)");
+    a.eq("'3 books'", "shelf.length");
+    a.eq("3", "shelf.get()");
+    a.eq("5", "shelf.get(more = 2)");
+    a.eq("3", "len(shelf.itself())");
+    // The members of the table it names, and its own.
+    a.eq("3", "shelf.books");
+    a.eq("['books', 'get', 'itself', 'length']", "dir(shelf)");
+    // The other type has the shared table and nothing else.
+    a.eq("5", "box.books");
+    a.eq("['books']", "dir(box)");
+    a.fail("box.get()", "no attribute `get`");
+
+    let shelf = crate::docs::DocType::from_starlark_value::<Shelf>();
+    assert_eq!(
+        shelf.docs.unwrap().summary,
+        "A shelf of books.",
+        "the block's doc comment is the type's documentation, and the table's is not",
+    );
+    assert_eq!(
+        shelf.members.keys().collect::<Vec<_>>(),
+        ["books", "get", "itself", "length"]
+    );
 }

@@ -97,6 +97,19 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for NoneOr<T> {
             T::get(value).map(Some)
         }
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        value.is_none() || T::has_key(value)
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        if T::has_key(value) {
+            T::mismatch(value)
+        } else {
+            (Self::starlark_type_repr(), None)
+        }
+    }
 }
 
 impl<'v, T: StarlarkTypeExprStable<'v>> StarlarkTypeExprStable<'v> for NoneOr<T> {}

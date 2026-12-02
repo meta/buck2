@@ -205,6 +205,6 @@ fn test_dep_attr_providers_are_provider_types() {
         .unwrap();
     tester.run_starlark_bzl_test_expecting_error(
         "attrs.dep(providers = [DefaultInfo, 1])\n",
-        "Type of parameter `providers` doesn't match, expected `list[ProviderCallable] | tuple[ProviderCallable, ...]`, actual `list (repr: [DefaultInfo, 1])`",
+        "Type of parameter `providers` doesn't match, expected `list[ProviderCallable]`, actual `list (repr: [DefaultInfo, 1])`: item 1 is `int (repr: 1)`, not a `ProviderCallable`",
     );
 }

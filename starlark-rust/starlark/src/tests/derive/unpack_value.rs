@@ -250,10 +250,10 @@ fn test_error_for_a_value_that_is_not_of_the_union() {
     // A list, which one arm is for, with an item that is not a `str`.
     a.fail(
         r#"takes_str_or_strs(["a", 1])"#,
-        "Type of parameter `x` doesn't match, expected `str | list[str]`, actual `list (repr: [\"a\", 1])`",
+        "Type of parameter `x` doesn't match, expected `list[str]`, actual `list (repr: [\"a\", 1])`: item 1 is `int (repr: 1)`, not a `str`",
     );
     a.fail(
         r#""abc".startswith((1, "a"))"#,
-        "Type of parameter `prefix` doesn't match, expected `str | tuple[str, ...]`, actual `tuple (repr: (1, \"a\"))`",
+        "Type of parameter `prefix` doesn't match, expected `tuple[str, ...]`, actual `tuple (repr: (1, \"a\"))`: item 0 is `int (repr: 1)`, not a `str`",
     );
 }

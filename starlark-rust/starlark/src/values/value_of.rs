@@ -104,7 +104,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     #[inline]
     pub fn new_err(value: Value<'v>) -> crate::Result<Self> {
         Self::new(value)
-            .ok_or_else(|| crate::values::unpack::expected_type_error(value, T::starlark_type_repr))
+            .ok_or_else(|| crate::values::unpack::expected_type_error(value, T::mismatch))
     }
 
     /// `value`, which the caller knows to be a `T`: it was just checked, or just built from

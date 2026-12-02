@@ -30,16 +30,32 @@ use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 
-/// The error for a value that is not of the type `ty` names.
-#[cold]
-pub(crate) fn expected_type_error(value: Value<'_>, ty: fn() -> Ty) -> crate::Error {
-    #[derive(thiserror::Error, Debug)]
-    #[error("Expected `{0}`, but got `{1}`")]
-    struct IncorrectType(Ty, String);
+/// What an error about a `value` that is not of a type says of the type: its
+/// [`mismatch`](StarlarkTypeExpr::mismatch), as the type that was expected and what follows the
+/// value in the message.
+fn expected<'v>(value: Value<'v>, mismatch: Mismatch<'v>) -> (Ty, String) {
+    let (ty, why) = mismatch(value);
+    let why = match why {
+        Some(why) => format!(": {why}"),
+        None => String::new(),
+    };
+    (ty, why)
+}
 
+/// [`StarlarkTypeExpr::mismatch`] of a type, as the errors here take it: they are not generic.
+pub(crate) type Mismatch<'v> = fn(Value<'v>) -> (Ty, Option<String>);
+
+/// The error for a value that is not of the type whose `mismatch` this is.
+#[cold]
+pub(crate) fn expected_type_error<'v>(value: Value<'v>, mismatch: Mismatch<'v>) -> crate::Error {
+    #[derive(thiserror::Error, Debug)]
+    #[error("Expected `{0}`, but got `{1}`{2}")]
+    struct IncorrectType(Ty, String, String);
+
+    let (ty, why) = expected(value, mismatch);
     crate::Error::new_runtime_type(
         crate::RuntimeTypeErrorKind::ValueUnpack,
-        IncorrectType(ty(), value.to_string_for_type_error()),
+        IncorrectType(ty, value.to_string_for_type_error(), why),
     )
 }
 
@@ -316,8 +332,7 @@ pub trait UnpackValue<'v>: Sized {
     /// [`unpack_value`](Self::unpack_value), with an error instead of `None`.
     #[inline(always)] // A step of a conversion: see `unpack_then`.
     fn unpack_value_err(value: Value<'v>) -> crate::Result<Self> {
-        Self::unpack_value(value)?
-            .ok_or_else(|| expected_type_error(value, Self::Type::starlark_type_repr))
+        Self::unpack_value(value)?.ok_or_else(|| expected_type_error(value, Self::Type::mismatch))
     }
 
     /// [`unpack_value`](Self::unpack_value), with an error about a parameter's type instead of
@@ -325,18 +340,19 @@ pub trait UnpackValue<'v>: Sized {
     #[inline(always)] // A step of a conversion: see `unpack_then`.
     fn unpack_param(value: Value<'v>) -> crate::Result<Self> {
         #[cold]
-        fn error<'v>(value: Value<'v>, ty: fn() -> Ty) -> crate::Error {
+        fn error<'v>(value: Value<'v>, mismatch: Mismatch<'v>) -> crate::Error {
             #[derive(thiserror::Error, Debug)]
-            #[error("Type of parameters mismatch, expected `{0}`, actual `{1}`")]
-            struct IncorrectParameterTypeWithExpected(Ty, String);
+            #[error("Type of parameters mismatch, expected `{0}`, actual `{1}`{2}")]
+            struct IncorrectParameterTypeWithExpected(Ty, String, String);
 
+            let (ty, why) = expected(value, mismatch);
             crate::Error::new_runtime_type(
                 crate::RuntimeTypeErrorKind::Parameter,
-                IncorrectParameterTypeWithExpected(ty(), value.to_string_for_type_error()),
+                IncorrectParameterTypeWithExpected(ty, value.to_string_for_type_error(), why),
             )
         }
 
-        Self::unpack_value(value)?.ok_or_else(|| error(value, Self::Type::starlark_type_repr))
+        Self::unpack_value(value)?.ok_or_else(|| error(value, Self::Type::mismatch))
     }
 
     /// [`unpack_value`](Self::unpack_value), with an error about the named parameter's type
@@ -345,17 +361,23 @@ pub trait UnpackValue<'v>: Sized {
     fn unpack_named_param(value: Value<'v>, param_name: &str) -> crate::Result<Self> {
         #[cold]
         #[inline(never)]
-        fn not_of_type<'v>(value: Value<'v>, param_name: &str, ty: fn() -> Ty) -> crate::Error {
+        fn not_of_type<'v>(
+            value: Value<'v>,
+            param_name: &str,
+            mismatch: Mismatch<'v>,
+        ) -> crate::Error {
             #[derive(thiserror::Error, Debug)]
-            #[error("Type of parameter `{0}` doesn't match, expected `{1}`, actual `{2}`")]
-            struct IncorrectParameterTypeNamedWithExpected(String, Ty, String);
+            #[error("Type of parameter `{0}` doesn't match, expected `{1}`, actual `{2}`{3}")]
+            struct IncorrectParameterTypeNamedWithExpected(String, Ty, String, String);
 
+            let (ty, why) = expected(value, mismatch);
             crate::Error::new_runtime_type(
                 crate::RuntimeTypeErrorKind::Parameter,
                 IncorrectParameterTypeNamedWithExpected(
                     param_name.to_owned(),
-                    ty(),
+                    ty,
                     value.to_string_for_type_error(),
+                    why,
                 ),
             )
         }
@@ -379,11 +401,7 @@ pub trait UnpackValue<'v>: Sized {
         // per argument.
         match Self::unpack_value(value) {
             Ok(Some(x)) => Ok(x),
-            Ok(None) => Err(not_of_type(
-                value,
-                param_name,
-                Self::Type::starlark_type_repr,
-            )),
+            Ok(None) => Err(not_of_type(value, param_name, Self::Type::mismatch)),
             Err(e) => Err(failed(e, param_name, Self::Type::starlark_type_repr)),
         }
     }
@@ -461,10 +479,7 @@ impl<'v, A: StarlarkTypeExpr<'v>, B: StarlarkTypeExpr<'v>> ValueOf<'v, Either<A,
         } else if let Some(b) = ValueOf::<B>::new(value) {
             Ok(Either::Right(b))
         } else {
-            Err(expected_type_error(
-                value,
-                Either::<A, B>::starlark_type_repr,
-            ))
+            Err(expected_type_error(value, Either::<A, B>::mismatch))
         }
     }
 }

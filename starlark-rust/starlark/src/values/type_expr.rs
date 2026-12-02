@@ -76,6 +76,40 @@ pub trait StarlarkTypeExpr<'v>: Sized {
     fn matches(value: Value<'v>) -> bool {
         Self::get(value).is_some()
     }
+
+    /// Whether `value` is of the nominal type that this type's values are of, its
+    /// [key](Keyed): for `list[str]`, whether `value` is a list. For a type without a key,
+    /// whether `value` is of it. An error uses it to find the arm of a union that a value
+    /// was for.
+    fn has_key(value: Value<'v>) -> bool {
+        Self::matches(value)
+    }
+
+    /// For the error about a `value` that is not of this type: the type to say was expected,
+    /// and what about the value is not of it, where that can be said. A union says the arm
+    /// that has the value's key and not all of itself, and a list or a tuple at an item type
+    /// says which item is wrong.
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let _ = value;
+        (Self::starlark_type_repr(), None)
+    }
+}
+
+/// What a list or a tuple at the item type `T` says of the first of `items` that is not a `T`,
+/// for [`StarlarkTypeExpr::mismatch`].
+#[cold]
+pub(crate) fn wrong_item<'v, T: StarlarkTypeExpr<'v>>(items: &[Value<'v>]) -> Option<String> {
+    let (i, item) = items.iter().enumerate().find(|(_, x)| !T::matches(**x))?;
+    let (ty, why) = T::mismatch(*item);
+    Some(format!(
+        "item {i} is `{}`, not a `{ty}`{}",
+        item.to_string_for_type_error(),
+        match why {
+            Some(why) => format!(": {why}"),
+            None => String::new(),
+        },
+    ))
 }
 
 /// A [`StarlarkTypeExpr`] whose verdict for a value cannot change over the value's lifetime.
@@ -132,6 +166,21 @@ impl<'v, TLeft: StarlarkTypeExpr<'v>, TRight: StarlarkTypeExpr<'v>> StarlarkType
         match TLeft::get(value) {
             Some(left) => Some(Either::Left(left)),
             None => TRight::get(value).map(Either::Right),
+        }
+    }
+
+    fn has_key(value: Value<'v>) -> bool {
+        TLeft::has_key(value) || TRight::has_key(value)
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        if TLeft::has_key(value) {
+            TLeft::mismatch(value)
+        } else if TRight::has_key(value) {
+            TRight::mismatch(value)
+        } else {
+            (Self::starlark_type_repr(), None)
         }
     }
 }

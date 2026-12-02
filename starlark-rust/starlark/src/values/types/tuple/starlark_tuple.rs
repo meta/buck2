@@ -107,6 +107,17 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkTuple<'v, T> 
             .all(|x| T::matches(*x))
             .then_some(StarlarkTuple::of_tuple(tuple))
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        ValueTyped::<Tuple>::new(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = ValueTyped::<Tuple>::new(value)
+            .and_then(|tuple| crate::values::type_expr::wrong_item::<T>(tuple.as_ref().content()));
+        (Self::starlark_type_repr(), why)
+    }
 }
 
 /// A tuple's items are fixed, so the check is as stable as the items' own.

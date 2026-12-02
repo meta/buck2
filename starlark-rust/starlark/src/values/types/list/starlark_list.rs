@@ -46,6 +46,7 @@ use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::type_expr::accepts;
+use crate::values::type_expr::wrong_item;
 use crate::values::typing::StarlarkNever;
 
 /// A Starlark list. `StarlarkList<'v>` is the type `list`, and `StarlarkList<'v, T>` is
@@ -123,6 +124,16 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkList<'v, T> {
     fn get(value: Value<'v>) -> Option<Self> {
         let repr = ListRepr::of_value(value)?;
         Self::items_are_of_the_type(repr).then_some(StarlarkList::of_repr(repr))
+    }
+
+    fn has_key(value: Value<'v>) -> bool {
+        ListRepr::of_value(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = ListRepr::of_value(value).and_then(|repr| wrong_item::<T>(repr.content()));
+        (Self::starlark_type_repr(), why)
     }
 }
 

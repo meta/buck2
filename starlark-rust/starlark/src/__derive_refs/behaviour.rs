@@ -367,7 +367,7 @@ where
 /// type `O` converts from.
 #[cold]
 pub fn operand_type_error<'v, O: UnpackValue<'v>>(value: Value<'v>) -> crate::Error {
-    expected_type_error(value, O::Type::starlark_type_repr)
+    expected_type_error(value, O::Type::mismatch)
 }
 
 /// [`StarlarkType::length`] from a body that cannot fail.

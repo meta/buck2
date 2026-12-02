@@ -16,7 +16,6 @@
  */
 
 //! The set type
-pub(crate) mod methods;
 pub(crate) mod refs;
 pub(crate) mod set;
 mod starlark_set;

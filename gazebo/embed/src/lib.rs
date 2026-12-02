@@ -1,0 +1,125 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+//! Single-allocation layouts for immutable data.
+//!
+//! A struct that owns a few `Vec`s, a `String` and a map costs an allocation per field, a pointer
+//! and a length per field to find them, and allocator fragmentation and size-class rounding on
+//! every one of those small allocations. For data that is written once and then only read, which
+//! is most of what a buck2 daemon retains, all of that is avoidable: the fields can be laid out end
+//! to end in one allocation, and the "pointers" become small offsets stored next to the data.
+//!
+//! This crate is that layout, made general and ergonomic:
+//!
+//! - A **value type** is a `!Sized` Rust type describing the heap-side layout, implementing
+//!   [`Embed`]. `&Foo`, `Box<Foo>`, `Arc<Foo>`, `size_of_val` and `drop_in_place` all mean what
+//!   they normally mean. [`str`], `[T]`, [`DynSlice<T>`] (a slice of unsized things),
+//!   [`InsertionMap<K, V>`] and [`SortedMap<K, V>`] are value types, as is every `Sized` type
+//!   (it embeds as itself), and so is every struct the [`embed`] macro generates.
+//! - A **builder** implements [`Emplace<T>`] for a value type `T`: it knows the size a value will
+//!   take and writes the value into memory somebody else allocated. `Vec<T>`, `&[T]` and
+//!   exact-size iterators emplace `[T]`; `String` and `&str` emplace `str`; a mutable
+//!   `mini_map` map emplaces a fixed one; the macro generates a `FooBuilder` for every `Foo`.
+//! - **Handles** own the allocation: [`alloc_box`], [`alloc_arc`] and [`alloc_rc`] produce the
+//!   std types directly, with no custom pointer type and no copy.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use embed::DynSlice;
+//! use embed::embed;
+//!
+//! #[embed(derive(Debug, PartialEq))]
+//! pub struct Entry {
+//!     pub mode: u32,
+//!     pub name: str,
+//! }
+//!
+//! #[embed(derive(Debug, PartialEq))]
+//! pub struct Dir {
+//!     pub generation: u64,
+//!     pub owner: Arc<str>,
+//!     pub sizes: [u64],
+//!     pub entries: DynSlice<Entry>,
+//! }
+//!
+//! let dir: Box<Dir> = DirBuilder {
+//!     generation: 7,
+//!     owner: Arc::from("me"),
+//!     sizes: &[1, 2, 3][..],
+//!     entries: vec![
+//!         EntryBuilder {
+//!             mode: 0o644,
+//!             name: "a.txt",
+//!         },
+//!         EntryBuilder {
+//!             mode: 0o755,
+//!             name: "bin",
+//!         },
+//!     ],
+//! }
+//! .into();
+//!
+//! assert_eq!(dir.generation, 7);
+//! assert_eq!(dir.sizes(), &[1, 2, 3]);
+//! assert_eq!(dir.entries()[1].name(), "bin");
+//! assert_eq!(dir.entries().len(), 2);
+//! ```
+//!
+//! # Layout
+//!
+//! A generated struct is laid out as its sized fields (ordinary struct fields, directly
+//! accessible), then one `u32` per dynamic field holding the byte offset at which that field's
+//! data ends, then the dynamic fields' data in declaration order, each aligned. Any field is
+//! reachable in O(1); the whole value is self-describing. Dynamic fields are reached through
+//! generated accessor methods (`dir.sizes()`), because Rust has no syntax for a field that is not
+//! at a fixed offset.
+//!
+//! The cost per dynamic field is four bytes, against the pointer, length and allocation header a
+//! separate `Vec` or `Box<[T]>` would have, and a value is limited to 4 GiB.
+//!
+//! # Mutability
+//!
+//! Values are immutable in shape: nothing can grow, shrink or be reordered once emplaced. Sized
+//! fields and the elements of dynamic fields can be mutated in place through `&mut`.
+
+#![deny(missing_docs)]
+
+// Generated code names this crate as `::embed`; make that work for the tests in here too.
+#[cfg(test)]
+extern crate self as embed;
+
+mod alloc;
+mod dyn_slice;
+mod map;
+mod slice;
+mod traits;
+
+#[doc(hidden)]
+pub mod __private;
+
+pub use embed_derive::embed;
+
+pub use crate::alloc::alloc_arc;
+pub use crate::alloc::alloc_box;
+pub use crate::alloc::alloc_rc;
+pub use crate::dyn_slice::DynSlice;
+pub use crate::dyn_slice::DynSliceIter;
+pub use crate::map::InsertionMap;
+pub use crate::map::SortedMap;
+pub use crate::map::UniqueHashed;
+pub use crate::slice::FromIter;
+pub use crate::traits::AlignOf;
+pub use crate::traits::Embed;
+pub use crate::traits::Emplace;
+pub use crate::traits::SelfDescribing;
+
+#[cfg(test)]
+mod tests;

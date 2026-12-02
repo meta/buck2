@@ -5018,6 +5018,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "embed"
+version = "0.1.0"
+dependencies = [
+ "allocative",
+ "embed_derive",
+ "mini_map",
+ "mini_vec",
+]
+
+[[package]]
+name = "embed_derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "embedded-io"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

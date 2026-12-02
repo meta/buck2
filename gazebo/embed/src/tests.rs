@@ -1,0 +1,810 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::mem;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use mini_map::MiniMutInsertionMap;
+
+use crate::DynSlice;
+use crate::Embed;
+use crate::Emplace;
+use crate::FromIter;
+use crate::InsertionMap;
+use crate::SelfDescribing;
+use crate::SortedMap;
+use crate::alloc_arc;
+use crate::alloc_box;
+use crate::alloc_rc;
+use crate::embed;
+
+/// Counts drops, to check that embedded values drop their contents exactly once. Equal to and
+/// hashes like any other `Counted` sharing its counter.
+#[derive(Debug, Clone)]
+struct Counted(Arc<AtomicUsize>);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl PartialEq for Counted {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Counted {}
+
+impl Hash for Counted {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state)
+    }
+}
+
+#[derive(Clone)]
+struct CountedString {
+    text: String,
+    _counted: Counted,
+}
+
+impl Drop for CountedString {
+    fn drop(&mut self) {
+        self.text.clear();
+    }
+}
+
+#[embed(derive(Debug, Clone, PartialEq, Eq, Hash))]
+struct Bar {
+    x: u16,
+    name: str,
+}
+
+#[embed(derive(Debug, Clone, PartialEq))]
+struct Foo {
+    a: u8,
+    b: u64,
+    xs: [u64],
+    name: str,
+    #[embed]
+    bar: Bar,
+    bars: DynSlice<Bar>,
+    counted: [Counted],
+    map: InsertionMap<u32, String>,
+}
+
+fn foo(counter: &Arc<AtomicUsize>) -> Box<Foo> {
+    let mut map = MiniMutInsertionMap::new();
+    map.insert(3, "three".to_owned());
+    map.insert(1, "one".to_owned());
+    FooBuilder {
+        a: 7,
+        b: 1 << 40,
+        xs: vec![1, 2, 3],
+        name: "hello",
+        bar: BarBuilder {
+            x: 9,
+            name: "inner",
+        },
+        bars: vec![
+            BarBuilder { x: 1, name: "" },
+            BarBuilder { x: 2, name: "bb" },
+            BarBuilder { x: 3, name: "ccc" },
+        ],
+        counted: vec![Counted(counter.clone()), Counted(counter.clone())],
+        map,
+    }
+    .into()
+}
+
+#[test]
+fn fields_round_trip() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let f = foo(&counter);
+    assert_eq!(f.a, 7);
+    assert_eq!(f.b, 1 << 40);
+    assert_eq!(f.xs(), &[1, 2, 3]);
+    assert_eq!(f.name(), "hello");
+    assert_eq!(f.bar().x, 9);
+    assert_eq!(f.bar().name(), "inner");
+    assert_eq!(f.bars().len(), 3);
+    assert_eq!(f.bars()[0].name(), "");
+    assert_eq!(f.bars()[1].name(), "bb");
+    assert_eq!(f.bars()[2].x, 3);
+    assert_eq!(
+        f.bars().iter().map(|b| b.x).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(f.counted().len(), 2);
+    assert_eq!(f.map().len(), 2);
+    assert_eq!(f.map().get(&3).map(String::as_str), Some("three"));
+    assert_eq!(f.map().get(&1).map(String::as_str), Some("one"));
+    assert_eq!(f.map().get(&2), None);
+    assert_eq!(f.map().keys().copied().collect::<Vec<_>>(), vec![3, 1]);
+}
+
+#[test]
+fn generated_accessors_exclusive_access_and_drop() {
+    #[embed]
+    struct Holder {
+        items: [CountedString],
+        name: str,
+    }
+
+    for len in 0..3 {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut holder: Box<Holder> = HolderBuilder {
+            items: (0..len)
+                .map(|i| CountedString {
+                    text: i.to_string(),
+                    _counted: Counted(counter.clone()),
+                })
+                .collect::<Vec<_>>(),
+            name: "tail",
+        }
+        .into();
+        for i in 0..len {
+            assert_eq!(holder.items()[i].text, i.to_string());
+            holder.items_mut()[i].text.push('!');
+            assert_eq!(holder.items()[i].text, format!("{i}!"));
+        }
+        holder.name_mut().make_ascii_uppercase();
+        assert_eq!(holder.name(), "TAIL");
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        drop(holder);
+        assert_eq!(counter.load(Ordering::SeqCst), len);
+    }
+}
+
+#[test]
+fn drops_contents_once() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let f = foo(&counter);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(f);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn layout_is_tight() {
+    // `Bar`: `x: u16` at 0, one `u32` end offset at 4, the name at 8, total rounded to 4.
+    let b: Box<Bar> = BarBuilder { x: 1, name: "abc" }.into();
+    assert_eq!(<Bar as Embed>::ALIGN, 4);
+    assert_eq!(mem::size_of_val(&*b), 12);
+    assert_eq!(mem::align_of_val(&*b), 4);
+    let empty: Box<Bar> = BarBuilder { x: 1, name: "" }.into();
+    assert_eq!(mem::size_of_val(&*empty), 8);
+    assert_eq!(empty.name(), "");
+}
+
+#[test]
+fn self_describing() {
+    let b: Box<Bar> = BarBuilder {
+        x: 1,
+        name: "abcde",
+    }
+    .into();
+    let ptr = &*b as *const Bar as *const u8;
+    assert_eq!(unsafe { Bar::size_at(ptr) }, mem::size_of_val(&*b));
+    let s: Box<DynSlice<str>> = alloc_box(vec!["a", "bcd"]);
+    let ptr = &*s as *const DynSlice<str> as *const u8;
+    assert_eq!(
+        unsafe { <DynSlice<str>>::size_at(ptr) },
+        mem::size_of_val(&*s)
+    );
+}
+
+#[test]
+fn arc_and_rc() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let a: Arc<Bar> = BarBuilder { x: 5, name: "arc" }.into();
+    let a2 = a.clone();
+    assert_eq!(Arc::strong_count(&a), 2);
+    assert_eq!(a2.name(), "arc");
+    assert!(Arc::ptr_eq(&a, &a2));
+    drop(a);
+    assert_eq!(a2.x, 5);
+
+    let r = alloc_rc::<[Counted]>(vec![Counted(counter.clone())]);
+    assert_eq!(r.len(), 1);
+    drop(r);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    let a = alloc_arc::<[Counted]>(vec![Counted(counter.clone()), Counted(counter.clone())]);
+    let a2 = a.clone();
+    drop(a);
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    drop(a2);
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn arc_and_rc_header_alignment() {
+    for values in [vec![], vec![1usize], vec![1usize, 2, 3]] {
+        let a = alloc_arc::<[usize]>(values.clone());
+        let weak = Arc::downgrade(&a);
+        assert_eq!(&*weak.upgrade().unwrap(), &values);
+        assert_eq!(mem::align_of_val(&*a), mem::align_of::<usize>());
+        drop(a);
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+
+        let r = alloc_rc::<[usize]>(values.clone());
+        let weak = Rc::downgrade(&r);
+        assert_eq!(&*weak.upgrade().unwrap(), &values);
+        assert_eq!(mem::align_of_val(&*r), mem::align_of::<usize>());
+        drop(r);
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+    }
+}
+
+#[test]
+fn clone_eq_hash() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let f = foo(&counter);
+    let g = f.clone();
+    assert_eq!(f, g);
+    assert_eq!(f.map(), g.map());
+    assert_eq!(f.bars(), g.bars());
+    assert_ne!(&*f as *const Foo, &*g as *const Foo);
+
+    let b1: Box<Bar> = BarBuilder { x: 1, name: "a" }.into();
+    let b2: Box<Bar> = BarBuilder {
+        x: 1,
+        name: "a".to_owned(),
+    }
+    .into();
+    let b3: Box<Bar> = BarBuilder { x: 1, name: "b" }.into();
+    assert_eq!(b1, b2);
+    assert_ne!(b1, b3);
+    fn hash<T: ?Sized + Hash>(t: &T) -> u64 {
+        let mut h = DefaultHasher::new();
+        t.hash(&mut h);
+        h.finish()
+    }
+    assert_eq!(hash(&*b1), hash(&*b2));
+    assert_ne!(hash(&*b1), hash(&*b3));
+
+    drop(f);
+    drop(g);
+    assert_eq!(counter.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn debug() {
+    let b: Box<Bar> = BarBuilder { x: 1, name: "a" }.into();
+    assert_eq!(format!("{b:?}"), "Bar { x: 1, name: \"a\" }");
+    let s: Box<DynSlice<str>> = alloc_box(vec!["x", "yz"]);
+    assert_eq!(format!("{s:?}"), "[\"x\", \"yz\"]");
+}
+
+#[test]
+fn empty_things() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let f: Box<Foo> = FooBuilder {
+        a: 0,
+        b: 0,
+        xs: Vec::new(),
+        name: String::new(),
+        bar: BarBuilder {
+            x: 0,
+            name: String::new(),
+        },
+        bars: Vec::<BarBuilder>::new(),
+        counted: Vec::new(),
+        map: MiniMutInsertionMap::new(),
+    }
+    .into();
+    assert!(f.xs().is_empty());
+    assert_eq!(f.name(), "");
+    assert_eq!(f.bar().name(), "");
+    assert!(f.bars().is_empty());
+    assert!(f.map().is_empty());
+    assert_eq!(f.map().get(&1), None);
+    drop(f);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+
+    let empty: Box<[u64]> = alloc_box(Vec::<u64>::new());
+    assert!(empty.is_empty());
+    let empty: Box<str> = alloc_box("");
+    assert_eq!(&*empty, "");
+    let empty: Box<DynSlice<str>> = alloc_box(Vec::<&str>::new());
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.get(0), None);
+}
+
+#[test]
+fn slice_builders() {
+    let a: Box<[u32]> = alloc_box([1u32, 2, 3]);
+    assert_eq!(&*a, &[1, 2, 3]);
+    let b: Box<[u32]> = alloc_box(&[4u32, 5][..]);
+    assert_eq!(&*b, &[4, 5]);
+    let c: Box<[u32]> = alloc_box(FromIter::new((0..4u32).map(|x| x * x)));
+    assert_eq!(&*c, &[0, 1, 4, 9]);
+    let d: Box<[u32]> = alloc_box(vec![7u32].into_boxed_slice());
+    assert_eq!(&*d, &[7]);
+    let e: Box<str> = alloc_box(String::from("owned"));
+    assert_eq!(&*e, "owned");
+    let f: Box<str> = alloc_box(Box::<str>::from("boxed"));
+    assert_eq!(&*f, "boxed");
+}
+
+#[test]
+#[should_panic(expected = "fewer than its 3 items")]
+fn from_iter_too_short_panics() {
+    struct Lying(std::ops::Range<u32>);
+    impl Iterator for Lying {
+        type Item = u32;
+        fn next(&mut self) -> Option<u32> {
+            self.0.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (3, Some(3))
+        }
+    }
+    impl ExactSizeIterator for Lying {}
+    let b: Box<[u32]> = alloc_box(FromIter::new(Lying(0..1)));
+    drop(b);
+}
+
+#[test]
+#[should_panic(expected = "more than its 1 items")]
+fn from_iter_reads_len_once() {
+    /// Claims one item the first time it is asked, and all three after that.
+    struct Shifty(std::ops::Range<u32>, std::cell::Cell<bool>);
+    impl Iterator for Shifty {
+        type Item = u32;
+        fn next(&mut self) -> Option<u32> {
+            self.0.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let n = if self.1.replace(true) { 3 } else { 1 };
+            (n, Some(n))
+        }
+    }
+    impl ExactSizeIterator for Shifty {}
+    let b: Box<[u32]> = alloc_box(FromIter::new(Shifty(0..3, std::cell::Cell::new(false))));
+    drop(b);
+}
+
+#[test]
+fn zero_sized_elements_embed_empty() {
+    // There is no length to store for them, so only the empty slice can be embedded.
+    let e: Box<[()]> = alloc_box(Vec::<()>::new());
+    assert_eq!(e.len(), 0);
+}
+
+#[test]
+#[should_panic(expected = "zero-sized elements can only be embedded empty")]
+fn zero_sized_elements_nonempty_panics() {
+    let b: Box<[()]> = alloc_box(vec![(), ()]);
+    drop(b);
+}
+
+/// Yields `len` `Counted`s, or panics on the `panic_at`th call instead.
+struct Yielder {
+    counter: Arc<AtomicUsize>,
+    len: usize,
+    panic_at: Option<usize>,
+    n: usize,
+}
+
+impl Yielder {
+    fn new(counter: &Arc<AtomicUsize>, len: usize, panic_at: Option<usize>) -> FromIter<Yielder> {
+        FromIter::new(Yielder {
+            counter: counter.clone(),
+            len,
+            panic_at,
+            n: 0,
+        })
+    }
+}
+
+impl Iterator for Yielder {
+    type Item = Counted;
+    fn next(&mut self) -> Option<Counted> {
+        if self.panic_at == Some(self.n) {
+            panic!("boom");
+        }
+        if self.n == self.len {
+            return None;
+        }
+        self.n += 1;
+        Some(Counted(self.counter.clone()))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len - self.n, Some(self.len - self.n))
+    }
+}
+
+impl ExactSizeIterator for Yielder {}
+
+#[test]
+fn from_iter_drops_written_on_panic() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let r = std::panic::catch_unwind(|| {
+        let b: Box<[Counted]> = alloc_box(Yielder::new(&counter, 4, Some(2)));
+        drop(b);
+    });
+    assert!(r.is_err());
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn struct_emplace_drops_written_fields_on_panic() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    #[embed]
+    struct Two {
+        tag: Counted,
+        first: [Counted],
+        second: [Counted],
+    }
+    let r = std::panic::catch_unwind(|| {
+        let b: Box<Two> = TwoBuilder {
+            tag: Counted(counter.clone()),
+            first: vec![Counted(counter.clone()), Counted(counter.clone())],
+            second: Yielder::new(&counter, 4, Some(2)),
+        }
+        .into();
+        drop(b);
+    });
+    assert!(r.is_err());
+    // The sized field, the two elements of `first`, and the two `second` got to.
+    assert_eq!(counter.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn dyn_slice_drops_written_elements_on_panic() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    #[embed]
+    struct Holder {
+        items: [Counted],
+    }
+    let r = std::panic::catch_unwind(|| {
+        let b: Box<DynSlice<Holder>> = alloc_box(vec![
+            HolderBuilder {
+                items: Yielder::new(&counter, 1, None),
+            },
+            HolderBuilder {
+                items: Yielder::new(&counter, 2, None),
+            },
+            HolderBuilder {
+                items: Yielder::new(&counter, 3, Some(1)),
+            },
+        ]);
+        drop(b);
+    });
+    assert!(r.is_err());
+    // Elements 0 and 1 (three items), and the one item element 2 wrote before panicking.
+    assert_eq!(counter.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn dyn_slice_of_strings() {
+    let words = ["", "a", "bb", "ccc", "dddd"];
+    let s: Box<DynSlice<str>> = alloc_box(words.to_vec());
+    assert_eq!(s.len(), 5);
+    for (i, w) in words.iter().enumerate() {
+        assert_eq!(&s[i], *w);
+    }
+    assert_eq!(s.iter().collect::<Vec<_>>(), words);
+    assert_eq!(s.iter().len(), 5);
+    assert_eq!(
+        s.iter().rev().collect::<Vec<_>>(),
+        ["dddd", "ccc", "bb", "a", ""]
+    );
+    let mut both_ends = s.iter();
+    assert_eq!(both_ends.next(), Some(""));
+    assert_eq!(both_ends.next_back(), Some("dddd"));
+    assert_eq!(both_ends.len(), 3);
+    let mut looped = Vec::new();
+    for w in &*s {
+        looped.push(w);
+    }
+    assert_eq!(looped, words);
+    assert_eq!(s.first(), Some(""));
+    assert_eq!(s.last(), Some("dddd"));
+    assert_eq!(s.get(5), None);
+    // 4 (count) + 5 * 4 (ends) + 10 bytes of text, rounded to 4.
+    assert_eq!(mem::size_of_val(&*s), 36);
+    let copy: Box<DynSlice<str>> = alloc_box(&*s);
+    assert_eq!(copy, s);
+}
+
+#[test]
+fn dyn_slice_of_structs_drops() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    #[embed]
+    struct Holder {
+        items: [Counted],
+    }
+    let s: Box<DynSlice<Holder>> = alloc_box(vec![
+        HolderBuilder {
+            items: vec![Counted(counter.clone())],
+        },
+        HolderBuilder {
+            items: vec![Counted(counter.clone()), Counted(counter.clone())],
+        },
+    ]);
+    assert_eq!(s[0].items().len(), 1);
+    assert_eq!(s[1].items().len(), 2);
+    drop(s);
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn dyn_slice_exclusive_access_and_drop() {
+    #[embed]
+    struct Holder {
+        value: CountedString,
+        name: str,
+    }
+
+    for len in 0..3 {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut s: Box<DynSlice<Holder>> = alloc_box(
+            (0..len)
+                .map(|i| HolderBuilder {
+                    value: CountedString {
+                        text: i.to_string(),
+                        _counted: Counted(counter.clone()),
+                    },
+                    name: "tail",
+                })
+                .collect::<Vec<_>>(),
+        );
+        for i in 0..len {
+            assert_eq!(s.get(i).unwrap().value.text, i.to_string());
+            s.get_mut(i).unwrap().value.text.push('!');
+            assert_eq!(s.get(i).unwrap().value.text, format!("{i}!"));
+            assert_eq!(s.get(i).unwrap().name(), "tail");
+        }
+        assert!(s.get_mut(len).is_none());
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        drop(s);
+        assert_eq!(counter.load(Ordering::SeqCst), len);
+    }
+}
+
+#[test]
+fn maps_exclusive_drop() {
+    for len in [0, 1, 100] {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut map = MiniMutInsertionMap::new();
+        for i in 0..len {
+            map.insert(
+                i.to_string(),
+                CountedString {
+                    text: i.to_string(),
+                    _counted: Counted(counter.clone()),
+                },
+            );
+        }
+        let insertion: Box<InsertionMap<String, CountedString>> = alloc_box(map.clone());
+        let sorted: Box<SortedMap<String, CountedString>> = alloc_box(map);
+        for i in 0..len {
+            let key = i.to_string();
+            assert_eq!(insertion.get(&key).unwrap().text, key);
+            assert_eq!(sorted.get(&key).unwrap().text, key);
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        drop(insertion);
+        assert_eq!(counter.load(Ordering::SeqCst), len);
+        drop(sorted);
+        assert_eq!(counter.load(Ordering::SeqCst), len * 2);
+    }
+}
+
+#[test]
+fn sorted_map() {
+    let mut map = MiniMutInsertionMap::new();
+    for k in [5u32, 1, 4, 2, 3] {
+        map.insert(k, k * 10);
+    }
+    let sorted: Box<SortedMap<u32, u32>> = alloc_box(map);
+    assert_eq!(
+        sorted.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert_eq!(sorted.get(&4), Some(&40));
+    assert_eq!(sorted.get_index(0), Some((&1, &10)));
+    assert_eq!(sorted.get_index_of(&5), Some(4));
+    let copy: Box<SortedMap<u32, u32>> = alloc_box(&*sorted);
+    assert_eq!(copy, sorted);
+}
+
+#[test]
+fn large_map_uses_index() {
+    let mut map = MiniMutInsertionMap::new();
+    for k in 0..1000u32 {
+        map.insert(k, k.to_string());
+    }
+    let m: Box<InsertionMap<u32, String>> = alloc_box(map);
+    assert_eq!(m.len(), 1000);
+    for k in 0..1000u32 {
+        assert_eq!(m.get(&k).unwrap(), &k.to_string());
+    }
+    assert_eq!(m.get(&1000), None);
+    assert_eq!(m.get_index_of(&999), Some(999));
+}
+
+#[test]
+fn generic_struct() {
+    #[embed(derive(Debug, PartialEq, Clone))]
+    struct Gen<T> {
+        head: T,
+        rest: [T],
+    }
+    let g: Box<Gen<u16>> = GenBuilder {
+        head: 1,
+        rest: vec![2, 3],
+    }
+    .into();
+    assert_eq!(g.head, 1);
+    assert_eq!(g.rest(), &[2, 3]);
+    assert_eq!(format!("{g:?}"), "Gen { head: 1, rest: [2, 3] }");
+    assert_eq!(g.clone(), g);
+}
+
+#[test]
+fn builder_parameters_stay_clear_of_other_names() {
+    struct XsBuilder(u8);
+
+    #[embed]
+    struct Names {
+        // The builder's own name.
+        names: [u8],
+        // The same name in camel case.
+        x_1: [u8],
+        x1: [u8],
+        // The name of a type another field has.
+        held: XsBuilder,
+        xs: [u16],
+    }
+    let n: Box<Names> = NamesBuilder {
+        names: vec![1],
+        x_1: vec![2],
+        x1: vec![3],
+        held: XsBuilder(4),
+        xs: vec![5],
+    }
+    .into();
+    assert_eq!(n.names(), &[1]);
+    assert_eq!(n.x_1(), &[2]);
+    assert_eq!(n.x1(), &[3]);
+    assert_eq!(n.held.0, 4);
+    assert_eq!(n.xs(), &[5]);
+}
+
+#[test]
+fn generic_over_unsized() {
+    // `T` and `Tag` appear only in dynamic fields, so the builder has nothing of them.
+    #[embed(derive(Debug, PartialEq, Clone))]
+    struct Tagged<T: ?Sized + Embed, Tag> {
+        tags: [Tag],
+        values: DynSlice<T>,
+    }
+    let t: Box<Tagged<str, u8>> = TaggedBuilder {
+        tags: vec![1u8, 2],
+        values: vec!["a", "bc"],
+    }
+    .into();
+    assert_eq!(t.tags(), &[1, 2]);
+    assert_eq!(&t.values()[1], "bc");
+    let copy: Box<Tagged<str, u8>> = alloc_box(&*t);
+    assert_eq!(&*copy, &*t);
+
+    fn assert_send_sync<T: ?Sized + Send + Sync>() {}
+    fn generic<T: ?Sized + Embed + Send + Sync, Tag: Send + Sync>() {
+        assert_send_sync::<Tagged<T, Tag>>();
+    }
+    generic::<str, u8>();
+}
+
+#[test]
+fn align_is_neutral() {
+    // Generic code proves a value `Send` from its fields alone: the alignment markers contribute
+    // nothing, whatever type they take the alignment of.
+    fn assert_send_sync<T: ?Sized + Send + Sync>() {}
+    fn generic<T: ?Sized + Embed + Send + Sync>() {
+        assert_send_sync::<T::Align>();
+        assert_send_sync::<DynSlice<T>>();
+    }
+    generic::<str>();
+    assert_send_sync::<embed::AlignOf<std::rc::Rc<u8>>>();
+}
+
+#[test]
+fn nested_emplace_sizes_agree() {
+    // `size()` of a builder must be what gets written; `alloc_box` asserts it, and the nested
+    // sizes feed the parents' end tables, so check a deep one.
+    #[embed]
+    struct Leaf {
+        s: str,
+    }
+    #[embed]
+    struct Mid {
+        leaves: DynSlice<Leaf>,
+        tag: [u8],
+    }
+    #[embed]
+    struct Top {
+        mids: DynSlice<Mid>,
+        n: u64,
+    }
+    let builder = TopBuilder {
+        n: 1,
+        mids: vec![
+            MidBuilder {
+                leaves: vec![LeafBuilder { s: "a" }, LeafBuilder { s: "bcd" }],
+                tag: vec![1u8, 2, 3],
+            },
+            MidBuilder {
+                leaves: vec![],
+                tag: vec![],
+            },
+        ],
+    };
+    let size = Emplace::<Top>::size(&builder);
+    let t: Box<Top> = builder.into();
+    assert_eq!(mem::size_of_val(&*t), size);
+    assert_eq!(t.n, 1);
+    assert_eq!(t.mids()[0].leaves()[1].s(), "bcd");
+    assert_eq!(t.mids()[0].tag(), &[1, 2, 3]);
+    assert_eq!(t.mids()[1].leaves().len(), 0);
+}
+
+/// The example from the crate docs, which buck does not run as a doctest.
+#[test]
+fn crate_doc_example() {
+    #[embed(derive(Debug, PartialEq))]
+    pub struct Entry {
+        pub mode: u32,
+        pub name: str,
+    }
+
+    #[embed(derive(Debug, PartialEq))]
+    pub struct Dir {
+        pub generation: u64,
+        pub owner: Arc<str>,
+        pub sizes: [u64],
+        pub entries: DynSlice<Entry>,
+    }
+
+    let dir: Box<Dir> = DirBuilder {
+        generation: 7,
+        owner: Arc::from("me"),
+        sizes: &[1, 2, 3][..],
+        entries: vec![
+            EntryBuilder {
+                mode: 0o644,
+                name: "a.txt",
+            },
+            EntryBuilder {
+                mode: 0o755,
+                name: "bin",
+            },
+        ],
+    }
+    .into();
+
+    assert_eq!(dir.generation, 7);
+    assert_eq!(dir.sizes(), &[1, 2, 3]);
+    assert_eq!(dir.entries()[1].name(), "bin");
+    assert_eq!(dir.entries().len(), 2);
+}

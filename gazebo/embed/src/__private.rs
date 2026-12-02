@@ -1,0 +1,124 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+//! Helpers for macro-generated code. Not part of the public API.
+
+use std::mem;
+use std::ptr;
+
+pub use allocative;
+
+/// Round `x` up to a multiple of `align`, a power of two. Must not overflow, which holds for
+/// anything read back out of an emplaced value (offsets are `u32`).
+//
+// TODO(jtbraun): this is `x + Layout::padding_needed_for`; use that once it is stable.
+#[inline(always)]
+pub const fn round_up(x: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (x + align - 1) & !(align - 1)
+}
+
+/// The end offset of a field of `size` bytes placed at the first `align`ed offset at or after
+/// `end`. Panics instead of overflowing; this is the construction-time arithmetic.
+#[inline]
+pub fn next_end(end: usize, align: usize, size: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    let start = end
+        .checked_add(align - 1)
+        .expect("embed: value size overflows")
+        & !(align - 1);
+    start
+        .checked_add(size)
+        .expect("embed: value size overflows")
+}
+
+/// The total size of a value whose last byte of data is at `end`, checked against the offset
+/// width.
+#[inline]
+pub fn total_size(end: usize, align: usize) -> usize {
+    let total = next_end(end, align, 0);
+    assert!(
+        total <= u32::MAX as usize,
+        "embed: value of {total} bytes exceeds the 4 GiB an embedded value can hold"
+    );
+    total
+}
+
+/// Writes `len` elements from `iter` to `dst`, panicking if `iter` yields any other number. If
+/// `iter` panics, or yields too few, the elements written so far are dropped.
+///
+/// # Safety
+///
+/// `dst` must be valid for writes of `len` elements.
+pub unsafe fn write_exact<T>(dst: *mut T, len: usize, mut iter: impl Iterator<Item = T>) {
+    struct Guard<T> {
+        dst: *mut T,
+        written: usize,
+    }
+    impl<T> Drop for Guard<T> {
+        fn drop(&mut self) {
+            // SAFETY: the first `written` elements are initialized and nothing else owns them.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(self.dst, self.written)) }
+        }
+    }
+    let mut guard = Guard { dst, written: 0 };
+    // `len` sizes the destination; the iterator is never trusted to stop on its own.
+    for i in 0..len {
+        let Some(item) = iter.next() else {
+            panic!("embed: iterator yielded fewer than its {len} items");
+        };
+        // SAFETY: `i < len`.
+        unsafe { dst.add(i).write(item) };
+        guard.written = i + 1;
+    }
+    assert!(
+        iter.next().is_none(),
+        "embed: iterator yielded more than its {len} items"
+    );
+    mem::forget(guard);
+}
+
+/// Runs `f` when dropped, unless [`defuse`](Self::defuse)d first. Emplace code arms one after each
+/// field it writes, so a panic while writing a later field drops the earlier ones instead of
+/// leaking them. Defusing is the normal path and costs nothing.
+pub struct Guard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Guard<F> {
+    #[inline(always)]
+    pub fn new(f: F) -> Self {
+        Guard(Some(f))
+    }
+
+    #[inline(always)]
+    pub fn defuse(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for Guard<F> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f()
+        }
+    }
+}
+
+/// Every `Sized` type. Exists for its diagnostic: generated code checks each field without
+/// `#[embed]` against it, so that the likely mistake, an embeddable type in a field that is
+/// missing the attribute, is reported as such rather than as a pile of `Sized` errors.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not `Sized`, but its field has no `#[embed]`",
+    label = "if `{Self}` is an embeddable type, mark the field `#[embed]` to lay it out in the tail"
+)]
+pub trait StaticField {}
+
+#[diagnostic::do_not_recommend]
+impl<T> StaticField for T {}

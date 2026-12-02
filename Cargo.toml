@@ -167,6 +167,8 @@ members = [
   "gazebo/display_container",
   "gazebo/dupe",
   "gazebo/dupe_derive",
+  "gazebo/embed",
+  "gazebo/embed_derive",
   "gazebo/hmap",
   "gazebo/strong_hash",
   "gazebo/strong_hash_derive",
@@ -365,6 +367,7 @@ egui = "0.36.2"
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
 either = "1.19.0"
 elf = "0.8"
+embed_derive = { path = "gazebo/embed_derive" }
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"
 equivalent = "1.0.3"

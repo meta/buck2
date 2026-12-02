@@ -1,0 +1,26 @@
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+oncall("build_infra")
+
+rust_library(
+    name = "embed",
+    srcs = glob(["src/**/*.rs"]),
+    autocargo = {
+        "cargo_toml_config": {
+            "package": {
+                "authors": ["Facebook"],
+                "description": "Single-allocation layouts for immutable data structures",
+            },
+        },
+    },
+    modifiers = [
+        # @oss-disable[end= ]: "ovr_config//rust:panic_unwind",
+    ],
+    unittests_miri = True,
+    deps = [
+        "//buck2/allocative/allocative:allocative",
+        "//buck2/gazebo/embed_derive:embed_derive",
+        "//buck2/shed/mini_map:mini_map",
+        "//buck2/shed/mini_vec:mini_vec",
+    ],
+)

@@ -35,22 +35,22 @@ load("@prelude//tests:test_listing.bzl", "TestListingInfo")
 load("@prelude//tests:test_toolchain.bzl", "TestToolchainInfo")
 load("@prelude//zip_file:zip_file_toolchain.bzl", "ZipFileToolchainInfo")
 
-def _toolchain(lang: str, providers: list[typing.Any], *, default: typing.Any = None, exec_group: ExecGroup | None = None) -> Attr:
+def _toolchain(lang: str, providers: list[typing.Callable], *, default: str | Select | None = None, exec_group: ExecGroup | None = None) -> Attr:
     return attrs.toolchain_dep(default = default or ("toolchains//:" + lang), providers = providers, exec_group = exec_group)
 
-def _android_toolchain():
+def _android_toolchain() -> Attr:
     return _toolchain("android", [AndroidToolchainInfo, AndroidPlatformInfo, TestListingInfo])
 
-def _android_aidl_toolchain():
+def _android_aidl_toolchain() -> Attr:
     return _toolchain("android_aidl", [AidlToolchainInfo])
 
-def _csharp_toolchain():
+def _csharp_toolchain() -> Attr:
     return _toolchain("csharp", [CSharpToolchainInfo])
 
-def _cython_toolchain():
+def _cython_toolchain() -> Attr:
     return _toolchain("cython", [CythonToolchainInfo])
 
-def _cxx_toolchain(exec_group = None):
+def _cxx_toolchain(exec_group: ExecGroup | None = None) -> Attr:
     # `CxxToolchainInfo, CxxPlatformInfo`, but python doesn't require it
     lang = "cxx"
 
@@ -70,65 +70,65 @@ def _cxx_toolchain(exec_group = None):
         return _toolchain(lang, [], default = toolchain_default)
     return attrs.toolchain_dep(default = toolchain_default, providers = [], exec_group = exec_group)
 
-def _dex_toolchain():
+def _dex_toolchain() -> Attr:
     return _toolchain("dex", [DexToolchainInfo])
 
-def _go_toolchain():
+def _go_toolchain() -> Attr:
     return _toolchain("go", [GoToolchainInfo])
 
-def _go_bootstrap_toolchain():
+def _go_bootstrap_toolchain() -> Attr:
     return _toolchain("go_bootstrap", [GoBootstrapToolchainInfo])
 
-def _haskell_toolchain():
+def _haskell_toolchain() -> Attr:
     return _toolchain("haskell", [HaskellToolchainInfo, HaskellPlatformInfo])
 
-def _java_toolchain():
+def _java_toolchain() -> Attr:
     return _toolchain("java", [JavaToolchainInfo, JavaPlatformInfo])
 
-def _java_bootstrap_toolchain():
+def _java_bootstrap_toolchain() -> Attr:
     return _toolchain("java_bootstrap", [JavaToolchainInfo, JavaPlatformInfo])
 
-def _java_for_android_toolchain():
+def _java_for_android_toolchain() -> Attr:
     return _toolchain("java_for_android", [JavaToolchainInfo, JavaPlatformInfo])
 
-def _java_for_host_test_toolchain():
+def _java_for_host_test_toolchain() -> Attr:
     return _toolchain("java_for_host_test", [JavaToolchainInfo, JavaPlatformInfo])
 
-def _java_test_toolchain():
+def _java_test_toolchain() -> Attr:
     return _toolchain("java_test", [JavaTestToolchainInfo, TestListingInfo])
 
-def _kotlin_toolchain():
+def _kotlin_toolchain() -> Attr:
     return _toolchain("kotlin", [KotlinToolchainInfo])
 
-def _kotlin_for_android_toolchain():
+def _kotlin_for_android_toolchain() -> Attr:
     return _toolchain("kotlin_for_android", [KotlinToolchainInfo])
 
-def _nodejs_toolchain():
+def _nodejs_toolchain() -> Attr:
     return _toolchain("nodejs", [NodejsToolchainInfo])
 
-def _prebuilt_jar_toolchain():
+def _prebuilt_jar_toolchain() -> Attr:
     # Override is allowed for bootstrapping prebuilt jar toolchains
     return _toolchain("prebuilt_jar", [PrebuiltJarToolchainInfo])
 
-def _python_toolchain():
+def _python_toolchain() -> Attr:
     return _toolchain("python", [PythonToolchainInfo, PythonPlatformInfo])
 
-def _python_bootstrap_toolchain():
+def _python_bootstrap_toolchain() -> Attr:
     return _toolchain("python_bootstrap", [PythonBootstrapToolchainInfo])
 
-def _python_wheel_toolchain():
+def _python_wheel_toolchain() -> Attr:
     return _toolchain("python_wheel", [PythonWheelToolchainInfo])
 
-def _rust_toolchain():
+def _rust_toolchain() -> Attr:
     return _toolchain("rust", [RustToolchainInfo])
 
-def _zip_file_toolchain():
+def _zip_file_toolchain() -> Attr:
     return _toolchain("zip_file", [ZipFileToolchainInfo])
 
-def _remote_test_execution_toolchain():
+def _remote_test_execution_toolchain() -> Attr:
     return _toolchain("remote_test_execution", [RemoteTestExecutionToolchainInfo])
 
-def _test_toolchain():
+def _test_toolchain() -> Attr:
     # Test rules with named execution groups, such as `apple_test`, must name the group of every
     # toolchain dep.
     return _toolchain("test", [TestToolchainInfo], exec_group = DefaultExecGroup)

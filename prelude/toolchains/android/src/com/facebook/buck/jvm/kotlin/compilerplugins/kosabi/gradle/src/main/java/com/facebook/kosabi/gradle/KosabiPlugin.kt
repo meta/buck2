@@ -66,6 +66,8 @@ abstract class KosabiPlugin : Plugin<Project> {
      */
     const val MAX_LEVEL = 3
 
+    const val ABI_SUBSTITUTIONS = "kosabi.abiClasspathSubstitutions"
+
     internal fun level(k: Int): String {
       return "kosabi-level-$k"
     }
@@ -294,6 +296,63 @@ abstract class KosabiPlugin : Plugin<Project> {
       return kotlin.compilerVersion.orNull
     }
 
+    /**
+     * `kosabi.abiClasspathSubstitutions=<project path>=<jar>,...`, as a map. The jar may hold `=`,
+     * a project path may not, so the first one separates them.
+     */
+    internal fun abiSubstitutions(spec: String?): Map<String, String> {
+      if (spec == null || spec.isBlank()) return emptyMap()
+      val out = LinkedHashMap<String, String>()
+      for (entry in spec.split(',')) {
+        if (entry.isBlank()) continue
+        val mark = entry.indexOf('=')
+        val projectPath = if (mark < 0) "" else entry.substring(0, mark).trim()
+        val jar = if (mark < 0) "" else entry.substring(mark + 1).trim()
+        if (projectPath.isEmpty() || jar.isEmpty()) {
+          throw GradleException(
+              "$ABI_SUBSTITUTIONS takes <project path>=<jar> entries: '${entry.trim()}'",
+          )
+        }
+        if (out.containsKey(projectPath)) {
+          throw GradleException("$ABI_SUBSTITUTIONS names '$projectPath' twice")
+        }
+        out[projectPath] = jar
+      }
+      return out
+    }
+
+    /**
+     * The jar of one `kosabi.abiClasspathSubstitutions` entry: a relative path is resolved against
+     * [rootDir], the root project's directory, so one property names one jar for every module that
+     * reads it. A jar that is not there is a configuration error: an ABI built without it would be
+     * wrong rather than missing.
+     */
+    internal fun substitutionJar(rootDir: File, projectPath: String, jar: String): File {
+      val f = File(jar).let { if (it.isAbsolute) it else File(rootDir, jar) }
+      if (!f.isFile) {
+        throw GradleException(
+            "$ABI_SUBSTITUTIONS: $projectPath has no jar at ${f.absolutePath}",
+        )
+      }
+      return f
+    }
+
+    /**
+     * The project one `kosabi.abiClasspathSubstitutions` key names. A key naming no project of the
+     * build cannot be caught later: the project it meant keeps its place on the ABI classpaths and
+     * the jar is added to all of them, so the build stays green and slow.
+     */
+    internal fun substitutedProject(rootProject: Project, projectPath: String): Project {
+      val found = rootProject.findProject(projectPath)
+      if (found == null || found.path != projectPath) {
+        throw GradleException(
+            "$ABI_SUBSTITUTIONS: '$projectPath' is no project of this build" +
+                if (found == null) "" else "; that project's path is '${found.path}'",
+        )
+      }
+      return found
+    }
+
     internal fun path(files: Iterable<File>): String {
       val sb = StringBuilder()
       for (f in files) {
@@ -466,6 +525,33 @@ abstract class KosabiPlugin : Plugin<Project> {
     // Flat modes read each sibling's mode: only siblings with a Kosabi ABI are stubbed; the
     // others stay on the classpath as their real class jars.
     val siblingModes = if (fullClasspath) null else modesFile(project)
+    // kosabi.abiClasspathSubstitutions=<project path>=<jar>,...: an ABI compiles against the jar
+    // instead of that project's own output, so it waits for neither the project's compile nor its
+    // ABI. The real compiles keep reading the project's output.
+    val abiSubstitutions =
+        abiSubstitutions(project.providers.gradleProperty(ABI_SUBSTITUTIONS).orNull)
+    val abiSubstitutionJars: Map<String, File> = abiSubstitutions.mapValues { (projectPath, jar) ->
+      substitutedProject(project.rootProject, projectPath)
+      substitutionJar(project.rootDir, projectPath, jar)
+    }
+    val self = project.path
+    val siblings: Provider<Set<String>> =
+        compileClasspath.incoming.resolutionResult.rootComponent.map { root ->
+          val found = HashSet<String>()
+          collectProjects(root, found, HashSet())
+          found.remove(self)
+          found
+        }
+    // Only the substituted projects this module resolves: a jar of a project it does not depend
+    // on has no business on its classpath.
+    val substitutionJars =
+        if (abiSubstitutionJars.isEmpty()) {
+          project.files()
+        } else {
+          project.files(
+              project.provider { siblings.get().mapNotNull { abiSubstitutionJars[it] } },
+          )
+        }
     val depAliases =
         if (fullClasspath) {
           project.files()
@@ -480,9 +566,11 @@ abstract class KosabiPlugin : Plugin<Project> {
                   )
                 }
                 // The listed siblings' ABIs carry their typealiases, and so do the class
-                // jars of the siblings without a Kosabi ABI: neither needs alias summaries.
+                // jars of the siblings without a Kosabi ABI and the substitution jars:
+                // none of them needs alias summaries.
                 v.componentFilter { id ->
                   id is ProjectComponentIdentifier &&
+                      !abiSubstitutions.containsKey(id.projectPath) &&
                       !sourceOnlyAbiDeps.contains(id.projectPath) &&
                       hasKosabiAbi(siblingModes, id.projectPath)
                 }
@@ -503,33 +591,29 @@ abstract class KosabiPlugin : Plugin<Project> {
                         ),
                 )
               }
-              if (!fullClasspath) {
-                v.componentFilter { id ->
-                  id !is ProjectComponentIdentifier ||
-                      sourceOnlyAbiDeps.contains(id.projectPath) ||
-                      !hasKosabiAbi(siblingModes, id.projectPath)
-                }
+              v.componentFilter { id ->
+                id !is ProjectComponentIdentifier ||
+                    (!abiSubstitutions.containsKey(id.projectPath) &&
+                        (fullClasspath ||
+                            sourceOnlyAbiDeps.contains(id.projectPath) ||
+                            !hasKosabiAbi(siblingModes, id.projectPath)))
               }
             }
             .files
+            .plus(substitutionJars)
 
     // Complete when the reduced classpath keeps every sibling of the resolved graph: as its
-    // ABI when listed, or as its class jar when it has no Kosabi ABI.
-    val self = project.path
+    // ABI when listed, as its class jar when it has no Kosabi ABI, or as its substitution jar.
     val completeClasspath: Provider<Boolean> =
         if (fullClasspath) {
           project.provider { true }
         } else {
-          compileClasspath.incoming.resolutionResult.rootComponent.map { root ->
-            val siblings = HashSet<String>()
-            collectProjects(root, siblings, HashSet())
-            siblings.remove(self)
-            for (s in siblings) {
-              if (!sourceOnlyAbiDeps.contains(s) && hasKosabiAbi(siblingModes, s)) {
-                return@map false
-              }
+          siblings.map { found ->
+            found.none { s ->
+              !abiSubstitutions.containsKey(s) &&
+                  !sourceOnlyAbiDeps.contains(s) &&
+                  hasKosabiAbi(siblingModes, s)
             }
-            true
           }
         }
 
@@ -616,7 +700,10 @@ abstract class KosabiPlugin : Plugin<Project> {
                             getObjects().named(LibraryElements::class.java, KOSABI_ALIASES),
                         )
                       }
-                      v.componentFilter { id -> id is ProjectComponentIdentifier }
+                      v.componentFilter { id ->
+                        id is ProjectComponentIdentifier &&
+                            !abiSubstitutions.containsKey(id.projectPath)
+                      }
                       v.isLenient = true
                     }
                     .files,
@@ -640,8 +727,12 @@ abstract class KosabiPlugin : Plugin<Project> {
                       getObjects().named(LibraryElements::class.java, level(k - 1)),
                   )
                 }
+                v.componentFilter { id ->
+                  id !is ProjectComponentIdentifier || !abiSubstitutions.containsKey(id.projectPath)
+                }
               }
               .files
+              .plus(substitutionJars)
       drafts.add(
           project.tasks.register("kosabiDraft$k", KosabiAbiTask::class.java) { t ->
             base.execute(t)

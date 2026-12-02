@@ -102,6 +102,7 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `kosabi.pluginDirs` | unset | `<version prefix>=<directory>` per compiler line (`2.4=/jars/2.4,2.5=/jars/2.5`), for modules on another compiler (below) |
 | `kosabi.compilerClasspath` | KGP's version | kotlin-compiler-embeddable version for Kosabi's kotlinc runs (set it when KGP is a bootstrap or dev build); a module on its own compiler version uses that version instead |
 | `kosabi.modesFile` | `kosabi-modes.properties` | per-module modes |
+| `kosabi.abiClasspathSubstitutions` | unset | `<project path>=<jar>,...`: ABI tasks read the jar instead of that project's own output |
 | `kosabi.mode` | unset | one mode for every module |
 | `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |
 | `kosabi.classAbi` | `false` | compiles also write JetBrains' class ABI, and CompareABI compares against it |
@@ -137,6 +138,40 @@ gradle build -Pkosabi.pluginDirs=2.4=/jars/kosabi-2.4,2.5.0=/jars/kosabi-2.5.0
 A module whose compiler version has no such directory keeps the class ABI (as mode `class`), with a
 warning naming the directory; the rest of the build is unchanged. Modules on KGP's own compiler
 read `kosabi.pluginDir`, whatever these entries say.
+
+## ABI classpath substitutions
+
+An ABI waits for every project on its classpath that has no Kosabi ABI of its own, because it
+reads that project's class jar. A module every ABI depends on -- the Kotlin standard library of a
+build that compiles its own -- therefore serializes the whole build behind one compile.
+
+`kosabi.abiClasspathSubstitutions=:kotlin-stdlib=/path/to/kotlin-stdlib.jar,...` points the ABI
+tasks at a jar of that project instead: a bootstrap or released jar whose declarations the module
+sources already compile against. The ABIs then depend on neither that project's compile nor its
+ABI, while the real compiles still read the project's own output, so the build's classes do not
+change. The substituted project is treated as complete on the ABI classpath, so its declarations
+are not stubbed, and a module whose own ABI is built in levels (`wave`) reads the jar at every
+level.
+
+A module reads the jars of the substituted projects its own classpath resolves, and no others.
+Each key is a project path of this build, leading colon and all (`:core:util`, not `core/util` or
+`core:util`); a key naming no project fails the build, as does a project named twice. A jar path
+may hold `=`, the first one in an entry separating it from the project path, but not `,`. A
+relative path is resolved against the root project's directory, and a jar that is not there fails
+the build at configuration time.
+
+Substitute only a project the consuming modules read as a class jar: one in mode `class`, or one
+whose consumers are in a full-classpath mode (`chained`, `wave`, `header`). A project that has a
+Kosabi ABI of its own is already off its consumers' classpaths, so substituting it removes no wait
+-- it only replaces the stubs Kosabi would have written with a jar. A project named here and in a
+consumer's `sourceOnlyAbiDeps` (mode `flat:<p1>,<p2>`) is read as the jar, not as its Kosabi ABI.
+
+Substitute a project only with a jar whose declarations match the ones its consumers' sources are
+compiled against. A stale jar does not fail the build: the ABI is built from the jar's
+declarations, so a constant the jar holds is folded into its consumers' ABIs even though no
+compile of this build ever produced that value. `kosabiCompareAbi` (which `check` runs) compares
+each ABI against the real classes and is what reports the mismatch, so run it when enabling the
+property.
 
 ## Results
 

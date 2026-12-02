@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 
 class KosabiPluginTest {
@@ -297,5 +298,150 @@ class KosabiPluginTest {
     val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
     assertNotNull(abi)
     assertEquals(tmpDir.resolve("jars/stubsgen_k2.jar").toFile(), abi!!.stubsgenPlugin.get().asFile)
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionIsAProjectPathAndAJar() {
+    assertEquals(
+        mapOf(":kotlin-stdlib" to "/jars/kotlin-stdlib.jar", ":core:util" to "/jars/util.jar"),
+        KosabiPlugin.abiSubstitutions(
+            " :kotlin-stdlib=/jars/kotlin-stdlib.jar , :core:util=/jars/util.jar ",
+        ),
+    )
+  }
+
+  @Test
+  fun noAbiClasspathSubstitutionsIsAnEmptyMap() {
+    assertEquals(emptyMap<String, String>(), KosabiPlugin.abiSubstitutions(null))
+    assertEquals(emptyMap<String, String>(), KosabiPlugin.abiSubstitutions("  "))
+  }
+
+  @Test
+  fun aJarPathOfAnAbiClasspathSubstitutionMayHoldItsOwnSeparator() {
+    assertEquals(
+        mapOf(":a" to "/jars/a=1.0/a.jar"),
+        KosabiPlugin.abiSubstitutions(":a=/jars/a=1.0/a.jar"),
+    )
+  }
+
+  @Test
+  fun aMalformedAbiClasspathSubstitutionFails() {
+    val e = assertThrows<GradleException> { KosabiPlugin.abiSubstitutions(":a=/x.jar,:b") }
+    assertTrue(e.message!!.contains(":b"), e.message)
+    assertThrows<GradleException> { KosabiPlugin.abiSubstitutions("=/x.jar") }
+    assertThrows<GradleException> { KosabiPlugin.abiSubstitutions(":a=") }
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionJarIsResolvedAgainstTheRootProject() {
+    val jar = Files.createFile(tmpDir.resolve("stdlib.jar")).toFile()
+    assertEquals(
+        jar,
+        KosabiPlugin.substitutionJar(tmpDir.toFile(), ":kotlin-stdlib", "stdlib.jar"),
+    )
+    assertEquals(
+        jar,
+        KosabiPlugin.substitutionJar(
+            tmpDir.resolve("sub").toFile(),
+            ":kotlin-stdlib",
+            jar.absolutePath,
+        ),
+    )
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionJarThatIsNotThereFails() {
+    val e =
+        assertThrows<GradleException> {
+          KosabiPlugin.substitutionJar(tmpDir.toFile(), ":kotlin-stdlib", "nowhere/stdlib.jar")
+        }
+    assertTrue(e.message!!.contains(":kotlin-stdlib"), e.message)
+    assertTrue(e.message!!.contains("stdlib.jar"), e.message)
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionNamingAProjectTwiceFails() {
+    val e =
+        assertThrows<GradleException> {
+          KosabiPlugin.abiSubstitutions(":a=/x.jar,:b=/y.jar,:a=/z.jar")
+        }
+    assertTrue(e.message!!.contains(":a"), e.message)
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionKeyIsAProjectOfTheBuild() {
+    val root = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    val child = ProjectBuilder.builder().withName("p1").withParent(root).build()
+    assertEquals(child, KosabiPlugin.substitutedProject(root, ":p1"))
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionKeyThatNamesNoProjectFails() {
+    val root = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    ProjectBuilder.builder().withName("p1").withParent(root).build()
+    val e = assertThrows<GradleException> { KosabiPlugin.substitutedProject(root, ":nope") }
+    assertTrue(e.message!!.contains(":nope"), e.message)
+  }
+
+  @Test
+  fun anAbiClasspathSubstitutionKeyWithoutItsLeadingColonFails() {
+    // ":p1" is what a component identifier carries: "p1" would match no project on any classpath.
+    val root = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    ProjectBuilder.builder().withName("p1").withParent(root).build()
+    val e = assertThrows<GradleException> { KosabiPlugin.substitutedProject(root, "p1") }
+    assertTrue(e.message!!.contains(":p1"), e.message)
+  }
+
+  @Test
+  fun aBuildSubstitutingAProjectItDoesNotHaveFailsToConfigure() {
+    // Without the check the build stays green: the project the key meant keeps its place on the
+    // ABI classpaths and the jar is added to all of them.
+    val jar = Files.createFile(tmpDir.resolve("stdlib.jar")).toFile()
+    val thrown =
+        assertThrows(Exception::class.java) {
+          substitutionProject("kosabi.abiClasspathSubstitutions=:nope=" + jar.absolutePath)
+        }
+    var cause: Throwable? = thrown
+    val messages = StringBuilder()
+    while (cause != null) {
+      messages.append(cause.message).append('\n')
+      cause = cause.cause
+    }
+    assertTrue(messages.contains(":nope"), "$messages")
+  }
+
+  @Test
+  fun aBuildSubstitutingOneOfItsOwnProjectsConfigures() {
+    val jar = Files.createFile(tmpDir.resolve("stdlib.jar")).toFile()
+    val p = substitutionProject("kosabi.abiClasspathSubstitutions=:p1=" + jar.absolutePath)
+    assertNotNull(p.tasks.findByName("kosabiAbi"))
+  }
+
+  /**
+   * The `:p1` subproject of a two-project build carrying KGP and the Kosabi plugin, evaluated with
+   * [properties] as the build's `gradle.properties`.
+   */
+  private fun substitutionProject(properties: String): Project {
+    Files.writeString(tmpDir.resolve("gradle.properties"), properties)
+    val childDir = tmpDir.resolve("p1")
+    val src = childDir.resolve("src/main/kotlin/foo")
+    Files.createDirectories(src)
+    Files.writeString(src.resolve("Foo.kt"), "package foo\nfun f(): Int = 1\n")
+    val jars = tmpDir.resolve("jars")
+    Files.createDirectories(jars)
+    Files.writeString(jars.resolve("stubsgen_k2.jar"), "")
+    Files.writeString(jars.resolve("k2-jvm-abi-gen.jar"), "")
+    val root = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    val p =
+        ProjectBuilder.builder()
+            .withName("p1")
+            .withParent(root)
+            .withProjectDir(childDir.toFile())
+            .build()
+    p.pluginManager.apply("org.jetbrains.kotlin.jvm")
+    p.pluginManager.apply(KosabiPlugin::class.java)
+    p.extensions.getByType(KosabiExtension::class.java).pluginDir.set(jars.toFile())
+    (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    return p
   }
 }

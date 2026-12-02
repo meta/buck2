@@ -78,6 +78,7 @@ use crate::values::layout::vtable::StarlarkValueRawPtr;
 use crate::values::predicate::AnyRepresentation;
 use crate::values::predicate::Membership;
 use crate::values::predicate::Memberships;
+use crate::values::typing::TypeInstanceId;
 use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// A trait for values which are more complex - because they are either mutable
@@ -385,6 +386,14 @@ pub trait StarlarkType<'v>:
     /// Evaluate this value as a type expression. Basically, `eval_type(this)`.
     #[doc(hidden)]
     fn eval_type(_this: Self::Get) -> Option<Ty> {
+        None
+    }
+
+    /// The user-defined type this value is of, for a Rust type whose values belong to types
+    /// that a Starlark program defines: a record is of its record type, an enum value of its
+    /// enum type. It is what the run-time check of such a type reads.
+    #[doc(hidden)]
+    fn type_instance_id(_this: Self::Get) -> Option<TypeInstanceId> {
         None
     }
 

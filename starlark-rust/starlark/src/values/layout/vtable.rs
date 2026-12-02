@@ -62,6 +62,7 @@ use crate::values::layout::value_alloc_size::ValueAllocSize;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::traits::StarlarkValueVTable;
 use crate::values::traits::StarlarkValueVTableGet;
+use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// Untyped raw pointer to `StarlarkValue` without vtable.
@@ -524,6 +525,10 @@ impl<'v> AValueDynFull<'v> {
 
     pub(crate) fn eval_type(self) -> Option<Ty> {
         (self.avalue.vtable.starlark_value.eval_type)(self.value)
+    }
+
+    pub(crate) fn type_instance_id(self) -> Option<TypeInstanceId> {
+        (self.avalue.vtable.starlark_value.type_instance_id)(self.value)
     }
 
     #[inline]

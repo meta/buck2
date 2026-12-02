@@ -36,6 +36,7 @@ use crate::values::set::value::FrozenSet;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::tuple::value::Tuple;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
+use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::matcher::TypeMatcher;
 use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
 use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
@@ -437,6 +438,32 @@ impl StarlarkTypeIdMatcher {
 impl TypeMatcher for StarlarkTypeIdMatcher {
     fn matches(&self, value: Value) -> bool {
         value.starlark_type_id() == self.ty.starlark_type_id()
+    }
+
+    fn is_stable(&self) -> bool {
+        true
+    }
+}
+
+/// Matches the values of one user-defined type: values of the base type whose
+/// `type_instance_id` is the type's.
+#[derive(Allocative, Debug, Clone, Pagable)]
+#[pagable_typetag(TypeMatcherDyn)]
+pub(crate) struct UserTypeMatcher {
+    base: TyStarlarkValue,
+    id: TypeInstanceId,
+}
+
+impl UserTypeMatcher {
+    pub(crate) fn new(base: TyStarlarkValue, id: TypeInstanceId) -> Self {
+        UserTypeMatcher { base, id }
+    }
+}
+
+impl TypeMatcher for UserTypeMatcher {
+    fn matches(&self, value: Value) -> bool {
+        value.starlark_type_id() == self.base.starlark_type_id()
+            && value.get_ref().type_instance_id() == Some(self.id)
     }
 
     fn is_stable(&self) -> bool {

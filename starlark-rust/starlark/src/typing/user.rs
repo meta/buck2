@@ -41,6 +41,7 @@ use crate::typing::error::TypingOrInternalError;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
+use crate::values::typing::type_compiled::matchers::UserTypeMatcher;
 use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 #[derive(Debug, thiserror::Error)]
@@ -263,6 +264,9 @@ impl TyCustomImpl for TyUser {
     fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
         match &self.matcher {
             Some(matcher) => factory.from_type_matcher_factory(matcher),
+            None if self.base.has_instance_ids() => {
+                factory.alloc(UserTypeMatcher::new(self.base, self.id))
+            }
             None => self.base.matcher(factory),
         }
     }

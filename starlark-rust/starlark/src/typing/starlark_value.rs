@@ -507,6 +507,12 @@ impl TyStarlarkValue {
         Self::is_type_from_vtable(&self.vtable.vtable)
     }
 
+    /// Whether values of this type belong to user-defined types, each of which it tells by
+    /// its `type_instance_id`.
+    pub(crate) fn has_instance_ids(self) -> bool {
+        self.vtable.vtable.HAS_type_instance_id
+    }
+
     pub(crate) fn iter_item(self) -> Result<Ty, TypingNoContextError> {
         if Self::is_iterable(&self.vtable.vtable) {
             Ok(Ty::any())

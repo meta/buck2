@@ -64,7 +64,7 @@ impl<'v, P: StarlarkValue<'v> + ProviderLike<'v>, C: StarlarkValue<'v> + Provide
 
     pub fn callable(&self, creator_func: for<'a> fn(&'a mut GlobalsBuilder)) -> Ty {
         self.callable
-            .get_or_init(|| builtin_provider_typechecker_ty::<C>(creator_func))
+            .get_or_init(|| builtin_provider_typechecker_ty::<P, C>(creator_func))
             .dupe()
     }
 
@@ -87,7 +87,11 @@ impl<'v, P: StarlarkValue<'v> + ProviderLike<'v>, C: StarlarkValue<'v> + Provide
     }
 }
 
-fn builtin_provider_typechecker_ty<'v, C: StarlarkValue<'v> + ProviderCallableLike>(
+fn builtin_provider_typechecker_ty<
+    'v,
+    P: StarlarkValue<'v> + ProviderLike<'v>,
+    C: StarlarkValue<'v> + ProviderCallableLike,
+>(
     creator_func: for<'a> fn(&'a mut GlobalsBuilder),
 ) -> Ty {
     let globals = GlobalsBuilder::new().with(creator_func).build();
@@ -108,7 +112,7 @@ fn builtin_provider_typechecker_ty<'v, C: StarlarkValue<'v> + ProviderCallableLi
         .callable()
         .dupe();
     ty_provider_callable::<C>(
-        TypeInstanceId::from_identity(Buck2TypeIdDomain::BuiltinProvider, &(C::TYPE, "callable")),
+        TypeInstanceId::from_identity(Buck2TypeIdDomain::BuiltinProvider, &(P::TYPE, "callable")),
         ty_callable,
     )
     .unwrap()

@@ -514,9 +514,13 @@ impl ProviderCodegen {
         let documentation_function = self.documentation_function()?;
         let typechecker_ty_function = self.typechecker_ty_function()?;
         let create_func = &self.args.creator_func;
-        let callable_name_snake_str = callable_name.to_string().to_case(Case::Snake);
-        let callable_globals_static_name =
-            format_ident!("{}_GLOBALS_STATIC", callable_name_snake_str.to_uppercase());
+        let callable_globals_static_name = format_ident!(
+            "{}_GLOBALS_STATIC",
+            callable_name
+                .to_string()
+                .to_case(Case::Snake)
+                .to_uppercase()
+        );
 
         Ok(vec![
             syn::parse_quote_spanned! {self.span=>
@@ -526,7 +530,7 @@ impl ProviderCodegen {
                 starlark::globals_static!(#callable_globals_static_name = #create_func);
             },
             syn::parse_quote_spanned! {self.span=>
-                #[starlark::values::starlark_value(type = #callable_name_snake_str)]
+                #[starlark::values::starlark_value(type = "ProviderCallable")]
                 impl<'v> starlark::values::StarlarkValue<'v> for #callable_name
                 {
                     fn invoke(

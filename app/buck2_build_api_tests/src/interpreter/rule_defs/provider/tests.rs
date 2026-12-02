@@ -209,6 +209,23 @@ fn test_dep_attr_providers_are_provider_types() {
     );
 }
 
+/// `type` says of a builtin provider type what it says of a provider type of a `provider(..)`.
+#[test]
+fn test_type_of_a_builtin_provider_type() {
+    let mut tester = provider_tester();
+    tester
+        .run_starlark_bzl_test(indoc!(
+            r#"
+            FooInfo = provider(fields = ["foo"])
+
+            def test():
+                assert_eq(type(FooInfo), "ProviderCallable")
+                assert_eq(type(DefaultInfo), type(FooInfo))
+            "#
+        ))
+        .unwrap();
+}
+
 /// A function may choose between two provider types and call the one it chose with what that
 /// one takes.
 #[test]

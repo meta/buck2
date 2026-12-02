@@ -22,6 +22,7 @@ import com.example.frameworks.parcelize.User
 import com.example.frameworks.room.Word
 import com.example.frameworks.room.WordDatabase
 import com.example.frameworks.serialization.Project
+import com.example.frameworks.viewbinding.inflateProfile
 import com.squareup.moshi.Moshi
 import kotlinx.serialization.json.Json
 
@@ -46,6 +47,7 @@ class SmokeActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     log("parcelize", parcel.readParcelable<User>(User::class.java.classLoader))
     parcel.recycle()
+    log("viewbinding", inflateProfile(layoutInflater, "Ada", "Engineer").userName.text)
   }
 
   private fun log(framework: String, result: Any?) {

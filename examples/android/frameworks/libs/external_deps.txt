@@ -21,6 +21,9 @@ com.google.dagger:hilt-compiler:2.60.1
 com.google.auto.value:auto-value-annotations:1.11.0
 com.google.auto.value:auto-value:1.11.0
 
+# View binding: the runtime of the generated binding classes
+androidx.databinding:viewbinding:8.13.0
+
 # Compiler plugins, at the Kotlin version of the toolchain
 org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:2.4.21
 org.jetbrains.kotlin:kotlin-parcelize-compiler:2.4.21

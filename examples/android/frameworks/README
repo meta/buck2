@@ -14,6 +14,7 @@ toolchains:
 | `javaprocessors`  | Dagger, AutoValue                           | Java annotation processors      |
 | `serialization`   | kotlinx.serialization                       | Kotlin compiler plugin          |
 | `parcelize`       | Parcelize                                   | Kotlin compiler plugin          |
+| `viewbinding`     | View binding                                | `android_resource` sub-target   |
 | `app`             | all of them in one APK, debug and release   | `android_binary`, ProGuard      |
 
 A processor is a `java_annotation_processor`: its `processor_class` names the

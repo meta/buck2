@@ -29,6 +29,7 @@ use crate::__derive_refs::components::NativeCallableComponents;
 use crate::any::ProvidesStaticType;
 use crate::collections::symbol::symbol::Symbol;
 use crate::collections::symbol::symbol::name_head;
+use crate::docs::DocMember;
 use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -254,6 +255,15 @@ impl Member {
         match self.kind {
             MemberKind::Method { value, .. } => value.at(),
             MemberKind::Attribute { value } => HeapEdge::immortal().rebrand(value.value()),
+            MemberKind::Empty => unreachable!("an empty slot is not handed out"),
+        }
+    }
+
+    /// The documentation of the member: a method as a function, an attribute as a property.
+    fn documentation(&self) -> DocMember {
+        match self.kind {
+            MemberKind::Method { value, .. } => value.0.as_payload().documentation(),
+            MemberKind::Attribute { value } => value.0.as_payload().documentation(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }
@@ -742,7 +752,7 @@ impl Members {
             docs,
             self.members()
                 .into_iter()
-                .map(|member| (member.name(), member.value())),
+                .map(|member| (member.name(), member.documentation())),
             ty,
         )
     }

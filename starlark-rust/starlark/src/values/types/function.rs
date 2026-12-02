@@ -295,12 +295,16 @@ impl NativeMethod {
     pub(crate) fn ty(&self) -> &Ty {
         self.ty.get_or_init(|| self.components().make_type(None))
     }
+
+    pub(crate) fn documentation(&self) -> DocMember {
+        DocMember::Function(self.components().into_function_docs())
+    }
 }
 
 #[starlark_value(type = "native_method")]
 impl<'v> StarlarkValue<'v> for NativeMethod {
     fn documentation(this: &Self) -> DocItem {
-        this.components().into_docs(None)
+        DocItem::Member(this.documentation())
     }
 
     fn typechecker_ty(this: &Self) -> Option<Ty> {
@@ -375,18 +379,21 @@ impl NativeAttribute {
     pub(crate) fn ty(&self) -> Ty {
         (self.typ)()
     }
+
+    pub(crate) fn documentation(&self) -> DocMember {
+        DocMember::Property(DocProperty {
+            docs: self
+                .docstring
+                .and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds)),
+            typ: self.ty(),
+        })
+    }
 }
 
 #[starlark_value(type = "attribute")]
 impl<'v> StarlarkValue<'v> for NativeAttribute {
     fn documentation(this: &Self) -> DocItem {
-        let ds = this
-            .docstring
-            .and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds));
-        DocItem::Member(DocMember::Property(DocProperty {
-            docs: ds,
-            typ: this.ty(),
-        }))
+        DocItem::Member(this.documentation())
     }
 }
 

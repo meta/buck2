@@ -97,13 +97,18 @@ impl NativeCallableComponents {
         }
     }
 
-    pub(crate) fn into_docs(self, as_type: Option<(Ty, DocType)>) -> DocItem {
-        let func_docs = DocFunction::from_docstring(
+    /// The documentation of the callable as a function.
+    pub(crate) fn into_function_docs(self) -> DocFunction {
+        DocFunction::from_docstring(
             DocStringKind::Rust,
             self.doc_params(),
             self.return_type.clone(),
             self.rust_docstring,
-        );
+        )
+    }
+
+    pub(crate) fn into_docs(self, as_type: Option<(Ty, DocType)>) -> DocItem {
+        let func_docs = self.into_function_docs();
         match as_type {
             Some((_, ty_docs)) => DocItem::Type(DocType {
                 constructor: Some(func_docs),

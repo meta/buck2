@@ -230,7 +230,7 @@ impl Display for StarlarkStr {
     }
 }
 
-#[starlark_value(type = STRING_TYPE, methods = crate::values::types::string::methods::string_methods)]
+#[starlark_value(type = STRING_TYPE, methods = crate::values::types::string::methods::STRING_METHODS)]
 impl<'v> StarlarkValue<'v> for StarlarkStr {
     /// [str](
     /// https://github.com/bazelbuild/starlark/blob/master/spec.md#str

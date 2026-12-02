@@ -46,6 +46,10 @@ unsafe impl Embed for str {
     type Align = AlignOf<u8>;
     type Builder = String;
 
+    #[cfg(feature = "pagable_dep")]
+    const THIN_ARC_VTABLE: &'static crate::__private::ThinArcVTable =
+        crate::__private::ThinArcVTableOf::<str>::VTABLE;
+
     #[inline]
     unsafe fn ptr_from_raw(ptr: *const u8, size: usize) -> *const str {
         ptr::slice_from_raw_parts(ptr, size) as *const str

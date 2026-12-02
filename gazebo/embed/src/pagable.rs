@@ -17,6 +17,7 @@
 //! whatever handle is being deserialized. `Box<T>`, `Arc<T>`, [`ThinBox<T>`] and [`ThinArc<T>`]
 //! all do that. A [`ThinArc`] takes part in pagable's arc protocol ([`ArcErase`]), as an `Arc`
 //! does: every handle to one allocation pages out once and pages back in as one allocation.
+//! [`ThinArc::erase_pagable`] extends that to handles that have forgotten their value's type.
 
 use dupe::Dupe;
 use mini_map::MiniFixedInsertionMap;
@@ -43,6 +44,11 @@ use crate::SelfDescribing;
 use crate::SortedMap;
 use crate::ThinArc;
 use crate::ThinBox;
+
+mod thin_arc;
+
+pub use thin_arc::ErasedThinArc;
+pub(crate) use thin_arc::ThinArcPaging;
 
 /// Deserialization of an embeddable type into a builder for it.
 ///

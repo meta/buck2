@@ -37,14 +37,39 @@ use crate::alloc::checked_size;
 ///
 /// Sixteen bytes aligned to eight whatever the width of a pointer, so that the value sits at one
 /// offset for every type and target.
+//
+// TODO(jtbraun): once the bulk of the type migrations onto `ThinArc` are done, assess whether
+// the header should also remember the allocation's pagable `DataKey`, so that a value pages out
+// once rather than once per page-out pass.
 #[repr(C, align(8))]
-struct Header {
+pub(crate) struct Header {
     strong: AtomicU32,
     /// The value's size in bytes; the metadata a wide pointer would carry.
     size: u32,
-    /// Drops the value and frees the allocation. It is here, rather than known from the handle's
-    /// type, so that an [`ErasedThinArc`] can release what it holds.
-    free: unsafe fn(NonNull<Header>),
+    /// What the allocation knows about its value's type. It is here, rather than known from the
+    /// handle's type, so that an [`ErasedThinArc`] can act on what it holds.
+    vtable: &'static VTable,
+}
+
+/// The per-type functions an allocation carries for the handles that have forgotten its type.
+/// A type names its own as [`Embed::THIN_ARC_VTABLE`].
+pub struct VTable {
+    /// Drops the value and frees the allocation.
+    pub(crate) free: unsafe fn(NonNull<Header>),
+    /// Paging hooks, for a type whose erased handles page.
+    #[cfg(feature = "pagable_dep")]
+    pub(crate) paging: Option<&'static crate::pagable::ThinArcPaging>,
+}
+
+impl VTable {
+    /// The vtable of a `T` that can free itself and nothing more.
+    pub const fn plain<T: ?Sized + Embed>() -> Self {
+        VTable {
+            free: free::<T>,
+            #[cfg(feature = "pagable_dep")]
+            paging: None,
+        }
+    }
 }
 
 const HEADER_SIZE: usize = mem::size_of::<Header>();
@@ -88,7 +113,7 @@ fn layout_for<T: ?Sized + Embed>(size: usize) -> Layout {
 /// # Safety
 ///
 /// `header` must be a live `ThinArc<T>` allocation whose count has reached zero.
-unsafe fn free<T: ?Sized + Embed>(header: NonNull<Header>) {
+pub(crate) unsafe fn free<T: ?Sized + Embed>(header: NonNull<Header>) {
     unsafe {
         let size = header.as_ref().size as usize;
         let payload = header.as_ptr().cast::<u8>().add(HEADER_SIZE);
@@ -126,7 +151,7 @@ pub fn alloc_thin_arc<T: ?Sized + Embed>(builder: impl Emplace<T>) -> ThinArc<T>
         header.as_ptr().write(Header {
             strong: AtomicU32::new(1),
             size: size32,
-            free: free::<T>,
+            vtable: T::THIN_ARC_VTABLE,
         });
         let written = builder.emplace(ptr.add(HEADER_SIZE));
         assert_eq!(
@@ -255,7 +280,7 @@ unsafe fn release(header: NonNull<Header>) {
             == 1
         {
             atomic::fence(atomic::Ordering::Acquire);
-            (header.as_ref().free)(header);
+            (header.as_ref().vtable.free)(header);
         }
     }
 }
@@ -377,6 +402,30 @@ impl ErasedThinArc {
     #[inline]
     pub fn strong_count(this: &Self) -> usize {
         this.header().strong.load(atomic::Ordering::Acquire) as usize
+    }
+
+    /// What the allocation knows about its value's type.
+    #[cfg(feature = "pagable_dep")]
+    #[inline]
+    pub(crate) fn vtable(&self) -> &'static VTable {
+        self.header().vtable
+    }
+
+    /// A typed handle to the allocation, counted like a clone.
+    ///
+    /// # Safety
+    ///
+    /// The allocation must hold a value of type `T`.
+    #[cfg(feature = "pagable_dep")]
+    pub(crate) unsafe fn typed_clone<T: ?Sized + Embed>(&self) -> ThinArc<T> {
+        let old = self.header().strong.fetch_add(1, atomic::Ordering::Relaxed);
+        if old > MAX_REFCOUNT {
+            abort();
+        }
+        ThinArc {
+            ptr: self.ptr,
+            _marker: PhantomData,
+        }
     }
 }
 

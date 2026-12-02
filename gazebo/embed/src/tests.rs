@@ -1032,17 +1032,21 @@ mod pagable_tests {
 
     use dupe::Dupe;
     use mini_map::MiniMutInsertionMap;
+    use pagable::Pagable;
     use pagable::PagableDeserialize;
     use pagable::PagableSerialize;
     use pagable::testing::TestingDeserializer;
     use pagable::testing::TestingSerializer;
 
     use crate::DynSlice;
+    use crate::Embed;
+    use crate::Emplace;
     use crate::InsertionMap;
     use crate::SortedMap;
     use crate::ThinArc;
     use crate::ThinBox;
     use crate::embed;
+    use crate::pagable::ErasedThinArc as PagableErasedThinArc;
 
     #[embed(derive(Debug, PartialEq, Pagable))]
     struct Leaf {
@@ -1071,7 +1075,7 @@ mod pagable_tests {
         O::pagable_deserialize(&mut deserializer).unwrap()
     }
 
-    fn root() -> impl Into<Box<Root>> + Into<Arc<Root>> + Into<ThinArc<Root>> {
+    fn root() -> impl Into<Box<Root>> + Into<Arc<Root>> + Into<ThinArc<Root>> + Emplace<Root> {
         let mut map = MiniMutInsertionMap::new();
         map.insert(2, "two".to_owned());
         map.insert(1, "one".to_owned());
@@ -1127,5 +1131,92 @@ mod pagable_tests {
         assert!(!ThinArc::ptr_eq(&restored[0], &restored[1]));
         assert_eq!(ThinArc::strong_count(&restored[0]), 2);
         assert_eq!(*restored[0], *restored[1]);
+    }
+
+    /// An allocation carries paging hooks exactly when its type is known to be erasable and
+    /// pageable where its `Embed` impl is written.
+    #[test]
+    fn paging_hooks_follow_the_type() {
+        #[embed(derive(Debug, PartialEq))]
+        struct NotPaged {
+            xs: [u32],
+        }
+        #[embed(derive(Debug, PartialEq, Pagable))]
+        struct Unbounded<T> {
+            xs: [T],
+        }
+        #[embed(derive(Debug, PartialEq, Pagable))]
+        struct Bounded<T: Pagable + Send + Sync + 'static> {
+            xs: [T],
+        }
+        fn has_hooks<T: ?Sized + Embed>() -> bool {
+            T::THIN_ARC_VTABLE.paging.is_some()
+        }
+        assert!(has_hooks::<Root>());
+        assert!(has_hooks::<str>());
+        assert!(has_hooks::<Bounded<u32>>());
+        assert!(!has_hooks::<NotPaged>());
+        assert!(!has_hooks::<Unbounded<u32>>());
+        assert!(!has_hooks::<[u32]>());
+        assert!(!has_hooks::<u32>());
+    }
+
+    /// Typed and erased handles to one allocation, paged in one stream in the given order,
+    /// come back as handles to one allocation.
+    // Erased handles find their deserializer through program constructors, which Miri does not run.
+    #[cfg(not(miri))]
+    #[test]
+    fn erased_thin_arc_pages_as_a_handle_into_its_owner() {
+        let owner: ThinArc<Root> = ThinArc::new(root());
+        let offset = ThinArc::offset_of(&owner, owner.name().as_ptr()).unwrap();
+        let erased = ThinArc::erase_pagable(owner.dupe());
+        let erased_too = erased.dupe();
+
+        // Erased first, so the reader has to learn the type from the stream.
+        let mut serializer = TestingSerializer::new();
+        erased.pagable_serialize(&mut serializer).unwrap();
+        owner.pagable_serialize(&mut serializer).unwrap();
+        erased_too.pagable_serialize(&mut serializer).unwrap();
+        let bytes = serializer.finish();
+        let mut deserializer = TestingDeserializer::new(&bytes);
+        let e1 = PagableErasedThinArc::pagable_deserialize(&mut deserializer).unwrap();
+        let o: ThinArc<Root> = ThinArc::pagable_deserialize(&mut deserializer).unwrap();
+        let e2 = PagableErasedThinArc::pagable_deserialize(&mut deserializer).unwrap();
+        // The deserializer's arc cache holds a handle of its own.
+        assert_eq!(ThinArc::strong_count(&o), 4);
+        drop(deserializer);
+
+        assert_eq!(ThinArc::strong_count(&o), 3);
+        assert!(crate::ErasedThinArc::ptr_eq(&e1, &e2));
+        assert_eq!(e1.payload(), ThinArc::as_ptr(&o).cast::<u8>());
+        assert_eq!(unsafe { e1.bytes(offset, 4) }, b"root");
+        let fresh: Box<Root> = root().into();
+        assert_eq!(*o, *fresh);
+        drop(o);
+        drop(e2);
+        assert_eq!(crate::ErasedThinArc::strong_count(&e1), 1);
+    }
+
+    /// A generic owner registers per instantiation. Its allocations carry paging hooks because
+    /// its definition bounds its parameter so that it is `ThinArcPagable`.
+    // Erased handles find their deserializer through program constructors, which Miri does not run.
+    #[cfg(not(miri))]
+    #[test]
+    fn erased_generic_owners_page() {
+        #[embed(derive(Debug, PartialEq, Pagable))]
+        struct Gen<T: Pagable + Send + Sync + 'static> {
+            xs: [T],
+        }
+        let a: ThinArc<Gen<u32>> = ThinArc::new(GenBuilder { xs: vec![1u32, 2] });
+        let b: ThinArc<Gen<u8>> = ThinArc::new(GenBuilder { xs: vec![7u8] });
+        let xs_of_b = ThinArc::offset_of(&b, b.xs().as_ptr()).unwrap();
+        let ea = ThinArc::erase_pagable(a);
+        let eb = ThinArc::erase_pagable(b);
+        let ra: PagableErasedThinArc = roundtrip(&ea);
+        let rb: PagableErasedThinArc = roundtrip(&eb);
+        assert_eq!(ra.payload_size(), ea.payload_size());
+        assert_eq!(rb.payload_size(), eb.payload_size());
+        assert_ne!(ra.payload_size(), rb.payload_size());
+        assert_eq!(unsafe { rb.bytes(xs_of_b, 1) }, &[7]);
     }
 }

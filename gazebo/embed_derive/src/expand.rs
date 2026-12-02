@@ -401,6 +401,14 @@ impl Model {
                 type Align = (::embed::AlignOf<u32>, #(::embed::AlignOf<#static_tys>,)* #(<#dyn_tys as ::embed::Embed>::Align,)*);
                 type Builder = #builder<#(<#all_tys as ::embed::Embed>::Builder,)*>;
 
+                // The vtable with paging hooks, if this impl's bounds show the struct to be
+                // `ThinArcPagable`.
+                const THIN_ARC_VTABLE: &'static ::embed::__private::ThinArcVTable = {
+                    #[allow(unused_imports)]
+                    use ::embed::__private::PlainThinArcVTable as _;
+                    ::embed::__private::ThinArcVTableOf::<Self>::VTABLE
+                };
+
                 #[inline]
                 unsafe fn ptr_from_raw(ptr: *const u8, size: usize) -> *const Self {
                     ::core::ptr::slice_from_raw_parts(ptr, size - <Self>::__EMBED_TAIL_OFFSET) as *const Self

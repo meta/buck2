@@ -10,12 +10,15 @@
 
 //! Helpers for macro-generated code. Not part of the public API.
 
+use std::marker::PhantomData;
 use std::mem;
 use std::ptr;
 
 pub use allocative;
 
+use crate::Embed;
 use crate::Transparent;
+pub use crate::thin_arc::VTable as ThinArcVTable;
 
 /// Round `x` up to a multiple of `align`, a power of two. Must not overflow, which holds for
 /// anything read back out of an emplaced value (offsets are `u32`).
@@ -184,4 +187,22 @@ where
         let inner = unsafe { &*ptr::from_ref(self).cast::<T::Inner>() };
         inner.as_str()
     }
+}
+
+/// `ThinArcVTableOf::<T>::VTABLE` is the vtable a `ThinArc` allocation of `T` carries: the one
+/// with paging hooks if `T` is known, where the constant is named, to be `ThinArcPagable`, and
+/// the plain one otherwise. An inherent constant is found before a trait's, so the paging one
+/// wins whenever its bounds hold. `#[embed]` names it in a struct's `Embed` impl, with
+/// [`PlainThinArcVTable`] in scope.
+/// Not for use outside that macro.
+pub struct ThinArcVTableOf<T: ?Sized>(PhantomData<T>);
+
+/// See [`ThinArcVTableOf`].
+pub trait PlainThinArcVTable {
+    /// The vtable without paging hooks.
+    const VTABLE: &'static ThinArcVTable;
+}
+
+impl<T: ?Sized + Embed> PlainThinArcVTable for ThinArcVTableOf<T> {
+    const VTABLE: &'static ThinArcVTable = &ThinArcVTable::plain::<T>();
 }

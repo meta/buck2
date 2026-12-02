@@ -12,6 +12,8 @@ use std::mem;
 use std::panic::RefUnwindSafe;
 use std::panic::UnwindSafe;
 
+use crate::__private::ThinArcVTable;
+
 /// A type whose values can be laid out inline in memory that something else sizes and owns.
 ///
 /// Implemented for every `Sized` type (a value embeds as itself), for `str` and `[T]`, for the
@@ -25,6 +27,7 @@ use std::panic::UnwindSafe;
 ///   value `v` of this type.
 /// - `ptr_from_raw(ptr, size)` must return a pointer whose `size_of_val` is exactly `size`, for
 ///   every `size` that an `Emplace<Self>` implementation can return.
+/// - `THIN_ARC_VTABLE` must be left at its default.
 pub unsafe trait Embed {
     /// A zero-sized type with the alignment of every value of this type. Alignment is all it
     /// adds to a struct that holds one as a field: it implements every auto trait, so it never
@@ -41,6 +44,11 @@ pub unsafe trait Embed {
 
     /// The alignment of every value of this type.
     const ALIGN: usize = mem::align_of::<Self::Align>();
+
+    /// What a [`ThinArc`](crate::ThinArc) allocation of this type carries for the handles that
+    /// have forgotten the type. Only this crate and its macros set it.
+    #[doc(hidden)]
+    const THIN_ARC_VTABLE: &'static ThinArcVTable = &ThinArcVTable::plain::<Self>();
 
     /// A pointer to the value occupying exactly `size` bytes at `ptr`.
     ///

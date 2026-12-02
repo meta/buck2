@@ -545,7 +545,17 @@ def get_filtered_labels_to_links_map(
     link_group_added = set()
     group_srcs = {}
 
-    def add_link(target: Label, output_style: LibOutputStyle):
+    def add_link(target: Label, output_style: LibOutputStyle, target_prefer_compile_flavor: TransformationKind | None = None):
+        """
+        Args:
+          target_prefer_compile_flavor: The target's preferred compile flavor.
+            If set, this overrides the current link group's preference. It is
+            used for preferred shared targets that are claimed by another link
+            group: if that other link group linked the target with some flavor
+            then this link group does the same so the same flavor is used
+            everywhere. Otherwise, this will be None and the link group's
+            preference will be used.
+        """
         infos = build_context.linkable_graph.nodes[target].link_infos[output_style]
 
         def link_info_for_target() -> LinkInfo:
@@ -562,6 +572,10 @@ def get_filtered_labels_to_links_map(
             if transformation_kind_match:
                 # target matched a transformation, so do not continue to use the link group's prefer_compile_flavor
                 prefer_compile_flavor_to_use = None
+            elif target_prefer_compile_flavor != None:
+                # A target claimed by another link group uses that group's preference,
+                # so the target is built for a single flavor for all groups.
+                prefer_compile_flavor_to_use = target_prefer_compile_flavor
             else:
                 prefer_compile_flavor_to_use = prefer_compile_flavor
 
@@ -647,7 +661,7 @@ def get_filtered_labels_to_links_map(
 
     for target in linkables:
         node = build_context.linkable_graph.nodes[target]
-        target_link_group = build_context.link_group_mappings.get(target)
+        target_link_group = build_context.link_group_mappings.get(target)  # type: str
 
         link_group_preferred_linkage = build_context.link_group_preferred_linkage.get(target, node.preferred_linkage)
 
@@ -661,8 +675,10 @@ def get_filtered_labels_to_links_map(
         matches_current_link_group = target_link_group == link_group or target_link_group == MATCH_ALL_LABEL or target in match_direct_deps_for_current_group
 
         if link_group_preferred_linkage == Linkage("shared"):
+            target_group = build_context.link_groups.get(target_link_group)  # type: Group
+
             # filter out any dependencies to be discarded
-            if should_discard_group(build_context.link_groups.get(target_link_group)):
+            if should_discard_group(target_group):
                 continue
 
             # If this target is a link group root library, we
@@ -672,7 +688,11 @@ def get_filtered_labels_to_links_map(
             if root_link_group != None and root_link_group != link_group:
                 add_link_group(target, root_link_group)
             else:
-                add_link(target, LibOutputStyle("shared_lib"))
+                # If the target is a member of another link group then use that link group's preference,
+                # so that this link group uses the same flavor as the target's link group.
+                target_prefer_compile_flavor = target_group.attrs.prefer_compile_flavor if target_group and not matches_current_link_group else None
+
+                add_link(target, LibOutputStyle("shared_lib"), target_prefer_compile_flavor)
 
         else:
             # Shared vs static linkage branches are similar, but separated for

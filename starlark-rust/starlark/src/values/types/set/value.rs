@@ -784,6 +784,120 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
         Ok(data)
     }
 
+    /// Remove from the set the elements found in any of the others. Without an argument,
+    /// the set is unchanged.
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = set([1, 2, 3, 4])
+    /// x.difference_update([0, 1], [4, 5])
+    /// x == set([2, 3])
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn difference_update(
+        this: Self,
+        #[starlark(args)] others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<NoneType> {
+        let this_value = this.to_value();
+        let mut this = this.mutable()?;
+        for other in others.iter() {
+            let other = other?;
+            // The set itself cannot be read while it is being changed.
+            if other.to_value().ptr_eq(this_value) {
+                this.aref.clear();
+                continue;
+            }
+            let other = SetFromValue::from_value(other, heap)?;
+            this.aref.content = this.aref.content.difference_with(other.get());
+        }
+        Ok(NoneType)
+    }
+
+    /// Remove from the set the elements that are not in all of the others. Without an
+    /// argument, the set is unchanged.
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = set([1, 2, 3, 4])
+    /// x.intersection_update([0, 1, 2], [2, 3])
+    /// x == set([2])
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn intersection_update(
+        this: Self,
+        #[starlark(args)] others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<NoneType> {
+        let this_value = this.to_value();
+        let mut this = this.mutable()?;
+        for other in others.iter() {
+            let other = other?;
+            // The set itself removes nothing, and cannot be read while it is being changed.
+            if other.to_value().ptr_eq(this_value) {
+                continue;
+            }
+            let other = SetFromValue::from_value(other, heap)?;
+            let mut content = SmallSet::default();
+            for hashed in this.aref.content.iter_hashed() {
+                if other.contains_hashed(hashed.copied()) {
+                    content.insert_hashed_unique_unchecked(hashed.copied());
+                }
+            }
+            this.aref.content = content;
+        }
+        Ok(NoneType)
+    }
+
+    /// Update the set to the elements that are in the set or in the other collection, but
+    /// not in both.
+    /// ```
+    /// # starlark::assert::is_true(r#"
+    /// x = set([1, 2])
+    /// x.symmetric_difference_update([2, 3])
+    /// x == set([1, 3])
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn symmetric_difference_update(
+        this: Self,
+        #[starlark(require = pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<NoneType> {
+        let this_value = this.to_value();
+        let mut this = this.mutable()?;
+        // The set itself cannot be read while it is being changed.
+        if other.to_value().ptr_eq(this_value) {
+            this.aref.clear();
+            return Ok(NoneType);
+        }
+        let other = SetFromValue::from_value(other, heap)?;
+        this.aref.content = this.aref.content.symmetric_difference(other.get());
+        Ok(NoneType)
+    }
+
+    /// Test whether the set and the other collection have no element in common.
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// set([1, 2, 3]).isdisjoint([4, 5])
+    /// not set([1, 2, 3]).isdisjoint([3, 4])
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn isdisjoint(
+        this: Self,
+        #[starlark(require = pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        heap: Heap<'v>,
+    ) -> starlark::Result<bool> {
+        let this = this.borrowed();
+        let other = SetFromValue::from_value(other, heap)?;
+        Ok(!this
+            .aref
+            .content
+            .iter_hashed()
+            .any(|hashed| other.contains_hashed(hashed.copied())))
+    }
+
     /// Test whether every element other iterable is in the set.
     /// ```
     /// # starlark::assert::is_true(r#"
@@ -1306,6 +1420,116 @@ f(set([1]))
 "#,
             "mutates an iterable",
         );
+    }
+
+    #[test]
+    fn test_difference_update() {
+        assert::eq(
+            "x = set([1, 2, 3, 4]); x.difference_update([2]); list(x)",
+            "[1, 3, 4]",
+        );
+        assert::eq(
+            "x = set([1, 3, 4]); x.difference_update([0, 1], set([4, 5])); list(x)",
+            "[3]",
+        );
+        assert::eq("x = set([1, 2]); x.difference_update(); list(x)", "[1, 2]");
+        assert::eq("x = set([1, 2]); x.difference_update(x); list(x)", "[]");
+        assert::eq("set([1]).difference_update([1])", "None");
+    }
+
+    #[test]
+    fn test_intersection_update() {
+        assert::eq(
+            "x = set([1, 2, 3, 4]); x.intersection_update([0, 1, 2]); list(x)",
+            "[1, 2]",
+        );
+        assert::eq(
+            "x = set([1, 2, 3]); x.intersection_update([0, 1], set([1, 2])); list(x)",
+            "[1]",
+        );
+        assert::eq(
+            "x = set([1, 2]); x.intersection_update(); list(x)",
+            "[1, 2]",
+        );
+        assert::eq(
+            "x = set([1, 2]); x.intersection_update(x); list(x)",
+            "[1, 2]",
+        );
+        assert::eq("set([1]).intersection_update([1])", "None");
+    }
+
+    #[test]
+    fn test_symmetric_difference_update() {
+        assert::eq(
+            "x = set([1, 2]); x.symmetric_difference_update([2, 3]); list(x)",
+            "[1, 3]",
+        );
+        assert::eq(
+            "x = set([1, 2]); x.symmetric_difference_update(set([4, 2, 3])); list(x)",
+            "[1, 4, 3]",
+        );
+        assert::eq(
+            "x = set([1, 2]); x.symmetric_difference_update(x); list(x)",
+            "[]",
+        );
+        assert::eq("set([1]).symmetric_difference_update([1])", "None");
+        assert::fail(
+            "set([1]).symmetric_difference_update()",
+            "Wrong number of positional arguments",
+        );
+        assert::fail(
+            "set([1]).symmetric_difference_update([1], [2])",
+            "Wrong number of positional arguments",
+        );
+    }
+
+    #[test]
+    fn test_isdisjoint() {
+        assert::all_true(
+            r#"
+set([1, 2, 3]).isdisjoint([4, 5])
+set([1, 2, 3]).isdisjoint(set())
+set().isdisjoint([1])
+not set([1, 2, 3]).isdisjoint([5, 3])
+not set([1, 2, 3]).isdisjoint(set([3]))
+not set([1, 2, 3]).isdisjoint({2: "a"})
+x = set([1]); not x.isdisjoint(x)
+"#,
+        );
+        assert::fail(
+            "set([1]).isdisjoint()",
+            "Wrong number of positional arguments",
+        );
+    }
+
+    /// The four fail on an element that is not hashable, also where the answer is known
+    /// without it, and the three that change the set fail on a set that cannot be changed,
+    /// also where they would change nothing.
+    #[test]
+    fn test_what_the_update_methods_and_isdisjoint_fail_on() {
+        for call in [
+            "difference_update([1, 2, 3], [[2]])",
+            "intersection_update([], [[2]])",
+            "symmetric_difference_update([1, [2]])",
+            "isdisjoint([1, [2]])",
+        ] {
+            assert::fail(&format!("set([1, 2, 3]).{call}"), "not hashable");
+        }
+        for call in [
+            "difference_update()",
+            "intersection_update()",
+            "symmetric_difference_update([])",
+        ] {
+            let mut a = Assert::new();
+            a.module("s.star", "S = set([1, 2, 3])");
+            a.fail(&format!("load('s.star', 'S')\nS.{call}"), "Immutable");
+            assert::fail(
+                &format!("def f(x):\n    for _ in x:\n        x.{call}\nf(set([1]))"),
+                "mutates an iterable",
+            );
+        }
+        // Reading does not change the set.
+        assert::pass("def f(x):\n    for _ in x:\n        x.isdisjoint([])\nf(set([1]))");
     }
 
     #[test]

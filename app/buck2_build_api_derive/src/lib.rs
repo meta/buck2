@@ -37,6 +37,9 @@ mod provider;
 /// each of its fields by default. Field attribute accessors are auto-generated unless
 /// you provide a `methods` table (see Arguments section).
 ///
+/// A provider is equal to a provider of its type whose fields are equal, and hashes if its
+/// fields do, as a provider of a `provider(..)` does.
+///
 /// In Rust, the provider is read from a provider collection with
 /// `collection.builtin_provider::<Foo>()`.
 ///

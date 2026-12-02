@@ -339,6 +339,7 @@ impl ProviderCodegen {
         let vis = &self.input.vis;
         let name = self.name()?;
         let name_str = self.name_str()?;
+        let callable_name = self.callable_name()?;
         let field_names = self.field_names()?;
         let self_values = self.field_values(syn::parse_quote_spanned! { self.span=> this })?;
         let other_values = self.field_values(syn::parse_quote_spanned! { self.span=> other })?;
@@ -420,6 +421,16 @@ impl ProviderCodegen {
                 #(#memberships)*
                 fn equals(this: &Self, other: &Self) -> starlark::Result<bool> {
                     #equals_body
+                }
+                fn write_hash(
+                    this: &Self,
+                    hasher: &mut starlark::collections::StarlarkHasher,
+                ) -> starlark::Result<()> {
+                    buck2_build_api::interpreter::rule_defs::provider::write_provider_hash(
+                        #callable_name::provider_id(),
+                        [#((#field_names, #self_values)),*],
+                        hasher,
+                    )
                 }
                 fn get_type_starlark_repr() -> starlark::typing::Ty {
                     BUILTIN_PROVIDER_TY.instance()

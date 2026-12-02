@@ -56,11 +56,13 @@
 //! provider out of it: `collection.builtin_provider::<MyProvider>()`.
 
 use std::fmt::Debug;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use buck2_core::provider::id::ProviderId;
 use buck2_interpreter::late_binding_ty::ProviderReprLate;
 use starlark::any::IsStaticType;
+use starlark::collections::StarlarkHasher;
 use starlark::starlark_predicate_type;
 use starlark::typing::Ty;
 use starlark::values::StarlarkTypeExpr;
@@ -90,6 +92,21 @@ pub trait ProviderLike<'v>: Debug {
     /// Returns a list of all the keys and values.
     // TODO(cjhopman): I'd rather return an iterator. I couldn't get that to work, though.
     fn items(&self) -> Vec<(&str, Value<'v>)>;
+}
+
+/// Hashes a provider, builtin or user defined: its type, then the name and the value of each
+/// field. An error if a field holds a value that does not hash.
+pub fn write_provider_hash<'a, 'v>(
+    id: &ProviderId,
+    items: impl IntoIterator<Item = (&'a str, Value<'v>)>,
+    hasher: &mut StarlarkHasher,
+) -> starlark::Result<()> {
+    id.hash(hasher);
+    for (name, value) in items {
+        name.hash(hasher);
+        value.write_hash(hasher)?;
+    }
+    Ok(())
 }
 
 /// A field of a builtin provider: a `ValueOf<'v, T>`, whose Starlark type is `T`.

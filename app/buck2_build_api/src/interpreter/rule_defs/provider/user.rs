@@ -11,7 +11,6 @@
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
-use std::hash::Hash;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -38,6 +37,7 @@ use crate::interpreter::rule_defs::provider::ProviderLike;
 use crate::interpreter::rule_defs::provider::StarlarkProvider;
 use crate::interpreter::rule_defs::provider::callable::UserProviderCallableData;
 use crate::interpreter::rule_defs::provider::callable::UserProviderCallableDataValue;
+use crate::interpreter::rule_defs::provider::write_provider_hash;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -137,12 +137,7 @@ impl<'v> StarlarkValue<'v> for UserProvider<'v> {
     }
 
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) -> starlark::Result<()> {
-        this.callable_data().provider_id.hash(hasher);
-        for (k, v) in this.iter_items() {
-            k.hash(hasher);
-            v.write_hash(hasher)?;
-        }
-        Ok(())
+        write_provider_hash(&this.callable_data().provider_id, this.iter_items(), hasher)
     }
 
     #[starlark(implements = StarlarkProvider)]

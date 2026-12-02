@@ -19,7 +19,6 @@
 
 pub(crate) mod alloc;
 pub(crate) mod globals;
-pub(crate) mod methods;
 mod starlark_list;
 pub(crate) mod value;
 

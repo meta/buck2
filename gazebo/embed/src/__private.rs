@@ -153,8 +153,8 @@ unsafe impl<T: ?Sized + Transparent> StrNewtype for T where T::Inner: StrNewtype
 /// Compiles only for a [`StrNewtype`]. `str_newtype!` calls it on its newtype.
 pub const fn assert_str_newtype<T: ?Sized + StrNewtype>() {}
 
-/// An owned string this crate reads without running its owner's code: a `String`, or
-/// [`Transparent`] over one that is.
+/// An owned string this crate reads without running its owner's code: a `String`, a
+/// `CompactString` with the `compact_str` feature, or [`Transparent`] over one that is.
 ///
 /// `str_newtype!` reads its newtype's owned counterpart through this, so that the string it
 /// sizes an allocation for is the string it then copies in. Not for use outside that macro.
@@ -175,6 +175,15 @@ unsafe impl StrBuf for String {
     #[inline]
     fn as_str(&self) -> &str {
         self
+    }
+}
+
+// SAFETY: the string it holds.
+#[cfg(feature = "compact_str")]
+unsafe impl StrBuf for compact_str::CompactString {
+    #[inline]
+    fn as_str(&self) -> &str {
+        self.as_str()
     }
 }
 

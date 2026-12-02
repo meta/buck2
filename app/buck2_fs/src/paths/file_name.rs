@@ -20,6 +20,7 @@ use allocative::Allocative;
 use buck2_util::arc_str::StringInside;
 use compact_str::CompactString;
 use derive_more::Display;
+use embed::Transparent;
 use pagable::Pagable;
 use ref_cast::RefCast;
 use serde::Deserialize;
@@ -64,7 +65,7 @@ fn verify_file_name(file_name: &str) -> buck2_error::Result<()> {
 
 /// File name. Cannot be empty, cannot contain slashes, '.' or '..'.
 #[repr(transparent)]
-#[derive(Display, Debug, RefCast, PartialOrd, Ord, Eq)]
+#[derive(Display, Debug, RefCast, PartialOrd, Ord, Eq, Allocative, Transparent)]
 pub struct FileName(str);
 
 impl StringInside for FileName {
@@ -76,6 +77,8 @@ impl StringInside for FileName {
         FileName::unchecked_new(s)
     }
 }
+
+embed::str_newtype!(FileName, FileNameBuf, pagable);
 
 impl PartialEq<str> for FileName {
     #[inline]
@@ -244,8 +247,10 @@ impl ToOwned for FileName {
     Allocative,
     Serialize,
     Deserialize,
-    Pagable
+    Pagable,
+    Transparent
 )]
+#[repr(transparent)]
 pub struct FileNameBuf(#[pagable(flatten_serde)] CompactString);
 
 impl FileNameBuf {

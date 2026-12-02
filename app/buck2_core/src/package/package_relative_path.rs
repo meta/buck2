@@ -22,11 +22,11 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePathIter;
 use buck2_fs::paths::relative_path::RelativePath;
 use buck2_fs::paths::relative_path::RelativePathBuf;
 use buck2_util::arc_str::StringInside;
+use embed::Transparent;
 use pagable::Pagable;
 use pagable::PagableBoxDeserialize;
 use pagable::PagableDeserialize;
 use pagable::PagableDeserializer;
-use pagable::PagableSerialize;
 use ref_cast::RefCast;
 use serde::Deserialize;
 use serde::Serialize;
@@ -44,7 +44,7 @@ use serde::Serialize;
     RefCast,
     Allocative,
     strong_hash::StrongHash,
-    PagableSerialize
+    Transparent
 )]
 #[derivative(Debug)]
 #[repr(transparent)]
@@ -76,9 +76,11 @@ impl<'de> PagableBoxDeserialize<'de> for PackageRelativePath {
     Allocative,
     Serialize,
     Deserialize,
-    Pagable
+    Pagable,
+    Transparent
 )]
 #[derivative(Debug)]
+#[repr(transparent)]
 pub struct PackageRelativePathBuf(
     #[derivative(Debug(format_with = "quoted_display"))] ForwardRelativePathBuf,
 );
@@ -136,6 +138,8 @@ impl AsRef<str> for PackageRelativePath {
         self.as_str()
     }
 }
+
+embed::str_newtype!(PackageRelativePath, PackageRelativePathBuf, pagable);
 
 impl AsRef<str> for PackageRelativePathBuf {
     #[inline]

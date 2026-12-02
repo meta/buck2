@@ -11,6 +11,7 @@ license.workspace = true
 
 [dependencies]
 allocative.workspace = true
+compact_str = { workspace = true, optional = true }
 dupe.workspace = true
 embed_derive.workspace = true
 mini_map.workspace = true
@@ -20,6 +21,7 @@ serde.workspace = true
 strong_hash = { workspace = true, optional = true }
 
 [features]
+compact_str = ["dep:compact_str"]
 pagable_dep = ["dep:pagable"]
 strong_hash = ["dep:strong_hash"]
 

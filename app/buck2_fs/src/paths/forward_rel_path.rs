@@ -18,11 +18,11 @@ use std::path::PathBuf;
 use allocative::Allocative;
 use buck2_util::arc_str::StringInside;
 use derive_more::Display;
+use embed::Transparent;
 use pagable::Pagable;
 use pagable::PagableBoxDeserialize;
 use pagable::PagableDeserialize;
 use pagable::PagableDeserializer;
-use pagable::PagableSerialize;
 use ref_cast::RefCastCustom;
 use ref_cast::ref_cast_custom;
 use serde::Deserialize;
@@ -54,7 +54,7 @@ use crate::paths::relative_path::verify_relative_path;
     Hash,
     Allocative,
     StrongHash,
-    PagableSerialize
+    Transparent
 )]
 #[repr(transparent)]
 pub struct ForwardRelativePath(
@@ -65,8 +65,20 @@ pub struct ForwardRelativePath(
 /// The owned version of 'ForwardRelativePath', like how 'PathBuf' relates to
 /// 'Path'
 #[derive(
-    Default, Clone, Display, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash, Allocative,
-    StrongHash, Pagable
+    Default,
+    Clone,
+    Display,
+    Debug,
+    Serialize,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Allocative,
+    StrongHash,
+    Pagable,
+    Transparent
 )]
 #[repr(transparent)]
 pub struct ForwardRelativePathBuf(#[pagable(flatten_serde)] String);
@@ -92,6 +104,8 @@ impl StringInside for ForwardRelativePath {
         ForwardRelativePath::unchecked_new(s)
     }
 }
+
+embed::str_newtype!(ForwardRelativePath, ForwardRelativePathBuf, pagable);
 
 impl AsRef<RelativePath> for ForwardRelativePath {
     #[inline]

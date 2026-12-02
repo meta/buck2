@@ -13,10 +13,11 @@
 /// field, a [`DynSlice`](crate::DynSlice) element or a [`ThinArc`](crate::ThinArc) value.
 ///
 /// `str_newtype!(Name, NameBuf)` requires both to be [`Transparent`](crate::Transparent), `Name`
-/// over `str` and `NameBuf` over `String`, directly or through other such newtypes: derive it on
-/// each. A builder reads the string through those wrappers, so nothing of the invoker's runs
-/// between sizing a value and filling it. The invariants `Name` keeps about its contents are
-/// preserved because every builder starts from a valid `Name` or `NameBuf`.
+/// over `str` and `NameBuf` over `String` (or `CompactString`, with the `compact_str` feature),
+/// directly or through other such newtypes: derive it on each. A builder reads the string
+/// through those wrappers, so nothing of the invoker's runs between sizing a value and filling
+/// it. The invariants `Name` keeps about its contents are preserved because every builder starts
+/// from a valid `Name` or `NameBuf`.
 ///
 /// `str_newtype!(Name, NameBuf, pagable)` additionally makes `Name` page, given
 /// `Name: AsRef<str>`: it serializes as the `str` does, and

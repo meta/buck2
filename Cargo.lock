@@ -1978,6 +1978,7 @@ dependencies = [
  "derivative",
  "derive_more 2.1.1",
  "dupe",
+ "embed",
  "equivalent",
  "futures 0.3.34",
  "hex",
@@ -2635,6 +2636,7 @@ dependencies = [
  "derive_more 2.1.1",
  "dunce",
  "dupe",
+ "embed",
  "libc",
  "lock_free_hashtable",
  "memchr",
@@ -5031,6 +5033,7 @@ name = "embed"
 version = "0.1.0"
 dependencies = [
  "allocative",
+ "compact_str",
  "dupe",
  "embed_derive",
  "mini_map",

@@ -12,6 +12,9 @@ rust_library(
         "cargo_toml_config": {
             "dependencies_override": {
                 "dependencies": {
+                    "compact_str": {
+                        "optional": True,
+                    },
                     "pagable": {
                         "features": [],
                         "optional": True,
@@ -23,6 +26,7 @@ rust_library(
                 },
             },
             "features": {
+                "compact_str": ["dep:compact_str"],
                 "pagable_dep": ["dep:pagable"],
                 "strong_hash": ["dep:strong_hash"],
             },
@@ -32,9 +36,10 @@ rust_library(
             },
         },
     },
-    # Paging and strong-hash support. Off by default so cargo consumers outside the monorepo are
-    # not made to take the dependencies.
+    # Paging, strong-hash and `CompactString` support. Off by default so cargo consumers outside
+    # the monorepo are not made to take the dependencies.
     features = [
+        "compact_str",
         "pagable_dep",
         "strong_hash",
     ],
@@ -43,6 +48,7 @@ rust_library(
     ],
     unittests_miri = True,
     deps = [
+        "fbsource//third-party/rust:compact_str",
         "fbsource//third-party/rust:serde",
         "//buck2/allocative/allocative:allocative",
         "//buck2/gazebo/dupe:dupe",

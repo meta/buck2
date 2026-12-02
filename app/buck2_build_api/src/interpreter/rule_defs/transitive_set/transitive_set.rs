@@ -31,8 +31,6 @@ use display_container::fmt_container;
 use display_container::iter_display_chain;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
-use pagable::Pagable;
-use pagable::pagable_typetag;
 use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeMap;
@@ -55,9 +53,6 @@ use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
 use starlark::values::starlark_value;
-use starlark::values::typing::TypeInstanceId;
-use starlark::values::typing::TypeMatcher;
-use starlark::values::typing::TypeMatcherDyn;
 use strong_hash::StrongHash;
 
 use crate::actions::impls::json::JsonUnpack;
@@ -87,27 +82,6 @@ use crate::interpreter::rule_defs::transitive_set::transitive_set_iterator::Topo
 use crate::interpreter::rule_defs::transitive_set::transitive_set_iterator::TransitiveSetIteratorLike;
 use crate::interpreter::rule_defs::transitive_set::traversal::TransitiveSetOrdering;
 use crate::interpreter::rule_defs::transitive_set::traversal::TransitiveSetTraversal;
-
-#[derive(Clone, Debug, Allocative, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-pub(crate) struct TransitiveSetMatcher {
-    pub(crate) type_instance_id: TypeInstanceId,
-}
-
-impl TypeMatcher for TransitiveSetMatcher {
-    fn matches(&self, value: Value) -> bool {
-        let Some(tset) = ValueTyped::<TransitiveSet>::new(value) else {
-            return false;
-        };
-        let exported = &tset.definition.as_ref().exported;
-        // Ids, not pointers: page-in can leave two allocations of one logical definition alive.
-        exported.set_type_instance_id == self.type_instance_id
-    }
-
-    fn is_stable(&self) -> bool {
-        true
-    }
-}
 
 /// Compact bitfield for per-projection boolean flags, stored as a u64.
 #[derive(
@@ -508,6 +482,11 @@ starlark_complex_value!(pub TransitiveSet);
 
 #[starlark_value(type = "TransitiveSet")]
 impl<'v> StarlarkValue<'v> for TransitiveSet<'v> {
+    // Ids, not pointers: page-in can leave two allocations of one logical definition alive.
+    fn type_instance_id(this: &Self) -> Option<starlark::values::typing::TypeInstanceId> {
+        Some(this.definition.as_ref().exported.set_type_instance_id)
+    }
+
     #[starlark(method)]
     fn project_as_json(
         this: ValueTyped<'v, TransitiveSet<'v>>,

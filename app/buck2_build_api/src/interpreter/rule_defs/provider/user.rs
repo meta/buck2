@@ -106,6 +106,10 @@ impl<'v> StarlarkValue<'v> for UserProvider<'v> {
         this.callable_data().fields.keys().cloned().collect()
     }
 
+    fn type_instance_id(this: &Self) -> Option<starlark::values::typing::TypeInstanceId> {
+        Some(this.callable_data().ty_provider_type_instance_id)
+    }
+
     fn get_attr(this: &Self, attribute: &str, _heap: Heap<'v>) -> Option<Value<'v>> {
         this.field(Hashed::new(attribute))
     }

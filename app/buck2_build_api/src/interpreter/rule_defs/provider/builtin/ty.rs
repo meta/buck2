@@ -78,7 +78,6 @@ impl<'v, P: StarlarkValue<'v> + ProviderLike<'v>, C: StarlarkValue<'v> + Provide
                         &(P::TYPE, "instance"),
                     ),
                     TyStarlarkValue::new::<P>(),
-                    None,
                     (self.fields)(),
                 )
                 .unwrap()

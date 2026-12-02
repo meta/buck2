@@ -14,15 +14,12 @@ use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
 use starlark::typing::TyUserParams;
 use starlark::values::typing::TypeInstanceId;
-use starlark::values::typing::TypeMatcherFactory;
 
 /// Type of provider instance, builtin or user.
 pub(crate) fn ty_provider(
     name: &str,
     type_instance_id: TypeInstanceId,
     base: TyStarlarkValue,
-    // Use default matcher from `StarlarkValue` if `None`.
-    matcher: Option<TypeMatcherFactory>,
     fields: BuckFixedSortedMap<String, Ty>,
 ) -> buck2_error::Result<Ty> {
     Ok(Ty::custom(TyUser::new(
@@ -30,7 +27,6 @@ pub(crate) fn ty_provider(
         base,
         type_instance_id,
         TyUserParams {
-            matcher,
             fields,
             ..TyUserParams::default()
         },

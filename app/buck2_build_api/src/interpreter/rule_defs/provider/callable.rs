@@ -27,8 +27,6 @@ use buck2_interpreter::types::provider::callable::StarlarkProviderCallable;
 use dupe::Dupe;
 use either::Either;
 use itertools::Itertools;
-use pagable::Pagable;
-use pagable::pagable_typetag;
 use starlark::any::ProvidesStaticType;
 use starlark::docs::DocItem;
 use starlark::docs::DocMember;
@@ -70,9 +68,6 @@ use starlark::values::starlark_value_as_type::StarlarkValueAsType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
-use starlark::values::typing::TypeMatcher;
-use starlark::values::typing::TypeMatcherDyn;
-use starlark::values::typing::TypeMatcherFactory;
 
 use crate::interpreter::rule_defs::provider::StarlarkProvider;
 use crate::interpreter::rule_defs::provider::doc::ProviderMembersSource;
@@ -364,29 +359,6 @@ impl<'v> Freeze<'v> for UserProviderCallable<'v> {
     }
 }
 
-#[derive(Debug, Clone, Allocative, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-struct UserProviderMatcher {
-    type_instance_id: TypeInstanceId,
-}
-
-impl TypeMatcher for UserProviderMatcher {
-    fn matches(&self, value: Value) -> bool {
-        match UserProvider::from_value(value) {
-            Some(x) => {
-                // TODO(nga): this is a bit suboptimal:
-                //   instead we could compare just a pointer to the callable.
-                x.callable_data().ty_provider_type_instance_id == self.type_instance_id
-            }
-            None => false,
-        }
-    }
-
-    fn is_stable(&self) -> bool {
-        true
-    }
-}
-
 /// A provider callable in either of its representations.
 #[derive(Debug, Clone, Copy, StarlarkRepresentations)]
 pub enum UserProviderCallableView<'v> {
@@ -440,9 +412,6 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
                 &provider_id.name,
                 ty_provider_type_instance_id,
                 TyStarlarkValue::new::<UserProvider>(),
-                Some(TypeMatcherFactory::new(UserProviderMatcher {
-                    type_instance_id: ty_provider_type_instance_id,
-                })),
                 this.fields
                     .iter()
                     .map(|(name, field)| (name.to_owned(), field.ty.as_ty().dupe()))

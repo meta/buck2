@@ -57,12 +57,10 @@ use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
 use starlark::values::typing::StarlarkCallableParamSpec;
 use starlark::values::typing::TypeInstanceId;
-use starlark::values::typing::TypeMatcherFactory;
 use strong_hash::StrongHash;
 
 use crate::interpreter::rule_defs::transitive_set::TransitiveSet;
 use crate::interpreter::rule_defs::transitive_set::TransitiveSetError;
-use crate::interpreter::rule_defs::transitive_set::transitive_set::TransitiveSetMatcher;
 use crate::interpreter::rule_defs::type_id_domain::Buck2TypeIdDomain;
 
 #[derive(Debug, buck2_error::Error)]
@@ -309,13 +307,7 @@ impl<'v> StarlarkType<'v> for TransitiveSetDefinitionView<'v> {
                 variable_name.to_owned(),
                 TyStarlarkValue::new::<TransitiveSet>(),
                 set_type_instance_id,
-                TyUserParams {
-                    matcher: Some(TypeMatcherFactory::new(TransitiveSetMatcher {
-                        type_instance_id: set_type_instance_id,
-                    })),
-
-                    ..TyUserParams::default()
-                },
+                TyUserParams::default(),
             )?);
             buck2_error::Ok(TransitiveSetDefinitionExported {
                 id,

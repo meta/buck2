@@ -2963,6 +2963,8 @@ pub fn run_request(
     ingest_out: Option<std::path::PathBuf>,
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
+    // A window's lists may ask the record of commands, where this build has one.
+    crate::remote::allow();
     // Until the command is read, the window is titled for what was asked for.
     let title = title(request.as_ref().map(open::Request::label).as_deref());
     let app = App::initial(
@@ -4215,6 +4217,8 @@ mod tests {
         ("docs/stages.md", include_str!("../docs/stages.md")),
         ("gui/reported_path.rs", include_str!("gui/reported_path.rs")),
         ("gui/open.rs", include_str!("gui/open.rs")),
+        // why a record of commands gave no answer is said in the list
+        ("remote.rs", include_str!("remote.rs")),
         ("gui/panels.rs", include_str!("gui/panels.rs")),
         ("gui/stagebar.rs", include_str!("gui/stagebar.rs")),
         ("gui/widgets.rs", include_str!("gui/widgets.rs")),

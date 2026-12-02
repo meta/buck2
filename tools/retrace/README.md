@@ -109,17 +109,30 @@ a table of the checkout's recent commands to pick from:
     retrace BUILD.pb.zst --json=critical-path
     retrace ingest --last --out=$DIR   # headless: for build pipelines
 
-Each row has when the command started, its subcommand, how it ended, its Command ID,
-its mode and targets, how long it took, the size of its log and the directory it was
-started in. Its options are left out of the table. A click on a heading puts the table
-in that column's order. Commands
+Each row has when the command started, who ran it where the log says, its subcommand,
+how it ended and how long it took, its Command ID, its targets and mode, the size of its
+log and the directory it was started in. Its options are left out of the table. A click
+on a heading puts the table in that column's order. The button beside the Command and
+Outcome headings chooses which of their values are listed. Commands
 buck2 runs for its own housekeeping, such as `clean-stale`, are left out until the box
 searches for them.
 Typing in the box above the table narrows it to the commands the text is found in,
 by command line or Command ID. The box also opens what is not listed: a Command ID,
-a link with a Command ID in it, or the path of a log or trace. Once a command is
+a link with a Command ID in it, or the path of a log or trace. **Enter** opens what the
+box names, or the one command the text leaves in the table. Once a command is
 open, the same list is under **Open → Commands…**. `--last` shows the list
 instead of opening the newest command when that command ran no actions.
+
+A build of retrace that has a record of commands to ask lists more than this checkout's logs.
+The table also has the commands you ran in the last week that have no log in this checkout,
+on any machine, each with its machine and checkout under "Started in". There, **Enter** in
+the box searches everyone's commands for the words in it: in the command line, or as the
+user, the machine or the Command ID. The line above the table says what the table shows and
+what Enter does next: once the table shows what a search found, Enter opens the one command
+left. Where the record knows people by name, two or three words in a row can also be
+the first and last name of who ran a command, and the list says who it read them as.
+A command from elsewhere has no log on this machine, and opening it fetches the log.
+The open-source build has no such record, and lists local logs only.
 
 **Open → Commands…** also accepts queries, targets, audit, test and other
 invocations. When no completed actions were recorded, the main window shows

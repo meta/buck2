@@ -31,6 +31,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -2278,14 +2279,33 @@ fn empty_window_harness(
     root: PathBuf,
     notice: Option<gui::open::Notice>,
 ) -> egui_kittest::Harness<'static, EmptyWindow> {
+    empty_window_harness_with(gui::open::Chooser::at_utc(demo_now()), root, notice)
+}
+
+/// The empty window with `chooser` in it, over the checkout at `root`, 1100 by 400.
+fn empty_window_harness_with(
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    empty_window_harness_sized(chooser, root, notice, egui::vec2(1100.0, 400.0))
+}
+
+/// The empty window with `chooser` in it, over the checkout at `root`, as large as `size`.
+fn empty_window_harness_sized(
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+    size: egui::Vec2,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
     let state = EmptyWindow {
-        chooser: gui::open::Chooser::at_utc(demo_now()),
+        chooser,
         root,
         notice,
         req: None,
     };
     let h = egui_kittest::Harness::builder()
-        .with_size(egui::vec2(1100.0, 400.0))
+        .with_size(size)
         .with_options(snapshot_options())
         .build_ui_state(
             |ui, w: &mut EmptyWindow| {
@@ -2298,6 +2318,277 @@ fn empty_window_harness(
         );
     gui::install_fonts(&h.ctx);
     h
+}
+
+/// What a made-up record of commands answers: two of the asker's own commands, on other
+/// machines, or for a search one command of someone else's.
+fn made_up_record(query: &retrace::remote::Query, _: &AtomicBool) -> retrace::remote::Answer {
+    use retrace::types::Outcome;
+    let command = |id: &str, user: &str, host: &str, minutes_ago: u64, outcome: Outcome| {
+        retrace::remote::Command {
+            id: id.to_owned(),
+            command: "build".to_owned(),
+            args: ["build", "@fbcode//mode/opt", "fbcode//elsewhere:target"]
+                .map(str::to_owned)
+                .to_vec(),
+            started: Some(demo_now() - Duration::from_secs(60 * minutes_ago)),
+            took: Some(Duration::from_secs(95)),
+            outcome,
+            host: host.to_owned(),
+            checkout: "/data/checkout".to_owned(),
+            user: user.to_owned(),
+            log_bytes: 3 * 1024 * 1024,
+        }
+    };
+    let commands = if query.text.is_empty() {
+        vec![
+            command(
+                "1a2b3c4d-0000-4000-8000-000000000001",
+                "me",
+                "devvm7.example.com",
+                30,
+                Outcome::Success,
+            ),
+            command(
+                "1a2b3c4d-0000-4000-8000-000000000002",
+                "me",
+                "laptop.example.com",
+                300,
+                Outcome::Failed,
+            ),
+        ]
+    } else {
+        vec![command(
+            SOMEONES,
+            "someone",
+            "devvm9.example.com",
+            45,
+            Outcome::Success,
+        )]
+    };
+    Ok(commands.into())
+}
+
+/// The Command ID of the command that a search of the made-up record finds.
+const SOMEONES: &str = "9f8e7d6c-0000-4000-8000-000000000003";
+
+/// Where there is a record of commands to ask, the list also has the commands the same person
+/// ran elsewhere, on any machine, and Enter in the box searches everyone's for its text. Such a
+/// command opens by its Command ID: it has no log on this machine.
+#[test]
+fn the_empty_window_lists_commands_from_other_machines_and_enter_searches_everyones() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label_contains("devvm7: /data/checkout");
+    h.get_by_label_contains("laptop: /data/checkout");
+    h.get_by_label(
+        "your commands of the last 7 days, on every machine \u{00b7} type to narrow the list, \
+         Enter to search everyone's commands",
+    );
+    assert!(
+        h.query_by_label("Search everyone's commands").is_none()
+            && h.query_by_label("Recent commands").is_none(),
+        "the box searches, and the list says what it shows: neither has a button or a heading"
+    );
+    snapshot(&mut h, "empty_window_commands_from_elsewhere");
+
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("elsewhere");
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains(", someone, ").is_none(),
+        "nobody else's commands are listed until they are searched for"
+    );
+    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label_contains("devvm9: /data/checkout");
+    h.get_by_label_contains(", someone, build, ").click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _)) => {
+            assert_eq!(id, SOMEONES);
+        }
+        _ => panic!("a command from elsewhere should open by its Command ID"),
+    }
+}
+
+/// How often the record that fails at first was searched.
+static SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// A record of commands whose first search fails, and whose later ones find nothing.
+fn record_that_fails_at_first(
+    query: &retrace::remote::Query,
+    _: &AtomicBool,
+) -> retrace::remote::Answer {
+    if !query.text.is_empty()
+        && SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST.fetch_add(1, Ordering::SeqCst) == 0
+    {
+        return Err(std::io::Error::other("no answer in 45 seconds").into());
+    }
+    Ok(retrace::remote::Found::default())
+}
+
+/// A search that failed is asked again by Enter, with the same text. A search that found
+/// nothing says how a person is found, and Enter does not ask again for what the list shows.
+#[test]
+fn a_search_that_failed_can_be_asked_again() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_fails_at_first);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("some person");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("the search failed: no answer in 45 seconds \u{00b7} Enter asks again");
+
+    // the box still has the keyboard: whoever searches goes on typing, or presses Enter again
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label(
+        "nothing found in everyone's commands of the last 7 days: a person is found by login \
+         name, or by first and last name",
+    );
+
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST.load(Ordering::SeqCst),
+        2,
+        "the record was asked once for each search, and not for what the list already shows"
+    );
+    assert!(h.state().req.is_none(), "there is no command to open");
+}
+
+/// Where there is a record of commands to ask, Enter still opens what the text names outright:
+/// a Command ID is not searched for.
+#[test]
+fn where_there_is_a_record_enter_still_opens_the_command_id_in_the_box() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.get_by_label("your commands that have this text \u{00b7} Enter opens it");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        matches!(
+            h.state_mut().req.take(),
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+        ),
+        "Enter should open the Command ID in the box"
+    );
+}
+
+/// Where there is a record of commands to ask, Enter searches everyone's commands for the text
+/// even when the text leaves one of the listed commands. The Open button takes that one.
+#[test]
+fn enter_searches_everyones_commands_even_when_the_text_leaves_one_listed() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("LIB-unit");
+    settle(&mut h);
+    h.get_by_label(DEMO_TEST);
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled(),
+        "the Open button takes the one command the text leaves"
+    );
+    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        h.state().req.is_none(),
+        "Enter searched everyone's commands, and opened nothing"
+    );
+    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label(DEMO_TEST);
+    h.get_by_label_contains(", someone, build, ");
+}
+
+/// What a record that knows people by name answers a search: one command, of the person that
+/// the words of the search name.
+fn record_that_knows_a_name(
+    query: &retrace::remote::Query,
+    unwanted: &AtomicBool,
+) -> retrace::remote::Answer {
+    if query.text.is_empty() {
+        return Ok(retrace::remote::Found::default());
+    }
+    let mut found = made_up_record(query, unwanted)?;
+    for command in &mut found.commands {
+        command.user = "pexample".to_owned();
+    }
+    found.named = vec![retrace::remote::Named {
+        words: query.text.clone(),
+        people: vec![retrace::remote::Person {
+            login: "pexample".to_owned(),
+            name: "Pat Example".to_owned(),
+        }],
+    }];
+    Ok(found)
+}
+
+/// A search by a person's name lists what that person ran, and says who the words were read
+/// as. In a window too narrow for all the list says to fit on one line, it goes on below.
+/// Once the list shows what the text finds, Enter opens the one command left.
+#[test]
+fn a_search_by_a_persons_name_says_who_the_words_were_read_as() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_knows_a_name);
+    // wide enough for the box and its buttons, and not for all the list says on one line
+    let size = egui::vec2(700.0, 400.0);
+    let mut h = empty_window_harness_sized(chooser, checkout.root.clone(), None, size);
+    // a blinking caret in the box would be in the picture on some runs and not on others
+    h.ctx
+        .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("pat example");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let said = h
+        .get_by_label(
+            "1 of everyone's commands of the last 7 days; \"pat example\" was read as Pat \
+             Example (pexample) \u{00b7} Enter opens it",
+        )
+        .rect();
+    assert!(
+        said.max.x <= size.x,
+        "all that the list says should be inside the window: {said:?}"
+    );
+    h.get_by_label_contains(", pexample, build, ");
+    snapshot(&mut h, "empty_window_search_by_name");
+
+    // The list shows what the text finds, and one command is left: Enter opens it.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _)) => {
+            assert_eq!(id, SOMEONES);
+        }
+        _ => panic!("Enter should open the one command the search left, by its Command ID"),
+    }
 }
 
 /// The window with no command in it has the Help menu too, without what explains an open
@@ -2345,13 +2636,19 @@ struct DemoCheckout {
     test: PathBuf,
 }
 
-const DEMO_BUILD: &str = "Yesterday 9:18 PM, build, Failed, 8f1c0e2a\u{2026}, opt, \
-                          fbcode//demo:lib, 12 minutes, 5.0 MiB, fbcode";
-const DEMO_TEST: &str = "Today 5:53 PM, test, Success, 9a2d1f3b\u{2026}, \
-                         fbcode//demo:lib-unittest, 45 s, 300.0 KiB, checkout root";
+const DEMO_BUILD: &str = "Yesterday 9:18 PM, me, build, Failed, 12 minutes, 8f1c0e2a\u{2026}, \
+                          fbcode//demo:lib, opt, 5.0 MiB, fbcode";
+const DEMO_TEST: &str = "Today 5:53 PM, me, test, Success, 45 s, 9a2d1f3b\u{2026}, \
+                         fbcode//demo:lib-unittest, 300.0 KiB, checkout root";
 
 impl DemoCheckout {
+    /// A checkout whose logs say that `me` ran their commands.
     fn new() -> Self {
+        Self::run_by(Some("me"))
+    }
+
+    /// A checkout whose logs say that `user` ran their commands, or do not say who did.
+    fn run_by(user: Option<&str>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "retrace-demo-checkout-{}-{}",
@@ -2409,6 +2706,7 @@ impl DemoCheckout {
                     args,
                     working_dir: &started_in.to_string_lossy(),
                     at: ended - took,
+                    user,
                 },
                 &retrace::ingest::testlog::End { succeeded, bytes },
             );
@@ -2454,6 +2752,13 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
             .accesskit_node()
             .is_disabled(),
         "with nothing typed there is nothing for Open to open"
+    );
+    // With no record of commands to ask, the list says whose commands it shows, and nothing
+    // of a search.
+    h.get_by_label("commands run in this checkout");
+    assert!(
+        h.query_by_label_contains("everyone's").is_none(),
+        "there is no record of commands to search here"
     );
     snapshot(&mut h, "empty_window");
 
@@ -2670,6 +2975,10 @@ fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
     let mut h = empty_window_harness(nowhere.clone(), None);
     settle(&mut h);
     h.get_by_label_contains("no Buck checkout here");
+    assert!(
+        h.query_by_label("commands run in this checkout").is_none(),
+        "there is no checkout, and no commands to say anything of"
+    );
 
     let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
     let input = h.get_by_role(egui::accesskit::Role::TextInput);
@@ -2795,6 +3104,7 @@ fn a_row_wider_than_the_window_runs_past_its_edge_instead_of_being_cut_short() {
             args: &args,
             working_dir: &checkout.root.to_string_lossy(),
             at: std::time::SystemTime::now(),
+            user: Some("me"),
         },
     );
     let mut h = empty_window_harness(checkout.root.clone(), None);
@@ -2809,6 +3119,168 @@ fn a_row_wider_than_the_window_runs_past_its_edge_instead_of_being_cut_short() {
         row.right(),
         "every row is as wide as the widest, so the columns line up"
     );
+}
+
+/// Who ran a command is beside when it started, how long it took is beside how it ended, and
+/// the mode follows the target it was built in.
+#[test]
+fn the_columns_are_in_the_order_a_command_is_read_in() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let left = |title: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+            .rect()
+            .left()
+    };
+    let titles = [
+        "Timestamp",
+        "User",
+        "Command",
+        "Outcome",
+        "Duration",
+        "Command ID",
+        "Target",
+        "Mode",
+        "Size",
+        "Started in",
+    ];
+    for pair in titles.windows(2) {
+        assert!(
+            left(pair[0]) < left(pair[1]),
+            "`{}` should be to the left of `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// Logs that do not say who ran their commands, as those of an open-source build of buck2 do
+/// not, leave the table without the column for it.
+#[test]
+fn a_table_of_commands_that_do_not_say_who_ran_them_has_no_column_for_it() {
+    let checkout = DemoCheckout::run_by(None);
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("fbcode//demo:lib-unittest");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Button, "User")
+            .is_none(),
+        "no row has anything to put under the heading"
+    );
+    let left = |title: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+            .rect()
+            .left()
+    };
+    assert!(
+        left("Command") - left("Timestamp") < 200.0,
+        "the column takes no room either: {} and {}",
+        left("Timestamp"),
+        left("Command")
+    );
+}
+
+/// The button beside the Command and Outcome headings opens a filter: a box to tick for each
+/// value the column has. A value whose box is not ticked is left out of the table, and the
+/// filter stays open while boxes are ticked.
+#[test]
+fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Filter Outcome");
+    h.get_by_role_and_label(Role::Button, "Filter Command")
+        .click();
+    settle(&mut h);
+    h.get_by_label("build (1)");
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label(DEMO_TEST).is_none(),
+        "the test is left out once its box is not ticked"
+    );
+    h.get_by_role_and_label(Role::Button, "Filter Command: 1 left out");
+    h.get_by_label("test (1)");
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+    snapshot(&mut h, "empty_window_filter");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_role_and_label(Role::Button, "Timestamp");
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+
+    h.get_by_role_and_label(Role::Button, "Show all").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+
+    h.get_by_label("build (1)").click();
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Clear filters")
+        .click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+}
+
+/// The steps of the path buck2 reported are a table: each column has a heading, and a click on
+/// a heading puts the steps in that column's order.
+#[test]
+fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run();
+    for title in ["Step", "Start", "Weight", "Could save", "Kind", "What"] {
+        h.get_by_role_and_label(Role::Button, title);
+    }
+    let steps = [
+        "buckd_command_init",
+        "fb4a analysis",
+        "fb4a cached artifacts",
+    ];
+    let tops = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        steps.map(|step| h.get_by_label(step).rect().top())
+    };
+    let [first, second, third] = tops(&h);
+    assert!(
+        first < second && second < third,
+        "the steps are in the path's order to begin with"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.run();
+    let [light, middling, heavy] = tops(&h);
+    assert!(
+        heavy < middling && middling < light,
+        "a click on Weight puts the heaviest step first"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.run();
+    let [light, middling, heavy] = tops(&h);
+    assert!(
+        light < middling && middling < heavy,
+        "a second click turns the order round"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "reported_path_table");
 }
 
 /// A click on a heading puts the table in that column's order, and a second click turns the

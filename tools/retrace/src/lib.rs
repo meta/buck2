@@ -36,6 +36,7 @@ pub mod lanes;
 mod parallelism;
 pub mod parse;
 pub mod quality;
+pub mod remote;
 pub mod sim;
 pub mod transfer;
 pub mod types;

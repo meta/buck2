@@ -679,7 +679,7 @@ fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
     Ok(invocation(log)?.trace_id.to_string())
 }
 
-/// How the command a log recorded was started, as its invocation header has it.
+/// How the command a log recorded was started, as the start of its log has it.
 #[derive(Clone, Debug)]
 pub struct Invoked {
     /// The arguments as typed, without the program name: `build`, `//foo:bar`.
@@ -690,17 +690,53 @@ pub struct Invoked {
     pub working_dir: String,
     /// When the command was started. Logs from before buck2 recorded it have none.
     pub started: Option<std::time::SystemTime>,
+    /// Who ran the command. Only the logs of a build of buck2 that records it have it.
+    pub user: Option<String>,
 }
 
-/// How `log`'s command was started. It comes from the invocation header alone, so a large log
-/// costs no more than a small one.
+/// How many of a log's first records are read for the event that starts its command. buck2
+/// writes that event among the first few.
+const START_WITHIN: usize = 64;
+
+/// How `log`'s command was started. It comes from the invocation header and the log's first few
+/// records, so a large log costs no more than a small one.
 pub fn invoked(log: &Path) -> anyhow::Result<Invoked> {
-    let invocation = invocation(&infer(log)?)?;
+    use buck2_data::buck_event::Data;
+    use buck2_data::span_start_event::Data as Start;
+    use buck2_event_log::stream_value::StreamValue;
+    use futures::StreamExt as _;
+
+    let log = infer(log)?;
+    let (invocation, user) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (invocation, records) = log
+                .unpack_stream()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let mut records = std::pin::pin!(records.take(START_WITHIN));
+            // A record that cannot be read ends the search: the header before it is still good.
+            while let Some(Ok(record)) = records.next().await {
+                let StreamValue::Event(event) = &record else {
+                    continue;
+                };
+                if let Some(Data::SpanStart(start)) = &event.data
+                    && let Some(Start::Command(command)) = &start.data
+                {
+                    // among what buck2 collects about the machine when a command starts
+                    let user = command.metadata.get("username").cloned();
+                    return anyhow::Ok((invocation, user.filter(|user| !user.is_empty())));
+                }
+            }
+            Ok((invocation, None))
+        })?;
     Ok(Invoked {
         command_line: invocation.display_args(),
         args: invocation.command_line_args.into_iter().skip(1).collect(),
         working_dir: invocation.working_dir,
         started: invocation.start_time,
+        user,
     })
 }
 
@@ -1144,6 +1180,7 @@ mod tests {
             args: &["buck2", "build", "fbcode//demo:lib"],
             working_dir: "/repo",
             at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000),
+            user: None,
         };
         let never = AtomicBool::new(false);
         for (succeeded, expected) in [(true, Outcome::Success), (false, Outcome::Failed)] {
@@ -1218,26 +1255,42 @@ mod tests {
     }
 
     #[test]
-    fn how_a_command_was_started_comes_from_its_logs_header() {
+    fn how_a_command_was_started_comes_from_the_start_of_its_log() {
         let dir = tmp("command-line");
         let log = dir.join("header_events.pb");
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000);
+        let start = testlog::Start {
+            args: &[
+                "/usr/local/bin/buck2",
+                "build",
+                "fbcode//demo:lib",
+                "--config",
+                "a.b=c d",
+            ],
+            working_dir: "/repo/fbcode",
+            at,
+            user: Some("someone"),
+        };
+        testlog::invocation_only_log(&log, RUN_ID, &start);
+        let started = invoked(&log).expect("should read the header");
+        assert_eq!(
+            started.user.as_deref(),
+            Some("someone"),
+            "the event that starts the command says who ran it"
+        );
         testlog::invocation_only_log(
             &log,
             RUN_ID,
             &testlog::Start {
-                args: &[
-                    "/usr/local/bin/buck2",
-                    "build",
-                    "fbcode//demo:lib",
-                    "--config",
-                    "a.b=c d",
-                ],
-                working_dir: "/repo/fbcode",
-                at,
+                user: None,
+                ..start
             },
         );
         let started = invoked(&log).expect("should read the header");
+        assert_eq!(
+            started.user, None,
+            "a log with no such event does not say who ran its command"
+        );
         assert_eq!(
             started.args,
             ["build", "fbcode//demo:lib", "--config", "a.b=c d"],

@@ -149,6 +149,9 @@ pub struct Start<'a> {
     pub args: &'a [&'a str],
     pub working_dir: &'a str,
     pub at: std::time::SystemTime,
+    /// Who the log says ran the command, in the event that starts it. A log that does not say
+    /// has no such event.
+    pub user: Option<&'a str>,
 }
 
 fn invocation(trace_id: &str, start: &Start<'_>) -> buck2_data::Invocation {
@@ -161,14 +164,34 @@ fn invocation(trace_id: &str, start: &Start<'_>) -> buck2_data::Invocation {
     }
 }
 
-/// An event log that holds only its invocation header, as the log of a command that has only
-/// just started does. Enough for what reads how a command was started.
+/// The start of a log: its invocation header, and the event that starts its command when the
+/// log says who ran it.
+fn started(trace_id: &str, start: &Start<'_>) -> Vec<u8> {
+    use buck2_cli_proto::command_progress::Progress;
+    let mut log = invocation(trace_id, start).encode_length_delimited_to_vec();
+    if let Some(user) = start.user {
+        let command = buck2_data::CommandStart {
+            metadata: [("username".to_owned(), user.to_owned())].into(),
+            ..Default::default()
+        };
+        log.extend(frame(Progress::Event(Box::new(buck2_data::BuckEvent {
+            timestamp: Some(start.at.into()),
+            trace_id: trace_id.to_owned(),
+            span_id: 1,
+            parent_id: 0,
+            data: Some(span_start(buck2_data::span_start_event::Data::Command(
+                command,
+            ))),
+        }))));
+    }
+    log
+}
+
+/// An event log that holds only its start, as the log of a command that has only just started
+/// does: its invocation header, and the event that starts the command when `start` says who ran
+/// it. Enough for what reads how a command was started.
 pub fn invocation_only_log(path: &Path, trace_id: &str, start: &Start<'_>) {
-    std::fs::write(
-        path,
-        invocation(trace_id, start).encode_length_delimited_to_vec(),
-    )
-    .expect("test fixture dir must be writable");
+    std::fs::write(path, started(trace_id, start)).expect("test fixture dir must be writable");
 }
 
 /// How the command of a [`finished_log`] ended, and how big its log is.
@@ -185,7 +208,7 @@ pub struct End {
 pub fn finished_log(path: &Path, trace_id: &str, start: &Start<'_>, end: &End) {
     use buck2_cli_proto::command_progress::Progress;
     use buck2_cli_proto::command_result::Result as R;
-    let header = invocation(trace_id, start).encode_length_delimited_to_vec();
+    let header = started(trace_id, start);
     let result = frame(Progress::Result(Box::new(buck2_cli_proto::CommandResult {
         result: Some(if end.succeeded {
             R::BuildResponse(Default::default())

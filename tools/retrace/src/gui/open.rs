@@ -22,6 +22,9 @@
 //! with it the trace, the graph, the minimap texture and every cache
 //! derived from them. No field has to be remembered and reset.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -38,6 +41,7 @@ use crate::command_line;
 use crate::config;
 use crate::humanize;
 use crate::ingest;
+use crate::remote;
 use crate::types::Outcome;
 
 /// How many local logs the recent-commands list offers. buck2 keeps
@@ -264,6 +268,241 @@ enum Read {
     Ended(Outcome),
 }
 
+/// What a row of the recent-commands table opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Opens {
+    /// A log on this machine.
+    Log(PathBuf),
+    /// A command with no log on this machine, by its Command ID: opening it fetches the log.
+    Elsewhere(String),
+}
+
+impl Opens {
+    /// What to load. `root` is the checkout whose logs a Command ID is looked for in first.
+    fn request(self, root: &Path) -> Request {
+        let source = match self {
+            Opens::Log(log) => ingest::Source::Path(log),
+            Opens::Elsewhere(id) => ingest::Source::TraceId(id),
+        };
+        Request::Ingest(source, root.to_owned())
+    }
+}
+
+/// What a record of commands was asked, and what it answered.
+struct Asked {
+    query: remote::Query,
+    /// The answer. Nothing is in it until it is in.
+    found: remote::Found,
+    /// Why there is no answer, when the asking failed.
+    failed: Option<String>,
+    /// The asking, on a thread of its own. `None` once its answer has been taken in.
+    asking: Option<Worker<remote::Answer>>,
+}
+
+impl Asked {
+    /// Asks `source` for `query` on a thread of its own. Once this is dropped, nobody waits for
+    /// the answer, and the source is told so.
+    fn start(source: remote::Source, query: remote::Query) -> Self {
+        let (tx, worker, unwanted) = Worker::channel();
+        let asked = query.clone();
+        let started = std::thread::Builder::new()
+            .name("retrace-elsewhere".into())
+            .spawn(move || {
+                // the list may be gone by now, and then nobody is waiting for the answer
+                drop(tx.send(source(&asked, &unwanted)));
+            });
+        Self {
+            query,
+            found: remote::Found::default(),
+            failed: started.is_err().then(|| "no thread to ask on".to_owned()),
+            asking: started.ok().map(|_| worker),
+        }
+    }
+
+    /// Takes in the answer, if it has come since the last frame.
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(asking) = &self.asking else {
+            return;
+        };
+        let answer = match asking.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => {
+                // nothing else wakes the window when the answer comes
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("the asking ended without an answer"))
+            }
+        };
+        self.asking = None;
+        match answer {
+            Ok(found) => self.found = found,
+            Err(why) => self.failed = Some(format!("{why:#}")),
+        }
+    }
+}
+
+/// The commands with no log on this machine that the list can show: see [`remote`].
+struct Elsewhere {
+    source: remote::Source,
+    /// The asker's own commands, from any machine.
+    mine: Asked,
+    /// Everyone's commands that the text in the box was found in, once that was asked for.
+    search: Option<Asked>,
+}
+
+/// Where a search of everyone's commands for the text in the box stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Searched {
+    /// Not asked for.
+    No,
+    /// Asked for, and the asking failed: it can be asked for again.
+    Failed,
+    /// Asked for, and the answer has yet to come.
+    Asking,
+    /// The list shows what it found.
+    Answered,
+}
+
+impl Elsewhere {
+    /// The search for `typed`, the text in the box, if that is what was last searched for.
+    fn search_for(&self, typed: &str) -> Option<&Asked> {
+        self.search
+            .as_ref()
+            .filter(|search| search.query.text == typed)
+    }
+
+    /// Where the search of everyone's commands for `typed`, the text in the box, stands.
+    fn searched(&self, typed: &str) -> Searched {
+        match self.search_for(typed) {
+            None => Searched::No,
+            Some(search) if search.asking.is_some() => Searched::Asking,
+            Some(search) if search.failed.is_some() => Searched::Failed,
+            Some(_) => Searched::Answered,
+        }
+    }
+
+    /// What the list says of the commands it shows, given the text in the box.
+    fn says(&self, typed: &str) -> String {
+        if let Some(search) = self.search_for(typed) {
+            return match (&search.asking, &search.failed) {
+                (Some(_), _) => "searching everyone's commands\u{2026}".to_owned(),
+                (None, Some(why)) => format!("the search failed: {why}"),
+                (None, None) => found_says(&search.found, search.query.days),
+            };
+        }
+        match (&self.mine.asking, &self.mine.failed) {
+            (Some(_), _) => "asking for your commands on every machine\u{2026}".to_owned(),
+            (None, Some(why)) => {
+                format!("your commands from elsewhere are not listed: {why}")
+            }
+            (None, None) if typed.is_empty() => format!(
+                "your commands of the last {} days, on every machine",
+                self.mine.query.days
+            ),
+            (None, None) => "your commands that have this text".to_owned(),
+        }
+    }
+}
+
+/// What Enter in the box does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Enter {
+    /// Opens what the text names, or the one command the text leaves in the list.
+    Open,
+    /// Searches everyone's commands for the text.
+    Search,
+    Nothing,
+}
+
+/// What Enter does with `typed`, the text in the box. `names` is whether the text names what to
+/// open outright, and `searched` where a search of everyone's commands for it stands: `None`
+/// where there is no record of commands to ask.
+///
+/// Text that names nothing is searched for before it opens anything: the commands it leaves in
+/// the list are the asker's own, and whoever types a target or a person is as likely after
+/// someone else's. Once the list shows what the search found, Enter opens the one command left.
+fn enter(typed: &str, names: bool, searched: Option<Searched>) -> Enter {
+    if names {
+        return Enter::Open;
+    }
+    match searched {
+        // no record to ask: the text can only narrow the list
+        None => Enter::Open,
+        Some(_) if typed.is_empty() => Enter::Nothing,
+        Some(Searched::No | Searched::Failed) => Enter::Search,
+        // the answer can change what the text leaves in the list
+        Some(Searched::Asking) => Enter::Nothing,
+        Some(Searched::Answered) => Enter::Open,
+    }
+}
+
+/// What the list says Enter does, where there is a record of commands to ask. `opens` is whether
+/// there is anything for [`Enter::Open`] to open.
+fn enter_says(typed: &str, does: Enter, searched: Searched, opens: bool) -> Option<&'static str> {
+    match does {
+        _ if typed.is_empty() => {
+            Some("type to narrow the list, Enter to search everyone's commands")
+        }
+        Enter::Search if searched == Searched::Failed => Some("Enter asks again"),
+        Enter::Search => Some("Enter searches everyone's commands"),
+        Enter::Open if opens => Some("Enter opens it"),
+        Enter::Open | Enter::Nothing => None,
+    }
+}
+
+/// What a search of everyone's commands looks for, for whoever rests the pointer on what the
+/// list says of its commands.
+const SEARCHED_BY: &str = "A search finds the commands anyone ran in the last week that have \
+    every word in the box: in the command line or the machine's name, or as the Command ID or \
+    the login name of who ran it. Two or three words in a row can be the first and last name of \
+    who ran it.";
+
+/// What the list says of its commands where there is no record of commands to ask.
+const THIS_CHECKOUT: &str = "commands run in this checkout";
+
+/// What the list says of what a search of everyone's commands found: how many commands, who
+/// the words were taken to name, and how a person is named when nothing says so otherwise.
+fn found_says(found: &remote::Found, days: u32) -> String {
+    let mut says = match found.commands.len() {
+        0 => format!("nothing found in everyone's commands of the last {days} days"),
+        n => format!("{n} of everyone's commands of the last {days} days"),
+    };
+    if found.commands.is_empty() && found.named.is_empty() {
+        says.push_str(": a person is found by login name, or by first and last name");
+    }
+    for named in &found.named {
+        says.push_str("; ");
+        says.push_str(&read_as(named));
+    }
+    if let Some(why) = &found.names_unread {
+        says.push_str("; names were not looked up: ");
+        says.push_str(why);
+    }
+    says
+}
+
+/// Who words of a search were read as: the first few people by name and login name, and how
+/// many more there are.
+fn read_as(named: &remote::Named) -> String {
+    const SHOWN: usize = 3;
+    let mut people: Vec<String> = named
+        .people
+        .iter()
+        .take(SHOWN)
+        .map(|person| format!("{} ({})", person.name, person.login))
+        .collect();
+    if named.people.len() > SHOWN {
+        people.push(format!("{} more", named.people.len() - SHOWN));
+    }
+    let people = match people.as_slice() {
+        [others @ .., last] if !others.is_empty() => format!("{} and {last}", others.join(", ")),
+        _ => people.concat(),
+    };
+    format!("\"{}\" was read as {people}", named.words)
+}
+
 /// One checkout's local logs as last listed, with what has been read from each so far.
 struct RecentList {
     /// Why there is no list, when there is none: the answer belongs where the list would be.
@@ -278,6 +517,9 @@ struct RecentList {
     reading: Option<Worker<(usize, Read)>>,
     /// The checkout the logs belong to. Where a command was started is shown relative to it.
     checkout: Option<PathBuf>,
+    /// Commands that have no log on this machine. `None` where there is no record of commands
+    /// to ask for them.
+    elsewhere: Option<Elsewhere>,
 }
 
 impl RecentList {
@@ -285,7 +527,7 @@ impl RecentList {
     ///
     /// The listing is a directory read plus a stat per log: too much to repeat every frame, and
     /// little enough to do here. The rest needs each log opened, so a worker thread reads it.
-    fn read(root: &Path) -> Self {
+    fn read(root: &Path, source: Option<remote::Source>) -> Self {
         let checkout = ingest::project_root(root);
         let logs = match &checkout {
             Some(_) => ingest::recent_logs(RECENT_LIMIT, root).map_err(|e| format!("{e:#}")),
@@ -298,27 +540,67 @@ impl RecentList {
             reading: read_logs(paths),
             logs,
             checkout,
+            elsewhere: source.map(|source| Elsewhere {
+                source,
+                mine: Asked::start(source, remote::Query::mine()),
+                search: None,
+            }),
         }
     }
 
     /// The rows to draw, each with the log it opens, in the order `sort` asks for. With nothing
     /// in the box these are the listed commands, less the ones buck2 runs for its own
     /// housekeeping. With something in it, they are every command it is found in.
-    fn rows(&self, filter: &str, clock: &Clock, sort: Sort) -> Vec<(PathBuf, RecentRow)> {
+    fn rows(&self, filter: &str, clock: &Clock, sort: Sort) -> Vec<(Opens, RecentRow)> {
+        let typed = filter;
         let filter = filter.to_lowercase();
-        let rows: Vec<(PathBuf, RecentRow)> = self
+        let listed = |command: &str| !filter.is_empty() || !HOUSEKEEPING.contains(&command);
+        let mut rows: Vec<(Opens, RecentRow)> = self
             .logs
             .iter()
             .flatten()
             .zip(self.invoked.iter().zip(&self.outcomes))
-            .filter(|(log, _)| !filter.is_empty() || !HOUSEKEEPING.contains(&log.command.as_str()))
+            .filter(|(log, _)| listed(&log.command))
             .map(|(log, (invoked, outcome))| {
                 let checkout = self.checkout.as_deref();
                 let row = RecentRow::new(log, invoked.as_ref(), *outcome, checkout, clock);
-                (log.path.clone(), row)
+                (Opens::Log(log.path.clone()), row)
             })
             .filter(|(_, row)| row.matches(&filter))
             .collect();
+        if let Some(elsewhere) = &self.elsewhere {
+            // A command is listed once: by its log here when it has one, and as the asker's
+            // own before it is listed as something a search found.
+            let mut seen: HashSet<&str> = self
+                .logs
+                .iter()
+                .flatten()
+                .map(|log| log.trace_id.as_str())
+                .collect();
+            let mine = elsewhere
+                .mine
+                .found
+                .commands
+                .iter()
+                .map(|command| (command, false));
+            let found = elsewhere
+                .search
+                .iter()
+                .filter(|search| search.query.text == typed)
+                .flat_map(|search| &search.found.commands)
+                .map(|command| (command, true));
+            for (command, searched) in mine.chain(found) {
+                if !listed(&command.command) || !seen.insert(command.id.as_str()) {
+                    continue;
+                }
+                let row = RecentRow::elsewhere(command, clock);
+                // What a search found was matched where it was asked, and by more than a row
+                // is searched by here: its user and its machine.
+                if searched || row.matches(&filter) {
+                    rows.push((Opens::Elsewhere(command.id.clone()), row));
+                }
+            }
+        }
         let column = sort.column as usize;
         let order = widgets::order_by(
             &rows,
@@ -326,7 +608,7 @@ impl RecentList {
             |(_, row)| row.cells[column].as_str(),
             |(_, row)| row.keys[column],
         );
-        let mut rows: Vec<Option<(PathBuf, RecentRow)>> = rows.into_iter().map(Some).collect();
+        let mut rows: Vec<Option<(Opens, RecentRow)>> = rows.into_iter().map(Some).collect();
         order
             .into_iter()
             .filter_map(|index| rows[index].take())
@@ -345,6 +627,12 @@ impl RecentList {
 
     /// Takes in what has been read since the last frame.
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(elsewhere) = &mut self.elsewhere {
+            elsewhere.mine.poll(ctx);
+            if let Some(search) = &mut elsewhere.search {
+                search.poll(ctx);
+            }
+        }
         let Some(reading) = &self.reading else {
             return;
         };
@@ -419,38 +707,45 @@ fn read_logs(logs: Vec<PathBuf>) -> Option<Worker<(usize, Read)>> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Col {
     Timestamp,
+    User,
     Command,
     Outcome,
-    CommandId,
-    Mode,
-    Target,
     Duration,
+    CommandId,
+    Target,
+    Mode,
     Size,
     StartedIn,
 }
 
 impl Col {
-    const ALL: [Col; 9] = [
+    const ALL: [Col; 10] = [
         Col::Timestamp,
+        Col::User,
         Col::Command,
         Col::Outcome,
-        Col::CommandId,
-        Col::Mode,
-        Col::Target,
         Col::Duration,
+        Col::CommandId,
+        Col::Target,
+        Col::Mode,
         Col::Size,
         Col::StartedIn,
     ];
 
+    /// The columns whose heading has a filter: the ones in which many commands share a few
+    /// values.
+    const FILTERED: [Col; 2] = [Col::Command, Col::Outcome];
+
     fn title(self) -> &'static str {
         match self {
             Col::Timestamp => "Timestamp",
+            Col::User => "User",
             Col::Command => "Command",
             Col::Outcome => "Outcome",
-            Col::CommandId => "Command ID",
-            Col::Mode => "Mode",
-            Col::Target => "Target",
             Col::Duration => "Duration",
+            Col::CommandId => "Command ID",
+            Col::Target => "Target",
+            Col::Mode => "Mode",
             Col::Size => "Size",
             Col::StartedIn => "Started in",
         }
@@ -516,6 +811,36 @@ impl Sort {
     }
 }
 
+/// What the filters on the table's headings leave out: for each column of [`Col::FILTERED`], the
+/// values whose commands are not listed. A value that no filter names is listed, so a kind of
+/// command that turns up later is too.
+#[derive(Default)]
+struct Filters {
+    hidden: [BTreeSet<String>; Col::FILTERED.len()],
+}
+
+impl Filters {
+    /// Whether the filters leave `row` in the list.
+    fn list(&self, row: &RecentRow) -> bool {
+        Col::FILTERED
+            .iter()
+            .zip(&self.hidden)
+            .all(|(column, hidden)| !hidden.contains(&row.cells[*column as usize]))
+    }
+}
+
+/// How many commands each value of each column of [`Col::FILTERED`] is in.
+type Offered = [BTreeMap<String, usize>; Col::FILTERED.len()];
+
+/// What a filter calls the commands with nothing in its column.
+const BLANK: &str = "(blank)";
+
+/// How wide and how tall the button that opens a heading's filter is.
+const FILTER_BUTTON: f32 = 16.0;
+
+/// The space between a heading's title and the button of its filter.
+const FILTER_GAP: f32 = 4.0;
+
 /// The space above and below the text of a line of the table.
 const LINE_PADDING: f32 = 5.0;
 
@@ -526,15 +851,27 @@ const PILL_PADDING: f32 = 6.0;
 struct TableLayout {
     /// How wide each column is: as wide as the widest thing in it, its heading included.
     widths: [f32; Col::ALL.len()],
+    /// Whether each column is drawn. The user's is not when no command says who ran it: the
+    /// logs of a build of buck2 that does not record it would leave the column empty.
+    shown: [bool; Col::ALL.len()],
     /// How wide a whole line is: every column, or the space the table is given if that is more.
     width: f32,
 }
 
 impl TableLayout {
-    fn new(ui: &egui::Ui, rows: &[(PathBuf, RecentRow)], sort: Sort) -> Self {
+    /// `users` is whether any command that could be listed says who ran it.
+    fn new(ui: &egui::Ui, rows: &[(Opens, RecentRow)], sort: Sort, users: bool) -> Self {
+        let shown = Col::ALL.map(|column| column != Col::User || users);
         let widths = Col::ALL.map(|column| {
-            // room for the mark under every heading, so that a click on one moves no column
-            let heading = text_width(ui, &format!("{}{}", column.title(), sort.arrow()));
+            if !shown[column as usize] {
+                return 0.0;
+            }
+            let filter = if Col::FILTERED.contains(&column) {
+                FILTER_GAP + FILTER_BUTTON
+            } else {
+                0.0
+            };
+            let heading = title_width(ui, column, sort) + filter;
             let pill = if column == Col::Outcome {
                 2.0 * PILL_PADDING
             } else {
@@ -544,11 +881,13 @@ impl TableLayout {
                 .map(|(_, row)| text_width(ui, &row.cells[column as usize]) + pill)
                 .fold(heading, f32::max)
         });
+        let drawn = shown.iter().filter(|shown| **shown).count();
         let needed = widths.iter().sum::<f32>()
-            + Self::gap(ui) * (Col::ALL.len() - 1) as f32
+            + Self::gap(ui) * (drawn - 1) as f32
             + 2.0 * ui.spacing().button_padding.x;
         Self {
             widths,
+            shown,
             width: needed.max(ui.available_width()),
         }
     }
@@ -564,18 +903,27 @@ impl TableLayout {
         ui.allocate_exact_size(egui::vec2(self.width, height), sense)
     }
 
-    /// Where each column is on the line at `line`.
+    /// Where each column is on the line at `line`. A column that is not drawn takes no room.
     fn cells(&self, ui: &egui::Ui, line: egui::Rect) -> [egui::Rect; Col::ALL.len()] {
         let mut left = line.left() + ui.spacing().button_padding.x;
-        self.widths.map(|width| {
+        Col::ALL.map(|column| {
+            let width = self.widths[column as usize];
             let cell = egui::Rect::from_min_max(
                 egui::pos2(left, line.top()),
                 egui::pos2(left + width, line.bottom()),
             );
-            left += width + Self::gap(ui);
+            if self.shown[column as usize] {
+                left += width + Self::gap(ui);
+            }
             cell
         })
     }
+}
+
+/// How wide the title of `column`'s heading is, with room for the mark of the order the table
+/// is in: there is room under every heading, so that a click on one moves no column.
+fn title_width(ui: &egui::Ui, column: Col, sort: Sort) -> f32 {
+    text_width(ui, &format!("{}{}", column.title(), sort.arrow()))
 }
 
 /// Paints `text` on one line in `cell`, against its left edge or its right one.
@@ -612,38 +960,96 @@ fn paint_outcome(ui: &egui::Ui, cell: egui::Rect, text: &str, outcome: Outcome) 
 
 /// What a click on the recent-commands table asks for.
 enum Clicked {
-    /// A row: open the command of this log.
-    Row(PathBuf),
+    /// A row: open its command.
+    Row(Opens),
     /// A heading: put the table in this column's order.
     Heading(Col),
 }
 
-/// Draws `rows` as a table under a line of headings, and returns what was clicked. The table is
-/// as wide as its widest row, and scrolls both ways inside the space it is given.
-fn recent_table(ui: &mut egui::Ui, rows: &[(PathBuf, RecentRow)], sort: Sort) -> Option<Clicked> {
-    let layout = TableLayout::new(ui, rows, sort);
+/// Draws the commands `found` lists as a table under a line of headings, and returns what was
+/// clicked. The table is as wide as its widest row, and scrolls both ways inside the space it is
+/// given. The headings are drawn even when their filters leave out every command, so that the
+/// filters can be changed.
+fn recent_table(
+    ui: &mut egui::Ui,
+    found: &Found,
+    sort: Sort,
+    filters: &mut Filters,
+) -> Option<Clicked> {
+    let layout = TableLayout::new(ui, &found.rows, sort, found.users);
     let mut clicked = None;
     egui::ScrollArea::both()
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            if let Some(column) = headings(ui, &layout, sort) {
+            if let Some(column) = headings(ui, &layout, sort, filters, &found.offered) {
                 clicked = Some(Clicked::Heading(column));
             }
-            for (log, row) in rows {
+            for (opens, row) in &found.rows {
                 if row.show(ui, &layout).clicked() {
-                    clicked = Some(Clicked::Row(log.clone()));
+                    clicked = Some(Clicked::Row(opens.clone()));
                 }
+            }
+            if found.rows.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.weak(all_left_out(found.left_out));
+                    if ui.small_button("Clear filters").clicked() {
+                        *filters = Filters::default();
+                    }
+                });
             }
         });
     clicked
 }
 
-/// Draws the line of headings, each a button that puts the table in its column's order. Returns
-/// the column whose heading was clicked.
-fn headings(ui: &mut egui::Ui, layout: &TableLayout, sort: Sort) -> Option<Col> {
+/// What the table says in place of its rows when the filters on its headings leave out all
+/// `commands` of the commands it could list.
+fn all_left_out(commands: usize) -> String {
+    match commands {
+        1 => "the filters on the headings leave out the one command".to_owned(),
+        commands => format!("the filters on the headings leave out all {commands} commands"),
+    }
+}
+
+/// Draws the line of headings, each a button that puts the table in its column's order, and
+/// beside the title of a column of [`Col::FILTERED`] the button of its filter. Returns the
+/// column whose heading was clicked.
+fn headings(
+    ui: &mut egui::Ui,
+    layout: &TableLayout,
+    sort: Sort,
+    filters: &mut Filters,
+    offered: &Offered,
+) -> Option<Col> {
     let (line, _) = layout.line(ui, egui::Sense::hover());
     let mut clicked = None;
     for (column, cell) in Col::ALL.into_iter().zip(layout.cells(ui, line)) {
+        if !layout.shown[column as usize] {
+            continue;
+        }
+        // The button of a filter comes after the title, and takes the clicks on it.
+        let filter = Col::FILTERED
+            .iter()
+            .position(|filtered| *filtered == column);
+        let button = egui::Rect::from_center_size(
+            egui::pos2(
+                cell.left() + title_width(ui, column, sort) + FILTER_GAP + FILTER_BUTTON / 2.0,
+                cell.center().y,
+            ),
+            egui::Vec2::splat(FILTER_BUTTON),
+        );
+        let cell = match filter {
+            Some(_) => cell.with_max_x(button.left()),
+            None => cell,
+        };
+        if let Some(filter) = filter {
+            filter_button(
+                ui,
+                button,
+                column,
+                &mut filters.hidden[filter],
+                &offered[filter],
+            );
+        }
         let id = ui.id().with(("recent-heading", column as usize));
         let response = ui
             .interact(cell, id, egui::Sense::click())
@@ -674,6 +1080,84 @@ fn headings(ui: &mut egui::Ui, layout: &TableLayout, sort: Sort) -> Option<Col> 
         ui.visuals().widgets.noninteractive.bg_stroke,
     );
     clicked
+}
+
+/// Draws the button that opens the filter of `column` at `at`, and the filter while it is open:
+/// a box to tick for each of `offered`, the values the column has among the commands that could
+/// be listed, with how many of them have it. A value is in `hidden` while its box is not
+/// ticked. The button is filled in while the filter leaves anything out.
+fn filter_button(
+    ui: &mut egui::Ui,
+    at: egui::Rect,
+    column: Col,
+    hidden: &mut BTreeSet<String>,
+    offered: &BTreeMap<String, usize>,
+) {
+    let id = ui.id().with(("recent-filter", column as usize));
+    let left_out = hidden.len();
+    let response = ui
+        .interact(at, id, egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("click to choose which of these are listed");
+    response.widget_info(|| {
+        let label = match left_out {
+            0 => format!("Filter {}", column.title()),
+            left_out => format!("Filter {}: {left_out} left out", column.title()),
+        };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
+    });
+    let visuals = ui.visuals();
+    let (fill, ink) = if left_out > 0 {
+        (visuals.selection.bg_fill, visuals.selection.stroke.color)
+    } else if response.hovered() {
+        (
+            visuals.widgets.hovered.weak_bg_fill,
+            visuals.strong_text_color(),
+        )
+    } else {
+        (egui::Color32::TRANSPARENT, visuals.weak_text_color())
+    };
+    ui.painter().rect_filled(at, 3.0, fill);
+    // three bars, each shorter than the one above: the mark of a filter
+    for (bar, half) in [5.0, 3.5, 2.0].into_iter().enumerate() {
+        ui.painter().hline(
+            egui::Rangef::new(at.center().x - half, at.center().x + half),
+            at.center().y + (bar as f32 - 1.0) * 3.5,
+            egui::Stroke::new(1.5, ink),
+        );
+    }
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            // a value that is left out stays on offer while no command has it
+            let values: BTreeSet<&String> = offered.keys().chain(hidden.iter()).collect();
+            let mut ticked = Vec::new();
+            for value in values {
+                let mut listed = !hidden.contains(value);
+                let name = if value.is_empty() { BLANK } else { value };
+                let commands = offered.get(value).copied().unwrap_or(0);
+                if ui
+                    .checkbox(&mut listed, format!("{name} ({commands})"))
+                    .changed()
+                {
+                    ticked.push((value.clone(), listed));
+                }
+            }
+            for (value, listed) in ticked {
+                if listed {
+                    hidden.remove(&value);
+                } else {
+                    hidden.insert(value);
+                }
+            }
+            ui.separator();
+            if ui
+                .add_enabled(!hidden.is_empty(), egui::Button::new("Show all"))
+                .clicked()
+            {
+                hidden.clear();
+            }
+        });
 }
 
 /// The width `text` takes on one line of the body font.
@@ -742,6 +1226,13 @@ impl RecentRow {
                 .and_then(|started| started.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|since_epoch| since_epoch.as_secs_f64()),
         );
+        set(
+            Col::User,
+            invoked
+                .and_then(|invoked| invoked.user.clone())
+                .unwrap_or_default(),
+            None,
+        );
         set(Col::Command, command.clone(), None);
         let ended = match outcome {
             Some(Outcome::Success) => "Success",
@@ -778,6 +1269,31 @@ impl RecentRow {
         }
     }
 
+    /// The row of a command that has no log on this machine. Where it was started is the
+    /// machine and the checkout there.
+    fn elsewhere(command: &remote::Command, clock: &Clock) -> Self {
+        let machine = command.host.split('.').next().unwrap_or_default();
+        let log = ingest::RecentLog {
+            path: PathBuf::new(),
+            trace_id: command.id.clone(),
+            command: command.command.clone(),
+            // what a row takes for the last thing a command wrote to its log
+            modified: command
+                .started
+                .zip(command.took)
+                .map(|(started, took)| started + took),
+            bytes: command.log_bytes,
+        };
+        let invoked = ingest::Invoked {
+            args: command.args.clone(),
+            command_line: command.line(),
+            working_dir: format!("{machine}: {}", command.checkout),
+            started: command.started,
+            user: Some(command.user.clone()).filter(|user| !user.is_empty()),
+        };
+        Self::new(&log, Some(&invoked), Some(command.outcome), None, clock)
+    }
+
     /// What a screen reader, and a test, calls the row: its cells, without the empty ones.
     fn label(&self) -> String {
         self.cells
@@ -807,6 +1323,9 @@ impl RecentRow {
                     .rect_filled(line, visuals.corner_radius, visuals.weak_bg_fill);
             }
             for (column, cell) in Col::ALL.into_iter().zip(layout.cells(ui, line)) {
+                if !layout.shown[column as usize] {
+                    continue;
+                }
                 let text = &self.cells[column as usize];
                 match (column, self.outcome) {
                     (Col::Outcome, Some(outcome)) => paint_outcome(ui, cell, text, outcome),
@@ -1015,9 +1534,14 @@ pub struct Chooser {
     focus: bool,
     /// The order the table is in.
     sort: Sort,
+    /// What the filters on the table's headings leave out.
+    filters: Filters,
     /// The time and time zone to go by, for a chooser that has to draw the same thing whenever
     /// and wherever it is drawn. `None` goes by this machine's.
     clock: Option<Clock>,
+    /// The record of commands to ask for the commands that have no log on this machine, for a
+    /// chooser that a test draws. `None` asks the record this build has, if it has one.
+    elsewhere: Option<remote::Source>,
 }
 
 impl Chooser {
@@ -1039,6 +1563,12 @@ impl Chooser {
             }),
             ..Default::default()
         }
+    }
+
+    /// The same chooser, asking `source` for the commands that have no log on this machine.
+    pub fn asking(mut self, source: remote::Source) -> Self {
+        self.elsewhere = Some(source);
+        self
     }
 }
 
@@ -1111,18 +1641,36 @@ fn unlisted_id(downloads: bool) -> &'static str {
 
 /// What the chooser makes of the text in its box.
 struct Found {
-    /// The commands the text leaves in the list.
-    rows: Vec<(PathBuf, RecentRow)>,
-    /// What Enter and Open take: what the text names outright, or failing that the one listed
-    /// command the text narrows the list to.
+    /// The commands the text leaves in the list, less the ones the filters on the headings
+    /// leave out.
+    rows: Vec<(Opens, RecentRow)>,
+    /// How many commands the filters on the headings leave out.
+    left_out: usize,
+    /// What those filters offer: the values of their columns among the commands the text
+    /// leaves in the list, with how many commands have each.
+    offered: Offered,
+    /// Whether any command the text leaves in the list says who ran it.
+    users: bool,
+    /// What Open takes, and Enter when it opens: what the text names outright, or failing that
+    /// the one listed command the text narrows the list to.
     opens: Option<Request>,
+    /// Whether the text names what `opens` outright.
+    names: bool,
     /// What the list says in place of its rows when the text leaves none.
     no_match: &'static str,
 }
 
-/// Works out what `typed`, the text in the box, finds in `list` and opens. The rows come in the
-/// order `sort` asks for, with their times told by `clock`.
-fn find(list: &RecentList, typed: &str, root: &Path, clock: &Clock, sort: Sort) -> Found {
+/// Works out what `typed`, the text in the box, finds in `list` and opens, given the `filters`
+/// on the table's headings. The rows come in the order `sort` asks for, with their times told
+/// by `clock`.
+fn find(
+    list: &RecentList,
+    typed: &str,
+    root: &Path,
+    clock: &Clock,
+    sort: Sort,
+    filters: &Filters,
+) -> Found {
     let named = typed_request(typed, root);
     // A link or a log's path names a command in more words than the list is searched by. When
     // the command is a listed one, its Command ID narrows the list to it, so that the list does
@@ -1145,15 +1693,35 @@ fn find(list: &RecentList, typed: &str, root: &Path, clock: &Clock, sort: Sort) 
         Some(_) => "not in this list \u{2014} Open loads this file",
         None => "no listed command matches",
     };
+    let mut offered = Offered::default();
+    for (_, row) in &rows {
+        for (column, values) in Col::FILTERED.iter().zip(&mut offered) {
+            *values
+                .entry(row.cells[*column as usize].clone())
+                .or_default() += 1;
+        }
+    }
+    let users = rows
+        .iter()
+        .any(|(_, row)| !row.cells[Col::User as usize].is_empty());
+    let unfiltered = rows.len();
+    let rows: Vec<(Opens, RecentRow)> = rows
+        .into_iter()
+        .filter(|(_, row)| filters.list(row))
+        .collect();
     let only = match rows.as_slice() {
-        [(log, _)] if !typed.is_empty() => Some(log.clone()),
+        [(opens, _)] if !typed.is_empty() => Some(opens.clone()),
         _ => None,
     };
-    let opens = named
-        .or_else(|| only.map(|log| Request::Ingest(ingest::Source::Path(log), root.to_owned())));
+    let names = named.is_some();
+    let opens = named.or_else(|| only.map(|opens| opens.request(root)));
     Found {
+        left_out: unfiltered - rows.len(),
         rows,
+        offered,
+        users,
         opens,
+        names,
         no_match,
     }
 }
@@ -1174,17 +1742,25 @@ fn show_chooser(
         // nothing else wakes the window when the dialog's thread finishes
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
-    let list = chooser.recent.get_or_insert_with(|| RecentList::read(root));
+    let given = chooser.elsewhere;
+    let list = chooser
+        .recent
+        // the record is looked for here, when the list is read: not on every frame
+        .get_or_insert_with(|| RecentList::read(root, given.or_else(remote::source)));
     list.poll(ui.ctx());
     let clock = chooser.clock.clone().unwrap_or_else(Clock::system);
     let sort = chooser.sort;
 
     let found = ui
         .horizontal(|ui| {
+            let hint = match &list.elsewhere {
+                Some(_) => "search commands, or paste a Command ID, a link or a path",
+                None => "search these commands, or paste a Command ID, a link or a path",
+            };
             let input = ui.add(
                 egui::TextEdit::singleline(&mut chooser.text)
                     .desired_width(BOX_WIDTH)
-                    .hint_text("search these commands, or paste a Command ID, a link or a path"),
+                    .hint_text(hint),
             );
             if std::mem::take(&mut chooser.focus) {
                 input.request_focus();
@@ -1192,7 +1768,18 @@ fn show_chooser(
             let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             // Only now, with this frame's keys in the text: a paste and the Enter after it can
             // arrive together, and the Enter is for what was pasted.
-            let mut found = find(list, chooser.text.trim(), root, &clock, sort);
+            let filters = &chooser.filters;
+            let typed = chooser.text.trim();
+            let mut found = find(list, typed, root, &clock, sort, filters);
+            let searched = list
+                .elsewhere
+                .as_ref()
+                .map(|elsewhere| elsewhere.searched(typed));
+            let does = if entered {
+                enter(typed, found.names, searched)
+            } else {
+                Enter::Nothing
+            };
             let open = ui
                 .add_enabled(found.opens.is_some(), egui::Button::new("Open"))
                 .on_disabled_hover_text(
@@ -1200,10 +1787,20 @@ fn show_chooser(
                      one command listed",
                 )
                 .clicked();
-            if (open || entered)
+            if (open || does == Enter::Open)
                 && let Some(request) = found.opens.take()
             {
                 req = Some(request);
+            }
+            if does == Enter::Search
+                && let Some(elsewhere) = &mut list.elsewhere
+            {
+                let everyone = remote::Query::everyone(typed);
+                elsewhere.search = Some(Asked::start(elsewhere.source, everyone));
+            }
+            if entered && req.is_none() {
+                // Enter takes the keyboard from the box, and whoever searches goes on typing
+                input.request_focus();
             }
             if ui
                 .add_enabled(
@@ -1220,34 +1817,52 @@ fn show_chooser(
             found
         })
         .inner;
+    // what the text leaves in the list, whatever the filters on the headings make of it
+    let listable = found.rows.len() + found.left_out;
     let nothing_listed = match &list.logs {
+        // commands from elsewhere are listed whether or not there are logs here
+        _ if listable > 0 => None,
         Err(why) => Some(why.clone()),
         Ok(logs) if logs.is_empty() => {
             Some("no local logs \u{2014} run a Buck command first".to_owned())
         }
         // there are logs, and every one is of a command the list leaves out until it is asked
-        Ok(_) if found.rows.is_empty() && chooser.text.trim().is_empty() => {
-            Some(ONLY_HOUSEKEEPING.to_owned())
-        }
+        Ok(_) if chooser.text.trim().is_empty() => Some(ONLY_HOUSEKEEPING.to_owned()),
         Ok(_) => None,
     };
 
     let mut refresh = false;
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Recent commands").size(13.0).strong());
+    // wrapped: what the list says of a search can be longer than a narrow window is wide
+    ui.horizontal_wrapped(|ui| {
+        // first, where it stays put: what the list says changes with every key
         refresh = ui.small_button("Refresh").clicked();
+        let typed = chooser.text.trim();
+        match &list.elsewhere {
+            Some(elsewhere) => {
+                let searched = elsewhere.searched(typed);
+                let does = enter(typed, found.names, Some(searched));
+                let mut says = elsewhere.says(typed);
+                if let Some(enter) = enter_says(typed, does, searched, found.opens.is_some()) {
+                    says.push_str(" \u{00b7} ");
+                    says.push_str(enter);
+                }
+                ui.weak(says).on_hover_text(SEARCHED_BY);
+            }
+            None if matches!(&list.logs, Ok(logs) if !logs.is_empty()) => {
+                ui.weak(THIS_CHECKOUT);
+            }
+            None => {}
+        }
     });
     match nothing_listed {
         Some(why) => {
             ui.weak(why);
         }
-        None if found.rows.is_empty() => {
+        None if listable == 0 => {
             ui.weak(found.no_match);
         }
-        None => match recent_table(ui, &found.rows, chooser.sort) {
-            Some(Clicked::Row(log)) => {
-                req = Some(Request::Ingest(ingest::Source::Path(log), root.to_owned()));
-            }
+        None => match recent_table(ui, &found, chooser.sort, &mut chooser.filters) {
+            Some(Clicked::Row(opens)) => req = Some(opens.request(root)),
             Some(Clicked::Heading(column)) => chooser.sort = chooser.sort.clicked(column),
             None => {}
         },
@@ -1527,6 +2142,7 @@ mod tests {
             logs: Ok(logs),
             reading: None,
             checkout: None,
+            elsewhere: None,
         }
     }
 
@@ -1536,6 +2152,451 @@ mod tests {
             .into_iter()
             .map(|(_, row)| row.label())
             .collect()
+    }
+
+    /// A command that has no log on this machine.
+    fn elsewhere(id: &str, user: &str, host: &str) -> remote::Command {
+        remote::Command {
+            id: id.to_owned(),
+            command: "build".to_owned(),
+            args: ["build", "//a:b"].map(str::to_owned).to_vec(),
+            started: None,
+            took: None,
+            outcome: Outcome::Success,
+            host: host.to_owned(),
+            checkout: "/data/checkout".to_owned(),
+            user: user.to_owned(),
+            log_bytes: 2048,
+        }
+    }
+
+    /// What a record of commands answered when it was asked `query`.
+    fn answered(query: remote::Query, commands: Vec<remote::Command>) -> Asked {
+        Asked {
+            query,
+            found: commands.into(),
+            failed: None,
+            asking: None,
+        }
+    }
+
+    /// A list with one local log, the asker's commands from two machines, one of them this
+    /// one, and what a search for `//a` found.
+    fn with_commands_from_elsewhere() -> RecentList {
+        let mut list = unread(vec![log("test", "here")]);
+        list.elsewhere = Some(Elsewhere {
+            source: |_, _| Ok(remote::Found::default()),
+            mine: answered(
+                remote::Query::mine(),
+                vec![
+                    elsewhere("here", "me", "laptop.example.com"),
+                    elsewhere("there", "me", "devvm7.example.com"),
+                ],
+            ),
+            search: Some(answered(
+                remote::Query::everyone("//a"),
+                vec![
+                    elsewhere("there", "me", "devvm7.example.com"),
+                    elsewhere("theirs", "someone", "devvm9.example.com"),
+                ],
+            )),
+        });
+        list
+    }
+
+    #[test]
+    fn a_command_from_another_machine_is_listed_unless_its_log_is_here() {
+        let list = with_commands_from_elsewhere();
+        let rows = list.rows("", &noon(), Sort::default());
+        let opens: Vec<&Opens> = rows.iter().map(|(opens, _)| opens).collect();
+        assert_eq!(rows.len(), 2, "{opens:?}");
+        assert!(opens.contains(&&Opens::Log(PathBuf::from("/tmp/test.pb.zst"))));
+        assert!(opens.contains(&&Opens::Elsewhere("there".to_owned())));
+        let (_, there) = rows
+            .iter()
+            .find(|(opens, _)| matches!(opens, Opens::Elsewhere(_)))
+            .unwrap();
+        assert_eq!(
+            there.label(),
+            "me, build, Success, there, //a:b, 2.0 KiB, devvm7: /data/checkout",
+            "the row says who ran the command, and on which machine and in which checkout there"
+        );
+    }
+
+    #[test]
+    fn what_a_search_found_is_listed_for_the_text_it_was_asked_with() {
+        let list = with_commands_from_elsewhere();
+        let shown = |filter: &str| -> Vec<String> {
+            list.rows(filter, &noon(), Sort::default())
+                .into_iter()
+                .filter_map(|(opens, row)| match opens {
+                    Opens::Elsewhere(id) => Some(format!(
+                        "{id}: {} on {}",
+                        row.cells[Col::User as usize],
+                        row.cells[Col::StartedIn as usize]
+                    )),
+                    Opens::Log(_) => None,
+                })
+                .collect()
+        };
+        let mut found = shown("//a");
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "theirs: someone on devvm9: /data/checkout",
+                "there: me on devvm7: /data/checkout",
+            ],
+            "a command is listed once, and each says whose it is"
+        );
+        assert_eq!(
+            shown("//a:b"),
+            ["there: me on devvm7: /data/checkout"],
+            "other text narrows the asker's own commands, and shows nothing of the search"
+        );
+        assert_eq!(shown("no such thing"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_one_command_left_opens_by_its_command_id_when_its_log_is_elsewhere() {
+        let mut list = with_commands_from_elsewhere();
+        list.logs = Ok(Vec::new());
+        list.invoked.clear();
+        list.outcomes.clear();
+        // text that names no file, and is found in one command: in its Command ID
+        let no_filters = Filters::default();
+        let found = find(
+            &list,
+            "ther",
+            &root(),
+            &noon(),
+            Sort::default(),
+            &no_filters,
+        );
+        assert!(
+            !found.names,
+            "the text narrows the list to the command: it does not name it"
+        );
+        let Some(Request::Ingest(ingest::Source::TraceId(id), _)) = found.opens else {
+            panic!("the one listed command should open by its Command ID");
+        };
+        assert_eq!(id, "there");
+
+        let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+        let found = find(&list, id, &root(), &noon(), Sort::default(), &no_filters);
+        assert!(found.names, "a Command ID names what to open outright");
+        assert!(matches!(
+            found.opens,
+            Some(Request::Ingest(ingest::Source::TraceId(typed), _)) if typed == id
+        ));
+    }
+
+    #[test]
+    fn an_answer_is_taken_in_when_it_comes_and_a_failure_is_said() {
+        let ctx = egui::Context::default();
+        let wait = |asked: &mut Asked| {
+            for _ in 0..2000 {
+                asked.poll(&ctx);
+                if asked.asking.is_none() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the answer should have come by now");
+        };
+        let mut asked = Asked::start(
+            |query, _| Ok(vec![elsewhere(&query.text, "me", "devvm7.example.com")].into()),
+            remote::Query::everyone("x"),
+        );
+        wait(&mut asked);
+        assert_eq!(asked.found.commands.len(), 1);
+        assert_eq!(
+            asked.found.commands[0].id, "x",
+            "the source was asked the query"
+        );
+        assert_eq!(asked.failed, None);
+
+        let mut failing = Asked::start(
+            |_, _| anyhow::bail!("no such record"),
+            remote::Query::mine(),
+        );
+        wait(&mut failing);
+        assert!(failing.found.commands.is_empty());
+        let said = Elsewhere {
+            source: |_, _| Ok(remote::Found::default()),
+            mine: failing,
+            search: None,
+        }
+        .says("");
+        assert_eq!(
+            said,
+            "your commands from elsewhere are not listed: no such record"
+        );
+    }
+
+    #[test]
+    fn a_source_is_told_when_nobody_waits_for_its_answer() {
+        use std::sync::atomic::AtomicBool;
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        // A source that answers only once it is told that nobody waits, or after 10 seconds.
+        let asked = Asked::start(
+            |_, unwanted| {
+                let since = Instant::now();
+                while !unwanted.load(Ordering::Relaxed) && since.elapsed() < Duration::from_secs(10)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                TOLD.store(unwanted.load(Ordering::Relaxed), Ordering::Relaxed);
+                Ok(remote::Found::default())
+            },
+            remote::Query::everyone("x"),
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !TOLD.load(Ordering::Relaxed),
+            "the answer is still waited for"
+        );
+        // as a newer search does to the one it replaces, and a refresh to the list's own
+        drop(asked);
+        let since = Instant::now();
+        while !TOLD.load(Ordering::Relaxed) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            TOLD.load(Ordering::Relaxed),
+            "the source should have been told that nobody waits for its answer"
+        );
+    }
+
+    #[test]
+    fn the_record_is_looked_for_when_the_list_is_read_and_not_on_every_frame() {
+        let looked = || remote::LOOKED_FOR.with(std::cell::Cell::get);
+        let ctx = egui::Context::default();
+        let mut chooser = Chooser::default();
+        let draw = |chooser: &mut Chooser| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                show_chooser(chooser, &root(), true, ui);
+            });
+            out.textures_delta.clear();
+        };
+        let before = looked();
+        for _ in 0..3 {
+            draw(&mut chooser);
+        }
+        assert_eq!(
+            looked() - before,
+            1,
+            "once, however often the list is drawn"
+        );
+        // as Refresh does
+        chooser.recent = None;
+        draw(&mut chooser);
+        assert_eq!(
+            looked() - before,
+            2,
+            "and again when the list is read again"
+        );
+    }
+
+    #[test]
+    fn a_search_says_what_it_found_and_how_a_person_is_found() {
+        let said = |search: Asked| {
+            Elsewhere {
+                source: |_, _| Ok(remote::Found::default()),
+                mine: answered(remote::Query::mine(), Vec::new()),
+                search: Some(search),
+            }
+            .says("some person")
+        };
+        let asked = remote::Query::everyone("some person");
+        assert_eq!(
+            said(answered(
+                asked.clone(),
+                vec![elsewhere("theirs", "someone", "devvm9.example.com")]
+            )),
+            "1 of everyone's commands of the last 7 days"
+        );
+        assert_eq!(
+            said(answered(asked.clone(), Vec::new())),
+            "nothing found in everyone's commands of the last 7 days: a person is found by \
+             login name, or by first and last name",
+            "the list says how a person is named when nothing is found and no words were a name"
+        );
+        assert_eq!(
+            said(Asked {
+                failed: Some("no answer in 45 seconds".to_owned()),
+                ..answered(asked, Vec::new())
+            }),
+            "the search failed: no answer in 45 seconds"
+        );
+    }
+
+    #[test]
+    fn the_list_says_whose_commands_it_shows_and_where_a_search_stands() {
+        let asked = remote::Query::everyone("some person");
+        let with = |search: Option<Asked>| Elsewhere {
+            source: |_, _| Ok(remote::Found::default()),
+            mine: answered(remote::Query::mine(), Vec::new()),
+            search,
+        };
+        let none = with(None);
+        assert_eq!(
+            none.says(""),
+            "your commands of the last 7 days, on every machine"
+        );
+        assert_eq!(
+            none.says("some person"),
+            "your commands that have this text"
+        );
+        assert_eq!(none.searched("some person"), Searched::No);
+
+        let answer = with(Some(answered(asked.clone(), Vec::new())));
+        assert_eq!(answer.searched("some person"), Searched::Answered);
+        assert_eq!(
+            answer.searched("some"),
+            Searched::No,
+            "what was searched for is not what is in the box now"
+        );
+        assert_eq!(answer.says("some"), "your commands that have this text");
+
+        let failed = with(Some(Asked {
+            failed: Some("no answer in 45 seconds".to_owned()),
+            ..answered(asked.clone(), Vec::new())
+        }));
+        assert_eq!(failed.searched("some person"), Searched::Failed);
+
+        // the answer is not taken in until the list is drawn
+        let asking = with(Some(Asked::start(
+            |_, _| Ok(remote::Found::default()),
+            asked,
+        )));
+        assert_eq!(asking.searched("some person"), Searched::Asking);
+        assert_eq!(
+            asking.says("some person"),
+            "searching everyone's commands\u{2026}"
+        );
+    }
+
+    #[test]
+    fn enter_opens_what_the_text_names_and_searches_before_it_opens_what_is_left() {
+        use Searched::Answered;
+        use Searched::Asking;
+        use Searched::Failed;
+        use Searched::No;
+        // What the text names opens, however a search stands.
+        for searched in [None, Some(No), Some(Failed), Some(Asking), Some(Answered)] {
+            assert_eq!(enter("an id", true, searched), Enter::Open, "{searched:?}");
+        }
+        // With no record of commands to ask, Enter opens the one command the text leaves.
+        assert_eq!(enter("lib", false, None), Enter::Open);
+        assert_eq!(enter("", false, None), Enter::Open);
+        // With one, the text is searched for first, and again when the search failed.
+        assert_eq!(enter("lib", false, Some(No)), Enter::Search);
+        assert_eq!(enter("lib", false, Some(Failed)), Enter::Search);
+        assert_eq!(
+            enter("lib", false, Some(Asking)),
+            Enter::Nothing,
+            "the answer can change what the text leaves in the list"
+        );
+        assert_eq!(enter("lib", false, Some(Answered)), Enter::Open);
+        assert_eq!(
+            enter("", false, Some(No)),
+            Enter::Nothing,
+            "there is nothing to search for"
+        );
+
+        let says = |typed: &str, names: bool, searched: Searched, opens: bool| {
+            enter_says(typed, enter(typed, names, Some(searched)), searched, opens)
+        };
+        assert_eq!(
+            says("", false, No, false),
+            Some("type to narrow the list, Enter to search everyone's commands")
+        );
+        assert_eq!(
+            says("lib", false, No, true),
+            Some("Enter searches everyone's commands"),
+            "even when the text leaves one command: the Open button takes that one"
+        );
+        assert_eq!(says("lib", false, Failed, false), Some("Enter asks again"));
+        assert_eq!(says("lib", false, Asking, true), None);
+        assert_eq!(says("lib", false, Answered, true), Some("Enter opens it"));
+        assert_eq!(
+            says("lib", false, Answered, false),
+            None,
+            "more than one command is left, or none"
+        );
+        assert_eq!(says("an id", true, No, true), Some("Enter opens it"));
+    }
+
+    #[test]
+    fn a_search_says_who_its_words_were_read_as() {
+        let person = |login: &str, name: &str| remote::Person {
+            login: login.to_owned(),
+            name: name.to_owned(),
+        };
+        let named = |people: Vec<remote::Person>| remote::Named {
+            words: "some person".to_owned(),
+            people,
+        };
+        let one = named(vec![person("sperson", "Some Person")]);
+        let theirs = || vec![elsewhere("theirs", "sperson", "devvm9.example.com")];
+        assert_eq!(
+            found_says(
+                &remote::Found {
+                    commands: theirs(),
+                    named: vec![one.clone()],
+                    names_unread: None,
+                },
+                7
+            ),
+            "1 of everyone's commands of the last 7 days; \"some person\" was read as Some \
+             Person (sperson)"
+        );
+        assert_eq!(
+            found_says(
+                &remote::Found {
+                    commands: Vec::new(),
+                    named: vec![one],
+                    names_unread: None,
+                },
+                7
+            ),
+            "nothing found in everyone's commands of the last 7 days; \"some person\" was read \
+             as Some Person (sperson)",
+            "the name was understood: it is the person who ran nothing"
+        );
+
+        let people: Vec<remote::Person> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|login| person(login, &login.to_uppercase()))
+            .collect();
+        assert_eq!(
+            read_as(&named(people[..2].to_vec())),
+            "\"some person\" was read as A (a) and B (b)"
+        );
+        assert_eq!(
+            read_as(&named(people[..3].to_vec())),
+            "\"some person\" was read as A (a), B (b) and C (c)"
+        );
+        assert_eq!(
+            read_as(&named(people)),
+            "\"some person\" was read as A (a), B (b), C (c) and 2 more",
+            "the first three are named, and the rest are counted"
+        );
+
+        assert_eq!(
+            found_says(
+                &remote::Found {
+                    commands: theirs(),
+                    named: Vec::new(),
+                    names_unread: Some("no answer in 15 seconds".to_owned()),
+                },
+                7
+            ),
+            "1 of everyone's commands of the last 7 days; names were not looked up: no answer \
+             in 15 seconds",
+            "the words were still looked for as text, and the list says what was not done"
+        );
     }
 
     #[test]
@@ -1551,6 +2612,7 @@ mod tests {
             command_line: "build fbcode//demo:lib --show-output".to_owned(),
             working_dir: "/repo".to_owned(),
             started: None,
+            user: None,
         });
         let shown = |filter: &str| shown(&list, filter, Sort::default());
         let build = "build, 8f1c0e2a\u{2026}, fbcode//demo:lib, 0 B, /repo";
@@ -1636,6 +2698,139 @@ mod tests {
     }
 
     #[test]
+    fn the_columns_are_numbered_in_the_order_they_are_drawn() {
+        for (drawn, column) in Col::ALL.into_iter().enumerate() {
+            assert_eq!(
+                column as usize, drawn,
+                "a row's cells are kept by {column:?}'s number, and drawn in the order of `ALL`"
+            );
+        }
+        let order = |before: Col, after: Col| (before as usize) + 1 == after as usize;
+        assert!(
+            order(Col::Timestamp, Col::User),
+            "who ran it is beside when"
+        );
+        assert!(
+            order(Col::Outcome, Col::Duration),
+            "how long it took is beside how it ended"
+        );
+        assert!(order(Col::Target, Col::Mode), "the mode follows the target");
+    }
+
+    #[test]
+    fn a_filter_leaves_out_the_commands_that_have_its_values() {
+        let list = unread(vec![
+            log("build", "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83"),
+            log("test", "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94"),
+            log("build", "7b3e2c1d-6a99-4c4e-9a53-4f7b2c8e3da5"),
+        ]);
+        let found = |typed: &str, filters: &Filters| {
+            find(&list, typed, &root(), &noon(), Sort::default(), filters)
+        };
+        let commands = |found: &Found| -> Vec<String> {
+            found
+                .rows
+                .iter()
+                .map(|(_, row)| row.cells[Col::Command as usize].clone())
+                .collect()
+        };
+        let command = Col::FILTERED
+            .iter()
+            .position(|column| *column == Col::Command)
+            .expect("the commands have a filter");
+        let outcome = Col::FILTERED
+            .iter()
+            .position(|column| *column == Col::Outcome)
+            .expect("the outcomes have a filter");
+
+        let all = found("", &Filters::default());
+        assert_eq!(commands(&all), ["build", "test", "build"]);
+        assert_eq!(all.left_out, 0);
+        let offered = |found: &Found, filter: usize| -> Vec<(String, usize)> {
+            found.offered[filter]
+                .iter()
+                .map(|(value, commands)| (value.clone(), *commands))
+                .collect()
+        };
+        assert_eq!(
+            offered(&all, command),
+            [("build".to_owned(), 2), ("test".to_owned(), 1)]
+        );
+        assert_eq!(
+            offered(&all, outcome),
+            [(String::new(), 3)],
+            "nothing has been read from the logs, so no command has an outcome"
+        );
+
+        let mut filters = Filters::default();
+        filters.hidden[command].insert("build".to_owned());
+        let tests = found("", &filters);
+        assert_eq!(commands(&tests), ["test"]);
+        assert_eq!(tests.left_out, 2);
+        assert_eq!(
+            offered(&tests, command),
+            offered(&all, command),
+            "a value that is left out is still on offer, to be ticked again"
+        );
+        assert!(
+            tests.opens.is_none(),
+            "with nothing typed, the one command the filters leave is not opened by Enter"
+        );
+        let typed = found("events", &filters);
+        assert_eq!(commands(&typed), Vec::<String>::new());
+        assert_eq!(
+            typed.left_out, 0,
+            "what the text leaves out is not what the filters leave out"
+        );
+        let Some(Request::Ingest(ingest::Source::Path(log), _)) = found("9a2d", &filters).opens
+        else {
+            panic!("the one command the text and the filters leave should open");
+        };
+        assert_eq!(log, PathBuf::from("/tmp/test.pb.zst"));
+
+        filters.hidden[outcome].insert(String::new());
+        let none = found("", &filters);
+        assert!(none.rows.is_empty());
+        assert_eq!(none.left_out, 3, "the two filters leave out every command");
+        assert_eq!(
+            all_left_out(none.left_out),
+            "the filters on the headings leave out all 3 commands"
+        );
+        assert_eq!(
+            all_left_out(1),
+            "the filters on the headings leave out the one command"
+        );
+    }
+
+    #[test]
+    fn the_users_column_is_for_commands_that_say_who_ran_them() {
+        let mut list = unread(vec![log("build", "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83")]);
+        let users = |list: &RecentList| {
+            find(
+                list,
+                "",
+                &root(),
+                &noon(),
+                Sort::default(),
+                &Filters::default(),
+            )
+            .users
+        };
+        assert!(
+            !users(&list),
+            "a log that does not say who ran its command leaves the column empty"
+        );
+        list.invoked[0] = Some(ingest::Invoked {
+            args: vec!["build".to_owned()],
+            command_line: "build".to_owned(),
+            working_dir: "/repo".to_owned(),
+            started: None,
+            user: Some("someone".to_owned()),
+        });
+        assert!(users(&list));
+    }
+
+    #[test]
     fn a_time_is_told_by_its_day_and_its_time_of_day() {
         let clock = noon();
         let ago = |secs: u64| clock.day_and_time(clock.now - Duration::from_secs(secs));
@@ -1673,7 +2868,7 @@ mod tests {
     fn outside_a_checkout_the_list_says_what_to_do_instead() {
         let nowhere = crate::temp_path("not-a-checkout");
         std::fs::create_dir_all(&nowhere).unwrap();
-        let list = RecentList::read(&nowhere);
+        let list = RecentList::read(&nowhere, None);
         std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(list.logs.err().as_deref(), Some(NO_CHECKOUT));
     }
@@ -1784,6 +2979,7 @@ mod tests {
             command_line: "build --show-output @fbcode//mode/opt fbcode//demo:lib".to_owned(),
             working_dir: "/repo/fbcode".to_owned(),
             started: Some(clock.now - Duration::from_secs(2 * 3600 + 90)),
+            user: Some("someone".to_owned()),
         };
         let checkout = Some(Path::new("/repo"));
         let row = RecentRow::new(
@@ -1795,8 +2991,8 @@ mod tests {
         );
         assert_eq!(
             row.label(),
-            "Today 9:58 AM, build, Failed, 8f1c0e2a\u{2026}, opt, fbcode//demo:lib, 1.5 minutes, \
-             5.0 MiB, fbcode",
+            "Today 9:58 AM, someone, build, Failed, 1.5 minutes, 8f1c0e2a\u{2026}, \
+             fbcode//demo:lib, opt, 5.0 MiB, fbcode",
             "it started at 9:58:30 and wrote the last of its log 90 seconds later"
         );
 
@@ -1839,6 +3035,7 @@ mod tests {
                 args: &["buck2", "build", "fbcode//demo:lib", "--show-output"],
                 working_dir: &checkout.join("fbcode").to_string_lossy(),
                 at: SystemTime::now(),
+                user: Some("someone"),
             },
             &ingest::testlog::End {
                 succeeded: true,
@@ -1852,7 +3049,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut list = RecentList::read(&checkout);
+        let mut list = RecentList::read(&checkout, None);
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(60);
         while list.reading.is_some() {
@@ -1863,15 +3060,18 @@ mod tests {
         std::fs::remove_dir_all(&checkout).unwrap();
 
         let rows = list.rows("", &Clock::system(), Sort::default());
-        let read = |command: &str| -> [String; 3] {
+        let read = |command: &str| -> [String; 4] {
             let (_, row) = rows
                 .iter()
                 .find(|(_, row)| row.cells[Col::Command as usize] == command)
                 .expect("should list the command");
-            [Col::Outcome, Col::Target, Col::StartedIn]
+            [Col::User, Col::Outcome, Col::Target, Col::StartedIn]
                 .map(|column| row.cells[column as usize].clone())
         };
-        assert_eq!(read("build"), ["Success", "fbcode//demo:lib", "fbcode"]);
-        assert_eq!(read("test"), ["", "", ""]);
+        assert_eq!(
+            read("build"),
+            ["someone", "Success", "fbcode//demo:lib", "fbcode"]
+        );
+        assert_eq!(read("test"), ["", "", "", ""]);
     }
 }

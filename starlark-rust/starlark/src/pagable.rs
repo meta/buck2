@@ -48,13 +48,11 @@ pub(crate) mod vtable_registry_stub;
 #[cfg(feature = "pagable")]
 pub(crate) use vtable_registry::DeserTypeId;
 #[cfg(feature = "pagable")]
-pub(crate) use vtable_registry::ensure_vtable_registered;
+pub(crate) use vtable_registry::VtableRegistration;
 #[cfg(feature = "pagable")]
 pub(crate) use vtable_registry::lookup_vtable;
 #[cfg(not(feature = "pagable"))]
 pub(crate) use vtable_registry_stub::DeserTypeId;
-#[cfg(not(feature = "pagable"))]
-pub(crate) use vtable_registry_stub::ensure_vtable_registered;
 #[cfg(not(feature = "pagable"))]
 pub(crate) use vtable_registry_stub::lookup_vtable;
 

@@ -126,7 +126,7 @@ impl VTableRegistryEntry {
 }
 
 /// Accumulator for the vtable entries that program constructors push when the image loads;
-/// see [`ensure_vtable_registered`]. [`VTABLE_REGISTRY`] drains it when it is first built,
+/// see [`VtableRegistration`]. [`VTABLE_REGISTRY`] drains it when it is first built,
 /// strictly after constructors have run.
 struct GenericVtableAccumulator {
     // Pushes happen in program constructors and the drain happens later
@@ -157,8 +157,7 @@ impl GenericVtableAccumulator {
     }
 }
 
-/// Pushes the entry of the kind `A` when the image loads: the program constructor that
-/// [`ensure_vtable_registered`] keeps in the binary.
+/// Pushes the entry of the kind `A` when the image loads.
 extern "C" fn register_vtable<'v, A: AValue<'v>>() {
     GENERIC_VTABLE_ACCUMULATOR.push(VTableRegistryEntry::new::<A>());
 }
@@ -169,35 +168,22 @@ extern "C" fn vtable_registration_anchor<'v, A: AValue<'v>>() {
     pagable::__pagable_emit_generic_typetag_registration!(register_vtable::<'v, A>);
 }
 
-struct VtableRegistration<'v, A: AValue<'v>>(PhantomData<&'v A>);
+/// How the vtable of the kind `A` is registered for page-in, if a frozen heap holds values of
+/// that kind (`AValue::IN_FROZEN_HEAP`).
+///
+/// The vtable holds [`ANCHOR`](Self::ANCHOR), the address of a function that is never called.
+/// A vtable that is in the binary keeps the function in it, and compiling the function emits
+/// a program constructor, one per monomorphization, that registers the vtable when the image
+/// loads. So every vtable that the binary can put in a frozen heap is registered before
+/// anything is paged, and no allocation executes anything for it.
+pub(crate) struct VtableRegistration<'v, A: AValue<'v>>(PhantomData<&'v A>);
 
 impl<'v, A: AValue<'v>> VtableRegistration<'v, A> {
-    /// The anchor of the kind `A`, if a frozen heap holds values of that kind.
-    ///
-    /// A constant and not a branch on `IN_FROZEN_HEAP` where it is used: the anchor of a kind
-    /// that is not registered must not be compiled, and an unused value of a constant is
-    /// never compiled where a dead branch is only not compiled by an optimization.
-    const ANCHOR: Option<extern "C" fn()> = if A::IN_FROZEN_HEAP {
+    pub(crate) const ANCHOR: Option<extern "C" fn()> = if A::IN_FROZEN_HEAP {
         Some(vtable_registration_anchor::<'v, A>)
     } else {
         None
     };
-}
-
-/// Registers the vtable of the kind `A` for page-in, if a frozen heap holds values of that
-/// kind (`AValue::IN_FROZEN_HEAP`).
-///
-/// Called where a value gets its header. The registration does not happen there: the call
-/// keeps a program constructor in the binary, one per monomorphization, which registers the
-/// vtable when the image loads. So every vtable that the binary can put in a frozen heap is
-/// registered before anything is paged, whether or not the allocation has run.
-#[inline(always)]
-pub(crate) fn ensure_vtable_registered<'v, A: AValue<'v>>() {
-    if let Some(anchor) = VtableRegistration::<'v, A>::ANCHOR {
-        // `black_box` keeps the anchor and its constructor record linked until
-        // `#[used(linker)]` is stable in the supported toolchains.
-        core::hint::black_box(anchor);
-    }
 }
 
 /// Bidirectional registry of all registered vtable entries, built once on first use.

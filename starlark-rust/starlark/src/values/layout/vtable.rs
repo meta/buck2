@@ -164,6 +164,14 @@ pub struct AValueVTable {
     allocative: unsafe fn(StarlarkValueRawPtr) -> *const dyn Allocative,
     total_memory_for_profile: unsafe fn(StarlarkValueRawPtr) -> usize,
     visit_extra_allocative: for<'a, 'b> unsafe fn(StarlarkValueRawPtr, &'a mut Visitor<'b>),
+
+    /// Never called: for a kind that a frozen heap holds, a function whose compilation emits
+    /// the program constructor that registers this vtable for page-in, see
+    /// `VtableRegistration`. Being named here is what keeps it in a binary that has the
+    /// vtable.
+    #[cfg(feature = "pagable")]
+    #[allow(dead_code)]
+    registration: Option<extern "C" fn()>,
 }
 
 struct GetTypeId<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
@@ -239,6 +247,8 @@ impl AValueVTable {
             total_memory_for_profile: |_| panic!("{}", PANIC_MSG),
             visit_extra_allocative: |_, _| panic!("{}", PANIC_MSG),
             starlark_value: StarlarkValueVTable::UNINITIALIZED_SENTINEL,
+            #[cfg(feature = "pagable")]
+            registration: None,
         };
         &SENTINEL
     }
@@ -314,6 +324,8 @@ impl AValueVTable {
                 T::visit_extra_allocative(p, visitor)
             },
             starlark_value: StarlarkValueVTableGet::<'v, T::StarlarkValue>::VTABLE,
+            #[cfg(feature = "pagable")]
+            registration: crate::pagable::VtableRegistration::<'v, T>::ANCHOR,
         }
     }
 

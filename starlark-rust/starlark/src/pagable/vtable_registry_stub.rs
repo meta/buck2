@@ -22,7 +22,6 @@
 
 use derive_more::Display;
 
-use crate::values::layout::avalue::AValue;
 use crate::values::layout::vtable::AValueVTable;
 
 /// Stub `DeserTypeId` when the `pagable` feature is disabled.
@@ -57,7 +56,3 @@ impl<'de> pagable::PagableDeserialize<'de> for DeserTypeId {
 pub(crate) fn lookup_vtable(_deser_type_id: DeserTypeId) -> crate::Result<&'static AValueVTable> {
     unimplemented!("lookup_vtable requires the `pagable` feature")
 }
-
-/// Stub `ensure_vtable_registered` when the `pagable` feature is disabled: nothing is paged.
-#[inline(always)]
-pub(crate) fn ensure_vtable_registered<'v, A: AValue<'v>>() {}

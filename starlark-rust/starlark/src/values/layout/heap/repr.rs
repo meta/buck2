@@ -427,9 +427,6 @@ impl AValueHeader {
     pub(crate) const ALIGN: usize = 8;
 
     pub(crate) fn new<'v, T: AValue<'v>>() -> AValueHeader {
-        // Every header that is written into a heap is made here.
-        crate::pagable::ensure_vtable_registered::<T>();
-
         let header = AValueHeader::new_const::<T>();
 
         let vtable_ptr = header.0 as *const AValueVTable as usize;

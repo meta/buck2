@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+#![feature(offset_of_slice)]
 #![cfg_attr(test, feature(pattern))]
 #![feature(impl_trait_in_assoc_type)]
 #![feature(try_trait_v2)]

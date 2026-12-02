@@ -706,6 +706,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         }
     }
 
@@ -919,6 +920,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",
@@ -952,6 +954,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",
@@ -986,6 +989,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",
@@ -1021,6 +1025,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
         let output = SimpleHeader::new_for_data(HeaderData {
             header: "test",

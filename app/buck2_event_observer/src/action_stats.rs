@@ -37,6 +37,17 @@ pub struct ActionStats {
     pub remote_served_from_cache_actions: u64,
     pub remote_deduplicated_actions: u64,
     pub excess_cache_misses: u64,
+    /// The `local_actions` that a worker ran.
+    pub local_worker_actions: u64,
+    /// The `local_actions` that could only run locally.
+    pub local_only_actions: u64,
+    /// The `fallback_actions` that fell back because of the estimated time in the queue of
+    /// remote execution.
+    pub fallback_re_queue_actions: u64,
+    /// Run actions that ran no command.
+    pub skipped_actions: u64,
+    /// Actions of any kind with a command that failed.
+    pub command_failures: u64,
 }
 
 impl ActionStats {
@@ -78,16 +89,36 @@ impl ActionStats {
     }
 
     pub fn update(&mut self, action: &buck2_data::ActionExecutionEnd) {
-        // TODO(ezgi): consolidate with InvocationRecord creation at https://fburl.com/code/c8iitvvy
+        use buck2_data::command_execution::Status;
+
+        let failed = |command: &buck2_data::CommandExecution| {
+            matches!(command.status, Some(Status::Failure(..)))
+        };
+        if action.commands.iter().any(failed) {
+            self.command_failures += 1;
+        }
         if action.kind != buck2_data::ActionKind::Run as i32 {
             return;
         }
         if was_fallback_action(action) {
             self.fallback_actions += 1;
         }
+        if was_local_action(action) {
+            match scheduling_mode(action) {
+                Some(SchedulingMode::LocalOnly) => self.local_only_actions += 1,
+                Some(SchedulingMode::FallbackReQueueEstimate) => {
+                    self.fallback_re_queue_actions += 1;
+                }
+                _ => {}
+            }
+        }
         match get_last_command_execution_kind(action) {
-            LastCommandExecutionKind::Local | LastCommandExecutionKind::LocalWorker => {
+            LastCommandExecutionKind::Local => {
                 self.local_actions += 1;
+            }
+            LastCommandExecutionKind::LocalWorker => {
+                self.local_actions += 1;
+                self.local_worker_actions += 1;
             }
             LastCommandExecutionKind::Cached => {
                 self.cached_actions += 1;
@@ -105,7 +136,9 @@ impl ActionStats {
             LastCommandExecutionKind::RemoteDepFileCached => {
                 self.remote_dep_file_cached_actions += 1;
             }
-            LastCommandExecutionKind::NoCommand => {}
+            LastCommandExecutionKind::NoCommand => {
+                self.skipped_actions += 1;
+            }
         }
         if let Some(v) = &action.invalidation_info {
             if v.changed_file.is_none() {
@@ -252,5 +285,81 @@ mod tests {
         assert_eq!(action_stats.remote_deduplicated_actions, 1);
         assert_eq!(action_stats.total_executed_actions(), 2);
         assert_eq!(action_stats.total_executed_and_cached_actions(), 3);
+    }
+
+    /// A run action whose last command ran as `command`, on the executor that `mode` chose.
+    fn local_action(
+        command: buck2_data::command_execution_kind::Command,
+        execution_kind: buck2_data::ActionExecutionKind,
+        mode: SchedulingMode,
+    ) -> ActionExecutionEnd {
+        ActionExecutionEnd {
+            kind: ActionKind::Run as i32,
+            execution_kind: execution_kind as i32,
+            scheduling_mode: Some(mode as i32),
+            commands: vec![buck2_data::CommandExecution {
+                details: Some(buck2_data::CommandExecutionDetails {
+                    command_kind: Some(buck2_data::CommandExecutionKind {
+                        command: Some(command),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_local_actions_by_how_they_ran() {
+        use buck2_data::ActionExecutionKind;
+        use buck2_data::command_execution_kind::Command;
+
+        let mut stats = ActionStats::default();
+        stats.update(&local_action(
+            Command::LocalCommand(Default::default()),
+            ActionExecutionKind::Local,
+            SchedulingMode::LocalOnly,
+        ));
+        stats.update(&local_action(
+            Command::WorkerCommand(Default::default()),
+            ActionExecutionKind::LocalWorker,
+            SchedulingMode::FallbackReQueueEstimate,
+        ));
+
+        assert_eq!(stats.local_actions, 2);
+        assert_eq!(stats.local_worker_actions, 1);
+        assert_eq!(stats.local_only_actions, 1);
+        assert_eq!(stats.fallback_actions, 1);
+        assert_eq!(stats.fallback_re_queue_actions, 1);
+        assert_eq!(stats.skipped_actions, 0);
+    }
+
+    #[test]
+    fn test_skipped_actions_and_command_failures() {
+        use buck2_data::command_execution::Failure;
+        use buck2_data::command_execution::Status;
+
+        let mut stats = ActionStats::default();
+        // A run action without a command.
+        stats.update(&ActionExecutionEnd {
+            kind: ActionKind::Run as i32,
+            ..Default::default()
+        });
+        assert_eq!(stats.skipped_actions, 1);
+        assert_eq!(stats.command_failures, 0);
+
+        // A failed command counts for an action of any kind, which the other counts leave out.
+        stats.update(&ActionExecutionEnd {
+            kind: ActionKind::Write as i32,
+            commands: vec![buck2_data::CommandExecution {
+                status: Some(Status::Failure(Failure::default())),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(stats.command_failures, 1);
+        assert_eq!(stats.skipped_actions, 1);
+        assert_eq!(stats.total_executed_and_cached_actions(), 0);
     }
 }

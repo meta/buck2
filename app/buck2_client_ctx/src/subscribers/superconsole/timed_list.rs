@@ -352,6 +352,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         let timed_list_state = SuperConsoleConfig {
@@ -440,6 +441,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         let timed_list_state = SuperConsoleConfig {
@@ -502,6 +504,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         // `max_lines` allows every root, but the terminal only has room for the header and two
@@ -646,6 +649,7 @@ mod tests {
             remote_served_from_cache_actions: 0,
             remote_deduplicated_actions: 0,
             excess_cache_misses: 0,
+            ..Default::default()
         };
 
         let timed_list_state = SuperConsoleConfig {

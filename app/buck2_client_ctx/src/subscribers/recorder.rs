@@ -35,7 +35,6 @@ use buck2_data::FileWatcherProvider;
 use buck2_data::FileWatcherStart;
 use buck2_data::InvocationOutcome;
 use buck2_data::ProcessedErrorReport;
-use buck2_data::SchedulingMode;
 use buck2_data::SoftError;
 use buck2_data::SystemInfo;
 use buck2_data::TargetCfg;
@@ -53,10 +52,8 @@ use buck2_error::classify::source_area;
 use buck2_error::internal_error;
 use buck2_error::source_location::SourceLocation;
 use buck2_event_log::ttl::manifold_event_log_ttl;
-use buck2_event_observer::action_stats;
+use buck2_event_observer::action_stats::ActionStats;
 use buck2_event_observer::cache_hit_rate::total_cache_hit_rate;
-use buck2_event_observer::last_command_execution_kind;
-use buck2_event_observer::last_command_execution_kind::LastCommandExecutionKind;
 use buck2_event_observer::last_command_execution_kind::get_last_command_execution_time;
 use buck2_events::BuckEvent;
 use buck2_events::daemon_id::DaemonId;
@@ -162,7 +159,7 @@ pub struct InvocationRecorder {
     critical_path_duration: Option<Duration>,
     critical_path_page_in: Option<Duration>,
     tags: Vec<String>,
-    run_local_count: u64,
+    action_stats: ActionStats,
     /// Dep-file cache work for this command, summed from its own events.
     dep_file_db_probes: u64,
     dep_file_db_probe_duration_us: u64,
@@ -170,16 +167,6 @@ pub struct InvocationRecorder {
     dep_file_db_fetch_duration_us: u64,
     dep_file_db_hits: u64,
     dep_file_db_writes_queued: u64,
-    run_remote_count: u64,
-    run_action_cache_count: u64,
-    run_remote_dep_file_cache_count: u64,
-    run_remote_served_from_cache_count: u64,
-    run_remote_deduplicated_count: u64,
-    run_skipped_count: u64,
-    run_fallback_count: u64,
-    run_fallback_re_queue_count: u64,
-    run_local_only_count: u64,
-    local_actions_executed_via_worker: u64,
     first_snapshot: Option<buck2_data::Snapshot>,
     last_snapshot: Option<buck2_data::Snapshot>,
     min_attempted_build_count_since_rebase: u64,
@@ -199,7 +186,6 @@ pub struct InvocationRecorder {
     client_cpu: ClientCpuPercents,
     max_malloc_bytes_active: Option<u64>,
     max_malloc_bytes_allocated: Option<u64>,
-    run_command_failure_count: u64,
     event_count: u64,
     time_to_first_action_execution: Option<Duration>,
     materialization_output_size: u64,
@@ -404,23 +390,13 @@ impl InvocationRecorder {
             critical_path_duration: None,
             critical_path_page_in: None,
             tags: vec![],
-            run_local_count: 0,
+            action_stats: ActionStats::default(),
             dep_file_db_probes: 0,
             dep_file_db_probe_duration_us: 0,
             dep_file_db_fetches: 0,
             dep_file_db_fetch_duration_us: 0,
             dep_file_db_hits: 0,
             dep_file_db_writes_queued: 0,
-            run_remote_count: 0,
-            run_action_cache_count: 0,
-            run_remote_dep_file_cache_count: 0,
-            run_remote_served_from_cache_count: 0,
-            run_remote_deduplicated_count: 0,
-            run_skipped_count: 0,
-            run_fallback_count: 0,
-            run_fallback_re_queue_count: 0,
-            run_local_only_count: 0,
-            local_actions_executed_via_worker: 0,
             first_snapshot: None,
             last_snapshot: None,
             min_attempted_build_count_since_rebase: 0,
@@ -440,7 +416,6 @@ impl InvocationRecorder {
             client_cpu: ClientCpuPercents::default(),
             max_malloc_bytes_active: None,
             max_malloc_bytes_allocated: None,
-            run_command_failure_count: 0,
             event_count: 0,
             time_to_first_action_execution: None,
             materialization_output_size: 0,
@@ -1187,23 +1162,24 @@ impl InvocationRecorder {
             critical_path_page_in: self.critical_path_page_in.and_then(|x| x.try_into().ok()),
             metadata: Some(metadata),
             tags: std::mem::take(&mut self.tags),
-            run_local_count: self.run_local_count,
-            run_remote_count: self.run_remote_count,
-            run_action_cache_count: self.run_action_cache_count,
-            run_remote_dep_file_cache_count: self.run_remote_dep_file_cache_count,
-            run_remote_served_from_cache_count: self.run_remote_served_from_cache_count,
-            run_remote_deduplicated_count: self.run_remote_deduplicated_count,
+            run_local_count: self.action_stats.local_actions,
+            run_remote_count: self.action_stats.remote_actions,
+            run_action_cache_count: self.action_stats.cached_actions,
+            run_remote_dep_file_cache_count: self.action_stats.remote_dep_file_cached_actions,
+            run_remote_served_from_cache_count: self.action_stats.remote_served_from_cache_actions,
+            run_remote_deduplicated_count: self.action_stats.remote_deduplicated_actions,
             cache_hit_rate: total_cache_hit_rate(
-                self.run_local_count,
-                self.run_remote_count,
-                self.run_action_cache_count + self.run_remote_served_from_cache_count,
-                self.run_remote_dep_file_cache_count,
+                self.action_stats.local_actions,
+                self.action_stats.remote_actions,
+                self.action_stats.cached_actions
+                    + self.action_stats.remote_served_from_cache_actions,
+                self.action_stats.remote_dep_file_cached_actions,
             ) as f32,
-            run_skipped_count: self.run_skipped_count,
-            run_fallback_count: Some(self.run_fallback_count),
-            run_fallback_re_queue_count: Some(self.run_fallback_re_queue_count),
-            run_local_only_count: Some(self.run_local_only_count),
-            local_actions_executed_via_worker: Some(self.local_actions_executed_via_worker),
+            run_skipped_count: self.action_stats.skipped_actions,
+            run_fallback_count: Some(self.action_stats.fallback_actions),
+            run_fallback_re_queue_count: Some(self.action_stats.fallback_re_queue_actions),
+            run_local_only_count: Some(self.action_stats.local_only_actions),
+            local_actions_executed_via_worker: Some(self.action_stats.local_worker_actions),
             first_snapshot: self.first_snapshot.take(),
             last_snapshot: self.last_snapshot.take(),
             min_attempted_build_count_since_rebase: self.min_attempted_build_count_since_rebase,
@@ -1224,7 +1200,7 @@ impl InvocationRecorder {
             avg_client_cpu_percents: self.client_cpu.avg(),
             max_malloc_bytes_active: self.max_malloc_bytes_active.take(),
             max_malloc_bytes_allocated: self.max_malloc_bytes_allocated.take(),
-            run_command_failure_count: Some(self.run_command_failure_count),
+            run_command_failure_count: Some(self.action_stats.command_failures),
             event_count: Some(self.event_count),
             time_to_first_action_execution_ms: self
                 .time_to_first_action_execution
@@ -1753,66 +1729,10 @@ impl InvocationRecorder {
         // Decrement current in-progress actions counter
         self.current_in_progress_actions = self.current_in_progress_actions.saturating_sub(1);
 
-        if action.kind == buck2_data::ActionKind::Run as i32 {
-            if action_stats::was_fallback_action(action) {
-                self.run_fallback_count += 1;
-            }
-
-            if let Some(scheduling_mode) = action_stats::scheduling_mode(action)
-                && action_stats::was_local_action(action)
-            {
-                match scheduling_mode {
-                    SchedulingMode::LocalOnly => {
-                        self.run_local_only_count += 1;
-                    }
-                    SchedulingMode::FallbackReQueueEstimate => {
-                        self.run_fallback_re_queue_count += 1;
-                    }
-                    _ => {}
-                }
-            }
-
-            match last_command_execution_kind::get_last_command_execution_kind(action) {
-                LastCommandExecutionKind::Local => {
-                    self.run_local_count += 1;
-                }
-                LastCommandExecutionKind::LocalWorker => {
-                    self.run_local_count += 1;
-                    self.local_actions_executed_via_worker += 1;
-                }
-                LastCommandExecutionKind::Cached => {
-                    self.run_action_cache_count += 1;
-                }
-                LastCommandExecutionKind::RemoteDepFileCached => {
-                    self.run_remote_dep_file_cache_count += 1;
-                }
-                LastCommandExecutionKind::Remote => {
-                    self.run_remote_count += 1;
-                }
-                LastCommandExecutionKind::RemoteServedFromCache => {
-                    self.run_remote_served_from_cache_count += 1;
-                }
-                LastCommandExecutionKind::RemoteDeduplicated => {
-                    self.run_remote_count += 1;
-                    self.run_remote_deduplicated_count += 1;
-                }
-                LastCommandExecutionKind::NoCommand => {
-                    self.run_skipped_count += 1;
-                }
-            }
-        }
+        self.action_stats.update(action);
 
         if action.eligible_for_full_hybrid.unwrap_or_default() {
             self.eligible_for_full_hybrid = true;
-        }
-
-        if action.commands.iter().any(|c| {
-            matches!(
-                c.status,
-                Some(buck2_data::command_execution::Status::Failure(..))
-            )
-        }) {
-            self.run_command_failure_count += 1;
         }
 
         self.time_to_last_action_execution_end =

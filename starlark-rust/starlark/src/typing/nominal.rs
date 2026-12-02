@@ -175,19 +175,14 @@ impl TyNominal {
     /// Whether a value of this type may be of `other`, as far as this type knows. Not asked
     /// of a type and itself.
     pub(crate) fn intersects_one_side(&self, other: &TyBasic) -> bool {
-        let base_says = match other {
+        match other {
             TyBasic::Callable(_) => self.base.is_callable(),
             // The values of a user-defined type are values of its Starlark type.
             TyBasic::Nominal(other) => {
                 self.user.is_some() && other.as_starlark_value() == Some(self.base)
             }
             _ => false,
-        };
-        base_says
-            || self
-                .user
-                .as_ref()
-                .is_some_and(|user| user.supertypes().contains(other))
+        }
     }
 
     /// Convert to runtime type matcher.

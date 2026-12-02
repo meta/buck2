@@ -15,16 +15,12 @@
  * limitations under the License.
  */
 
-//! A predicate type and its members: a type with one representation, a type with two, an
-//! upstream member, and a `TyUser` that names the predicate type as a supertype. A second
-//! predicate type, with other members and some of the same, and a third with the name of the
-//! first. And a recursive type over the predicate type.
-
-use std::sync::OnceLock;
+//! A predicate type and its members: a type with one representation, a type with two, and an
+//! upstream member. A second predicate type, with other members and some of the same, and a
+//! third with the name of the first. And a recursive type over the predicate type.
 
 use allocative::Allocative;
 use derive_more::Display;
-use dupe::Dupe;
 use either::Either;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkPagable;
@@ -43,8 +39,6 @@ use crate::starlark_recursive_type;
 use crate::starlark_simple_value;
 use crate::typing::Ty;
 use crate::typing::TyStarlarkValue;
-use crate::typing::TyUser;
-use crate::typing::TyUserParams;
 use crate::values::Heap;
 use crate::values::StarlarkType;
 use crate::values::StarlarkTypeExpr;
@@ -60,7 +54,6 @@ use crate::values::starlark_value_as_type::StarlarkValueAsType;
 use crate::values::string::StarlarkStr;
 use crate::values::tuple::StarlarkTuple;
 use crate::values::types::list::value::ListData;
-use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// What a shape is used through.
@@ -294,43 +287,7 @@ impl<'v> StarlarkValue<'v> for Oval {
     }
 }
 
-/// Not a member, with a static type that says it is one: a `TyUser` that names the predicate
-/// type as a supertype, as the type of a provider made at run time names `Provider`.
-#[derive(
-    Debug,
-    Display,
-    ProvidesStaticType,
-    NoSerialize,
-    Allocative,
-    StarlarkPagable
-)]
-#[display("outline")]
-struct Outline;
-starlark_simple_value!(Outline);
-
-#[starlark_value(type = "outline")]
-impl<'v> StarlarkValue<'v> for Outline {
-    fn starlark_type_repr() -> Ty {
-        static TY: OnceLock<Ty> = OnceLock::new();
-        TY.get_or_init(|| {
-            Ty::user(
-                TyUser::new(
-                    "Outline".to_owned(),
-                    TyStarlarkValue::new::<Outline>(),
-                    TypeInstanceId::for_test(&"outline"),
-                    TyUserParams {
-                        supertypes: StarlarkShape::starlark_type_repr().iter_union().to_vec(),
-                        ..TyUserParams::default()
-                    },
-                )
-                .unwrap(),
-            )
-        })
-        .dupe()
-    }
-}
-
-/// Not a member at all.
+/// Not a member.
 #[derive(
     Debug,
     Display,
@@ -393,10 +350,6 @@ fn shape_globals(globals: &mut GlobalsBuilder) {
         Ok(ManySided(sides as usize))
     }
 
-    fn outline() -> starlark::Result<Outline> {
-        Ok(Outline)
-    }
-
     fn blot() -> starlark::Result<Blot> {
         Ok(Blot)
     }
@@ -417,7 +370,6 @@ fn test_handle() {
         );
         assert_eq!(Some(5), sides_of(heap.alloc_str("abcde").to_value()));
         assert_eq!(None, sides_of(heap.alloc_simple(Blot).to_value()));
-        assert_eq!(None, sides_of(heap.alloc_simple(Outline).to_value()));
         assert_eq!(None, sides_of(heap.alloc(1i32).to_value()));
         assert_eq!(None, sides_of(Value::new_none()));
 
@@ -494,7 +446,6 @@ fn test_matcher() {
             (heap.alloc_simple(ManySided(5)).to_value(), true),
             (heap.alloc_str("abc").to_value(), true),
             (heap.alloc_simple(Blot).to_value(), false),
-            (heap.alloc_simple(Outline).to_value(), false),
             (heap.alloc(1i32).to_value(), false),
         ] {
             assert_eq!(expected, matcher.matches(value), "{value}");
@@ -600,9 +551,9 @@ f(d)
     );
 }
 
-/// The typechecker takes a nominal type that says it is a member, an upstream member, a
-/// `TyUser` that names the type as a supertype, and anything it does not know the type of; it
-/// does not take a nominal type that is none of these.
+/// The typechecker takes a nominal type that says it is a member, an upstream member, and
+/// anything it does not know the type of; it does not take a nominal type that is none of
+/// these.
 #[test]
 fn test_typechecker() {
     let mut a = Assert::new();
@@ -617,13 +568,11 @@ def test(x, s: str, shape: Shape):
     sides(triangle())
     sides(polygon(5))
     sides(s)
-    sides(outline())
     sides(x)
     sides(shape)
     takes(square())
     takes(polygon(5))
     takes(s)
-    takes(outline())
     takes(shape)
 "#,
     );
@@ -770,9 +719,6 @@ fn test_recursive_type_typechecker() {
     a.globals_add(shape_globals);
     a.pass(
         r#"
-def takes(x: Shapes):
-    pass
-
 def test(x, xs: list, shape: Shape, shapes: Shapes):
     count_shapes(square())
     count_shapes("ab")
@@ -785,7 +731,6 @@ def test(x, xs: list, shape: Shape, shapes: Shapes):
     count_shapes([shape])
     count_shapes(shapes)
     count_shapes([shapes])
-    takes([outline()])
     sides(shapes)
 "#,
     );

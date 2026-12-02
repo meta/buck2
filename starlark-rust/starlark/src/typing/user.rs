@@ -70,8 +70,6 @@ impl TyUserIndex {
 #[derive(Default)]
 // This should be `#[non_exhaustive]`, but Rust does not allow initializing it with `..default()`.
 pub struct TyUserParams {
-    /// Super types for this type (`base` is included in this list implicitly).
-    pub supertypes: Vec<TyBasic>,
     /// The fields of a value of this type, by name, besides the members of `base`.
     pub fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
@@ -91,8 +89,6 @@ pub struct TyUserParams {
 pub struct TyUser {
     name: String,
     base: TyStarlarkValue,
-    /// Super types for this type (`base` is included in this list implicitly).
-    supertypes: Vec<TyBasic>,
     id: TypeInstanceId,
     fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
@@ -112,7 +108,6 @@ impl TyUser {
         params: TyUserParams,
     ) -> crate::Result<TyUser> {
         let TyUserParams {
-            supertypes,
             fields,
             callable,
             index,
@@ -137,7 +132,6 @@ impl TyUser {
         Ok(TyUser {
             name,
             base,
-            supertypes,
             id,
             fields,
             callable,
@@ -184,10 +178,6 @@ impl Hash for TyUser {
 impl TyUser {
     pub(crate) fn name(&self) -> &str {
         &self.name
-    }
-
-    pub(crate) fn supertypes(&self) -> &[TyBasic] {
-        &self.supertypes
     }
 
     pub(crate) fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
@@ -252,7 +242,6 @@ mod tests {
     use starlark_derive::NoSerialize;
     use starlark_derive::ProvidesStaticType;
     use starlark_derive::StarlarkPagable;
-    use starlark_derive::StarlarkPagablePanic;
     use starlark_derive::starlark_module;
     use starlark_derive::starlark_value;
 
@@ -274,21 +263,6 @@ mod tests {
     use crate::values::ValueOf;
     use crate::values::namespace::Namespace;
     use crate::values::typing::TypeInstanceId;
-
-    #[derive(
-        Debug,
-        derive_more::Display,
-        ProvidesStaticType,
-        Allocative,
-        NoSerialize,
-        StarlarkPagablePanic
-    )]
-    #[display("plant")]
-    #[allow(clippy::empty_enums)]
-    enum AbstractPlant {}
-
-    #[starlark_value(type = "plant")]
-    impl<'v> StarlarkValue<'v> for AbstractPlant {}
 
     #[derive(
         Debug,
@@ -380,10 +354,7 @@ mod tests {
                 name.to_owned(),
                 TyStarlarkValue::new::<Fruit>(),
                 TypeInstanceId::for_test(&("fruit", name)),
-                TyUserParams {
-                    supertypes: AbstractPlant::starlark_type_repr().iter_union().to_vec(),
-                    ..TyUserParams::default()
-                },
+                TyUserParams::default(),
             )?);
             let ty_fruit_callable = Ty::user(TyUser::new(
                 format!("fruit[{name}]"),
@@ -412,8 +383,6 @@ mod tests {
         fn mk_coin<'v>() -> anyhow::Result<ValueOf<'v, Coin>> {
             panic!("not needed in test")
         }
-
-        globals.type_symbol_as::<AbstractPlant>("Plant");
     }
 
     /// Where a user-defined type is printed among the alternatives of a union.
@@ -446,23 +415,6 @@ mod tests {
             union.to_string(),
             "fruit | int | dict[int, str] | def() -> None | struct(..) | apple | pear \
              | namespace(..) | set[int]"
-        );
-    }
-
-    #[test]
-    fn test_intersect_with_abstract_type() {
-        let mut a = Assert::new();
-        a.globals_add(globals);
-        a.pass(
-            r#"
-Apple = fruit("apple")
-
-def make_apple() -> Apple:
-    return Apple()
-
-def make_plant() -> Plant:
-    return make_apple()
-"#,
         );
     }
 

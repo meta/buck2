@@ -3552,6 +3552,7 @@ dependencies = [
  "derivative",
  "dice_futures",
  "dupe",
+ "embed",
  "libc",
  "mini_vec",
  "pagable",

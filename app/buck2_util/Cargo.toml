@@ -16,6 +16,7 @@ buck2_wrapper_common.workspace = true
 derivative.workspace = true
 dice_futures.workspace = true
 dupe.workspace = true
+embed.workspace = true
 mini_vec.workspace = true
 pagable.workspace = true
 regex.workspace = true

@@ -235,7 +235,7 @@ impl DocType {
 
     /// The documentation of the type `T`: its methods and attributes.
     pub fn from_starlark_type<T: StarlarkType<'static>>() -> DocType {
-        let ty = T::get_type_starlark_repr();
+        let ty = T::starlark_type_repr();
         match T::MEMBERS {
             Some(members) => members.table().documentation(T::DOCS, ty),
             None => DocType::of_members(T::DOCS, [], ty),

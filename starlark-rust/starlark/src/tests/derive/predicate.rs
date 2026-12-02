@@ -310,7 +310,7 @@ starlark_simple_value!(Outline);
 
 #[starlark_value(type = "outline")]
 impl<'v> StarlarkValue<'v> for Outline {
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         static TY: OnceLock<Ty> = OnceLock::new();
         TY.get_or_init(|| {
             Ty::custom(

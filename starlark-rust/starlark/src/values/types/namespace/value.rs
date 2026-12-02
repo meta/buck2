@@ -148,7 +148,7 @@ impl<'v> StarlarkValue<'v> for Namespace<'v> {
         })
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::custom(TyNamespace {
             fields: Default::default(),
             extra: true,

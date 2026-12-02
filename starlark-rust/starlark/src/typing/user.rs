@@ -350,6 +350,7 @@ mod tests {
     use crate::typing::callable::TyCallable;
     use crate::typing::user::TyUserParams;
     use crate::values::Heap;
+    use crate::values::StarlarkTypeExpr;
     use crate::values::StarlarkValue;
     use crate::values::Value;
     use crate::values::ValueOf;
@@ -436,7 +437,7 @@ mod tests {
 
     #[starlark_value(type = "coin")]
     impl<'v> StarlarkValue<'v> for Coin {
-        fn get_type_starlark_repr() -> Ty {
+        fn starlark_type_repr() -> Ty {
             Ty::custom(
                 TyUser::new(
                     "Coin".to_owned(),
@@ -461,9 +462,7 @@ mod tests {
                 TyStarlarkValue::new::<Fruit>(),
                 TypeInstanceId::for_test(&("fruit", name)),
                 TyUserParams {
-                    supertypes: AbstractPlant::get_type_starlark_repr()
-                        .iter_union()
-                        .to_vec(),
+                    supertypes: AbstractPlant::starlark_type_repr().iter_union().to_vec(),
                     ..TyUserParams::default()
                 },
             )?);

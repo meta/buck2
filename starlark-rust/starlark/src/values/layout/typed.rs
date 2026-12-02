@@ -298,7 +298,7 @@ impl<'v, T: StarlarkValue<'v>> FrozenValueTyped<'v, T> {
         value.downcast_ref_err::<T>()?;
         if !value.is_frozen() {
             return Err(crate::Error::new_value(NotFrozenError {
-                expected: T::get_type_starlark_repr(),
+                expected: T::Type::starlark_type_repr(),
                 value: value.to_string_for_type_error(),
             }));
         }

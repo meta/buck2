@@ -302,14 +302,6 @@ pub trait StarlarkType<'v>:
         panic!("This function is implemented by #[starlark_value] proc macro")
     }
 
-    /// The type as a user would write it in a type annotation. This often will be the same as
-    /// [`Self::TYPE`], but in some instances it might be slightly different than what is
-    /// returned by `TYPE`.
-    ///
-    /// [`#[starlark_value]`](crate::values::starlark_value) generates this, as the nominal type
-    /// of the representation, unless the block overrides it.
-    fn get_type_starlark_repr() -> Ty;
-
     /// The type's methods and attributes, accessible via `this_type.x`, as a `static` table.
     /// These members have `dir`/`getattr`/`hasattr` properly implemented, so it is the
     /// preferred way to go if possible.
@@ -375,11 +367,11 @@ pub trait StarlarkType<'v>:
     /// The type of this value: what [`Ty::of_value`] says of it.
     ///
     /// By default it is the type of every value of this Rust type,
-    /// [`get_type_starlark_repr`](Self::get_type_starlark_repr). A type overrides this where a
-    /// value's type says more than that: a function has its signature, a record is of its
-    /// record type, a struct has its fields.
+    /// [`starlark_type_repr`](StarlarkTypeExpr::starlark_type_repr). A type overrides this
+    /// where a value's type says more than that: a function has its signature, a record is of
+    /// its record type, a struct has its fields.
     fn typechecker_ty(_this: Self::Get) -> Ty {
-        Self::get_type_starlark_repr()
+        Self::starlark_type_repr()
     }
 
     /// Evaluate this value as a type expression. Basically, `eval_type(this)`.
@@ -1185,11 +1177,6 @@ pub trait StarlarkValue<'v>:
     /// [`StarlarkType::get_type_value_static`] of [`Type`](Self::Type).
     fn get_type_value_static() -> StringValue<'static> {
         <Self::Type as StarlarkType<'v>>::get_type_value_static()
-    }
-
-    /// [`StarlarkType::get_type_starlark_repr`] of [`Type`](Self::Type).
-    fn get_type_starlark_repr() -> Ty {
-        <Self::Type as StarlarkType<'v>>::get_type_starlark_repr()
     }
 
     /// [`StarlarkType::attr_ty`] of [`Type`](Self::Type).

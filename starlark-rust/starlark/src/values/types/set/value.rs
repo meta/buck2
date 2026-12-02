@@ -35,7 +35,6 @@ use starlark_syntax::value_error;
 use super::refs::SetMut;
 use super::refs::SetRef;
 use crate as starlark;
-use crate::typing::Ty;
 use crate::util::refcell::unleak_borrow;
 use crate::values::AllocValue;
 use crate::values::EmptyList;
@@ -528,10 +527,6 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
 
         let content = content.difference_with(&rhs.aref.content);
         SetData { content }
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_set()
     }
 
     #[starlark(method)]

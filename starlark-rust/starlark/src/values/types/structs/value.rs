@@ -213,7 +213,7 @@ impl<'v> StarlarkValue<'v> for Struct<'v> {
         DocItem::Member(DocMember::Property(DocProperty { docs: None, typ }))
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::any_struct()
     }
 

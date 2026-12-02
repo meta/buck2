@@ -60,6 +60,7 @@ use crate::values::Freeze;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 use crate::values::StarlarkType;
+use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::Trace;
 use crate::values::Value;
@@ -419,7 +420,7 @@ impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
     fn typechecker_ty(this: Self) -> Ty {
         match this.ty_record_data() {
             Some(t) => t.ty_record_type.dupe(),
-            None => Self::get_type_starlark_repr(),
+            None => Self::starlark_type_repr(),
         }
     }
 
@@ -437,7 +438,7 @@ impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
             // A record type that was never given a name makes no instance.
             return DocItem::Member(DocMember::Property(DocProperty {
                 docs: None,
-                typ: Self::get_type_starlark_repr(),
+                typ: Self::starlark_type_repr(),
             }));
         };
         let fields = this.fields();

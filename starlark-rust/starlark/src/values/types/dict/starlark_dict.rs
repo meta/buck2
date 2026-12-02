@@ -598,7 +598,7 @@ mod tests {
     fn test_the_dict_type_and_a_dict_of_anything_are_one() {
         assert_eq!(
             <StarlarkDict as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkDict as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::dict(crate::typing::Ty::any(), crate::typing::Ty::any()),
         );
         Heap::temp(|heap| {
             let dict = heap.alloc(AllocDict([("a", 1)])).to_value();

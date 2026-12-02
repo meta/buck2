@@ -432,7 +432,7 @@ mod tests {
     fn test_the_set_type_and_a_set_of_anything_are_one() {
         assert_eq!(
             <StarlarkSet as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkSet as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::set(crate::typing::Ty::any()),
         );
     }
 

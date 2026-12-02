@@ -686,7 +686,7 @@ mod tests {
     }
 
     /// A type whose `TyStarlarkValue` is made in a constant and nowhere else. Its block
-    /// writes `get_type_starlark_repr`, so `#[starlark_value]` does not write the one call of
+    /// writes `starlark_type_repr`, so `#[starlark_value]` does not write the one call of
     /// `TyStarlarkValue::new` that runs for an ordinary type.
     mod made_in_a_constant {
         use allocative::Allocative;
@@ -713,7 +713,7 @@ mod tests {
 
         #[starlark_value(type = "MadeInAConstant")]
         impl<'v> StarlarkValue<'v> for MadeInAConstant {
-            fn get_type_starlark_repr() -> Ty {
+            fn starlark_type_repr() -> Ty {
                 Ty::any()
             }
         }

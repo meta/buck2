@@ -196,7 +196,7 @@ impl<'v, Node: QueryTarget> Freeze<'v> for StarlarkTargetSet<Node> {
 /// ```
 #[starlark_value(type = "target_set", alloc = simple)]
 impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node> {
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Node::target_set_ty()
     }
 
@@ -218,7 +218,7 @@ impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node> {
     }
 
     // The operators take a set of the same node kind and give one. The typechecker reads that
-    // off `Self`, whose type is the kind's `TyUser` (`get_type_starlark_repr` above).
+    // off `Self`, whose type is the kind's `TyUser` (`starlark_type_repr` above).
     fn add(this: &Self, other: &Self) -> Self {
         Self(this.0.union(&other.0))
     }

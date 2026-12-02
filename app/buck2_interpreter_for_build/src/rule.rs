@@ -931,7 +931,7 @@ impl<'v> StarlarkType<'v> for StarlarkRuleCallableView<'v> {
         }
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::function(ParamSpec::kwargs(Ty::any()), Ty::none())
     }
 }

@@ -6694,7 +6694,7 @@ struct Untyped;
 
 #[starlark_value(type = "Untyped")]
 impl<'v> StarlarkValue<'v> for Untyped {
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::any()
     }
 

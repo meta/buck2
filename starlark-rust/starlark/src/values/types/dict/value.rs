@@ -46,7 +46,6 @@ use crate::collections::SmallMap;
 use crate::eval::Arguments;
 use crate::hint::unlikely;
 use crate::static_starlark_value;
-use crate::typing::Ty;
 use crate::util::refcell::unleak_borrow;
 use crate::values::Absent;
 use crate::values::AllocFrozenRepresentation;
@@ -841,10 +840,6 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
             items.insert_hashed(k, v);
         }
         Dict::new(items)
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_dict()
     }
 
     /// [dict.clear](

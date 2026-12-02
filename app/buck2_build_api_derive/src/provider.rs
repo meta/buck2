@@ -432,7 +432,7 @@ impl ProviderCodegen {
                         hasher,
                     )
                 }
-                fn get_type_starlark_repr() -> starlark::typing::Ty {
+                fn starlark_type_repr() -> starlark::typing::Ty {
                     BUILTIN_PROVIDER_TY.instance()
                 }
             }

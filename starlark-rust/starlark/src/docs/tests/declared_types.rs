@@ -159,7 +159,7 @@ impl Weighs for Parcel {
 
 #[starlark_value(type = "parcel")]
 impl<'v> StarlarkValue<'v> for Parcel {
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         static TY: OnceLock<Ty> = OnceLock::new();
         TY.get_or_init(|| {
             Ty::custom(

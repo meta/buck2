@@ -41,7 +41,6 @@ use crate::hint::likely;
 use crate::hint::unlikely;
 use crate::private::Private;
 use crate::static_starlark_value;
-use crate::typing::Ty;
 use crate::values::Absent;
 use crate::values::EmptyList;
 use crate::values::Heap;
@@ -590,10 +589,6 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
         let index = i32::unpack_value_err(index)?;
         let i = convert_index(index, this.len() as i32)? as usize;
         with_list!(this.repr(), |l| l.set_at(i, alloc_value))
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_list()
     }
 
     /// [list.append](

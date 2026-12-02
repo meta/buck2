@@ -501,7 +501,7 @@ mod tests {
     fn test_the_list_type_and_a_list_of_anything_are_one() {
         assert_eq!(
             <StarlarkList as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkList as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::any_list(),
         );
         Heap::temp(|heap| {
             let list = heap.alloc(AllocList(["a"])).to_value();

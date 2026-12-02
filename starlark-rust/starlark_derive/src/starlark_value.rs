@@ -195,13 +195,28 @@ struct ImplStarlarkValue {
     attrs: StarlarkValueAttrs,
 }
 
-/// The `type Get` or the `fn get` of a block: the items of the type as a type expression.
+/// The `type Get` or the `fn get` of a block: what a value of the type is read through.
 fn is_get_item(item: &syn::ImplItem) -> bool {
     match item {
         syn::ImplItem::Type(t) => t.ident == "Get",
         syn::ImplItem::Fn(f) => f.sig.ident == "get" && !is_declared_in_block(f),
         _ => false,
     }
+}
+
+/// The `fn starlark_type_repr` of a block: the type as a `Ty`, where it is not the nominal
+/// type.
+fn is_type_repr_item(item: &syn::ImplItem) -> bool {
+    match item {
+        syn::ImplItem::Fn(f) => f.sig.ident == "starlark_type_repr" && !is_declared_in_block(f),
+        _ => false,
+    }
+}
+
+/// An item of a block that is the type's as a type expression: the block writes it, and it
+/// goes to the `StarlarkTypeExpr` impl.
+fn is_type_expr_item(item: &syn::ImplItem) -> bool {
+    is_get_item(item) || is_type_repr_item(item)
 }
 
 /// An item of an `impl StarlarkValue` block that stays on the representation. Everything else
@@ -296,21 +311,6 @@ impl ImplStarlarkValue {
         })
     }
 
-    /// `get_type_starlark_repr` when the block does not override it: the nominal type, named
-    /// through the representation (for a view, through its canonical representation, which
-    /// `#[derive(StarlarkRepresentations)]` picks).
-    fn get_type_starlark_repr(&self) -> syn::Result<Option<syn::ImplItem>> {
-        if self.has_fn("get_type_starlark_repr") {
-            return Ok(None);
-        }
-        let nominal = self.nominal_ty();
-        Ok(Some(syn::parse_quote! {
-            fn get_type_starlark_repr() -> starlark::typing::Ty {
-                #nominal
-            }
-        }))
-    }
-
     /// The nominal type as a `Ty`, named through the representation (for a view, through its
     /// canonical representation, which `#[derive(StarlarkRepresentations)]` picks).
     fn nominal_ty(&self) -> syn::Expr {
@@ -367,29 +367,41 @@ impl ImplStarlarkValue {
     }
 
     /// The type as a type expression: the `StarlarkTypeExpr` and `StarlarkTypeExprStable`
-    /// impls that `StarlarkType` has as its supertraits. `Get` and `get` are `get_items`, the
-    /// block's own or the default; the `Ty` is the type's.
-    fn type_expr_impl(
-        &self,
-        get_items: Vec<syn::ImplItem>,
-    ) -> syn::Result<proc_macro2::TokenStream> {
+    /// impls that `StarlarkType` has as its supertraits. `items` are what the block writes of
+    /// it. What it does not write is the default: the handle of the representation for `Get`
+    /// and `get`, and the nominal type for the `Ty`.
+    fn type_expr_impl(&self, items: Vec<syn::ImplItem>) -> syn::Result<proc_macro2::TokenStream> {
         if self.attrs.type_expr_by_hand {
-            return match get_items.first() {
+            return match items.first() {
                 None => Ok(quote! {}),
                 Some(item) => Err(syn::Error::new_spanned(
                     item,
-                    "with `type_expr = by_hand` the type's `Get` and `get` are in the \
-                     `StarlarkTypeExpr` impl it writes",
+                    "with `type_expr = by_hand` the type's `Get`, `get` and \
+                     `starlark_type_repr` are in the `StarlarkTypeExpr` impl it writes",
                 )),
             };
         }
         let lt = &self.lifetime_param;
         let (impl_generics, _, where_clause) = self.input.generics.split_for_impl();
         let self_ty = &self.input.self_ty;
+        let (type_repr, get_items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
+            items.into_iter().partition(is_type_repr_item);
         let get_items = if get_items.is_empty() {
             self.default_get_items()
         } else {
             get_items
+        };
+        let type_repr = match type_repr.into_iter().next() {
+            Some(type_repr) => type_repr,
+            None => {
+                let nominal = self.nominal_ty();
+                syn::parse_quote! {
+                    #[inline]
+                    fn starlark_type_repr() -> starlark::typing::Ty {
+                        #nominal
+                    }
+                }
+            }
         };
         Ok(quote! {
             impl #impl_generics starlark::values::StarlarkTypeExpr<#lt> for #self_ty
@@ -397,10 +409,7 @@ impl ImplStarlarkValue {
             {
                 #( #get_items )*
 
-                #[inline]
-                fn starlark_type_repr() -> starlark::typing::Ty {
-                    <Self as starlark::values::StarlarkType<#lt>>::get_type_starlark_repr()
-                }
+                #type_repr
             }
 
             impl #impl_generics starlark::values::StarlarkTypeExprStable<#lt> for #self_ty
@@ -945,9 +954,9 @@ impl ImplStarlarkValue {
     /// what the typed methods say about the type.
     fn type_impl(&self, items: Vec<syn::ImplItem>) -> syn::Result<proc_macro2::TokenStream> {
         let lt = &self.lifetime_param;
-        let (get_items, mut items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
-            items.into_iter().partition(is_get_item);
-        let type_expr_impl = self.type_expr_impl(get_items)?;
+        let (type_expr_items, mut items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
+            items.into_iter().partition(is_type_expr_item);
+        let type_expr_impl = self.type_expr_impl(type_expr_items)?;
         let constructor = take_constructor(&mut items)?;
         let symbol = self.type_symbol(constructor.as_ref())?;
         let members = take_members(&mut items);
@@ -1023,7 +1032,6 @@ impl ImplStarlarkValue {
                 .into_iter()
                 .chain(self.const_docs()?)
                 .chain(members_const)
-                .chain(self.get_type_starlark_repr()?)
                 .chain(self.attr_ty()?)
                 .chain(self.bit_or()?)
                 .chain(self.bin_op_signatures(&typed))
@@ -1145,7 +1153,6 @@ impl ImplStarlarkValue {
 const WITHOUT_RECEIVER: &[&str] = &[
     "get",
     "get_type_value_static",
-    "get_type_starlark_repr",
     "attr_ty",
     "bin_op_signatures",
     "rbin_op_signatures",

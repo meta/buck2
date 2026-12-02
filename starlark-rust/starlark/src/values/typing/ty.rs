@@ -62,7 +62,7 @@ impl<'v> StarlarkValue<'v> for AbstractType {
         Ok(a.get_type_value().at())
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::basic(TyBasic::Type)
     }
 

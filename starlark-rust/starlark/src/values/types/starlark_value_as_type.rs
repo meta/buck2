@@ -50,6 +50,7 @@ use crate::values::predicate::StarlarkPredicate;
 use crate::values::predicate::predicate_ty;
 use crate::values::recursive_type::StarlarkRecursiveType;
 use crate::values::recursive_type::recursive_ty;
+use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::typing::TypeType;
 use crate::values::typing::ty::AbstractType;
 
@@ -109,8 +110,8 @@ unsafe impl StaticValueRegistered for StarlarkValueAsTypeStarlarkValue {}
 
 #[starlark_value(type = "type")]
 impl<'v> StarlarkValue<'v> for StarlarkValueAsTypeStarlarkValue {
-    fn get_type_starlark_repr() -> Ty {
-        <AbstractType as StarlarkType>::get_type_starlark_repr()
+    fn starlark_type_repr() -> Ty {
+        AbstractType::starlark_type_repr()
     }
 
     fn eval_type(this: &Self) -> Option<Ty> {
@@ -217,7 +218,7 @@ impl<T> StarlarkValueAsType<T> {
         StarlarkValueAsType(
             &const {
                 AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
-                    T::get_type_starlark_repr,
+                    <T::Type as StarlarkTypeExpr>::starlark_type_repr,
                     || DocItem::Type(DocType::from_starlark_value::<T>()),
                 ))
             },
@@ -237,7 +238,7 @@ impl<T> StarlarkValueAsType<T> {
         StarlarkValueAsType(
             &const {
                 AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
-                    T::get_type_starlark_repr,
+                    T::starlark_type_repr,
                     || DocItem::Type(DocType::from_starlark_type::<T>()),
                 ))
             },

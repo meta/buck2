@@ -216,7 +216,7 @@ impl<'v> UnpackValue<'v> for TypeCompiled<'v> {
 impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
     type Get = Self;
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::starlark_value::<TypeCompiledImplAsStarlarkValue<DummyTypeMatcher>>()
     }
 

@@ -33,7 +33,6 @@ use crate::any::ProvidesStaticType;
 use crate::collections::StarlarkHasher;
 use crate::private::Private;
 use crate::static_starlark_value;
-use crate::typing::Ty;
 use crate::values::EmptyList;
 use crate::values::Heap;
 use crate::values::StarlarkType;
@@ -280,10 +279,6 @@ impl<'v> StarlarkType<'v> for StarlarkTuple<'v> {
 
     fn collect_repr_cycle(_this: Self, collector: &mut String) {
         collector.push_str("(...)");
-    }
-
-    fn get_type_starlark_repr() -> Ty {
-        Ty::any_tuple()
     }
 }
 

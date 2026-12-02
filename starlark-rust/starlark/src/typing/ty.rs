@@ -210,17 +210,9 @@ impl Ty {
         Ty::basic(TyBasic::dict(key, value))
     }
 
-    pub(crate) fn any_dict() -> Self {
-        Self::dict(Ty::any(), Ty::any())
-    }
-
     /// Create a set type.
     pub fn set(item: Ty) -> Self {
         Ty::basic(TyBasic::set(item))
-    }
-
-    pub(crate) fn any_set() -> Self {
-        Self::set(Ty::any())
     }
 
     /// Create a tuple of two elements

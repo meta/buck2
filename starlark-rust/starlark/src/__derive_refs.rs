@@ -61,9 +61,9 @@ pub use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
 /// documentation.
 pub fn as_type<T: crate::values::starlark_value_as_type::NamesStarlarkType>()
 -> (crate::typing::Ty, crate::docs::DocType) {
-    use crate::values::StarlarkType;
+    use crate::values::StarlarkTypeExpr;
     (
-        T::Type::get_type_starlark_repr(),
+        T::Type::starlark_type_repr(),
         crate::docs::DocType::from_starlark_type::<T::Type>(),
     )
 }

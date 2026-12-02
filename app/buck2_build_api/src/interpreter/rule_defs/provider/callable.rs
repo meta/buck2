@@ -54,6 +54,7 @@ use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkRepresentations;
 use starlark::values::StarlarkType;
+use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::Tracer;
@@ -531,7 +532,7 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
     fn typechecker_ty(this: Self) -> Ty {
         match this.callable() {
             Some(named) => named.ty_callable.dupe(),
-            None => Self::get_type_starlark_repr(),
+            None => Self::starlark_type_repr(),
         }
     }
 

@@ -384,7 +384,7 @@ mod tests {
     fn test_the_tuple_type_and_a_tuple_of_anything_are_one() {
         assert_eq!(
             <StarlarkTuple as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkTuple as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::any_tuple(),
         );
         Heap::temp(|heap| {
             let tuple = heap.alloc(AllocTuple(["a"])).to_value();

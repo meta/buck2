@@ -162,31 +162,30 @@ impl<'v> StarlarkValue<'v> for TypingCallableAt2 {
 }
 
 /// `typing.Callable[P, R]`, a type expression: a value of it is a
-/// `ValueOf<'v, StarlarkCallable<'v, P, R>>`, which [invokes](ValueOf::invoke) it.
+/// `ValueOf<'v, StarlarkCallable<P, R>>`, which [invokes](ValueOf::invoke) it.
 ///
 /// The check is that the value can be called. `P` and `R` are what a signature shows and what
 /// the typechecker holds a caller to; at runtime nothing has compared them with the callable
 /// until [`check_signature`](ValueOf::check_signature) is asked to.
 pub struct StarlarkCallable<
-    'v,
     P: StarlarkCallableParamSpec = StarlarkCallableParamAny,
     R: StarlarkTypeExpr<'static> = Value<'static>,
->(PhantomData<(&'v (), fn() -> (P, R))>);
+>(PhantomData<fn() -> (P, R)>);
 
 unsafe impl<'v, P: StarlarkCallableParamSpec + 'static, R: StarlarkTypeExpr<'static> + 'static>
-    ProvidesStaticType<'v> for StarlarkCallable<'v, P, R>
+    ProvidesStaticType<'v> for StarlarkCallable<P, R>
 {
-    type StaticType = StarlarkCallable<'static, P, R>;
+    type StaticType = StarlarkCallable<P, R>;
 }
 
 impl<P: StarlarkCallableParamSpec + 'static, R: StarlarkTypeExpr<'static> + 'static> IsStaticType
-    for StarlarkCallable<'static, P, R>
+    for StarlarkCallable<P, R>
 {
-    type Reinfect<'lt> = StarlarkCallable<'lt, P, R>;
+    type Reinfect<'lt> = StarlarkCallable<P, R>;
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkTypeExpr<'v>
-    for StarlarkCallable<'v, P, R>
+    for StarlarkCallable<P, R>
 {
     /// The handle, which is what is invoked.
     type Get = ValueOf<'v, Self>;
@@ -206,12 +205,12 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkTyp
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> StarlarkTypeExprStable<'v>
-    for StarlarkCallable<'v, P, R>
+    for StarlarkCallable<P, R>
 {
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
-    ValueOf<'v, StarlarkCallable<'v, P, R>>
+    ValueOf<'v, StarlarkCallable<P, R>>
 {
     /// Calls the callable, and tests that what it returned is an `R`: the callable's type says
     /// so, and nothing has held the callable to it.
@@ -262,13 +261,13 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
     #[inline]
     pub fn with_signature<P2: StarlarkCallableParamSpec, R2: StarlarkTypeExpr<'static>>(
         self,
-    ) -> ValueOf<'v, StarlarkCallable<'v, P2, R2>> {
+    ) -> ValueOf<'v, StarlarkCallable<P2, R2>> {
         ValueOf::new_unchecked(self.to_value())
     }
 
     /// The callable without its signature.
     #[inline]
-    pub fn erase(self) -> ValueOf<'v, StarlarkCallable<'v>> {
+    pub fn erase(self) -> ValueOf<'v, StarlarkCallable> {
         self.with_signature()
     }
 }
@@ -292,7 +291,7 @@ struct CallableSignatureMismatch {
 }
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
-    crate::values::type_expr::OpenArm<'v> for StarlarkCallable<'v, P, R>
+    crate::values::type_expr::OpenArm<'v> for StarlarkCallable<P, R>
 {
 }
 
@@ -356,7 +355,7 @@ def bar():
         fn accept_f<'v>(
             #[starlark(require=pos)] _x: ValueOf<
                 'v,
-                StarlarkCallable<'v, (StarlarkStr,), IntView<'static>>,
+                StarlarkCallable<(StarlarkStr,), IntView<'static>>,
             >,
         ) -> anyhow::Result<NoneType> {
             Ok(NoneType)
@@ -468,7 +467,7 @@ def test():
         #[starlark_module]
         fn module(globals: &mut GlobalsBuilder) {
             fn accept_f<'v>(
-                #[starlark(require=pos)] f: ValueOf<'v, StarlarkCallable<'v, (), NoneType>>,
+                #[starlark(require=pos)] f: ValueOf<'v, StarlarkCallable<(), NoneType>>,
             ) -> starlark::Result<NoneType> {
                 f.check_signature()?;
                 Ok(NoneType)
@@ -502,7 +501,7 @@ test()
     #[starlark_module]
     fn handle_globals(globals: &mut GlobalsBuilder) {
         fn call_for_int<'v>(
-            f: ValueOf<'v, StarlarkCallable<'v, (StarlarkStr,), IntView<'static>>>,
+            f: ValueOf<'v, StarlarkCallable<(StarlarkStr,), IntView<'static>>>,
             x: Value<'v>,
             eval: &mut Evaluator<'v, '_, '_>,
         ) -> starlark::Result<ValueOf<'v, IntView<'v>>> {
@@ -510,7 +509,7 @@ test()
         }
 
         fn check_signature<'v>(
-            f: ValueOf<'v, StarlarkCallable<'v, (StarlarkStr,), IntView<'static>>>,
+            f: ValueOf<'v, StarlarkCallable<(StarlarkStr,), IntView<'static>>>,
         ) -> starlark::Result<NoneType> {
             f.check_signature()?;
             Ok(NoneType)

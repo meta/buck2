@@ -108,12 +108,11 @@ impl TransitiveSetProjectionKind {
 }
 
 /// The type of a projection: `def(value) -> cmd_args | json`.
-pub type Projection<'v> = StarlarkCallable<'v, (Value<'static>,), Value<'static>>;
+pub type Projection<'v> = StarlarkCallable<(Value<'static>,), Value<'static>>;
 /// A projection of a definition; `transitive_set()` checked its signature.
 pub type ProjectionCallable<'v> = ValueOf<'v, Projection<'v>>;
 /// The type of a reduction: `def(children, value) -> value`.
-pub type Reduction<'v> =
-    StarlarkCallable<'v, (StarlarkList<'static>, Value<'static>), Value<'static>>;
+pub type Reduction<'v> = StarlarkCallable<(StarlarkList<'static>, Value<'static>), Value<'static>>;
 /// A reduction of a definition; `transitive_set()` checked its signature.
 pub type ReductionCallable<'v> = ValueOf<'v, Reduction<'v>>;
 
@@ -123,8 +122,8 @@ pub type ReductionCallable<'v> = ValueOf<'v, Reduction<'v>>;
 fn check_signature<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>(
     param: &str,
     name: &str,
-    callable: ValueOf<'v, StarlarkCallable<'v, P, R>>,
-) -> starlark::Result<ValueOf<'v, StarlarkCallable<'v, P, R>>> {
+    callable: ValueOf<'v, StarlarkCallable<P, R>>,
+) -> starlark::Result<ValueOf<'v, StarlarkCallable<P, R>>> {
     callable
         .check_signature()
         .map_err(|e| e.with_context(format!("Invalid `{param}` entry `{name}`")))?;

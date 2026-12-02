@@ -118,7 +118,6 @@ pub(crate) static DYNAMIC_OUTPUT_METHODS: MemberTable<AnalysisActions> = {
         #[starlark(require = named)] f: ValueOf<
             'v,
             StarlarkCallable<
-                'v,
                 (
                     Value<'static>,
                     StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactValue>,

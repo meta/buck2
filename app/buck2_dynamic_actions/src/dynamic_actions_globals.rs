@@ -41,7 +41,7 @@ use crate::dynamic_actions_callable::P_ACTIONS;
 pub fn new_dynamic_actions_callable<'v>(
     r#impl: ValueOf<
         'v,
-        StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+        StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
     >,
     attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkDynamicAttrType<'v>>>,
     callback_param: &DynamicActionsCallbackParam,
@@ -110,7 +110,7 @@ pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     fn dynamic_actions<'v>(
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+            StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,

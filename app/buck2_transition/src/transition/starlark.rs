@@ -336,7 +336,6 @@ fn register_transition_function(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
             StarlarkCallable<
-                'v,
                 TransitionImplParams,
                 Either<ImplSingleReturnTy<'static>, ImplSplitReturnTy<'static>>,
             >,

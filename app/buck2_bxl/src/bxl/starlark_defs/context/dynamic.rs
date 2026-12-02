@@ -295,7 +295,7 @@ pub(crate) fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     fn dynamic_actions<'v>(
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+            StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,

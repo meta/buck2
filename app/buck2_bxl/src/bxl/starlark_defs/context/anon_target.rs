@@ -111,7 +111,7 @@ pub(crate) fn register_anon_rule(globals: &mut GlobalsBuilder) {
     fn anon_rule<'v>(
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            StarlarkCallable<'v, BxlAnonCallbackParamSpec, StarlarkList<'static, StarlarkProvider>>,
+            StarlarkCallable<BxlAnonCallbackParamSpec, StarlarkList<'static, StarlarkProvider>>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,
@@ -123,7 +123,7 @@ pub(crate) fn register_anon_rule(globals: &mut GlobalsBuilder) {
             StarlarkDict<
                 'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,

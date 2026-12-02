@@ -110,7 +110,7 @@ pub struct DynamicActionsCallable<'v> {
     pub self_ty: Ty,
     pub implementation: ValueOf<
         'v,
-        StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+        StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
     >,
     pub attrs: BuckMutInsertionMap<String, DynamicAttrType<'v>>,
     pub name: OnceCell<String>,
@@ -130,7 +130,7 @@ pub struct FrozenStarlarkDynamicActionsCallable<'v> {
     pub self_ty: Ty,
     pub implementation: ValueOf<
         'v,
-        StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+        StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
     >,
     pub attrs: BuckMutInsertionMap<String, DynamicAttrType<'v>>,
     name: String,

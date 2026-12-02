@@ -169,7 +169,6 @@ pub struct InternalRunnerTestInfo<'v> {
     parse_test_listing: ValueOf<
         'v,
         StarlarkCallable<
-            'v,
             (StarlarkStr,),
             StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
         >,
@@ -191,7 +190,6 @@ pub struct InternalRunnerTestInfo<'v> {
     parse_test_result: ValueOf<
         'v,
         StarlarkCallable<
-            'v,
             (StarlarkStr, StarlarkStr, IntView<'static>),
             StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
         >,
@@ -521,7 +519,6 @@ fn internal_runner_test_info_creator(globals: &mut GlobalsBuilder) {
         parse_test_listing: ValueOf<
             'v,
             StarlarkCallable<
-                'v,
                 (StarlarkStr,),
                 StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
             >,
@@ -529,7 +526,6 @@ fn internal_runner_test_info_creator(globals: &mut GlobalsBuilder) {
         parse_test_result: ValueOf<
             'v,
             StarlarkCallable<
-                'v,
                 (StarlarkStr, StarlarkStr, IntView<'static>),
                 StarlarkList<'static, StarlarkDict<'static, StarlarkStr, Value<'static>>>,
             >,

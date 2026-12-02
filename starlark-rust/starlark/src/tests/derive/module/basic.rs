@@ -77,8 +77,7 @@ fn test_starlark_methods() {
 fn test_static_allowed() {
     #[starlark_module]
     fn globals(globals: &mut GlobalsBuilder) {
-        fn test<'v>()
-        -> anyhow::Result<ValueOf<'v, StarlarkCallable<'v, (IntView<'static>,), NoneType>>>
+        fn test<'v>() -> anyhow::Result<ValueOf<'v, StarlarkCallable<(IntView<'static>,), NoneType>>>
         {
             panic!()
         }

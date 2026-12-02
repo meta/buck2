@@ -69,7 +69,7 @@ impl StarlarkCallableParamSpec for TransitionImplParams {
 )]
 pub(crate) struct TransitionInfo<'v> {
     pub(crate) r#impl:
-        ValueOf<'v, StarlarkCallable<'v, TransitionImplParams, ImplSingleReturnTy<'static>>>,
+        ValueOf<'v, StarlarkCallable<TransitionImplParams, ImplSingleReturnTy<'static>>>,
     pub(crate) attrs: ValueOf<'v, Either<NoneType, StarlarkListOrTuple<'v, StarlarkStr>>>,
 }
 
@@ -81,7 +81,7 @@ fn transition_info_creator(globals: &mut GlobalsBuilder) {
     fn TransitionInfo<'v>(
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            StarlarkCallable<'v, TransitionImplParams, ImplSingleReturnTy<'static>>,
+            StarlarkCallable<TransitionImplParams, ImplSingleReturnTy<'static>>,
         >,
         #[starlark(require = named, default = NoneType)] attrs: ValueOf<
             'v,

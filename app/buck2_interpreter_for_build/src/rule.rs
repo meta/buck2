@@ -93,10 +93,8 @@ pub static NAME_ATTRIBUTE_FIELD: &str = "name";
 
 #[derive(Debug, ProvidesStaticType, Trace, NoSerialize, Allocative, Clone, Copy)]
 enum RuleImpl<'v> {
-    BuildRule(ValueOf<'v, StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>>),
-    BxlAnon(
-        ValueOf<'v, StarlarkCallable<'v, (Value<'static>, Value<'static>), StarlarkList<'static>>>,
-    ),
+    BuildRule(ValueOf<'v, StarlarkCallable<(Value<'static>,), StarlarkList<'static>>>),
+    BxlAnon(ValueOf<'v, StarlarkCallable<(Value<'static>, Value<'static>), StarlarkList<'static>>>),
 }
 
 /// The callable that's returned from a `rule()` call. Once frozen, and called, it adds targets'
@@ -391,7 +389,7 @@ impl<'v> StarlarkRuleCallable<'v> {
             StarlarkDict<
                 'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -420,7 +418,7 @@ impl<'v> StarlarkRuleCallable<'v> {
     }
 
     fn new_anon(
-        implementation: ValueOf<'v, StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>>,
+        implementation: ValueOf<'v, StarlarkCallable<(Value<'static>,), StarlarkList<'static>>>,
         attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAttribute>>,
         doc: &str,
         artifact_promise_mappings: ValueOf<
@@ -428,7 +426,7 @@ impl<'v> StarlarkRuleCallable<'v> {
             StarlarkDict<
                 'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -445,7 +443,7 @@ impl<'v> StarlarkRuleCallable<'v> {
     pub fn new_bxl_anon(
         implementation: ValueOf<
             'v,
-            StarlarkCallable<'v, (Value<'static>, Value<'static>), StarlarkList<'static>>,
+            StarlarkCallable<(Value<'static>, Value<'static>), StarlarkList<'static>>,
         >,
         attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkAttribute>>,
         doc: &str,
@@ -454,7 +452,7 @@ impl<'v> StarlarkRuleCallable<'v> {
             StarlarkDict<
                 'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -727,10 +725,8 @@ impl<'v> StarlarkValue<'v> for StarlarkRuleCallable<'v> {
 
 #[derive(Debug, ProvidesStaticType, Allocative, Clone, Dupe, StarlarkPagable)]
 enum FrozenRuleImpl<'v> {
-    BuildRule(ValueOf<'v, StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>>),
-    BxlAnon(
-        ValueOf<'v, StarlarkCallable<'v, (Value<'static>, Value<'static>), StarlarkList<'static>>>,
-    ),
+    BuildRule(ValueOf<'v, StarlarkCallable<(Value<'static>,), StarlarkList<'static>>>),
+    BxlAnon(ValueOf<'v, StarlarkCallable<(Value<'static>, Value<'static>), StarlarkList<'static>>>),
 }
 
 impl<'v> FrozenRuleImpl<'v> {
@@ -1069,7 +1065,6 @@ pub fn register_rule_function(builder: &mut GlobalsBuilder) {
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
             StarlarkCallable<
-                'v,
                 (AnalysisContextReprLate,),
                 Either<StarlarkList<'static, ProviderReprLate>, StarlarkPromise<'static>>,
             >,
@@ -1122,7 +1117,7 @@ pub fn register_rule_function(builder: &mut GlobalsBuilder) {
     fn anon_rule<'v>(
         #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
+            StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,
@@ -1134,7 +1129,7 @@ pub fn register_rule_function(builder: &mut GlobalsBuilder) {
             StarlarkDict<
                 'v,
                 StarlarkStr,
-                StarlarkCallable<'v, (Value<'static>,), StarlarkList<'static>>,
+                StarlarkCallable<(Value<'static>,), StarlarkList<'static>>,
             >,
         >,
         eval: &mut Evaluator<'v, '_, '_>,

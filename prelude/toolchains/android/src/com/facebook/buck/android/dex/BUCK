@@ -11,6 +11,8 @@ D8_EXECUTABLE_MAIN = "D8ExecutableMain.java"
 
 JAR_SPLITTER_EXECUTABLE_MAIN = "JarSplitterExecutableMain.java"
 
+L8_EXECUTABLE_MAIN = "L8ExecutableMain.java"
+
 MULTI_DEX_EXECUTABLE_MAIN = "MultiDexExecutableMain.java"
 
 SECONDARY_DEX_COMPRESSION_EXECUTABLE_MAIN = "SecondaryDexCompressionExecutableMain.java"
@@ -35,6 +37,7 @@ buck_java_library(
             CANARY,
             D8_EXECUTABLE_MAIN,
             JAR_SPLITTER_EXECUTABLE_MAIN,
+            L8_EXECUTABLE_MAIN,
             MULTI_DEX_EXECUTABLE_MAIN,
             SECONDARY_DEX_COMPRESSION_EXECUTABLE_MAIN,
         ],
@@ -88,6 +91,32 @@ buck_java_binary(
     deps = [
         ":d8_executable_main",
         ":dex",
+    ],
+)
+
+buck_java_library(
+    name = "l8_executable_main",
+    srcs = [L8_EXECUTABLE_MAIN],
+    deps = [
+        "prelude//toolchains/android/third-party:args4j",
+        "prelude//toolchains/android/third-party:d8",
+        "prelude//toolchains/android/third-party:guava",
+        "prelude//toolchains/android/third-party:infer-annotations",
+        "prelude//toolchains/android/third-party:kotlin-annotations",
+        ":dex",
+    ],
+)
+
+# Adds the desugared library of core library desugaring to the dexes of an APK.
+buck_java_binary(
+    name = "run_l8_binary",
+    main_class = "com.facebook.buck.android.dex.L8ExecutableMain",
+    visibility = [
+        "PUBLIC",
+    ],
+    deps = [
+        ":dex",
+        ":l8_executable_main",
     ],
 )
 

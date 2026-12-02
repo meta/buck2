@@ -161,6 +161,24 @@ The `cpu_filters` values are `arm64`, `armv7`, `x86` and `x86_64`, for the ABIs
   that target Android 15 and later.
 - strips them with the NDK's `llvm-strip` and gives them a build ID.
 
+## Core library desugaring
+
+To call `java.*` APIs that are newer than the app's min SDK, such as `java.time`
+below API 26, turn on core library desugaring, as `isCoreLibraryDesugaringEnabled`
+does in Gradle:
+
+```ini
+[android]
+  core_library_desugaring = true
+```
+
+D8 then rewrites those calls to `desugar_jdk_libs` 2.1.5, which `android_binary`
+adds to the APK in dex files of its own. Set `min_sdk_version` on the
+`android_binary`; without it, D8 assumes the oldest API level and the APK gets
+the whole library. The secondary dexes must stay raw, the default
+`dex_compression`, and below a `min_sdk_version` of 21 the binary needs
+`use_split_dex = True`.
+
 ## Dependencies from Maven
 
 The demo app declares each library from Maven as a `remote_file` and an

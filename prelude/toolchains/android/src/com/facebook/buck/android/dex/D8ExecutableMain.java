@@ -101,6 +101,10 @@ public class D8ExecutableMain {
   @Nullable
   private String minSdkVersionString = null;
 
+  /** The jars of the desugared library, when the app uses core library desugaring. */
+  @Option(name = "--desugared-lib")
+  private List<String> desugaredLibraryJars = new ArrayList<>();
+
   @Option(name = "--weight-estimate-path")
   @Nullable
   private String weightEstimateOutput = null;
@@ -263,6 +267,7 @@ public class D8ExecutableMain {
 
     Optional<Integer> minSdkVersion =
         Optional.ofNullable(minSdkVersionString).map(Integer::parseInt);
+    Optional<String> desugaredLibraryConfiguration = readDesugaredLibraryConfiguration();
     Optional<Path> weightEstimatePath = Optional.ofNullable(weightEstimateOutput).map(Paths::get);
     Optional<Path> classNamesPath = Optional.ofNullable(classNamesOutput).map(Paths::get);
     Optional<Path> syntheticContextsPath =
@@ -291,7 +296,8 @@ public class D8ExecutableMain {
                   selectedClassNamesPath.get(),
                   Paths.get(androidJar),
                   classpathFiles,
-                  minSdkVersion)
+                  minSdkVersion,
+                  desugaredLibraryConfiguration)
               : D8Utils.runD8Command(
                   new D8Utils.D8DiagnosticsHandler(),
                   d8Output,
@@ -300,7 +306,8 @@ public class D8ExecutableMain {
                   primaryDexClassNamesPath,
                   Paths.get(androidJar),
                   classpathFiles,
-                  minSdkVersion);
+                  minSdkVersion,
+                  desugaredLibraryConfiguration);
 
       Collection<String> referencedResources = d8InternalData.getResources();
       Collection<String> writtenClassDescriptors = d8InternalData.getWrittenClassDescriptors();
@@ -391,7 +398,12 @@ public class D8ExecutableMain {
             } else {
               Path perClassDexDir = Files.createTempDirectory(scratchDir, "dexFilePerClass");
               try {
-                dexEachClass(perClassDexDir, filesToDex, classpathFiles, minSdkVersion);
+                dexEachClass(
+                    perClassDexDir,
+                    filesToDex,
+                    classpathFiles,
+                    minSdkVersion,
+                    desugaredLibraryConfiguration);
                 classLines = getClassRefCountLines(perClassDexDir);
               } finally {
                 MoreFiles.deleteRecursively(perClassDexDir, RecursiveDeleteOption.ALLOW_INSECURE);
@@ -560,7 +572,8 @@ public class D8ExecutableMain {
       Path perClassDexDir,
       ImmutableSet<Path> filesToDex,
       ImmutableSet<Path> classpathFiles,
-      Optional<Integer> minSdkVersion)
+      Optional<Integer> minSdkVersion,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     D8Utils.runD8Command(
         new D8Utils.D8DiagnosticsHandler(),
@@ -573,7 +586,13 @@ public class D8ExecutableMain {
         Optional.empty(),
         Paths.get(androidJar),
         classpathFiles,
-        minSdkVersion);
+        minSdkVersion,
+        desugaredLibraryConfiguration);
+  }
+
+  private Optional<String> readDesugaredLibraryConfiguration() throws IOException {
+    return DesugaredLibrary.readConfiguration(
+        desugaredLibraryJars.stream().map(Paths::get).collect(ImmutableList.toImmutableList()));
   }
 
   /**

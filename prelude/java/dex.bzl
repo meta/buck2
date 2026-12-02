@@ -75,6 +75,7 @@ def get_dex_produced_from_java_library(
         desugar_deps_file = ctx.actions.write(prefix + "_desugar_deps_file.txt", desugar_classpath, has_content_based_path = True)
         d8_cmd.add(["--classpath-files", desugar_deps_file])
         d8_cmd.add(cmd_args(hidden = desugar_classpath))
+        d8_cmd.add([["--desugared-lib", jar] for jar in dex_toolchain.desugared_library_jars])
 
     referenced_resources_file = ctx.actions.declare_output(prefix + "_referenced_resources.txt", has_content_based_path = True)
     d8_cmd.add(["--referenced-resources-path", referenced_resources_file.as_output()])

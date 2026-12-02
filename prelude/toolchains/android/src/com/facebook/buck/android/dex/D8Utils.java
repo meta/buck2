@@ -75,7 +75,8 @@ public class D8Utils {
       Optional<Path> primaryDexClassNamesPath,
       Path androidJarPath,
       Collection<Path> classpathFiles,
-      Optional<Integer> minSdkVersion)
+      Optional<Integer> minSdkVersion,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -86,7 +87,8 @@ public class D8Utils {
         androidJarPath,
         classpathFiles,
         minSdkVersion,
-        OptionalInt.empty());
+        OptionalInt.empty(),
+        desugaredLibraryConfiguration);
   }
 
   public static D8Output runD8Command(
@@ -98,7 +100,8 @@ public class D8Utils {
       Path androidJarPath,
       Collection<Path> classpathFiles,
       Optional<Integer> minSdkVersion,
-      OptionalInt threadCount)
+      OptionalInt threadCount,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -111,7 +114,8 @@ public class D8Utils {
         minSdkVersion,
         threadCount,
         ImmutableSet.of(),
-        Optional.empty());
+        Optional.empty(),
+        desugaredLibraryConfiguration);
   }
 
   public static D8Output runD8CommandWithOutputClassDescriptors(
@@ -123,7 +127,8 @@ public class D8Utils {
       Path androidJarPath,
       Collection<Path> classpathFiles,
       Optional<Integer> minSdkVersion,
-      OptionalInt threadCount)
+      OptionalInt threadCount,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -136,7 +141,8 @@ public class D8Utils {
         minSdkVersion,
         threadCount,
         ImmutableSet.of(D8OutputOption.CLASS_DESCRIPTORS),
-        Optional.empty());
+        Optional.empty(),
+        desugaredLibraryConfiguration);
   }
 
   public static D8Output runD8CommandWithSelectedClasses(
@@ -147,7 +153,8 @@ public class D8Utils {
       Path selectedClassNames,
       Path androidJarPath,
       Collection<Path> classpathFiles,
-      Optional<Integer> minSdkVersion)
+      Optional<Integer> minSdkVersion,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     return runD8Command(
         diagnosticsHandler,
@@ -160,7 +167,8 @@ public class D8Utils {
         minSdkVersion,
         OptionalInt.empty(),
         ImmutableSet.of(),
-        Optional.of(new HashSet<>(Files.readAllLines(selectedClassNames))));
+        Optional.of(new HashSet<>(Files.readAllLines(selectedClassNames))),
+        desugaredLibraryConfiguration);
   }
 
   private static D8Output runD8Command(
@@ -174,7 +182,8 @@ public class D8Utils {
       Optional<Integer> minSdkVersion,
       OptionalInt threadCount,
       Set<D8OutputOption> outputOptions,
-      Optional<Set<String>> selectedClasses)
+      Optional<Set<String>> selectedClasses,
+      Optional<String> desugaredLibraryConfiguration)
       throws CompilationFailedException, IOException {
     Set<Path> inputs = new HashSet<>();
     for (Path toDex : filesToDex) {
@@ -320,6 +329,7 @@ public class D8Utils {
     }
 
     minSdkVersion.ifPresent(builder::setMinApiLevel);
+    desugaredLibraryConfiguration.ifPresent(builder::addDesugaredLibraryConfiguration);
     if (minSdkVersion.orElse(0) <= 21) {
       // addMainDexListFiles is not supported for minSdkVersion > 21
       primaryDexClassNamesPath.ifPresent(builder::addMainDexListFiles);

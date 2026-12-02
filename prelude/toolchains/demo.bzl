@@ -88,9 +88,12 @@ def system_demo_toolchains():
     cxx_attrs = android_ndk_cxx_toolchain_attrs(android_ndk_path) if android_ndk_path else {}
     system_cxx_toolchain(name = "cxx", visibility = ["PUBLIC"], **cxx_attrs)
 
+    # `[android] core_library_desugaring = true` lets Android apps call `java.*` APIs newer than
+    # their min SDK.
     system_dex_toolchain(
         name = "dex",
         android_sdk_tools_target = ":android_sdk_tools",
+        core_library_desugaring = read_root_config("android", "core_library_desugaring", "false") == "true",
         visibility = ["PUBLIC"],
     )
 

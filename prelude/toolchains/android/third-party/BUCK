@@ -1638,6 +1638,7 @@ third_party_jar(
     visibility = [
         "prelude//toolchains/android/src/com/facebook/buck/android/dex:d8_executable_main",
         "prelude//toolchains/android/src/com/facebook/buck/android/dex:dex",
+        "prelude//toolchains/android/src/com/facebook/buck/android/dex:l8_executable_main",
         "prelude//toolchains/android/src/com/facebook/buck/android/dex:multi_dex_executable_main",
         "prelude//toolchains/android/test/com/facebook/buck/android/dex:dex",
     ],

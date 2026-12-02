@@ -114,6 +114,7 @@ def get_single_primary_dex(
         d8_cmd.add(["--classpath-files", classpath_file])
 
     d8_cmd.add(["--android-jar", android_toolchain.android_jar])
+    d8_cmd.add(_desugared_library_args(ctx))
     if not is_optimized:
         d8_cmd.add("--no-optimize")
 
@@ -270,7 +271,14 @@ def get_multi_dex(
                 multi_dex_cmd.add("--pre-dexed-inputs")
 
             multi_dex_cmd.add("--android-jar", android_toolchain.android_jar)
-            if multidex_min_api:
+            desugared_library_args = [] if pre_dexed_inputs else _desugared_library_args(ctx)
+            if desugared_library_args:
+                expect(
+                    not multidex_min_api or int(multidex_min_api) == ctx.attrs.min_sdk_version,
+                    "With core library desugaring, `multidex_min_api` must equal `min_sdk_version`.",
+                )
+                multi_dex_cmd.add(desugared_library_args)
+            elif multidex_min_api:
                 multi_dex_cmd.add("--min-sdk-version", multidex_min_api)
 
             if not is_optimized:
@@ -332,6 +340,63 @@ def get_multi_dex(
 # bucket's ~60 jars (tens of ms of execution each). Small apps end up with about
 # one jar per bucket, i.e. the old one-action-per-jar behavior.
 _JAR_SPLITTER_NUM_BUCKETS = 1024
+
+def _desugared_library_args(ctx: AnalysisContext) -> list:
+    """
+    D8 arguments for core library desugaring. D8 must desugar for the min SDK that L8 compiles the
+    desugared library for: below it, D8 calls `j$` classes that the library leaves out.
+    """
+    dex_toolchain = getattr(ctx.attrs, "_dex_toolchain", None)
+    jars = dex_toolchain[DexToolchainInfo].desugared_library_jars if dex_toolchain else []
+    if not jars:
+        return []
+    args = [["--desugared-lib", jar] for jar in jars]
+    min_sdk_version = getattr(ctx.attrs, "min_sdk_version", None)
+    if min_sdk_version:
+        args.append(["--min-sdk-version", str(min_sdk_version)])
+    return args
+
+def add_desugared_library(ctx: AnalysisContext, dex_toolchain: DexToolchainInfo, dex_files_info: DexFilesInfo) -> DexFilesInfo:
+    """
+    Adds the desugared library of core library desugaring after the secondary dexes of the base APK,
+    in dex files of its own, since D8 cannot merge it with other classes.
+    """
+    expect(
+        not ctx.attrs.use_split_dex or _get_dex_compression(ctx) == "raw",
+        'Core library desugaring needs `dex_compression = "raw"`, so that the desugared library is a dex of the APK.',
+    )
+    expect(
+        ctx.attrs.use_split_dex or (ctx.attrs.min_sdk_version or 0) >= 21,
+        "Core library desugaring needs `use_split_dex = True` below a `min_sdk_version` of 21: the desugared library is a secondary dex, which older devices load only with multidex.",
+    )
+    expect(
+        not getattr(ctx.attrs, "enable_bootstrap_dexes", False) and not dex_files_info.secondary_dex_exopackage_info,
+        "Core library desugaring does not support bootstrap dexes or secondary dex exopackage.",
+    )
+    secondary_dex_dir = ctx.actions.declare_output("root_module_secondary_dexes_with_desugared_library", dir = True, has_content_based_path = True)
+    l8_cmd = cmd_args(
+        dex_toolchain.l8_command[RunInfo],
+        "--android-jar",
+        dex_toolchain.android_jar,
+        [["--desugared-lib", jar] for jar in dex_toolchain.desugared_library_jars],
+        [["--secondary-dex-dir", dex_dir] for dex_dir in dex_files_info.root_module_secondary_dex_dirs],
+        "--output-dir",
+        secondary_dex_dir.as_output(),
+    )
+    # The min SDK that D8 desugared for, in `get_dex_produced_from_java_library` and `_desugared_library_args`.
+    if ctx.attrs.min_sdk_version:
+        l8_cmd.add("--min-sdk-version", str(ctx.attrs.min_sdk_version))
+    ctx.actions.run(l8_cmd, category = "l8", allow_cache_upload = True)
+
+    return DexFilesInfo(
+        primary_dex = dex_files_info.primary_dex,
+        primary_dex_class_names = dex_files_info.primary_dex_class_names,
+        root_module_bootstrap_dex_dirs = dex_files_info.root_module_bootstrap_dex_dirs,
+        root_module_secondary_dex_dirs = [secondary_dex_dir],
+        non_root_module_secondary_dex_dirs = dex_files_info.non_root_module_secondary_dex_dirs,
+        secondary_dex_exopackage_info = None,
+        proguard_text_files_path = dex_files_info.proguard_text_files_path,
+    )
 
 def _jar_splitter_bucket(owner_label: str) -> int:
     # Starlark's hash() of a string is deterministic (the Java String.hashCode

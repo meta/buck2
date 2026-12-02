@@ -48,13 +48,13 @@ load("@prelude//decls:common.bzl", "buck")
 load("@prelude//linking:link_groups.bzl", "merge_link_group_lib_info")
 load(
     "@prelude//linking:link_info.bzl",
-    "Archive",
     "ArchiveLinkable",
     "LibOutputStyle",
     "LinkInfo",
     "LinkInfos",
     "MergedLinkInfo",
     "create_merged_link_info",
+    "new_archive",
 )
 load(
     "@prelude//linking:linkable_graph.bzl",
@@ -164,6 +164,8 @@ def _compile_impl(
     archive_cmd: cmd_args,
     archiver_supports_argfiles: bool,
     archive: OutputArtifact,
+    thin: bool,
+    objects_dir: OutputArtifact,
     lean_dir: OutputArtifact,
     module_list: OutputArtifact,
 ) -> list[Provider]:
@@ -335,14 +337,19 @@ def _compile_impl(
             import_cutoff = import_cutoff,
         )
 
+    # A thin archive names its members by their paths relative to it, so its objects are
+    # gathered in `objects_dir`, which the consuming links take as its external objects.
+    object_paths = ["{}.{}".format(i, object_extension) for i in range(len(objects))]
+    gathered = actions.symlinked_dir(objects_dir, {path: obj for path, obj in zip(object_paths, objects)})
+    members = [cmd_args(gathered, format = "{}/" + path) for path in object_paths] if thin else objects
     if archiver_supports_argfiles:
         objects_args = at_argfile(
             actions = actions,
             name = "objects.argsfile",
-            args = cmd_args(objects, quote = "shell"),
+            args = cmd_args(members, quote = "shell"),
         )
     else:
-        objects_args = cmd_args(objects)
+        objects_args = cmd_args(members)
     actions.run(
         cmd_args(archive_cmd, archive, objects_args),
         env = {"ZERO_AR_DATE": "1"},
@@ -375,10 +382,12 @@ _compile = dynamic_actions(
         "lean_path_separator": dynattrs.value(str),
         "module_list": dynattrs.output(),
         "object_extension": dynattrs.value(str),
+        "objects_dir": dynattrs.output(),
         "resources": dynattrs.value(list[Artifact]),
         "src_dirs": dynattrs.value(list[Artifact]),
         "src_files": dynattrs.value(list[Artifact]),
         "src_names": dynattrs.value(list[str]),
+        "thin": dynattrs.value(bool),
     },
 )
 
@@ -398,7 +407,7 @@ def _c_compile_cmd(ctx: AnalysisContext, cxx: CxxToolchainInfo, toolchain: LeanT
         ctx.attrs.c_compiler_flags,
     )
 
-def _archive_cmd(cxx: CxxToolchainInfo) -> cmd_args:
+def _archive_cmd(cxx: CxxToolchainInfo, thin: bool) -> cmd_args:
     linker_info = cxx.linker_info
     cmd = cmd_args(linker_info.archiver)
     cmd.add(
@@ -407,7 +416,7 @@ def _archive_cmd(cxx: CxxToolchainInfo) -> cmd_args:
             linker_info.type,
             linker_info.use_archiver_flags,
             linker_info.archive_symbol_table,
-            False,
+            thin,
         )
     )
     if linker_info.use_archiver_flags and linker_info.archiver_flags != None:
@@ -457,6 +466,9 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
 
     lean_deps = toolchain.stdlib + ctx.attrs.deps
     archive = ctx.actions.declare_output("lib{}.{}".format(ctx.label.name, cxx.linker_info.static_library_extension), has_content_based_path = False)
+    # The toolchain's archive kind: thin archives (the Android NDK's) link through their objects.
+    thin = cxx.linker_info.archive_contents == "thin"
+    objects_dir = ctx.actions.declare_output("objects", dir = True, has_content_based_path = False)
     lean_dir = ctx.actions.declare_output("lean", dir = True, has_content_based_path = False)
     module_list = ctx.actions.declare_output("modules.txt", has_content_based_path = False)
     modules = ctx.actions.dynamic_output_new(
@@ -475,7 +487,9 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
             c_export_flags = toolchain.c_export_flags,
             object_extension = cxx.linker_info.object_file_extension,
             import_cutoff = ctx.attrs.import_cutoff,
-            archive_cmd = _archive_cmd(cxx),
+            archive_cmd = _archive_cmd(cxx, thin),
+            thin = thin,
+            objects_dir = objects_dir.as_output(),
             archiver_supports_argfiles = bool(cxx.linker_info.archiver_supports_argfiles),
             archive = archive.as_output(),
             lean_dir = lean_dir.as_output(),
@@ -490,7 +504,11 @@ def compile_lean_library(ctx: AnalysisContext, link_whole: bool) -> struct:
             default = LinkInfo(
                 linkables = [
                     ArchiveLinkable(
-                        archive = Archive(artifact = archive),
+                        archive = new_archive(
+                            artifact = archive,
+                            archive_contents_type = "thin" if thin else "normal",
+                            external_objects = [objects_dir] if thin else [],
+                        ),
                         linker_type = cxx.linker_info.type,
                         link_whole = link_whole,
                     )

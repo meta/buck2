@@ -646,7 +646,7 @@ impl ProviderCodegen {
         Ok(syn::parse_quote_spanned! { self.span=>
             impl buck2_interpreter::types::provider::callable::ProviderCallableLike for #callable_name {
                 fn id(&self) -> buck2_error::Result<&std::sync::Arc<buck2_core::provider::id::ProviderId>> {
-                    Ok(Self::provider_id_t().id())
+                    Ok(Self::provider_id())
                 }
             }
         })
@@ -655,31 +655,20 @@ impl ProviderCodegen {
     fn callable_impl(&self) -> syn::Result<syn::Item> {
         let callable_name = self.callable_name()?;
         let vis = &self.input.vis;
-        let name = self.name()?;
         let name_str = self.name_str()?;
 
         Ok(syn::parse_quote_spanned! { self.span=>
             impl #callable_name {
                 #vis fn provider_id()
                 -> &'static std::sync::Arc<buck2_core::provider::id::ProviderId> {
-                    Self::provider_id_t().id()
-                }
-
-                #vis fn provider_id_t() -> &'static std::sync::Arc<
-                    buck2_core::provider::id::ProviderIdWithType<#name<'static>>,
-                > {
-                    static PROVIDER_ID_T: std::sync::OnceLock<
-                        std::sync::Arc<
-                            buck2_core::provider::id::ProviderIdWithType<#name<'static>>,
-                        >
+                    static PROVIDER_ID: std::sync::OnceLock<
+                        std::sync::Arc<buck2_core::provider::id::ProviderId>,
                     > = std::sync::OnceLock::new();
-                    PROVIDER_ID_T.get_or_init(|| {
-                        std::sync::Arc::new(
-                            buck2_core::provider::id::ProviderIdWithType::new(
-                                None,
-                                #name_str.to_owned(),
-                            ),
-                        )
+                    PROVIDER_ID.get_or_init(|| {
+                        std::sync::Arc::new(buck2_core::provider::id::ProviderId {
+                            path: None,
+                            name: #name_str.to_owned(),
+                        })
                     })
                 }
 

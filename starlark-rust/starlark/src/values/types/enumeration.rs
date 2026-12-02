@@ -40,7 +40,6 @@ pub(crate) mod behaviour;
 pub mod declared;
 mod enum_type;
 pub(crate) mod globals;
-mod matcher;
 mod ty_enum_type;
 mod value;
 

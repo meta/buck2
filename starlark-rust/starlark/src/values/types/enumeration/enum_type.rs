@@ -70,7 +70,6 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::dict::value::ValueStr;
-use crate::values::enumeration::matcher::EnumTypeMatcher;
 use crate::values::enumeration::ty_enum_type::TyEnumData;
 use crate::values::enumeration::value::EnumValue;
 use crate::values::function::FUNCTION_TYPE;
@@ -78,7 +77,6 @@ use crate::values::index::convert_index;
 use crate::values::list::AllocList;
 use crate::values::types::type_instance_id::StarlarkTypeIdDomain;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 #[derive(thiserror::Error, Debug)]
 enum EnumError {
@@ -343,7 +341,6 @@ fn named_type_data<'a>(
         TyStarlarkValue::new::<EnumValue>(),
         id,
         TyUserParams {
-            matcher: Some(TypeMatcherFactory::new(EnumTypeMatcher { id })),
             ..TyUserParams::default()
         },
     )?);

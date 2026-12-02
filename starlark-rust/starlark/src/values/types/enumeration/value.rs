@@ -110,6 +110,10 @@ impl<'v> StarlarkValue<'v> for EnumValue<'v> {
         }
     }
 
+    fn type_instance_id(this: &Self) -> Option<TypeInstanceId> {
+        Some(this.id)
+    }
+
     #[starlark(attribute)]
     fn index(this: &EnumValue) -> starlark::Result<i32> {
         Ok(this.index)

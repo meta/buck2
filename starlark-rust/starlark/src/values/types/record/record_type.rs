@@ -68,11 +68,9 @@ use crate::values::ValueTyped;
 use crate::values::function::FUNCTION_TYPE;
 use crate::values::record::Record;
 use crate::values::record::field::Field;
-use crate::values::record::matcher::RecordTypeMatcher;
 use crate::values::record::ty_record_type::TyRecordData;
 use crate::values::types::type_instance_id::StarlarkTypeIdDomain;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 pub trait RecordVariant: Allocative + Debug + 'static {
     fn get_or_init_ty(
@@ -248,7 +246,6 @@ impl<'v, V: RecordVariant> RecordTypeGen<'v, V> {
             TyStarlarkValue::new::<Record>(),
             id,
             TyUserParams {
-                matcher: Some(TypeMatcherFactory::new(RecordTypeMatcher { id })),
                 fields: field_types,
                 ..TyUserParams::default()
             },

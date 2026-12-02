@@ -234,6 +234,10 @@ impl<'v> StarlarkValue<'v> for Record<'v> {
     fn value_ty(this: &Self) -> Ty {
         this.get_record_type().instance_ty()
     }
+
+    fn type_instance_id(this: &Self) -> Option<TypeInstanceId> {
+        Some(this.record_type_id())
+    }
 }
 
 impl<'v> Serialize for Record<'v> {

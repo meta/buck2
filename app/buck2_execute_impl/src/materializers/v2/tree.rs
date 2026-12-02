@@ -319,27 +319,27 @@ struct Node<R> {
     /// in its entry, but nodes below may exist: they carry leases, waiting requests and tasks on
     /// paths inside the root.
     tracked: Option<Tracked>,
+    /// What is in flight at and below this path. `None` whenever all of it is empty, which is
+    /// every node once requests settle: inline, these fields were 120 of a node's 216 bytes.
+    activity: Option<Box<Activity<R>>>,
+}
+
+struct Activity<R> {
     /// The lease at exactly this path.
-    #[allocative(skip)]
     lease: Option<LeaseState>,
     /// Requests for exactly this path, in arrival order.
-    #[allocative(skip)]
     waiting: VecDeque<Waiter<R>>,
     /// A task whose root is this path and whose holder released it: handed over uncancelled to a
     /// writer of the root granted in the same step, cancelled otherwise, and kept until a writer
     /// over the path takes it to wait for its end. At most one, since a writer over the path
     /// takes every task around it before it starts its own.
-    #[allocative(skip)]
     task: Option<Task>,
-    #[allocative(skip)]
     below: Below,
 }
 
-impl<R> Default for Node<R> {
+impl<R> Default for Activity<R> {
     fn default() -> Self {
         Self {
-            children: Children::default(),
-            tracked: None,
             lease: None,
             waiting: VecDeque::new(),
             task: None,
@@ -348,13 +348,83 @@ impl<R> Default for Node<R> {
     }
 }
 
-impl<R> Node<R> {
+/// Counted by its own size only: the waiters' reply handles are opaque to the tree, and a parked
+/// task's IO state is not the tree's memory.
+impl<R> Allocative for Activity<R> {
+    fn visit<'a, 'b: 'a>(&self, visitor: &'a mut allocative::Visitor<'b>) {
+        visitor.visit_simple_sized::<Self>();
+    }
+}
+
+impl<R> Activity<R> {
     fn is_empty(&self) -> bool {
-        self.tracked.is_none()
-            && self.lease.is_none()
+        self.lease.is_none()
             && self.waiting.is_empty()
             && self.task.is_none()
-            && self.children.is_empty()
+            && self.below == Below::default()
+    }
+}
+
+impl<R> Default for Node<R> {
+    fn default() -> Self {
+        Self {
+            children: Children::default(),
+            tracked: None,
+            activity: None,
+        }
+    }
+}
+
+impl<R> Node<R> {
+    fn is_empty(&self) -> bool {
+        self.tracked.is_none() && self.activity.is_none() && self.children.is_empty()
+    }
+
+    fn lease(&self) -> Option<LeaseState> {
+        self.activity.as_ref().and_then(|activity| activity.lease)
+    }
+
+    fn below(&self) -> Below {
+        self.activity
+            .as_ref()
+            .map_or_else(Below::default, |activity| activity.below)
+    }
+
+    fn has_task(&self) -> bool {
+        self.activity
+            .as_ref()
+            .is_some_and(|activity| activity.task.is_some())
+    }
+
+    fn task_mut(&mut self) -> Option<&mut Task> {
+        self.activity
+            .as_mut()
+            .and_then(|activity| activity.task.as_mut())
+    }
+
+    /// Requests for exactly this path, in arrival order.
+    fn waiters(&self) -> impl Iterator<Item = &Waiter<R>> {
+        self.activity
+            .iter()
+            .flat_map(|activity| activity.waiting.iter())
+    }
+
+    /// The in-flight state, created empty if absent. Call [`Self::settle`] after a change that
+    /// can empty it.
+    fn activity_mut(&mut self) -> &mut Activity<R> {
+        self.activity.get_or_insert_with(Box::default)
+    }
+
+    /// Drops the in-flight state once it is empty, so that a settled node costs only its
+    /// children and tracked root.
+    fn settle(&mut self) {
+        if self
+            .activity
+            .as_ref()
+            .is_some_and(|activity| activity.is_empty())
+        {
+            self.activity = None;
+        }
     }
 
     fn get<'a>(&self, mut components: impl Iterator<Item = &'a FileName>) -> Option<&Node<R>> {
@@ -427,7 +497,7 @@ impl<R> Node<R> {
                 // here. A read does not: it resolved to read because its content is tracked, and
                 // under a held write only excluded content is tracked, which the write leaves
                 // alone.
-                if root.mode == Mode::Write && self.lease.is_some() {
+                if root.mode == Mode::Write && self.lease().is_some() {
                     return true;
                 }
                 match self.children.get(name) {
@@ -436,15 +506,15 @@ impl<R> Node<R> {
                 }
             }
             None => {
-                if let Some(held) = self.lease
+                if let Some(held) = self.lease()
                     && !(root.mode == Mode::Read && held.mode() == Mode::Read)
                 {
                     return true;
                 }
                 match root.mode {
-                    Mode::Read => self.below.writes > 0,
+                    Mode::Read => self.below().writes > 0,
                     Mode::Write => {
-                        self.below.leases > 0
+                        self.below().leases > 0
                             && self.leased_below_outside(root, &mut root.path.to_buf())
                     }
                 }
@@ -457,11 +527,12 @@ impl<R> Node<R> {
     fn leased_below_outside(&self, root: &Root, path: &mut ProjectRelativePathBuf) -> bool {
         for (name, child) in &self.children {
             path.push(name);
-            let conflict = match child.lease {
+            let conflict = match child.lease() {
                 Some(LeaseState::Write) => true,
                 Some(LeaseState::Read { .. }) => !root.excludes(path),
                 None => false,
-            } || (child.below.leases > 0 && child.leased_below_outside(root, path));
+            } || (child.below().leases > 0
+                && child.leased_below_outside(root, path));
             path.pop();
             if conflict {
                 return true;
@@ -476,12 +547,8 @@ impl<R> Node<R> {
         at: &mut ProjectRelativePathBuf,
         out: &mut Vec<(u64, ProjectRelativePathBuf)>,
     ) {
-        out.extend(
-            self.waiting
-                .iter()
-                .map(|waiter| (waiter.ticket, at.clone())),
-        );
-        if self.below.waiting == 0 {
+        out.extend(self.waiters().map(|waiter| (waiter.ticket, at.clone())));
+        if self.below().waiting == 0 {
             return;
         }
         for (name, child) in &self.children {
@@ -493,10 +560,10 @@ impl<R> Node<R> {
 
     /// The paths of the nodes at or below this one, whose path is `at`, that hold a task.
     fn tasks_below(&self, at: &mut ProjectRelativePathBuf, out: &mut Vec<ProjectRelativePathBuf>) {
-        if self.task.is_some() {
+        if self.has_task() {
             out.push(at.clone());
         }
-        if self.below.tasks == 0 {
+        if self.below().tasks == 0 {
             return;
         }
         for (name, child) in &self.children {
@@ -752,7 +819,8 @@ impl<R> DiskTree<R> {
     fn adjust_below(&mut self, path: &ProjectRelativePath, f: impl Fn(&mut Below)) {
         let mut node = &mut self.root;
         for name in path.iter() {
-            f(&mut node.below);
+            f(&mut node.activity_mut().below);
+            node.settle();
             node = node
                 .children
                 .get_mut(name)
@@ -784,6 +852,7 @@ impl<R> DiskTree<R> {
         } else {
             self.root
                 .get_or_insert(path.iter())
+                .activity_mut()
                 .waiting
                 .push_back(Waiter {
                     id,
@@ -811,7 +880,7 @@ impl<R> DiskTree<R> {
     /// Whether `path` is a tracked root that nothing holds or waits for.
     fn is_freed(&self, path: &ProjectRelativePath) -> bool {
         self.root.get(path.iter()).is_some_and(|node| {
-            node.tracked.is_some() && node.lease.is_none() && node.waiting.is_empty()
+            node.tracked.is_some() && node.lease().is_none() && node.waiters().next().is_none()
         })
     }
 
@@ -833,7 +902,7 @@ impl<R> DiskTree<R> {
             if let Some(task) = self
                 .root
                 .get_mut(root.iter())
-                .and_then(|node| node.task.as_mut())
+                .and_then(|node| node.task_mut())
             {
                 task.cancel();
             }
@@ -963,10 +1032,11 @@ impl<R> DiskTree<R> {
         let Some(node) = self.root.get_mut(path.iter()) else {
             return effects;
         };
-        let Some(position) = node.waiting.iter().position(|waiter| waiter.id == id) else {
+        let Some(position) = node.waiters().position(|waiter| waiter.id == id) else {
             return effects;
         };
-        node.waiting.remove(position);
+        node.activity_mut().waiting.remove(position);
+        node.settle();
         self.adjust_below(path, |below| below.waiting -= 1);
         self.prune(path);
         self.grant_waiting(path, &mut effects);
@@ -986,10 +1056,7 @@ impl<R> DiskTree<R> {
     /// Nothing held, nothing waiting, no task left anywhere.
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
-        self.root.lease.is_none()
-            && self.root.waiting.is_empty()
-            && self.root.task.is_none()
-            && self.root.below == Below::default()
+        self.root.activity.is_none()
     }
 
     /// The mode and exclusions `want` would be granted with right now.
@@ -1056,7 +1123,7 @@ impl<R> DiskTree<R> {
                 let waiter = self
                     .root
                     .get(path.iter())
-                    .and_then(|node| node.waiting.iter().find(|waiter| waiter.ticket == earlier))
+                    .and_then(|node| node.waiters().find(|waiter| waiter.ticket == earlier))
                     .expect("the waiter was just found there");
                 conflicts(root, &self.resolve(&path, &waiter.want))
             })
@@ -1069,11 +1136,7 @@ impl<R> DiskTree<R> {
         let mut node = &self.root;
         let mut at = ProjectRelativePathBuf::unchecked_new(String::new());
         for name in path.iter() {
-            out.extend(
-                node.waiting
-                    .iter()
-                    .map(|waiter| (waiter.ticket, at.clone())),
-            );
+            out.extend(node.waiters().map(|waiter| (waiter.ticket, at.clone())));
             match node.children.get(name) {
                 Some(child) => {
                     node = child;
@@ -1130,7 +1193,7 @@ impl<R> DiskTree<R> {
             let want = self
                 .root
                 .get(at.iter())
-                .and_then(|node| node.waiting.iter().find(|waiter| waiter.ticket == ticket))
+                .and_then(|node| node.waiters().find(|waiter| waiter.ticket == ticket))
                 .map(|waiter| waiter.want.clone())
                 .expect("the waiter was just found there");
             // Resolved against the tree as the grants before it in this pass left it, so that a
@@ -1144,11 +1207,15 @@ impl<R> DiskTree<R> {
                 .get_mut(at.iter())
                 .expect("the waiter was just found there");
             let position = node
-                .waiting
-                .iter()
+                .waiters()
                 .position(|waiter| waiter.ticket == ticket)
                 .expect("the waiter was just found there");
-            let waiter = node.waiting.remove(position).expect("position is in range");
+            let waiter = node
+                .activity_mut()
+                .waiting
+                .remove(position)
+                .expect("position is in range");
+            node.settle();
             self.adjust_below(&at, |below| below.waiting -= 1);
             let grant = self.grant(root, &mut effects.change);
             effects.grants.push((waiter.reply, grant));
@@ -1162,7 +1229,7 @@ impl<R> DiskTree<R> {
         let mut at = ProjectRelativePathBuf::unchecked_new(String::new());
         let mut reached = true;
         for name in path.iter() {
-            if node.task.is_some() {
+            if node.has_task() {
                 holders.push(at.clone());
             }
             match node.children.get(name) {
@@ -1185,7 +1252,13 @@ impl<R> DiskTree<R> {
                 .root
                 .get_mut(holder.iter())
                 .expect("the task was just found there");
-            taken.push(node.task.take().expect("the task was just found there"));
+            taken.push(
+                node.activity_mut()
+                    .task
+                    .take()
+                    .expect("the task was just found there"),
+            );
+            node.settle();
             self.adjust_below(&holder, |below| below.tasks -= 1);
             self.prune(&holder);
         }
@@ -1198,17 +1271,17 @@ impl<R> DiskTree<R> {
         let root = task.root().to_buf();
         let node = self.root.get_or_insert(root.iter());
         assert!(
-            node.task.is_none(),
+            !node.has_task(),
             "lease invariant broken: two tasks handed back for `{root}`"
         );
-        node.task = Some(task);
+        node.activity_mut().task = Some(task);
         self.adjust_below(&root, |below| below.tasks += 1);
     }
 
     /// Records a lease at the path; the caller has established that it conflicts with nothing.
     fn insert_lease(&mut self, path: &ProjectRelativePath, mode: Mode) {
         let node = self.root.get_or_insert(path.iter());
-        let (state, newly_leased) = match (node.lease, mode) {
+        let (state, newly_leased) = match (node.lease(), mode) {
             (None, Mode::Read) => (LeaseState::Read { holders: 1 }, true),
             (Some(LeaseState::Read { holders }), Mode::Read) => (
                 LeaseState::Read {
@@ -1221,7 +1294,7 @@ impl<R> DiskTree<R> {
                 panic!("lease invariant broken: granting {requested:?} over {held:?}")
             }
         };
-        node.lease = Some(state);
+        node.activity_mut().lease = Some(state);
         if newly_leased {
             self.adjust_below(path, |below| {
                 below.leases += 1;
@@ -1238,7 +1311,7 @@ impl<R> DiskTree<R> {
             .root
             .get_mut(path.iter())
             .expect("lease invariant broken: releasing a path that is not leased");
-        let (state, was) = match node.lease {
+        let (state, was) = match node.lease() {
             Some(LeaseState::Read { holders }) if holders > 1 => (
                 Some(LeaseState::Read {
                     holders: holders - 1,
@@ -1248,7 +1321,8 @@ impl<R> DiskTree<R> {
             Some(held) => (None, Some(held.mode())),
             None => panic!("lease invariant broken: releasing a path that is not leased"),
         };
-        node.lease = state;
+        node.activity_mut().lease = state;
+        node.settle();
         if let Some(mode) = was {
             self.adjust_below(path, |below| {
                 below.leases -= 1;
@@ -1266,11 +1340,11 @@ impl<R> DiskTree<R> {
             .root
             .get_mut(path.iter())
             .expect("lease invariant broken: downgrading a path that is not leased");
-        match node.lease {
+        match node.lease() {
             Some(LeaseState::Write) => {}
             held => panic!("lease invariant broken: downgrading {held:?}"),
         }
-        node.lease = Some(LeaseState::Read { holders: 1 });
+        node.activity_mut().lease = Some(LeaseState::Read { holders: 1 });
         self.adjust_below(path, |below| below.writes -= 1);
     }
 }
@@ -1323,7 +1397,13 @@ impl<R> DiskTree<R> {
                 !(under_tracked && node.tracked.is_some()),
                 "a tracked root inside another"
             );
-            let write_here = matches!(node.lease, Some(LeaseState::Write));
+            assert!(
+                node.activity
+                    .as_ref()
+                    .is_none_or(|activity| !activity.is_empty()),
+                "an empty activity left on a node"
+            );
+            let write_here = matches!(node.lease(), Some(LeaseState::Write));
             let mut below = Below::default();
             for child in node.children.values() {
                 let under = walk(
@@ -1332,15 +1412,15 @@ impl<R> DiskTree<R> {
                     under_tracked || node.tracked.is_some(),
                     under_write || write_here,
                 );
-                below.leases += under.leases + child.lease.is_some() as u32;
+                below.leases += under.leases + child.lease().is_some() as u32;
                 below.writes +=
-                    under.writes + matches!(child.lease, Some(LeaseState::Write)) as u32;
-                below.waiting += under.waiting + child.waiting.len() as u32;
-                below.tasks += under.tasks + child.task.is_some() as u32;
+                    under.writes + matches!(child.lease(), Some(LeaseState::Write)) as u32;
+                below.waiting += under.waiting + child.waiters().count() as u32;
+                below.tasks += under.tasks + child.has_task() as u32;
             }
-            assert_eq!(node.below, below, "counters drifted");
-            if node.task.is_some() {
-                assert!(node.lease.is_none(), "a task parked at a leased node");
+            assert_eq!(node.below(), below, "counters drifted");
+            if node.has_task() {
+                assert!(node.lease().is_none(), "a task parked at a leased node");
                 assert!(
                     !under_write && below.writes == 0,
                     "a task parked around a held write"
@@ -1371,7 +1451,7 @@ mod tests {
     type Tree = DiskTree<u32>;
 
     /// See `tree_memory_per_root_stays_small`.
-    const BYTES_PER_ROOT_BOUND: usize = 700;
+    const BYTES_PER_ROOT_BOUND: usize = 400;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())
@@ -1436,8 +1516,8 @@ mod tests {
         let tree = buck_out_shaped_tree(targets, outputs);
         let bytes = allocative::size_of_unique_allocated_data(&tree);
         let per_root = bytes / (targets * outputs);
-        // With a hash map per node this shape cost 1,238 bytes per root, most of it empty
-        // buckets; with `Children` it costs 483.
+        // With a hash map per node and in-flight state inline, this shape cost 1,238 bytes per
+        // root, most of it empty buckets. With `Children` and `Activity` it costs 297.
         assert!(
             per_root < BYTES_PER_ROOT_BOUND,
             "{per_root} bytes per tracked root, expected under {BYTES_PER_ROOT_BOUND}"
@@ -1830,7 +1910,7 @@ mod tests {
         h.granted(2, "d/b", Want::Write);
         assert_eq!(roots(&h.tree), vec!["d/a"]);
         assert!(matches!(
-            h.tree.root.get(path("d/a").iter()).unwrap().lease,
+            h.tree.root.get(path("d/a").iter()).unwrap().lease(),
             Some(LeaseState::Read { holders: 1 })
         ));
         h.finish();

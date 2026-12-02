@@ -37,6 +37,7 @@ use buck2_settings::BuckSettings;
 use buck2_settings::ResolvedSettings;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dupe::Dupe;
+use futures::future::LocalBoxFuture;
 use superconsole::Stdin;
 use tokio::runtime::Runtime;
 
@@ -62,6 +63,11 @@ use crate::exit_result::ExitResult;
 use crate::immediate_config::ImmediateConfigContext;
 use crate::streaming::StreamingCommand;
 
+/// Launches the in-process daemon. The future resolves to `Ok` once the daemon accepts
+/// connections.
+pub type StartInProcessDaemon =
+    Box<dyn FnOnce() -> LocalBoxFuture<'static, buck2_error::Result<()>> + Send + Sync>;
+
 pub struct ClientCommandContext<'a> {
     init: fbinit::FacebookInit,
     pub immediate_config: &'a ImmediateConfigContext<'a>,
@@ -69,11 +75,7 @@ pub struct ClientCommandContext<'a> {
     pub working_dir: AbsWorkingDir,
     pub verbosity: Verbosity,
     pub start_time: SystemTime,
-    /// When set, this function is called to launch in process daemon.
-    /// The function returns `Ok` when daemon successfully started
-    /// and ready to accept connections.
-    pub(crate) start_in_process_daemon:
-        Option<Box<dyn FnOnce() -> buck2_error::Result<()> + Send + Sync>>,
+    pub(crate) start_in_process_daemon: Option<StartInProcessDaemon>,
     pub(crate) argv: Argv,
     pub trace_id: TraceId,
     stdin: &'a mut Stdin,
@@ -136,7 +138,7 @@ impl<'a> ClientCommandContext<'a> {
         working_dir: AbsWorkingDir,
         verbosity: Verbosity,
         start_time: SystemTime,
-        start_in_process_daemon: Option<Box<dyn FnOnce() -> buck2_error::Result<()> + Send + Sync>>,
+        start_in_process_daemon: Option<StartInProcessDaemon>,
         argv: Argv,
         trace_id: TraceId,
         stdin: &'a mut Stdin,

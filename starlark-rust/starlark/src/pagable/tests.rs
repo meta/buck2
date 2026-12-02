@@ -2245,6 +2245,31 @@ fn test_record_of_a_type_in_a_static_heap_round_trip() -> crate::Result<()> {
     Ok(())
 }
 
+/// An enum that is declared in Rust: its type and its values live in a static heap.
+#[derive(crate::values::enumeration::Enum)]
+enum PagableTestColor {
+    Red,
+    Green,
+}
+
+/// A value of an enum type that lives in a static heap comes back from a page as that value
+/// object, not as a copy of it.
+#[test]
+fn test_value_of_an_enum_type_in_a_static_heap_round_trip() -> crate::Result<()> {
+    for (label, color) in [PagableTestColor::Red, PagableTestColor::Green]
+        .into_iter()
+        .enumerate()
+    {
+        let value = crate::values::enumeration::declared::value(&color).to_value();
+        let restored = assert_static_value_round_trip(value, label)?;
+        assert_eq!(
+            restored.to_repr(),
+            ["PagableTestColor(\"red\")", "PagableTestColor(\"green\")"][label]
+        );
+    }
+    Ok(())
+}
+
 /// The object that `type_symbol` sets for a type is the one that the type's block registered
 /// as a static value.
 #[test]

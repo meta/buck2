@@ -61,6 +61,7 @@ use crate::typing::user::TyUserParams;
 use crate::values::Freeze;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
+use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
@@ -264,6 +265,29 @@ impl<'v> EnumType<'v> {
             elements,
             |typ| heap.alloc_representation(typ),
             |value| heap.alloc(value).to_value(),
+        )
+    }
+}
+
+impl<'v> FrozenEnumType<'v> {
+    /// An enum type that is frozen and called `name` from the start, where one made by
+    /// `enum(..)` is named by the first variable it is assigned to and frozen with its
+    /// module. It is what an enum type [declared in Rust](crate::values::enumeration::declared)
+    /// is.
+    pub(super) fn named(
+        name: &str,
+        id: TypeInstanceId,
+        elements: &[&str],
+        heap: FrozenHeap<'v>,
+    ) -> crate::Result<ValueTyped<'v, FrozenEnumType<'v>>> {
+        Self::new_with(
+            id,
+            EnumVariantFrozen {
+                data: Some(named_type_data(name, id, elements.iter().copied())?),
+            },
+            elements.iter().map(|x| heap.alloc_str(x)).collect(),
+            |typ| heap.alloc_representation(typ),
+            |value| heap.alloc_representation(value).to_value(),
         )
     }
 }

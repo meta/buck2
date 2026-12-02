@@ -16,6 +16,7 @@
  */
 
 mod docs;
+mod enumeration;
 mod freeze;
 mod macro_item;
 mod module;

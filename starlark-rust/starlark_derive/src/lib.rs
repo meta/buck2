@@ -25,6 +25,7 @@ use proc_macro::TokenStream;
 mod any_lifetime;
 mod bc;
 mod constructor;
+mod enumeration;
 mod freeze;
 mod members;
 mod membership;
@@ -232,6 +233,16 @@ pub fn derive_no_serialize(input: proc_macro::TokenStream) -> proc_macro::TokenS
 #[proc_macro_derive(UnpackValue)]
 pub fn derive_unpack_value(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     unpack_value::derive_unpack_value(input)
+}
+
+/// Declares an enum in Rust: on an enum of unit variants, the enum type with one element for
+/// each variant, which a Starlark program cannot tell from one made by `enum(..)`. The element
+/// of a variant is its name in snake case, or what `#[enumeration(value = "..")]` says.
+///
+/// See `starlark::values::enumeration::DeclaredEnum`.
+#[proc_macro_derive(Enum, attributes(enumeration))]
+pub fn derive_enum(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    enumeration::derive_enum(input)
 }
 
 /// Declares a record in Rust: on a struct whose fields are `ValueOf<'v, T>` handles, the

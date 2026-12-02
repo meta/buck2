@@ -282,17 +282,22 @@ def build_apk(
             ),
         )
 
+    fast_packaging = android_toolchain.apk_builder_fast_packaging
     if packaging_options:
         for key, value in packaging_options.items():
             if key == "excluded_resources":
                 apk_builder_args.add("--excluded-resources", actions.write(name_prefix + "excluded_resources.txt", value, has_content_based_path = False))
             elif key == "uncompressed_files":
                 apk_builder_args.add("--uncompressed-files", actions.write(name_prefix + "uncompressed_files.txt", value, has_content_based_path = False))
+            elif key == "fast_packaging":
+                if len(value) != 1 or value[0] not in ("true", "false"):
+                    fail("packaging_options 'fast_packaging' must be exactly one of 'true' or 'false'")
+                fast_packaging = value[0] == "true"
             else:
-                fail("Only 'excluded_resources' and 'uncompressed_files' are supported in packaging_options right now!")
+                fail("Only 'excluded_resources', 'uncompressed_files' and 'fast_packaging' are supported in packaging_options right now!")
 
     weight = 1
-    if android_toolchain.apk_builder_fast_packaging:
+    if fast_packaging:
         apk_builder_args.add(
             "--fast-packaging",
             "--compression-threads",

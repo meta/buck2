@@ -1612,8 +1612,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       if (replaced.owner.replace('/', '.') in clearedConsts) continue
       val position = replaced.position
       messageCollector.report(
-          if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-          else CompilerMessageSeverity.ERROR,
+          missingDependency(
+              if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
+              else CompilerMessageSeverity.ERROR,
+          ),
           "Kosabi ABI validation: `${replaced.owner}` is a const val whose initializer " +
               "source-only ABI generation could not evaluate: ${replaced.detail}. Its " +
               "ConstantValue attribute would not be the real constant, so consumers that " +

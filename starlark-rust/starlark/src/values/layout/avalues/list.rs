@@ -118,6 +118,8 @@ impl<'v> AValue<'v> for AValueFrozenList {
 
     type ExtraElem = Value<'v>;
 
+    const IN_FROZEN_HEAP: bool = true;
+
     fn extra_len(value: &ListGen<FrozenListData<'v>>) -> usize {
         value.0.len()
     }

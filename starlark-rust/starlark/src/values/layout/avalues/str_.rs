@@ -72,6 +72,9 @@ impl<'v> AValue<'v> for StarlarkStrAValue {
 
     const IS_STR: bool = true;
 
+    // Strings of both heaps and the static strings are of this one kind.
+    const IN_FROZEN_HEAP: bool = true;
+
     fn visit_extra_allocative<'a, 'b: 'a>(
         value: &Self::StarlarkValue,
         visitor: &'a mut Visitor<'b>,

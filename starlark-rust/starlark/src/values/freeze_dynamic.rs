@@ -363,6 +363,7 @@ impl<'fv> FreezeSlot<'fv> {
                 "a string cannot be published through a freeze slot"
             )
         };
+        const { assert!(A::IN_FROZEN_HEAP) };
         #[cfg(debug_assertions)]
         let reserved = self.reserved_size();
         let header = self.pointer.cast::<AValueHeader>();

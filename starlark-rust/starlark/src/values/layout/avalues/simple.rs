@@ -86,6 +86,8 @@ impl<'v, T: AValueSimpleBound<'v>> AValue<'v> for AValueFrozen<T> {
 
     type ExtraElem = ();
 
+    const IN_FROZEN_HEAP: bool = true;
+
     fn extra_len(_value: &T) -> usize {
         0
     }

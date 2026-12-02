@@ -134,6 +134,8 @@ impl<'v, T: AnyArrayRegistered + for<'fv> StarlarkPagable<'fv>> AValue<'v> for A
     type StarlarkValue = AnyArray<T>;
     type ExtraElem = T;
 
+    const IN_FROZEN_HEAP: bool = true;
+
     fn extra_len(value: &AnyArray<T>) -> usize {
         value.len
     }

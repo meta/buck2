@@ -106,6 +106,10 @@ pub(crate) trait AValue<'v>: Sized + 'v {
     /// Type is `StarlarkStr`.
     const IS_STR: bool = false;
 
+    /// Whether a frozen heap holds values of this kind. A frozen heap takes no other kind:
+    /// each of its allocations checks this when it is compiled.
+    const IN_FROZEN_HEAP: bool = false;
+
     /// Memory size of starlark value including `AValueHeader`.
     fn alloc_size_for_extra_len(extra_len: usize) -> ValueAllocSize {
         assert!(

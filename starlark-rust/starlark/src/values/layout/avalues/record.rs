@@ -106,6 +106,8 @@ impl<'v> AValue<'v> for AValueFrozenRecord {
 
     type ExtraElem = Value<'v>;
 
+    const IN_FROZEN_HEAP: bool = true;
+
     fn extra_len(value: &Record<'v>) -> usize {
         value.len()
     }

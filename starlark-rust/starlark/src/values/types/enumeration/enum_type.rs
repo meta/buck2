@@ -67,6 +67,7 @@ use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
+use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::dict::value::ValueStr;
 use crate::values::enumeration::matcher::EnumTypeMatcher;
@@ -445,7 +446,7 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
     }
 
     unsafe fn iterate(this: Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        Ok(this.into())
+        Ok(ValueOf::from(this).to_value())
     }
 
     unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {

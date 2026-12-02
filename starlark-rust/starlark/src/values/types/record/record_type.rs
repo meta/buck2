@@ -63,6 +63,7 @@ use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::Trace;
 use crate::values::Value;
+use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::function::FUNCTION_TYPE;
 use crate::values::record::Record;
@@ -404,7 +405,9 @@ impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
                         }
                     };
                 }
-                Ok(eval.heap().alloc_record(this.into(), values))
+                Ok(eval
+                    .heap()
+                    .alloc_record(ValueOf::from(this).to_value(), values))
             })
         })
     }

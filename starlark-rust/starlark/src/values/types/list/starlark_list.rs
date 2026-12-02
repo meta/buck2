@@ -150,10 +150,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkList<'v, T> {
     }
 }
 
-impl<'v, T> From<StarlarkList<'v, T>> for Value<'v> {
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkList<'v, T>> for ValueOf<'v, StarlarkList<'v, T>> {
     #[inline]
-    fn from(list: StarlarkList<'v, T>) -> Value<'v> {
-        list.repr.to_value()
+    fn from(list: StarlarkList<'v, T>) -> Self {
+        list.handle()
     }
 }
 

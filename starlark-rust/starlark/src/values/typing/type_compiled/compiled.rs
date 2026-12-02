@@ -191,10 +191,10 @@ impl TypeMatcher for DummyTypeMatcher {
 // Register the canonical (`DummyTypeMatcher`) variant. Other matchers'
 // `Canonical` points here.
 
-impl<'v> From<TypeCompiled<'v>> for Value<'v> {
+impl<'v> From<TypeCompiled<'v>> for ValueOf<'v, TypeCompiled<'v>> {
     #[inline]
-    fn from(x: TypeCompiled<'v>) -> Value<'v> {
-        x.to_inner()
+    fn from(x: TypeCompiled<'v>) -> Self {
+        ValueOf::new_unchecked(x.0)
     }
 }
 
@@ -324,7 +324,7 @@ impl<'v> AllocValue<'v> for TypeCompiled<'v> {
     type Type = Self;
 
     fn alloc_value(self, _heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
-        ValueOf::new_unchecked(self.0)
+        self.into()
     }
 }
 

@@ -70,6 +70,7 @@ use crate::values::StringValue;
 use crate::values::Trace;
 use crate::values::Value;
 use crate::values::ValueError;
+use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::error::ControlError;
 use crate::values::function::FUNCTION_TYPE;
@@ -220,7 +221,8 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 /// A type is a type expression: [`StarlarkTypeExpr`] is a supertrait, and its
 /// [`Get`](StarlarkTypeExpr::Get) and [`get`](StarlarkTypeExpr::get) are how a value is read
 /// as the type. `#[starlark_value]` writes that impl next to this one; a block that reads
-/// its values in a way of its own writes `type Get` and `fn get` in the block.
+/// its values in a way of its own writes `type Get` and `fn get` in the block, and next to it
+/// the conversion from that `Get` to the type's handle, `ValueOf<'v, Self>`.
 ///
 /// # The receiver
 ///
@@ -276,7 +278,7 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 #[allow(non_upper_case_globals, non_snake_case)] // For generated members.
 pub trait StarlarkType<'v>:
     'v
-    + StarlarkTypeExpr<'v, Get: Copy + Into<Value<'v>>>
+    + StarlarkTypeExpr<'v, Get: Copy + Into<ValueOf<'v, Self>>>
     + StarlarkTypeExprStable<'v>
     + ProvidesStaticType<'v>
     + Debug
@@ -404,7 +406,12 @@ pub trait StarlarkType<'v>:
         // Rust won't return Err when writing to a String, so safe unwrap
         // The representation's `Display`. `Value`'s own `Display` is this behind the guard
         // against cycles, which the caller of this method already holds.
-        write!(collector, "{}", this.into().get_ref().as_display()).unwrap()
+        write!(
+            collector,
+            "{}",
+            this.into().to_value().get_ref().as_display()
+        )
+        .unwrap()
     }
 
     /// Invoked to print `repr` when a cycle is the object stack is detected.
@@ -421,7 +428,7 @@ pub trait StarlarkType<'v>:
 
     /// String used when printing call stack. `repr(self)` by default.
     fn name_for_call_stack(this: Self::Get) -> String {
-        this.into().to_repr()
+        this.into().to_value().to_repr()
     }
 
     /// Convert self to a boolean, as returned by the bool() function.

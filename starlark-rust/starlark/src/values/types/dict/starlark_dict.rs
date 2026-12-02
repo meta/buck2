@@ -172,10 +172,12 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> UnpackValue<'v>
     }
 }
 
-impl<'v, K, V> From<StarlarkDict<'v, K, V>> for Value<'v> {
+impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> From<StarlarkDict<'v, K, V>>
+    for ValueOf<'v, StarlarkDict<'v, K, V>>
+{
     #[inline]
-    fn from(dict: StarlarkDict<'v, K, V>) -> Value<'v> {
-        dict.repr.to_value()
+    fn from(dict: StarlarkDict<'v, K, V>) -> Self {
+        dict.handle()
     }
 }
 

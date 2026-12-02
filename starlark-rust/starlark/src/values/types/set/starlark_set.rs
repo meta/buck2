@@ -141,10 +141,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkSet<'v, T> {
     }
 }
 
-impl<'v, T> From<StarlarkSet<'v, T>> for Value<'v> {
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkSet<'v, T>> for ValueOf<'v, StarlarkSet<'v, T>> {
     #[inline]
-    fn from(set: StarlarkSet<'v, T>) -> Value<'v> {
-        set.repr.to_value()
+    fn from(set: StarlarkSet<'v, T>) -> Self {
+        set.handle()
     }
 }
 

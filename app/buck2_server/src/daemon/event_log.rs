@@ -16,7 +16,9 @@
 
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -31,6 +33,7 @@ use buck2_core::error::SoftErrorContext;
 use buck2_core::error::with_soft_error_context;
 use buck2_core::soft_error;
 use buck2_error::BuckErrorOptionContext;
+use buck2_error::buck2_error;
 use buck2_event_log::write::EventLogFiles;
 use buck2_event_log::write::WriteEventLog;
 use buck2_events::BuckEvent;
@@ -43,6 +46,7 @@ use buck2_fs::working_dir::AbsWorkingDir;
 use buck2_settings::InvocationBuckSettings;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dupe::Dupe;
+use prost::Message;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -50,31 +54,45 @@ use tokio::sync::oneshot;
 /// How often the events written so far are flushed to the log, as the client does for its own.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How many bytes of events, as the log encodes them, wait to be written before the daemon
+/// reports it. The queue has no bound: this is the memory a command's log takes from the
+/// daemon when the writer falls behind.
+const LARGE_QUEUE_BYTES: usize = 256 << 20;
+
 /// How long a command's result waits for the log to be flushed, so that it can say how big
 /// the log is. A writer that is further behind than this does not hold the result.
 const RESULT_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
 /// What waits to be written.
 enum Queued {
-    /// An event or the command's result.
-    Event(Event),
+    /// An event or the command's result, and how many bytes it counts for in the queue.
+    Event(Event, usize),
     /// A request to flush the log once what was queued before this is written. It is
     /// answered when that is done.
     Flush(oneshot::Sender<()>),
 }
 
+/// What the two ends of the queue of events to write share.
+struct Queue {
+    queued_bytes: AtomicUsize,
+    /// Set once more than `large_queue_bytes` have waited to be written, for the writer to
+    /// report.
+    large: AtomicBool,
+    /// How many bytes of the log, compressed, are in its file.
+    written_bytes: Arc<AtomicU64>,
+}
+
 /// Gives a command's events to the task that writes them to the daemon's event log.
 pub(crate) struct DaemonEventLogSender {
     events: UnboundedSender<Queued>,
-    /// How many bytes of the log, compressed, are in its file.
-    written_bytes: Arc<AtomicU64>,
+    queue: Arc<Queue>,
+    large_queue_bytes: usize,
 }
 
 /// The events of a command that are to be written to the daemon's event log.
 pub(crate) struct DaemonEventLogEvents {
     events: UnboundedReceiver<Queued>,
-    /// Where the writer counts the bytes of the log, compressed, that are in its file.
-    written_bytes: Arc<AtomicU64>,
+    queue: Arc<Queue>,
     /// When the queue was made, which is before the command's first event. It is the start
     /// time in the log's header.
     started: SystemTime,
@@ -104,16 +122,28 @@ impl DaemonEventLogFlusher {
 pub(crate) fn daemon_event_log(
     soft_errors: Arc<SoftErrorContext>,
 ) -> (DaemonEventLogSender, DaemonEventLogEvents) {
+    queue(LARGE_QUEUE_BYTES, soft_errors)
+}
+
+fn queue(
+    large_queue_bytes: usize,
+    soft_errors: Arc<SoftErrorContext>,
+) -> (DaemonEventLogSender, DaemonEventLogEvents) {
     let (send, recv) = tokio::sync::mpsc::unbounded_channel();
-    let written_bytes = Arc::new(AtomicU64::new(0));
+    let queue = Arc::new(Queue {
+        queued_bytes: AtomicUsize::new(0),
+        large: AtomicBool::new(false),
+        written_bytes: Arc::new(AtomicU64::new(0)),
+    });
     (
         DaemonEventLogSender {
             events: send,
-            written_bytes: written_bytes.dupe(),
+            queue: queue.dupe(),
+            large_queue_bytes,
         },
         DaemonEventLogEvents {
             events: recv,
-            written_bytes,
+            queue,
             started: SystemTime::now(),
             soft_errors,
         },
@@ -137,18 +167,25 @@ impl DaemonEventLogSender {
     /// in its file by now, which is how the client learns the size of a log it does not
     /// write.
     fn send(&self, event: &mut Event) {
-        match event {
-            Event::Buck(..) => {}
+        let bytes = match event {
+            Event::Buck(event) => event.event().encoded_len(),
             Event::CommandResult(result) => {
-                result.event_log_size_bytes = Some(self.written_bytes.load(Ordering::Relaxed));
+                result.event_log_size_bytes =
+                    Some(self.queue.written_bytes.load(Ordering::Relaxed));
+                0
             }
             Event::PartialResult(..) => return,
-        }
+        };
         // The log ends at the command's result, and events can follow it.
         if self.events.is_closed() {
             return;
         }
-        let _ignored = self.events.send(Queued::Event(event.clone()));
+        if self.queue.queued_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes
+            > self.large_queue_bytes
+        {
+            self.queue.large.store(true, Ordering::Relaxed);
+        }
+        let _ignored = self.events.send(Queued::Event(event.clone(), bytes));
     }
 }
 
@@ -226,7 +263,7 @@ impl DaemonEventLogEvents {
             command_name: client_ctx.command_name.clone(),
             retained_event_logs: settings.event_log.retained_logs(),
         };
-        let written_bytes = Some(self.written_bytes.dupe());
+        let written_bytes = Some(self.queue.written_bytes.dupe());
         logs.push(writer(log, client_ctx, request, start_time, written_bytes)?);
 
         // The log is opened first, and the copies after it: opening the log removes the old
@@ -256,7 +293,16 @@ impl DaemonEventLogEvents {
     /// Waits for what is queued and appends it to `batch`. Returns false once no more can be
     /// queued.
     async fn recv(&mut self, batch: &mut Vec<Queued>) -> bool {
-        self.events.recv_many(batch, 1000).await != 0
+        let received = batch.len();
+        if self.events.recv_many(batch, 1000).await == 0 {
+            return false;
+        }
+        for queued in &batch[received..] {
+            if let Queued::Event(_, bytes) = queued {
+                self.queue.queued_bytes.fetch_sub(*bytes, Ordering::Relaxed);
+            }
+        }
+        true
     }
 }
 
@@ -347,9 +393,9 @@ async fn write_batch(logs: &mut Logs, batch: Vec<Queued>) -> bool {
     let mut buck_events = Vec::with_capacity(batch.len());
     for queued in batch {
         match queued {
-            Queued::Event(Event::Buck(event)) => buck_events.push(Arc::new(event)),
-            Queued::Event(Event::PartialResult(..)) => {}
-            Queued::Event(Event::CommandResult(result)) => {
+            Queued::Event(Event::Buck(event), _) => buck_events.push(Arc::new(event)),
+            Queued::Event(Event::PartialResult(..), _) => {}
+            Queued::Event(Event::CommandResult(result), _) => {
                 logs.write(Write::Events(&buck_events)).await;
                 logs.write(Write::Result(&result)).await;
                 return false;
@@ -371,6 +417,7 @@ async fn write_batch(logs: &mut Logs, batch: Vec<Queued>) -> bool {
 async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents) {
     let mut flush = tokio::time::interval(FLUSH_INTERVAL);
     let mut batch = Vec::new();
+    let mut reported_large_queue = false;
     while !logs.all_failed() {
         tokio::select! {
             more = events.recv(&mut batch) => {
@@ -378,10 +425,33 @@ async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents) {
                     break;
                 }
             }
-            _ = flush.tick() => logs.write(Write::Flush).await,
+            _ = flush.tick() => {
+                logs.write(Write::Flush).await;
+                if !reported_large_queue && events.queue.large.load(Ordering::Relaxed) {
+                    reported_large_queue = true;
+                    report_large_queue(&events.soft_errors);
+                }
+            }
         }
     }
     logs.exit().await;
+}
+
+/// Reports to a command that the writer of the daemon's event log of it has fallen far
+/// behind.
+fn report_large_queue(soft_errors: &Arc<SoftErrorContext>) {
+    with_soft_error_context(Some(soft_errors.dupe()), || {
+        let _unused: buck2_error::Result<()> = try {
+            soft_error!(
+                "daemon_event_log_queue_large",
+                buck2_error!(
+                    buck2_error::ErrorTag::Tier0,
+                    "More than {LARGE_QUEUE_BYTES} bytes of events waited to be written to the \
+                    daemon's event log of this command"
+                )
+            );
+        };
+    })
 }
 
 /// Reports to a command that the daemon's event log of it lacks events, or does not exist.
@@ -404,7 +474,9 @@ mod tests {
             message: message.to_owned(),
         };
         Event::Buck(BuckEvent::new(
-            SystemTime::now(),
+            // One time for all of them: how big an event is depends on its time, and a queue's
+            // large size is given here as a number of these events.
+            SystemTime::UNIX_EPOCH,
             TraceId::null(),
             None,
             None,
@@ -431,10 +503,17 @@ mod tests {
         }
     }
 
-    /// The sink of a queue, the queue, and what the sink also sends every event to.
-    fn sink() -> (DaemonEventLogSink, DaemonEventLogEvents, ChannelEventSource) {
+    fn encoded_len(event: &Event) -> usize {
+        event.unpack_buck().unwrap().event().encoded_len()
+    }
+
+    /// The sink of a queue that is large with more than `large_queue_events` of
+    /// `event("..")`, the queue, and what the sink also sends every event to.
+    fn sink(
+        large_queue_events: usize,
+    ) -> (DaemonEventLogSink, DaemonEventLogEvents, ChannelEventSource) {
         let soft_errors = Arc::new(SoftErrorContext::new("", "").unwrap());
-        let (sender, events) = daemon_event_log(soft_errors);
+        let (sender, events) = queue(large_queue_events * encoded_len(&event("a")), soft_errors);
         let (source, client) = buck2_events::create_source_sink_pair();
         (sender.tee(Arc::new(client)), events, source)
     }
@@ -447,7 +526,7 @@ mod tests {
         received
             .into_iter()
             .filter_map(|queued| match queued {
-                Queued::Event(event) => Some(event),
+                Queued::Event(event, _) => Some(event),
                 Queued::Flush(..) => None,
             })
             .collect()
@@ -466,7 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_queue_holds_what_an_event_log_holds() {
-        let (sink, mut events, mut client) = sink();
+        let (sink, mut events, mut client) = sink(10);
         sink.send(event("a"));
         sink.send(Event::PartialResult(Default::default()));
         sink.send(Event::CommandResult(Box::default()));
@@ -479,8 +558,8 @@ mod tests {
     /// client and in the log.
     #[tokio::test]
     async fn test_result_has_the_size_of_the_log_so_far() {
-        let (sink, mut events, mut client) = sink();
-        events.written_bytes.store(42, Ordering::Relaxed);
+        let (sink, mut events, mut client) = sink(10);
+        events.queue.written_bytes.store(42, Ordering::Relaxed);
         sink.send(Event::CommandResult(Box::default()));
 
         let size = |event: Option<Event>| match event {
@@ -496,9 +575,9 @@ mod tests {
     #[tokio::test]
     async fn test_flush_writes_what_is_queued_to_the_file() -> buck2_error::Result<()> {
         let dir = tempfile::tempdir()?;
-        let (sink, events, _client) = sink();
+        let (sink, events, _client) = sink(10);
         let flusher = sink.sender.flusher();
-        let written_bytes = events.written_bytes.dupe();
+        let written_bytes = events.queue.written_bytes.dupe();
         let files = EventLogFiles::Command {
             logdir: AbsNormPathBuf::try_from(dir.path().canonicalize()?)?,
             command_name: "build".to_owned(),
@@ -532,5 +611,33 @@ mod tests {
         assert!(file_bytes > 0);
         assert_eq!(written_bytes.load(Ordering::Relaxed), file_bytes);
         Ok(())
+    }
+
+    /// The queue has no bound. It says when more than its large size has waited in it, and
+    /// takes the events past that.
+    #[tokio::test]
+    async fn test_queue_takes_events_past_its_large_size() {
+        let (sink, mut events, _client) = sink(2);
+        sink.send(event("a"));
+        sink.send(event("b"));
+        assert!(!events.queue.large.load(Ordering::Relaxed));
+
+        sink.send(event("c"));
+        assert!(events.queue.large.load(Ordering::Relaxed));
+        assert_eq!(queued(&mut events).await, ["a", "b", "c"]);
+    }
+
+    /// Events that have been received no longer count towards the large size.
+    #[tokio::test]
+    async fn test_received_events_no_longer_wait() {
+        let (sink, mut events, _client) = sink(2);
+        sink.send(event("a"));
+        sink.send(event("b"));
+        assert_eq!(queued(&mut events).await, ["a", "b"]);
+
+        sink.send(event("c"));
+        sink.send(event("d"));
+        assert_eq!(queued(&mut events).await, ["c", "d"]);
+        assert!(!events.queue.large.load(Ordering::Relaxed));
     }
 }

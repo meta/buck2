@@ -285,7 +285,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
                 None => connect_buckd(connect_options, events_ctx, ctx.paths()?).await,
                 Some(start_in_process_daemon) => {
                     // Start in-process daemon, wait until it is ready to accept connections.
-                    start_in_process_daemon()?;
+                    start_in_process_daemon().await?;
 
                     // Do not attempt to spawn a daemon if connect failed.
                     // Connect should not fail.

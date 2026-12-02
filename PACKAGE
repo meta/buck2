@@ -1,8 +1,10 @@
 load("@fbcode_macros//build_defs:compilation_flags.bzl", "compilation_flags")
 load("@fbcode_macros//build_defs:python.bzl", "python")
+load("@fbcode_macros//build_defs:sanitizers.bzl", "sanitizers")
 load("@fbcode_macros//build_defs/lib:nvcc_build.bzl", "nvcc_build")
 load("@fbcode_macros//build_defs/lib:third_party.bzl", "third_party")
 load("@fbsource//tools/build_defs:rust_package_local.bzl", "rust_package_local")
+load("@fbsource//tools/build_defs:selects.bzl", "selects")
 load("@fbsource//tools/build_defs/rust:with_workspace.bzl", "with_rust_workspace")
 load("@fbsource//tools/target_determinator/macros:ci.bzl", "ci")
 load("@prelude//cfg/modifier:set_cfg_modifiers.bzl", "set_cfg_modifiers")
@@ -22,6 +24,14 @@ rust_package_local.set_rustc_flags(
         # `#[inline]`, which opts them out of sharing.
         "-Zshare-generics=yes",
     ]
+    # LeakSanitizer runs at the exit of every process that links the address sanitizer's
+    # runtime, and rustc is not told of that runtime, so `cfg(sanitize = "address")` is false
+    # there. `#[cfg(lsan)]` is how code in this tree tells the leak checker of memory that is
+    # kept until exit on purpose.
+    + selects.apply(
+        sanitizers.get_sanitizer_v2(),
+        lambda sanitizer: ["--cfg=lsan"] if sanitizer and "address" in sanitizer else [],
+    )
 )
 
 rust_package_local.set_clippy_configuration("//buck2:clippy_config")

@@ -64,6 +64,7 @@ rust_library(
                 },
             },
             "extra_check_cfgs": [
+                "cfg(lsan)",
                 "cfg(rust_nightly)",
                 "cfg(starlark_require_heap_names)",
             ],

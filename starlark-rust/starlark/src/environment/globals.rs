@@ -45,6 +45,7 @@ use crate::pagable::starlark_deserialize_context::StarlarkDeserializerImpl;
 use crate::stdlib;
 pub use crate::stdlib::LibraryExtension;
 use crate::typing::Ty;
+use crate::util::leak_check::OwnedByAStatic;
 use crate::values::AllocFrozenValue;
 use crate::values::FrozenHeap;
 use crate::values::HeapEdge;
@@ -731,6 +732,7 @@ impl GlobalsStatic {
     /// Get (or build, on first call) the [`Globals`] value.
     pub fn globals(&'static self) -> &'static Globals {
         self.cell.get_or_init(|| {
+            let _owned_by_a_static = OwnedByAStatic::start();
             GlobalsBuilder::new()
                 .with(self.init)
                 .build_named(GlobalFrozenHeapName { name: self.name })

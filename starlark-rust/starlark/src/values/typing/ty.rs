@@ -85,6 +85,29 @@ mod tests {
         assert::is_true("isinstance(eval_type(list), type)");
     }
 
+    /// What a program sees of the global that names a type with a constructor.
+    #[test]
+    fn test_global_of_a_type_with_a_constructor() {
+        assert::eq("'function'", "type(str)");
+        assert::eq("'function'", "type(list)");
+        assert::fail("str + 1", "not supported for types `function` and `int`");
+        assert::is_false("hasattr(str, 'type')");
+        assert::eq("'string'", "str.type");
+        assert::eq("['type']", "dir(str)");
+        assert::eq("'str'", "repr(str)");
+        assert::eq("'list'", "str(list)");
+        assert::is_true("str == str");
+        assert::is_false("str == list");
+        assert::is_false("str == len");
+        assert::eq("1", "{str: 1}[str]");
+        assert::is_true("isinstance(str, type)");
+        assert::eq("'list[int]'", "repr(list[int])");
+        assert::eq("'int | str'", "repr(int | str)");
+        assert::eq("'str'", "repr(eval_type(str))");
+        assert::eq("'1'", "f = str\nf(1)");
+        assert::is_true("bool(str)");
+    }
+
     #[test]
     fn test_pass() {
         assert::pass(

@@ -1414,6 +1414,11 @@ message InvocationStats {
   bool eligible_for_full_hybrid = 30;
   // Unset if the command did not wait for a command that ran at the same time.
   google.protobuf.Duration concurrent_command_blocking_duration = 31;
+  // Of the critical path of the build, from its `BuildGraphExecutionInfo`:
+  // how long it is, how much of that is paging in, and what computed it.
+  google.protobuf.Duration critical_path_duration = 32;
+  google.protobuf.Duration critical_path_page_in = 33;
+  optional string critical_path_backend = 34;
 }
 
 // A snapshot of current system state, with useful info.

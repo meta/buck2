@@ -162,8 +162,36 @@ impl InvocationStats {
                 }
                 _ => {}
             },
-            Data::Instant(..) | Data::Record(..) => {}
+            Data::Instant(instant) => {
+                if let Some(buck2_data::instant_event::Data::BuildGraphInfo(info)) = &instant.data {
+                    self.critical_path(info)?;
+                }
+            }
+            Data::Record(..) => {}
         }
+        Ok(())
+    }
+
+    fn critical_path(
+        &mut self,
+        info: &buck2_data::BuildGraphExecutionInfo,
+    ) -> buck2_error::Result<()> {
+        use buck2_data::critical_path_entry2::Entry;
+
+        let mut duration = Duration::default();
+        let mut page_in = Duration::default();
+        for node in &info.critical_path2 {
+            if let Some(d) = &node.duration {
+                let d = d.try_into_duration()?;
+                duration += d;
+                if matches!(node.entry, Some(Entry::PageIn(_))) {
+                    page_in += d;
+                }
+            }
+        }
+        self.counted.critical_path_duration = duration.try_into().ok();
+        self.counted.critical_path_page_in = page_in.try_into().ok();
+        self.counted.critical_path_backend = info.backend_name.clone();
         Ok(())
     }
 
@@ -386,6 +414,40 @@ mod tests {
         assert_eq!(stats.counted.materialization_files, 3);
         assert_eq!(stats.counted.analysis_count, 1);
         assert_eq!(stats.counted.load_count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn test_critical_path() -> buck2_error::Result<()> {
+        use buck2_data::critical_path_entry2::Entry;
+
+        let mut events = Events::new();
+        let mut stats = InvocationStats::default();
+        let entry = |secs, entry| buck2_data::CriticalPathEntry2 {
+            duration: Some(Duration::from_secs(secs).try_into().unwrap()),
+            entry: Some(entry),
+            ..Default::default()
+        };
+        let info = buck2_data::BuildGraphExecutionInfo {
+            critical_path2: vec![
+                entry(5, Entry::Analysis(Default::default())),
+                entry(2, Entry::PageIn(Default::default())),
+            ],
+            backend_name: Some("backend".to_owned()),
+            ..Default::default()
+        };
+        let instant = buck2_data::InstantEvent {
+            data: Some(info.into()),
+        };
+        stats.update(&events.event(1, instant.into()))?;
+
+        let secs = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+        assert_eq!(stats.counted.critical_path_duration, secs(7));
+        assert_eq!(stats.counted.critical_path_page_in, secs(2));
+        assert_eq!(
+            stats.counted.critical_path_backend.as_deref(),
+            Some("backend")
+        );
         Ok(())
     }
 }

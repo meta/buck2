@@ -24,7 +24,6 @@ use buck2_action_parallelism::ActionInterval;
 use buck2_cli_proto::command_result;
 use buck2_common::build_count::BuildCount;
 use buck2_common::build_count::BuildCountManager;
-use buck2_common::convert::ProstDurationExt;
 use buck2_common::invocation_paths::InvocationPaths;
 use buck2_core::buck2_env;
 use buck2_core::soft_error;
@@ -155,8 +154,6 @@ pub struct InvocationRecorder {
     re_session_id: Option<String>,
     re_experiment_name: Option<String>,
     persistent_cache_mode: Option<String>,
-    critical_path_duration: Option<Duration>,
-    critical_path_page_in: Option<Duration>,
     tags: Vec<String>,
     action_stats: ActionStats,
     /// What is counted from the events that a command emits for every action, analysis and
@@ -207,7 +204,6 @@ pub struct InvocationRecorder {
     /// How much of the event log the daemon had written when it sent the command's result,
     /// if the daemon writes the log.
     daemon_event_log_size_bytes: Option<u64>,
-    critical_path_backend: Option<String>,
     bxl_ensure_artifacts_duration: Option<prost_types::Duration>,
     install_duration: Option<prost_types::Duration>,
     install_device_metadata: Vec<buck2_data::DeviceMetadata>,
@@ -344,8 +340,6 @@ impl InvocationRecorder {
             re_session_id: None,
             re_experiment_name: None,
             persistent_cache_mode: None,
-            critical_path_duration: None,
-            critical_path_page_in: None,
             tags: vec![],
             action_stats: ActionStats::default(),
             stats: InvocationStats::default(),
@@ -391,7 +385,6 @@ impl InvocationRecorder {
             has_end_of_stream: false,
             compressed_event_log_size_bytes: None,
             daemon_event_log_size_bytes: None,
-            critical_path_backend: None,
             bxl_ensure_artifacts_duration: None,
             install_duration: None,
             install_device_metadata: Vec::new(),
@@ -1080,8 +1073,8 @@ impl InvocationRecorder {
             persistent_cache_mode: self.persistent_cache_mode.clone(),
             cli_args: self.cli_args.clone(),
             representative_config_flags: self.representative_config_flags.clone(),
-            critical_path_duration: self.critical_path_duration.and_then(|x| x.try_into().ok()),
-            critical_path_page_in: self.critical_path_page_in.and_then(|x| x.try_into().ok()),
+            critical_path_duration: self.stats.counted.critical_path_duration,
+            critical_path_page_in: self.stats.counted.critical_path_page_in,
             metadata: Some(metadata),
             tags: std::mem::take(&mut self.tags),
             run_local_count: self.action_stats.local_actions,
@@ -1207,7 +1200,7 @@ impl InvocationRecorder {
                         .unwrap_or_default()
                 },
             )),
-            critical_path_backend: self.critical_path_backend.take(),
+            critical_path_backend: self.stats.counted.critical_path_backend.take(),
             instant_command_is_success: None,
             bxl_ensure_artifacts_duration: self.bxl_ensure_artifacts_duration.take(),
             re_upload_bytes,
@@ -1802,33 +1795,6 @@ impl InvocationRecorder {
         Ok(())
     }
 
-    fn handle_build_graph_info(
-        &mut self,
-        info: &buck2_data::BuildGraphExecutionInfo,
-        _event: &BuckEvent,
-    ) -> buck2_error::Result<()> {
-        let mut duration = Duration::default();
-        let mut page_in = Duration::default();
-
-        for node in &info.critical_path2 {
-            if let Some(d) = &node.duration {
-                let d = d.try_into_duration()?;
-                duration += d;
-                if matches!(
-                    node.entry,
-                    Some(buck2_data::critical_path_entry2::Entry::PageIn(_))
-                ) {
-                    page_in += d;
-                }
-            }
-        }
-
-        self.critical_path_duration = Some(duration);
-        self.critical_path_page_in = Some(page_in);
-        self.critical_path_backend = info.backend_name.clone();
-        Ok(())
-    }
-
     fn handle_io_provider_info(
         &mut self,
         io_provider_info: &buck2_data::IoProviderInfo,
@@ -2275,9 +2241,6 @@ impl InvocationRecorder {
                 match instant.data.as_ref().internal_error("Missing `data`")? {
                     buck2_data::instant_event::Data::ReSession(session) => {
                         self.handle_re_session_created(session, event)
-                    }
-                    buck2_data::instant_event::Data::BuildGraphInfo(info) => {
-                        self.handle_build_graph_info(info, event)
                     }
                     buck2_data::instant_event::Data::TestDiscovery(discovery) => {
                         self.handle_test_discovery(discovery, event)

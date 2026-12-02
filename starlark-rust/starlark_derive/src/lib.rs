@@ -262,7 +262,9 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 ///   shape decides: no lifetimes is `simple` (both heaps), lifetimes
 ///   is `complex` (the unfrozen heap; both with `frozen_vtable`), `frozen_vtable` alone is
 ///   `frozen` (the frozen heap). `by_hand` writes nothing, for a representation that is built
-///   from a recipe rather than by value.
+///   from a recipe rather than by value. A block that is generic over a Rust type gets
+///   nothing without it; with it, the impls are written for the block's parameters with
+///   their bounds, and not with its `where` clause.
 /// - `type_expr = by_hand`: do not write the type's `StarlarkTypeExpr`,
 ///   `StarlarkTypeExprStable` and `Keyed` impls. For a type that writes them
 ///   itself because its Rust type is generic and only one instantiation is the `StarlarkType`:

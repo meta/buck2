@@ -82,13 +82,8 @@ use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::values::AllocFrozenRepresentation;
-use crate::values::AllocRepresentation;
-use crate::values::Allocator;
-use crate::values::FrozenAllocator;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-use crate::values::ValueTyped;
 
 /// A type that can be passed around as a Starlark [`Value`], but in most
 /// ways is uninteresting/opaque to Starlark. Constructed with
@@ -125,24 +120,8 @@ impl<'fv, T: StarlarkAnyBound> crate::pagable::StarlarkDeserialize<'fv> for Star
     }
 }
 
-#[starlark_value(type = "any")]
+#[starlark_value(type = "any", alloc = simple)]
 impl<'v, T: StarlarkAnyBound> StarlarkValue<'v> for StarlarkAny<T> {}
-
-impl<'v, T: StarlarkAnyBound> AllocRepresentation<'v> for StarlarkAny<T> {
-    type Repr = Self;
-
-    fn alloc(self, allocator: Allocator<'v>) -> ValueTyped<'v, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
-impl<'fv, T: StarlarkAnyBound> AllocFrozenRepresentation<'fv> for StarlarkAny<T> {
-    type Repr = Self;
-
-    fn alloc_frozen(self, allocator: FrozenAllocator<'fv>) -> ValueTyped<'fv, Self> {
-        allocator.alloc_simple(self)
-    }
-}
 
 impl<T: Debug + Send + Sync + 'static> Debug for StarlarkAny<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

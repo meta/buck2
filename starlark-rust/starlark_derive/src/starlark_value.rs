@@ -895,7 +895,8 @@ impl ImplStarlarkValue {
     /// type without lifetimes is simple, one with lifetimes is complex, a
     /// `frozen_vtable` type is a frozen form, `no_freeze` and `is_special` say what they say.
     /// `skip_vtable` on a type without lifetimes is an unfrozen type whose frozen form is
-    /// another type, so it is complex too.
+    /// another type, so it is complex too. A block that is generic over a type gets nothing
+    /// unless it says `alloc = ...`.
     fn alloc_impls(&self) -> proc_macro2::TokenStream {
         if self.impl_of == ImplOf::Type || self.has_fn("is_special") {
             return proc_macro2::TokenStream::new();
@@ -926,7 +927,9 @@ impl ImplStarlarkValue {
         };
         // The impl's own `where` clause is not copied: a `where Self: ProvidesStaticType<'v>`
         // would make the static type opaque inside the impl and fail the `for<'a>` bound of
-        // `alloc_simple`, and a type with only lifetime parameters needs no clause here.
+        // `alloc_simple`, and a type with only lifetime parameters needs no clause here. A
+        // block that is generic over a type carries what its allocation needs as bounds on
+        // its parameters.
         let lt = &self.lifetime_param;
         let params = &self.input.generics.params;
         let self_ty = &self.input.self_ty;

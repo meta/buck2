@@ -53,6 +53,8 @@ use pagable_storage::storage::sqlite::SqliteBackedPagableStorage;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::watch;
+use tokio::task::JoinError;
+use tokio::task::JoinSet;
 
 use crate::HashMap;
 use crate::core::graph::BackedSnapshot;
@@ -542,11 +544,10 @@ impl DiceStorage {
         if keys.is_empty() && roots.is_empty() {
             return Ok(());
         }
-        // Process this many keys in parallel at a time, limit peak RSS
-        const CHUNK_SIZE: usize = 32768;
         let finished = Arc::new(ArcSerCache::new());
         let rows_before = self.io_metrics.data_keys_out.load(Ordering::Relaxed);
         let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS");
+        let batch_size = page_out_batch_size(keys.len() + roots.len(), num_workers);
         let pending = Arc::new(PendingEvictions::default());
         let pending_roots = Arc::new(PendingRoots::default());
         let awaiting_commit = AwaitingCommit {
@@ -565,88 +566,72 @@ impl DiceStorage {
             .run(),
         ));
 
+        // A worker pages out one batch of keys, and the next batch starts as soon as any
+        // worker is free. One value can take as long as every other put together, when most
+        // of what the others reference is first reached through it: the batches after its
+        // own do not wait for it, and write much of what it references before it gets there.
+        let failure = |done: Result<anyhow::Result<()>, JoinError>| {
+            done.map_err(anyhow::Error::from)
+                .and_then(|result| result)
+                .err()
+        };
         let values = keys.into_iter().map(|(k, v)| PageOutItem::Value(k, v));
-        let mut remaining: Vec<_> = values
-            .chain(roots.into_iter().map(PageOutItem::Root))
-            .collect();
-        let mut worker_error = None;
-        while !remaining.is_empty() {
-            if cancelled() {
+        let mut remaining = values.chain(roots.into_iter().map(PageOutItem::Root));
+        let mut workers = JoinSet::new();
+        let mut errors: Vec<anyhow::Error> = Vec::new();
+        // Stop handing out batches that would cancel themselves at once if a command
+        // arrived, or once a worker has failed.
+        while errors.is_empty() && !cancelled() {
+            let items: Vec<_> = (&mut remaining)
+                .take(batch_size)
+                .map(|item| match item {
+                    PageOutItem::Value(k, v) => PageOutItem::Value((k, key_index.get(k).dupe()), v),
+                    PageOutItem::Root(root) => PageOutItem::Root(root),
+                })
+                .collect();
+            if items.is_empty() {
                 break;
             }
-            let split_at = remaining.len().min(CHUNK_SIZE);
-            let mut chunk = remaining.split_off(split_at);
-            std::mem::swap(&mut chunk, &mut remaining);
-
-            let worker_size = chunk.len().div_ceil(num_workers);
-            let mut chunk_iter = chunk.into_iter();
-            let mut handles = Vec::with_capacity(num_workers);
-
-            for _ in 0..num_workers {
-                // Stop spawning workers that would immediately cancel themselves if
-                // a command arrived mid-chunk.
-                if cancelled() {
-                    break;
-                }
-                let items: Vec<_> = (&mut chunk_iter)
-                    .take(worker_size)
-                    .map(|item| match item {
-                        PageOutItem::Value(k, v) => {
-                            PageOutItem::Value((k, key_index.get(k).dupe()), v)
-                        }
-                        PageOutItem::Root(root) => PageOutItem::Root(root),
-                    })
-                    .collect();
-                if items.is_empty() {
-                    break;
-                }
-                let storage = self.dupe();
-                let finished = finished.clone();
-                let state_handle = state_handle.dupe();
-                let pending = pending.dupe();
-                let pending_roots = pending_roots.dupe();
-                handles.push(tokio::spawn(async move {
-                    storage.page_out_chunk(
-                        items,
-                        &finished,
-                        &state_handle,
-                        &pending,
-                        &pending_roots,
-                        cancelled,
-                    )
-                }));
-            }
-
-            // Join every worker even after a failure - abandoning one mid-chunk
-            // would leave it writing and evicting concurrently with the flush
-            // below - and keep every error: they may have different root causes.
-            let mut chunk_errors: Vec<anyhow::Error> = Vec::new();
-            for handle in handles {
-                let result = match handle.await {
-                    Ok(result) => result,
-                    Err(join_error) => Err(join_error.into()),
-                };
-                if let Err(e) = result {
-                    chunk_errors.push(e);
-                }
-            }
-            if !chunk_errors.is_empty() {
-                worker_error = Some(if chunk_errors.len() == 1 {
-                    chunk_errors.pop().unwrap()
-                } else {
-                    anyhow::anyhow!(
-                        "{} page-out workers failed: {}",
-                        chunk_errors.len(),
-                        chunk_errors
-                            .iter()
-                            .map(|e| format!("{e:#}"))
-                            .collect::<Vec<_>>()
-                            .join("; ")
-                    )
-                });
-                break;
+            let storage = self.dupe();
+            let finished = finished.clone();
+            let state_handle = state_handle.dupe();
+            let pending = pending.dupe();
+            let pending_roots = pending_roots.dupe();
+            workers.spawn(async move {
+                storage.page_out_chunk(
+                    items,
+                    &finished,
+                    &state_handle,
+                    &pending,
+                    &pending_roots,
+                    cancelled,
+                )
+            });
+            if workers.len() == num_workers
+                && let Some(done) = workers.join_next().await
+            {
+                errors.extend(failure(done));
             }
         }
+        // Join every worker even after a failure - abandoning one mid-batch
+        // would leave it writing and evicting concurrently with the flush
+        // below - and keep every error: they may have different root causes.
+        while let Some(done) = workers.join_next().await {
+            errors.extend(failure(done));
+        }
+        let mut worker_error = if errors.len() > 1 {
+            Some(anyhow::anyhow!(
+                "{} page-out workers failed: {}",
+                errors.len(),
+                errors
+                    .iter()
+                    .map(|e| format!("{e:#}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ))
+        } else {
+            errors.pop()
+        };
 
         stop_evictor.send_replace(true);
         if let Err(error) = (&mut evictor.0).await {
@@ -1078,6 +1063,16 @@ impl DiceStorage {
     }
 }
 
+/// At most this many items are with the page-out workers at a time, or an item each if there
+/// are more workers than that, to limit peak RSS.
+pub(crate) const PAGE_OUT_KEYS_IN_FLIGHT: usize = 32768;
+
+/// How many keys and roots a page-out worker is given at a time, of `items` in all: an equal
+/// share of them, or of [`PAGE_OUT_KEYS_IN_FLIGHT`] when there are more than that.
+fn page_out_batch_size(items: usize, workers: usize) -> usize {
+    (items.min(PAGE_OUT_KEYS_IN_FLIGHT) / workers).max(1)
+}
+
 /// What page-out workers have written, held until every row each item
 /// references has committed.
 struct Pending<T> {
@@ -1470,12 +1465,27 @@ mod tests {
     use crate::key_index::AccessCutoff;
     use crate::storage::DiceStorage;
     use crate::storage::MeteredPagableStorage;
+    use crate::storage::PAGE_OUT_KEYS_IN_FLIGHT;
     use crate::storage::PagableStorageBackend;
     use crate::storage::PageInMetrics;
     use crate::storage::PageInSample;
     use crate::storage::ReclaimStop;
     use crate::storage::StorageIoMetrics;
     use crate::storage::order_by_generation;
+    use crate::storage::page_out_batch_size;
+
+    #[test]
+    fn page_out_batches_share_the_keys_among_the_workers() {
+        // Fewer keys than the workers may hold at a time: every worker gets a share.
+        assert_eq!(page_out_batch_size(1000, 100), 10);
+        assert_eq!(page_out_batch_size(50, 100), 1);
+        // More: the workers together hold at most `PAGE_OUT_KEYS_IN_FLIGHT`.
+        assert_eq!(
+            page_out_batch_size(10 * PAGE_OUT_KEYS_IN_FLIGHT, 4),
+            PAGE_OUT_KEYS_IN_FLIGHT / 4
+        );
+        assert!(3 * page_out_batch_size(usize::MAX, 3) <= PAGE_OUT_KEYS_IN_FLIGHT);
+    }
 
     #[test]
     fn generation_partition_preserves_keys_and_excludes_protected_class() {

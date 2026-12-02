@@ -90,6 +90,7 @@ use crate::epoch::evaluator::VersionState;
 use crate::epoch::task::dice::testing_helpers::make_completed_task;
 use crate::epoch::task::dice::testing_helpers::make_completed_task_with_computed_value;
 use crate::key::ParentKey;
+use crate::storage::PAGE_OUT_KEYS_IN_FLIGHT;
 use crate::value::MaybeResident;
 use crate::value::MaybeResidentComputedValue;
 use crate::value::PageInOutcome;
@@ -1076,6 +1077,58 @@ impl Key for PageOutRaceRoot {
 
     fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
         BlockingPagableValueSerialize
+    }
+}
+
+const INJECTED_SERIALIZATION_FAILURE: &str = "injected serialization failure";
+
+/// How many times a value of [`UnserializableKey`] has been asked to serialize.
+static FAILED_SERIALIZATIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct UnserializableValue;
+
+impl ValueSerialize for UnserializableValue {
+    type Value = u64;
+
+    fn pagable_serialize_value(
+        &self,
+        _value: &u64,
+        _serializer: &mut dyn PagableSerializer,
+    ) -> Option<pagable::Result<()>> {
+        FAILED_SERIALIZATIONS.fetch_add(1, Ordering::SeqCst);
+        Some(Err(anyhow::anyhow!(INJECTED_SERIALIZATION_FAILURE)))
+    }
+
+    fn pagable_deserialize_value<'de, D: PagableDeserializer<'de> + ?Sized>(
+        &self,
+        deserializer: &mut D,
+    ) -> pagable::Result<u64> {
+        u64::pagable_deserialize(deserializer)
+    }
+}
+
+#[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
+#[pagable_typetag(DiceKeyDyn)]
+struct UnserializableKey;
+
+#[async_trait]
+impl Key for UnserializableKey {
+    type Value = u64;
+
+    async fn compute(
+        &self,
+        _ctx: &mut DiceComputations,
+        _cancellations: &CancellationContext,
+    ) -> Self::Value {
+        7
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::Compare(|x, y| x == y)
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        UnserializableValue
     }
 }
 
@@ -2236,6 +2289,134 @@ async fn page_out_racing_check_deps_keeps_reused_value_hydrated() {
         Err(error) => panic!("root computation task should finish: {error}"),
     };
     assert_eq!(value, 1);
+}
+
+/// A value whose page-out takes long holds up the batch of keys it is in, and no other: the
+/// keys after it are paged out meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_page_out_of_one_value_does_not_hold_up_the_keys_after_it() -> anyhow::Result<()> {
+    // Twice what page-out has with its workers at a time.
+    const OTHER_KEYS: usize = 2 * PAGE_OUT_KEYS_IN_FLIGHT;
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        // Page-out has one worker here, and the value held below keeps it.
+        return Ok(());
+    }
+    // With two workers or more, a batch is at most half of what they have at a time.
+    let keys_in_other_batches = OTHER_KEYS - PAGE_OUT_KEYS_IN_FLIGHT / 2;
+
+    let _test_lock = PAGE_OUT_RACE_TEST_LOCK.lock().await;
+    let storage = InMemoryPagableStorage::new();
+    let (dice, root) = make_dice(DiceStorage::new(storage.handle())).await;
+
+    let mut updater = dice.updater(root);
+    updater.changed_to([(DeferredInput(0), 1)])?;
+    let tx = updater.commit().await;
+    tx.compute(&PageOutRaceRoot).await?;
+    for key in 0..OTHER_KEYS as u32 {
+        tx.compute(&PagableKey(key)).await?;
+    }
+    drop(tx);
+    dice.wait_for_idle().await;
+
+    let gate = Arc::new(PageOutSerializationGate::new());
+    let _installed_gate = InstalledPageOutSerializationGate::install(gate.clone());
+    let page_out = tokio::spawn({
+        let dice = dice.clone();
+        async move { dice.page_out().await }
+    });
+    gate.wait_until_started().await;
+
+    timeout(Duration::from_secs(60), async {
+        while dice.pagable_status().await.paged_out_count < keys_in_other_batches {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the keys of other batches should be paged out while one value is held");
+
+    gate.release();
+    page_out.await??;
+    assert_eq!(dice.pagable_status().await.paged_out_count, OTHER_KEYS + 1);
+    Ok(())
+}
+
+/// A worker that fails ends the page-out with its error, but not before the workers still
+/// running have finished: one left running would go on writing after the page-out returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_page_out_returns_once_every_worker_has_finished() -> anyhow::Result<()> {
+    if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+        // Page-out has one worker here, and the value held below keeps it.
+        return Ok(());
+    }
+
+    let _test_lock = PAGE_OUT_RACE_TEST_LOCK.lock().await;
+    let storage = InMemoryPagableStorage::new();
+    let (dice, root) = make_dice(DiceStorage::new(storage.handle())).await;
+
+    let mut updater = dice.updater(root);
+    updater.changed_to([(DeferredInput(0), 1)])?;
+    let tx = updater.commit().await;
+    tx.compute(&PageOutRaceRoot).await?;
+    tx.compute(&UnserializableKey).await?;
+    drop(tx);
+    dice.wait_for_idle().await;
+
+    // The keys to page out come in the order of their indexes, which follows their hashes.
+    // The value held below goes first, so that a worker has it before the failure stops
+    // further batches. The key that fails to serialize goes last, which puts it in another
+    // batch: with two workers or more a batch is at most half of the keys.
+    let held_key = dice.key_index.index_key(PageOutRaceRoot);
+    let failing_key = dice.key_index.index_key(UnserializableKey);
+    let mut keys = dice.state_handle.keys_to_page_out().await;
+    keys.sort_by_key(|(key, _)| (*key == failing_key, *key != held_key));
+    let dice_storage = dice
+        .pagable_storage
+        .as_ref()
+        .expect("the test configures pagable storage")
+        .dupe();
+
+    let gate = Arc::new(PageOutSerializationGate::new());
+    let _installed_gate = InstalledPageOutSerializationGate::install(gate.clone());
+    let failures_before = FAILED_SERIALIZATIONS.load(Ordering::SeqCst);
+    let page_out = tokio::spawn({
+        let dice = dice.clone();
+        async move {
+            dice_storage
+                .page_out(
+                    keys,
+                    &dice.key_index,
+                    &dice.state_handle,
+                    || false,
+                    Vec::new(),
+                )
+                .await
+        }
+    });
+    gate.wait_until_started().await;
+    timeout(Duration::from_secs(60), async {
+        while FAILED_SERIALIZATIONS.load(Ordering::SeqCst) == failures_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a worker should fail while the value of another is held");
+
+    // Long enough for a page-out that did not wait for the held worker to have returned.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !page_out.is_finished(),
+        "the page-out returned while one of its workers was still running"
+    );
+
+    gate.release();
+    let error = page_out
+        .await?
+        .expect_err("the page-out should fail with its worker's error");
+    assert!(
+        format!("{error:#}").contains(INJECTED_SERIALIZATION_FAILURE),
+        "{error:#}"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

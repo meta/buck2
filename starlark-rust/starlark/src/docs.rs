@@ -238,19 +238,13 @@ impl DocType {
     pub fn from_starlark_type<T: StarlarkType<'static>>() -> DocType {
         let ty = T::get_type_starlark_repr();
         match T::MEMBERS {
-            Some(members) => members.table().documentation(ty),
-            None => DocType {
-                docs: None,
-                members: SmallMap::new(),
-                ty,
-                constructor: None,
-            },
+            Some(members) => members.table().documentation(T::DOCS, ty),
+            None => DocType::of_members(T::DOCS, [], ty),
         }
     }
 
-    /// The documentation of a type `ty` whose members are `members`, each a method before it
-    /// is bound or an attribute before it is read, and whose module of methods is documented
-    /// by `docstring`.
+    /// The documentation of a type `ty` that is documented by `docstring` and whose members
+    /// are `members`, each a method before it is bound or an attribute before it is read.
     pub(crate) fn of_members<'a, 'v>(
         docstring: Option<&str>,
         members: impl IntoIterator<Item = (&'a str, Value<'v>)>,

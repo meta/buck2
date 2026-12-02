@@ -318,6 +318,17 @@ impl ImplStarlarkValue {
         })
     }
 
+    /// `const DOCS`, for a block that has a doc comment: the type's documentation.
+    fn const_docs(&self) -> syn::Result<Option<syn::ImplItem>> {
+        Ok(
+            crate::module::parse::parse_docstring(&self.input.attrs)?.map(|docs| {
+                syn::parse_quote! {
+                    const DOCS: std::option::Option<&'static str> = std::option::Option::Some(#docs);
+                }
+            }),
+        )
+    }
+
     fn const_type(&self) -> syn::Result<syn::ImplItem> {
         let typ = self.typ()?;
         syn::parse2(quote! {
@@ -1178,6 +1189,7 @@ impl ImplStarlarkValue {
             0..0,
             [self.const_type()?, self.get_type_value_static()?]
                 .into_iter()
+                .chain(self.const_docs()?)
                 .chain(members_const)
                 .chain(self.get_type_starlark_repr()?)
                 .chain(self.attr_ty()?)

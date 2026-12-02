@@ -336,6 +336,16 @@ pub trait StarlarkType<'v>:
     /// return borrowed or preallocated values instead of cloning expensive fields.
     const MEMBERS: Option<crate::environment::MemberTableRef<Self>> = None;
 
+    /// The type's documentation. [`#[starlark_value]`](crate::values::starlark_value) sets it
+    /// from the doc comment of the block:
+    ///
+    /// ```ignore
+    /// /// A label of a target.
+    /// #[starlark_value(type = "TargetLabel")]
+    /// impl<'v> StarlarkValue<'v> for StarlarkTargetLabel {}
+    /// ```
+    const DOCS: Option<&'static str> = None;
+
     /// Return the documentation for this value.
     ///
     /// This should be the doc-item that is expected to be generated when this value appears as a

@@ -130,3 +130,30 @@ fn test_derive_docs_on_complex_values() {
             .unwrap()
     );
 }
+
+#[derive(
+    Debug,
+    Display,
+    ProvidesStaticType,
+    NoSerialize,
+    Allocative,
+    StarlarkPagable
+)]
+struct DocumentedByItsBlock {}
+
+/// A type without members,
+/// which says what it is.
+#[starlark_value(type = "DocumentedByItsBlock")]
+impl<'v> StarlarkValue<'v> for DocumentedByItsBlock {}
+
+#[test]
+fn test_the_doc_comment_of_a_block_is_the_types_documentation() {
+    let ty = DocType::from_starlark_value::<DocumentedByItsBlock>();
+    assert_eq!(
+        DocString::from_docstring(
+            DocStringKind::Rust,
+            " A type without members,\n which says what it is."
+        ),
+        ty.docs
+    );
+}

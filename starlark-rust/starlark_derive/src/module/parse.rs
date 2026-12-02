@@ -211,10 +211,14 @@ fn is_attribute_docstring(x: &Attribute) -> syn::Result<Option<String>> {
     Ok(None)
 }
 
-/// Return (docstring, other attributes)
 fn parse_module_docstring(input: &ItemFn) -> syn::Result<Option<String>> {
+    parse_docstring(&input.attrs)
+}
+
+/// The doc comment among `attrs`, as the documentation of a module or of a type.
+pub(crate) fn parse_docstring(attrs: &[Attribute]) -> syn::Result<Option<String>> {
     let mut doc_attrs = Vec::new();
-    for attr in &input.attrs {
+    for attr in attrs {
         if let Some(ds) = is_attribute_docstring(attr)? {
             doc_attrs.push(ds);
         }

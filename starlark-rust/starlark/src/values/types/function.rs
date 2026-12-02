@@ -126,7 +126,7 @@ pub(crate) struct NativeFunction<'v> {
     pub(crate) special_builtin_function: Option<SpecialBuiltinFunction>,
 }
 
-/// Define the function type
+// Define the function type
 #[starlark_value(type = FUNCTION_TYPE, frozen_vtable)]
 impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
     fn invoke(

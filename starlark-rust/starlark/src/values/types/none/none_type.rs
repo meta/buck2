@@ -60,7 +60,7 @@ impl NoneType {
     pub const TYPE: &'static str = "NoneType";
 }
 
-/// Define the NoneType type
+// Define the NoneType type
 #[starlark_value(type = NoneType::TYPE)]
 impl<'v> StarlarkValue<'v> for NoneType {
     fn is_special(_: Private) -> bool

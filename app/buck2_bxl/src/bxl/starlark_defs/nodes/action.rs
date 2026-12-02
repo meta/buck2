@@ -205,7 +205,7 @@ pub(crate) struct StarlarkActionAttr(pub(crate) OwnedActionAttr);
 
 starlark_simple_value!(StarlarkActionAttr);
 
-/// Action attr from an action query node.
+// Action attr from an action query node.
 #[starlark_value(type = "bxl.ActionAttr", methods = action_attr_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkActionAttr {}
 

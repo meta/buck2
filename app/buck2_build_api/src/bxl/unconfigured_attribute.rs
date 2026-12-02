@@ -90,7 +90,7 @@ impl Serialize for StarlarkCoercedAttr {
     }
 }
 
-/// Coerced attr from an unconfigured target node.
+// Coerced attr from an unconfigured target node.
 #[starlark_value(type = "CoercedAttr", methods = coerced_attr_methods)]
 impl<'v> StarlarkValue<'v> for StarlarkCoercedAttr {}
 

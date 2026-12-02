@@ -210,7 +210,7 @@ impl<'v> PaintedLike<'v> for ManySided {
     }
 }
 
-/// A member of two predicate types.
+// A member of two predicate types.
 #[starlark_value(type = "polygon")]
 impl<'v> StarlarkType<'v> for PolygonView<'v> {
     #[starlark(implements = StarlarkShape)]

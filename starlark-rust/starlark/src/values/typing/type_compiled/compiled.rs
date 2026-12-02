@@ -224,7 +224,7 @@ impl<'v> UnpackValue<'v> for TypeCompiled<'v> {
     }
 }
 
-/// The behaviour of a compiled type, whose representations are one per matcher.
+// The behaviour of a compiled type, whose representations are one per matcher.
 #[starlark_value(type = "type", methods = type_compiled_methods)]
 impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
     type Get = Self;

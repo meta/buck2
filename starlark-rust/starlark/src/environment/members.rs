@@ -692,10 +692,12 @@ impl Members {
         }
     }
 
-    /// The documentation of a type `ty` that has these members.
-    pub fn documentation(&'static self, ty: Ty) -> DocType {
+    /// The documentation of a type `ty` that has these members and is documented by `docs`.
+    /// A type that says nothing has the documentation of the `#[starlark_module]` of its
+    /// methods.
+    pub(crate) fn documentation(&'static self, docs: Option<&'static str>, ty: Ty) -> DocType {
         DocType::of_members(
-            self.docstring,
+            docs.or(self.docstring),
             self.members()
                 .into_iter()
                 .map(|member| (member.name(), member.value())),

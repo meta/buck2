@@ -42,6 +42,8 @@ import org.jetbrains.kotlin.com.intellij.psi.PsiManager
 import org.jetbrains.kotlin.config.CommonConfigurationKeys
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JVMConfigurationKeys
+import org.jetbrains.kotlin.config.jvmDefaultMode
+import org.jetbrains.kotlin.config.languageVersionSettings
 import org.jetbrains.kotlin.config.messageCollector
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.EffectiveVisibility
@@ -224,8 +226,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           module,
       )
       // The stand-in files that the backend reads whole: those of the supertypes of the module's
-      // classes (fake overrides), and, for standInClassesDir, those that the Java sources and the
-      // Java stand-ins name.
+      // classes (fake overrides), and, for standInClassesDir, those that the Java sources name.
       deferredStandIns?.let { deferred ->
         deferred.resolve(javaReferencedStandIns(analysisResults))
       }
@@ -1614,6 +1615,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // Skip checkers - ABI generation only needs resolved types, and third-party
       // plugin checkers (like Litho K2) crash on unresolved references from stubs.
       val firFiles = session.buildFirFromKtFiles(sources)
+      standIns.recordJvmDefaultMode(
+          firFiles,
+          configuration.languageVersionSettings.jvmDefaultMode.isEnabled,
+      )
       // Compose ABI emulation reads composable bodies (the applier inference runs on them
       // below), so body skipping stays off while it is enabled.
       val skipNonAbiBodies =

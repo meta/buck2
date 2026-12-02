@@ -18,6 +18,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.output.OutputFile
 import org.jetbrains.kotlin.backend.jvm.classNameOverride
 import org.jetbrains.kotlin.backend.jvm.createJvmFileFacadeClass
+import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.SourceElement
 import org.jetbrains.kotlin.fileClasses.JvmFileClassUtil
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
@@ -26,6 +27,7 @@ import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.isNewPlaceForBodyGeneration
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.fir.psi
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
@@ -193,6 +195,27 @@ internal class StandInSources(
       }
     }
     return result
+  }
+
+  /**
+   * Records on the interfaces of the stand-in files whether their non-abstract members are compiled
+   * to JVM default methods: [jvmDefaultEnabled], the module's own `-jvm-default` mode. The JVM
+   * backend reads this for a lazy IR interface (`IrLazyClassBase.isNewPlaceForBodyGeneration`) to
+   * decide whether a class that inherits a member body delegates to `DefaultImpls`. A dependency's
+   * class file carries it in its metadata; for a stand-in's source FIR it is unset, which the
+   * backend reads as "not JVM default", so every implementing class got delegations (and bridges)
+   * that the class compiled against the dependency's jar does not have.
+   */
+  @OptIn(DirectDeclarationsAccess::class)
+  fun recordJvmDefaultMode(firFiles: List<FirFile>, jvmDefaultEnabled: Boolean) {
+    for (firFile in firFiles) {
+      if (firFile.sourceFile?.path !in paths) continue
+      forEachClass(firFile.declarations) { firClass ->
+        if (firClass.classKind == ClassKind.INTERFACE) {
+          firClass.isNewPlaceForBodyGeneration = jvmDefaultEnabled
+        }
+      }
+    }
   }
 
   @OptIn(DirectDeclarationsAccess::class)

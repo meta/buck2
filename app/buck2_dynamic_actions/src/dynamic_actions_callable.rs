@@ -40,6 +40,7 @@ use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::Value;
+use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
@@ -107,8 +108,10 @@ enum DynamicActionCallableError {
 )]
 pub struct DynamicActionsCallable<'v> {
     pub self_ty: Ty,
-    pub implementation:
+    pub implementation: ValueOf<
+        'v,
         StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+    >,
     pub attrs: BuckMutInsertionMap<String, DynamicAttrType<'v>>,
     pub name: OnceCell<String>,
 }
@@ -125,8 +128,10 @@ pub struct DynamicActionsCallable<'v> {
 pub struct FrozenStarlarkDynamicActionsCallable<'v> {
     #[starlark_pagable(pagable)]
     pub self_ty: Ty,
-    pub implementation:
+    pub implementation: ValueOf<
+        'v,
         StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+    >,
     pub attrs: BuckMutInsertionMap<String, DynamicAttrType<'v>>,
     name: String,
     signature: ParametersSpec<Value<'v>>,

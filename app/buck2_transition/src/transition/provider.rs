@@ -31,7 +31,6 @@ use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
-use starlark::values::typing::StarlarkCallableChecked;
 use starlark::values::typing::StarlarkCallableParamSpec;
 
 use crate::transition::starlark::IMPL_ATTRS_PARAM;
@@ -80,10 +79,9 @@ pub(crate) type OwnedTransitionInfo = OwnedFrozen<ValueTyped<'static, Transition
 #[starlark_module]
 fn transition_info_creator(globals: &mut GlobalsBuilder) {
     fn TransitionInfo<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            TransitionImplParams,
-            ImplSingleReturnTy<'static>,
+            StarlarkCallable<'v, TransitionImplParams, ImplSingleReturnTy<'static>>,
         >,
         #[starlark(require = named, default = NoneType)] attrs: ValueOf<
             'v,
@@ -91,8 +89,9 @@ fn transition_info_creator(globals: &mut GlobalsBuilder) {
         >,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, TransitionInfo<'v>>> {
+        r#impl.check_signature()?;
         Ok(heap.alloc(TransitionInfo {
-            r#impl: heap.alloc(r#impl.to_unchecked()),
+            r#impl: heap.alloc(r#impl),
             attrs,
         }))
     }

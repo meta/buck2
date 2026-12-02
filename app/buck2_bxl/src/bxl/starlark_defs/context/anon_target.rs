@@ -67,7 +67,6 @@ use starlark::values::list::StarlarkList;
 use starlark::values::string::StarlarkStr;
 use starlark::values::structs::Struct;
 use starlark::values::typing::StarlarkCallable;
-use starlark::values::typing::StarlarkCallableChecked;
 use starlark::values::typing::StarlarkCallableParamSpec;
 
 use crate::bxl::eval::LIMITED_EXECUTOR;
@@ -110,10 +109,9 @@ impl StarlarkCallableParamSpec for BxlAnonCallbackParamSpec {
 pub(crate) fn register_anon_rule(globals: &mut GlobalsBuilder) {
     /// Create a new anonymous rule.
     fn anon_rule<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            BxlAnonCallbackParamSpec,
-            StarlarkList<'static, StarlarkProvider>,
+            StarlarkCallable<'v, BxlAnonCallbackParamSpec, StarlarkList<'static, StarlarkProvider>>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,
@@ -130,8 +128,9 @@ pub(crate) fn register_anon_rule(globals: &mut GlobalsBuilder) {
         >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkRuleCallableView<'v>>> {
+        r#impl.check_signature()?;
         let rule = StarlarkRuleCallable::new_bxl_anon(
-            r#impl.to_unchecked().with_signature(),
+            r#impl.with_signature(),
             attrs,
             doc,
             artifact_promise_mappings,

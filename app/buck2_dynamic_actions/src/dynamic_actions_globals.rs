@@ -25,7 +25,7 @@ use starlark::values::StarlarkTypeExpr;
 use starlark::values::ValueOf;
 use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
-use starlark::values::typing::StarlarkCallableChecked;
+use starlark::values::typing::StarlarkCallable;
 
 use crate::attrs::DynamicAttrType;
 use crate::attrs_starlark::StarlarkDynamicAttrType;
@@ -39,14 +39,14 @@ use crate::dynamic_actions_callable::FrozenStarlarkDynamicActionsCallable;
 use crate::dynamic_actions_callable::P_ACTIONS;
 
 pub fn new_dynamic_actions_callable<'v>(
-    r#impl: StarlarkCallableChecked<
+    r#impl: ValueOf<
         'v,
-        DynamicActionsCallbackParamSpec,
-        DynamicActionsCallbackReturnType,
+        StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
     >,
     attrs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkDynamicAttrType<'v>>>,
     callback_param: &DynamicActionsCallbackParam,
 ) -> buck2_error::Result<DynamicActionsCallable<'v>> {
+    r#impl.check_signature()?;
     if attrs.dict().get_str(callback_param.name.as_str()).is_some() {
         return Err(buck2_error!(
             buck2_error::ErrorTag::Input,
@@ -92,7 +92,7 @@ pub fn new_dynamic_actions_callable<'v>(
 
     Ok(DynamicActionsCallable {
         self_ty: callable_ty,
-        implementation: r#impl.to_unchecked(),
+        implementation: r#impl,
         name: OnceCell::new(),
         attrs,
     })
@@ -108,10 +108,9 @@ pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     /// and [`bxl.dynamic_actions`](../bxl/#dynamic_actions)
     /// where it is [`bxl_ctx: bxl.Context`](../bxl/Context).
     fn dynamic_actions<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            DynamicActionsCallbackParamSpec,
-            DynamicActionsCallbackReturnType,
+            StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,

@@ -56,7 +56,7 @@ use crate::bxl::starlark_defs::cli_args::CliArgValue;
 #[starlark_module]
 pub(crate) fn register_bxl_prefixed_main_function(builder: &mut GlobalsBuilder) {
     fn bxl_main<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallable<'v>,
+        #[starlark(require = named)] r#impl: ValueOf<'v, StarlarkCallable<'v>>,
         #[starlark(require = named)] cli_args: ValueOf<'v, StarlarkDict<'v, StarlarkStr, CliArgs>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -68,7 +68,7 @@ pub(crate) fn register_bxl_prefixed_main_function(builder: &mut GlobalsBuilder) 
 #[starlark_module]
 pub(crate) fn register_bxl_main_function(builder: &mut GlobalsBuilder) {
     fn main<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallable<'v>,
+        #[starlark(require = named)] r#impl: ValueOf<'v, StarlarkCallable<'v>>,
         #[starlark(require = named)] cli_args: ValueOf<'v, StarlarkDict<'v, StarlarkStr, CliArgs>>,
         #[starlark(require = named, default = "")] doc: &str,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -78,7 +78,7 @@ pub(crate) fn register_bxl_main_function(builder: &mut GlobalsBuilder) {
 }
 
 fn bxl_impl<'v>(
-    r#impl: StarlarkCallable<'v>,
+    r#impl: ValueOf<'v, StarlarkCallable<'v>>,
     cli_args: ValueOf<'v, StarlarkDict<'v, StarlarkStr, CliArgs>>,
     doc: &str,
     eval: &mut Evaluator<'v, '_, '_>,

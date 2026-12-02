@@ -65,7 +65,7 @@ use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use starlark::values::structs::Struct;
-use starlark::values::typing::StarlarkCallableChecked;
+use starlark::values::typing::StarlarkCallable;
 use starlark::values::typing::StarlarkCallableParamSpec;
 
 #[derive(Debug, buck2_error::Error)]
@@ -333,10 +333,13 @@ fn validate_transition_impl(
 #[starlark_module]
 fn register_transition_function(builder: &mut GlobalsBuilder) {
     fn transition<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            TransitionImplParams,
-            Either<ImplSingleReturnTy<'static>, ImplSplitReturnTy<'static>>,
+            StarlarkCallable<
+                'v,
+                TransitionImplParams,
+                Either<ImplSingleReturnTy<'static>, ImplSplitReturnTy<'static>>,
+            >,
         >,
         #[starlark(require = named)] refs: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,
         #[starlark(require = named, default = NoneType)] attrs: NoneOr<
@@ -345,6 +348,7 @@ fn register_transition_function(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] split: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, TransitionView<'v>>> {
+        r#impl.check_signature()?;
         let implementation = r#impl.to_value();
 
         let refs = refs

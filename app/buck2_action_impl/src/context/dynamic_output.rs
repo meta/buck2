@@ -115,14 +115,21 @@ pub(crate) static DYNAMIC_OUTPUT_METHODS: MemberTable<AnalysisActions> = {
             'v,
             StarlarkListOrTuple<'v, StarlarkOutputArtifactView<'v>>,
         >,
-        #[starlark(require = named)] f: StarlarkCallable<
+        #[starlark(require = named)] f: ValueOf<
             'v,
-            (
-                Value<'static>,
-                StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactValue>,
-                StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactView<'static>>,
-            ),
-            NoneType,
+            StarlarkCallable<
+                'v,
+                (
+                    Value<'static>,
+                    StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactValue>,
+                    StarlarkDict<
+                        'static,
+                        StarlarkArtifactView<'static>,
+                        StarlarkArtifactView<'static>,
+                    >,
+                ),
+                NoneType,
+            >,
         >,
     ) -> starlark::Result<NoneType> {
         // TODO(nga): delete.

@@ -58,7 +58,7 @@ use starlark::values::StarlarkTypeExpr;
 use starlark::values::ValueOf;
 use starlark::values::dict::StarlarkDict;
 use starlark::values::string::StarlarkStr;
-use starlark::values::typing::StarlarkCallableChecked;
+use starlark::values::typing::StarlarkCallable;
 
 use crate::bxl::eval::LIMITED_EXECUTOR;
 use crate::bxl::key::BxlDynamicKey;
@@ -293,10 +293,9 @@ pub(crate) fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     /// and [`bxl.dynamic_actions`](#dynamic_actions)
     /// where it is [`bxl_ctx: bxl.Context`](../bxl/Context).
     fn dynamic_actions<'v>(
-        #[starlark(require = named)] r#impl: StarlarkCallableChecked<
+        #[starlark(require = named)] r#impl: ValueOf<
             'v,
-            DynamicActionsCallbackParamSpec,
-            DynamicActionsCallbackReturnType,
+            StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
         >,
         #[starlark(require = named)] attrs: ValueOf<
             'v,

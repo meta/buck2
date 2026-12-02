@@ -303,7 +303,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         >,
         #[starlark(require = named, default = false)] unique_input_inodes: bool,
         #[starlark(require = named, default = NoneType)] error_handler: NoneOr<
-            StarlarkCallable<'v>,
+            ValueOf<'v, StarlarkCallable<'v>>,
         >,
         eval: &mut Evaluator<'v, '_, '_>,
         #[starlark(require = named, default = EmptyList)] remote_execution_dependencies: ValueOf<

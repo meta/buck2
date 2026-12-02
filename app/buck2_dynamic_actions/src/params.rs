@@ -78,7 +78,7 @@ fn deserialize_static_fields<'fv>(
 pub struct DynamicLambdaParamsData<'v> {
     pub attributes: Option<ValueOf<'v, Struct<'v>>>,
     pub plugins: Option<ValueTyped<'v, AnalysisPlugins<'v>>>,
-    pub lambda: StarlarkCallable<'v>,
+    pub lambda: ValueOf<'v, StarlarkCallable<'v>>,
     pub attr_values: Option<(
         DynamicAttrValues<'v>,
         FrozenValueTyped<'v, FrozenStarlarkDynamicActionsCallable<'v>>,
@@ -115,7 +115,7 @@ unsafe impl<'v> Trace<'v> for DynamicLambdaParams<'v> {
 pub struct FrozenDynamicLambdaParamsData<'fv> {
     attributes: Option<ValueOf<'fv, Struct<'fv>>>,
     plugins: Option<ValueTyped<'fv, AnalysisPlugins<'fv>>>,
-    lambda: StarlarkCallable<'fv>,
+    lambda: ValueOf<'fv, StarlarkCallable<'fv>>,
     pub attr_values: Option<(
         DynamicAttrValues<'fv>,
         FrozenValueTyped<'fv, FrozenStarlarkDynamicActionsCallable<'fv>>,
@@ -189,7 +189,7 @@ impl<'fv> StarlarkDeserialize<'fv> for FrozenDynamicLambdaParams<'fv> {
                 plugins: Option::<ValueTyped<'fv, AnalysisPlugins<'fv>>>::starlark_deserialize(
                     ctx,
                 )?,
-                lambda: StarlarkCallable::<'fv>::starlark_deserialize(ctx)?,
+                lambda: ValueOf::<'fv, StarlarkCallable<'fv>>::starlark_deserialize(ctx)?,
                 attr_values: Option::<(
                     DynamicAttrValues<'fv>,
                     FrozenValueTyped<'fv, FrozenStarlarkDynamicActionsCallable<'fv>>,

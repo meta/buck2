@@ -65,7 +65,7 @@ enum PromiseValue<'v> {
     Resolved(Value<'v>),
     Map(
         ValueTyped<'v, StarlarkPromise<'v>>,
-        StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        ValueOf<'v, StarlarkCallable<'v, (Value<'static>,), Value<'static>>>,
     ),
     Join(PromiseJoin<'v>),
 }
@@ -154,7 +154,7 @@ impl<'v> StarlarkPromise<'v> {
     }
 
     fn apply(
-        f: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        f: ValueOf<'v, StarlarkCallable<'v, (Value<'static>,), Value<'static>>>,
         x: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> buck2_error::Result<Value<'v>> {
@@ -163,7 +163,7 @@ impl<'v> StarlarkPromise<'v> {
 
     pub fn map(
         x: ValueTyped<'v, StarlarkPromise<'v>>,
-        f: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        f: ValueOf<'v, StarlarkCallable<'v, (Value<'static>,), Value<'static>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> buck2_error::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         match x.get() {
@@ -280,7 +280,10 @@ impl<'v> StarlarkValue<'v> for StarlarkPromise<'v> {
     #[starlark(method)]
     fn map(
         this: ValueTyped<'v, StarlarkPromise<'v>>,
-        #[starlark(require = pos)] func: StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        #[starlark(require = pos)] func: ValueOf<
+            'v,
+            StarlarkCallable<'v, (Value<'static>,), Value<'static>>,
+        >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         Ok(StarlarkPromise::map(this, func, eval)?)

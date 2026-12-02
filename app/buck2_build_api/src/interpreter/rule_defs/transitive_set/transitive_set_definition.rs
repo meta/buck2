@@ -47,7 +47,6 @@ use starlark::values::StarlarkType;
 use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
-use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
@@ -56,7 +55,6 @@ use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::StarlarkCallable;
-use starlark::values::typing::StarlarkCallableChecked;
 use starlark::values::typing::StarlarkCallableParamSpec;
 use starlark::values::typing::TypeInstanceId;
 use starlark::values::typing::TypeMatcherFactory;
@@ -127,7 +125,8 @@ fn check_signature<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static
     name: &str,
     callable: ValueOf<'v, StarlarkCallable<'v, P, R>>,
 ) -> starlark::Result<ValueOf<'v, StarlarkCallable<'v, P, R>>> {
-    StarlarkCallableChecked::unpack(callable, callable.get())
+    callable
+        .check_signature()
         .map_err(|e| e.with_context(format!("Invalid `{param}` entry `{name}`")))?;
     Ok(callable)
 }

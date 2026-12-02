@@ -33,6 +33,7 @@ use buck2_core::soft_error;
 use buck2_error::BuckErrorOptionContext;
 use buck2_event_log::write::EventLogFiles;
 use buck2_event_log::write::WriteEventLog;
+use buck2_events::BuckEvent;
 use buck2_events::Event;
 use buck2_events::EventSink;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
@@ -246,6 +247,7 @@ impl DaemonEventLogEvents {
             .internal_error("The command's event log is open")?
             .display()
             .to_string();
+        let logs = Logs::new(logs, &self.soft_errors);
         tokio::spawn(write_events(logs, self));
 
         Ok(buck2_data::DaemonEventLog { path })
@@ -281,62 +283,105 @@ fn writer(
     ))
 }
 
+/// The event log of a command and its copies. Each is written on its own: one that cannot be
+/// written is reported and not written to again, and the others go on. So a copy on a disk
+/// that is full does not cut the log short.
+struct Logs {
+    /// The copies, if any, and then the log, each with whether it failed.
+    logs: Vec<(WriteEventLog, bool)>,
+    soft_errors: Arc<SoftErrorContext>,
+}
+
+/// What is written to each of [`Logs`].
+#[derive(Clone, Copy)]
+enum Write<'a> {
+    Events(&'a [Arc<BuckEvent>]),
+    Result(&'a buck2_cli_proto::CommandResult),
+    Flush,
+}
+
+impl Logs {
+    fn new(logs: Vec<WriteEventLog>, soft_errors: &Arc<SoftErrorContext>) -> Self {
+        Self {
+            logs: logs.into_iter().map(|log| (log, false)).collect(),
+            soft_errors: soft_errors.dupe(),
+        }
+    }
+
+    async fn write(&mut self, write: Write<'_>) {
+        for (log, failed) in &mut self.logs {
+            if *failed {
+                continue;
+            }
+            let written = match write {
+                Write::Events(events) => log.write_events(events).await,
+                Write::Result(result) => log.write_result(result).await,
+                Write::Flush => log.flush_files().await,
+            };
+            if let Err(e) = written {
+                *failed = true;
+                report_incomplete(&self.soft_errors, e);
+            }
+        }
+    }
+
+    /// Whether none is left to write to.
+    fn all_failed(&self) -> bool {
+        self.logs.iter().all(|(_, failed)| *failed)
+    }
+
+    /// Ends them, in their order, so the log last: its writer lock tells the client that
+    /// all of the files are written. One that failed is closed as it is: what it holds
+    /// cannot be written, and that is reported already.
+    async fn exit(self) {
+        for (mut log, failed) in self.logs {
+            if !failed {
+                log.exit().await;
+            }
+        }
+    }
+}
+
 /// Writes `batch` to `logs`. Returns false once they hold the command's result.
-async fn write_batch(logs: &mut [WriteEventLog], batch: Vec<Queued>) -> buck2_error::Result<bool> {
+async fn write_batch(logs: &mut Logs, batch: Vec<Queued>) -> bool {
     let mut buck_events = Vec::with_capacity(batch.len());
     for queued in batch {
         match queued {
             Queued::Event(Event::Buck(event)) => buck_events.push(Arc::new(event)),
             Queued::Event(Event::PartialResult(..)) => {}
             Queued::Event(Event::CommandResult(result)) => {
-                for log in logs.iter_mut() {
-                    log.write_events(&buck_events).await?;
-                    log.write_result(&result).await?;
-                }
-                return Ok(false);
+                logs.write(Write::Events(&buck_events)).await;
+                logs.write(Write::Result(&result)).await;
+                return false;
             }
             Queued::Flush(flushed) => {
-                let events = mem::take(&mut buck_events);
-                for log in logs.iter_mut() {
-                    log.write_events(&events).await?;
-                    log.flush_files().await?;
-                }
+                logs.write(Write::Events(&mem::take(&mut buck_events)))
+                    .await;
+                logs.write(Write::Flush).await;
                 let _ignored = flushed.send(());
             }
         }
     }
-    for log in logs.iter_mut() {
-        log.write_events(&buck_events).await?;
-    }
-    Ok(true)
+    logs.write(Write::Events(&buck_events)).await;
+    true
 }
 
-/// Writes events to `logs` up to the command's result, or until no more can be queued.
-async fn write_events(mut logs: Vec<WriteEventLog>, mut events: DaemonEventLogEvents) {
-    let res: buck2_error::Result<()> = try {
-        let mut flush = tokio::time::interval(FLUSH_INTERVAL);
-        let mut batch = Vec::new();
-        loop {
-            tokio::select! {
-                more = events.recv(&mut batch) => {
-                    if !more || !write_batch(&mut logs, mem::take(&mut batch)).await? {
-                        break;
-                    }
-                }
-                _ = flush.tick() => {
-                    for log in &mut logs {
-                        log.flush_files().await?;
-                    }
+/// Writes events to `logs` up to the command's result, or until no more can be queued or
+/// none of `logs` can be written.
+async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents) {
+    let mut flush = tokio::time::interval(FLUSH_INTERVAL);
+    let mut batch = Vec::new();
+    while !logs.all_failed() {
+        tokio::select! {
+            more = events.recv(&mut batch) => {
+                if !more || !write_batch(&mut logs, mem::take(&mut batch)).await {
+                    break;
                 }
             }
+            _ = flush.tick() => logs.write(Write::Flush).await,
         }
-    };
-    if let Err(e) = res {
-        report_incomplete(&events.soft_errors, e);
     }
-    for log in &mut logs {
-        log.exit().await;
-    }
+    logs.exit().await;
 }
 
 /// Reports to a command that the daemon's event log of it lacks events, or does not exist.
@@ -350,7 +395,6 @@ fn report_incomplete(soft_errors: &Arc<SoftErrorContext>, e: buck2_error::Error)
 
 #[cfg(test)]
 mod tests {
-    use buck2_events::BuckEvent;
     use buck2_events::source::ChannelEventSource;
 
     use super::*;
@@ -471,7 +515,8 @@ mod tests {
             SystemTime::now(),
             Some(written_bytes.dupe()),
         )?;
-        tokio::spawn(write_events(vec![log], events));
+        let logs = Logs::new(vec![log], &events.soft_errors);
+        tokio::spawn(write_events(logs, events));
         sink.send(event("a"));
 
         flusher.flush().await;

@@ -264,3 +264,28 @@ async fn test_copy_of_the_event_log_to_a_pipe_of_the_clients(buck: &Buck) -> any
     );
     Ok(())
 }
+
+/// A copy that cannot be written is ended on its own, and reported: the command's log goes on
+/// to the command's result.
+#[buck_test(skip_for_os = ["darwin", "windows"])]
+async fn test_copy_of_the_event_log_that_cannot_be_written(buck: &Buck) -> anyhow::Result<()> {
+    // Writes to it fail, as to a disk that is full.
+    let built = buck
+        .build(&["--event-log", "/dev/full", WRITTEN_BY_DAEMON])
+        .env("BUCK2_SHOW_SOFT_ERRORS", "true")
+        .await?;
+
+    let log = finished_log(buck).await;
+    let has = |path: &[&str]| log.iter().any(|e| json_get(e, path).is_some());
+    assert!(has(&["Event", "data", "SpanEnd", "data", "Command"]));
+    let reported = [
+        "Error flushing log file at /dev/full",
+        "Failed to write event",
+    ];
+    assert!(
+        reported.iter().any(|error| built.stderr.contains(error)),
+        "{}",
+        built.stderr
+    );
+    Ok(())
+}

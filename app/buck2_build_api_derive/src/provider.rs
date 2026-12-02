@@ -102,7 +102,7 @@ impl Field {
             FieldKind::Of | FieldKind::Typed => field_type.clone(),
             FieldKind::OptionOf | FieldKind::OptionTyped => {
                 syn::parse_quote_spanned! { self.name.span() =>
-                    starlark::values::none::NoneOr<#field_type>
+                    starlark::__macro_refs::Either<starlark::values::none::NoneType, #field_type>
                 }
             }
         };

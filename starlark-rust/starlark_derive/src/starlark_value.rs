@@ -52,7 +52,7 @@ struct StarlarkValueAttrs {
     /// The `type()` string. Required unless the impl is a representation that names its
     /// `Type`, whose string it is then.
     typ: Option<syn::Expr>,
-    vtable: VtableMode,
+    frozen_form: FrozenForm,
     alloc: AllocMode,
     /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr` and
     /// `StarlarkTypeExprStable` impls. A container does: its Rust type is
@@ -68,7 +68,7 @@ struct StarlarkValueAttrs {
 /// `ImplStarlarkValue::alloc_impls`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum AllocMode {
-    /// Decided by the shape of `Self`'s generics and the vtable flags.
+    /// Decided by the shape of `Self`'s generics and what the type freezes into.
     Default,
     /// `alloc = simple`: a `'static` representation, on either heap.
     Simple,
@@ -86,17 +86,17 @@ enum AllocMode {
 /// What the type freezes into, which decides the allocation impls without an `alloc = ...`,
 /// see `ImplStarlarkValue::alloc_impls`. At most one of the flags may be given.
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum VtableMode {
+enum FrozenForm {
     /// Decided by the shape of `Self`'s generics.
     Default,
     /// `skip_vtable`: an unfrozen type whose frozen form is another type.
-    Skip,
+    Other,
     /// `no_freeze`: the type is never frozen, and is allocated so, and need not be
     /// `StarlarkPagable + Sync`.
-    TyOnly,
+    Never,
     /// `frozen_vtable`: a lifetime-parameterized `T<'v>` is its own frozen form, and is
     /// allocated in a frozen heap. Requires `T<'static>: StarlarkPagable + Sync`.
-    Frozen,
+    Itself,
 }
 
 impl StarlarkValueAttrs {
@@ -111,14 +111,14 @@ impl StarlarkValueAttrs {
         Ok(())
     }
 
-    fn set_vtable_mode(&mut self, name: &syn::Ident, mode: VtableMode) -> syn::Result<()> {
-        if self.vtable != VtableMode::Default {
+    fn set_frozen_form(&mut self, name: &syn::Ident, mode: FrozenForm) -> syn::Result<()> {
+        if self.frozen_form != FrozenForm::Default {
             return Err(syn::Error::new_spanned(
                 name,
                 "at most one of `skip_vtable`, `no_freeze`, `frozen_vtable` may be given",
             ));
         }
-        self.vtable = mode;
+        self.frozen_form = mode;
         Ok(())
     }
 }
@@ -134,7 +134,7 @@ impl syn::parse::Parse for StarlarkValueAttrs {
         };
         let mut attrs = StarlarkValueAttrs {
             typ,
-            vtable: VtableMode::Default,
+            frozen_form: FrozenForm::Default,
             alloc: AllocMode::Default,
             type_expr_by_hand: false,
             methods: None,
@@ -153,12 +153,12 @@ impl syn::parse::Parse for StarlarkValueAttrs {
             }
             let name = input.parse::<syn::Ident>()?;
             if name == "skip_vtable" {
-                attrs.set_vtable_mode(&name, VtableMode::Skip)?;
+                attrs.set_frozen_form(&name, FrozenForm::Other)?;
             } else if name == "no_freeze" {
-                attrs.set_vtable_mode(&name, VtableMode::TyOnly)?;
+                attrs.set_frozen_form(&name, FrozenForm::Never)?;
                 attrs.set_alloc_mode(&name, AllocMode::ComplexNoFreeze)?;
             } else if name == "frozen_vtable" {
-                attrs.set_vtable_mode(&name, VtableMode::Frozen)?;
+                attrs.set_frozen_form(&name, FrozenForm::Itself)?;
             } else if name == "methods" {
                 input.parse::<syn::Token![=]>()?;
                 if attrs.methods.is_some() {
@@ -874,15 +874,15 @@ impl ImplStarlarkValue {
     /// Refuses a flag that does not fit the type.
     fn check_flags(&self) -> syn::Result<()> {
         let err = |msg: &str| Err(syn::Error::new_spanned(&self.input.self_ty, msg));
-        match (self.generics_shape(), self.attrs.vtable) {
-            (GenericsShape::Other, VtableMode::Frozen) => {
+        match (self.generics_shape(), self.attrs.frozen_form) {
+            (GenericsShape::Other, FrozenForm::Itself) => {
                 err("`frozen_vtable` needs a self type that is concrete apart from lifetimes")
             }
-            (GenericsShape::None, VtableMode::Frozen) => err(
+            (GenericsShape::None, FrozenForm::Itself) => err(
                 "`frozen_vtable` is redundant: a type without lifetime parameters is \
                  its own frozen form by default",
             ),
-            (GenericsShape::LifetimesOnly, VtableMode::Frozen) if self.has_fn("is_special") => err(
+            (GenericsShape::LifetimesOnly, FrozenForm::Itself) if self.has_fn("is_special") => err(
                 "`frozen_vtable` cannot be combined with a custom `is_special`: a \
                  special type is not allocated as a simple value",
             ),
@@ -901,15 +901,15 @@ impl ImplStarlarkValue {
             return proc_macro2::TokenStream::new();
         }
         let mode = match self.attrs.alloc {
-            AllocMode::Default => match (self.generics_shape(), self.attrs.vtable) {
+            AllocMode::Default => match (self.generics_shape(), self.attrs.frozen_form) {
                 (GenericsShape::Other, _) => return proc_macro2::TokenStream::new(),
-                (GenericsShape::None, VtableMode::Default) => AllocMode::Simple,
-                (GenericsShape::None, VtableMode::Skip)
-                | (GenericsShape::LifetimesOnly, VtableMode::Default | VtableMode::Skip) => {
+                (GenericsShape::None, FrozenForm::Default) => AllocMode::Simple,
+                (GenericsShape::None, FrozenForm::Other)
+                | (GenericsShape::LifetimesOnly, FrozenForm::Default | FrozenForm::Other) => {
                     AllocMode::Complex
                 }
-                (_, VtableMode::TyOnly) => AllocMode::ComplexNoFreeze,
-                (_, VtableMode::Frozen) => AllocMode::Frozen,
+                (_, FrozenForm::Never) => AllocMode::ComplexNoFreeze,
+                (_, FrozenForm::Itself) => AllocMode::Frozen,
             },
             mode => mode,
         };
@@ -918,7 +918,7 @@ impl ImplStarlarkValue {
             AllocMode::Simple => (Some(syn::parse_quote!(alloc_simple)), true),
             AllocMode::Complex => (
                 Some(syn::parse_quote!(alloc_complex)),
-                self.attrs.vtable == VtableMode::Frozen,
+                self.attrs.frozen_form == FrozenForm::Itself,
             ),
             AllocMode::ComplexNoFreeze => (Some(syn::parse_quote!(alloc_complex_no_freeze)), false),
             AllocMode::Frozen => (None, true),
@@ -1210,7 +1210,7 @@ fn derive_starlark_value_impl(
     if impl_starlark_value.impl_of == ImplOf::Type {
         // A type whose representations are elsewhere: nothing is allocated as it, so there is
         // nothing to say about freezing and nothing to unpack.
-        if impl_starlark_value.attrs.vtable != VtableMode::Default {
+        if impl_starlark_value.attrs.frozen_form != FrozenForm::Default {
             return Err(syn::Error::new_spanned(
                 &input.self_ty,
                 "an `impl StarlarkType` takes only `type = ...`; how a value freezes is the \

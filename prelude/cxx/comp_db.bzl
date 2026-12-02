@@ -40,6 +40,10 @@ def make_compilation_db_info(
         toolchain = toolchain_info,
     )
 
+# Start each block in the `make_comp_db.py gen-batch` batch file; no compiler argument is either string.
+_GEN_BATCH_CMD_SEPARATOR = "--mk-comp-db-cmd"
+_GEN_BATCH_ENTRY_SEPARATOR = "--mk-comp-db-entry"
+
 def _comp_database_entry_path(identifier: str, src_path: str) -> str:
     return paths.join(identifier, "__comp_db__", src_path + ".comp_db.json")
 
@@ -53,28 +57,71 @@ def _create_comp_database_impl(
 ) -> list[Provider]:
     mk_comp_db = internal_tools.make_comp_db
 
-    # Generate the per-source compilation DB entries.
+    # Generate the per-source compilation DB entries and the compilation DB itself, in one action
+    # for the whole target. Each entry is still its own output, but the inputs the sources'
+    # compile commands carry (headers, toolchain files) are materialized once per target rather
+    # than once per source; the tool reads only the argsfiles it expands. The batch file holds
+    # each distinct compile command (one per source extension) once, as a separator line and its
+    # arguments, and then, per source, a separator line, the index of its compile command, the
+    # entry's path under the target's `__comp_db__` directory, the file name, its directory and
+    # its own arguments. The command line names only the first entry, so it does not grow with
+    # the number of sources.
     entries_as_input = []
+    entry_outputs = []
+    batch_args = cmd_args()
+    compile_cmds = []
+    anchor_entry = None
     for src_compile_cmd in src_compile_cmds:
         cdb_path = _comp_database_entry_path(identifier, src_compile_cmd.src.short_path)
         entry = entries.pop(cdb_path, None)
         if entry:
-            cmd = cmd_args(
-                mk_comp_db,
-                "gen",
-                cmd_args(entry, format = "--output={}"),
+            if anchor_entry == None:
+                # The tool strips this entry's path under `__comp_db__` from its full path to find
+                # the directory every entry is written under.
+                anchor_entry = cmd_args(entry, format = "--anchor-entry={}")
+            cxx_compile_cmd = src_compile_cmd.cxx_compile_cmd
+            cmd_index = None
+            for index, known_cmd in enumerate(compile_cmds):
+                if known_cmd == cxx_compile_cmd:
+                    cmd_index = index
+                    break
+            if cmd_index == None:
+                cmd_index = len(compile_cmds)
+                compile_cmds.append(cxx_compile_cmd)
+                batch_args.add(
+                    _GEN_BATCH_CMD_SEPARATOR,
+                    cxx_compile_cmd.base_compile_cmd,
+                    cxx_compile_cmd.argsfile.cmd_form,
+                )
+            batch_args.add(
+                _GEN_BATCH_ENTRY_SEPARATOR,
+                str(cmd_index),
+                src_compile_cmd.src.short_path + ".comp_db.json",
                 src_compile_cmd.src.basename,
                 cmd_args(src_compile_cmd.src, parent = 1),
-                "--",
-                src_compile_cmd.cxx_compile_cmd.base_compile_cmd,
-                src_compile_cmd.cxx_compile_cmd.argsfile.cmd_form,
                 src_compile_cmd.args,
             )
-            entry_identifier = paths.join(identifier, src_compile_cmd.src.short_path)
-            actions.run(cmd, category = "cxx_compilation_database", identifier = entry_identifier)
+            entry_outputs.append(entry)
             entries_as_input.append(entry.as_input())
 
-    # Merge all entries into the actual compilation DB.
+    if entry_outputs:
+        batch_file, macro_files = actions.write(
+            identifier + ".cxx_comp_db_gen_batch",
+            batch_args,
+            allow_args = True,
+        )
+        cmd = cmd_args(
+            mk_comp_db,
+            "gen-batch",
+            cmd_args(batch_file, format = "--batch={}"),
+            anchor_entry,
+            cmd_args(db, format = "--db={}"),
+            hidden = [batch_args, entry_outputs] + macro_files,
+        )
+        actions.run(cmd, category = "cxx_compilation_database", identifier = identifier)
+        return [EMPTY_DEFAULT_INFO]
+
+    # No entries: write the empty compilation DB.
     cmd = cmd_args(mk_comp_db)
     cmd.add("merge")
     cmd.add(cmd_args(db, format = "--output={}"))

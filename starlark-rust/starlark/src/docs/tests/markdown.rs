@@ -291,6 +291,42 @@ fn golden_docs_starlark() {
     assert!(!res.contains("_do_not_export"));
 }
 
+const RECORD_AND_ENUM_CODE: &str = r#"
+"""
+A module that makes a record type and an enum type.
+"""
+
+IpAddress = record(host = str, port = field(int, 80))
+
+Color = enum("red", "green")
+
+def connect(to: IpAddress, color: Color) -> None:
+    pass
+"#;
+
+/// The pages of a module that makes a record type and an enum type.
+#[test]
+fn golden_docs_record_and_enum() {
+    let module = assert::pass_module(RECORD_AND_ENUM_CODE).documentation();
+    let pages = render_markdown_multipage(
+        vec![DocModuleInfo {
+            module: &module,
+            name: "module".to_owned(),
+            page_path: "".to_owned(),
+        }],
+        None,
+        false,
+    );
+    assert_eq!(vec![""], pages.keys().sorted().collect::<Vec<_>>());
+    for (path, page) in pages {
+        let path = if path.is_empty() { "module" } else { &path };
+        golden_test_template(
+            &format!("src/docs/tests/golden/record_and_enum/{path}.golden.md"),
+            &page,
+        );
+    }
+}
+
 #[test]
 fn native_docs_module() {
     let res = docs_golden_test(

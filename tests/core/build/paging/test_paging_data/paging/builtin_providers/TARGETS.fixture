@@ -1,0 +1,3 @@
+load(":defs.bzl", "none_fields")
+
+none_fields(name = "none_fields")

@@ -798,6 +798,69 @@ async fn test_page_out_frozen_value_into_already_paged_out_heap(buck: &Buck) -> 
     Ok(())
 }
 
+/// What `audit providers` printed for one provider of a target.
+fn printed_provider<'a>(audit: &'a str, provider: &str) -> anyhow::Result<&'a str> {
+    let start = 1 + audit
+        .find(&format!("\n    {provider}(\n"))
+        .with_context(|| format!("No `{provider}` in:\n{audit}"))?;
+    let len = audit[start..]
+        .find("\n    )")
+        .with_context(|| format!("`{provider}` is not closed in:\n{audit}"))?;
+    Ok(&audit[start..start + len])
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_builtin_providers_with_none_fields_are_read_back_from_a_page(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    // No build reads these providers again after a page-out: the execution
+    // platform's are read once, when it is resolved, and nothing depends on
+    // `none_fields`. An audit does.
+    let audit = [
+        "providers",
+        "//platforms:platforms",
+        "//builtin_providers:none_fields",
+    ];
+    let computed = buck.audit(&audit).await?;
+    for (provider, field) in [
+        ("ExecutionPlatformRegistrationInfo", "fallback"),
+        (
+            "ExecutionPlatformRegistrationInfo",
+            "exec_marker_constraint",
+        ),
+        ("ConstraintSettingInfo", "default"),
+        ("ExternalRunnerTestInfo", "worker"),
+        ("InternalRunnerTestInfo", "worker"),
+        ("LocalResourceInfo", "setup_timeout_seconds"),
+        ("TransitionInfo", "attrs"),
+        ("WorkerInfo", "concurrency"),
+        ("WorkerRunInfo", "worker"),
+    ] {
+        assert!(
+            printed_provider(&computed.stdout, provider)?.contains(&format!("{field}=None")),
+            "`{provider}` should hold `None` in `{field}`:\n{}",
+            computed.stdout
+        );
+    }
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, "AnalysisKey").await?.0,
+        0,
+        "all AnalysisKey values should have been evicted"
+    );
+
+    let paged_in = buck.audit(&audit).await?;
+    assert_eq!(paged_in.stdout, computed.stdout);
+    assert_eq!(paged_in.invocation_record()?["analysis_count"], 0);
+    assert!(
+        paged_in_count_for_key_type(&paged_in, "AnalysisKey")? >= 2,
+        "the analysis of both targets should come from its page"
+    );
+    Ok(())
+}
+
 async fn page_out_bxl_dynamic_callback_after_page_in(
     buck: &Buck,
     defer_field_reads: bool,

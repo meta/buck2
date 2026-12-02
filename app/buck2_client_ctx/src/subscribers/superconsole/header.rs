@@ -79,7 +79,7 @@ impl<'s> HeaderData<'s> {
         let spans = observer.spans();
         let pending = pending_estimate(spans.roots(), observer.dice_state());
         let finished = spans.roots_completed() as u64;
-        let remaining = spans.iter_roots().len() as u64 + pending;
+        let remaining = spans.roots_ongoing() as u64 + pending;
 
         HeaderData {
             header,

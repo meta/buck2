@@ -28,14 +28,12 @@ use mini_map::MiniFixedSortedMap;
 use once_cell::unsync::OnceCell;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkRepresentations;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_map::StarlarkHasher;
 use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
@@ -329,7 +327,7 @@ impl<'v> RecordTypeView<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, methods = record_type_methods)]
+#[starlark_value(type = FUNCTION_TYPE)]
 impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
     fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
         // Record types compare by identity, so the identity is enough, and unlike the fields it
@@ -400,6 +398,13 @@ impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
     ) -> crate::Result<()> {
         with_record_type!(&this, |r| r.export_as(variable_name))
     }
+
+    #[starlark(attribute)]
+    fn r#type(this: RecordTypeView<'v>) -> starlark::Result<&'v str> {
+        Ok(this
+            .ty_record_data()
+            .map_or(Record::TYPE, |s| s.name.as_str()))
+    }
 }
 
 #[starlark_value]
@@ -410,16 +415,6 @@ impl<'v> StarlarkValue<'v> for RecordType<'v> {
 #[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenRecordType<'v> {
     type Type = RecordTypeView<'v>;
-}
-
-#[starlark_module]
-fn record_type_methods(methods: &mut MethodsBuilder) {
-    #[starlark(attribute)]
-    fn r#type<'v>(this: RecordTypeView<'v>) -> starlark::Result<&'v str> {
-        Ok(this
-            .ty_record_data()
-            .map_or(Record::TYPE, |s| s.name.as_str()))
-    }
 }
 
 #[cfg(test)]

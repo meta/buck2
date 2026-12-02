@@ -29,13 +29,11 @@ use once_cell::unsync::OnceCell;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkRepresentations;
 use starlark_derive::Trace;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
@@ -348,7 +346,7 @@ impl<'v> EnumTypeView<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, methods = enum_type_methods)]
+#[starlark_value(type = FUNCTION_TYPE)]
 impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
     // TODO(nga): replace `Color("RED")` with `Color.RED`.
     //   https://www.internalfb.com/tasks/?t=183515013
@@ -426,6 +424,21 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
     ) -> crate::Result<()> {
         this.as_dyn().export_as(variable_name)
     }
+
+    #[starlark(attribute)]
+    fn r#type(this: EnumTypeView<'v>, heap: Heap<'_>) -> starlark::Result<Value<'v>> {
+        match this.as_dyn().ty_enum_data() {
+            Some(ty_enum_type) => Ok(heap.alloc(ty_enum_type.name.as_str()).to_value()),
+            None => Ok(heap.alloc(EnumValue::TYPE).to_value()),
+        }
+    }
+
+    #[starlark(method)]
+    fn values(
+        this: EnumTypeView<'v>,
+    ) -> starlark::Result<AllocList<impl Iterator<Item = Value<'v>>>> {
+        Ok(AllocList(this.as_dyn().elements().keys().copied()))
+    }
 }
 
 #[starlark_value]
@@ -436,23 +449,6 @@ impl<'v> StarlarkValue<'v> for EnumType<'v> {
 #[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenEnumType<'v> {
     type Type = EnumTypeView<'v>;
-}
-
-#[starlark_module]
-fn enum_type_methods(builder: &mut MethodsBuilder) {
-    #[starlark(attribute)]
-    fn r#type<'v>(this: EnumTypeView<'v>, heap: Heap<'_>) -> starlark::Result<Value<'v>> {
-        match this.as_dyn().ty_enum_data() {
-            Some(ty_enum_type) => Ok(heap.alloc(ty_enum_type.name.as_str()).to_value()),
-            None => Ok(heap.alloc(EnumValue::TYPE).to_value()),
-        }
-    }
-
-    fn values<'v>(
-        this: EnumTypeView<'v>,
-    ) -> starlark::Result<AllocList<impl Iterator<Item = Value<'v>>>> {
-        Ok(AllocList(this.as_dyn().elements().keys().copied()))
-    }
 }
 
 #[cfg(test)]

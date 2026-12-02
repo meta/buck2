@@ -27,7 +27,6 @@ use starlark_syntax::codemap::FileSpan;
 
 use crate as starlark;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
 use crate::eval::Evaluator;
 use crate::values::NoSerialize;
 use crate::values::ProvidesStaticType;
@@ -56,17 +55,8 @@ struct StackFrame {
     location: Option<FileSpan>,
 }
 
-#[starlark_value(type = "StackFrame", no_freeze, methods = stack_frame_methods)]
-impl<'v> StarlarkValue<'v> for StackFrame {}
-
-impl Display for StackFrame {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "<StackFrame ...>")
-    }
-}
-
-#[starlark_module]
-fn stack_frame_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "StackFrame", no_freeze)]
+impl<'v> StarlarkValue<'v> for StackFrame {
     /// Returns the name of the entry on the call-stack.
     #[starlark(attribute)]
     fn func_name(this: &StackFrame) -> starlark::Result<String> {
@@ -80,6 +70,12 @@ fn stack_frame_methods(builder: &mut MethodsBuilder) {
             Some(ref location) => Ok(NoneOr::Other(location.file.filename().to_owned())),
             None => Ok(NoneOr::None),
         }
+    }
+}
+
+impl Display for StackFrame {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "<StackFrame ...>")
     }
 }
 

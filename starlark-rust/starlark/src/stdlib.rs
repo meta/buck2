@@ -169,7 +169,6 @@ mod tests {
     use crate::any::ProvidesStaticType;
     use crate::assert::Assert;
     use crate::environment::GlobalsBuilder;
-    use crate::environment::MethodsBuilder;
     use crate::starlark_simple_value;
     use crate::values::Heap;
     use crate::values::StarlarkValue;
@@ -209,13 +208,23 @@ mod tests {
         struct Bool2(bool);
         starlark_simple_value!(Bool2);
 
-        #[starlark_value(type = "bool2", methods = methods)]
+        #[starlark_value(type = "bool2")]
         impl<'v> StarlarkValue<'v> for Bool2 {
             fn equals(this: &Self, other: Value<'v>) -> crate::Result<bool> {
                 match other.downcast_ref::<Bool2>() {
                     None => Ok(false),
                     Some(v) => Ok(*v == *this),
                 }
+            }
+
+            #[starlark(attribute)]
+            fn invert1(this: Bool2, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, Bool2>> {
+                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
+            }
+
+            #[starlark(method)]
+            fn invert2(this: Bool2, heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, Bool2>> {
+                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
             }
         }
 
@@ -235,18 +244,6 @@ mod tests {
         fn globals(builder: &mut GlobalsBuilder) {
             const True2: Bool2 = Bool2(true);
             const False2: Bool2 = Bool2(false);
-        }
-
-        #[starlark_module]
-        fn methods(builder: &mut MethodsBuilder) {
-            #[starlark(attribute)]
-            fn invert1<'v>(this: Bool2, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, Bool2>> {
-                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
-            }
-
-            fn invert2<'v>(this: Bool2, heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, Bool2>> {
-                Ok(ValueOf::alloc(heap, Bool2(!this.0)))
-            }
         }
 
         let mut a = Assert::new();

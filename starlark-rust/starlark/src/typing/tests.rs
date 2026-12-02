@@ -280,7 +280,7 @@ fn register_typecheck_globals(globals: &mut GlobalsBuilder) {
     }
 
     fn accepts_callable_named_xy<'v>(
-        #[starlark(require = pos)] f: StarlarkCallable<'v, NamedXy, NoneType>,
+        #[starlark(require = pos)] f: ValueOf<'v, StarlarkCallable<'v, NamedXy, NoneType>>,
     ) -> anyhow::Result<NoneType> {
         let _ignore = f;
         Ok(NoneType)

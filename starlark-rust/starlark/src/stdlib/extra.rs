@@ -46,7 +46,7 @@ pub fn filter(builder: &mut GlobalsBuilder) {
     /// # "#);
     /// ```
     fn filter<'v>(
-        #[starlark(require = pos)] func: NoneOr<StarlarkCallable<'v>>,
+        #[starlark(require = pos)] func: NoneOr<ValueOf<'v, StarlarkCallable<'v>>>,
         #[starlark(require = pos)] seq: ValueOf<'v, StarlarkIter<Value<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
@@ -81,7 +81,7 @@ pub fn map(builder: &mut GlobalsBuilder) {
     /// # "#);
     /// ```
     fn map<'v>(
-        #[starlark(require = pos)] func: StarlarkCallable<'v>,
+        #[starlark(require = pos)] func: ValueOf<'v, StarlarkCallable<'v>>,
         #[starlark(require = pos)] seq: ValueOf<'v, StarlarkIter<Value<'v>>>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {

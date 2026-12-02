@@ -18,6 +18,7 @@
 //! Instruction arguments.
 
 use std::fmt;
+use std::fmt::Debug;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write;
@@ -62,7 +63,6 @@ use crate::values::int::pointer_i32::PointerI32;
 use crate::values::layout::value_not_special::ValueNotSpecial;
 use crate::values::string::StarlarkStr;
 use crate::values::types::any_array::AnyArray;
-use crate::values::types::any_array::AnyArrayRegistered;
 use crate::values::types::known_methods::KnownMethod;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
@@ -422,7 +422,7 @@ impl<'v> BcInstrArg<'v> for ValueOf<'v, StarlarkStr> {
     fn visit_jump_addr(_param: &Self, _ip: BcAddr, _consumer: &mut dyn FnMut(BcAddr)) {}
 }
 
-impl<'v, T: AnyArrayRegistered> BcInstrArg<'v> for ValueTyped<'v, AnyArray<T>> {
+impl<'v, T: Debug + 'static> BcInstrArg<'v> for ValueTyped<'v, AnyArray<T>> {
     fn fmt_append(
         param: &Self,
         _ip: BcAddr,

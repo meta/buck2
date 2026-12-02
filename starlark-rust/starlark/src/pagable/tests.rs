@@ -63,7 +63,7 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::any::StarlarkAny;
-use crate::values::any::StarlarkAnyRegistered;
+use crate::values::any::StarlarkAnyBound;
 use crate::values::any_complex::StarlarkAnyComplex;
 use crate::values::dict::globals::register_dict;
 use crate::values::layout::avalue::AValueSimpleBound;
@@ -74,7 +74,6 @@ use crate::values::list::globals::register_list;
 use crate::values::none::NoneType;
 use crate::values::tuple::AllocTuple;
 use crate::values::tuple::value::VALUE_EMPTY_TUPLE;
-use crate::values::types::any_array::AnyArrayRegistered;
 
 pagable::static_str!(TEST_EVAL_HEAP_NAME = "test_eval");
 pagable::static_str!(TESTING_GLOBALS_HEAP_NAME = "testing");
@@ -155,12 +154,17 @@ impl ErasingHeap {
         })
     }
 
-    fn alloc_any_value<T: StarlarkAnyRegistered>(&self, x: T) -> Value<'static> {
+    fn alloc_any_value<T: StarlarkAnyBound>(&self, x: T) -> Value<'static> {
         self.alloc_simple(StarlarkAny::new(x))
     }
 
     fn alloc_any_array_value<
-        T: AnyArrayRegistered + for<'fv> crate::pagable::StarlarkPagable<'fv> + Send + Sync + Clone,
+        T: std::fmt::Debug
+            + for<'fv> crate::pagable::StarlarkPagable<'fv>
+            + Send
+            + Sync
+            + Clone
+            + 'static,
     >(
         &self,
         xs: &[T],
@@ -2452,9 +2456,6 @@ struct AnyPayload {
     count: u32,
 }
 
-crate::register_starlark_any!(AnyPayload);
-crate::register_any_array!(AnyPayload);
-
 #[test]
 fn test_starlark_any_round_trip() -> crate::Result<()> {
     let heap = ErasingHeap::new();
@@ -2670,8 +2671,6 @@ struct FrozenComplexPayload {
     label: String,
     numbers: Vec<u32>,
 }
-
-crate::register_starlark_any_complex!(frozen FrozenComplexPayload);
 
 #[test]
 fn test_starlark_any_complex_round_trip() -> crate::Result<()> {
@@ -4180,8 +4179,6 @@ fn test_unread_dependency_is_bound_but_not_read() -> crate::Result<()> {
 struct DeferredRef<'v> {
     target: Deferred<Value<'v>>,
 }
-
-crate::register_starlark_any_complex!(frozen DeferredRef<'_>);
 
 /// Storage whose rows can be made unreadable one key at a time.
 #[cfg(fbcode_build)]

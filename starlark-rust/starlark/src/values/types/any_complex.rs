@@ -102,19 +102,10 @@ impl<T> Display for StarlarkAnyComplex<T> {
     }
 }
 
-/// Marker trait of a payload of a [`StarlarkAnyComplex`], which
-/// [`register_starlark_any_complex!`][crate::register_starlark_any_complex] implements.
-///
-/// A `T` that lives on the frozen heap must also be
-/// [`StarlarkPagable`](crate::pagable::StarlarkPagable) at its brand. Types that never actually
-/// round-trip can derive [`StarlarkPagablePanic`](starlark_derive::StarlarkPagablePanic) to
-/// satisfy the bound with panicking stubs.
-pub trait StarlarkAnyComplexHasTyVTable {}
-
 #[starlark_value(type = "any_complex")]
 impl<'v, T> StarlarkValue<'v> for StarlarkAnyComplex<T>
 where
-    T: Allocative + ProvidesStaticType<'v> + 'v + StarlarkAnyComplexHasTyVTable,
+    T: Allocative + ProvidesStaticType<'v> + 'v,
     T::StaticType: Sized,
 {
 }
@@ -142,32 +133,12 @@ impl<'fv, T: crate::pagable::StarlarkDeserialize<'fv>> crate::pagable::StarlarkD
     }
 }
 
-/// Implements [`StarlarkAnyComplexHasTyVTable`] for the payload types it names.
-///
-/// Three forms, which do the same for each type they name:
-/// - `register_starlark_any_complex!(T)`
-/// - `register_starlark_any_complex!(frozen T)`, as a `T` that is stored on frozen heaps has
-///   been written: one that is its own frozen form, or one that another type freezes into.
-/// - `register_starlark_any_complex!(T, frozen FrozenT)`, for a `T` that freezes into a
-///   different `FrozenT`. Such a `T` is allocated with
-///   [`StarlarkAnyComplex::alloc_retyped_by_freeze`].
-///
-/// ```ignore
-/// register_starlark_any_complex!(frozen Foo<'_>);
-/// register_starlark_any_complex!(Bar<'_>, frozen FrozenBar<'_>);
-/// ```
+/// Expands to nothing: a payload of a [`StarlarkAnyComplex`] needs no registration.
 #[macro_export]
 macro_rules! register_starlark_any_complex {
-    ($unfrozen:ty, frozen $frozen:ty) => {
-        $crate::register_starlark_any_complex!($unfrozen);
-        $crate::register_starlark_any_complex!(frozen $frozen);
-    };
-    (frozen $t:ty) => {
-        $crate::register_starlark_any_complex!($t);
-    };
-    ($t:ty) => {
-        impl $crate::values::any_complex::StarlarkAnyComplexHasTyVTable for $t {}
-    };
+    ($unfrozen:ty, frozen $frozen:ty) => {};
+    (frozen $t:ty) => {};
+    ($t:ty) => {};
 }
 
 impl<T> StarlarkAnyComplex<T> {
@@ -275,8 +246,6 @@ mod tests {
         string: StringValue<'fv>,
         other: Value<'fv>,
     }
-
-    crate::register_starlark_any_complex!(UnfrozenData<'_>, frozen FrozenData<'_>);
 
     #[test]
     fn test_any_complex() {

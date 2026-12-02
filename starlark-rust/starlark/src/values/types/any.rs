@@ -42,8 +42,6 @@
 //! #[derive(Debug, StarlarkPagablePanic)]
 //! struct MyInstant(Instant);
 //!
-//! starlark::register_starlark_any!(MyInstant);
-//!
 //! #[starlark_module]
 //! fn globals(builder: &mut GlobalsBuilder) {
 //!     fn start<'v>(heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, StarlarkAny<MyInstant>>> {
@@ -108,7 +106,7 @@ pub struct StarlarkAny<T: Debug + Send + Sync + 'static>(
     pub  T,
 );
 
-impl<T: StarlarkAnyRegistered> crate::pagable::StarlarkSerialize for StarlarkAny<T> {
+impl<T: StarlarkAnyBound> crate::pagable::StarlarkSerialize for StarlarkAny<T> {
     fn starlark_serialize(
         &self,
         ctx: &mut dyn crate::pagable::StarlarkSerializeContext,
@@ -117,7 +115,7 @@ impl<T: StarlarkAnyRegistered> crate::pagable::StarlarkSerialize for StarlarkAny
     }
 }
 
-impl<'fv, T: StarlarkAnyRegistered> crate::pagable::StarlarkDeserialize<'fv> for StarlarkAny<T> {
+impl<'fv, T: StarlarkAnyBound> crate::pagable::StarlarkDeserialize<'fv> for StarlarkAny<T> {
     fn starlark_deserialize(
         ctx: &mut dyn crate::pagable::StarlarkDeserializeContext<'_, 'fv>,
     ) -> crate::Result<Self> {
@@ -127,33 +125,10 @@ impl<'fv, T: StarlarkAnyRegistered> crate::pagable::StarlarkDeserialize<'fv> for
     }
 }
 
-/// Marker trait of a type that can be wrapped in a [`StarlarkAny`], which
-/// [`register_starlark_any!`](macro@crate::register_starlark_any) implements.
-///
-/// # Safety
-///
-/// None to uphold.
-pub unsafe trait StarlarkAnyRegistered:
-    Debug + Send + Sync + 'static + for<'fv> crate::pagable::StarlarkPagable<'fv>
-{
-}
-
 #[starlark_value(type = "any")]
-impl<'v, T: StarlarkAnyRegistered> StarlarkValue<'v> for StarlarkAny<T> {}
+impl<'v, T: StarlarkAnyBound> StarlarkValue<'v> for StarlarkAny<T> {}
 
-/// Register a type for use with [`StarlarkAny`].
-///
-/// Call once per concrete `T` that is wrapped in `StarlarkAny`. This macro implements
-/// [`StarlarkAnyRegistered`] for `T`.
-#[macro_export]
-macro_rules! register_starlark_any {
-    ($t:ty) => {
-        // SAFETY: Nothing to uphold.
-        unsafe impl $crate::values::any::StarlarkAnyRegistered for $t {}
-    };
-}
-
-impl<'v, T: StarlarkAnyRegistered> AllocRepresentation<'v> for StarlarkAny<T> {
+impl<'v, T: StarlarkAnyBound> AllocRepresentation<'v> for StarlarkAny<T> {
     type Repr = Self;
 
     fn alloc(self, allocator: Allocator<'v>) -> ValueTyped<'v, Self> {
@@ -161,7 +136,7 @@ impl<'v, T: StarlarkAnyRegistered> AllocRepresentation<'v> for StarlarkAny<T> {
     }
 }
 
-impl<'fv, T: StarlarkAnyRegistered> AllocFrozenRepresentation<'fv> for StarlarkAny<T> {
+impl<'fv, T: StarlarkAnyBound> AllocFrozenRepresentation<'fv> for StarlarkAny<T> {
     type Repr = Self;
 
     fn alloc_frozen(self, allocator: FrozenAllocator<'fv>) -> ValueTyped<'fv, Self> {
@@ -192,7 +167,7 @@ impl<T: Debug + Send + Sync + 'static> StarlarkAny<T> {
     }
 }
 
-impl<T: StarlarkAnyRegistered> StarlarkAny<T> {
+impl<T: StarlarkAnyBound> StarlarkAny<T> {
     /// Extract from a [`Value`] that contains a [`StarlarkAny`] underneath. Returns [`None`] if
     /// the value does not match the expected type.
     pub fn get<'v>(x: Value<'v>) -> Option<&'v T> {
@@ -201,22 +176,17 @@ impl<T: StarlarkAnyRegistered> StarlarkAny<T> {
     }
 }
 
-/// Trait alias that captures the bounds required for types wrapped in `StarlarkAny`.
-///
-/// When the `pagable` feature is enabled, this requires `StarlarkAnyRegistered`
-/// (the type must be registered via [`register_starlark_any!`]).
-#[cfg(feature = "pagable")]
-pub trait StarlarkAnyBound: StarlarkAnyRegistered {}
+/// What a type has to be to be wrapped in a [`StarlarkAny`]. Every type that meets the
+/// bounds implements it.
+pub trait StarlarkAnyBound:
+    Debug + Send + Sync + 'static + for<'fv> crate::pagable::StarlarkPagable<'fv>
+{
+}
 
-#[cfg(feature = "pagable")]
-impl<T: StarlarkAnyRegistered> StarlarkAnyBound for T {}
-
-/// Trait alias that captures the bounds required for types wrapped in `StarlarkAny`.
-#[cfg(not(feature = "pagable"))]
-pub trait StarlarkAnyBound: Debug + Send + Sync + 'static {}
-
-#[cfg(not(feature = "pagable"))]
-impl<T: Debug + Send + Sync + 'static> StarlarkAnyBound for T {}
+impl<T> StarlarkAnyBound for T where
+    T: Debug + Send + Sync + 'static + for<'fv> crate::pagable::StarlarkPagable<'fv>
+{
+}
 
 /// Declare a static `StarlarkAny<T>` value with automatic pagable registration.
 ///
@@ -264,10 +234,3 @@ macro_rules! static_starlark_any {
         }
     };
 }
-
-// Note: `register_starlark_any!(T)` for concrete starlark-internal types lives
-// alongside each type's definition (e.g. `DefInfo` in `eval/compiler/def.rs`,
-// `LocalSlotId` in `eval/runtime/slots.rs`). External users register their own
-// `T` the same way.
-#[cfg(test)]
-crate::register_starlark_any!(String);

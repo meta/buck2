@@ -51,7 +51,6 @@ use crate::environment::slots::MutableSlots;
 use crate::errors::did_you_mean::did_you_mean;
 use crate::eval::ProfileData;
 use crate::eval::runtime::profile::heap::RetainedHeapProfileMode;
-use crate::register_starlark_any_complex;
 use crate::singleton_heap_name;
 use crate::values::FreezeResult;
 use crate::values::FrozenHeap;
@@ -149,8 +148,6 @@ pub(crate) struct FrozenModuleData<'v> {
 }
 
 assert_eq_size!(FrozenModuleData<'static>, [usize; 9]);
-
-register_starlark_any_complex!(frozen FrozenModuleData<'_>);
 
 /// The module environment a program is evaluated in: its variables, and the heaps its values
 /// live on. The [module documentation](crate::environment) describes how variables are resolved.

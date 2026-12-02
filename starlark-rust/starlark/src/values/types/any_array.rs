@@ -101,10 +101,6 @@ impl<T: Debug + 'static> Drop for AnyArray<T> {
 // This struct has zero length array of `T`, so check it actually declares it has drop.
 const _: () = assert!(mem::needs_drop::<AnyArray<String>>());
 
-/// Marker trait of an element type of an [`AnyArray`], which
-/// [`register_any_array!`][crate::register_any_array] implements.
-pub(crate) trait AnyArrayRegistered: Debug + 'static {}
-
 // Only ever allocated in frozen heaps (see `AValueAnyArray`), whose contents are not frozen
 // again; the impl is what lets a `ValueTyped<'v, AnyArray<T>>` be a field of a frozen type.
 impl<'v, T: Debug + 'static> Freeze<'v> for AnyArray<T> {
@@ -116,20 +112,7 @@ impl<'v, T: Debug + 'static> Freeze<'v> for AnyArray<T> {
 }
 
 #[starlark_value(type = "AnyArray")]
-impl<'v, T: AnyArrayRegistered> StarlarkValue<'v> for AnyArray<T> {}
-
-/// Implements `AnyArrayRegistered` for `T`.
-#[macro_export]
-macro_rules! register_any_array {
-    ($t:ty) => {
-        impl $crate::values::types::any_array::AnyArrayRegistered for $t {}
-    };
-}
-
-// Registrations for types used with `FrozenHeap::alloc_any_slice` inside
-// starlark. External users register their own `T` via `register_any_array!`.
-crate::register_any_array!(crate::eval::runtime::slots::LocalSlotId);
-crate::register_any_array!(crate::eval::bc::stack_ptr::BcSlotOut);
+impl<'v, T: Debug + 'static> StarlarkValue<'v> for AnyArray<T> {}
 
 #[cfg(test)]
 mod tests {
@@ -140,7 +123,6 @@ mod tests {
     use dupe::Dupe;
 
     use crate as starlark;
-    use crate::register_starlark_any;
     use crate::values::FrozenHeap;
     use crate::values::OwnedFrozenHeap;
 
@@ -153,10 +135,6 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
-
-    register_starlark_any!(IncrementOnDrop);
-    register_any_array!(IncrementOnDrop);
-    register_any_array!(i32);
 
     #[test]
     fn test_drop() {
@@ -193,7 +171,6 @@ mod tests {
     }
 
     // Register i32 for use with alloc_any_slice in pagable mode.
-    register_starlark_any!(i32);
 
     #[test]
     fn test_allocation_size() {

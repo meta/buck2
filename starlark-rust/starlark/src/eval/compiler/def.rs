@@ -85,8 +85,6 @@ use crate::eval::runtime::params::spec::ParametersSpecPrototype;
 use crate::eval::runtime::profile::instant::ProfilerInstant;
 use crate::eval::runtime::slots::LocalSlotId;
 use crate::eval::runtime::slots::LocalSlotIdCapturedOrNot;
-use crate::register_starlark_any;
-use crate::register_starlark_any_complex;
 use crate::static_starlark_value;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
@@ -474,8 +472,6 @@ pub(crate) struct DefInfo<'f> {
     /// Only needed for debugger evaluation.
     pub(crate) globals: ValueTyped<'f, StarlarkAny<Globals>>,
 }
-
-register_starlark_any_complex!(frozen DefInfo<'_>);
 
 /// A [`DefInfo`] as the value it is allocated as, at the brand of the heap it lives in.
 pub(crate) type DefInfoValue<'f> = FrozenValueTyped<'f, StarlarkAnyComplex<DefInfo<'f>>>;
@@ -977,5 +973,3 @@ impl<'v> Def<'v> {
         }
     }
 }
-
-register_starlark_any!(CopySlotFromParent);

@@ -42,7 +42,6 @@ use crate::pagable::StarlarkDeserialize;
 use crate::pagable::StarlarkSerialize;
 use crate::pagable::StarlarkSerializerImpl;
 use crate::pagable::starlark_deserialize_context::StarlarkDeserializerImpl;
-use crate::register_starlark_any;
 use crate::stdlib;
 pub use crate::stdlib::LibraryExtension;
 use crate::typing::Ty;
@@ -824,8 +823,6 @@ pub(crate) fn common_documentation<'a, 'v, T: IntoIterator<Item = (&'a str, Valu
 
     (main_docs, member_docs)
 }
-
-register_starlark_any!(Globals);
 
 #[cfg(test)]
 mod tests {

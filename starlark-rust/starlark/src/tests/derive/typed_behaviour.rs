@@ -36,7 +36,6 @@ use crate::any::ProvidesStaticType;
 use crate::collections::StarlarkHasher;
 use crate::const_frozen_string;
 use crate::starlark_simple_value;
-use crate::typing::HasTyVTable;
 use crate::typing::OperatorSignature;
 use crate::typing::Ty;
 use crate::typing::TypingBinOp;
@@ -305,7 +304,7 @@ impl Tag for ByNumber {
 #[starlark_value(type = "tagged")]
 impl<'v, T: Tag> StarlarkValue<'v> for Tagged<T>
 where
-    Self: HasTyVTable + ProvidesStaticType<'v>,
+    Self: ProvidesStaticType<'v>,
 {
     fn equals(this: &Self, other: &Self) -> bool {
         this.0 == other.0
@@ -320,8 +319,6 @@ where
         this.0.hash(hasher)
     }
 }
-
-crate::register_ty_starlark_value!(Tagged<ByNumber>);
 
 #[test]
 fn test_generic_impl() {
@@ -799,7 +796,7 @@ struct Scaled<T: Tag>(T::Key);
 #[starlark_value(type = "scaled")]
 impl<'v, T: Tag> StarlarkValue<'v> for Scaled<T>
 where
-    Self: HasTyVTable + ProvidesStaticType<'v>,
+    Self: ProvidesStaticType<'v>,
 {
     fn bit_and(this: &Self, other: &Scaled<T>) -> bool {
         this.0 == other.0
@@ -813,8 +810,6 @@ where
         -(T::SALT as i32)
     }
 }
-
-crate::register_ty_starlark_value!(Scaled<ByNumber>);
 
 #[starlark_value(type = "length")]
 impl<'v> StarlarkType<'v> for LengthView<'v> {

@@ -83,15 +83,13 @@ enum AllocMode {
     ByHand,
 }
 
-/// Whether the typing vtable is registered next to the impl, see
-/// `ImplStarlarkValue::vtable_registration`, and what the allocation impls are without an
-/// `alloc = ...`, see `ImplStarlarkValue::alloc_impls`. At most one of the flags may be given.
+/// What the type freezes into, which decides the allocation impls without an `alloc = ...`,
+/// see `ImplStarlarkValue::alloc_impls`. At most one of the flags may be given.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum VtableMode {
     /// Decided by the shape of `Self`'s generics.
     Default,
-    /// `skip_vtable`: do not register the typing-side vtable. For an unfrozen type whose
-    /// frozen form is another type.
+    /// `skip_vtable`: an unfrozen type whose frozen form is another type.
     Skip,
     /// `no_freeze`: the type is never frozen, and is allocated so, and need not be
     /// `StarlarkPagable + Sync`.
@@ -249,7 +247,7 @@ fn is_representation_item(item: &syn::ImplItem) -> bool {
     }
 }
 
-/// The shape of the generics on the impl's `Self`; see `ImplStarlarkValue::vtable_registration`.
+/// The shape of the generics on the impl's `Self`; see `ImplStarlarkValue::alloc_impls`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum GenericsShape {
     /// No generics anywhere, e.g. `Foo`.
@@ -851,7 +849,7 @@ impl ImplStarlarkValue {
         })?))
     }
 
-    /// Classify `Self`'s generics for `vtable_registration`.
+    /// Classify `Self`'s generics for `alloc_impls`.
     fn generics_shape(&self) -> GenericsShape {
         let lifetimes_only = self
             .input
@@ -873,52 +871,28 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// Emit the registration of the typing vtable. The shape of `Self`'s generics determines
-    /// which instantiations get it:
-    ///
-    /// | Generics on `Self`                   | Ty                                                    |
-    /// |--------------------------------------|-------------------------------------------------------|
-    /// | none, e.g. `Foo`                     | `Foo`                                                 |
-    /// | lifetimes only, e.g. `Foo<'v>`       | `Foo<'_>`                                             |
-    /// | otherwise (const or type params)     | none: the caller registers each instantiation by hand |
-    ///
-    /// For the first two rows, `skip_vtable` drops it.
-    ///
-    /// The flags also say how the type is allocated, see `alloc_impls`, and this is where a
-    /// flag that does not fit the type is refused.
-    fn vtable_registration(&self) -> syn::Result<Option<proc_macro2::TokenStream>> {
-        let is_special = self.has_fn("is_special");
-        let shape = self.generics_shape();
-        let frozen_vtable_err = |msg: &str| Err(syn::Error::new_spanned(&self.input.self_ty, msg));
-
-        match (shape, self.attrs.vtable) {
-            (GenericsShape::Other, VtableMode::Frozen) => frozen_vtable_err(
-                "`frozen_vtable` needs a self type that is concrete apart from lifetimes",
-            ),
-            (GenericsShape::Other, _) => Ok(None),
-            (GenericsShape::None, VtableMode::Frozen) => frozen_vtable_err(
+    /// Refuses a flag that does not fit the type.
+    fn check_flags(&self) -> syn::Result<()> {
+        let err = |msg: &str| Err(syn::Error::new_spanned(&self.input.self_ty, msg));
+        match (self.generics_shape(), self.attrs.vtable) {
+            (GenericsShape::Other, VtableMode::Frozen) => {
+                err("`frozen_vtable` needs a self type that is concrete apart from lifetimes")
+            }
+            (GenericsShape::None, VtableMode::Frozen) => err(
                 "`frozen_vtable` is redundant: a type without lifetime parameters is \
                  its own frozen form by default",
             ),
-            (GenericsShape::LifetimesOnly, VtableMode::Frozen) if is_special => frozen_vtable_err(
+            (GenericsShape::LifetimesOnly, VtableMode::Frozen) if self.has_fn("is_special") => err(
                 "`frozen_vtable` cannot be combined with a custom `is_special`: a \
                  special type is not allocated as a simple value",
             ),
-            (_, VtableMode::Skip) => Ok(None),
-            (_, VtableMode::Default | VtableMode::TyOnly | VtableMode::Frozen) => {
-                // Statics can't carry a real `'v`, so the Ty registration elides the
-                // lifetimes to `'_`.
-                let elided = self.self_ty_with_lifetime(syn::parse_quote! { '_ });
-                Ok(Some(quote! {
-                    starlark::register_ty_starlark_value!(#elided);
-                }))
-            }
+            _ => Ok(()),
         }
     }
 
     /// The `AllocRepresentation` and `AllocFrozenRepresentation` impls for `Self`, from
-    /// `alloc = ...`, or failing that from the same shape and flags as the vtable
-    /// registration: a type without lifetimes is simple, one with lifetimes is complex, a
+    /// `alloc = ...`, or failing that from the shape of `Self`'s generics and the flags: a
+    /// type without lifetimes is simple, one with lifetimes is complex, a
     /// `frozen_vtable` type is a frozen form, `no_freeze` and `is_special` say what they say.
     /// `skip_vtable` on a type without lifetimes is an unfrozen type whose frozen form is
     /// another type, so it is complex too.
@@ -1235,11 +1209,11 @@ fn derive_starlark_value_impl(
 
     if impl_starlark_value.impl_of == ImplOf::Type {
         // A type whose representations are elsewhere: nothing is allocated as it, so there is
-        // no vtable to register and nothing to unpack.
+        // nothing to say about freezing and nothing to unpack.
         if impl_starlark_value.attrs.vtable != VtableMode::Default {
             return Err(syn::Error::new_spanned(
                 &input.self_ty,
-                "an `impl StarlarkType` takes only `type = ...`; vtable registration is the \
+                "an `impl StarlarkType` takes only `type = ...`; how a value freezes is the \
                  representations'",
             ));
         }
@@ -1256,7 +1230,7 @@ fn derive_starlark_value_impl(
         .any(|item| matches!(item, syn::ImplItem::Type(t) if t.ident == "Type"));
 
     let please_use_starlark_type_macro = impl_starlark_value.please_use_starlark_type_macro()?;
-    let vtable_registration = impl_starlark_value.vtable_registration()?;
+    impl_starlark_value.check_flags()?;
     let alloc_impls = impl_starlark_value.alloc_impls();
     let mut rep_impl = input.clone();
     rep_impl.items = rep_items;
@@ -1290,8 +1264,6 @@ fn derive_starlark_value_impl(
         return Ok(quote! {
             #rep_impl
 
-            #vtable_registration
-
             #alloc_impls
         });
     }
@@ -1312,8 +1284,6 @@ fn derive_starlark_value_impl(
         #type_impl
 
         #rep_impl
-
-        #vtable_registration
 
         #alloc_impls
     })

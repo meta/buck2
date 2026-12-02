@@ -64,8 +64,6 @@ impl Drop for Dealloc {
     }
 }
 
-crate::register_starlark_any!(Dealloc);
-
 static DEALLOC_COUNT: LazyLock<AtomicUsize> = LazyLock::new(|| AtomicUsize::new(0));
 
 #[test]

@@ -544,9 +544,6 @@ mod tests {
     #[derive(Allocative, ProvidesStaticType, Debug, StarlarkPagable)]
     struct TestPayloadB;
 
-    crate::register_starlark_any_complex!(TestPayloadA);
-    crate::register_starlark_any_complex!(TestPayloadB);
-
     fn round_trip(value: TyStarlarkValue) -> TyStarlarkValue {
         let mut ser = TestingSerializer::new();
         value.pagable_serialize(&mut ser).unwrap();
@@ -600,9 +597,7 @@ mod tests {
 
     #[test]
     fn test_starlark_any_per_t_distinct() {
-        // `StarlarkAny<T>` uses the per-T marker trait; different T's must
-        // each get their own typing vtable entry (never collapse via the
-        // blanket `HasTyVTable for StarlarkAny<T>` impl).
+        // Different T's must each get their own typing vtable entry.
         use starlark_syntax::codemap::CodeMap;
 
         use crate::environment::Globals;

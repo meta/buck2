@@ -30,6 +30,7 @@ use crate::module::typ::StarConst;
 use crate::module::typ::StarGenerics;
 use crate::module::typ::StarModule;
 use crate::module::typ::StarStmt;
+use crate::module::typ::StarTable;
 use crate::module::util::ident_string;
 
 pub(crate) fn render(x: StarModule) -> syn::Result<TokenStream> {
@@ -147,6 +148,39 @@ fn render_methods(
             starlark::environment::Members::new(#docstring, [ #( #members ),* ]);
 
         #input
+    })
+}
+
+/// A table of members is a `static`, as it is written. What the macro adds is the number of
+/// slots, which is part of the table's type.
+pub(crate) fn render_table(x: StarTable) -> syn::Result<TokenStream> {
+    let StarTable {
+        attrs,
+        vis,
+        name,
+        mut ty,
+        members,
+    } = x;
+    let generics = StarGenerics::new(syn::Generics::default());
+    let table_name = name.to_string();
+    let members: Vec<syn::Expr> = members
+        .into_iter()
+        .map(|s| render_stmt(s, &generics, &table_name))
+        .collect::<syn::Result<_>>()?;
+    let slots = member_table_slots(members.len());
+    // `MemberTable<T>` becomes `MemberTable<T, [Member; slots]>`.
+    if let Some(syn::PathSegment {
+        arguments: syn::PathArguments::AngleBracketed(args),
+        ..
+    }) = ty.path.segments.last_mut()
+    {
+        args.args
+            .push(syn::parse_quote! { [starlark::environment::Member; #slots] });
+    }
+
+    Ok(quote! {
+        #( #attrs )*
+        #vis static #name: #ty = starlark::environment::MemberTable::new([ #( #members ),* ]);
     })
 }
 

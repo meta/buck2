@@ -54,6 +54,8 @@ use crate::util::GenericsUtil;
 
 #[derive(Default)]
 struct FnAttrs {
+    /// Marked `#[starlark(method)]`, as a method of a table of members is.
+    is_method: bool,
     is_attribute: bool,
     as_type: Option<syn::Path>,
     starlark_ty_custom_function: Option<Expr>,
@@ -214,6 +216,9 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
             } else if ident == "attribute" {
                 attrs.is_attribute = true;
                 continue;
+            } else if ident == "method" {
+                attrs.is_method = true;
+                continue;
             } else if ident == "speculative_exec_safe" {
                 attrs.speculative_exec_safe = true;
                 continue;
@@ -303,13 +308,39 @@ fn is_anyhow_or_starlark_result(t: &Type) -> bool {
     matches!(t, GenericArgument::Type(_))
 }
 
+/// A function of a `MemberTable<T>`: a method or an attribute, marked as the one or the other,
+/// whose receiver is of the type `table_type`.
+pub(crate) fn parse_member(func: ItemFn, table_type: &Type) -> syn::Result<StarStmt> {
+    let marked = Marked::Yes(table_type.clone());
+    parse_fun_marked(func, ModuleKind::Methods, marked)
+}
+
 // Add a function to the `GlobalsModule` named `globals_builder`.
 pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<StarStmt> {
+    parse_fun_marked(func, module_kind, Marked::No)
+}
+
+/// Whether a function says with a marker what it is.
+#[allow(clippy::large_enum_variant)]
+enum Marked {
+    /// In a `#[starlark_module]`: a function of a module of methods is a method unless it
+    /// says `attribute`.
+    No,
+    /// In a table of members for this type: `method` or `attribute`.
+    Yes(Type),
+}
+
+fn parse_fun_marked(
+    func: ItemFn,
+    module_kind: ModuleKind,
+    marked: Marked,
+) -> syn::Result<StarStmt> {
     parse_visibility(&func.vis)?;
 
     let sig_span = func.sig.span();
 
     let FnAttrs {
+        is_method,
         is_attribute,
         as_type,
         speculative_exec_safe,
@@ -318,6 +349,28 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
         special_builtin_function,
         attrs,
     } = parse_fn_attrs(func.span(), func.attrs)?;
+
+    let table_type = match marked {
+        Marked::No => {
+            if is_method {
+                return Err(syn::Error::new(
+                    sig_span,
+                    "`#[starlark(method)]` marks a method of a `#[starlark_methods]` table or of \
+                     a `#[starlark_value]` block; in a `#[starlark_module]` it is not written",
+                ));
+            }
+            None
+        }
+        Marked::Yes(table_type) => {
+            if is_method == is_attribute {
+                return Err(syn::Error::new(
+                    sig_span,
+                    "a member is marked `#[starlark(method)]` or `#[starlark(attribute)]`",
+                ));
+            }
+            Some(table_type)
+        }
+    };
 
     let has_v = parse_fn_generics(&func.sig.generics)?;
 
@@ -424,6 +477,7 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
                 "Attribute function cannot types are not implemented",
             ));
         }
+        let this = ThisParam { table_type, ..this };
         Ok(StarStmt::Attr(StarAttr {
             name: func.sig.ident,
             this,
@@ -456,6 +510,7 @@ pub(crate) fn parse_fun(func: ItemFn, module_kind: ModuleKind) -> syn::Result<St
             RegularParams::Unpack(args) => resolve_args(args)?,
         };
 
+        let this = this.map(|this| ThisParam { table_type, ..this });
         let fun = StarFun {
             name: func.sig.ident,
             as_type,
@@ -672,6 +727,7 @@ fn parse_this_param(param: &SimpleParam, attrs: &FnParamAttrs) -> syn::Result<Th
 
     Ok(ThisParam {
         param: param.clone(),
+        table_type: None,
     })
 }
 

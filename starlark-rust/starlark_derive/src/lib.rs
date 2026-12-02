@@ -134,6 +134,41 @@ pub fn starlark_module(attr: TokenStream, input: TokenStream) -> TokenStream {
     module::starlark_module(attr, input)
 }
 
+/// A table of the methods and attributes of a type, written apart from the type's block:
+///
+/// ```ignore
+/// #[starlark_methods]
+/// pub(crate) static FOO_METHODS: MemberTable<Foo> = {
+///     /// The name.
+///     #[starlark(attribute)]
+///     fn name<'v>(this: &'v Foo) -> starlark::Result<&'v str> {
+///         Ok(this.name.as_str())
+///     }
+///
+///     /// The name, `n` times.
+///     #[starlark(method)]
+///     fn repeat(this: &Foo, #[starlark(default = 2)] n: u32) -> starlark::Result<String> {
+///         Ok(this.name.repeat(n as usize))
+///     }
+/// };
+///
+/// #[starlark_value(type = "foo", methods = FOO_METHODS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
+/// ```
+///
+/// Each function is marked `#[starlark(method)]` or `#[starlark(attribute)]`. Its first
+/// parameter is the receiver, named `this`, of a Rust type that converts from the table's
+/// type `T`: `&T`, `ValueTyped<'v, T>`, `ValueOf<'v, T>`, a view. An attribute has no other
+/// parameter but an optional `Heap<'v>`. The other parameters of a method, their attributes,
+/// the function's attributes and the doc comment are as for a function of
+/// [`#[starlark_module]`](macro@starlark_module).
+///
+/// The members interoperate with `dir()`, `getattr()` and `hasattr()`.
+#[proc_macro_attribute]
+pub fn starlark_methods(attr: TokenStream, input: TokenStream) -> TokenStream {
+    module::starlark_methods(attr, input)
+}
+
 /// Stubs for Starlark bytecode interpreter.
 #[proc_macro_attribute]
 pub fn starlark_internal_bc(

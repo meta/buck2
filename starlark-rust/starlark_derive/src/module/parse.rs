@@ -35,10 +35,12 @@ use syn::Visibility;
 use syn::spanned::Spanned;
 
 use crate::module::parse::fun::parse_fun;
+use crate::module::parse::fun::parse_member;
 use crate::module::typ::StarConst;
 use crate::module::typ::StarGenerics;
 use crate::module::typ::StarModule;
 use crate::module::typ::StarStmt;
+use crate::module::typ::StarTable;
 use crate::module::util::is_type_name;
 
 #[derive(Debug, Copy, Clone, Dupe, PartialEq, Eq)]
@@ -106,6 +108,80 @@ pub(crate) fn parse(mut input: ItemFn) -> syn::Result<StarModule> {
         input,
         docstring: module_docstring,
         stmts,
+    })
+}
+
+/// `MemberTable<T>` as a path, and its `T`.
+fn table_type(ty: Type) -> syn::Result<(syn::TypePath, Type)> {
+    let err = syn::Error::new(
+        ty.span(),
+        "a table of members is a `MemberTable<T>`, for the type `T` the members are declared for",
+    );
+    let Type::Path(path) = ty else {
+        return Err(err);
+    };
+    let Some(last) = path.path.segments.last() else {
+        return Err(err);
+    };
+    if last.ident != "MemberTable" {
+        return Err(err);
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return Err(err);
+    };
+    let table_type = match args.args.iter().collect::<Vec<_>>().as_slice() {
+        [syn::GenericArgument::Type(ty)] => (*ty).clone(),
+        _ => return Err(err),
+    };
+    Ok((path, table_type))
+}
+
+pub(crate) fn parse_table(input: syn::ItemStatic) -> syn::Result<StarTable> {
+    struct Lifetimes;
+
+    impl syn::visit_mut::VisitMut for Lifetimes {
+        fn visit_lifetime_mut(&mut self, i: &mut syn::Lifetime) {
+            *i = syn::parse_quote! { 'v };
+        }
+    }
+
+    if !matches!(input.mutability, syn::StaticMutability::None) {
+        return Err(syn::Error::new(
+            input.mutability.span(),
+            "a table of members is not `mut`",
+        ));
+    }
+    let (ty, mut receiver_type) = table_type(*input.ty)?;
+    // What the generated functions call the type: they declare `'v`, which a `static` cannot
+    // name. A lifetime that is left out is inferred there.
+    syn::visit_mut::VisitMut::visit_type_mut(&mut Lifetimes, &mut receiver_type);
+
+    let Expr::Block(block) = *input.expr else {
+        return Err(syn::Error::new(
+            input.expr.span(),
+            "a table of members is written as a block of its functions: `= { fn .. }`",
+        ));
+    };
+    let members = block
+        .block
+        .stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            Stmt::Item(Item::Fn(f)) => parse_member(f, &receiver_type),
+            s => Err(syn::Error::new(
+                s.span(),
+                "a table of members holds functions marked `#[starlark(method)]` or \
+                 `#[starlark(attribute)]`",
+            )),
+        })
+        .collect::<syn::Result<_>>()?;
+
+    Ok(StarTable {
+        attrs: input.attrs,
+        vis: input.vis,
+        name: input.ident,
+        ty,
+        members,
     })
 }
 

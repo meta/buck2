@@ -69,6 +69,22 @@ pub fn check_this<'v, T: UnpackValue<'v>>(this: Value<'v>) -> crate::Result<T> {
     T::unpack_named_param(this, "this")
 }
 
+/// The receiver of a member of a [`MemberTable<T>`](crate::environment::MemberTable), as the
+/// Rust type `X` the member declares it with, which has to be a conversion from `T`.
+///
+/// The receiver is tested to be of the type, like an argument. The test does not fail today:
+/// a table is the table only of types that `T` takes, and a member is called with the value
+/// it was looked up through. Nothing in the signature of a member's function says so, though,
+/// so it is a test and not an assumption.
+#[inline(always)]
+pub fn this_of<'v, T, X>(this: Value<'v>) -> crate::Result<X>
+where
+    T: StarlarkTypeExpr<'v>,
+    X: UnpackValue<'v, Type = T>,
+{
+    check_this(this)
+}
+
 /// Not generic and out of line: `check_required` is inlined into every native function, once
 /// per parameter.
 #[cold]

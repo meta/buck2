@@ -334,7 +334,7 @@ pub trait StarlarkType<'v>:
     /// [`LateMemberTable`](crate::environment::LateMemberTable) here. When migrating from `StarlarkAttrs`, remove field-level `#[starlark(skip)]`
     /// and `#[starlark(clone)]` attributes. Omit getters for skipped fields, and
     /// return borrowed or preallocated values instead of cloning expensive fields.
-    const MEMBERS: Option<crate::environment::MemberTableRef> = None;
+    const MEMBERS: Option<crate::environment::MemberTableRef<Self>> = None;
 
     /// Return the documentation for this value.
     ///

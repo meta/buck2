@@ -439,9 +439,14 @@ impl Gen {
         // The type's table of methods and attributes. It is data, not an entry to call: a
         // lookup reads the pointer and probes the table.
         ty_fields.push(Self::parse_named_field(quote! {
-            pub(crate) members: Option<crate::environment::MemberTableRef>
+            pub(crate) members: Option<crate::environment::ErasedMemberTableRef>
         })?);
-        ty_inits.push(syn::parse_quote! { members: T::MEMBERS });
+        ty_inits.push(syn::parse_quote! {
+            members: match T::MEMBERS {
+                Some(members) => Some(members.erased()),
+                None => None,
+            }
+        });
         ty_uninits.push(syn::parse_quote! { members: None });
 
         // The `StarlarkValue` methods with vtable entries all the same; `StarlarkValue` says why

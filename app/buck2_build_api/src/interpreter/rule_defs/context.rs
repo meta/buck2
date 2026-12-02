@@ -181,7 +181,7 @@ pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<128> = LateMemberTable::new
 
 #[starlark_value(type = "AnalysisActions", no_freeze)]
 impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {
-    const MEMBERS: Option<MemberTableRef> = Some(ANALYSIS_ACTIONS_MEMBERS.table());
+    const MEMBERS: Option<MemberTableRef<Self>> = Some(ANALYSIS_ACTIONS_MEMBERS.table());
 }
 
 #[derive(ProvidesStaticType, Debug, Trace, NoSerialize, Allocative)]

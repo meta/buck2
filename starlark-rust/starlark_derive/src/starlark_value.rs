@@ -19,6 +19,7 @@ use std::collections::HashMap;
 
 use quote::ToTokens;
 use quote::quote;
+use quote::quote_spanned;
 use syn::spanned::Spanned;
 
 use crate::constructor::constructor_module;
@@ -472,29 +473,78 @@ impl ImplStarlarkValue {
         path
     }
 
-    /// For `methods = ..`: the table of the type's members as its `MEMBERS`. Also the item that
-    /// goes before the block, which a type with two modules has: the table of both.
-    fn methods(&self) -> (proc_macro2::TokenStream, Vec<syn::ImplItem>) {
-        let (before, members): (proc_macro2::TokenStream, syn::Path) = match self
-            .attrs
-            .methods
-            .as_slice()
-        {
-            [] => return (proc_macro2::TokenStream::new(), Vec::new()),
-            [module] => (
-                proc_macro2::TokenStream::new(),
-                Self::module_static(module, "MEMBERS"),
-            ),
+    /// Whether `methods = path` names a table of members, which is a `static`, and not the
+    /// function of a `#[starlark_module]`: by how a `static` is named.
+    fn names_table(path: &syn::Path) -> bool {
+        let name = path
+            .segments
+            .last()
+            .expect("a path has a segment")
+            .ident
+            .to_string();
+        name.chars().any(|c| c.is_ascii_uppercase())
+            && !name.chars().any(|c| c.is_ascii_lowercase())
+    }
+
+    /// For `methods = ..`: the table of the type's members as its `MEMBERS`. Also the items
+    /// that go before the block: the function that says a table is this type's, and for a
+    /// type with two modules the table of both.
+    fn methods(&self) -> syn::Result<(proc_macro2::TokenStream, Vec<syn::ImplItem>)> {
+        let members_const = |members: syn::Expr| -> Vec<syn::ImplItem> {
+            vec![syn::parse_quote! {
+                const MEMBERS: std::option::Option<starlark::environment::MemberTableRef<Self>> =
+                    std::option::Option::Some(#members);
+            }]
+        };
+        // What the block generates outside of it needs a name that no other block of the module
+        // has.
+        let hash = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(
+                &self.input.self_ty.to_token_stream().to_string(),
+                &mut hasher,
+            );
+            std::hash::Hasher::finish(&hasher)
+        };
+        match self.attrs.methods.as_slice() {
+            [] => Ok((proc_macro2::TokenStream::new(), Vec::new())),
+            // A table of members is the table of this type only if the type the table is
+            // declared for takes this one. That is asked in a function outside of the block: a
+            // `where Self: ProvidesStaticType<'v>` on the block would make the static type
+            // opaque inside of it.
+            [table] if Self::names_table(table) => {
+                let for_type = quote::format_ident!("__starlark_members_{:016x}", hash);
+                let params = &self.input.generics.params;
+                let self_ty = &self.input.self_ty;
+                Ok((
+                    quote_spanned! { table.span() =>
+                        #[allow(unused_lifetimes)]
+                        const fn #for_type<#params>() -> starlark::environment::MemberTableRef<#self_ty> {
+                            #table.for_type::<#self_ty, _>()
+                        }
+                    },
+                    members_const(syn::parse_quote! { #for_type() }),
+                ))
+            }
+            [module] => {
+                let members = Self::module_static(module, "MEMBERS");
+                Ok((
+                    proc_macro2::TokenStream::new(),
+                    members_const(syn::parse_quote! {
+                        starlark::environment::MemberTableRef::new(&#members)
+                    }),
+                ))
+            }
             modules => {
                 let (first, second) = (&modules[0], &modules[1]);
-                // The static needs a name that no other block of the module has.
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(
-                    &self.input.self_ty.to_token_stream().to_string(),
-                    &mut hasher,
-                );
-                let unique = std::hash::Hasher::finish(&hasher);
-                let members = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", unique);
+                if let Some(table) = modules.iter().find(|m| Self::names_table(m)) {
+                    return Err(syn::Error::new_spanned(
+                        table,
+                        "`methods = [..]` names two `#[starlark_module]` functions; a table of \
+                         members is named alone",
+                    ));
+                }
+                let members = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", hash);
                 let (first_members, second_members) = (
                     Self::module_static(first, "MEMBERS"),
                     Self::module_static(second, "MEMBERS"),
@@ -503,7 +553,7 @@ impl ImplStarlarkValue {
                     Self::module_static(first, "SLOTS"),
                     Self::module_static(second, "SLOTS"),
                 );
-                (
+                Ok((
                     quote! {
                         static #members: starlark::environment::Members<
                             [starlark::environment::Member;
@@ -513,17 +563,12 @@ impl ImplStarlarkValue {
                             &#second_members,
                         );
                     },
-                    syn::parse_quote! { #members },
-                )
+                    members_const(syn::parse_quote! {
+                        starlark::environment::MemberTableRef::new(&#members)
+                    }),
+                ))
             }
-        };
-        (
-            before,
-            vec![syn::parse_quote! {
-                const MEMBERS: std::option::Option<starlark::environment::MemberTableRef> =
-                    std::option::Option::Some(starlark::environment::MemberTableRef::new(&#members));
-            }],
-        )
+        }
     }
 
     /// What goes before the block to declare the type's symbol. With a `constructor` that is
@@ -1079,6 +1124,7 @@ impl ImplStarlarkValue {
         let constructor = take_constructor(&mut items)?;
         let symbol = self.type_symbol(constructor.as_ref())?;
         let memberships = take_memberships(&mut items)?;
+        let (before, members_const) = self.methods()?;
         let mut always_hashes = None;
         let mut typed = TypedMethods::new();
         for item in &mut items {
@@ -1132,7 +1178,7 @@ impl ImplStarlarkValue {
             0..0,
             [self.const_type()?, self.get_type_value_static()?]
                 .into_iter()
-                .chain(self.methods().1)
+                .chain(members_const)
                 .chain(self.get_type_starlark_repr()?)
                 .chain(self.attr_ty()?)
                 .chain(self.bit_or()?)
@@ -1157,7 +1203,6 @@ impl ImplStarlarkValue {
             }
         }
         let memberships = memberships_impl(&memberships, &self.input, lt);
-        let before = self.methods().0;
         Ok(quote! {
             #before
 

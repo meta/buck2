@@ -39,6 +39,19 @@ pub(crate) struct StarModule {
     pub(crate) generics: StarGenerics,
 }
 
+/// A `#[starlark_methods] static NAME: MemberTable<T> = { .. };`.
+#[derive(Debug)]
+pub(crate) struct StarTable {
+    /// The attributes of the `static`, its doc comment among them.
+    pub(crate) attrs: Vec<Attribute>,
+    pub(crate) vis: syn::Visibility,
+    pub(crate) name: Ident,
+    /// The type of the `static` as it is written: `MemberTable<T>`.
+    pub(crate) ty: syn::TypePath,
+    /// The methods and attributes.
+    pub(crate) members: Vec<StarStmt>,
+}
+
 /// The generics the user provided on the starlark module
 #[derive(Debug)]
 pub(crate) struct StarGenerics {
@@ -169,13 +182,24 @@ pub(crate) enum StarArgPassStyle {
 #[derive(Debug, Clone)]
 pub(crate) struct ThisParam {
     pub(crate) param: SimpleParam,
+    /// For a member of a `MemberTable<T>`: `T`, with `'v` for its lifetimes. The receiver is
+    /// then declared with a conversion from that type.
+    pub(crate) table_type: Option<Type>,
 }
 
 impl ThisParam {
     pub(crate) fn render_prepare(&self, target: &syn::Ident, value: &syn::Ident) -> syn::Stmt {
         let ty = &self.param.ty;
-        syn::parse_quote! {
-            let #target: #ty = starlark::__derive_refs::parse_args::check_this(#value)?;
+        match &self.table_type {
+            // Spanned to the parameter's type, which is what a receiver that is not a
+            // conversion from the table's type is an error about.
+            Some(table_type) => syn::parse_quote_spanned! { ty.span() =>
+                let #target: #ty =
+                    starlark::__derive_refs::parse_args::this_of::<#table_type, #ty>(#value)?;
+            },
+            None => syn::parse_quote! {
+                let #target: #ty = starlark::__derive_refs::parse_args::check_this(#value)?;
+            },
         }
     }
 }

@@ -18,6 +18,7 @@
 //! The methods and attributes of a type as static data.
 
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use dupe::Dupe;
@@ -25,6 +26,7 @@ use starlark_map::Hashed;
 use starlark_map::StarlarkHashValue;
 
 use crate::__derive_refs::components::NativeCallableComponents;
+use crate::any::ProvidesStaticType;
 use crate::collections::symbol::symbol::Symbol;
 use crate::collections::symbol::symbol::name_head;
 use crate::docs::DocType;
@@ -42,6 +44,7 @@ use crate::values::function::BoundMethod;
 use crate::values::function::NativeAttribute;
 use crate::values::function::NativeMethFn;
 use crate::values::function::NativeMethod;
+use crate::values::type_expr::Accepts;
 
 // SAFETY: A `MethodStatic` or an `AttributeStatic` is declared by `#[starlark_module]`, which
 // registers it next to its declaration.
@@ -418,26 +421,153 @@ impl<const S: usize> Members<[Member; S]> {
     }
 }
 
-/// A type's table of members, as [`StarlarkType::MEMBERS`](crate::values::StarlarkType::MEMBERS)
-/// holds it.
+/// The methods and attributes that are declared for the type `T`, as a `static`.
+///
+/// ```ignore
+/// #[starlark_methods]
+/// static FOO_METHODS: MemberTable<Foo> = {
+///     /// The name.
+///     #[starlark(attribute)]
+///     fn name<'v>(this: &'v Foo) -> starlark::Result<&'v str> {
+///         Ok(this.name.as_str())
+///     }
+///
+///     /// The name, `n` times.
+///     #[starlark(method)]
+///     fn repeat(this: &Foo, n: u32) -> starlark::Result<String> {
+///         Ok(this.name.repeat(n as usize))
+///     }
+/// };
+///
+/// #[starlark_value(type = "foo", methods = FOO_METHODS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
+/// ```
+///
+/// [`#[starlark_methods]`](macro@crate::starlark_methods) says how a member is written.
+///
+/// # The type of the table
+///
+/// `T` is the type of every member's receiver: `this` is declared with a conversion from `T`.
+///
+/// A table only becomes the table of a type that `T`
+/// [takes](crate::values::type_expr::Accepts): `T` itself, or an alternative of `T` if it is a
+/// union. So a member is not reached through a value that its receiver cannot be, and a
+/// block that names a table declared for another type does not compile:
+///
+/// ```compile_fail
+/// # use allocative::Allocative;
+/// # use derive_more::Display;
+/// # use starlark::environment::MemberTable;
+/// # use starlark::starlark_methods;
+/// # use starlark::values::NoSerialize;
+/// # use starlark::values::ProvidesStaticType;
+/// # use starlark::values::StarlarkPagable;
+/// # use starlark::values::StarlarkValue;
+/// # use starlark::values::string::StarlarkStr;
+/// # use starlark_derive::starlark_value;
+/// #[starlark_methods]
+/// static STR_METHODS: MemberTable<StarlarkStr> = {
+///     #[starlark(method)]
+///     fn twice(this: &str) -> starlark::Result<String> {
+///         Ok(this.repeat(2))
+///     }
+/// };
+///
+/// # #[derive(Debug, Display, ProvidesStaticType, NoSerialize, StarlarkPagable, Allocative)]
+/// # #[display("Foo")]
+/// # struct Foo;
+/// #[starlark_value(type = "foo", methods = STR_METHODS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
+/// ```
+///
+/// A type with a lifetime parameter is named without it, or at `'static`:
+/// `MemberTable<Foo>` for a `Foo<'v>`.
+pub struct MemberTable<T, S: ?Sized = [Member]> {
+    receiver: PhantomData<fn(&T)>,
+    members: Members<S>,
+}
+
+impl<T, const S: usize> MemberTable<T, [Member; S]> {
+    /// `#[starlark_methods]` writes this. `S` is a power of two that leaves the table at most
+    /// half full.
+    #[doc(hidden)]
+    pub const fn new<const N: usize>(members: [Member; N]) -> MemberTable<T, [Member; S]> {
+        MemberTable {
+            receiver: PhantomData,
+            members: Members::new(None, members),
+        }
+    }
+
+    /// The table as the table of the type `X`, which `T` has to take.
+    ///
+    /// `#[starlark_value(methods = ..)]` writes this. The types are compared without their
+    /// lifetimes, which a `static` cannot name.
+    #[doc(hidden)]
+    pub const fn for_type<'v, X, Path>(&'static self) -> MemberTableRef<X>
+    where
+        X: ProvidesStaticType<'v>,
+        X::StaticType: Sized,
+        T: Accepts<'static, X::StaticType, Path>,
+    {
+        let members: &'static Members = &self.members;
+        MemberTableRef(NonNull::from_ref(members), PhantomData)
+    }
+}
+
+/// The table of members of the type `X`, as
+/// [`StarlarkType::MEMBERS`](crate::values::StarlarkType::MEMBERS) holds it: one that was
+/// found to be for `X` where it was named.
 ///
 /// It is a pointer and not a `&'static Members` because of [`LateMemberTable`]: a reference
 /// in a constant would say that the table is never written.
-#[derive(Clone, Copy)]
-pub struct MemberTableRef(NonNull<Members>);
+pub struct MemberTableRef<X: ?Sized>(NonNull<Members>, PhantomData<fn(&X)>);
+
+impl<X: ?Sized> Clone for MemberTableRef<X> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<X: ?Sized> Copy for MemberTableRef<X> {}
 
 // SAFETY: It points to a `static`, which is only written as `LateMemberTable::extend` allows.
-unsafe impl Send for MemberTableRef {}
+unsafe impl<X: ?Sized> Send for MemberTableRef<X> {}
 // SAFETY: As above.
-unsafe impl Sync for MemberTableRef {}
+unsafe impl<X: ?Sized> Sync for MemberTableRef<X> {}
 
-impl MemberTableRef {
-    /// `#[starlark_value(methods = ..)]` writes this.
+impl<X: ?Sized> MemberTableRef<X> {
+    /// The table of a `#[starlark_module]`, which is not declared for a type and can be the
+    /// table of any. `#[starlark_value(methods = ..)]` writes this.
     #[doc(hidden)]
-    pub const fn new(table: &'static Members) -> MemberTableRef {
-        MemberTableRef(NonNull::from_ref(table))
+    pub const fn new(table: &'static Members) -> MemberTableRef<X> {
+        MemberTableRef(NonNull::from_ref(table), PhantomData)
     }
 
+    /// The table without the type it is for, as a vtable holds it.
+    pub(crate) const fn erased(self) -> ErasedMemberTableRef {
+        ErasedMemberTableRef(self.0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn table(self) -> &'static Members {
+        self.erased().table()
+    }
+}
+
+/// A table of members without the type it is for: what a vtable holds, where the type is the
+/// vtable's.
+///
+/// It is a type of its own and not a [`MemberTableRef`] of a type that stands for "any type":
+/// whatever stood in could one day be a type, and its table would then pass for an erased one.
+#[derive(Clone, Copy)]
+pub(crate) struct ErasedMemberTableRef(NonNull<Members>);
+
+// SAFETY: It points to a `static`, which is only written as `LateMemberTable::extend` allows.
+unsafe impl Send for ErasedMemberTableRef {}
+// SAFETY: As above.
+unsafe impl Sync for ErasedMemberTableRef {}
+
+impl ErasedMemberTableRef {
     #[inline(always)]
     pub(crate) fn table(self) -> &'static Members {
         // SAFETY: It points to a `static`, and a `LateMemberTable` is not written while it is
@@ -458,7 +588,7 @@ impl MemberTableRef {
 ///
 /// #[starlark_value(type = "foo")]
 /// impl<'v> StarlarkValue<'v> for Foo {
-///     const MEMBERS: Option<MemberTableRef> = Some(FOO_MEMBERS.table());
+///     const MEMBERS: Option<MemberTableRef<Self>> = Some(FOO_MEMBERS.table());
 /// }
 ///
 /// // In a crate that depends on the one above, as the program starts:
@@ -481,10 +611,10 @@ impl<const S: usize> LateMemberTable<S> {
     }
 
     /// The table, for the type's `MEMBERS`.
-    pub const fn table(&'static self) -> MemberTableRef {
+    pub const fn table<X: ?Sized>(&'static self) -> MemberTableRef<X> {
         let table: *mut Members = self.0.get();
         // SAFETY: A pointer to a `static` is not null.
-        MemberTableRef(unsafe { NonNull::new_unchecked(table) })
+        MemberTableRef(unsafe { NonNull::new_unchecked(table) }, PhantomData)
     }
 
     /// Adds the members of `module` after the ones the table has.

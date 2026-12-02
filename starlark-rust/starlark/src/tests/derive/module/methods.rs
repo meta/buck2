@@ -18,6 +18,7 @@
 use allocative::Allocative;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkPagable;
+use starlark_derive::starlark_methods;
 use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 
@@ -25,12 +26,16 @@ use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::assert::Assert;
 use crate::environment::LateMemberTable;
+use crate::environment::MemberTable;
 use crate::environment::MemberTableRef;
 use crate::environment::MethodsBuilder;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::values::StarlarkValue;
+use crate::values::UnpackValue;
 use crate::values::Value;
+use crate::values::ValueOf;
+use crate::values::ValueTyped;
 
 #[derive(
     Debug,
@@ -151,13 +156,91 @@ fn test_a_type_has_the_members_of_two_modules() {
     StarlarkPagable
 )]
 #[display("{:?}", self)]
+struct Counter {
+    count: i32,
+}
+
+/// A counter that is not negative: a conversion from the type that can fail.
+struct NotNegative<'v>(&'v Counter);
+
+impl<'v> UnpackValue<'v> for NotNegative<'v> {
+    type Type = Counter;
+    type Error = crate::Error;
+
+    fn unpack(_value: ValueOf<'v, Counter>, get: ValueTyped<'v, Counter>) -> crate::Result<Self> {
+        if get.as_ref().count < 0 {
+            return Err(crate::Error::new_other(anyhow::anyhow!(
+                "the counter is negative"
+            )));
+        }
+        Ok(NotNegative(get.as_ref()))
+    }
+}
+
+#[starlark_methods]
+static COUNTER_METHODS: MemberTable<Counter> = {
+    #[starlark(attribute)]
+    fn count(this: &Counter) -> anyhow::Result<i32> {
+        Ok(this.count)
+    }
+
+    #[starlark(method)]
+    fn plus(this: &Counter, #[starlark(default = 1)] n: i32) -> anyhow::Result<i32> {
+        Ok(this.count + n)
+    }
+
+    #[starlark(method)]
+    fn itself<'v>(this: ValueTyped<'v, Counter>) -> anyhow::Result<ValueTyped<'v, Counter>> {
+        Ok(this)
+    }
+
+    #[starlark(method)]
+    fn halved(this: NotNegative, by: i32) -> anyhow::Result<i32> {
+        Ok(this.0.count / by)
+    }
+};
+
+// A `where Self: ProvidesStaticType<'v>`, which the type has anyway, does not get in the way of
+// naming a table.
+#[starlark_value(type = "counter", methods = COUNTER_METHODS)]
+impl<'v> StarlarkValue<'v> for Counter where Self: ProvidesStaticType<'v> {}
+
+#[test]
+fn test_a_type_names_a_table_that_is_declared_for_it() {
+    let mut a = Assert::new();
+    a.globals_add(|g| {
+        g.set("x", Counter { count: 10 });
+        g.set("negative", Counter { count: -1 });
+    });
+    a.eq("10", "x.count");
+    a.eq("11", "x.plus()");
+    a.eq("13", "x.plus(n = 3)");
+    a.eq("12", "getattr(x, 'plus')(2)");
+    a.eq("15", "f = x.plus\nf(5)");
+    a.eq("10", "x.itself().count");
+    a.eq("5", "x.halved(2)");
+    a.eq("['count', 'halved', 'itself', 'plus']", "dir(x)");
+    a.fail("x.plus('a')", "Type of parameter `n` doesn't match");
+    // A receiver that does not convert is the method's error.
+    a.fail("negative.halved(2)", "the counter is negative");
+}
+
+#[derive(
+    Debug,
+    derive_more::Display,
+    ProvidesStaticType,
+    NoSerialize,
+    Allocative,
+    StarlarkPagable
+)]
+#[display("{:?}", self)]
 struct LateModules;
 
 static LATE_MODULES_MEMBERS: LateMemberTable<8> = LateMemberTable::new();
 
 #[starlark_value(type = "late_modules")]
 impl<'v> StarlarkValue<'v> for LateModules {
-    const MEMBERS: Option<MemberTableRef> = Some(LATE_MODULES_MEMBERS.table());
+    const MEMBERS: Option<MemberTableRef<Self>> = Some(LATE_MODULES_MEMBERS.table());
 }
 
 #[test]

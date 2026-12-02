@@ -70,7 +70,7 @@ pub struct TemplatePlaceholderInfo<'v> {
         StarlarkDict<
             'v,
             StarlarkStr,
-            Either<StarlarkCmdArgsLike, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
+            Either<StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>, StarlarkCmdArgsLike>,
         >,
     >,
 }
@@ -107,8 +107,8 @@ impl<'v> TemplatePlaceholderInfo<'v> {
             .map(|entry| {
                 let (k, v) = entry?;
                 let v = match v.split()? {
-                    Either::Left(arg) => Either::Left(arg),
-                    Either::Right(dict) => Either::Right(collect_variables(dict)?),
+                    Either::Left(dict) => Either::Right(collect_variables(dict)?),
+                    Either::Right(arg) => Either::Left(arg),
                 };
                 Ok((k, v))
             })
@@ -128,7 +128,7 @@ fn template_placeholder_info_creator(builder: &mut GlobalsBuilder) {
             StarlarkDict<
                 'v,
                 StarlarkStr,
-                Either<StarlarkCmdArgsLike, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
+                Either<StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>, StarlarkCmdArgsLike>,
             >,
         >,
         heap: Heap<'v>,

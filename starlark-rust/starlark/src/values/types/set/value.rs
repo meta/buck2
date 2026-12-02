@@ -57,6 +57,7 @@ use crate::values::function::SpecialBuiltinFunction;
 use crate::values::none::NoneType;
 use crate::values::set::StarlarkSet;
 use crate::values::starlark_value;
+use crate::values::tuple::StarlarkTuple;
 use crate::values::typing::StarlarkIter;
 
 #[derive(
@@ -349,13 +350,47 @@ impl<'v> SetFromValue<'v> {
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.get().is_empty()
-    }
-
     fn contains_hashed(&self, value: Hashed<Value<'v>>) -> bool {
         self.get().contains_hashed(value.as_ref())
     }
+}
+
+/// Each of `others` as a set: itself if it is one, and its elements collected otherwise.
+fn sets_of<'v>(
+    others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
+    heap: Heap<'v>,
+) -> crate::Result<Vec<SetFromValue<'v>>> {
+    others
+        .iter()
+        .map(|other| SetFromValue::from_value(other?, heap))
+        .collect()
+}
+
+/// Adds the elements of `other` to `content`.
+fn extend_content<'v>(
+    content: &mut SmallSet<Value<'v>>,
+    other: Value<'v>,
+    heap: Heap<'v>,
+) -> crate::Result<()> {
+    match StarlarkSet::from_value(other) {
+        // The elements of a set are hashed already.
+        Some(other) => {
+            let other = other.borrowed();
+            if content.is_empty() {
+                *content = other.aref.content.clone();
+            } else {
+                for hashed in other.aref.content.iter_hashed() {
+                    content.insert_hashed(hashed.copied());
+                }
+            }
+        }
+        None => {
+            for elem in other.iterate(heap)? {
+                content.insert_hashed(elem.get_hashed()?);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[starlark_value(type = "set", type_expr = by_hand)]
@@ -506,60 +541,51 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
         Ok(NoneType)
     }
 
-    /// Return a new set with elements from the set and all others.
-    /// Unlike Python does not support variable number of arguments.
+    /// Return a new set with the elements of the set and of all the others. Without an
+    /// argument, a copy of the set.
     /// ```
-    /// # starlark::assert::is_true(r#"
-    /// x = set([1, 2, 3])
-    /// y = [3, 4, 5]
-    /// x.union(y) == set([1, 2, 3, 4, 5])
+    /// # starlark::assert::all_true(r#"
+    /// set([1, 2, 3]).union([3, 4, 5]) == set([1, 2, 3, 4, 5])
+    /// set([1, 2]).union([2, 3], {3: "a", 4: "b"}) == set([1, 2, 3, 4])
+    /// set([1, 2]).union() == set([1, 2])
     /// # "#);
     /// ```
     #[starlark(method)]
     fn union(
         this: Self,
-        #[starlark(require=pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        #[starlark(args)] others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<SetData<'v>> {
-        let this = this.borrowed();
-        if this.aref.content.is_empty() {
-            let other_set = SetFromValue::from_value(other, heap)?;
-            return Ok(SetData {
-                content: other_set.into_set(),
-            });
+        let mut content = this.borrowed().aref.content.clone();
+        for other in others.iter() {
+            extend_content(&mut content, other?.to_value(), heap)?;
         }
-        let mut data = this.aref.content.clone();
-        for elem in other.to_value().iterate(heap)? {
-            let hashed = elem.get_hashed()?;
-            data.insert_hashed(hashed);
-        }
-        Ok(SetData { content: data })
+        Ok(SetData { content })
     }
 
-    /// Return a new set with elements common to the set and all others.
-    /// Unlike Python does not support variable number of arguments.
+    /// Return a new set with the elements the set and all the others have in common.
+    /// Without an argument, a copy of the set.
     /// ```
-    /// # starlark::assert::is_true(r#"
-    /// x = set([1, 2, 3])
-    /// y = [3, 4, 5]
-    /// x.intersection(y) == set([3])
+    /// # starlark::assert::all_true(r#"
+    /// set([1, 2, 3]).intersection([3, 4, 5]) == set([3])
+    /// set([1, 2, 3]).intersection([0, 1], [1, 2]) == set([1])
+    /// set([1, 2]).intersection() == set([1, 2])
     /// # "#);
     /// ```
     #[starlark(method)]
     fn intersection(
         this: Self,
-        #[starlark(require=pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        #[starlark(args)] others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<SetData<'v>> {
         let this = this.borrowed();
-        let other_set = SetFromValue::from_value(other, heap)?;
+        let others = sets_of(others, heap)?;
         let mut data = SetData::default();
-        if other_set.is_empty() {
-            return Ok(data);
-        }
-
         for hashed in this.aref.content.iter_hashed() {
-            if other_set.contains_hashed(hashed.copied()) {
+            if others
+                .iter()
+                .all(|other| other.contains_hashed(hashed.copied()))
+            {
                 data.content.insert_hashed_unique_unchecked(hashed.copied());
             }
         }
@@ -604,35 +630,31 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
         Ok(NoneType)
     }
 
-    /// Update the set by adding items from an iterable.
+    /// Update the set by adding the elements of all the others. Without an argument, the
+    /// set is unchanged.
     /// ```
     /// # starlark::assert::is_true(r#"
     /// x = set([1, 3, 2])
-    /// x.update([4, 3])
-    /// list(x) == [1, 3, 2, 4]
+    /// x.update([4, 3], [5])
+    /// list(x) == [1, 3, 2, 4, 5]
     /// # "#);
     /// ```
     #[starlark(method)]
     fn update(
         this: Self,
-        #[starlark(require=pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        #[starlark(args)] others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<NoneType> {
-        let is_self_ptr = other.to_value().ptr_eq(this.to_value());
+        let this_value = this.to_value();
         let mut this = this.mutable()?;
-        if is_self_ptr {
-            return Ok(NoneType);
-        }
-
-        if this.aref.content.is_empty() {
-            this.aref.content = SetFromValue::from_value(other, heap)?.into_set();
-        } else {
-            for elem in other.to_value().iterate(heap)? {
-                let hashed = elem.get_hashed()?;
-                this.aref.add_hashed(hashed);
+        for other in others.iter() {
+            let other = other?.to_value();
+            // The set itself adds nothing, and cannot be read while it is being changed.
+            if other.ptr_eq(this_value) {
+                continue;
             }
+            extend_content(&mut this.aref.content, other, heap)?;
         }
-
         Ok(NoneType)
     }
 
@@ -733,26 +755,33 @@ impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
         }
     }
 
-    /// Returns a new set with elements unique the set when compared to the specified iterable.
+    /// Return a new set with the elements of the set that are in none of the others.
+    /// Without an argument, a copy of the set.
     /// ```
-    /// # starlark::assert::is_true(r#"
-    /// x = set([1, 2, 3])
-    /// y = [3, 4, 5]
-    /// x.difference(y) == set([1, 2])
+    /// # starlark::assert::all_true(r#"
+    /// set([1, 2, 3]).difference([3, 4, 5]) == set([1, 2])
+    /// set([1, 2, 3]).difference([0, 1], [3, 4]) == set([2])
+    /// set([1, 2]).difference() == set([1, 2])
     /// # "#);
     /// ```
     #[starlark(method)]
     fn difference(
         this: Self,
-        #[starlark(require=pos)] other: ValueOf<'v, StarlarkIter<Value<'v>>>,
+        #[starlark(args)] others: ValueOf<'v, StarlarkTuple<'v, StarlarkIter<Value<'v>>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<SetData<'v>> {
         let this = this.borrowed();
-        let other_set = SetFromValue::from_value(other, heap)?;
-
-        let content = this.aref.content.difference_with(other_set.get());
-
-        Ok(SetData { content })
+        let others = sets_of(others, heap)?;
+        let mut data = SetData::default();
+        for hashed in this.aref.content.iter_hashed() {
+            if !others
+                .iter()
+                .any(|other| other.contains_hashed(hashed.copied()))
+            {
+                data.content.insert_hashed_unique_unchecked(hashed.copied());
+            }
+        }
+        Ok(data)
     }
 
     /// Test whether every element other iterable is in the set.
@@ -1227,21 +1256,56 @@ mod tests {
         assert::eq("x = set([1, 3, 2]); x.update(x); list(x)", "[1, 3, 2]")
     }
 
-    /// FIXME: The specification has these four take any number of collections, none included:
-    /// "`S.union(*others)`", "It is permissible to call `union` without any arguments; this
-    /// returns a copy of the set `S`."
     #[test]
-    fn test_union_intersection_difference_and_update_take_one_collection() {
-        for method in ["union", "intersection", "difference", "update"] {
-            assert::fail(
-                &format!("set([1, 2, 3]).{method}()"),
-                "Wrong number of positional arguments, expected 1, got 0",
-            );
-            assert::fail(
-                &format!("set([1, 2, 3]).{method}([1], [2])"),
-                "Wrong number of positional arguments, expected 1, got 2",
-            );
+    fn test_union_intersection_difference_and_update_take_any_number_of_collections() {
+        assert::all_true(
+            r#"
+list(set([1, 2]).union()) == [1, 2]
+list(set([1, 2]).union([3, 2], (4,), {5: "a"}, set([6]))) == [1, 2, 3, 4, 5, 6]
+list(set().union(set([2, 1]), [3])) == [2, 1, 3]
+list(set([1, 2, 3]).intersection()) == [1, 2, 3]
+list(set([1, 2, 3]).intersection([3, 2, 0], set([2, 3]), {3: 1})) == [3]
+list(set([1, 2, 3]).intersection([1], [])) == []
+list(set([1, 2, 3]).difference()) == [1, 2, 3]
+list(set([1, 2, 3, 4]).difference([1], set([3]), {5: 1})) == [2, 4]
+"#,
+        );
+        assert::eq(
+            "x = set([1]); x.update(); x.update([2], set([3]), x, {4: 1}); list(x)",
+            "[1, 2, 3, 4]",
+        );
+        // Without an argument, the result is a copy.
+        assert::eq("x = set([1]); y = x.union(); y.add(2); list(x)", "[1]");
+        // Every collection is read, also where the result is known without it.
+        for call in [
+            "union([1], [[2]])",
+            "intersection([], [[2]])",
+            "difference([1, 2, 3], [[2]])",
+            "update([4], [[2]])",
+        ] {
+            assert::fail(&format!("set([1, 2, 3]).{call}"), "not hashable");
         }
+        assert::fail(
+            "set([1]).union([2], 3)",
+            "item 1 is `int (repr: 3)`, not a `typing.Iterable`",
+        );
+    }
+
+    /// `update` fails on a set that cannot be changed, also where it has nothing to add.
+    #[test]
+    fn test_update_without_arguments_fails_on_a_frozen_set_and_during_iteration() {
+        let mut a = Assert::new();
+        a.module("s.star", "S = set([1, 2, 3])");
+        a.fail("load('s.star', 'S')\nS.update()", "Immutable");
+        assert::fail(
+            r#"
+def f(x):
+    for _ in x:
+        x.update()
+f(set([1]))
+"#,
+            "mutates an iterable",
+        );
     }
 
     #[test]

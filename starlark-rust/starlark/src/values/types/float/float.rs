@@ -83,64 +83,15 @@ pub(crate) fn write_scientific<W: fmt::Write>(
     if !f.is_finite() {
         write_non_finite(output, f)
     } else {
-        let abs = f.abs();
-        let mut exponent = if f == 0.0 {
-            0
+        let rust = format!("{f:.WRITE_PRECISION$e}");
+        let (mantissa, exponent) = rust.split_once('e').expect("`{:e}` always has an exponent");
+        let exponent: i32 = exponent.parse().expect("`{:e}` writes a decimal exponent");
+        let mantissa = if strip_trailing_zeros {
+            mantissa.trim_end_matches('0').trim_end_matches('.')
         } else {
-            abs.log10().floor() as i32
+            mantissa
         };
-        let normal = if f == 0.0 {
-            0.0
-        } else if exponent >= 0 {
-            abs / 10f64.powi(exponent)
-        } else {
-            let mut normal = abs;
-            let mut remaining = -exponent;
-            while remaining != 0 {
-                let step = remaining.min(308);
-                normal *= 10f64.powi(step);
-                remaining -= step;
-            }
-            normal
-        };
-        let scale = 10u64.pow(WRITE_PRECISION as u32);
-        let mut scaled = (normal * scale as f64).round() as u64;
-        if scaled >= 10 * scale {
-            scaled /= 10;
-            exponent += 1;
-        }
-
-        // start with "-" for a negative number
-        if f.is_sign_negative() {
-            output.write_char('-')?
-        }
-
-        output.write_fmt(format_args!("{}", scaled / scale))?;
-
-        // calculate the fractional tail for given precision
-        let mut tail = scaled % scale;
-        let mut rev_tail = [0u8; WRITE_PRECISION];
-        let mut rev_tail_len = 0;
-        let mut removing_trailing_zeros = strip_trailing_zeros;
-        for _ in 0..WRITE_PRECISION {
-            let tail_digit = tail % 10;
-            if tail_digit != 0 || !removing_trailing_zeros {
-                removing_trailing_zeros = false;
-                rev_tail[rev_tail_len] = tail_digit as u8;
-                rev_tail_len += 1;
-            }
-            tail /= 10;
-        }
-
-        // write fractional part
-        if rev_tail_len != 0 {
-            output.write_char('.')?;
-        }
-        for digit in rev_tail[0..rev_tail_len].iter().rev() {
-            output.write_char((b'0' + digit) as char)?;
-        }
-
-        // add exponent part
+        output.write_str(mantissa)?;
         output.write_char(exponent_char)?;
         output.write_fmt(format_args!("{exponent:+03}"))
     }
@@ -477,6 +428,11 @@ mod tests {
         assert_eq!(scientific(1e300), "1.000000e+300");
         assert_eq!(scientific(9.9999999e10), "1.000000e+11");
         assert_eq!(scientific(f64::from_bits(1)), "4.940656e-324");
+        assert_eq!(scientific(1.5448015), "1.544801e+00");
+        assert_eq!(scientific(343.66285), "3.436628e+02");
+        assert_eq!(scientific(9.9999995), "9.999999e+00");
+        assert_eq!(scientific(3020272.5), "3.020272e+06");
+        assert_eq!(scientific(-2.5e-7), "-2.500000e-07");
     }
 
     fn compact(f: f64) -> String {

@@ -30,8 +30,6 @@ use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::util::arc_str::ArcStr;
@@ -59,7 +57,6 @@ impl TypeMatcher for StructMatcher {
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Allocative, Pagable
 )]
-#[pagable_typetag(TyCustomDyn)]
 pub struct TyStruct {
     /// The fields that are definitely present in the struct, with their types.
     pub(crate) fields: MiniFixedSortedMap<ArcStr, Ty>,
@@ -78,21 +75,21 @@ impl TyStruct {
     }
 }
 
-impl TyCustomImpl for TyStruct {
-    fn as_name(&self) -> Option<&str> {
-        Some("struct")
+impl TyStruct {
+    pub(crate) fn as_name(&self) -> &'static str {
+        "struct"
     }
 
-    fn bin_op(
-        &self,
+    /// The type of `this op rhs`, where `this` is this type.
+    pub(crate) fn bin_op(
+        this: &TyBasic,
         bin_op: TypingBinOp,
         rhs: &TyBasic,
         ctx: &TypingOracleCtx,
     ) -> Result<Ty, TypingNoContextOrInternalError> {
         match bin_op {
             TypingBinOp::Less => {
-                // TODO(nga): do not clone.
-                if ctx.intersects_basic(&TyBasic::custom(self.clone()), rhs)? {
+                if ctx.intersects_basic(this, rhs)? {
                     Ok(Ty::bool())
                 } else {
                     Err(TypingNoContextOrInternalError::Typing)
@@ -102,7 +99,7 @@ impl TyCustomImpl for TyStruct {
         }
     }
 
-    fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
+    pub(crate) fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
         match self.fields.get(attr) {
             Some(ty) => Ok(ty.clone()),
             None if self.extra => Ok(Ty::any()),
@@ -110,7 +107,16 @@ impl TyCustomImpl for TyStruct {
         }
     }
 
-    fn union2(a: Arc<Self>, b: Arc<Self>) -> Result<Arc<Self>, (Arc<Self>, Arc<Self>)> {
+    /// Whether a value of this type may be of `other`, as far as this type knows. Not asked
+    /// of a type and itself.
+    pub(crate) fn intersects_one_side(&self, other: &TyBasic) -> bool {
+        // Not by the fields: any two struct types are taken to share a value.
+        matches!(other, TyBasic::Struct(_))
+    }
+
+    /// The union of the two as one type, if they have the same fields: each field is then of
+    /// either's type.
+    pub(crate) fn union2(a: Arc<Self>, b: Arc<Self>) -> Result<Arc<Self>, (Arc<Self>, Arc<Self>)> {
         if a == b {
             // Fast path.
             Ok(a)
@@ -129,7 +135,7 @@ impl TyCustomImpl for TyStruct {
         }
     }
 
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
+    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
         factory.alloc(StructMatcher)
     }
 }

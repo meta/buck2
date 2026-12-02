@@ -19,6 +19,7 @@ use std::any;
 use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Display;
+use std::sync::Arc;
 
 use allocative::Allocative;
 use dupe::Dupe;
@@ -29,11 +30,11 @@ use crate::typing::TyFunction;
 use crate::typing::arc_ty::ArcTy;
 use crate::typing::callable::TyCallable;
 use crate::typing::custom::TyCustom;
-use crate::typing::custom::TyCustomImpl;
 use crate::typing::nominal::TyNominal;
 use crate::typing::predicate::TyPredicate;
 use crate::typing::recursive::TyRecursive;
 use crate::typing::starlark_value::TyStarlarkValue;
+use crate::typing::structs::TyStruct;
 use crate::typing::tuple::TyTuple;
 use crate::typing::ty::TypeRenderConfig;
 use crate::typing::user::TyUser;
@@ -68,6 +69,8 @@ pub enum TyBasic {
     Predicate(TyPredicate),
     /// A recursive type.
     Recursive(TyRecursive),
+    /// The type of a struct.
+    Struct(Arc<TyStruct>),
     /// A set.
     Set(ArcTy),
 }
@@ -94,8 +97,8 @@ impl Ord for TyBasic {
             Dict(&'a ArcTy, &'a ArcTy),
             /// A custom type, and a type that has the place of one, by the name of a Rust type
             /// first: a user-defined type has the place of a custom type whose Rust type is
-            /// `TyUser`, and a predicate type and a recursive type that of one whose Rust type
-            /// is theirs.
+            /// `TyUser`, and a predicate type, a recursive type and the type of a struct that
+            /// of one whose Rust type is theirs.
             Custom(&'static str, CustomKey<'a>),
             Set(&'a ArcTy),
         }
@@ -106,6 +109,7 @@ impl Ord for TyBasic {
             User(&'a TyUser),
             Predicate(&'a TyPredicate),
             Recursive(&'a TyRecursive),
+            Struct(&'a TyStruct),
         }
 
         fn key(ty: &TyBasic) -> Key<'_> {
@@ -127,6 +131,9 @@ impl Ord for TyBasic {
                 }
                 TyBasic::Recursive(x) => {
                     Key::Custom(any::type_name::<TyRecursive>(), CustomKey::Recursive(x))
+                }
+                TyBasic::Struct(x) => {
+                    Key::Custom(any::type_name::<TyStruct>(), CustomKey::Struct(x))
                 }
                 TyBasic::Set(x) => Key::Set(x),
             }
@@ -191,10 +198,6 @@ impl TyBasic {
         TyBasic::Set(ArcTy::new(item))
     }
 
-    pub(crate) fn custom(custom: impl TyCustomImpl) -> Self {
-        TyBasic::Custom(TyCustom::new(custom))
-    }
-
     /// Turn a type back into a name, potentially erasing some structure.
     /// E.g. the type `[bool]` would return `list`.
     /// Types like [`Ty::any`] will return `None`.
@@ -208,6 +211,7 @@ impl TyBasic {
             TyBasic::Custom(c) => c.as_name(),
             TyBasic::Predicate(x) => Some(x.name()),
             TyBasic::Recursive(x) => Some(x.name()),
+            TyBasic::Struct(x) => Some(x.as_name()),
             TyBasic::Any | TyBasic::Iter(_) | TyBasic::Callable(_) => None,
             TyBasic::Set(_) => Some("set"),
         }
@@ -288,6 +292,10 @@ impl TyBasic {
                 None => Display::fmt(x, f),
             },
             TyBasic::Recursive(x) => match config.link(self) {
+                Some(link) => f.write_str(&link),
+                None => Display::fmt(x, f),
+            },
+            TyBasic::Struct(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),
                 None => Display::fmt(x, f),
             },

@@ -95,7 +95,7 @@ impl<'v> Struct<'v> {
     }
 
     fn self_ty(&self) -> Ty {
-        Ty::custom(TyStruct {
+        Ty::ty_struct(TyStruct {
             fields: self
                 .fields
                 .iter()

@@ -287,10 +287,6 @@ impl<T: TyCustomImpl> TyCustomDyn for T {
 pub struct TyCustom(pub(crate) Arc<dyn TyCustomDyn>);
 
 impl TyCustom {
-    pub(crate) fn new<T: TyCustomImpl>(ty: T) -> Self {
-        Self(Arc::new(ty))
-    }
-
     pub(crate) fn as_name(&self) -> Option<&str> {
         self.0.as_name_dyn()
     }

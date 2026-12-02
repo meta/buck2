@@ -265,7 +265,7 @@ impl Ty {
     }
 
     pub(crate) fn any_struct() -> Self {
-        Ty::custom(TyStruct::any())
+        Ty::ty_struct(TyStruct::any())
     }
 
     /// Type from the implementation of [`StarlarkValue`].
@@ -347,6 +347,10 @@ impl Ty {
                 Ok(u) => Either::Left(TyBasic::Custom(u)),
                 Err((x, y)) => Either::Right((TyBasic::Custom(x), TyBasic::Custom(y))),
             },
+            (TyBasic::Struct(x), TyBasic::Struct(y)) => match TyStruct::union2(x, y) {
+                Ok(u) => Either::Left(TyBasic::Struct(u)),
+                Err((x, y)) => Either::Right((TyBasic::Struct(x), TyBasic::Struct(y))),
+            },
             xy => Either::Right(xy),
         });
 
@@ -406,6 +410,11 @@ impl Ty {
         } else {
             Ty::unions(vec![a, b])
         }
+    }
+
+    /// The type of a struct.
+    pub(crate) fn ty_struct(t: TyStruct) -> Self {
+        Ty::basic(TyBasic::Struct(Arc::new(t)))
     }
 
     /// A user-defined type.

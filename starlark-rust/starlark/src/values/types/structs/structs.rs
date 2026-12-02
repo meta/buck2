@@ -65,7 +65,7 @@ impl TyCustomFunctionImpl for StructType {
             fields.push((ArcStr::from(*name), ty.clone()));
         }
         let extra = args.kwargs.is_some();
-        Ok(Ty::custom(TyStruct {
+        Ok(Ty::ty_struct(TyStruct {
             fields: MiniFixedSortedMap::from_iter(fields),
             extra,
         }))

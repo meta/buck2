@@ -151,6 +151,7 @@ pub trait TypeMatcherAlloc: Sized {
             TyBasic::Custom(custom) => self.custom(custom),
             TyBasic::Predicate(x) => x.matcher(self),
             TyBasic::Recursive(x) => x.matcher(self),
+            TyBasic::Struct(x) => x.matcher(self),
             TyBasic::Set(item) => self.set_of(item),
         }
     }

@@ -28,6 +28,7 @@ use crate::InsertionMap;
 use crate::SelfDescribing;
 use crate::SortedMap;
 use crate::ThinArc;
+use crate::ThinBox;
 use crate::alloc_arc;
 use crate::alloc_box;
 use crate::alloc_rc;
@@ -861,6 +862,44 @@ fn thin_arc_borrowed_drop() {
     assert_eq!(counter.load(Ordering::SeqCst), 0);
     drop(arc2);
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn thin_box() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut a: ThinBox<Bar> = BarBuilder { x: 3, name: "thin" }.into();
+    assert_eq!(mem::size_of::<ThinBox<Bar>>(), mem::size_of::<usize>());
+    assert_eq!(
+        mem::size_of::<Option<ThinBox<Bar>>>(),
+        mem::size_of::<usize>()
+    );
+    assert_eq!(a.x, 3);
+    assert_eq!(a.name(), "thin");
+    a.x = 4;
+    let b = a.clone();
+    assert_eq!(a, b);
+    assert_eq!(b.x, 4);
+    assert_eq!(format!("{a:?}"), "Bar { x: 4, name: \"thin\" }");
+
+    // The same allocation can be held thin or wide.
+    let wide: Box<Bar> = ThinBox::into_box(a);
+    assert_eq!(mem::size_of_val(&*wide), mem::size_of_val(&*b));
+    assert_eq!(wide.name(), "thin");
+    let thin = ThinBox::from(wide);
+    assert_eq!(thin.name(), "thin");
+
+    let s: ThinBox<DynSlice<str>> = ThinBox::new(vec!["a", "bc"]);
+    assert_eq!(s.len(), 2);
+    assert_eq!(&s[1], "bc");
+    let empty: ThinBox<DynSlice<str>> = ThinBox::new(Vec::<&str>::new());
+    assert!(empty.is_empty());
+    let unit: ThinBox<()> = ThinBox::new(());
+    assert_eq!(*unit, ());
+
+    let c: ThinBox<Foo> = ThinBox::from(foo(&counter));
+    assert_eq!(c.counted().len(), 2);
+    drop(c);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
 }
 
 #[test]

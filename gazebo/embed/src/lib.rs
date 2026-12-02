@@ -28,8 +28,8 @@
 //!   exact-size iterators emplace `[T]`; `String` and `&str` emplace `str`; a mutable
 //!   `mini_map` map emplaces a fixed one; the macro generates a `FooBuilder` for every `Foo`.
 //! - **Handles** own the allocation: [`alloc_box`], [`alloc_arc`] and [`alloc_rc`] produce the
-//!   std types directly, with no custom pointer type and no copy; [`ThinArc`] is a one-word
-//!   shared handle for when the two words of an `Arc` to an unsized value matter.
+//!   std types directly, with no custom pointer type and no copy; [`ThinBox`] and [`ThinArc`]
+//!   are one-word handles for when the two words of a `Box` or `Arc` to an unsized value matter.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -105,6 +105,7 @@ pub mod pagable;
 mod slice;
 mod str_newtype;
 mod thin_arc;
+mod thin_box;
 mod traits;
 
 #[doc(hidden)]
@@ -125,6 +126,8 @@ pub use crate::slice::FromIter;
 pub use crate::thin_arc::ErasedThinArc;
 pub use crate::thin_arc::ThinArc;
 pub use crate::thin_arc::alloc_thin_arc;
+pub use crate::thin_box::ThinBox;
+pub use crate::thin_box::alloc_thin_box;
 pub use crate::traits::AlignOf;
 pub use crate::traits::Embed;
 pub use crate::traits::Emplace;

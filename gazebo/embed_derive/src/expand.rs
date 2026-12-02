@@ -642,6 +642,13 @@ impl Model {
                     ::embed::alloc_thin_arc(builder)
                 }
             }
+
+            #[automatically_derived]
+            impl #impl_generics ::core::convert::From<#builder #builder_ty_generics> for ::embed::ThinBox<#ident #ty_generics> #where_clause {
+                fn from(builder: #builder #builder_ty_generics) -> Self {
+                    ::embed::alloc_thin_box(builder)
+                }
+            }
         }
     }
 

@@ -31,8 +31,10 @@ use crate::DynSlice;
 use crate::Embed;
 use crate::Emplace;
 use crate::InsertionMap;
+use crate::SelfDescribing;
 use crate::SortedMap;
 use crate::ThinArc;
+use crate::ThinBox;
 
 /// Deserialization of an embeddable type into a builder for it.
 ///
@@ -166,6 +168,24 @@ impl<'de, T: ?Sized + PagableEmbedDeserialize<'de>> PagableDeserialize<'de> for 
         deserializer: &mut D,
     ) -> pagable::Result<Self> {
         Ok(ThinArc::new(T::pagable_deserialize_builder(deserializer)?))
+    }
+}
+
+impl<T: ?Sized + SelfDescribing + PagableSerialize> PagableSerialize for ThinBox<T> {
+    #[inline]
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        (**self).pagable_serialize(serializer)
+    }
+}
+
+impl<'de, T: ?Sized + SelfDescribing + PagableEmbedDeserialize<'de>> PagableDeserialize<'de>
+    for ThinBox<T>
+{
+    #[inline]
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        Ok(ThinBox::new(T::pagable_deserialize_builder(deserializer)?))
     }
 }
 

@@ -28,7 +28,6 @@ use crate::docs::markdown::render_implements;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
-use crate::typing::TyUser;
 use crate::typing::predicate::TyPredicate;
 use crate::typing::ty::TypeRenderConfig;
 
@@ -143,12 +142,12 @@ impl<'a> PageRender<'a> {
         }
     }
 
-    /// The nominal type of this page's type: the type itself, or the base of a `TyUser`, whose
-    /// values the values of the `TyUser` are. The type of a buck2 provider is such a `TyUser`.
+    /// The Starlark type whose values the values of this page's type are, if the page's type
+    /// is a nominal type. The type of a buck2 provider is a user-defined one: its values are
+    /// some of the values of its Starlark type.
     fn nominal(&self) -> Option<TyStarlarkValue> {
         match self.ty.as_ref()?.iter_union() {
-            [TyBasic::Nominal(x)] => Some(*x),
-            [TyBasic::Custom(c)] => c.0.as_any().downcast_ref::<TyUser>().map(TyUser::base),
+            [TyBasic::Nominal(x)] => Some(x.base()),
             _ => None,
         }
     }

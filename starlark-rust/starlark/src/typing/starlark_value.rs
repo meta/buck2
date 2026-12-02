@@ -416,14 +416,9 @@ impl TyStarlarkValue {
         }
     }
 
-    /// If this type can be slice, return the result type of slicing.
-    pub(crate) fn slice(self) -> Result<Ty, TypingNoContextError> {
-        if self.vtable.vtable.HAS_slice {
-            // All known implementations of slice return self type.
-            Ok(Ty::basic(TyBasic::Nominal(self)))
-        } else {
-            Err(TypingNoContextError)
-        }
+    /// Whether a value of this type can be sliced.
+    pub(crate) fn has_slice(self) -> bool {
+        self.vtable.vtable.HAS_slice
     }
 
     pub(crate) fn is_indexable(self) -> bool {

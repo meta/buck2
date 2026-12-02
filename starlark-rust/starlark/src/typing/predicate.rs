@@ -30,7 +30,6 @@ use starlark_syntax::codemap::Span;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
-use crate::typing::TyUser;
 use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
 use crate::typing::call_args::TyCallArgs;
@@ -159,13 +158,9 @@ impl TyCustomImpl for TyPredicate {
         _ctx: TypingOracleCtx,
     ) -> Result<bool, InternalError> {
         Ok(match other {
-            TyBasic::Nominal(other) => self.has_member(*other),
-            TyBasic::Custom(other) => match other.0.as_any().downcast_ref::<TyUser>() {
-                // A `TyUser` that names this type as a supertype says so itself. One that is
-                // made of a member's values is a member.
-                Some(other) => self.has_member(other.base()),
-                None => false,
-            },
+            // The values of a user-defined type are values of its Starlark type, so it is a
+            // member if that is.
+            TyBasic::Nominal(other) => self.has_member(other.base()),
             _ => false,
         })
     }

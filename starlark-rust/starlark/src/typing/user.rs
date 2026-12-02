@@ -23,18 +23,13 @@ use allocative::Allocative;
 use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 use starlark_syntax::codemap::Span;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
-use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
-use crate::typing::error::InternalError;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
@@ -89,13 +84,12 @@ pub struct TyUserParams {
     pub _non_exhaustive: (),
 }
 
-/// Type description for arbitrary type.
+/// A user-defined type: the values of one Starlark type, its base, that have one id, and what
+/// is known of them that the base does not say. A record type is one: its base is `record`.
 #[derive(Allocative, Debug, derive_more::Display, Pagable)]
 #[display("{}", name)]
-#[pagable_typetag(TyCustomDyn)]
 pub struct TyUser {
     name: String,
-    /// Base type for this custom type, e.g. generic record for record with known fields.
     base: TyStarlarkValue,
     /// Super types for this type (`base` is included in this list implicitly).
     supertypes: Vec<TyBasic>,
@@ -154,7 +148,7 @@ impl TyUser {
 }
 
 impl TyUser {
-    /// The type whose values this type's are.
+    /// The Starlark type whose values this type's are.
     pub(crate) fn base(&self) -> TyStarlarkValue {
         self.base
     }
@@ -187,12 +181,16 @@ impl Hash for TyUser {
     }
 }
 
-impl TyCustomImpl for TyUser {
-    fn as_name(&self) -> Option<&str> {
-        Some(&self.name)
+impl TyUser {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
-    fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
+    pub(crate) fn supertypes(&self) -> &[TyBasic] {
+        &self.supertypes
+    }
+
+    pub(crate) fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
         match self.base.attr_from_methods(attr) {
             Ok(ty) => Ok(ty),
             _ => match self.fields.get(attr) {
@@ -202,7 +200,7 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn index(
+    pub(crate) fn index(
         &self,
         item: &TyBasic,
         ctx: &TypingOracleCtx,
@@ -217,7 +215,7 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
+    pub(crate) fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
         if let Some(iter_item) = &self.iter_item {
             Ok(iter_item.dupe())
         } else {
@@ -225,24 +223,7 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn bin_op(
-        &self,
-        bin_op: TypingBinOp,
-        rhs: &TyBasic,
-        ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        self.base.bin_op(bin_op, rhs, ctx)
-    }
-
-    fn as_callable(&self) -> Option<TyCallable> {
-        if self.base.is_callable() {
-            Some(TyCallable::any())
-        } else {
-            None
-        }
-    }
-
-    fn validate_call(
+    pub(crate) fn validate_call(
         &self,
         span: Span,
         args: &TyCallArgs,
@@ -255,29 +236,12 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
+    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
         if self.base.has_instance_ids() {
             factory.alloc(UserTypeMatcher::new(self.base, self.id))
         } else {
             self.base.matcher(factory)
         }
-    }
-
-    fn intersects(x: &Self, y: &Self) -> bool {
-        x == y
-    }
-
-    fn intersects_with(
-        &self,
-        other: &TyBasic,
-        _ctx: TypingOracleCtx,
-    ) -> Result<bool, InternalError> {
-        if let TyBasic::Nominal(other) = other {
-            if self.base == *other {
-                return Ok(true);
-            }
-        }
-        Ok(self.supertypes.iter().any(|x| x == other))
     }
 }
 

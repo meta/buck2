@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::any;
+use std::cmp::Ordering;
 use std::fmt;
 use std::fmt::Display;
 
@@ -28,23 +30,23 @@ use crate::typing::arc_ty::ArcTy;
 use crate::typing::callable::TyCallable;
 use crate::typing::custom::TyCustom;
 use crate::typing::custom::TyCustomImpl;
+use crate::typing::nominal::TyNominal;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::tuple::TyTuple;
 use crate::typing::ty::TypeRenderConfig;
+use crate::typing::user::TyUser;
 use crate::values::StarlarkValue;
 use crate::values::none::NoneType;
 use crate::values::string::str_type::StarlarkStr;
 use crate::values::typing::any::TypingAny;
 
 /// Type that is not a union.
-#[derive(
-    Eq, PartialEq, Hash, Clone, Dupe, Debug, Ord, PartialOrd, Allocative, Pagable
-)]
+#[derive(Eq, PartialEq, Hash, Clone, Dupe, Debug, Allocative, Pagable)]
 pub enum TyBasic {
     /// Type that contain anything
     Any,
-    /// A nominal type: the values of one Starlark type.
-    Nominal(TyStarlarkValue),
+    /// A nominal type.
+    Nominal(TyNominal),
     /// Iter is a type that supports iteration, only used as arguments to primitive functions.
     /// The inner type is applicable for each iteration element.
     Iter(ArcTy),
@@ -64,13 +66,67 @@ pub enum TyBasic {
     Set(ArcTy),
 }
 
+impl PartialOrd for TyBasic {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The order of the alternatives of a union, which is the order they are printed in.
+impl Ord for TyBasic {
+    fn cmp(&self, other: &Self) -> Ordering {
+        /// What a type is ordered by, in the order of the variants.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Key<'a> {
+            Any,
+            StarlarkValue(TyStarlarkValue),
+            Iter(&'a ArcTy),
+            Callable(&'a TyCallable),
+            Type,
+            List(&'a ArcTy),
+            Tuple(&'a TyTuple),
+            Dict(&'a ArcTy, &'a ArcTy),
+            /// A custom type or a user-defined type, by the name of the Rust type first:
+            /// a user-defined type has the place of a custom type whose Rust type is `TyUser`.
+            Custom(&'static str, CustomKey<'a>),
+            Set(&'a ArcTy),
+        }
+
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum CustomKey<'a> {
+            Custom(&'a TyCustom),
+            User(&'a TyUser),
+        }
+
+        fn key(ty: &TyBasic) -> Key<'_> {
+            match ty {
+                TyBasic::Any => Key::Any,
+                TyBasic::Nominal(x) => match x.as_user() {
+                    None => Key::StarlarkValue(x.base()),
+                    Some(user) => Key::Custom(any::type_name::<TyUser>(), CustomKey::User(user)),
+                },
+                TyBasic::Iter(x) => Key::Iter(x),
+                TyBasic::Callable(x) => Key::Callable(x),
+                TyBasic::Type => Key::Type,
+                TyBasic::List(x) => Key::List(x),
+                TyBasic::Tuple(x) => Key::Tuple(x),
+                TyBasic::Dict(k, v) => Key::Dict(k, v),
+                TyBasic::Custom(x) => Key::Custom(x.rust_type_name(), CustomKey::Custom(x)),
+                TyBasic::Set(x) => Key::Set(x),
+            }
+        }
+
+        key(self).cmp(&key(other))
+    }
+}
+
 impl TyBasic {
     pub(crate) const fn none() -> TyBasic {
         TyBasic::starlark_value::<NoneType>()
     }
 
     pub(crate) const fn starlark_value<'v, T: StarlarkValue<'v>>() -> TyBasic {
-        TyBasic::Nominal(TyStarlarkValue::new::<T>())
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::new::<T>()))
     }
 
     pub(crate) const fn string() -> Self {
@@ -78,11 +134,11 @@ impl TyBasic {
     }
 
     pub(crate) const fn int() -> Self {
-        TyBasic::Nominal(TyStarlarkValue::int())
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::int()))
     }
 
     pub(crate) const fn float() -> Self {
-        TyBasic::Nominal(TyStarlarkValue::float())
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::float()))
     }
 
     /// Create a list type.
@@ -136,6 +192,14 @@ impl TyBasic {
             TyBasic::Custom(c) => c.as_name(),
             TyBasic::Any | TyBasic::Iter(_) | TyBasic::Callable(_) => None,
             TyBasic::Set(_) => Some("set"),
+        }
+    }
+
+    /// The Starlark type, if this type is every value of one.
+    pub(crate) fn as_starlark_value(&self) -> Option<TyStarlarkValue> {
+        match self {
+            TyBasic::Nominal(x) => x.as_starlark_value(),
+            _ => None,
         }
     }
 

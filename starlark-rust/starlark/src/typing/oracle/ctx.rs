@@ -316,7 +316,7 @@ impl<'a> TypingOracleCtx<'a> {
     ) -> Result<Ty, TypingOrInternalError> {
         match fun {
             TyBasic::Any => Ok(Ty::any()),
-            TyBasic::Nominal(t) => Ok(t.validate_call(span, *self)?),
+            TyBasic::Nominal(t) => t.validate_call(span, args, *self),
             TyBasic::List(_) | TyBasic::Dict(..) | TyBasic::Tuple(_) | TyBasic::Set(_) => Err(self
                 .mk_error_as_maybe_internal(
                     span,
@@ -1010,18 +1010,18 @@ impl<'a> TypingOracleCtx<'a> {
         match (x, y) {
             (TyBasic::Any, _) => Ok(true),
             (TyBasic::List(x), TyBasic::List(y)) => self.intersects(x, y),
-            (TyBasic::List(_), TyBasic::Nominal(y)) => Ok(y.is_list()),
+            (TyBasic::List(_), TyBasic::Nominal(y)) => Ok(y.base().is_list()),
             (TyBasic::List(_), _) => Ok(false),
             (TyBasic::Set(x), TyBasic::Set(y)) => self.intersects(x, y),
-            (TyBasic::Set(_), TyBasic::Nominal(y)) => Ok(y.is_set()),
+            (TyBasic::Set(_), TyBasic::Nominal(y)) => Ok(y.base().is_set()),
             (TyBasic::Set(_), _) => Ok(false),
             (TyBasic::Dict(x_k, x_v), TyBasic::Dict(y_k, y_v)) => {
                 Ok(self.intersects(x_k, y_k)? && self.intersects(x_v, y_v)?)
             }
-            (TyBasic::Dict(..), TyBasic::Nominal(y)) => Ok(y.is_dict()),
+            (TyBasic::Dict(..), TyBasic::Nominal(y)) => Ok(y.base().is_dict()),
             (TyBasic::Dict(..), _) => Ok(false),
             (TyBasic::Tuple(x), TyBasic::Tuple(y)) => TyTuple::intersects(x, y, self),
-            (TyBasic::Tuple(_), TyBasic::Nominal(y)) => Ok(y.is_tuple()),
+            (TyBasic::Tuple(_), TyBasic::Nominal(y)) => Ok(y.base().is_tuple()),
             (TyBasic::Tuple(_), _) => Ok(false),
             (TyBasic::Iter(x), TyBasic::Iter(y)) => self.intersects(x, y),
             (TyBasic::Iter(x), y) | (y, TyBasic::Iter(x)) => match self.iter_item_basic(y) {
@@ -1035,9 +1035,11 @@ impl<'a> TypingOracleCtx<'a> {
             }
             (TyBasic::Callable(_), _) => Ok(false),
             (TyBasic::Custom(x), y) => x.intersects_with(y, *self),
-            (TyBasic::Nominal(x), TyBasic::Callable(_)) => Ok(x.is_callable()),
-            (TyBasic::Nominal(_), _) => Ok(false),
-            (TyBasic::Type, TyBasic::Nominal(y)) => Ok(y.is_type()),
+            (TyBasic::Nominal(x), y) => Ok(x.intersects_one_side(y)),
+            // TODO: `type` takes a user-defined type whether or not its values are types.
+            (TyBasic::Type, TyBasic::Nominal(y)) => {
+                Ok(y.as_starlark_value().is_none_or(|y| y.is_type()))
+            }
             (TyBasic::Type, _) => {
                 // TODO(nga): more precise.
                 Ok(true)

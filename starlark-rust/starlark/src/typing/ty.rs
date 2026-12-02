@@ -43,6 +43,7 @@ use crate::typing::error::TypingNoContextError;
 use crate::typing::function::TyCustomFunction;
 use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::function::TyFunction;
+use crate::typing::nominal::TyNominal;
 use crate::typing::small_arc_vec::SmallArcVec1;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::structs::TyStruct;
@@ -145,7 +146,7 @@ impl Ty {
     /// This type is `TyStarlarkValue`.
     pub(crate) fn is_starlark_value(&self) -> Option<TyStarlarkValue> {
         match self.iter_union() {
-            [TyBasic::Nominal(x)] => Some(*x),
+            [x] => x.as_starlark_value(),
             _ => None,
         }
     }
@@ -409,7 +410,7 @@ impl Ty {
 
     /// A user-defined type.
     pub fn user(t: TyUser) -> Self {
-        Ty::custom(t)
+        Ty::basic(TyBasic::Nominal(TyNominal::user(t)))
     }
 
     /// Create a custom type.
@@ -575,7 +576,9 @@ mod tests {
     use super::*;
     use crate::typing::ParamSpec;
     use crate::typing::function::TyFunction;
+    use crate::typing::user::TyUserParams;
     use crate::values::dict::value::FrozenDict;
+    use crate::values::typing::TypeInstanceId;
 
     fn round_trip(ty: &Ty) -> Ty {
         let mut ser = TestingSerializer::new();
@@ -670,6 +673,39 @@ mod tests {
                 );
             }
             _ => panic!("expected TyBasic::Custom"),
+        }
+    }
+
+    #[test]
+    fn test_round_trip_user_defined_type_keeps_one_allocation() {
+        // Two `Ty` values of one user-defined type share its `TyUser`, and share it again
+        // after a round trip.
+        let ty1 = Ty::user(
+            TyUser::new(
+                "Rec".to_owned(),
+                TyStarlarkValue::new::<FrozenDict>(),
+                TypeInstanceId::for_test(&"rec"),
+                TyUserParams::default(),
+            )
+            .unwrap(),
+        );
+        let ty2 = ty1.dupe();
+
+        let mut ser = TestingSerializer::new();
+        ty1.pagable_serialize(&mut ser).unwrap();
+        ty2.pagable_serialize(&mut ser).unwrap();
+        let bytes = ser.finish();
+
+        let mut de = TestingDeserializer::new(&bytes);
+        let restored1 = Ty::pagable_deserialize(&mut de).unwrap();
+        let restored2 = Ty::pagable_deserialize(&mut de).unwrap();
+        assert_eq!(ty1, restored1);
+        assert_eq!(ty2, restored2);
+        match (restored1.iter_union(), restored2.iter_union()) {
+            ([TyBasic::Nominal(a)], [TyBasic::Nominal(b)]) => {
+                assert!(std::ptr::eq(a.as_user().unwrap(), b.as_user().unwrap()));
+            }
+            _ => panic!("expected a nominal type"),
         }
     }
 

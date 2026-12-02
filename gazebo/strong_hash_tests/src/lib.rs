@@ -105,3 +105,45 @@ fn test_generics() {
     let foo = Foo(1u8);
     check_is_implemented(&foo);
 }
+
+/// An embedded value hashes as the plain struct with the same fields would.
+#[test]
+fn test_embed() {
+    use std::hash::DefaultHasher;
+
+    use embed::embed;
+
+    #[embed(derive(StrongHash))]
+    struct Embedded<T: Copy> {
+        a: u8,
+        xs: [T],
+        name: str,
+    }
+
+    #[derive(StrongHash)]
+    struct Plain<'a, T> {
+        a: u8,
+        xs: &'a [T],
+        name: &'a str,
+    }
+
+    fn hash(hashable: &(impl StrongHash + ?Sized)) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hashable.strong_hash(&mut hasher);
+        hasher.finish()
+    }
+
+    let embedded: Box<Embedded<u64>> = EmbeddedBuilder {
+        a: 1,
+        xs: &[2, 3][..],
+        name: "four",
+    }
+    .into_box();
+    let plain = Plain {
+        a: 1,
+        xs: &[2u64, 3],
+        name: "four",
+    };
+    assert_eq!(hash(&*embedded), hash(&plain));
+    assert_ne!(hash(&*embedded), hash(&Plain { a: 2, ..plain }));
+}

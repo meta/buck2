@@ -4516,6 +4516,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_fields"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "derive_more"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5034,6 +5043,7 @@ dependencies = [
 name = "embed_derive"
 version = "0.1.0"
 dependencies = [
+ "derive_fields",
  "proc-macro2",
  "quote",
  "syn 3.0.9",
@@ -10481,6 +10491,7 @@ dependencies = [
 name = "strong_hash_derive"
 version = "0.1.0"
 dependencies = [
+ "derive_fields",
  "quote",
  "syn 3.0.9",
 ]
@@ -10490,6 +10501,7 @@ name = "strong_hash_tests"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "embed",
  "strong_hash",
 ]
 

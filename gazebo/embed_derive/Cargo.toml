@@ -15,6 +15,7 @@ doctest = false
 proc-macro = true
 
 [dependencies]
+derive_fields.workspace = true
 proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true

@@ -90,6 +90,18 @@
 //!
 //! Values are immutable in shape: nothing can grow, shrink or be reordered once emplaced. Sized
 //! fields and the elements of dynamic fields can be mutated in place through `&mut`.
+//!
+//! # Deriving other traits
+//!
+//! `#[embed(derive(..))]` implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Hash`, `Allocative`
+//! and `Pagable` itself. Any other name is applied to the struct as an ordinary derive, with the
+//! value's fields listed for it in a `#[derive_fields(..)]` attribute (the `derive_fields`
+//! crate), since the struct's own fields are the layout and a derive cannot see the dynamic
+//! ones. A derive that supports that attribute works like it would on any struct;
+//! `strong_hash`'s does, so `#[embed(derive(StrongHash))]` hashes the fields in order. A derive
+//! that does not support it fails to compile on the attribute, unless another derive in the
+//! list declares it; then it is the layout's own field types, which implement nothing, that
+//! reject the derive rather than letting it derive over the layout.
 
 #![deny(missing_docs)]
 

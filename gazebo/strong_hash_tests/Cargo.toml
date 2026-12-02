@@ -15,6 +15,7 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 blake3.workspace = true
+embed.workspace = true
 strong_hash.workspace = true
 
 [lints]

@@ -52,7 +52,9 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> Result<TokenStream
     Ok(model.generate())
 }
 
-/// The arguments of `#[embed(..)]`: `derive(Trait, ..)` for the traits the macro implements.
+/// The arguments of `#[embed(..)]`: `derive(Trait, ..)` for the traits the macro implements
+/// itself; any other name is a derive macro that reads `#[derive_fields]` (see
+/// [`Model::gen_struct`]).
 fn parse_options(attr: TokenStream) -> Result<Derives> {
     let mut derives = Derives::default();
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr)?;
@@ -80,14 +82,7 @@ fn parse_options(attr: TokenStream) -> Result<Derives> {
                 Some("Hash") => derives.hash = true,
                 Some("Allocative") => derives.allocative = true,
                 Some("Pagable") => derives.pagable = true,
-                _ => {
-                    return Err(Error::new_spanned(
-                        &path,
-                        "`#[embed]` implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Hash`, `Allocative` \
-                         and `Pagable`; implement anything else by hand with the generated \
-                         accessors",
-                    ));
-                }
+                _ => derives.external.push(path),
             }
         }
     }
@@ -118,6 +113,8 @@ struct Derives {
     hash: bool,
     allocative: bool,
     pagable: bool,
+    /// Derive macros the macro does not implement itself, applied to the generated struct.
+    external: Vec<Path>,
 }
 
 struct Model {
@@ -331,8 +328,29 @@ impl Model {
             quote_spanned!(ty.span()=> __embed_sized::<#ty>();)
         });
         let (impl_generics, _, _) = generics.split_for_impl();
+        // A derive the macro does not implement itself goes on the struct as an ordinary derive,
+        // told the value's fields by `#[derive_fields]`: the struct's own fields are the
+        // layout, not the value. A derive that does not know the attribute fails on it.
+        let external = &self.derives.external;
+        let external_derives = (!external.is_empty()).then(|| {
+            let fields: Vec<derive_fields::Field> = self
+                .fields
+                .iter()
+                .map(|f| derive_fields::Field {
+                    name: f.ident.clone(),
+                    accessor: f.dynamic,
+                    ty: f.ty.clone(),
+                })
+                .collect();
+            let attribute = derive_fields::attribute(&fields);
+            quote! {
+                #[derive(#(#external),*)]
+                #attribute
+            }
+        });
         quote! {
             #(#attrs)*
+            #external_derives
             #[repr(C)]
             #vis struct #ident #generics #where_clause {
                 __embed_align: (::embed::AlignOf<u32>, #(::embed::AlignOf<#static_tys>,)* #(<#dyn_tys as ::embed::Embed>::Align,)*),

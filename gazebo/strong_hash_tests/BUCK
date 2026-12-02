@@ -14,6 +14,7 @@ rust_unittest(
     },
     deps = [
         "fbsource//third-party/rust:blake3",
+        "//buck2/gazebo/embed:embed",
         "//buck2/gazebo/strong_hash:strong_hash",
     ],
 )

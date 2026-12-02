@@ -164,6 +164,7 @@ members = [
   "dice/read_dump",
   "games",
   "gazebo/cmp_any",
+  "gazebo/derive_fields",
   "gazebo/display_container",
   "gazebo/dupe",
   "gazebo/dupe_derive",
@@ -352,6 +353,7 @@ ctor = "1.0.13"
 dashmap = { version = "6.2.1", features = ["rayon", "serde"] }
 debugserver-types = "0.5.0"
 derivative = "2.2"
+derive_fields = { path = "gazebo/derive_fields" }
 derive_more = { version = "2.1.1", features = ["full"] }
 dice = { path = "dice/dice", features = ["pagable"] }
 dice_core = { path = "dice/dice_core" }
@@ -367,6 +369,7 @@ egui = "0.36.2"
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
 either = "1.19.0"
 elf = "0.8"
+embed = { path = "gazebo/embed", features = ["pagable_dep"] }
 embed_derive = { path = "gazebo/embed_derive" }
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"

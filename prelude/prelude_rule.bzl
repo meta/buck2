@@ -26,14 +26,14 @@ load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 #    target down to that target's own language.
 prelude_rule = record(
     name = field(str),
-    docs = field([str, None], None),
-    examples = field([str, None], None),
-    further = field([str, None], None),
+    docs = field(str | None, None),
+    examples = field(str | None, None),
+    further = field(str | None, None),
     attrs = field(dict[str, Attr]),
-    impl = field([typing.Callable, None], None),
-    uses_plugins = field([list[plugins.PluginKind], None], None),
-    exec_groups = field([list[ExecGroup], None], None),
-    supports_incoming_transition = field([bool, None], None),
+    impl = field(typing.Callable | None, None),
+    uses_plugins = field(list[plugins.PluginKind] | None, None),
+    exec_groups = field(list[ExecGroup] | None, None),
+    supports_incoming_transition = field(bool | None, None),
     is_toolchain_rule = field(bool, False),
     is_configuration_rule = field(bool, False),
     # TODO(mgd): should be `transition | None`, but `transition` does not work as type.
@@ -49,7 +49,7 @@ def _unimplemented_impl(name):
     # some features disabled.
     return partial(_unimplemented, name)
 
-def make_rule(spec: prelude_rule, extra_attrs: dict[str, typing.Any] = dict(), impl_override: [typing.Callable, None] = None, **kwargs):
+def make_rule(spec: prelude_rule, extra_attrs: dict[str, typing.Any] = dict(), impl_override: typing.Callable | None = None, **kwargs):
     """The `rule` object for a declaration, with the prelude-wide policies applied."""
     name = spec.name
     attributes = spec.attrs

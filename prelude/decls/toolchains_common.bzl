@@ -35,7 +35,7 @@ load("@prelude//tests:test_listing.bzl", "TestListingInfo")
 load("@prelude//tests:test_toolchain.bzl", "TestToolchainInfo")
 load("@prelude//zip_file:zip_file_toolchain.bzl", "ZipFileToolchainInfo")
 
-def _toolchain(lang: str, providers: list[typing.Any], *, default: typing.Any = None, exec_group: [ExecGroup, None] = None) -> Attr:
+def _toolchain(lang: str, providers: list[typing.Any], *, default: typing.Any = None, exec_group: ExecGroup | None = None) -> Attr:
     return attrs.toolchain_dep(default = default or ("toolchains//:" + lang), providers = providers, exec_group = exec_group)
 
 def _android_toolchain():

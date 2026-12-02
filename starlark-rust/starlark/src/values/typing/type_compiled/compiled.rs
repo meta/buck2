@@ -28,7 +28,6 @@ use dupe::Dupe;
 use pagable::Pagable;
 use pagable::pagable_typetag;
 use starlark_derive::StarlarkPagable;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_derive::type_matcher;
 use starlark_map::StarlarkHasher;
@@ -38,7 +37,6 @@ use thiserror::Error;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::MethodsBuilder;
 use crate::pagable::static_value::TypeCompiledStaticRegistered;
 use crate::pagable::static_value::static_type_compiled;
 use crate::private::Private;
@@ -225,7 +223,7 @@ impl<'v> UnpackValue<'v> for TypeCompiled<'v> {
 }
 
 // The behaviour of a compiled type, whose representations are one per matcher.
-#[starlark_value(type = "type", methods = type_compiled_methods)]
+#[starlark_value(type = "type")]
 impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
     type Get = Self;
 
@@ -239,6 +237,26 @@ impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
             .as_type_compiled_dyn()
             .is_some()
             .then_some(TypeCompiled(value))
+    }
+
+    /// True iff the value matches this type.
+    #[starlark(method)]
+    fn matches(this: Self, value: Value<'v>) -> anyhow::Result<bool> {
+        Ok(this.matches(value))
+    }
+
+    /// Error if the value does not match this type.
+    #[starlark(method)]
+    fn check_matches(this: Self, value: Value<'v>) -> anyhow::Result<NoneType> {
+        if !this.matches(value) {
+            return Err(TypingError::ValueDoesNotMatchType(
+                value.to_repr(),
+                value.get_type(),
+                this.to_string(),
+            )
+            .into());
+        }
+        Ok(NoneType)
     }
 
     fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
@@ -284,27 +302,6 @@ where
 impl<T: TypeMatcher> Display for TypeCompiledImplAsStarlarkValue<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.ty)
-    }
-}
-
-#[starlark_module]
-fn type_compiled_methods(methods: &mut MethodsBuilder) {
-    /// True iff the value matches this type.
-    fn matches<'v>(this: Value<'v>, value: Value<'v>) -> anyhow::Result<bool> {
-        Ok(this.get_ref().type_matches_value(value))
-    }
-
-    /// Error if the value does not match this type.
-    fn check_matches<'v>(this: Value<'v>, value: Value<'v>) -> anyhow::Result<NoneType> {
-        if !this.get_ref().type_matches_value(value) {
-            return Err(TypingError::ValueDoesNotMatchType(
-                value.to_repr(),
-                value.get_type(),
-                TypeCompiled(this).to_string(),
-            )
-            .into());
-        }
-        Ok(NoneType)
     }
 }
 

@@ -96,20 +96,27 @@ pub trait StarlarkTypeExpr<'v>: Sized {
     }
 }
 
+/// What a container says, for [`StarlarkTypeExpr::mismatch`], of the entry `value` that is not
+/// of its entry type `T`. `what` names the entry in the container.
+#[cold]
+pub(crate) fn wrong_entry<'v, T: StarlarkTypeExpr<'v>>(what: &str, value: Value<'v>) -> String {
+    let (ty, why) = T::mismatch(value);
+    format!(
+        "{what} is `{}`, not a `{ty}`{}",
+        value.to_string_for_type_error(),
+        match why {
+            Some(why) => format!(": {why}"),
+            None => String::new(),
+        },
+    )
+}
+
 /// What a list or a tuple at the item type `T` says of the first of `items` that is not a `T`,
 /// for [`StarlarkTypeExpr::mismatch`].
 #[cold]
 pub(crate) fn wrong_item<'v, T: StarlarkTypeExpr<'v>>(items: &[Value<'v>]) -> Option<String> {
     let (i, item) = items.iter().enumerate().find(|(_, x)| !T::matches(**x))?;
-    let (ty, why) = T::mismatch(*item);
-    Some(format!(
-        "item {i} is `{}`, not a `{ty}`{}",
-        item.to_string_for_type_error(),
-        match why {
-            Some(why) => format!(": {why}"),
-            None => String::new(),
-        },
-    ))
+    Some(wrong_entry::<T>(&format!("item {i}"), *item))
 }
 
 /// A [`StarlarkTypeExpr`] whose verdict for a value cannot change over the value's lifetime.

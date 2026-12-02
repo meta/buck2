@@ -275,14 +275,14 @@ fn test_error_for_a_value_that_is_not_of_the_union() {
     // A dict and a set, with an entry that is not of the arm's.
     a.fail(
         r#"takes_str_or_dict_or_set({"a": "b"})"#,
-        "Type of parameter `x` doesn't match, expected `str | dict[str, int] | set[str]`, actual `dict (repr: {\"a\": \"b\"})`",
+        "Type of parameter `x` doesn't match, expected `dict[str, int]`, actual `dict (repr: {\"a\": \"b\"})`: the value of key `\"a\"` is `string (repr: \"b\")`, not a `int`",
     );
     a.fail(
         "takes_str_or_dict_or_set({1: 2})",
-        "Type of parameter `x` doesn't match, expected `str | dict[str, int] | set[str]`, actual `dict (repr: {1: 2})`",
+        "Type of parameter `x` doesn't match, expected `dict[str, int]`, actual `dict (repr: {1: 2})`: a key is `int (repr: 1)`, not a `str`",
     );
     a.fail(
         "takes_str_or_dict_or_set(set([1]))",
-        "Type of parameter `x` doesn't match, expected `str | dict[str, int] | set[str]`, actual `set (repr: set([1]))`",
+        "Type of parameter `x` doesn't match, expected `set[str]`, actual `set (repr: set([1]))`: an item is `int (repr: 1)`, not a `str`",
     );
 }

@@ -46,6 +46,7 @@ use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::type_expr::accepts;
+use crate::values::type_expr::wrong_entry;
 use crate::values::typing::StarlarkNever;
 
 /// A Starlark dict. `StarlarkDict<'v>` is the type `dict`, and `StarlarkDict<'v, K, V>` is
@@ -132,6 +133,27 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v>
             .iter()
             .all(|(k, v)| K::matches(k) && V::matches(v))
             .then_some(StarlarkDict::of_repr(repr))
+    }
+
+    fn has_key(value: Value<'v>) -> bool {
+        DictRepr::of_value(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = DictRepr::of_value(value).and_then(|repr| {
+            repr.to_ref().iter().find_map(|(k, v)| {
+                if !K::matches(k) {
+                    Some(wrong_entry::<K>("a key", k))
+                } else if !V::matches(v) {
+                    let what = format!("the value of key `{}`", k.repr_for_type_error());
+                    Some(wrong_entry::<V>(&what, v))
+                } else {
+                    None
+                }
+            })
+        });
+        (Self::starlark_type_repr(), why)
     }
 }
 

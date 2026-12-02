@@ -43,6 +43,7 @@ use crate::values::set::value::SetGen;
 use crate::values::set::value::SetRepr;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
+use crate::values::type_expr::wrong_entry;
 
 /// A Starlark set. `StarlarkSet<'v>` is the type `set`, and `StarlarkSet<'v, T>` is `set[T]`,
 /// a set whose items are of the type `T`.
@@ -111,6 +112,19 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkSet<'v, T> {
             .iter()
             .all(|x| T::matches(x))
             .then_some(StarlarkSet::of_repr(repr))
+    }
+
+    fn has_key(value: Value<'v>) -> bool {
+        SetRepr::of_value(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = SetRepr::of_value(value).and_then(|repr| {
+            let item = repr.to_ref().iter().find(|x| !T::matches(*x))?;
+            Some(wrong_entry::<T>("an item", item))
+        });
+        (Self::starlark_type_repr(), why)
     }
 }
 

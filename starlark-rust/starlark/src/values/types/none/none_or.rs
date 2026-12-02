@@ -33,6 +33,8 @@ use crate::values::none::NoneType;
 use crate::values::type_expr::Accepts;
 use crate::values::type_expr::DistinctArms;
 use crate::values::type_expr::HasArm;
+use crate::values::type_expr::KeyedArms;
+use crate::values::type_expr::OpenArmLast;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::type_expr::accepts;
@@ -122,6 +124,10 @@ impl<'v, U, P, PT, T: DistinctArms<'v, U, PT>> DistinctArms<'v, U, arms::Both<P,
     U: HasArm<'v, NoneType, P>
 {
 }
+
+impl<'v, P, T: KeyedArms<'v, P>> KeyedArms<'v, arms::Other<P>> for NoneOr<T> {}
+
+impl<'v, P, T: OpenArmLast<'v, P>> OpenArmLast<'v, arms::Other<P>> for NoneOr<T> {}
 
 impl<'v, T: StarlarkTypeExpr<'v>> Accepts<'v, NoneType, accepts::IsNone> for NoneOr<T> {}
 

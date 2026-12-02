@@ -220,6 +220,9 @@ pub fn derive_no_serialize(input: proc_macro::TokenStream) -> proc_macro::TokenS
 ///
 /// No two variants may be chosen by the same nominal type, so `list[A]` and `list[B]` are one
 /// variant, `list[A | B]`: see `starlark::values::type_expr::Keyed`.
+/// At most one variant may be of a type that values of any nominal type may be of, such as a
+/// predicate type or `typing.Any`, and it is the last: see
+/// `starlark::values::type_expr::OpenArm`.
 ///
 /// The enum is not itself a type. Where a type is written, as in a `ValueOf` or as the item
 /// type of a list, the union is `TypeOf<'v, StrOrStrs<'v>>`, and a handle of it is read as

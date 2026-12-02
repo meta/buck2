@@ -222,6 +222,18 @@ macro_rules! starlark_recursive_type {
         {
         }
 
+        impl<$lt, P> $crate::values::type_expr::KeyedArms<$lt, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::KeyedArms<$lt, P>,
+        {
+        }
+
+        impl<$lt, P> $crate::values::type_expr::OpenArmLast<$lt, $crate::values::type_expr::arms::Unfolded<P>> for $marker
+        where
+            $unfolded: $crate::values::type_expr::OpenArmLast<$lt, P>,
+        {
+        }
+
         impl<$lt> $crate::values::StarlarkTypeExpr<$lt> for $marker {
             type Get = <$unfolded as $crate::values::StarlarkTypeExpr<$lt>>::Get;
 

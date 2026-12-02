@@ -267,6 +267,11 @@ pub trait Keyed<'v>: StarlarkTypeExpr<'v> {
 
 /// A type expression that values of any nominal type may be of: a predicate type,
 /// `typing.Any`, an iterable, a callable. It has no [key](Keyed).
+///
+/// A union has at most one open arm, and it is the last: [`OpenArmLast`]. It is the `else` of
+/// the union. A value that is of the union and of none of the arms with a key is of the open
+/// arm, with nothing asked of the value. Two open arms would have to be told apart by asking
+/// the value whether it is of the first, and a value can be of both.
 pub trait OpenArm<'v>: StarlarkTypeExpr<'v> {}
 
 /// The paths of [`HasArm`] and [`DistinctArms`]. They are inferred: write `_`.
@@ -363,6 +368,62 @@ impl<'v, U, PA, PB, A: DistinctArms<'v, U, PA>, B: DistinctArms<'v, U, PB>>
 /// `#[derive(UnpackValue)]`.
 #[doc(hidden)]
 pub const fn union_arms_have_distinct_keys<'v, U: DistinctArms<'v, U, P>, P>() {}
+
+/// Every arm of this type expression has a key: none is [open](OpenArm). It is what the arms
+/// before the last of a union have to be, for [`OpenArmLast`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no key, so it can only be the last arm of a union",
+    label = "an arm that is not the last",
+    note = "a union has at most one arm that values of any type may be of (a predicate type, `typing.Any`, an iterable, a callable), and it comes after the arms that are chosen by a value's type"
+)]
+pub trait KeyedArms<'v, P> {}
+
+impl<'v, T: Keyed<'v>> KeyedArms<'v, arms::Here> for T {}
+
+impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: KeyedArms<'v, PB>> KeyedArms<'v, arms::Both<PA, PB>>
+    for Either<A, B>
+{
+}
+
+/// The arms of this type expression are arms with a key, and then at most one
+/// [open](OpenArm) arm. `#[derive(UnpackValue)]` asks it of the union its enum converts from:
+///
+/// ```
+/// # use starlark::values::{UnpackValue, Value, ValueOf};
+/// # use starlark::values::string::StarlarkStr;
+/// #[derive(UnpackValue)]
+/// enum StrOrElse<'v> {
+///     Str(ValueOf<'v, StarlarkStr>),
+///     Else(Value<'v>),
+/// }
+/// ```
+///
+/// With the open arm first, it does not compile:
+///
+/// ```compile_fail
+/// # use starlark::values::{UnpackValue, Value, ValueOf};
+/// # use starlark::values::string::StarlarkStr;
+/// #[derive(UnpackValue)]
+/// enum ElseOrStr<'v> {
+///     Else(Value<'v>),
+///     Str(ValueOf<'v, StarlarkStr>),
+/// }
+/// ```
+pub trait OpenArmLast<'v, P> {}
+
+impl<'v, T: Keyed<'v>> OpenArmLast<'v, arms::Here> for T {}
+
+impl<'v, T: OpenArm<'v>> OpenArmLast<'v, arms::HereOpen> for T {}
+
+impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: OpenArmLast<'v, PB>> OpenArmLast<'v, arms::Both<PA, PB>>
+    for Either<A, B>
+{
+}
+
+/// Compiles if the union `U` keeps the rule of [`OpenArmLast`]. For
+/// `#[derive(UnpackValue)]`.
+#[doc(hidden)]
+pub const fn union_has_its_open_arm_last<'v, U: OpenArmLast<'v, P>, P>() {}
 
 impl<'v> OpenArm<'v> for Value<'v> {}
 

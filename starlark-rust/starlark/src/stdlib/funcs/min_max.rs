@@ -144,3 +144,21 @@ pub(crate) fn register_min_max(globals: &mut GlobalsBuilder) {
         min_max(args, key, eval, true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::assert;
+
+    /// FIXME: `min` says `max()`.
+    #[test]
+    fn test_the_error_for_an_empty_iterable_names_the_function() {
+        assert::fail(
+            "max([])",
+            "Argument is an empty iterable, max() expect a non empty iterable",
+        );
+        assert::fail(
+            "min([])",
+            "Argument is an empty iterable, max() expect a non empty iterable",
+        );
+    }
+}

@@ -992,6 +992,13 @@ def list_result():
         );
     }
 
+    /// FIXME: The program has no index `-1`.
+    #[test]
+    fn test_the_error_of_pop_on_an_empty_list() {
+        assert::fail("[].pop()", "Index `-1` is out of bound");
+        assert::fail("[1].pop(1)", "Index `1` is out of bound");
+    }
+
     #[test]
     fn test_index() {
         // Should fail, but should not panic.

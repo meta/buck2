@@ -177,6 +177,12 @@ impl<'v> AnalysisActions<'v> {
 /// its tables when it sets its late bindings.
 pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<AnalysisActions, 128> = LateMemberTable::new();
 
+/// Functions to allow users to interact with the Actions registry. Accessed via
+/// `ctx.actions.<function>`.
+///
+/// Actions take inputs and produce outputs, mostly using the `artifact` type. Most output filenames
+/// can either be artifacts created with `declare_output` or strings that are implicitly converted
+/// to output artifacts.
 #[starlark_value(type = "AnalysisActions", no_freeze, methods = ANALYSIS_ACTIONS_MEMBERS)]
 impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {}
 

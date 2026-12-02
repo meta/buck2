@@ -19,12 +19,6 @@ pub(crate) mod run;
 mod unsorted;
 mod write;
 
-/// Functions to allow users to interact with the Actions registry. Accessed via
-/// `ctx.actions.<function>`.
-///
-/// Actions take inputs and produce outputs, mostly using the `artifact` type. Most output filenames
-/// can either be artifacts created with `declare_output` or strings that are implicitly converted
-/// to output artifacts.
 pub(crate) fn init_analysis_action_methods_actions() {
     // SAFETY: Late bindings are set as the program starts, before anything is evaluated.
     unsafe {

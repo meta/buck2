@@ -42,3 +42,42 @@ fn test_buck_v2() -> buck2_error::Result<()> {
     ))?;
     Ok(())
 }
+
+/// What a `.bzl` file sees of the values, apart from their fields.
+#[test]
+fn test_host_info_values() -> buck2_error::Result<()> {
+    let mut tester = Tester::new().unwrap();
+    tester.run_starlark_test(indoc!(
+        r#"
+            def test():
+                info = host_info()
+                assert_eq("struct", type(info))
+                assert_eq(["arch", "buck2", "os", "xcode"], dir(info))
+                assert_eq(True, info.buck2)
+
+                assert_eq("struct", type(info.os))
+                assert_eq(
+                    "struct(is_linux=True, is_macos=False, is_windows=False, is_freebsd=False, is_unknown=False)",
+                    repr(info.os),
+                )
+                assert_eq(
+                    '{"is_linux":true,"is_macos":false,"is_windows":false,"is_freebsd":false,"is_unknown":false}',
+                    json.encode(info.os),
+                )
+                assert_eq(info.os, host_info().os)
+                assert_eq(
+                    True,
+                    info.os == struct(is_linux = True, is_macos = False, is_windows = False, is_freebsd = False, is_unknown = False),
+                )
+
+                assert_eq("struct", type(info.arch))
+                assert_eq(13, len(dir(info.arch)))
+
+                assert_eq(
+                    "struct(version_string=None, major_version=None, minor_version=None, patch_version=None, build_number=None)",
+                    repr(info.xcode),
+                )
+        "#
+    ))?;
+    Ok(())
+}

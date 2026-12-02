@@ -119,10 +119,8 @@ pub trait TypeMatcherAlloc: Sized {
         M0: TypeMatcher,
         M1: TypeMatcher,
     {
-        if m0.is_wildcard() {
-            self.alloc(m1)
-        } else if m1.is_wildcard() {
-            self.alloc(m0)
+        if m0.is_wildcard() || m1.is_wildcard() {
+            self.any()
         } else {
             self.alloc(IsAnyOfTwo(m0, m1))
         }
@@ -130,10 +128,8 @@ pub trait TypeMatcherAlloc: Sized {
 
     /// `A | B`.
     fn any_of_two_basic(self, ty0: &TyBasic, ty1: &TyBasic) -> Self::Result {
-        if ty0 == &TyBasic::Any {
-            self.ty_basic(ty1)
-        } else if ty1 == &TyBasic::Any {
-            self.ty_basic(ty0)
+        if ty0 == &TyBasic::Any || ty1 == &TyBasic::Any {
+            self.any()
         } else if ty0 == &TyBasic::none() {
             self.none_or_basic(ty1)
         } else if ty1 == &TyBasic::none() {
@@ -180,7 +176,7 @@ pub trait TypeMatcherAlloc: Sized {
     /// `A | None`.
     fn none_or_basic(self, ty: &TyBasic) -> Self::Result {
         match ty {
-            TyBasic::Any => self.alloc(IsNone),
+            TyBasic::Any => self.any(),
             ty if *ty == TyBasic::any_list() => self.alloc(IsAnyOfTwo(IsNone, IsList)),
             TyBasic::StarlarkValue(ty) => self.none_or_starlark_value(*ty),
             ty => self.alloc(IsAnyOfTwo(IsNone, TypeMatcherBoxAlloc.ty_basic(ty))),
@@ -323,6 +319,37 @@ pub trait TypeMatcherAlloc: Sized {
         } else {
             let matcher = TypeMatcherBoxAlloc.ty(item);
             self.set_of_matcher(matcher)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::const_frozen_string;
+    use crate::typing::TyBasic;
+    use crate::values::Value;
+    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
+    use crate::values::typing::type_compiled::matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::matchers::IsAny;
+    use crate::values::typing::type_compiled::matchers::IsInt;
+
+    /// A union with `typing.Any` takes every value. `Ty` folds such a union into
+    /// `typing.Any` before a matcher is made of it, so only a test reaches these.
+    #[test]
+    fn test_a_union_with_any_matches_anything() {
+        let string = const_frozen_string!("x").at().to_value();
+        let int = Value::testing_new_int(1);
+        for matcher in [
+            TypeMatcherBoxAlloc.any_of_two_basic(&TyBasic::Any, &TyBasic::int()),
+            TypeMatcherBoxAlloc.any_of_two_basic(&TyBasic::int(), &TyBasic::Any),
+            TypeMatcherBoxAlloc.any_of_two_matcher(IsAny, IsInt),
+            TypeMatcherBoxAlloc.any_of_two_matcher(IsInt, IsAny),
+            TypeMatcherBoxAlloc.none_or_basic(&TyBasic::Any),
+        ] {
+            assert!(matcher.matches(string));
+            assert!(matcher.matches(int));
+            assert!(matcher.matches(Value::new_none()));
         }
     }
 }

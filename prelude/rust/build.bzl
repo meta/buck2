@@ -2189,6 +2189,9 @@ def _rustc_invoke(
         # Build status for fail filter
         build_status = ctx.actions.declare_output("{}_build_status-{}.json".format(prefix, diag), has_content_based_path = use_cbp)
         compile_cmd.add(cmd_args(build_status.as_output(), format = "--failure-filter={}"))
+        # Made a symlink by rustc_action.py on a filtered failure, to keep the result uncached.
+        cache_guard = ctx.actions.declare_output("{}_cache_guard-{}".format(prefix, diag), has_content_based_path = use_cbp)
+        compile_cmd.add(cmd_args(cache_guard.as_output(), format = "--cache-guard={}"))
         for out in required_outputs:
             compile_cmd.add("--required-output", out.short_path, out.as_output())
         if common_args.emit == Emit("expand"):

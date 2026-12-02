@@ -32,8 +32,6 @@ use starlark_map::small_map::SmallMap;
 use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
-use crate::docs::DocMember;
-use crate::docs::DocProperty;
 use crate::docs::DocString;
 use crate::docs::DocStringKind;
 use crate::docs::DocType;
@@ -52,7 +50,6 @@ use crate::values::predicate::StarlarkPredicate;
 use crate::values::predicate::predicate_ty;
 use crate::values::recursive_type::StarlarkRecursiveType;
 use crate::values::recursive_type::recursive_ty;
-use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::typing::TypeType;
 use crate::values::typing::ty::AbstractType;
 
@@ -67,7 +64,7 @@ use crate::values::typing::ty::AbstractType;
 pub unsafe trait AsTypeStaticRegistered {}
 
 /// When pagable is disabled, this blanket impl ensures that
-/// `StarlarkValueAsType::new()` and `new_no_docs()` work without requiring
+/// `StarlarkValueAsType::new()` works without requiring
 /// explicit `AsTypeStaticRegistered` impls from downstream consumers.
 #[cfg(not(feature = "pagable"))]
 unsafe impl<T> AsTypeStaticRegistered for T {}
@@ -139,7 +136,14 @@ impl Display for StarlarkValueAsTypeStarlarkValue {
     }
 }
 
-/// Utility to declare a value usable in type expression.
+/// The type object of a named type: a value that is the type and nothing else, which a
+/// Starlark program writes in a type expression.
+///
+/// `T` says which type. It is a nominal type or one of its representations, a declared
+/// [predicate type](crate::starlark_predicate_type) or a declared
+/// [recursive type](crate::starlark_recursive_type): the types that have a name of their own
+/// and a page in the documentation. A type expression that is none of those, such as a
+/// union, has no type object; a Starlark program writes the expression.
 ///
 /// # Example
 ///
@@ -241,27 +245,6 @@ impl<T> StarlarkValueAsType<T> {
         )
     }
 
-    /// The type object of the type expression `T`, undocumented.
-    pub const fn new_no_docs() -> Self
-    where
-        T: StarlarkTypeExpr<'static> + AsTypeStaticRegistered,
-    {
-        StarlarkValueAsType(
-            &const {
-                AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
-                    T::starlark_type_repr,
-                    || {
-                        DocItem::Member(DocMember::Property(DocProperty {
-                            docs: None,
-                            typ: AbstractType::starlark_type_repr(),
-                        }))
-                    },
-                ))
-            },
-            PhantomData,
-        )
-    }
-
     /// The type object of the predicate type `T`, documented by what its declaration says.
     pub const fn new_predicate() -> Self
     where
@@ -354,7 +337,6 @@ impl<'fv, T> AllocFrozenValue<'fv> for StarlarkValueAsType<T> {
 ///
 /// ```ignore
 /// declare_starlark_value_as_type!(pub MY_TEMPERATURE, StarlarkTemperature);
-/// declare_starlark_value_as_type!(pub MY_PROVIDER, AbstractProvider, no_docs);
 /// ```
 ///
 /// The global that names a type does not need this: see
@@ -364,14 +346,8 @@ macro_rules! declare_starlark_value_as_type {
     ($vis:vis $name:ident, $T:ty) => {
         $crate::declare_starlark_value_as_type!($vis $name, $T, new);
     };
-    ($vis:vis $name:ident, $T:ty, no_docs) => {
-        $crate::declare_starlark_value_as_type!($vis $name, $T, new_no_docs);
-    };
     ($vis:vis $name:ident, $T:ty, skip_type_registration) => {
         $crate::declare_starlark_value_as_type!(@skip_type_registration $vis $name, $T, new);
-    };
-    ($vis:vis $name:ident, $T:ty, skip_type_registration_no_docs) => {
-        $crate::declare_starlark_value_as_type!(@skip_type_registration $vis $name, $T, new_no_docs);
     };
     ($vis:vis $name:ident, $T:ty, $constructor:ident) => {
         // Register the AsTypeStaticRegistered marker trait for T

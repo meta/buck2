@@ -387,7 +387,7 @@ pub trait UnpackValue<'v>: Sized {
         fn failed(e: crate::Error, param_name: &str, ty: fn() -> Ty) -> crate::Error {
             e.into_anyhow()
                 .context(format!(
-                    "Error unpacking value for parameter `{}` of type `{}",
+                    "Error unpacking value for parameter `{}` of type `{}`",
                     param_name,
                     ty()
                 ))

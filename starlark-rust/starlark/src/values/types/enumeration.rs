@@ -35,6 +35,8 @@
 //! # "#);
 //! ```
 
+#[cfg(test)]
+pub(crate) mod behaviour;
 mod enum_type;
 pub(crate) mod globals;
 mod matcher;

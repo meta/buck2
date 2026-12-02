@@ -41,6 +41,8 @@
 //! # "#);
 //! ```
 
+#[cfg(test)]
+pub(crate) mod behaviour;
 pub(crate) mod field;
 pub(crate) mod globals;
 pub(crate) mod instance;

@@ -7,6 +7,7 @@
  * of this source tree. You may select, at your option, one of the
  * above-listed licenses.
  */
+
 @file:JvmName("JavaBodies")
 
 package com.facebook.kosabi.gradle
@@ -36,49 +37,96 @@ private enum class Kind {
 private data class Tok(val kind: Kind, val text: String, val start: Int, val end: Int)
 
 /** Tokens of code, skipping comments, string, char and text-block literals (kept as OTHER). */
-private fun tokens(s: String): List<Tok> {
-  val out = ArrayList<Tok>()
-  var i = 0
-  val n = s.length
-  while (i < n) {
-    val c = s[i]
-    if (Character.isWhitespace(c)) {
-      i++
-    } else if (s.startsWith("//", i)) {
-      val j = s.indexOf('\n', i)
-      i = if (j < 0) n else j
-    } else if (s.startsWith("/*", i)) {
-      val j = s.indexOf("*/", i + 2)
-      i = if (j < 0) n else j + 2
-    } else if (s.startsWith("\"\"\"", i)) {
-      val j = s.indexOf("\"\"\"", i + 3)
-      val e = if (j < 0) n else j + 3
-      out.add(Tok(Kind.OTHER, s.substring(i, e), i, e))
-      i = e
-    } else if (c == '"' || c == '\'') {
-      var j = i + 1
-      while (j < n && s[j] != c) j += if (s[j] == '\\') 2 else 1
-      val e = Math.min(j + 1, n)
-      out.add(Tok(Kind.OTHER, s.substring(i, e), i, e))
-      i = e
-    } else if (Character.isJavaIdentifierStart(c) || c == '@') {
-      var j = i + 1
-      while (j < n && Character.isJavaIdentifierPart(s[j])) j++
-      out.add(Tok(Kind.IDENT, s.substring(i, j), i, j))
-      i = j
-    } else if (Character.isDigit(c)) {
-      var j = i + 1
-      while (j < n && (Character.isLetterOrDigit(s[j]) || s[j] == '.' || s[j] == '_')) {
-        j++
+private fun tokens(source: String): List<Tok> {
+  val result = ArrayList<Tok>()
+  var charOffset = 0
+  val sourceLength = source.length
+  while (charOffset < sourceLength) {
+    val currentChar = source[charOffset]
+    when {
+      Character.isWhitespace(currentChar) -> charOffset++
+      source.startsWith("//", charOffset) -> {
+        val lineEndOffset = source.indexOf('\n', charOffset)
+        charOffset = if (lineEndOffset < 0) sourceLength else lineEndOffset
       }
-      out.add(Tok(Kind.OTHER, s.substring(i, j), i, j))
-      i = j
-    } else {
-      out.add(Tok(Kind.PUNCT, c.toString(), i, i + 1))
-      i++
+      source.startsWith("/*", charOffset) -> {
+        val commentEndOffset = source.indexOf("*/", charOffset + 2)
+        charOffset = if (commentEndOffset < 0) sourceLength else commentEndOffset + 2
+      }
+      source.startsWith("\"\"\"", charOffset) -> {
+        val closingTripleQuoteOffset = source.indexOf("\"\"\"", charOffset + 3)
+        val literalEndOffset =
+            if (closingTripleQuoteOffset < 0) sourceLength else closingTripleQuoteOffset + 3
+        result.add(
+            Tok(
+                Kind.OTHER,
+                source.substring(charOffset, literalEndOffset),
+                charOffset,
+                literalEndOffset,
+            ),
+        )
+        charOffset = literalEndOffset
+      }
+      currentChar == '"' || currentChar == '\'' -> {
+        var scanCharOffset = charOffset + 1
+        while (scanCharOffset < sourceLength && source[scanCharOffset] != currentChar) {
+          scanCharOffset += if (source[scanCharOffset] == '\\') 2 else 1
+        }
+        val literalEndOffset = minOf(scanCharOffset + 1, sourceLength)
+        result.add(
+            Tok(
+                Kind.OTHER,
+                source.substring(charOffset, literalEndOffset),
+                charOffset,
+                literalEndOffset,
+            ),
+        )
+        charOffset = literalEndOffset
+      }
+      Character.isJavaIdentifierStart(currentChar) || currentChar == '@' -> {
+        var tokenEndOffset = charOffset + 1
+        while (
+            tokenEndOffset < sourceLength && Character.isJavaIdentifierPart(source[tokenEndOffset])
+        ) {
+          tokenEndOffset++
+        }
+        result.add(
+            Tok(
+                Kind.IDENT,
+                source.substring(charOffset, tokenEndOffset),
+                charOffset,
+                tokenEndOffset,
+            ),
+        )
+        charOffset = tokenEndOffset
+      }
+      Character.isDigit(currentChar) -> {
+        var tokenEndOffset = charOffset + 1
+        while (
+            tokenEndOffset < sourceLength &&
+                (Character.isLetterOrDigit(source[tokenEndOffset]) ||
+                    source[tokenEndOffset] == '.' ||
+                    source[tokenEndOffset] == '_')
+        ) {
+          tokenEndOffset++
+        }
+        result.add(
+            Tok(
+                Kind.OTHER,
+                source.substring(charOffset, tokenEndOffset),
+                charOffset,
+                tokenEndOffset,
+            ),
+        )
+        charOffset = tokenEndOffset
+      }
+      else -> {
+        result.add(Tok(Kind.PUNCT, currentChar.toString(), charOffset, charOffset + 1))
+        charOffset++
+      }
     }
   }
-  return out
+  return result
 }
 
 private class Frame(val isEnum: Boolean, val isInterface: Boolean, val className: String) {

@@ -336,10 +336,13 @@ def get_language_version(ctx: AnalysisContext) -> str:
     current_kotlin_release_version = ".".join(kotlin_toolchain.kotlin_version.split(".")[:2])
 
     current_language_version = None
-    for arg in ctx.attrs.extra_kotlinc_arguments:
+    extra_kotlinc_arguments = [kotlinc_arg_text(arg) for arg in ctx.attrs.extra_kotlinc_arguments]
+    for index, arg in enumerate(extra_kotlinc_arguments):
         # If `-language-version` is defined multiple times, we use the last one, just like the compiler does
-        if "-language-version" in str(arg):
-            current_language_version = str(arg).split("=")[1].strip(' "')
+        if arg.startswith("-language-version="):
+            current_language_version = arg.split("=", 1)[1]
+        elif arg == "-language-version" and index + 1 < len(extra_kotlinc_arguments):
+            current_language_version = extra_kotlinc_arguments[index + 1]
 
     if not current_language_version or (current_kotlin_release_version >= "2.0" and current_language_version < "2.0"):
         current_language_version = current_kotlin_release_version

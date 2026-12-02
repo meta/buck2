@@ -15,6 +15,11 @@ dupe.workspace = true
 embed_derive.workspace = true
 mini_map.workspace = true
 mini_vec.workspace = true
+pagable = { path = "../../pagable", optional = true }
+serde.workspace = true
+
+[features]
+pagable_dep = ["dep:pagable"]
 
 [lints]
 workspace = true

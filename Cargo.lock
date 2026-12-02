@@ -5026,6 +5026,8 @@ dependencies = [
  "embed_derive",
  "mini_map",
  "mini_vec",
+ "pagable",
+ "serde",
 ]
 
 [[package]]

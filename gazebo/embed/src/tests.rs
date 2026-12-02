@@ -961,3 +961,90 @@ fn str_newtype() {
     let empty: Box<Name> = alloc_box(Name::new(""));
     assert_eq!(empty.as_ref(), Name::new(""));
 }
+
+#[cfg(feature = "pagable_dep")]
+mod pagable_tests {
+    use std::sync::Arc;
+
+    use mini_map::MiniMutInsertionMap;
+    use pagable::PagableDeserialize;
+    use pagable::PagableSerialize;
+    use pagable::testing::TestingDeserializer;
+    use pagable::testing::TestingSerializer;
+
+    use crate::DynSlice;
+    use crate::InsertionMap;
+    use crate::SortedMap;
+    use crate::ThinArc;
+    use crate::embed;
+
+    #[embed(derive(Debug, PartialEq, Pagable))]
+    struct Leaf {
+        n: u32,
+        s: str,
+    }
+
+    #[embed(derive(Debug, PartialEq, Pagable))]
+    struct Root {
+        a: u8,
+        xs: [u64],
+        name: str,
+        #[embed]
+        leaf: Leaf,
+        leaves: DynSlice<Leaf>,
+        words: DynSlice<str>,
+        map: InsertionMap<u32, String>,
+        sorted: SortedMap<String, u8>,
+    }
+
+    fn roundtrip<T: ?Sized + PagableSerialize, O: for<'de> PagableDeserialize<'de>>(v: &T) -> O {
+        let mut serializer = TestingSerializer::new();
+        v.pagable_serialize(&mut serializer).unwrap();
+        let bytes = serializer.finish();
+        let mut deserializer = TestingDeserializer::new(&bytes);
+        O::pagable_deserialize(&mut deserializer).unwrap()
+    }
+
+    fn root() -> impl Into<Box<Root>> + Into<Arc<Root>> {
+        let mut map = MiniMutInsertionMap::new();
+        map.insert(2, "two".to_owned());
+        map.insert(1, "one".to_owned());
+        let mut sorted = MiniMutInsertionMap::new();
+        sorted.insert("b".to_owned(), 2);
+        sorted.insert("a".to_owned(), 1);
+        RootBuilder {
+            a: 9,
+            xs: vec![1, 2, 3],
+            name: "root",
+            leaf: LeafBuilder { n: 1, s: "leaf" },
+            leaves: vec![
+                LeafBuilder { n: 2, s: "" },
+                LeafBuilder { n: 3, s: "third" },
+            ],
+            words: vec!["x", "yy"],
+            map,
+            sorted,
+        }
+    }
+
+    #[test]
+    fn roundtrips() {
+        let r: Box<Root> = root().into();
+        let b: Box<Root> = roundtrip(&*r);
+        assert_eq!(b, r);
+        assert_eq!(b.map().keys().copied().collect::<Vec<_>>(), vec![2, 1]);
+        assert_eq!(b.sorted().get("b"), Some(&2));
+        // `Arc` has its own framing (identity), so an `Arc` goes in and an `Arc` comes out.
+        let a0: Arc<Root> = root().into();
+        let a: Arc<Root> = roundtrip(&a0);
+        assert_eq!(*a, *r);
+        let t: ThinArc<Root> = roundtrip(&*r);
+        assert_eq!(*t, *r);
+        let t2: ThinArc<Root> = roundtrip(&t);
+        assert_eq!(*t2, *t);
+        let leaf: Box<Leaf> = roundtrip(r.leaf());
+        assert_eq!(leaf, Box::<Leaf>::from(LeafBuilder { n: 1, s: "leaf" }));
+        let words: Box<DynSlice<str>> = roundtrip(r.words());
+        assert_eq!(&*words, r.words());
+    }
+}

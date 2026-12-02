@@ -79,11 +79,12 @@ fn parse_options(attr: TokenStream) -> Result<Derives> {
                 Some("Eq") => derives.eq = true,
                 Some("Hash") => derives.hash = true,
                 Some("Allocative") => derives.allocative = true,
+                Some("Pagable") => derives.pagable = true,
                 _ => {
                     return Err(Error::new_spanned(
                         &path,
-                        "`#[embed]` implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Hash` and \
-                         `Allocative`; implement anything else by hand with the generated \
+                        "`#[embed]` implements `Debug`, `Clone`, `PartialEq`, `Eq`, `Hash`, `Allocative` \
+                         and `Pagable`; implement anything else by hand with the generated \
                          accessors",
                     ));
                 }
@@ -116,6 +117,7 @@ struct Derives {
     eq: bool,
     hash: bool,
     allocative: bool,
+    pagable: bool,
 }
 
 struct Model {
@@ -147,8 +149,8 @@ impl Model {
                 return Err(Error::new_spanned(
                     &attr,
                     "`#[embed]` structs do not take `#[derive]`: a derive would see the raw bytes \
-                     of the dynamic fields. Ask for `Debug`, `Clone`, `PartialEq`, `Eq`, `Hash` \
-                     or `Allocative` with `#[embed(derive(..))]`, and implement anything else by \
+                     of the dynamic fields. Ask for `Debug`, `Clone`, `PartialEq`, `Eq`, `Hash`, \
+                     `Allocative` or `Pagable` with `#[embed(derive(..))]`, and implement anything else by \
                      hand with the generated accessors",
                 ));
             } else if attr.path().is_ident("repr") {
@@ -643,25 +645,28 @@ impl Model {
         }
     }
 
+    /// Each field in declaration order, as an expression evaluating to a reference to it, given
+    /// an expression `this` of type `&Self`.
+    fn field_refs(&self, this: TokenStream) -> Vec<TokenStream> {
+        self.fields
+            .iter()
+            .map(|f| {
+                let ident = &f.ident;
+                if f.dynamic {
+                    quote!(#this.#ident())
+                } else {
+                    quote!(&#this.#ident)
+                }
+            })
+            .collect()
+    }
+
     fn gen_derives(&self) -> TokenStream {
         let ident = &self.ident;
         let (impl_generics, ty_generics, _) = self.generics.split_for_impl();
         let mut out = TokenStream::new();
 
-        // Each field in declaration order, as an expression evaluating to a reference to it.
-        let field_refs = |this: TokenStream| -> Vec<TokenStream> {
-            self.fields
-                .iter()
-                .map(|f| {
-                    let ident = &f.ident;
-                    if f.dynamic {
-                        quote!(#this.#ident())
-                    } else {
-                        quote!(&#this.#ident)
-                    }
-                })
-                .collect()
-        };
+        let field_refs = |this: TokenStream| self.field_refs(this);
         let names: Vec<String> = self.fields.iter().map(|f| f.ident.to_string()).collect();
 
         if self.derives.debug {
@@ -731,7 +736,112 @@ impl Model {
             out.extend(self.gen_clone());
         }
 
+        if self.derives.pagable {
+            out.extend(self.gen_pagable());
+        }
+
         out
+    }
+
+    /// `PagableSerialize` field by field, deserialization into the builder
+    /// (`embed::pagable::PagableEmbedDeserialize`), and `PagableBoxDeserialize` on top of it so
+    /// that `Box<Foo>` and `Arc<Foo>` deserialize.
+    fn gen_pagable(&self) -> TokenStream {
+        let ident = &self.ident;
+        let builder = self.builder_ident();
+        let (impl_generics, ty_generics, _) = self.generics.split_for_impl();
+        let ser_where = self.where_with_field_bounds(quote!(::pagable::PagableSerialize));
+        let refs = self.field_refs(quote!(self));
+
+        let de = syn::Lifetime::new("'__de", Span::call_site());
+        let mut generics = self.generics.clone();
+        generics.params.insert(0, parse_quote!(#de));
+        let names = self.generic_names();
+        let mut de_where = generics
+            .where_clause
+            .take()
+            .unwrap_or_else(|| parse_quote!(where));
+        for f in &self.fields {
+            let ty = &f.ty;
+            if !mentions_any(&ty.to_token_stream(), &names) {
+                continue;
+            }
+            if f.dynamic {
+                de_where
+                    .predicates
+                    .push(parse_quote!(#ty: ::embed::pagable::PagableEmbedDeserialize<#de>));
+            } else {
+                de_where
+                    .predicates
+                    .push(parse_quote!(#ty: ::pagable::PagableDeserialize<#de>));
+            }
+        }
+        let (de_impl_generics, _, _) = generics.split_for_impl();
+        let deserialized = self.fields.iter().map(|f| {
+            let ty = &f.ty;
+            if f.dynamic {
+                quote!(<#ty as ::embed::pagable::PagableEmbedDeserialize<#de>>::Deserialized)
+            } else {
+                quote!(#ty)
+            }
+        });
+        let reads = self.fields.iter().map(|f| {
+            let Field { ident, ty, .. } = f;
+            if f.dynamic {
+                quote! {
+                    let #ident = <#ty as ::embed::pagable::PagableEmbedDeserialize<#de>>::pagable_deserialize_builder(deserializer)?;
+                }
+            } else {
+                quote! {
+                    let #ident = <#ty as ::pagable::PagableDeserialize<#de>>::pagable_deserialize(deserializer)?;
+                }
+            }
+        });
+        let all_idents = self.fields.iter().map(|f| &f.ident);
+
+        quote! {
+            #[automatically_derived]
+            impl #impl_generics ::pagable::PagableSerialize for #ident #ty_generics #ser_where {
+                fn pagable_serialize(
+                    &self,
+                    serializer: &mut dyn ::pagable::PagableSerializer,
+                ) -> ::pagable::Result<()> {
+                    #(::pagable::PagableSerialize::pagable_serialize(#refs, serializer)?;)*
+                    Ok(())
+                }
+            }
+
+            #[automatically_derived]
+            impl #de_impl_generics ::embed::pagable::PagableEmbedDeserialize<#de> for #ident #ty_generics #de_where {
+                type Deserialized = #builder<#(#deserialized,)*>;
+
+                fn pagable_deserialize_builder<__D: ::pagable::PagableDeserializer<#de> + ?Sized>(
+                    deserializer: &mut __D,
+                ) -> ::pagable::Result<Self::Deserialized> {
+                    #(#reads)*
+                    Ok(#builder { #(#all_idents,)* })
+                }
+            }
+
+            #[automatically_derived]
+            impl #de_impl_generics ::pagable::PagableBoxDeserialize<#de> for #ident #ty_generics #de_where {
+                fn deserialize_box<__D: ::pagable::PagableDeserializer<#de> + ?Sized>(
+                    deserializer: &mut __D,
+                ) -> ::pagable::Result<::std::boxed::Box<Self>> {
+                    Ok(::embed::alloc_box(
+                        <Self as ::embed::pagable::PagableEmbedDeserialize<#de>>::pagable_deserialize_builder(deserializer)?,
+                    ))
+                }
+
+                fn deserialize_arc_payload<__D: ::pagable::PagableDeserializer<#de> + ?Sized>(
+                    deserializer: &mut __D,
+                ) -> ::pagable::Result<::std::sync::Arc<Self>> {
+                    Ok(::embed::alloc_arc(
+                        <Self as ::embed::pagable::PagableEmbedDeserialize<#de>>::pagable_deserialize_builder(deserializer)?,
+                    ))
+                }
+            }
+        }
     }
 
     /// `&Foo` as a builder for `Foo` (a field-by-field copy into the new allocation), and

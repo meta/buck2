@@ -100,6 +100,8 @@ extern crate self as embed;
 mod alloc;
 mod dyn_slice;
 mod map;
+#[cfg(feature = "pagable_dep")]
+pub mod pagable;
 mod slice;
 mod str_newtype;
 mod thin_arc;

@@ -5,18 +5,55 @@ oncall("build_infra")
 rust_library(
     name = "embed",
     srcs = glob(["src/**/*.rs"]),
+    # `optional` has to be spelled out because autocargo only infers it for a feature named after
+    # the dependency, and `dep:` keeps cargo from auto-creating such a feature here. The published
+    # crate wants none of the features fbsource enables on pagable.
     autocargo = {
         "cargo_toml_config": {
+            "dependencies_override": {
+                "dependencies": {
+                    "pagable": {
+                        "features": [],
+                        "optional": True,
+                        "workspace": False,
+                    },
+                },
+            },
+            "features": {
+                "pagable_dep": ["dep:pagable"],
+            },
             "package": {
                 "authors": ["Facebook"],
                 "description": "Single-allocation layouts for immutable data structures",
             },
         },
     },
+    # Paging support. Off by default so cargo consumers outside the monorepo are not made to take
+    # the dependency.
+    features = ["pagable_dep"],
     modifiers = [
         # @oss-disable[end= ]: "ovr_config//rust:panic_unwind",
     ],
     unittests_miri = True,
+    deps = [
+        "fbsource//third-party/rust:serde",
+        "//buck2/allocative/allocative:allocative",
+        "//buck2/gazebo/dupe:dupe",
+        "//buck2/gazebo/embed_derive:embed_derive",
+        "//buck2/pagable:pagable",
+        "//buck2/shed/mini_map:mini_map",
+        "//buck2/shed/mini_vec:mini_vec",
+    ],
+)
+
+# The crate as a cargo consumer outside the monorepo gets it, with none of the optional
+# features. Nothing depends on it: it is here so that the build checks it compiles that way.
+rust_library(
+    name = "embed_no_features",
+    srcs = glob(["src/**/*.rs"]),
+    autocargo = {"ignore_rule": True},
+    crate = "embed",
+    unittests = False,
     deps = [
         "//buck2/allocative/allocative:allocative",
         "//buck2/gazebo/dupe:dupe",

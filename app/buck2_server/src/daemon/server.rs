@@ -12,6 +12,7 @@ use std::future;
 use std::io;
 use std::io::Write;
 use std::marker::PhantomData;
+use std::mem;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -980,10 +981,14 @@ impl BuckdServer {
     /// The body of `run_streaming`, compiled once for all commands. `#[inline(never)]` keeps
     /// it from being inlined back into each command's `run_streaming` instantiation.
     #[inline(never)]
-    fn run_streaming_erased(
-        &self,
+    /// Starts `command` and returns the stream of its events. `observed_command` is the
+    /// caller's until the command's events are streamed: it is what observes the command
+    /// from the time that is started here, so that the caller can end it if this fails.
+    fn run_streaming_erased<'a>(
+        &'a self,
         command: Box<dyn ErasedStreamingCommand>,
-    ) -> BoxFuture<'_, buck2_error::Result<Response<ResponseStream>>> {
+        observed_command: &'a mut ObservedCommand,
+    ) -> BoxFuture<'a, buck2_error::Result<Response<ResponseStream>>> {
         Box::pin(async move {
             let command_start = Instant::now();
 
@@ -1032,20 +1037,13 @@ impl BuckdServer {
             let data = daemon_state.data();
             // Observed before the tenant is set up, so a command whose tenant fails to set up, or
             // whose client goes away meanwhile, is reported too.
-            let observed_command = ObservedCommand::start(
+            *observed_command = ObservedCommand::start(
                 dispatch.trace_id(),
                 client_ctx,
                 &data.tenant_paths_for_client_context(client_ctx)?,
                 &data.daemon_buck_settings().event_forwarding,
             )?;
-            let tenant = match data.tenant_for_client_context(client_ctx).await {
-                Ok(tenant) => tenant,
-                Err(e) => {
-                    let e = error_before_stream(self.0.cert_state.dupe(), e).await;
-                    observed_command.end(&error_to_command_result(e.dupe()));
-                    return Ok(error_to_response_stream(e));
-                }
-            };
+            let tenant = data.tenant_for_client_context(client_ctx).await?;
             let repo = tenant.repo.dupe();
 
             if let Some(event_log_events) = event_log_events
@@ -1158,7 +1156,7 @@ impl BuckdServer {
             let resp = streaming(
                 events,
                 state,
-                observed_command,
+                mem::take(observed_command),
                 dispatch.dupe(),
                 daemon_shutdown_channel,
                 &cancellation,
@@ -1307,11 +1305,18 @@ impl BuckdServer {
             _types: PhantomData,
         });
 
-        match self.run_streaming_erased(command).await {
+        let mut observed_command = ObservedCommand::default();
+        match self
+            .run_streaming_erased(command, &mut observed_command)
+            .await
+        {
             Ok(resp) => Ok(resp),
-            Err(e) => Ok(error_to_response_stream(
-                error_before_stream(self.0.cert_state.dupe(), e).await,
-            )),
+            Err(e) => {
+                let e = error_before_stream(self.0.cert_state.dupe(), e).await;
+                // The error is the result of a command that was observed to start.
+                observed_command.end(&error_to_command_result(e.dupe()));
+                Ok(error_to_response_stream(e))
+            }
         }
     }
 

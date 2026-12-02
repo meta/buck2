@@ -111,11 +111,9 @@ def parse_groups_definitions(
         for attr in attrs:
             if attr not in _VALID_ATTRS:
                 fail("invalid attr '{}' for link group '{}' found. Valid attributes are {}.".format(attr, name, _VALID_ATTRS))
-        # Strings in BUCK-file attribute dictionaries can arrive as Artifacts;
-        # use the basename in that case (same as link_execution_preference).
         prefer_compile_flavor = attrs.get("prefer_compile_flavor")
         if prefer_compile_flavor:
-            prefer_compile_flavor = TransformationKind(getattr(prefer_compile_flavor, "basename", prefer_compile_flavor))
+            prefer_compile_flavor = TransformationKind(prefer_compile_flavor)
         group_attrs = GroupAttrs(
             enable_distributed_thinlto = attrs.get("enable_distributed_thinlto", False),
             enable_if_node_count_exceeds = attrs.get("enable_if_node_count_exceeds", None),

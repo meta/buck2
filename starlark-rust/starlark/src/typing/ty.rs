@@ -343,10 +343,6 @@ impl Ty {
                 ArcTy::union2(x_k, y_k),
                 ArcTy::union2(x_v, y_v),
             )),
-            (TyBasic::Custom(x), TyBasic::Custom(y)) => match TyCustom::union2(x, y) {
-                Ok(u) => Either::Left(TyBasic::Custom(u)),
-                Err((x, y)) => Either::Right((TyBasic::Custom(x), TyBasic::Custom(y))),
-            },
             (TyBasic::Structural(x), TyBasic::Structural(y)) => match TyStructural::union2(x, y) {
                 Ok(u) => Either::Left(TyBasic::Structural(u)),
                 Err((x, y)) => Either::Right((TyBasic::Structural(x), TyBasic::Structural(y))),

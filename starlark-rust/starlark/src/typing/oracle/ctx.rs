@@ -383,8 +383,7 @@ impl<'a> TypingOracleCtx<'a> {
             TyBasic::Type => Ok(Ty::any()),
             TyBasic::Predicate(_) | TyBasic::Recursive(_) => Ok(Ty::any()),
             TyBasic::Iter(ty) => Ok(ty.to_ty()),
-            TyBasic::Custom(ty) => ty.0.iter_item_dyn(),
-            TyBasic::Structural(_) => Err(TypingNoContextError),
+            TyBasic::Custom(_) | TyBasic::Structural(_) => Err(TypingNoContextError),
             TyBasic::Set(item) => Ok((**item).dupe()),
         }
     }

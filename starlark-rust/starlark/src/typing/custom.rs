@@ -17,7 +17,6 @@
 
 use std::any;
 use std::any::Any;
-use std::any::TypeId;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::fmt::Display;
@@ -85,10 +84,6 @@ pub trait TyCustomImpl:
         let _unused = (bin_op, rhs, ctx);
         Err(TypingNoContextOrInternalError::Typing)
     }
-    /// Element type when iterating (`for x in self`).
-    fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
-        Err(TypingNoContextError)
-    }
     /// Result type of `self[item]`.
     fn index(
         &self,
@@ -100,23 +95,6 @@ pub trait TyCustomImpl:
     }
     /// Type of `self.attr`.
     fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError>;
-    /// Merge `x | other` into a single custom type, or fail.
-    fn union2(x: Arc<Self>, other: Arc<Self>) -> Result<Arc<Self>, (Arc<Self>, Arc<Self>)> {
-        if x == other { Ok(x) } else { Err((x, other)) }
-    }
-    /// Whether `x` and `y` could represent overlapping values.
-    fn intersects(x: &Self, y: &Self) -> bool {
-        let _ignore = (x, y);
-        true
-    }
-    /// Additional types that this type intersects with.
-    fn intersects_with(
-        &self,
-        _other: &TyBasic,
-        _ctx: TypingOracleCtx,
-    ) -> Result<bool, InternalError> {
-        Ok(false)
-    }
     /// Create runtime type matcher for values.
     fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result;
 }
@@ -128,7 +106,6 @@ pub(crate) trait TyCustomDyn:
     fn eq_token(&self) -> PartialEqAny<'_>;
     fn hash_code(&self) -> u64;
     fn cmp_token(&self) -> (OrdAny<'_>, &'static str);
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
     fn as_any(&self) -> &dyn Any;
 
     fn as_name_dyn(&self) -> Option<&str>;
@@ -138,14 +115,8 @@ pub(crate) trait TyCustomDyn:
         args: &TyCallArgs,
         oracle: TypingOracleCtx,
     ) -> Result<Ty, TypingOrInternalError>;
-    fn is_intersects_with_dyn(
-        &self,
-        other: &TyBasic,
-        ctx: TypingOracleCtx,
-    ) -> Result<bool, InternalError>;
     fn as_callable_dyn(&self) -> Option<TyCallable>;
     fn as_function_dyn(&self) -> Option<&TyFunction>;
-    fn iter_item_dyn(&self) -> Result<Ty, TypingNoContextError>;
     fn index_dyn(
         &self,
         index: &TyBasic,
@@ -158,10 +129,8 @@ pub(crate) trait TyCustomDyn:
         rhs: &TyBasic,
         ctx: &TypingOracleCtx,
     ) -> Result<Ty, TypingNoContextOrInternalError>;
-    fn union2_dyn(
-        self: Arc<Self>,
-        other: Arc<dyn TyCustomDyn>,
-    ) -> Result<Arc<dyn TyCustomDyn>, (Arc<dyn TyCustomDyn>, Arc<dyn TyCustomDyn>)>;
+    /// Whether `other` is of the same Rust type: two custom types of one Rust type are taken
+    /// to share a value.
     fn intersects_dyn(&self, other: &dyn TyCustomDyn) -> bool;
 
     fn matcher_with_type_compiled_factory_dyn<'v>(
@@ -187,10 +156,6 @@ impl<T: TyCustomImpl> TyCustomDyn for T {
         (OrdAny::new(self), any::type_name::<Self>())
     }
 
-    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
-        self
-    }
-
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -212,24 +177,12 @@ impl<T: TyCustomImpl> TyCustomDyn for T {
         self.as_callable()
     }
 
-    fn is_intersects_with_dyn(
-        &self,
-        other: &TyBasic,
-        ctx: TypingOracleCtx,
-    ) -> Result<bool, InternalError> {
-        self.intersects_with(other, ctx)
-    }
-
     fn as_function_dyn(&self) -> Option<&TyFunction> {
         self.as_function()
     }
 
     fn attribute_dyn(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
         self.attribute(attr)
-    }
-
-    fn iter_item_dyn(&self) -> Result<Ty, TypingNoContextError> {
-        self.iter_item()
     }
 
     fn index_dyn(
@@ -249,26 +202,8 @@ impl<T: TyCustomImpl> TyCustomDyn for T {
         self.bin_op(bin_op, rhs, ctx)
     }
 
-    fn union2_dyn(
-        self: Arc<Self>,
-        other: Arc<dyn TyCustomDyn>,
-    ) -> Result<Arc<dyn TyCustomDyn>, (Arc<dyn TyCustomDyn>, Arc<dyn TyCustomDyn>)> {
-        if TypeId::of::<Self>() == other.eq_token().type_id() {
-            let other: Arc<Self> = Arc::downcast(other.into_any()).unwrap();
-            T::union2(self, other)
-                .map::<Arc<dyn TyCustomDyn>, _>(|x| x)
-                .map_err::<(Arc<dyn TyCustomDyn>, Arc<dyn TyCustomDyn>), _>(|(x, y)| (x, y))
-        } else {
-            Err((self, other))
-        }
-    }
-
     fn intersects_dyn(&self, other: &dyn TyCustomDyn) -> bool {
-        if let Some(other) = other.as_any().downcast_ref::<Self>() {
-            T::intersects(self, other)
-        } else {
-            false
-        }
+        other.as_any().is::<Self>()
     }
 
     fn matcher_with_type_compiled_factory_dyn<'v>(
@@ -291,26 +226,13 @@ impl TyCustom {
         self.0.as_name_dyn()
     }
 
-    pub(crate) fn union2(x: TyCustom, y: TyCustom) -> Result<TyCustom, (TyCustom, TyCustom)> {
-        x.0.union2_dyn(y.0)
-            .map(TyCustom)
-            .map_err(|(x, y)| (TyCustom(x), TyCustom(y)))
-    }
-
-    pub(crate) fn intersects(x: &TyCustom, y: &TyCustom) -> bool {
-        x.0.intersects_dyn(&*y.0)
-    }
-
     pub(crate) fn intersects_with(
         &self,
         other: &TyBasic,
         ctx: TypingOracleCtx,
     ) -> Result<bool, InternalError> {
-        if self.0.is_intersects_with_dyn(other, ctx)? {
-            return Ok(true);
-        }
         match other {
-            TyBasic::Custom(other) => Ok(Self::intersects(self, other)),
+            TyBasic::Custom(other) => Ok(self.0.intersects_dyn(&*other.0)),
             TyBasic::Callable(c) => match self.0.as_callable_dyn() {
                 Some(this) => ctx.callables_intersect(&this, c),
                 _ => Ok(false),

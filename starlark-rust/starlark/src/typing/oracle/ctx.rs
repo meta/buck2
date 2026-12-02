@@ -324,7 +324,7 @@ impl<'a> TypingOracleCtx<'a> {
                         ty: fun.to_string(),
                     },
                 )),
-            TyBasic::Iter(_) | TyBasic::Type => {
+            TyBasic::Iter(_) | TyBasic::Type | TyBasic::Predicate(_) => {
                 // Unknown type, may be callable.
                 Ok(Ty::any())
             }
@@ -378,6 +378,7 @@ impl<'a> TypingOracleCtx<'a> {
             TyBasic::Tuple(tuple) => Ok(tuple.item_ty()),
             TyBasic::Callable(_) => Ok(Ty::any()),
             TyBasic::Type => Ok(Ty::any()),
+            TyBasic::Predicate(_) => Ok(Ty::any()),
             TyBasic::Iter(ty) => Ok(ty.to_ty()),
             TyBasic::Custom(ty) => ty.0.iter_item_dyn(),
             TyBasic::Set(item) => Ok((**item).dupe()),
@@ -403,7 +404,11 @@ impl<'a> TypingOracleCtx<'a> {
         index: Spanned<&TyBasic>,
     ) -> Result<Ty, TypingNoContextOrInternalError> {
         match array {
-            TyBasic::Any | TyBasic::Callable(_) | TyBasic::Iter(_) | TyBasic::Type => Ok(Ty::any()),
+            TyBasic::Any
+            | TyBasic::Callable(_)
+            | TyBasic::Iter(_)
+            | TyBasic::Type
+            | TyBasic::Predicate(_) => Ok(Ty::any()),
             TyBasic::Tuple(tuple) => {
                 if !self.intersects_basic(index.node, &TyBasic::int())? {
                     return Err(TypingNoContextOrInternalError::Typing);
@@ -502,7 +507,11 @@ impl<'a> TypingOracleCtx<'a> {
 
     fn expr_dot_basic(&self, array: &TyBasic, attr: &str) -> Result<Ty, TypingNoContextError> {
         match array {
-            TyBasic::Any | TyBasic::Callable(_) | TyBasic::Iter(_) | TyBasic::Type => Ok(Ty::any()),
+            TyBasic::Any
+            | TyBasic::Callable(_)
+            | TyBasic::Iter(_)
+            | TyBasic::Type
+            | TyBasic::Predicate(_) => Ok(Ty::any()),
             TyBasic::Nominal(s) => s.attr(attr),
             TyBasic::Tuple(_) => Err(TypingNoContextError),
             TyBasic::List(elem) => match attr {
@@ -622,7 +631,11 @@ impl<'a> TypingOracleCtx<'a> {
         rhs: Spanned<&TyBasic>,
     ) -> Result<Ty, TypingNoContextOrInternalError> {
         match lhs {
-            TyBasic::Any | TyBasic::Iter(_) | TyBasic::Callable(_) | TyBasic::Type => Ok(Ty::any()),
+            TyBasic::Any
+            | TyBasic::Iter(_)
+            | TyBasic::Callable(_)
+            | TyBasic::Type
+            | TyBasic::Predicate(_) => Ok(Ty::any()),
             TyBasic::Nominal(lhs) => lhs.bin_op(bin_op, rhs.node, self),
             lhs @ TyBasic::List(elem) => match bin_op {
                 TypingBinOp::Less => {
@@ -1035,6 +1048,7 @@ impl<'a> TypingOracleCtx<'a> {
             }
             (TyBasic::Callable(_), _) => Ok(false),
             (TyBasic::Custom(x), y) => x.intersects_with(y, *self),
+            (TyBasic::Predicate(x), y) => Ok(x.intersects_one_side(y)),
             (TyBasic::Nominal(x), y) => Ok(x.intersects_one_side(y)),
             // TODO: `type` takes a user-defined type whether or not its values are types.
             (TyBasic::Type, TyBasic::Nominal(y)) => {

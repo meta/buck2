@@ -31,6 +31,7 @@ use crate::typing::callable::TyCallable;
 use crate::typing::custom::TyCustom;
 use crate::typing::custom::TyCustomImpl;
 use crate::typing::nominal::TyNominal;
+use crate::typing::predicate::TyPredicate;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::tuple::TyTuple;
 use crate::typing::ty::TypeRenderConfig;
@@ -62,6 +63,8 @@ pub enum TyBasic {
     Dict(ArcTy, ArcTy),
     /// Custom type.
     Custom(TyCustom),
+    /// A predicate type.
+    Predicate(TyPredicate),
     /// A set.
     Set(ArcTy),
 }
@@ -75,7 +78,7 @@ impl PartialOrd for TyBasic {
 /// The order of the alternatives of a union, which is the order they are printed in.
 impl Ord for TyBasic {
     fn cmp(&self, other: &Self) -> Ordering {
-        /// What a type is ordered by, in the order of the variants.
+        /// What a type is ordered by.
         #[derive(PartialEq, Eq, PartialOrd, Ord)]
         enum Key<'a> {
             Any,
@@ -86,8 +89,9 @@ impl Ord for TyBasic {
             List(&'a ArcTy),
             Tuple(&'a TyTuple),
             Dict(&'a ArcTy, &'a ArcTy),
-            /// A custom type or a user-defined type, by the name of the Rust type first:
-            /// a user-defined type has the place of a custom type whose Rust type is `TyUser`.
+            /// A custom type, a user-defined type or a predicate type, by the name of a Rust
+            /// type first: a user-defined type has the place of a custom type whose Rust type
+            /// is `TyUser`, and a predicate type that of one whose Rust type is `TyPredicate`.
             Custom(&'static str, CustomKey<'a>),
             Set(&'a ArcTy),
         }
@@ -96,6 +100,7 @@ impl Ord for TyBasic {
         enum CustomKey<'a> {
             Custom(&'a TyCustom),
             User(&'a TyUser),
+            Predicate(&'a TyPredicate),
         }
 
         fn key(ty: &TyBasic) -> Key<'_> {
@@ -112,6 +117,9 @@ impl Ord for TyBasic {
                 TyBasic::Tuple(x) => Key::Tuple(x),
                 TyBasic::Dict(k, v) => Key::Dict(k, v),
                 TyBasic::Custom(x) => Key::Custom(x.rust_type_name(), CustomKey::Custom(x)),
+                TyBasic::Predicate(x) => {
+                    Key::Custom(any::type_name::<TyPredicate>(), CustomKey::Predicate(x))
+                }
                 TyBasic::Set(x) => Key::Set(x),
             }
         }
@@ -190,6 +198,7 @@ impl TyBasic {
             TyBasic::Dict(..) => Some("dict"),
             TyBasic::Type => Some("type"),
             TyBasic::Custom(c) => c.as_name(),
+            TyBasic::Predicate(x) => Some(x.name()),
             TyBasic::Any | TyBasic::Iter(_) | TyBasic::Callable(_) => None,
             TyBasic::Set(_) => Some("set"),
         }
@@ -264,6 +273,10 @@ impl TyBasic {
             TyBasic::Custom(c) => match config.link(self) {
                 Some(link) => f.write_str(&link),
                 None => Display::fmt(c, f),
+            },
+            TyBasic::Predicate(x) => match config.link(self) {
+                Some(link) => f.write_str(&link),
+                None => Display::fmt(x, f),
             },
             TyBasic::Set(x) => write!(f, "set[{}]", x.display_with(config)),
         }

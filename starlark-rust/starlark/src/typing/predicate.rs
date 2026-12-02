@@ -23,23 +23,12 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 
 use allocative::Allocative;
+use dupe::Dupe;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use starlark_syntax::codemap::Span;
 
-use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
-use crate::typing::TypingBinOp;
-use crate::typing::TypingOracleCtx;
-use crate::typing::call_args::TyCallArgs;
-use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
-use crate::typing::error::InternalError;
-use crate::typing::error::TypingNoContextError;
-use crate::typing::error::TypingNoContextOrInternalError;
-use crate::typing::error::TypingOrInternalError;
 use crate::values::Value;
 use crate::values::predicate::Predicate;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
@@ -70,9 +59,8 @@ impl TypeMatcher for IsPredicate {
 /// declaration can add one, so the type answers for one type at a time, and says "maybe" where
 /// the answer would need the whole set: an operation on a value of the type is not checked,
 /// and two predicate types intersect.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Allocative, Pagable)]
-#[pagable_typetag(TyCustomDyn)]
-pub(crate) struct TyPredicate {
+#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq, Hash, Allocative, Pagable)]
+pub struct TyPredicate {
     predicate: Predicate,
 }
 
@@ -97,6 +85,10 @@ impl TyPredicate {
         self.predicate
     }
 
+    pub(crate) fn name(&self) -> &'static str {
+        self.predicate.name()
+    }
+
     /// Whether the nominal type is a member: its block says so, or the declaration names it.
     pub(crate) fn has_member(&self, ty: TyStarlarkValue) -> bool {
         ty.implements(self.predicate) || self.predicate.upstream_members().contains(&ty)
@@ -109,63 +101,20 @@ impl Display for TyPredicate {
     }
 }
 
-impl TyCustomImpl for TyPredicate {
-    fn as_name(&self) -> Option<&str> {
-        Some(self.predicate.name())
-    }
-
-    fn validate_call(
-        &self,
-        _span: Span,
-        _args: &TyCallArgs,
-        _oracle: TypingOracleCtx,
-    ) -> Result<Ty, TypingOrInternalError> {
-        Ok(Ty::any())
-    }
-
-    fn as_callable(&self) -> Option<TyCallable> {
-        Some(TyCallable::any())
-    }
-
-    fn bin_op(
-        &self,
-        _bin_op: TypingBinOp,
-        _rhs: &TyBasic,
-        _ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        Ok(Ty::any())
-    }
-
-    fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
-        Ok(Ty::any())
-    }
-
-    fn index(
-        &self,
-        _item: &TyBasic,
-        _ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        Ok(Ty::any())
-    }
-
-    fn attribute(&self, _attr: &str) -> Result<Ty, TypingNoContextError> {
-        Ok(Ty::any())
-    }
-
-    fn intersects_with(
-        &self,
-        other: &TyBasic,
-        _ctx: TypingOracleCtx,
-    ) -> Result<bool, InternalError> {
-        Ok(match other {
+impl TyPredicate {
+    /// Whether a value of this type may be of `other`, as far as this type knows. Not asked
+    /// of a type and itself.
+    pub(crate) fn intersects_one_side(&self, other: &TyBasic) -> bool {
+        match other {
             // The values of a user-defined type are values of its Starlark type, so it is a
             // member if that is.
             TyBasic::Nominal(other) => self.has_member(other.base()),
+            TyBasic::Predicate(_) | TyBasic::Callable(_) => true,
             _ => false,
-        })
+        }
     }
 
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
+    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
         factory.alloc(IsPredicate {
             predicate: self.predicate,
         })

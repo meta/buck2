@@ -149,6 +149,7 @@ pub trait TypeMatcherAlloc: Sized {
             TyBasic::Callable(_c) => self.alloc(IsCallable),
             TyBasic::Type => self.alloc(IsType),
             TyBasic::Custom(custom) => self.custom(custom),
+            TyBasic::Predicate(x) => x.matcher(self),
             TyBasic::Set(item) => self.set_of(item),
         }
     }

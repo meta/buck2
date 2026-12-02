@@ -81,6 +81,7 @@ use std::ptr;
 use pagable::StaticValue;
 
 use crate::typing::Ty;
+use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
 use crate::typing::predicate::TyPredicate;
 use crate::values::StarlarkTypeExpr;
@@ -215,7 +216,7 @@ pub unsafe trait StarlarkPredicate: for<'v> StarlarkTypeExpr<'v> + 'static {
 
 /// The `Ty` of the predicate type `P`: a named type that is not a union.
 pub fn predicate_ty<P: StarlarkPredicate>() -> Ty {
-    Ty::custom(TyPredicate::new(P::PREDICATE))
+    Ty::basic(TyBasic::Predicate(TyPredicate::new(P::PREDICATE)))
 }
 
 /// Stands for the representation in the type of a [`Membership`] that a vtable holds: the

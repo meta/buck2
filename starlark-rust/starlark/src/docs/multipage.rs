@@ -127,7 +127,7 @@ impl<'a> PageRender<'a> {
     fn linked_ty(&self) -> Option<&Ty> {
         let ty = self.ty.as_ref()?;
         let linked = match ty.iter_union() {
-            [TyBasic::Nominal(_)] => true,
+            [TyBasic::Nominal(_) | TyBasic::Predicate(_)] => true,
             [TyBasic::Custom(c)] => c.as_name().is_some_and(|name| name == c.to_string()),
             _ => false,
         };
@@ -137,7 +137,7 @@ impl<'a> PageRender<'a> {
     /// The predicate type this is the page of, if it is the page of one.
     fn predicate(&self) -> Option<&TyPredicate> {
         match self.ty.as_ref()?.iter_union() {
-            [TyBasic::Custom(c)] => c.0.as_any().downcast_ref::<TyPredicate>(),
+            [TyBasic::Predicate(x)] => Some(x),
             _ => None,
         }
     }

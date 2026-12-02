@@ -228,11 +228,27 @@ enum StrOrStrs<'v> {
     Strs(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
 }
 
+#[derive(UnpackValue)]
+#[expect(dead_code, reason = "only the conversion is used")]
+enum StrOrDictOrSet<'v> {
+    Str(&'v str),
+    Dict(ValueOf<'v, StarlarkDict<'v, StarlarkStr, IntView<'v>>>),
+    Set(ValueOf<'v, StarlarkSet<'v, StarlarkStr>>),
+}
+
 #[crate::starlark_module]
 fn union_functions(globals: &mut crate::environment::GlobalsBuilder) {
     fn takes_str_or_strs<'v>(x: StrOrStrs<'v>) -> anyhow::Result<NoneType> {
         match x {
             StrOrStrs::Str(_) | StrOrStrs::Strs(_) => Ok(NoneType),
+        }
+    }
+
+    fn takes_str_or_dict_or_set<'v>(x: StrOrDictOrSet<'v>) -> anyhow::Result<NoneType> {
+        match x {
+            StrOrDictOrSet::Str(_) | StrOrDictOrSet::Dict(_) | StrOrDictOrSet::Set(_) => {
+                Ok(NoneType)
+            }
         }
     }
 }
@@ -255,5 +271,18 @@ fn test_error_for_a_value_that_is_not_of_the_union() {
     a.fail(
         r#""abc".startswith((1, "a"))"#,
         "Type of parameter `prefix` doesn't match, expected `tuple[str, ...]`, actual `tuple (repr: (1, \"a\"))`: item 0 is `int (repr: 1)`, not a `str`",
+    );
+    // A dict and a set, with an entry that is not of the arm's.
+    a.fail(
+        r#"takes_str_or_dict_or_set({"a": "b"})"#,
+        "Type of parameter `x` doesn't match, expected `str | dict[str, int] | set[str]`, actual `dict (repr: {\"a\": \"b\"})`",
+    );
+    a.fail(
+        "takes_str_or_dict_or_set({1: 2})",
+        "Type of parameter `x` doesn't match, expected `str | dict[str, int] | set[str]`, actual `dict (repr: {1: 2})`",
+    );
+    a.fail(
+        "takes_str_or_dict_or_set(set([1]))",
+        "Type of parameter `x` doesn't match, expected `str | dict[str, int] | set[str]`, actual `set (repr: set([1]))`",
     );
 }

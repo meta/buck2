@@ -24,7 +24,7 @@ use starlark_syntax::syntax::type_expr::TypePathP;
 use crate::codemap::Span;
 use crate::codemap::Spanned;
 use crate::eval::compiler::Compiler;
-use crate::eval::compiler::constants::Constants;
+use crate::eval::compiler::known_global::KnownGlobal;
 use crate::eval::compiler::scope::ResolvedIdent;
 use crate::eval::compiler::scope::Slot;
 use crate::eval::compiler::scope::payload::CstIdent;
@@ -175,9 +175,8 @@ impl<'v, 'fm> Compiler<'v, '_, '_, '_, 'fm> {
             }
             TypeExprUnpackP::Index2(a, i0, i1) => {
                 let a = self.eval_path(a.node)?;
-                if Constants::get().fn_dict.is(a)
-                    || Constants::get().fn_tuple.is(a)
-                    || Constants::get().typing_callable.is(a)
+                if let Some(KnownGlobal::Dict | KnownGlobal::Tuple | KnownGlobal::TypingCallable) =
+                    KnownGlobal::of(a)
                 {
                     let i0 = self.eval_expr(*i0)?;
                     let i1 = self.eval_expr(*i1)?;

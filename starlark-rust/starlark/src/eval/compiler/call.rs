@@ -28,6 +28,7 @@ use crate::eval::compiler::def_inline::InlineDefBody;
 use crate::eval::compiler::def_inline::InlineDefCallSite;
 use crate::eval::compiler::expr::Builtin1;
 use crate::eval::compiler::expr::ExprCompiled;
+use crate::eval::compiler::known_global::KnownGlobal;
 use crate::eval::compiler::opt_ctx::OptCtx;
 use crate::eval::compiler::span::IrSpanned;
 use crate::eval::runtime::frame_span::FrameSpan;
@@ -78,28 +79,30 @@ impl<'f> CallCompiled<'f> {
 
     /// If this call expression is `len(x)`, return `x`.
     pub(crate) fn as_len(&self) -> Option<&IrSpanned<'f, ExprCompiled<'f>>> {
-        if !self.fun.is_fn_len() {
-            return None;
+        match self.fun.known_global()? {
+            KnownGlobal::Len => self.args.one_pos(),
+            _ => None,
         }
-        self.args.one_pos()
     }
 
     /// If this call expression is `type(x)`, return `x`.
     pub(crate) fn as_type(&self) -> Option<&IrSpanned<'f, ExprCompiled<'f>>> {
-        if !self.fun.is_fn_type() {
-            return None;
+        match self.fun.known_global()? {
+            KnownGlobal::Type => self.args.one_pos(),
+            _ => None,
         }
-        self.args.one_pos()
     }
 
     /// If this call expression is `isinstance(x, t)`, return `(x, t)`.
     pub(crate) fn as_isinstance(&self) -> Option<(&IrSpanned<'f, ExprCompiled<'f>>, Value<'f>)> {
-        if !self.fun.is_fn_isinstance() {
-            return None;
+        match self.fun.known_global()? {
+            KnownGlobal::IsInstance => {
+                let (x, t) = self.args.two_pos()?;
+                let t = t.as_value()?;
+                Some((x, t))
+            }
+            _ => None,
         }
-        let (x, t) = self.args.two_pos()?;
-        let t = t.as_value()?;
-        Some((x, t))
     }
 
     /// This call is infallible and has no side effects.
@@ -291,16 +294,16 @@ impl<'f> CallCompiled<'f> {
             return inline.node;
         }
 
-        if fun.is_fn_len() {
-            if let Some(arg) = args.one_pos() {
-                return ExprCompiled::len(span, arg.clone());
+        match (fun.known_global(), args.one_pos()) {
+            (Some(KnownGlobal::Len), Some(arg)) => {
+                let arg = arg.clone();
+                return ExprCompiled::len(span, fun, arg);
             }
-        }
-
-        if fun.is_fn_type() {
-            if let Some(arg) = args.one_pos() {
-                return ExprCompiled::typ(span, arg.clone());
+            (Some(KnownGlobal::Type), Some(arg)) => {
+                let arg = arg.clone();
+                return ExprCompiled::typ(span, fun, arg);
             }
+            _ => {}
         }
 
         if let Some(r) = CallCompiled::try_enum_value(&fun, &args) {

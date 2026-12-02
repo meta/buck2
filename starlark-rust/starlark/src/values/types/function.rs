@@ -142,6 +142,13 @@ pub(crate) struct NativeFunction<'v> {
     pub(crate) special_builtin_function: Option<SpecialBuiltinFunction>,
 }
 
+impl<'v> NativeFunction<'v> {
+    /// Whether this is the function called `name` that is declared in `declared_in`.
+    pub(crate) fn is(&self, declared_in: StaticStr, name: &str) -> bool {
+        self.name == name && self.declared_in == Some(declared_in)
+    }
+}
+
 // Define the function type
 #[starlark_value(type = FUNCTION_TYPE, alloc = frozen)]
 impl<'v> StarlarkValue<'v> for NativeFunction<'v> {

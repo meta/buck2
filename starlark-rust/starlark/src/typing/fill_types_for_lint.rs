@@ -42,7 +42,7 @@ use starlark_syntax::syntax::type_expr::TypePathP;
 use crate::codemap::Span;
 use crate::codemap::Spanned;
 use crate::environment::slots::ModuleSlotId;
-use crate::eval::compiler::constants::Constants;
+use crate::eval::compiler::known_global::KnownGlobal;
 use crate::eval::compiler::scope::ModuleScopeData;
 use crate::eval::compiler::scope::ResolvedIdent;
 use crate::eval::compiler::scope::Slot;
@@ -634,7 +634,8 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
             }
             TypeExprUnpackP::Index2(a, i0, i1) => {
                 if let Some(a) = self.eval_path(a)? {
-                    if Constants::get().fn_dict.is(a) {
+                    let known = KnownGlobal::of(a);
+                    if known == Some(KnownGlobal::Dict) {
                         let i0 = self.from_type_expr_impl(i0)?;
                         let i1 = self.from_type_expr_impl(i1)?;
                         let i0 = TypeCompiled::from_ty(&i0, self.heap);
@@ -654,7 +655,7 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                                 Ok(Ty::any())
                             }
                         }
-                    } else if Constants::get().fn_tuple.is(a) {
+                    } else if known == Some(KnownGlobal::Tuple) {
                         let i0 = self.from_type_expr_impl(i0)?;
                         let TypeExprUnpackP::Ellipsis = i1.node else {
                             self.approximations
@@ -680,7 +681,7 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                                 Ok(Ty::any())
                             }
                         }
-                    } else if Constants::get().typing_callable.is(a) {
+                    } else if known == Some(KnownGlobal::TypingCallable) {
                         let TypeExprUnpackP::List(items) = &i0.node else {
                             self.approximations.push(Approximation::new(
                                 "Expecting list in Callable[[...], ...]",

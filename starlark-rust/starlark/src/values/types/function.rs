@@ -166,7 +166,7 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
         this.docs.clone()
     }
 
-    fn typechecker_ty(this: &Self) -> Ty {
+    fn value_ty(this: &Self) -> Ty {
         this.ty.dupe()
     }
 

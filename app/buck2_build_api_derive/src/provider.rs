@@ -301,11 +301,11 @@ impl ProviderCodegen {
         })
     }
 
-    fn typechecker_ty_function(&self) -> syn::Result<syn::Item> {
+    fn value_ty_function(&self) -> syn::Result<syn::Item> {
         let creator_func = &self.args.creator_func;
         Ok(syn::parse_quote_spanned! {
             self.span=>
-            fn typechecker_ty(_this: &Self) -> starlark::typing::Ty {
+            fn value_ty(_this: &Self) -> starlark::typing::Ty {
                 BUILTIN_PROVIDER_TY.callable(#creator_func)
             }
         })
@@ -512,7 +512,7 @@ impl ProviderCodegen {
     fn callable_impl_starlark_value(&self) -> syn::Result<Vec<syn::Item>> {
         let callable_name = self.callable_name()?;
         let documentation_function = self.documentation_function()?;
-        let typechecker_ty_function = self.typechecker_ty_function()?;
+        let value_ty_function = self.value_ty_function()?;
         let create_func = &self.args.creator_func;
         let callable_globals_static_name = format_ident!(
             "{}_GLOBALS_STATIC",
@@ -553,7 +553,7 @@ impl ProviderCodegen {
                     }
 
                     #documentation_function
-                    #typechecker_ty_function
+                    #value_ty_function
                 }
             },
         ])

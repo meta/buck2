@@ -518,8 +518,8 @@ impl<'v> AValueDynFull<'v> {
         (self.avalue.vtable.starlark_value.documentation)(self.value)
     }
 
-    pub(crate) fn typechecker_ty(self) -> Ty {
-        (self.avalue.vtable.starlark_value.typechecker_ty)(self.value)
+    pub(crate) fn value_ty(self) -> Ty {
+        (self.avalue.vtable.starlark_value.value_ty)(self.value)
     }
 
     pub(crate) fn eval_type(self) -> Option<Ty> {

@@ -360,7 +360,7 @@ pub trait StarlarkType<'v>:
     {
         DocItem::Member(DocMember::Property(DocProperty {
             docs: None,
-            typ: Self::typechecker_ty(this),
+            typ: Self::value_ty(this),
         }))
     }
 
@@ -368,9 +368,15 @@ pub trait StarlarkType<'v>:
     ///
     /// By default it is the type of every value of this Rust type,
     /// [`starlark_type_repr`](StarlarkTypeExpr::starlark_type_repr). A type overrides this
-    /// where a value's type says more than that: a function has its signature, a record is of
-    /// its record type, a struct has its fields.
-    fn typechecker_ty(_this: Self::Get) -> Ty {
+    /// where one value says more than that. There are three such cases.
+    ///
+    /// - A value that defines a signature or a type once it is evaluated: a `def`, a native
+    ///   function, a rule, a record type, an enum type, a provider's type object. Its type is
+    ///   what calling it takes and gives. The checker cannot know that from the Rust type; it
+    ///   has to read it off the value, which is why a module's globals are typed from here.
+    /// - A value of a type that such a definition made: a record is of its record type.
+    /// - A value whose type is its contents: a struct has its fields.
+    fn value_ty(_this: Self::Get) -> Ty {
         Self::starlark_type_repr()
     }
 

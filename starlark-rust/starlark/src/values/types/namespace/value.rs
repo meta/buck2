@@ -155,7 +155,7 @@ impl<'v> StarlarkValue<'v> for Namespace<'v> {
         })
     }
 
-    fn typechecker_ty(this: &Self) -> Ty {
+    fn value_ty(this: &Self) -> Ty {
         Ty::custom(TyNamespace {
             fields: this
                 .fields

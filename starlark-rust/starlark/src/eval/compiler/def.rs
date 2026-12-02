@@ -767,7 +767,7 @@ impl<'v> StarlarkValue<'v> for Def<'v> {
         DocItem::Member(DocMember::Function(function_docs))
     }
 
-    fn typechecker_ty(this: &Self) -> Ty {
+    fn value_ty(this: &Self) -> Ty {
         this.def_info.value.ty.clone()
     }
 

@@ -217,7 +217,7 @@ impl<'v> StarlarkType<'v> for DynamicActionsCallableView<'v> {
             .to_value())
     }
 
-    fn typechecker_ty(this: Self) -> Ty {
+    fn value_ty(this: Self) -> Ty {
         match this {
             DynamicActionsCallableView::Frozen(this) => this.self_ty.dupe(),
             DynamicActionsCallableView::Unfrozen(this) => this.self_ty.dupe(),

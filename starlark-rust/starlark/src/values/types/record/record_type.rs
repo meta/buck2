@@ -413,7 +413,7 @@ impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
         this.ty_record_data().map(|t| t.ty_record.dupe())
     }
 
-    fn typechecker_ty(this: Self) -> Ty {
+    fn value_ty(this: Self) -> Ty {
         match this.ty_record_data() {
             Some(t) => t.ty_record_type.dupe(),
             None => Self::starlark_type_repr(),

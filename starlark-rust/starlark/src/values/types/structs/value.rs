@@ -217,7 +217,7 @@ impl<'v> StarlarkValue<'v> for Struct<'v> {
         Ty::any_struct()
     }
 
-    fn typechecker_ty(this: &Self) -> Ty {
+    fn value_ty(this: &Self) -> Ty {
         this.self_ty()
     }
 }

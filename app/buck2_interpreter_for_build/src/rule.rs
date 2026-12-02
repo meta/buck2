@@ -924,7 +924,7 @@ impl<'v> StarlarkType<'v> for StarlarkRuleCallableView<'v> {
         }
     }
 
-    fn typechecker_ty(this: Self) -> Ty {
+    fn value_ty(this: Self) -> Ty {
         match this {
             StarlarkRuleCallableView::Unfrozen(this) => this.ty.clone(),
             StarlarkRuleCallableView::Frozen(this) => this.ty.clone(),

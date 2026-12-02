@@ -423,7 +423,7 @@ impl Ty {
     /// The type of `value`: the type of every value of its Rust type, or what the value says
     /// that is finer than that, such as the signature of a function.
     pub fn of_value(value: Value) -> Ty {
-        value.get_ref().typechecker_ty()
+        value.get_ref().value_ty()
     }
 
     /// The type that `value` denotes where a type is written: `int` for the function `int`,

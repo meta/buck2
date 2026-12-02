@@ -90,14 +90,14 @@ noop(foo)(WrongRec(x = 1))
     }
 
     #[test]
-    fn test_record_instance_typechecker_ty() {
+    fn test_record_instance_value_ty() {
         assert::pass(
             r#"
 MyRec = record(x = int)
 X = MyRec(x = 1)
 
 def foo() -> MyRec:
-    # This fails if record instance does not override `typechecker_ty`.
+    # This fails if record instance does not override `value_ty`.
     return X
 "#,
         );

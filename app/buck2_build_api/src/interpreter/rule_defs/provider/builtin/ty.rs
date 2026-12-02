@@ -64,7 +64,7 @@ impl<'v, P: StarlarkValue<'v> + ProviderLike<'v>, C: StarlarkValue<'v> + Provide
 
     pub fn callable(&self, creator_func: for<'a> fn(&'a mut GlobalsBuilder)) -> Ty {
         self.callable
-            .get_or_init(|| builtin_provider_typechecker_ty::<P, C>(creator_func))
+            .get_or_init(|| builtin_provider_callable_ty::<P, C>(creator_func))
             .dupe()
     }
 
@@ -87,7 +87,7 @@ impl<'v, P: StarlarkValue<'v> + ProviderLike<'v>, C: StarlarkValue<'v> + Provide
     }
 }
 
-fn builtin_provider_typechecker_ty<
+fn builtin_provider_callable_ty<
     'v,
     P: StarlarkValue<'v> + ProviderLike<'v>,
     C: StarlarkValue<'v> + ProviderCallableLike,

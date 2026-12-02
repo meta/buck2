@@ -103,7 +103,7 @@ impl<'v> StarlarkValue<'v> for EnumValue<'v> {
         this.value.write_hash(hasher)
     }
 
-    fn typechecker_ty(this: &Self) -> Ty {
+    fn value_ty(this: &Self) -> Ty {
         match this.get_enum_type().ty_enum_data() {
             Some(t) => t.ty_enum_value.dupe(),
             None => Self::starlark_type_repr(),

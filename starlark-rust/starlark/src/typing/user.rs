@@ -348,7 +348,7 @@ mod tests {
 
     #[starlark_value(type = "fruit_callable")]
     impl<'v> StarlarkValue<'v> for FruitCallable {
-        fn typechecker_ty(this: &Self) -> Ty {
+        fn value_ty(this: &Self) -> Ty {
             this.ty_fruit_callable.dupe()
         }
 

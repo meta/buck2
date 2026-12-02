@@ -308,6 +308,7 @@ mod tests {
     use crate::values::StarlarkValue;
     use crate::values::Value;
     use crate::values::ValueOf;
+    use crate::values::namespace::Namespace;
     use crate::values::typing::TypeInstanceId;
 
     #[derive(
@@ -449,6 +450,39 @@ mod tests {
         }
 
         globals.type_symbol_as::<AbstractPlant>("Plant");
+    }
+
+    /// Where a user-defined type is printed among the alternatives of a union.
+    #[test]
+    fn test_place_in_union() {
+        fn user(name: &str) -> Ty {
+            Ty::user(
+                TyUser::new(
+                    name.to_owned(),
+                    TyStarlarkValue::new::<Fruit>(),
+                    TypeInstanceId::for_test(&name),
+                    TyUserParams::default(),
+                )
+                .unwrap(),
+            )
+        }
+
+        let union = Ty::unions(vec![
+            Ty::set(Ty::int()),
+            Namespace::starlark_type_repr(),
+            user("pear"),
+            user("apple"),
+            Ty::any_struct(),
+            Ty::function(ParamSpec::empty(), Ty::none()),
+            Ty::dict(Ty::int(), Ty::string()),
+            Ty::starlark_value::<Fruit>(),
+            Ty::int(),
+        ]);
+        assert_eq!(
+            union.to_string(),
+            "fruit | int | dict[int, str] | def() -> None | struct(..) | apple | pear \
+             | namespace(..) | set[int]"
+        );
     }
 
     #[test]

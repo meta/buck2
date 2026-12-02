@@ -149,10 +149,7 @@ impl<'v> EnsuredArtifactGroup<'v> {
 ///
 /// Ensured artifact groups are serializable and hashable.
 #[starlark_value(type = "bxl.EnsuredArtifactGroup", no_freeze)]
-impl<'v> StarlarkValue<'v> for EnsuredArtifactGroup<'v>
-where
-    Self: ProvidesStaticType<'v>,
-{
+impl<'v> StarlarkValue<'v> for EnsuredArtifactGroup<'v> {
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         let _hash = this.inner.write_hash(hasher);
         this.abs.hash(hasher);
@@ -224,10 +221,7 @@ where
 }
 
 #[starlark_value(type = "bxl.EnsuredArtifactGroupInner", no_freeze)]
-impl<'v> StarlarkValue<'v> for EnsuredArtifactGroupInner
-where
-    Self: ProvidesStaticType<'v>,
-{
+impl<'v> StarlarkValue<'v> for EnsuredArtifactGroupInner {
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         this.ags.hash(hasher);
     }
@@ -336,10 +330,7 @@ impl Serialize for EnsuredArtifactGroupInner {
 ///
 /// Ensured artifacts are serializable and hashable.
 #[starlark_value(type = "bxl.EnsuredArtifact", no_freeze)]
-impl<'v> StarlarkValue<'v> for EnsuredArtifact
-where
-    Self: ProvidesStaticType<'v>,
-{
+impl<'v> StarlarkValue<'v> for EnsuredArtifact {
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
         this.as_artifact().write_hash(hasher);
         this.abs().hash(hasher);

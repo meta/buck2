@@ -94,10 +94,7 @@ impl StarlarkConfiguredProvidersLabel {
 
 /// A label is used to represent a configured target.
 #[starlark_value(type = "Label")]
-impl<'v> StarlarkValue<'v> for StarlarkConfiguredProvidersLabel
-where
-    Self: ProvidesStaticType<'v>,
-{
+impl<'v> StarlarkValue<'v> for StarlarkConfiguredProvidersLabel {
     fn equals(this: &Self, other: &Self) -> bool {
         this.label == other.label
     }
@@ -258,10 +255,7 @@ impl StarlarkProvidersLabel {
 }
 
 #[starlark_value(type = "ProvidersLabel")]
-impl<'v> StarlarkValue<'v> for StarlarkProvidersLabel
-where
-    Self: ProvidesStaticType<'v>,
-{
+impl<'v> StarlarkValue<'v> for StarlarkProvidersLabel {
     fn equals(this: &Self, other: &Self) -> bool {
         this.label == other.label
     }

@@ -194,10 +194,7 @@ impl<'v> TransitiveSetArgsProjection<'v> {
 starlark_complex_value!(pub TransitiveSetArgsProjection);
 
 #[starlark_value(type = "TransitiveSetArgsProjection")]
-impl<'v> StarlarkValue<'v> for TransitiveSetArgsProjection<'v>
-where
-    Self: ProvidesStaticType<'v>,
-{
+impl<'v> StarlarkValue<'v> for TransitiveSetArgsProjection<'v> {
     #[starlark(implements = StarlarkCmdArgsLike)]
     fn cmd_args_like(this: &Self) -> &'v dyn CommandLineArgLike<'v> {
         this

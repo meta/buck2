@@ -46,6 +46,7 @@ use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::tuple::TyTuple;
 use crate::values::Freeze;
 use crate::values::Heap;
+use crate::values::HeapEdge;
 use crate::values::StarlarkValue;
 use crate::values::Trace;
 use crate::values::Value;
@@ -83,6 +84,14 @@ pub(crate) struct NativeFunc<'v>(
 );
 
 impl<'v> NativeFunc<'v> {
+    /// The function `function` with the signature that `signature` builds.
+    pub(crate) fn new(
+        function: NativeFuncFn,
+        signature: fn() -> ParametersSpec<Value<'static>>,
+    ) -> NativeFunc<'v> {
+        NativeFunc(function, HeapEdge::immortal().rebrand(signature()))
+    }
+
     #[inline]
     pub(crate) fn invoke(
         &self,
@@ -95,8 +104,7 @@ impl<'v> NativeFunc<'v> {
 
 /// Starlark representation of native (Rust) functions.
 ///
-/// Almost always created with [`#[starlark_module]`](macro@crate::starlark_module). The
-/// signature's default values are at the brand of the heap the function is allocated in.
+/// Almost always created with [`#[starlark_module]`](macro@crate::starlark_module).
 #[derive(
     Derivative,
     ProvidesStaticType,

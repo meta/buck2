@@ -188,7 +188,7 @@ impl StarFun {
                 globals_builder.set_function(
                     #name_str,
                     #components,
-                    |__heap| #param_spec,
+                    || #param_spec,
                     #as_type,
                     #ty_custom,
                     #special_builtin_function,

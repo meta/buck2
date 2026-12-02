@@ -12,6 +12,7 @@ load(
     "LINK_GROUP_MAP_ATTR",
 )
 load("@prelude//cxx:transformation_spec.bzl", "TransformationResultProvider")
+load("@prelude//linking:execution_preference.bzl", "LinkExecutionPreferenceTypes")
 load("@prelude//python:internal_tools.bzl", "PythonInternalToolsInfo")
 load("@prelude//python:toolchain.bzl", "PackageStyle", "PythonToolchainInfo")
 load("@prelude//python/linking:native.bzl", "process_native_linking")
@@ -49,6 +50,7 @@ cxx_implicit_attrs = {
     "lang_compiler_flags": attrs.any(default = {}),
     "lang_preprocessor_flags": attrs.any(default = {}),
     "libraries": attrs.list(attrs.string(), default = []),
+    "link_execution_preference": attrs.option(attrs.enum(LinkExecutionPreferenceTypes), default = None),
     "link_group": attrs.option(attrs.string(), default = None),
     "link_group_deps": attrs.list(attrs.dep(), default = []),
     "link_group_map": LINK_GROUP_MAP_ATTR,

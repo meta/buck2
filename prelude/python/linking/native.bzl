@@ -429,6 +429,8 @@ def _compute_cxx_executable_info(
     # placeholder DSO and `python_binary` swaps in the real one afterwards.
     link_stable_build_info_placeholder = getattr(ctx.attrs, "_generate_build_info_after_link", False)
 
+    link_execution_preference = getattr(ctx.attrs, "link_execution_preference", None)
+
     impl_params = CxxRuleConstructorParams(
         rule_type = "python_binary",
         headers_layout = cxx_get_regular_cxx_headers_layout(ctx),
@@ -439,7 +441,8 @@ def _compute_cxx_executable_info(
         extra_preprocessors_info = inherited_preprocessor_info,
         extra_link_deps = link_deps,
         exe_shared_libs_link_tree = False,
-        force_remote_link_if_capable = True,
+        force_full_hybrid_if_capable = link_execution_preference == "full_hybrid",
+        force_remote_link_if_capable = link_execution_preference in (None, "remote"),
         # Darwin requires inputs ordering for binary size and historical reasons, the ordering functions do not support stripped objects yet.
         prefer_stripped_objects = linker_info.type != LinkerType("darwin") and ctx.attrs.prefer_stripped_native_objects,
         link_group_info = link_group_info,

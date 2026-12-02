@@ -57,31 +57,19 @@ impl syn::parse::Parse for InternalProviderArgs {
     }
 }
 
-/// The wrapper a provider field is declared with.
-///
-/// `ValueOf<'v, T>` holds a value checked to be a `T` when the provider is constructed, for any
-/// type `T`.
-///
-/// A field that may legitimately be absent is declared `Option<ValueOf<'v, T>>`, which is the
-/// only spelling that documents itself honestly - the other describes a field that is always a
-/// `T`, so an absent value would have to be smuggled through as a `None` the starlark type does
-/// not mention.
-#[derive(Copy, Clone)]
-enum FieldKind {
-    Of,
-    OptionOf,
-}
-
 /// Provider field information.
 /// This does not include the `id` field.
+///
+/// A field is a `ValueOf<'v, T>`: a value checked to be a `T` when the provider is constructed,
+/// for any type `T`. A field that may be `None` says so in its type, as
+/// `ValueOf<'v, Either<NoneType, T>>`.
 struct Field {
     /// The name of the field
     name: syn::Ident,
     /// The docstring for the field, if present
     docstring: syn::Expr,
-    /// The type argument of the wrapper, which carries the starlark type.
+    /// The `T` of the field's `ValueOf<'v, T>`: its Starlark type.
     field_type: syn::Type,
-    kind: FieldKind,
 }
 
 impl Field {
@@ -93,31 +81,16 @@ impl Field {
     /// Expression which produces `Ty` for the field.
     fn field_type_ty(&self) -> syn::Expr {
         let field_type = &self.field_type;
-        let ty: syn::Type = match self.kind {
-            FieldKind::Of => field_type.clone(),
-            FieldKind::OptionOf => {
-                syn::parse_quote_spanned! { self.name.span() =>
-                    starlark::__macro_refs::Either<starlark::values::none::NoneType, #field_type>
-                }
-            }
-        };
         syn::parse_quote_spanned! { self.name.span() =>
-            <#ty as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
+            <#field_type as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
         }
     }
 
     /// Expression which produces the field's `Value`, given an expression for the provider.
     fn value(&self, this: &syn::Expr) -> syn::Expr {
         let name = &self.name;
-        match self.kind {
-            FieldKind::Of => syn::parse_quote_spanned! { name.span() =>
-                #this.#name.to_value()
-            },
-            FieldKind::OptionOf => {
-                syn::parse_quote_spanned! { name.span() =>
-                    #this.#name.map_or_else(starlark::values::Value::new_none, |v| v.to_value())
-                }
-            }
+        syn::parse_quote_spanned! { name.span() =>
+            #this.#name.to_value()
         }
     }
 }
@@ -246,28 +219,10 @@ impl ProviderCodegen {
             ));
         }
 
-        let error = "Field type must be `ValueOf<'v, SomeType>` or `StringValue<'v>`, either of \
-             them in an `Option`";
+        let error = "Field type must be `ValueOf<'v, SomeType>` or `StringValue<'v>`";
         let err = || syn::Error::new_spanned(field, error);
 
         let (ident, args) = generic_segment(&field.ty).ok_or_else(err)?;
-        // `Option<..>` marks the field optional; everything inside it is parsed as usual.
-        let (optional, ident, args) = if ident == "Option" {
-            let [syn::GenericArgument::Type(value_ty)] = Vec::from_iter(&args.args).as_slice()
-            else {
-                return Err(err());
-            };
-            let (ident, args) = generic_segment(value_ty).ok_or_else(err)?;
-            (true, ident, args)
-        } else {
-            (false, ident, args)
-        };
-
-        let kind = if optional {
-            FieldKind::OptionOf
-        } else {
-            FieldKind::Of
-        };
         // `StringValue<'v>` is `ValueOf<'v, StarlarkStr>` under its usual name.
         let field_type: syn::Type = if ident == "StringValue" {
             let [syn::GenericArgument::Lifetime(_)] = Vec::from_iter(&args.args).as_slice() else {
@@ -295,7 +250,6 @@ impl ProviderCodegen {
             name,
             docstring,
             field_type,
-            kind,
         })
     }
 

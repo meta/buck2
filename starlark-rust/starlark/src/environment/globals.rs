@@ -200,6 +200,9 @@ pub struct GlobalsBuilder {
     /// FIXME(JakobDegen): This should probably be removed. Having a docstring on a `GlobalsBuilder`
     /// doesn't really make sense, because there's no way good way to combine multiple docstrings.
     docstring: Option<String>,
+    /// The id of the [`GlobalsStatic`] this builds the globals of, which a function that is
+    /// set here is declared in.
+    declared_in: Option<StaticStr>,
 }
 
 impl Globals {
@@ -343,6 +346,7 @@ impl GlobalsBuilder {
             variables: SymbolMap::new(),
             namespace_fields: Vec::new(),
             docstring: None,
+            declared_in: None,
         }
     }
 
@@ -534,12 +538,14 @@ impl GlobalsBuilder {
         let speculative_exec_safe = components.speculative_exec_safe;
         let as_type_ty = as_type.as_ref().map(|x| x.0.dupe());
         let ty = ty.unwrap_or_else(|| components.make_type(as_type_ty.dupe()));
+        let declared_in = self.declared_in;
         let value = self.heap.with(|heap| {
             let docs = components.into_docs(as_type);
             let function = heap
                 .alloc(NativeFunction {
                     function: NativeFunc::new(f, sig),
                     name: name.to_owned(),
+                    declared_in,
                     speculative_exec_safe,
                     as_type: as_type_ty,
                     ty,
@@ -716,17 +722,26 @@ macro_rules! type_symbol {
 pub struct GlobalsStatic {
     cell: OnceLock<Globals>,
     name: StaticStr,
+    /// What tells this static from every other: its name and the file, line and column it is
+    /// declared at. The name alone does not, since two statics that are declared in function
+    /// bodies of one Rust module can have one name.
+    id: StaticStr,
     init: fn(&mut GlobalsBuilder),
 }
 
 impl GlobalsStatic {
     /// Create a new [`GlobalsStatic`]. Prefer the
-    /// [`globals_static!`](crate::globals_static) macro, which fills in `name`
+    /// [`globals_static!`](crate::globals_static) macro, which fills in `name` and `id`
     /// from the call site.
-    pub const fn new(name: StaticStr, init: fn(&mut GlobalsBuilder)) -> GlobalsStatic {
+    pub const fn new(
+        name: StaticStr,
+        id: StaticStr,
+        init: fn(&mut GlobalsBuilder),
+    ) -> GlobalsStatic {
         GlobalsStatic {
             cell: OnceLock::new(),
             name,
+            id,
             init,
         }
     }
@@ -735,7 +750,9 @@ impl GlobalsStatic {
     pub fn globals(&'static self) -> &'static Globals {
         self.cell.get_or_init(|| {
             let _owned_by_a_static = OwnedByAStatic::start();
-            GlobalsBuilder::new()
+            let mut builder = GlobalsBuilder::new();
+            builder.declared_in = Some(self.id);
+            builder
                 .with(self.init)
                 .build_named(GlobalFrozenHeapName { name: self.name })
         })
@@ -805,7 +822,14 @@ macro_rules! globals_static {
                 __GLOBAL_HEAP_NAME =
                 concat!(module_path!(), "::", stringify!($name))
             );
-            $crate::__derive_refs::GlobalsStatic::new(__GLOBAL_HEAP_NAME, $init)
+            $crate::__derive_refs::static_str!(
+                __GLOBAL_ID =
+                concat!(
+                    module_path!(), "::", stringify!($name),
+                    " at ", file!(), ":", line!(), ":", column!()
+                )
+            );
+            $crate::__derive_refs::GlobalsStatic::new(__GLOBAL_HEAP_NAME, __GLOBAL_ID, $init)
         };
 
         $crate::__derive_refs::inventory::submit! {

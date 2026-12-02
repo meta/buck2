@@ -23,6 +23,7 @@ use derive_more::Display;
 use dupe::Dupe;
 use pagable::PagableDeserialize;
 use pagable::PagableSerialize;
+use pagable::StaticStr;
 use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
@@ -119,6 +120,14 @@ pub(crate) struct NativeFunction<'v> {
     #[derivative(Debug = "ignore")]
     pub(crate) function: NativeFunc<'v>,
     pub(crate) name: String,
+    /// Where the function is declared: the id of the
+    /// [`GlobalsStatic`](crate::environment::GlobalsStatic) of its `#[starlark_module]`,
+    /// which no other static has. With `name` it says which function this is, wherever the
+    /// value is allocated.
+    ///
+    /// `None` for a function that is set on a builder that builds no static.
+    #[starlark_pagable(pagable)]
+    pub(crate) declared_in: Option<StaticStr>,
     /// `.type` attribute and a type when this function is used in type expression.
     #[starlark_pagable(pagable)]
     pub(crate) as_type: Option<Ty>,
@@ -310,5 +319,37 @@ impl<'v> StarlarkValue<'v> for BoundMethod<'v> {
 
     fn documentation(this: &Self) -> DocItem {
         DocItem::Member(this.method.documentation())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::pagable::static_value::StaticHeapEntry;
+    use crate::values::function::NativeFunction;
+
+    /// Where a function is declared and what it is called tell it from every other function
+    /// of the binary. The name of a `#[starlark_module]`'s static would not: modules of the
+    /// tests that are declared in function bodies of one Rust module share one.
+    #[test]
+    fn test_no_two_native_functions_are_declared_as_the_same() {
+        let mut declared = HashSet::new();
+        for entry in StaticHeapEntry::iter_sorted() {
+            for value in (entry.get_heap)().heap_arc().iter_values() {
+                let Some(function) = value.downcast_ref::<NativeFunction>() else {
+                    continue;
+                };
+                let declared_in = function
+                    .declared_in
+                    .expect("a function of a static says where it is declared");
+                assert!(
+                    declared.insert((declared_in, function.name.clone())),
+                    "two functions are `{}` of `{declared_in}`",
+                    function.name,
+                );
+            }
+        }
+        assert!(!declared.is_empty());
     }
 }

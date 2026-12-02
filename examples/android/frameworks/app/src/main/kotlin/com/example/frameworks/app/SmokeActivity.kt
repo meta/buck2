@@ -16,6 +16,7 @@ import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.room.Room
 import com.example.frameworks.dagger.DaggerGreeterComponent
+import com.example.frameworks.desugaring.nextDay
 import com.example.frameworks.javaprocessors.DaggerOrigin
 import com.example.frameworks.moshi.Person
 import com.example.frameworks.parcelize.User
@@ -48,6 +49,7 @@ class SmokeActivity : ComponentActivity() {
     log("parcelize", parcel.readParcelable<User>(User::class.java.classLoader))
     parcel.recycle()
     log("viewbinding", inflateProfile(layoutInflater, "Ada", "Engineer").userName.text)
+    log("desugaring", nextDay("2024-02-28"))
   }
 
   private fun log(framework: String, result: Any?) {

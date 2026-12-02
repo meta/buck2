@@ -17,6 +17,9 @@
 [external_cells]
   prelude = bundled
 
+[android]
+  core_library_desugaring = true
+
 [parser]
   target_platform_detector_spec = target:root//...->prelude//platforms:default
 

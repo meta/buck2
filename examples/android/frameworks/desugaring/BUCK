@@ -1,0 +1,10 @@
+oncall("build_infra")
+
+# Calls `java.time`, which needs core library desugaring below API 26: `[android]
+# core_library_desugaring` in `.buckconfig`, as `isCoreLibraryDesugaringEnabled` in Gradle.
+android_library(
+    name = "desugaring",
+    srcs = glob(["src/main/kotlin/**/*.kt"]),
+    language = "KOTLIN",
+    visibility = ["PUBLIC"],
+)

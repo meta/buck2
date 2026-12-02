@@ -15,6 +15,7 @@ toolchains:
 | `serialization`   | kotlinx.serialization                       | Kotlin compiler plugin          |
 | `parcelize`       | Parcelize                                   | Kotlin compiler plugin          |
 | `viewbinding`     | View binding                                | `android_resource` sub-target   |
+| `desugaring`      | `java.time` below API 26                    | Core library desugaring         |
 | `app`             | all of them in one APK, debug and release   | `android_binary`, ProGuard      |
 
 A processor is a `java_annotation_processor`: its `processor_class` names the

@@ -301,31 +301,18 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 .as_ref()
                 .add_to_heap(heap)
                 .as_ref()
-                .parse_test_listing
-                .to_value();
+                .parse_test_listing;
 
             let listing_arg = heap.alloc(listing_content).to_value();
-            let result = eval
-                .eval_function(callback, &[listing_arg], &[])
+            // The result is a `list[dict[str, typing.Any]]`: `invoke` tested it.
+            let result = callback
+                .invoke(&[listing_arg], &[], &mut eval)
                 .map_err(|e| buck2_error!(buck2_error::ErrorTag::Input, "{}", e))?;
+            let list = result.try_get()?;
 
-            let list = StarlarkList::from_value(result).ok_or_else(|| {
-                buck2_error!(
-                    buck2_error::ErrorTag::Input,
-                    "parse_test_listing must return a list, got: `{}`",
-                    result
-                )
-            })?;
-
-            list.values()
+            list.iter()
                 .map(|item| {
-                    let dict = StarlarkDict::from_value(item).ok_or_else(|| {
-                        buck2_error!(
-                            buck2_error::ErrorTag::Input,
-                            "parse_test_listing items must be dicts, got: `{}`",
-                            item
-                        )
-                    })?;
+                    let dict = item?.try_get()?;
 
                     let get_required_str = |key: &str| -> buck2_error::Result<String> {
                         match dict.get_str(key) {
@@ -386,33 +373,20 @@ impl<'v> InternalRunnerTestInfo<'v> {
                 .as_ref()
                 .add_to_heap(heap)
                 .as_ref()
-                .parse_test_result
-                .to_value();
+                .parse_test_result;
 
             let stdout_arg = heap.alloc(stdout).to_value();
             let stderr_arg = heap.alloc(stderr).to_value();
             let exit_code_arg = heap.alloc(exit_code).to_value();
-            let result = eval
-                .eval_function(callback, &[stdout_arg, stderr_arg, exit_code_arg], &[])
+            // The result is a `list[dict[str, typing.Any]]`: `invoke` tested it.
+            let result = callback
+                .invoke(&[stdout_arg, stderr_arg, exit_code_arg], &[], &mut eval)
                 .map_err(|e| buck2_error!(buck2_error::ErrorTag::Input, "{}", e))?;
+            let list = result.try_get()?;
 
-            let list = StarlarkList::from_value(result).ok_or_else(|| {
-                buck2_error!(
-                    buck2_error::ErrorTag::Input,
-                    "parse_test_result must return a list, got: `{}`",
-                    result
-                )
-            })?;
-
-            list.values()
+            list.iter()
                 .map(|item| {
-                    let dict = StarlarkDict::from_value(item).ok_or_else(|| {
-                        buck2_error!(
-                            buck2_error::ErrorTag::Input,
-                            "parse_test_result items must be dicts, got: `{}`",
-                            item
-                        )
-                    })?;
+                    let dict = item?.try_get()?;
 
                     let get_opt_str = |key: &str| -> buck2_error::Result<Option<String>> {
                         match dict.get_str(key) {

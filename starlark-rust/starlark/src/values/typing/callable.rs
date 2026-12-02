@@ -344,9 +344,8 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Freeze<'v>
 #[derive(Allocative)]
 #[allocative(bound = "")]
 pub struct StarlarkCallableChecked<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>(
-    /// A callable, as for [`StarlarkCallable`]: only the conversion below builds one.
-    Value<'v>,
-    PhantomData<AtomicPtr<(P, R)>>,
+    /// The handle the conversion below was given.
+    ValueOf<'v, StarlarkCallable<'v, P, R>>,
 );
 
 impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Clone
@@ -381,9 +380,7 @@ unsafe impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Trac
     for StarlarkCallableChecked<'v, P, R>
 {
     fn trace(&mut self, tracer: &Tracer<'v>) {
-        let StarlarkCallableChecked(value, phantom) = self;
-        value.trace(tracer);
-        phantom.trace(tracer);
+        self.0.trace(tracer);
     }
 }
 
@@ -393,7 +390,7 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> AllocValue<
     type Type = StarlarkCallable<'v, P, R>;
 
     fn alloc_value(self, _heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
-        ValueOf::new_unchecked(self.0)
+        self.0
     }
 }
 
@@ -402,12 +399,12 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
 {
     /// The value.
     pub fn to_value(self) -> Value<'v> {
-        self.0
+        self.0.to_value()
     }
 
     /// Convert to [`StarlarkCallable`].
     pub fn to_unchecked(self) -> StarlarkCallable<'v, P, R> {
-        StarlarkCallable::unchecked_new(self.0)
+        self.0.get()
     }
 }
 
@@ -430,13 +427,12 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> UnpackValue
         value: ValueOf<'v, Self::Type>,
         _get: StarlarkCallable<'v, P, R>,
     ) -> crate::Result<Self> {
-        let value = value.to_value();
         // We need generic statics to cache this.
         let ty = Ty::callable(P::params(), R::starlark_type_repr());
 
-        let actual = Ty::of_value(value);
+        let actual = Ty::of_value(value.to_value());
         match actual.check_intersects(&ty)? {
-            true => Ok(StarlarkCallableChecked(value, PhantomData)),
+            true => Ok(StarlarkCallableChecked(value)),
             false => Err(crate::Error::new_value(CallableSignatureMismatch {
                 expected: ty,
                 actual,

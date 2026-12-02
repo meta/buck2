@@ -108,6 +108,62 @@ mod tests {
         assert::is_true("bool(str)");
     }
 
+    /// A function is not a type anywhere a type is written.
+    #[test]
+    fn test_function_is_not_a_type() {
+        assert::is_true("isinstance(len, type)");
+        assert::is_false("hasattr(len, 'type')");
+        assert::eq("[]", "dir(len)");
+        assert::fail(
+            "len.type",
+            "Object of type `function` has no attribute `type`",
+        );
+        assert::fail(
+            "eval_type(len)",
+            "Type `len` is not a valid type annotation",
+        );
+        assert::fail("len | int", "LHS is not a type");
+        assert::fail(
+            "len[int]",
+            "Operation `[]` not supported on type `function`",
+        );
+        assert::fail(
+            "def f(x: len): pass",
+            "Type `len` is not a valid type annotation",
+        );
+        assert::fail(
+            "isinstance(1, len)",
+            "Type `len` is not a valid type annotation",
+        );
+    }
+
+    /// What a type object answers to `[]`.
+    #[test]
+    fn test_type_parameters() {
+        assert::eq("'list[int]'", "repr(list[int])");
+        assert::eq("'set[int]'", "repr(set[int])");
+        assert::eq("'(int,)'", "repr(tuple[int])");
+        assert::eq("'(int, str)'", "repr(tuple[int, str])");
+        assert::eq("'tuple[int, ...]'", "repr(tuple[int, ...])");
+        assert::eq("'dict[str, int]'", "repr(dict[str, int])");
+        assert::fail(
+            "str[int]",
+            "Operation `[]` not supported on type `function`",
+        );
+        assert::fail(
+            "dict[int]",
+            "Operation `[]` not supported on type `function`",
+        );
+        assert::fail(
+            "list[int, str]",
+            "Operation `[,]` not supported on type `function`",
+        );
+        assert::fail(
+            "str[int, str]",
+            "Operation `[,]` not supported on type `function`",
+        );
+    }
+
     #[test]
     fn test_pass() {
         assert::pass(

@@ -44,7 +44,6 @@ use starlark::eval::Evaluator;
 use starlark::starlark_methods;
 use starlark::values::AllocValue;
 use starlark::values::TypeOf;
-use starlark::values::UnpackValue;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
@@ -77,12 +76,6 @@ enum WriteActionError {
         "`with_inputs = True` cannot be combined with `dep_files_fingerprint_using_canonical_paths = True`: the fingerprint already forwards inputs with their original tags. Omit `with_inputs` and pass the fingerprint to `run(dep_file_fingerprints = [...])`."
     )]
     DepFileFingerprintWithInputs,
-}
-
-#[derive(UnpackValue)]
-enum WriteContentArg<'v> {
-    CommandLineArg(CommandLineArg<'v>),
-    StarlarkCommandLineValueUnpack(StarlarkCommandLineValueUnpack<'v>),
 }
 
 type WriteOutput<'v> = Either<
@@ -338,7 +331,7 @@ pub(crate) static WRITE_METHODS: MemberTable<AnalysisActions> = {
     fn write<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
-        #[starlark(require = pos)] content: WriteContentArg<'v>,
+        #[starlark(require = pos)] content: StarlarkCommandLineValueUnpack<'v>,
         #[starlark(require = named, default = false)] is_executable: bool,
         #[starlark(require = named, default = false)] allow_args: bool,
         // If set, add artifacts in content as associated artifacts of the output. This will only work for bound artifacts.
@@ -422,13 +415,13 @@ pub(crate) static WRITE_METHODS: MemberTable<AnalysisActions> = {
         )?;
 
         let (content_cli, written_macro_count, mut associated_artifacts) = match content {
-            WriteContentArg::CommandLineArg(content) => {
+            StarlarkCommandLineValueUnpack::CommandLineArg(content) => {
                 let content_arg = content.get();
                 let count = count_write_to_file_macros(allow_args, content_arg)?;
                 let associated_artifacts = get_cli_inputs(with_inputs, content_arg)?;
                 (content, count, associated_artifacts)
             }
-            WriteContentArg::StarlarkCommandLineValueUnpack(content) => {
+            content @ StarlarkCommandLineValueUnpack::List(_) => {
                 let cli = StarlarkCmdArgs::try_from_value_typed(content)?;
                 let count = count_write_to_file_macros(allow_args, &cli)?;
                 let associated_artifacts = get_cli_inputs(with_inputs, &cli)?;

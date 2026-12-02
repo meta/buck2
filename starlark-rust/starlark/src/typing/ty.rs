@@ -427,12 +427,10 @@ impl Ty {
         Ty::custom(TyCustomFunction(f))
     }
 
-    /// Typechecker type of value.
+    /// The type of `value`: the type of every value of its Rust type, or what the value says
+    /// that is finer than that, such as the signature of a function.
     pub fn of_value(value: Value) -> Ty {
-        match value.get_ref().typechecker_ty() {
-            Some(t) => t,
-            _ => value.get_type_starlark_repr(),
-        }
+        value.get_ref().typechecker_ty()
     }
 
     /// Check if the value of this type can be called with given arguments and expected return type.

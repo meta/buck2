@@ -361,10 +361,6 @@ impl AValueVTable {
         (self.starlark_value.ty.get_type_value_static)()
     }
 
-    pub(crate) fn type_starlark_repr(&'static self) -> Ty {
-        (self.starlark_value.ty.get_type_starlark_repr)()
-    }
-
     /// The type's table of members, for a type that has methods or attributes.
     #[inline(always)]
     pub(crate) fn members(&'static self) -> Option<&'static Members> {
@@ -522,7 +518,7 @@ impl<'v> AValueDynFull<'v> {
         (self.avalue.vtable.starlark_value.documentation)(self.value)
     }
 
-    pub(crate) fn typechecker_ty(self) -> Option<Ty> {
+    pub(crate) fn typechecker_ty(self) -> Ty {
         (self.avalue.vtable.starlark_value.typechecker_ty)(self.value)
     }
 

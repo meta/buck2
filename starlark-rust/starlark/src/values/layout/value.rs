@@ -800,11 +800,6 @@ impl<'v> Value<'v> {
         self.vtable().starlark_type_id
     }
 
-    /// The literal string that a user would need to use this in type annotations.
-    pub(crate) fn get_type_starlark_repr(self) -> Ty {
-        self.vtable().type_starlark_repr()
-    }
-
     /// Add two [`Value`]s together. Will first try using [`add`](crate::values::StarlarkType::add),
     /// before falling back to [`radd`](crate::values::StarlarkType::radd).
     pub fn add(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {

@@ -924,10 +924,10 @@ impl<'v> StarlarkType<'v> for StarlarkRuleCallableView<'v> {
         }
     }
 
-    fn typechecker_ty(this: Self) -> Option<Ty> {
+    fn typechecker_ty(this: Self) -> Ty {
         match this {
-            StarlarkRuleCallableView::Unfrozen(this) => Some(this.ty.clone()),
-            StarlarkRuleCallableView::Frozen(this) => Some(this.ty.clone()),
+            StarlarkRuleCallableView::Unfrozen(this) => this.ty.clone(),
+            StarlarkRuleCallableView::Frozen(this) => this.ty.clone(),
         }
     }
 

@@ -472,8 +472,11 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
         this.as_dyn().ty_enum_data().map(|t| t.ty_enum_value.dupe())
     }
 
-    fn typechecker_ty(this: Self) -> Option<Ty> {
-        this.as_dyn().ty_enum_data().map(|t| t.ty_enum_type.dupe())
+    fn typechecker_ty(this: Self) -> Ty {
+        match this.as_dyn().ty_enum_data() {
+            Some(t) => t.ty_enum_type.dupe(),
+            None => Self::get_type_starlark_repr(),
+        }
     }
 
     fn export_as(

@@ -155,15 +155,15 @@ impl<'v> StarlarkValue<'v> for Namespace<'v> {
         })
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(Ty::custom(TyNamespace {
+    fn typechecker_ty(this: &Self) -> Ty {
+        Ty::custom(TyNamespace {
             fields: this
                 .fields
                 .iter()
                 .map(|(name, value)| (ArcStr::from(name.as_str()), Ty::of_value(value.value)))
                 .collect(),
             extra: false,
-        }))
+        })
     }
 }
 

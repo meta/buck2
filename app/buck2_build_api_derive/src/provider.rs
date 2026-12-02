@@ -305,8 +305,8 @@ impl ProviderCodegen {
         let creator_func = &self.args.creator_func;
         Ok(syn::parse_quote_spanned! {
             self.span=>
-            fn typechecker_ty(_this: &Self) -> Option<starlark::typing::Ty> {
-                Some(BUILTIN_PROVIDER_TY.callable(#creator_func))
+            fn typechecker_ty(_this: &Self) -> starlark::typing::Ty {
+                BUILTIN_PROVIDER_TY.callable(#creator_func)
             }
         })
     }

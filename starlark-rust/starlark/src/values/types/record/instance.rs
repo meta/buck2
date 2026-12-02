@@ -231,8 +231,8 @@ impl<'v> StarlarkValue<'v> for Record<'v> {
         this.get_record_fields().keys().cloned().collect()
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.get_record_type().instance_ty())
+    fn typechecker_ty(this: &Self) -> Ty {
+        this.get_record_type().instance_ty()
     }
 }
 

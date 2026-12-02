@@ -166,8 +166,8 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
         this.docs.clone()
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.ty.dupe())
+    fn typechecker_ty(this: &Self) -> Ty {
+        this.ty.dupe()
     }
 
     fn at(this: &Self, index: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {

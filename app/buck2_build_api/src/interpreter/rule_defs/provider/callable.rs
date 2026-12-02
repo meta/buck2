@@ -528,8 +528,11 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
         )
     }
 
-    fn typechecker_ty(this: Self) -> Option<Ty> {
-        this.callable().map(|named| named.ty_callable.dupe())
+    fn typechecker_ty(this: Self) -> Ty {
+        match this.callable() {
+            Some(named) => named.ty_callable.dupe(),
+            None => Self::get_type_starlark_repr(),
+        }
     }
 
     #[starlark(implements = StarlarkProviderCallable)]

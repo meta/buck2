@@ -31,6 +31,7 @@ use crate::any::ProvidesStaticType;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
 use crate::values::StarlarkPagable;
+use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
@@ -102,8 +103,11 @@ impl<'v> StarlarkValue<'v> for EnumValue<'v> {
         this.value.write_hash(hasher)
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.get_enum_type().ty_enum_data()?.ty_enum_value.dupe())
+    fn typechecker_ty(this: &Self) -> Ty {
+        match this.get_enum_type().ty_enum_data() {
+            Some(t) => t.ty_enum_value.dupe(),
+            None => <Self as StarlarkType>::get_type_starlark_repr(),
+        }
     }
 
     #[starlark(attribute)]

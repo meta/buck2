@@ -366,19 +366,20 @@ pub trait StarlarkType<'v>:
     where
         Self: Sized,
     {
-        let ty = Self::typechecker_ty(this).unwrap_or_else(|| Self::get_type_starlark_repr());
         DocItem::Member(DocMember::Property(DocProperty {
             docs: None,
-            typ: ty,
+            typ: Self::typechecker_ty(this),
         }))
     }
 
-    /// Type of this instance for typechecker.
-    /// Note this can be more precise than generic type.
-    fn typechecker_ty(_this: Self::Get) -> Option<Ty> {
-        // TODO(nga): replace with `Self::get_type_starlark_repr()`
-        //   when it gets implemented properly.
-        None
+    /// The type of this value: what [`Ty::of_value`] says of it.
+    ///
+    /// By default it is the type of every value of this Rust type,
+    /// [`get_type_starlark_repr`](Self::get_type_starlark_repr). A type overrides this where a
+    /// value's type says more than that: a function has its signature, a record is of its
+    /// record type, a struct has its fields.
+    fn typechecker_ty(_this: Self::Get) -> Ty {
+        Self::get_type_starlark_repr()
     }
 
     /// Evaluate this value as a type expression. Basically, `eval_type(this)`.

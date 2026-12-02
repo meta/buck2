@@ -767,8 +767,8 @@ impl<'v> StarlarkValue<'v> for Def<'v> {
         DocItem::Member(DocMember::Function(function_docs))
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.def_info.value.ty.clone())
+    fn typechecker_ty(this: &Self) -> Ty {
+        this.def_info.value.ty.clone()
     }
 
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {

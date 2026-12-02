@@ -54,10 +54,8 @@
 //!
 //! In rust, a StarlarkValue can be converted to the provider like normal with `MyProvider::from_value()`.
 //! Often internally we'd have the analysis result (`ProviderCollection`) and want to get the
-//! provider out of their so there's a convenience function for that: `MyProvider::from_providers(collect)`.
+//! provider out of it: `collection.builtin_provider::<MyProvider>()`.
 
-// TODO(cjhopman): That last one would be more discoverable if we moved it onto the
-// `FrozenProviderCollectionValue` itself so you could do `collection.get::<MyProvider>()`.
 use std::fmt::Debug;
 use std::sync::Arc;
 

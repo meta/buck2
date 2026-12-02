@@ -13,7 +13,6 @@ use convert_case::Casing;
 use quote::ToTokens;
 use quote::format_ident;
 use quote::quote;
-use syn::Fields;
 use syn::ext::IdentExt;
 
 pub(crate) struct InternalProviderArgs {
@@ -155,21 +154,12 @@ struct ProviderCodegen {
 }
 
 impl ProviderCodegen {
-    /// Create an instance from an input and args.
-    ///
-    /// This modifies the original input and removes any instances of `#[provider()]` macros
-    /// on fields of the provided structs, and saves them into `field_attr_providers`.
-    fn new(mut input: syn::ItemStruct, args: InternalProviderArgs) -> syn::Result<Self> {
-        if let Fields::Named(fields_named) = &mut input.fields {
-            for field in fields_named.named.iter_mut() {
-                field.attrs = field.attrs.clone();
-            }
-        };
-        Ok(Self {
+    fn new(input: syn::ItemStruct, args: InternalProviderArgs) -> Self {
+        Self {
             span: input.ident.span(),
             input,
             args,
-        })
+        }
     }
 
     fn name(&self) -> syn::Result<syn::Ident> {
@@ -748,7 +738,7 @@ pub(crate) fn define_provider(
     args: InternalProviderArgs,
     input: syn::ItemStruct,
 ) -> syn::Result<proc_macro::TokenStream> {
-    let codegen = ProviderCodegen::new(input, args)?;
+    let codegen = ProviderCodegen::new(input, args);
 
     if let Some(where_clause) = codegen.input.generics.where_clause {
         return Err(syn::Error::new_spanned(

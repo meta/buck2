@@ -31,20 +31,14 @@ mod provider;
 ///   a member of, whose handle is a trait object of a trait the provider implements. Every
 ///   provider is a member of `Provider` without saying so.
 ///
-/// # Field Types
-///
-/// Return types can be specified directly by adding `#[provider(field_type=SomeIdentifier)]`
-/// to a field. The type `SomeIdentifier` must be a parameter binding (`UnpackValue`), whose
-/// `Type` is documented.
-///
 /// # Behavior
 ///
 /// In starlark, a provider instance will have starlark-accessible attributes for
 /// each of its fields by default. Field attribute accessors are auto-generated unless
 /// you provide a `methods` table (see Arguments section).
 ///
-/// In rust, a utility is added for getting the provider from a provider collection like
-/// Foo::from_providers(collection).
+/// In Rust, the provider is read from a provider collection with
+/// `collection.builtin_provider::<Foo>()`.
 ///
 /// To run validation at freeze time, put `#[freeze(validator = my_validate)]`
 /// on the struct; that is an option of the `Freeze` derive, not of this

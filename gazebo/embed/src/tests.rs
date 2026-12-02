@@ -694,6 +694,31 @@ fn builder_parameters_stay_clear_of_other_names() {
     assert_eq!(n.xs(), &[5]);
 }
 
+/// A builder allocates the value it builds behind each handle; a generic struct's parameters
+/// come from the fields' builders.
+#[test]
+fn builder_into_handles() {
+    #[embed]
+    struct Gen<T> {
+        head: T,
+        rest: [T],
+    }
+
+    assert_eq!(BarBuilder { x: 1, name: "box" }.into_box().name(), "box");
+    assert_eq!(BarBuilder { x: 2, name: "arc" }.into_arc().name(), "arc");
+    let thin_arc: ThinArc<Bar> = BarBuilder { x: 3, name: "thin" }.into_thin_arc();
+    assert_eq!(thin_arc.name(), "thin");
+    let thin_box: ThinBox<Bar> = BarBuilder { x: 4, name: "thin" }.into_thin_box();
+    assert_eq!(thin_box.x, 4);
+
+    let g = GenBuilder {
+        head: 1u16,
+        rest: vec![2u16, 3],
+    }
+    .into_box();
+    assert_eq!((g.head, g.rest()), (1, &[2u16, 3][..]));
+}
+
 #[test]
 fn generic_over_unsized() {
     // `T` and `Tag` appear only in dynamic fields, so the builder has nothing of them.

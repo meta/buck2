@@ -298,6 +298,7 @@ impl Model {
         out.extend(self.gen_drop());
         out.extend(self.gen_emplace());
         out.extend(self.gen_from());
+        out.extend(self.gen_into());
         out.extend(self.gen_derives());
         out
     }
@@ -366,8 +367,9 @@ impl Model {
         let doc = format!(
             "Builder for [`{ident}`]: the same fields, each holding anything that can be emplaced \
              as it: a sized field's value, and for a dynamic field any `embed::Emplace` builder \
-             for its type (`Vec<T>` for a `[T]`, say). Convert with `Box::from`, `Arc::from` or \
-             `ThinArc::from`, or pass to any `embed` allocation function."
+             for its type (`Vec<T>` for a `[T]`, say). Allocate the value with `into_box`, \
+             `into_arc`, `into_thin_arc` or `into_thin_box`, or pass the builder to any `embed` \
+             allocation function."
         );
         quote! {
             #[doc = #doc]
@@ -648,6 +650,62 @@ impl Model {
                 fn from(builder: #builder #builder_ty_generics) -> Self {
                     ::embed::alloc_thin_box(builder)
                 }
+            }
+        }
+    }
+
+    /// `builder.into_box()` and its siblings: the value, allocated behind each handle.
+    fn gen_into(&self) -> TokenStream {
+        let ident = &self.ident;
+        let (struct_generics, ty_generics, where_clause) = self.generics.split_for_impl();
+        let builder = self.builder_ident();
+        let def_gen = self.builder_def_generics();
+        let (builder_generics, builder_ty_generics, _) = def_gen.split_for_impl();
+        let mut where_clause = where_clause.cloned().unwrap_or_else(|| parse_quote!(where));
+        where_clause
+            .predicates
+            .push(parse_quote!(Self: ::embed::Emplace<#ident #ty_generics>));
+        let methods = [
+            (
+                "into_box",
+                "a `Box`",
+                quote!(::std::boxed::Box),
+                quote!(alloc_box),
+            ),
+            (
+                "into_arc",
+                "an `Arc`",
+                quote!(::std::sync::Arc),
+                quote!(alloc_arc),
+            ),
+            (
+                "into_thin_arc",
+                "a `ThinArc`",
+                quote!(::embed::ThinArc),
+                quote!(alloc_thin_arc),
+            ),
+            (
+                "into_thin_box",
+                "a `ThinBox`",
+                quote!(::embed::ThinBox),
+                quote!(alloc_thin_box),
+            ),
+        ]
+        .map(|(name, handle_doc, handle, alloc)| {
+            let name = format_ident!("{}", name);
+            let doc = format!("Allocates the [`{ident}`] this builds, behind {handle_doc}.");
+            // The struct's own generics are the method's: the builder's type does not name them.
+            quote! {
+                #[doc = #doc]
+                pub fn #name #struct_generics (self) -> #handle<#ident #ty_generics> #where_clause {
+                    ::embed::#alloc(self)
+                }
+            }
+        });
+        quote! {
+            #[automatically_derived]
+            impl #builder_generics #builder #builder_ty_generics {
+                #(#methods)*
             }
         }
     }

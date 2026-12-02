@@ -549,6 +549,33 @@ add3(8)"#,
     );
 }
 
+/// The call stack of an error that a native method raises ends in the frame of the method,
+/// under the method's name, whichever way the method was called.
+#[test]
+fn test_error_in_native_method_names_its_frame() {
+    let mut a = Assert::new();
+    a.module("imported", "xs = []\nd = {}");
+
+    let frames = |call: &str| -> Vec<String> {
+        let err = a.fail(
+            &format!("load('imported', 'xs', 'd')\ndef f():\n    {call}\nf()"),
+            "Immutable",
+        );
+        err.call_stack()
+            .frames
+            .iter()
+            .map(|frame| frame.name.clone())
+            .collect()
+    };
+
+    // Called by the instruction for a method that is likely one of the standard library's.
+    assert_eq!(frames("xs.append(1)"), ["f", "append"]);
+    // That instruction knows `clear` as the list's, so the dict's is looked up.
+    assert_eq!(frames("d.clear()"), ["f", "clear"]);
+    // Called as a bound method.
+    assert_eq!(frames("g = xs.append\n    g(1)"), ["f", "append"]);
+}
+
 #[test]
 fn test_load_reexport() {
     let mut a = Assert::new();

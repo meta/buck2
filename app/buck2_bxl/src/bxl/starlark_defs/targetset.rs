@@ -37,19 +37,14 @@ use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
 use starlark::typing::TyUserIndex;
 use starlark::typing::TyUserParams;
-use starlark::values::AllocFrozenRepresentation;
-use starlark::values::AllocRepresentation;
-use starlark::values::Allocator;
 use starlark::values::Freeze;
 use starlark::values::FreezeResult;
-use starlark::values::FrozenAllocator;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueError;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
 use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
@@ -148,23 +143,6 @@ impl<'v, Node: QueryTarget> Freeze<'v> for StarlarkTargetSet<Node> {
     }
 }
 
-// A type with type parameters gets no allocation impls from `#[starlark_value]`.
-impl<'v, Node: NodeLike> AllocRepresentation<'v> for StarlarkTargetSet<Node> {
-    type Repr = Self;
-
-    fn alloc(self, allocator: Allocator<'v>) -> ValueTyped<'v, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
-impl<'fv, Node: NodeLike> AllocFrozenRepresentation<'fv> for StarlarkTargetSet<Node> {
-    type Repr = Self;
-
-    fn alloc_frozen(self, allocator: FrozenAllocator<'fv>) -> ValueTyped<'fv, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
 /// A set-like object for managing buck2 target nodes.
 ///
 /// It can be obtained from several functions in [`bxl.Context`](../Context) and
@@ -216,7 +194,7 @@ impl<'fv, Node: NodeLike> AllocFrozenRepresentation<'fv> for StarlarkTargetSet<N
 /// # Intersection of sets
 /// common = targets1 & targets2
 /// ```
-#[starlark_value(type = "target_set")]
+#[starlark_value(type = "target_set", alloc = simple)]
 impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node> {
     fn get_type_starlark_repr() -> Ty {
         Node::target_set_ty()

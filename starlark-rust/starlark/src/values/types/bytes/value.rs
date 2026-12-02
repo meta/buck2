@@ -23,8 +23,10 @@ use std::fmt::Write;
 use std::hash::Hash;
 
 use allocative::Allocative;
+use derive_more::Display;
 use serde::Serialize;
 use serde::Serializer;
+use starlark_derive::NoSerialize;
 use starlark_derive::ProvidesStaticType;
 use starlark_derive::starlark_value;
 use starlark_map::StarlarkHasher;
@@ -34,9 +36,12 @@ use crate::starlark_simple_value;
 use crate::values::Heap;
 use crate::values::StarlarkValue;
 use crate::values::Value;
+use crate::values::ValueOf;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
 use crate::values::none::NoneOr;
+use crate::values::types::int::view::IntView;
+use crate::values::typing::StarlarkIter;
 
 /// The result of calling `type()` on bytes.
 pub const BYTES_TYPE: &str = "bytes";
@@ -167,7 +172,55 @@ impl Serialize for StarlarkBytes {
     }
 }
 
-#[starlark_value(type = BYTES_TYPE, methods = crate::values::types::bytes::methods::bytes_methods)]
+#[derive(
+    Clone,
+    Debug,
+    Display,
+    NoSerialize,
+    ProvidesStaticType,
+    Allocative,
+    pagable::Pagable,
+    crate::StarlarkPagableViaPagable
+)]
+#[display("{bytes}.elems()")]
+struct BytesElems {
+    bytes: StarlarkBytes,
+}
+
+starlark_simple_value!(BytesElems);
+
+#[starlark_value(type = "bytes.elems")]
+impl<'v> StarlarkValue<'v> for BytesElems {
+    unsafe fn iterate(this: &Self, heap: Heap<'v>) -> crate::Result<Value<'v>> {
+        Ok(heap
+            .alloc_tuple_iter(
+                this.bytes
+                    .as_bytes()
+                    .iter()
+                    .map(|&b| heap.alloc(i32::from(b))),
+            )
+            .to_value())
+    }
+}
+
+/// An immutable sequence of bytes.
+///
+/// Bytes values are created with `b"..."` literals or the `bytes()` constructor.
+/// They support indexing (`b[i]` returns an `int` in 0–255), slicing
+/// (`b[i:j]` returns a `bytes`), membership (`x in b`), concatenation (`+`),
+/// repetition (`*`), and `len()`.
+///
+/// ```
+/// # starlark::assert::all_true(r#"
+/// len(b"abc") == 3
+/// b"abc"[0] == 97
+/// b"abc"[1:] == b"bc"
+/// 97 in b"abc"
+/// b"ab" + b"cd" == b"abcd"
+/// b"ab" * 2 == b"abab"
+/// # "#);
+/// ```
+#[starlark_value(type = BYTES_TYPE)]
 impl<'v> StarlarkValue<'v> for StarlarkBytes {
     /// [bytes](
     /// https://github.com/bazelbuild/starlark/blob/master/spec.md#bytes
@@ -316,5 +369,28 @@ impl<'v> StarlarkValue<'v> for StarlarkBytes {
 
     fn rmul(this: &Self, times: i32) -> StarlarkBytes {
         this.repeated(times)
+    }
+
+    /// [bytes.elems](
+    /// https://github.com/bazelbuild/starlark/blob/master/spec.md#bytes·elems
+    /// ): returns an opaque iterable of integer byte values.
+    ///
+    /// ```
+    /// # starlark::assert::all_true(r#"
+    /// list(b"abc".elems()) == [97, 98, 99]
+    /// # "#);
+    /// ```
+    #[starlark(method)]
+    fn elems(
+        this: &'v StarlarkBytes,
+        heap: Heap<'v>,
+    ) -> anyhow::Result<ValueOf<'v, StarlarkIter<IntView<'v>>>> {
+        Ok(ValueOf::new(
+            heap.alloc(BytesElems {
+                bytes: this.clone(),
+            })
+            .to_value(),
+        )
+        .expect("a `BytesElems` iterates"))
     }
 }

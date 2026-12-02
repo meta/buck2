@@ -67,7 +67,7 @@ GroupAttrs = record(
     # from the build graph.
     discard_group = field(bool, False),
     # Adds additional linker flags used to link the link group shared object.
-    linker_flags = field(list[typing.Any], []),
+    linker_flags = field(list[CmdArgsLike], []),
     # Passes a linker script to the link group shared library's link command.
     linker_script = field(Artifact | None, None),
     # Passes a version script to the link group shared library's link command.
@@ -79,10 +79,10 @@ GroupAttrs = record(
     version_script = field(Artifact | None, None),
     # Adds additional linker flags to apply to dependents that link against the
     # link group's shared object.
-    exported_linker_flags = field(list[typing.Any], []),
+    exported_linker_flags = field(list[CmdArgsLike], []),
     # Controls link execution location: "any" (default), "full_hybrid", "local",
     # "local_only", or "remote".
-    link_execution_preference = field(str | None | typing.Any, None),
+    link_execution_preference = field(str | Artifact | None, None),
     # Wraps the link group shared library with `--no-as-needed/--as-needed`,
     # used for link groups that are required at runtime but not statically referenced.
     # Only applicable to gnu.

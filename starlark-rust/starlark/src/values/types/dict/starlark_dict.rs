@@ -636,8 +636,8 @@ mod tests {
             reading
                 .untyped()
                 .insert(
-                    ValueOf::new_unchecked(heap.alloc(1i32).to_value()),
-                    ValueOf::new_unchecked(dict),
+                    ValueOf::from(heap.alloc(1i32).to_value()),
+                    ValueOf::from(dict),
                 )
                 .unwrap();
             assert!(reading.iter().last().unwrap().is_err());

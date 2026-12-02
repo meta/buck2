@@ -459,7 +459,7 @@ mod tests {
             // An item that is no longer a `T` is an error where it is read.
             reading
                 .untyped()
-                .insert(ValueOf::new_unchecked(heap.alloc("s").to_value()))
+                .insert(ValueOf::from(heap.alloc("s").to_value()))
                 .unwrap();
             assert!(reading.iter().last().unwrap().is_err());
             assert!(reading.remove(one.to_value()).unwrap());

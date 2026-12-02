@@ -36,6 +36,31 @@ pub(crate) fn render(x: StarModule) -> syn::Result<TokenStream> {
     render_impl(x)
 }
 
+/// The module as a plain function that declares its functions to a `NativeConstructorSink`,
+/// with no static behind it: what `#[starlark(constructor)]` of a `#[starlark_value]` block
+/// becomes.
+pub(crate) fn render_constructor(x: StarModule) -> syn::Result<TokenStream> {
+    let StarModule {
+        mut input,
+        docstring: _,
+        stmts,
+        generics,
+    } = x;
+    let stmts: Vec<_> = stmts
+        .into_iter()
+        .map(|s| render_stmt(s, &generics))
+        .collect::<syn::Result<_>>()?;
+    input.sig.inputs = syn::parse_quote! {
+        globals_builder: &mut starlark::__derive_refs::NativeConstructorSink
+    };
+    input.block = syn::parse_quote! {
+        {
+            #( #stmts; )*
+        }
+    };
+    Ok(quote! { #input })
+}
+
 fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
     let StarModule {
         mut input,

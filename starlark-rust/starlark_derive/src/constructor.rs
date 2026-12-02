@@ -163,12 +163,12 @@ pub(crate) fn name_self(
     out
 }
 
-/// The module of globals that holds the constructor `f` of the type `self_ty`, and the name of
-/// the function that declares it. `static_ty` is the type at `'static`.
-pub(crate) fn constructor_module(
+/// The function that declares the constructor `f` of the type `self_ty` to a
+/// `NativeConstructorSink`, and its name. It is what the type's `CONSTRUCTOR` holds: the
+/// constructor as plain data, with no value and no static behind it.
+pub(crate) fn constructor_function(
     f: &syn::ImplItemFn,
     self_ty: &syn::Type,
-    static_ty: &syn::Type,
     lt: &syn::Lifetime,
 ) -> syn::Result<(TokenStream, syn::Ident)> {
     let syn::Type::Path(path) = self_ty else {
@@ -197,21 +197,19 @@ pub(crate) fn constructor_module(
     let where_clause = &generics.where_clause;
     let function = name_self(
         quote! {
-            #[starlark(as_type = #static_ty)]
             #( #attrs )*
             fn #name #generics (#inputs) #output #where_clause #block
         },
         self_ty,
         lt,
     );
-    Ok((
-        quote! {
-            #[allow(non_snake_case)]
-            #[starlark::starlark_module]
-            fn #module(globals: &mut starlark::environment::GlobalsBuilder) {
-                #function
-            }
-        },
-        module,
-    ))
+    let declared: syn::ItemFn = syn::parse2(quote! {
+        #[allow(non_snake_case)]
+        fn #module(globals: &mut starlark::environment::GlobalsBuilder) {
+            #function
+        }
+    })?;
+    let declared =
+        crate::module::render::render_constructor(crate::module::parse::parse(declared)?)?;
+    Ok((declared, module))
 }

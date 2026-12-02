@@ -22,7 +22,7 @@ use quote::quote;
 use quote::quote_spanned;
 use syn::spanned::Spanned;
 
-use crate::constructor::constructor_module;
+use crate::constructor::constructor_function;
 use crate::constructor::take_constructor;
 use crate::members::is_declared_in_block;
 use crate::members::members_table;
@@ -502,7 +502,7 @@ impl ImplStarlarkValue {
     fn type_symbol(
         &self,
         constructor: Option<&syn::ImplItemFn>,
-    ) -> syn::Result<proc_macro2::TokenStream> {
+    ) -> syn::Result<(proc_macro2::TokenStream, Option<syn::ImplItem>)> {
         if self.generics_shape() == GenericsShape::Other {
             if let Some(constructor) = constructor {
                 return Err(syn::Error::new_spanned(
@@ -510,7 +510,7 @@ impl ImplStarlarkValue {
                     "a block that is generic over a type cannot have a constructor",
                 ));
             }
-            return Ok(proc_macro2::TokenStream::new());
+            return Ok((proc_macro2::TokenStream::new(), None));
         }
         let lt = &self.lifetime_param;
         let ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
@@ -523,25 +523,46 @@ impl ImplStarlarkValue {
             }
         });
         let Some(constructor) = constructor else {
-            return Ok(quote! {
-                #names_itself
+            return Ok((
+                quote! {
+                    #names_itself
 
-                starlark::type_symbol!(#ty);
-            });
+                    starlark::type_symbol!(#ty);
+                },
+                None,
+            ));
         };
-        let (module, module_name) = constructor_module(constructor, &self.input.self_ty, &ty, lt)?;
+        let (function, function_name) = constructor_function(constructor, &self.input.self_ty, lt)?;
+        let statics_name =
+            quote::format_ident!("{}_STATICS", function_name.to_string().to_uppercase());
         let name = constructor.sig.ident.to_string();
         let name = name.strip_prefix("r#").unwrap_or(&name);
-        Ok(quote! {
+        let constructor_const = syn::parse_quote! {
+            const CONSTRUCTOR: std::option::Option<starlark::__derive_refs::NativeConstructor> =
+                std::option::Option::Some(starlark::__derive_refs::NativeConstructor::new(
+                    #function_name,
+                ));
+        };
+        let symbol = quote! {
             #names_itself
 
-            #module
+            #function
+
+            // The one function value that every `Globals` shares, made from the type's
+            // `CONSTRUCTOR`.
+            starlark::globals_static!(
+                #statics_name = starlark::__derive_refs::set_constructor::<#ty>
+            );
 
             impl starlark::environment::HasTypeSymbol for #ty {
                 const TYPE_SYMBOL: starlark::environment::TypeSymbol =
-                    starlark::environment::TypeSymbol::constructor(#name, #module_name);
+                    starlark::environment::TypeSymbol::constructor(
+                        #name,
+                        |globals| #statics_name.populate(globals),
+                    );
             }
-        })
+        };
+        Ok((symbol, Some(constructor_const)))
     }
 
     fn get_type_value_static(&self) -> syn::Result<syn::ImplItem> {
@@ -958,7 +979,7 @@ impl ImplStarlarkValue {
             items.into_iter().partition(is_type_expr_item);
         let type_expr_impl = self.type_expr_impl(type_expr_items)?;
         let constructor = take_constructor(&mut items)?;
-        let symbol = self.type_symbol(constructor.as_ref())?;
+        let (symbol, constructor_const) = self.type_symbol(constructor.as_ref())?;
         let members = take_members(&mut items);
         let memberships = take_memberships(&mut items)?;
         let (own_table, own) = if members.is_empty() {
@@ -1031,6 +1052,7 @@ impl ImplStarlarkValue {
             [self.const_type()?, self.get_type_value_static()?]
                 .into_iter()
                 .chain(self.const_docs()?)
+                .chain(constructor_const)
                 .chain(members_const)
                 .chain(self.attr_ty()?)
                 .chain(self.bit_or()?)

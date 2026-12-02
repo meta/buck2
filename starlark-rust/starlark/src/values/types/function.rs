@@ -28,8 +28,10 @@ use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
+use crate::__derive_refs::components::NativeCallableComponents;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
+use crate::docs::DocType;
 use crate::environment::NativeMethod;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -100,6 +102,72 @@ impl<'v> NativeFunc<'v> {
         args: &Arguments<'v, '_>,
     ) -> crate::Result<Value<'v>> {
         (self.0)(eval, &self.1, args)
+    }
+}
+
+/// The constructor of a type as plain data: what `#[starlark(constructor)]` in a
+/// [`#[starlark_value]`](crate::values::starlark_value) block makes, and what the type's
+/// [`CONSTRUCTOR`](crate::values::StarlarkType::CONSTRUCTOR) holds.
+///
+/// It is a function that says the constructor's name, signature, types and body. Nothing is
+/// allocated for it and no static stands behind it; whatever is called as the constructor is
+/// made from it, in the heap that needs it.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeConstructor(fn(&mut NativeConstructorSink));
+
+impl NativeConstructor {
+    pub const fn new(declare: fn(&mut NativeConstructorSink)) -> NativeConstructor {
+        NativeConstructor(declare)
+    }
+
+    /// What the constructor is made of.
+    pub(crate) fn parts(self) -> NativeConstructorParts {
+        let mut sink = NativeConstructorSink(None);
+        (self.0)(&mut sink);
+        sink.0.expect("a constructor declares its function")
+    }
+}
+
+/// What a [`NativeConstructor`] says of itself.
+pub(crate) struct NativeConstructorParts {
+    pub(crate) name: &'static str,
+    pub(crate) components: NativeCallableComponents,
+    pub(crate) signature: fn() -> ParametersSpec<Value<'static>>,
+    /// The type of the function, where it is not what `components` say.
+    pub(crate) ty: Option<Ty>,
+    pub(crate) special_builtin_function: Option<SpecialBuiltinFunction>,
+    pub(crate) function: NativeFuncFn,
+}
+
+/// What the function of a [`NativeConstructor`] declares itself to. It takes what
+/// [`GlobalsBuilder::set_function`](crate::environment::GlobalsBuilder::set_function) takes,
+/// since the code is generated as for a global function.
+#[doc(hidden)]
+pub struct NativeConstructorSink(Option<NativeConstructorParts>);
+
+impl NativeConstructorSink {
+    /// The type the function names is the type whose constructor it is, so `_as_type` says
+    /// nothing new.
+    pub fn set_function(
+        &mut self,
+        name: &'static str,
+        components: NativeCallableComponents,
+        signature: fn() -> ParametersSpec<Value<'static>>,
+        _as_type: Option<(Ty, DocType)>,
+        ty: Option<Ty>,
+        special_builtin_function: Option<SpecialBuiltinFunction>,
+        function: NativeFuncFn,
+    ) {
+        assert!(self.0.is_none(), "a constructor declares one function");
+        self.0 = Some(NativeConstructorParts {
+            name,
+            components,
+            signature,
+            ty,
+            special_builtin_function,
+            function,
+        });
     }
 }
 

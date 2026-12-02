@@ -342,6 +342,12 @@ pub trait StarlarkType<'v>:
     /// return borrowed or preallocated values instead of cloning expensive fields.
     const MEMBERS: Option<crate::environment::MemberTableRef<Self>> = None;
 
+    /// The type's constructor, the function that `#[starlark(constructor)]` marks in the
+    /// block: what calling the type runs. [`#[starlark_value]`](crate::values::starlark_value)
+    /// sets it.
+    #[doc(hidden)]
+    const CONSTRUCTOR: Option<crate::values::function::NativeConstructor> = None;
+
     /// The type's documentation. [`#[starlark_value]`](crate::values::starlark_value) sets it
     /// from the doc comment of the block:
     ///

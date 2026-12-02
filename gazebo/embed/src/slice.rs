@@ -13,6 +13,7 @@
 use std::mem;
 use std::ptr;
 
+use mini_map::MiniMutInsertionSet;
 use mini_vec::MiniBoxSlice;
 use mini_vec::MiniVec;
 
@@ -124,6 +125,20 @@ unsafe impl<T> Emplace<[T]> for MiniBoxSlice<T> {
     #[inline]
     unsafe fn emplace(self, dst: *mut u8) -> usize {
         unsafe { Emplace::<[T]>::emplace(self.into_vec(), dst) }
+    }
+}
+
+// SAFETY: the set's exact-size `IntoIter` moves the elements out in insertion order;
+// `write_exact` enforces the count.
+unsafe impl<T> Emplace<[T]> for MiniMutInsertionSet<T> {
+    #[inline]
+    fn size(&self) -> usize {
+        slice_size::<T>(self.len())
+    }
+
+    #[inline]
+    unsafe fn emplace(self, dst: *mut u8) -> usize {
+        unsafe { Emplace::<[T]>::emplace(FromIter::new(self.into_iter()), dst) }
     }
 }
 

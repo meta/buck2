@@ -23,6 +23,7 @@ use std::slice;
 
 use allocative::Allocative;
 use allocative::Key;
+use mini_map::MiniMutInsertionSet;
 
 use crate::__private::next_end;
 use crate::__private::round_up;
@@ -305,6 +306,20 @@ unsafe impl<A, B, I: ExactSizeIterator<Item = (A, B)>> Emplace<Slice2<A, B>> for
     #[inline]
     unsafe fn emplace(self, dst: *mut u8) -> usize {
         unsafe { write_pairs(dst, self.len, self.iter) }
+    }
+}
+
+// SAFETY: as for `FromIter`, over the set's exact-size `IntoIter`.
+unsafe impl<A, B> Emplace<Slice2<A, B>> for MiniMutInsertionSet<(A, B)> {
+    #[inline]
+    fn size(&self) -> usize {
+        Slice2::<A, B>::size_for(self.len())
+    }
+
+    #[inline]
+    unsafe fn emplace(self, dst: *mut u8) -> usize {
+        let len = self.len();
+        unsafe { write_pairs(dst, len, self.into_iter()) }
     }
 }
 

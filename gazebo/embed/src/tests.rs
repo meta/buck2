@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
 use mini_map::MiniMutInsertionMap;
+use mini_map::MiniMutInsertionSet;
 
 use crate::DynSlice;
 use crate::Embed;
@@ -663,6 +664,35 @@ fn slice2() {
     let empty: Box<Slice2<u8, u64>> = alloc_box(Vec::new());
     assert!(empty.is_empty());
     assert_eq!(mem::size_of_val(&*empty), 8);
+}
+
+#[test]
+fn insertion_set_emplaces_in_insertion_order() {
+    let set = MiniMutInsertionSet::from([3u32, 1, 2, 1]);
+    let s: Box<[u32]> = alloc_box(set);
+    assert_eq!(
+        &*s,
+        &[3, 1, 2],
+        "a repeated element keeps its first position"
+    );
+
+    let pairs = MiniMutInsertionSet::from([(2u8, 20u64), (1, 10), (2, 20)]);
+    let s: Box<Slice2<u8, u64>> = alloc_box(pairs);
+    assert_eq!(s.a(), &[2, 1]);
+    assert_eq!(s.b(), &[20, 10]);
+
+    let empty: Box<[u32]> = alloc_box(MiniMutInsertionSet::<u32>::new());
+    assert!(empty.is_empty());
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counted = MiniMutInsertionSet::from([
+        (1u32, Counted(counter.clone())),
+        (2, Counted(counter.clone())),
+    ]);
+    let s: Box<[(u32, Counted)]> = alloc_box(counted);
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "moved, not dropped");
+    drop(s);
+    assert_eq!(counter.load(Ordering::SeqCst), 2);
 }
 
 #[test]

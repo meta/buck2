@@ -543,11 +543,13 @@ fn render_option(expr: Option<syn::Expr>) -> syn::Expr {
     }
 }
 
+/// The type of a parameter that has no default. Spanned to the parameter's type, which is
+/// what a union that does not keep the rules of one is an error about.
 fn render_starlark_type(typ: &syn::Type) -> syn::Expr {
-    syn::parse_quote! {
+    syn::parse_quote_spanned! { typ.span() =>
         {
             fn get_type_string<'v>() -> starlark::typing::Ty {
-                <<#typ as starlark::values::UnpackValue<'v>>::Type as starlark::values::StarlarkTypeExpr<'v>>::starlark_type_repr()
+                starlark::__derive_refs::parse_args::param_ty::<#typ, _, _>()
             }
             get_type_string()
         }
@@ -561,10 +563,11 @@ fn render_regular_native_callable_param(arg: &StarArg) -> syn::Result<syn::Expr>
     let (ty, required): (syn::Expr, syn::Expr) = match arg.default.as_ref().map(render_default) {
         None => (render_starlark_type(param_ty), render_none()),
         Some(default) => (
-            syn::parse_quote! {
+            // Spanned as `render_starlark_type` is.
+            syn::parse_quote_spanned! { param_ty.span() =>
                 {
                     fn get_type_string<'v>() -> starlark::typing::Ty {
-                        starlark::__derive_refs::parse_args::defaulted_param_ty::<#param_ty, _>(&#default)
+                        starlark::__derive_refs::parse_args::defaulted_param_ty::<#param_ty, _, _, _>(&#default)
                     }
                     get_type_string()
                 }

@@ -192,7 +192,7 @@ impl ThisParam {
         // from the table's type is an error about.
         syn::parse_quote_spanned! { ty.span() =>
             let #target: #ty =
-                starlark::__derive_refs::parse_args::this_of::<#table_type, #ty>(#value)?;
+                starlark::__derive_refs::parse_args::this_of::<#table_type, #ty, _, _>(#value)?;
         }
     }
 }

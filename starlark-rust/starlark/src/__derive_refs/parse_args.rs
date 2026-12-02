@@ -28,6 +28,8 @@ use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::dict::AllocDict;
 use crate::values::type_expr::Accepts;
+use crate::values::type_expr::DistinctArms;
+use crate::values::type_expr::OpenArmLast;
 use crate::values::type_expr::StarlarkTypeExpr;
 
 /// Collect `N` arguments.
@@ -70,10 +72,12 @@ pub fn parse_positional_kwargs_alloc<'v, 'a, const R: usize, const O: usize>(
 /// a table is the table only of types that `T` takes, and a member is called with the value
 /// it was looked up through. Nothing in the signature of a member's function says so, though,
 /// so it is a test and not an assumption.
+///
+/// `T` is asked the rules of a union, as the type of a parameter is in [`param_ty`].
 #[inline(always)]
-pub fn this_of<'v, T, X>(this: Value<'v>) -> crate::Result<X>
+pub fn this_of<'v, T, X, DistinctKeys, OpenLast>(this: Value<'v>) -> crate::Result<X>
 where
-    T: StarlarkTypeExpr<'v>,
+    T: StarlarkTypeExpr<'v> + DistinctArms<'v, T, DistinctKeys> + OpenArmLast<'v, OpenLast>,
     X: UnpackValue<'v, Type = T>,
 {
     X::unpack_named_param(this, "this")
@@ -103,14 +107,14 @@ pub fn check_required<'v, T: UnpackValue<'v>>(
 /// that the parameter's conversion takes, which is any [`ParamDefault`], or [`Absent`] for an
 /// `Option` parameter.
 pub trait BindDefault<'v, T>: Sized {
+    /// The parameter's type: what an argument is converted from.
+    type ParamType: StarlarkTypeExpr<'v>;
+
     /// The parameter for an argument that was left out.
     fn bind_default(self, name: &str) -> crate::Result<T>;
 
     /// The parameter for an argument that was passed.
     fn bind_argument(value: Value<'v>, name: &str) -> crate::Result<T>;
-
-    /// The parameter's type, for the typechecker and the documentation.
-    fn param_ty() -> Ty;
 
     /// The default, for the documentation.
     fn documented(self) -> NativeCallableParamDefaultValue;
@@ -118,6 +122,8 @@ pub trait BindDefault<'v, T>: Sized {
 
 /// An argument that is left out is bound from the default by the parameter's own conversion.
 impl<'v, T: UnpackValue<'v>, D: ParamDefault> BindDefault<'v, T> for D {
+    type ParamType = T::Type;
+
     #[inline(always)]
     fn bind_default(self, name: &str) -> crate::Result<T> {
         T::unpack_named_param(param_default_at(self), name)
@@ -128,10 +134,6 @@ impl<'v, T: UnpackValue<'v>, D: ParamDefault> BindDefault<'v, T> for D {
         T::unpack_named_param(value, name)
     }
 
-    fn param_ty() -> Ty {
-        <T::Type as StarlarkTypeExpr<'v>>::starlark_type_repr()
-    }
-
     fn documented(self) -> NativeCallableParamDefaultValue {
         NativeCallableParamDefaultValue::Value(self.param_default())
     }
@@ -139,6 +141,8 @@ impl<'v, T: UnpackValue<'v>, D: ParamDefault> BindDefault<'v, T> for D {
 
 /// An argument that is left out is no value at all.
 impl<'v, T: UnpackValue<'v>> BindDefault<'v, Option<T>> for Absent {
+    type ParamType = T::Type;
+
     #[inline(always)]
     fn bind_default(self, _name: &str) -> crate::Result<Option<T>> {
         Ok(None)
@@ -147,10 +151,6 @@ impl<'v, T: UnpackValue<'v>> BindDefault<'v, Option<T>> for Absent {
     #[inline(always)]
     fn bind_argument(value: Value<'v>, name: &str) -> crate::Result<Option<T>> {
         Ok(Some(T::unpack_named_param(value, name)?))
-    }
-
-    fn param_ty() -> Ty {
-        <T::Type as StarlarkTypeExpr<'v>>::starlark_type_repr()
     }
 
     fn documented(self) -> NativeCallableParamDefaultValue {
@@ -211,9 +211,25 @@ pub fn check_defaulted_value<'v, D: ParamDefault>(
     }
 }
 
-/// The type of a parameter of type `T` whose default is `default`.
-pub fn defaulted_param_ty<'v, T, D: BindDefault<'v, T>>(_default: &D) -> Ty {
-    D::param_ty()
+/// The type of a parameter that is converted as `T`, for the typechecker and the
+/// documentation.
+///
+/// This is where the type of a parameter is asked the rules of a union, [`DistinctArms`] and
+/// [`OpenArmLast`]. `DistinctKeys` and `OpenLast` are their paths, and are inferred.
+pub fn param_ty<'v, T: UnpackValue<'v>, DistinctKeys, OpenLast>() -> Ty
+where
+    T::Type: DistinctArms<'v, T::Type, DistinctKeys> + OpenArmLast<'v, OpenLast>,
+{
+    T::Type::starlark_type_repr()
+}
+
+/// [`param_ty`] of a parameter of type `T` whose default is `default`.
+pub fn defaulted_param_ty<'v, T, D, DistinctKeys, OpenLast>(_default: &D) -> Ty
+where
+    D: BindDefault<'v, T>,
+    D::ParamType: DistinctArms<'v, D::ParamType, DistinctKeys> + OpenArmLast<'v, OpenLast>,
+{
+    D::ParamType::starlark_type_repr()
 }
 
 /// The default `default` of a parameter of type `T`, for the documentation.

@@ -311,8 +311,10 @@ impl<'v, K, P, A, B: HasArm<'v, K, P>> HasArm<'v, K, arms::Right<P>> for Either<
 
 /// Every arm of this type expression is the only arm of the union `U` with its key, and no
 /// open arm of it is in `U` twice. A union keeps the rule of [`Keyed`] when
-/// `U: DistinctArms<'v, U, _>`, which `#[derive(UnpackValue)]` asks of the union its enum
-/// converts from:
+/// `U: DistinctArms<'v, U, _>`. That is asked of the type of every parameter and receiver of a
+/// native function, of the expression of a
+/// [recursive type](crate::starlark_recursive_type), and of the union a
+/// `#[derive(UnpackValue)]` enum converts from:
 ///
 /// ```
 /// # use starlark::values::{UnpackValue, ValueOf};
@@ -341,6 +343,44 @@ impl<'v, K, P, A, B: HasArm<'v, K, P>> HasArm<'v, K, arms::Right<P>> for Either<
 /// }
 /// ```
 ///
+/// A union written in place as the type of a parameter is asked as well. This compiles:
+///
+/// ```
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn count<'v>(
+///         x: Either<&'v str, StarlarkList<'v, Either<StarlarkStr, IntView<'v>>>>,
+///     ) -> starlark::Result<i32> {
+///         Ok(x.either(|_| 1, |list| list.len() as i32))
+///     }
+/// }
+/// ```
+///
+/// and this does not:
+///
+/// ```compile_fail
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn count<'v>(
+///         x: Either<StarlarkList<'v, StarlarkStr>, StarlarkList<'v, IntView<'v>>>,
+///     ) -> starlark::Result<i32> {
+///         Ok(x.either(|list| list.len() as i32, |list| list.len() as i32))
+///     }
+/// }
+/// ```
+///
 /// The rule is asked of a union whose alternatives are known. Nothing writes a union over a
 /// type parameter of its own, so there is no rule for one.
 #[diagnostic::on_unimplemented(
@@ -364,8 +404,7 @@ impl<'v, U, PA, PB, A: DistinctArms<'v, U, PA>, B: DistinctArms<'v, U, PB>>
 {
 }
 
-/// Compiles if the union `U` keeps the rule of [`DistinctArms`]. For
-/// `#[derive(UnpackValue)]`.
+/// Compiles if the union `U` keeps the rule of [`DistinctArms`]. For generated code.
 #[doc(hidden)]
 pub const fn union_arms_have_distinct_keys<'v, U: DistinctArms<'v, U, P>, P>() {}
 
@@ -386,7 +425,8 @@ impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: KeyedArms<'v, PB>> KeyedArms<'v, arms:
 }
 
 /// The arms of this type expression are arms with a key, and then at most one
-/// [open](OpenArm) arm. `#[derive(UnpackValue)]` asks it of the union its enum converts from:
+/// [open](OpenArm) arm. It is asked where [`DistinctArms`] is, as of the union a
+/// `#[derive(UnpackValue)]` enum converts from:
 ///
 /// ```
 /// # use starlark::values::{UnpackValue, Value, ValueOf};
@@ -409,6 +449,40 @@ impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: KeyedArms<'v, PB>> KeyedArms<'v, arms:
 ///     Str(ValueOf<'v, StarlarkStr>),
 /// }
 /// ```
+///
+/// Neither does a parameter whose open arm is first. With the arms the other way around, it
+/// does:
+///
+/// ```compile_fail
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::Value;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn is_str<'v>(x: Either<Value<'v>, &'v str>) -> starlark::Result<bool> {
+///         Ok(x.is_right())
+///     }
+/// }
+/// ```
+///
+/// ```
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::Value;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn is_str<'v>(x: Either<&'v str, Value<'v>>) -> starlark::Result<bool> {
+///         Ok(x.is_left())
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "the arms of `{Self}` are not arms with a key and then at most one open arm",
+    label = "an open arm has to be the last arm",
+    note = "a union has at most one arm that values of any type may be of (a predicate type, `typing.Any`, an iterable, a callable), and it comes after the arms that are chosen by a value's type"
+)]
 pub trait OpenArmLast<'v, P> {}
 
 impl<'v, T: Keyed<'v>> OpenArmLast<'v, arms::Here> for T {}
@@ -420,8 +494,7 @@ impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: OpenArmLast<'v, PB>> OpenArmLast<'v, a
 {
 }
 
-/// Compiles if the union `U` keeps the rule of [`OpenArmLast`]. For
-/// `#[derive(UnpackValue)]`.
+/// Compiles if the union `U` keeps the rule of [`OpenArmLast`]. For generated code.
 #[doc(hidden)]
 pub const fn union_has_its_open_arm_last<'v, U: OpenArmLast<'v, P>, P>() {}
 

@@ -147,7 +147,7 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 ///     /// What `cmd_args` takes: a value that can be put on a command line, or a list of these.
 ///     pub StarlarkCmdArgsInput<'v>;
 ///     name "CmdArgsInput";
-///     is Either<StarlarkCmdArgsLike, StarlarkList<'v, StarlarkCmdArgsInput>>;
+///     is Either<StarlarkList<'v, StarlarkCmdArgsInput>, StarlarkCmdArgsLike>;
 /// }
 /// ```
 ///
@@ -160,7 +160,8 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 /// - `name` is the name of the type in Starlark: what a signature and an error message print,
 ///   and the name to set the global under.
 /// - `is` is the type expression the name stands for, written with the marker where it mentions
-///   the type.
+///   the type. A union keeps the rules of one, which is why the list comes before the
+///   predicate type above: [`OpenArmLast`](crate::values::type_expr::OpenArmLast).
 ///
 /// # What the type is
 ///
@@ -208,6 +209,14 @@ macro_rules! starlark_recursive_type {
     ) => {
         $(#[doc = $docs])*
         $vis struct $marker;
+
+        const _: () = {
+            #[allow(dead_code, clippy::extra_unused_lifetimes)]
+            fn expression_keeps_the_rules_of_a_union<$lt>() {
+                $crate::values::type_expr::union_arms_have_distinct_keys::<$unfolded, _>();
+                $crate::values::type_expr::union_has_its_open_arm_last::<$unfolded, _>();
+            }
+        };
 
         // The arms of the type are those of its expression.
         impl<$lt, K, P> $crate::values::type_expr::HasArm<$lt, K, $crate::values::type_expr::arms::Unfolded<P>> for $marker

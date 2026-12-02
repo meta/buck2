@@ -6509,6 +6509,98 @@ def many_locals():
     Ok(())
 }
 
+pagable::static_str!(TEST_BOUND_METHOD_HEAP_NAME = "test_bound_method");
+
+/// Bound methods in the globals of a module are paged out and back, and called.
+#[test]
+fn test_bound_method_round_trip_via_module() -> crate::Result<()> {
+    use crate::environment::LibraryExtension;
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+    use crate::syntax::AstModule;
+    use crate::syntax::Dialect;
+
+    let code = r#"
+xs = [3, 1, 2]
+# Bound to a value in the module's heap.
+index = xs.index
+# Bound to a static: a string of one character is one.
+join = ",".join
+# Bound to a static that is not a string: a compiled type.
+matches = eval_type(int).matches
+# Held by the value it is bound to.
+cycle = []
+cycle.append(cycle.index)
+"#;
+
+    let ast = AstModule::parse(
+        "test_bound_method.star",
+        code.to_owned(),
+        &Dialect::Extended,
+    )?;
+    let globals = GlobalsBuilder::extended_by(&[LibraryExtension::Typing]).build_named(
+        GlobalFrozenHeapName {
+            name: TEST_BOUND_METHOD_HEAP_NAME,
+        },
+    );
+    let frozen_module = Module::with_temp_heap(|module| {
+        {
+            let mut eval = Evaluator::new(&module);
+            eval.eval_module(ast, &globals).unwrap();
+        }
+        module.freeze_named(TestHeapName::heap_name("test_bound_method_round_trip"))
+    })?;
+
+    let restored = page_out_in_module(&frozen_module)?;
+
+    Module::with_temp_heap(|call_module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&call_module);
+        let heap = eval.heap();
+
+        let get = |name: &str| {
+            let value = restored.get(name)?;
+            crate::Result::Ok(
+                call_module
+                    .frozen_heap(|fh, edge| edge.rebrand(value.as_ref().add_to_frozen_heap(fh))),
+            )
+        };
+
+        let one = heap.alloc(1i32).to_value();
+        assert_eq!(
+            eval.eval_function(get("index")?, &[one], &[])?.unpack_i32(),
+            Some(1),
+            "xs.index(1)"
+        );
+
+        let parts = heap.alloc(AllocList(["a", "b"])).to_value();
+        assert_eq!(
+            eval.eval_function(get("join")?, &[parts], &[])?
+                .unpack_str(),
+            Some("a,b"),
+            "\",\".join([\"a\", \"b\"])"
+        );
+
+        assert_eq!(
+            eval.eval_function(get("matches")?, &[one], &[])?
+                .unpack_bool(),
+            Some(true),
+            "eval_type(int).matches(1)"
+        );
+
+        let cycle = get("cycle")?;
+        let held = cycle.at(heap.alloc(0i32).to_value(), heap)?;
+        assert_eq!(
+            eval.eval_function(held, &[held], &[])?.unpack_i32(),
+            Some(0),
+            "cycle[0](cycle[0])"
+        );
+
+        Ok(())
+    })?;
+
+    Ok(())
+}
+
 /// Independent compilations should assign the same index to the module root.
 /// This checks the top-level record, not the bytecode in its out-of-line heap.
 #[test]

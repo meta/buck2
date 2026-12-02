@@ -66,7 +66,6 @@ use starlark::values::starlark_value;
 use starlark::values::starlark_value_as_type::StarlarkValueAsType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::tuple::StarlarkTuple;
-use starlark::values::type_expr::UnionPayload;
 
 use crate::artifact_groups::ArtifactGroup;
 use crate::interpreter::rule_defs::artifact::associated::AssociatedArtifacts;
@@ -1252,15 +1251,6 @@ impl<'v> UnpackValue<'v> for StarlarkCommandLineValueUnpack<'v> {
                 list.as_ref().map(|list| list.content()),
             )
         })
-    }
-}
-
-impl<'v> UnionPayload<'v> for StarlarkCommandLineValueUnpack<'v> {
-    type Expr = StarlarkCmdArgsInput;
-
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        Self::unpack_value_opt(value)
     }
 }
 

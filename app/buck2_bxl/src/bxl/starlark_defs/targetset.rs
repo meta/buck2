@@ -46,7 +46,6 @@ use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueError;
 use starlark::values::starlark_value;
-use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
 
 use crate::bxl::starlark_defs::alloc_node::AllocNode;
@@ -307,8 +306,7 @@ impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
     }
 
     fn at(_this: &Self, index: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let node_ty = TypeCompiled::new(index, heap)?;
-        let node_ty = node_ty.as_ty();
+        let node_ty = &Ty::denoted_by(index)?;
         if *node_ty == TargetNode::starlark_ty() {
             Ok(heap.alloc(UNCONFIGURED_TARGET_SET_TYPE).to_value())
         } else if *node_ty == ConfiguredTargetNode::starlark_ty() {

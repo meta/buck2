@@ -173,18 +173,18 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
     fn at(this: &Self, index: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         match &this.special_builtin_function {
             Some(SpecialBuiltinFunction::List) => {
-                let index = TypeCompiled::new(index, heap)?;
-                Ok(TypeCompiled::type_list_of(index, heap).to_inner())
+                let item = Ty::denoted_by(index)?;
+                Ok(TypeCompiled::from_ty(&Ty::list(item), heap).to_inner())
             }
             Some(SpecialBuiltinFunction::Set) => {
-                let index = TypeCompiled::new(index, heap)?;
-                Ok(TypeCompiled::type_set_of(index, heap).to_inner())
+                let item = Ty::denoted_by(index)?;
+                Ok(TypeCompiled::from_ty(&Ty::set(item), heap).to_inner())
             }
             Some(SpecialBuiltinFunction::Tuple) => {
                 // The 1-tuple type, whatever the element type is: a tuple of types is itself a
                 // type (the tuple of those types), so it is not read as a list of elements here.
-                let elem = TypeCompiled::new(index, heap)?;
-                Ok(TypeCompiled::from_ty(&Ty::tuple(vec![elem.as_ty().clone()]), heap).to_inner())
+                let elem = Ty::denoted_by(index)?;
+                Ok(TypeCompiled::from_ty(&Ty::tuple(vec![elem]), heap).to_inner())
             }
             _ => ValueError::unsupported(this, "[]"),
         }
@@ -199,27 +199,21 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
     ) -> crate::Result<Value<'v>> {
         match &this.special_builtin_function {
             Some(SpecialBuiltinFunction::Dict) => {
-                let index0 = TypeCompiled::new(index0, heap)?;
-                let index1 = TypeCompiled::new(index1, heap)?;
-                Ok(TypeCompiled::type_dict_of(index0, index1, heap).to_inner())
+                let key = Ty::denoted_by(index0)?;
+                let value = Ty::denoted_by(index1)?;
+                Ok(TypeCompiled::from_ty(&Ty::dict(key, value), heap).to_inner())
             }
             Some(SpecialBuiltinFunction::Tuple) => {
-                let item = TypeCompiled::new(index0, heap)?;
+                let item = Ty::denoted_by(index0)?;
                 if index1.downcast_ref::<Ellipsis>().is_some() {
                     Ok(TypeCompiled::from_ty(
-                        &Ty::basic(TyBasic::Tuple(TyTuple::Of(ArcTy::new(
-                            item.as_ty().clone(),
-                        )))),
+                        &Ty::basic(TyBasic::Tuple(TyTuple::Of(ArcTy::new(item)))),
                         heap,
                     )
                     .to_inner())
                 } else {
-                    let second = TypeCompiled::new(index1, heap)?;
-                    Ok(TypeCompiled::from_ty(
-                        &Ty::tuple(vec![item.as_ty().clone(), second.as_ty().clone()]),
-                        heap,
-                    )
-                    .to_inner())
+                    let second = Ty::denoted_by(index1)?;
+                    Ok(TypeCompiled::from_ty(&Ty::tuple(vec![item, second]), heap).to_inner())
                 }
             }
             _ => ValueError::unsupported(this, "[,]"),

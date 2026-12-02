@@ -51,6 +51,7 @@ use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::types::bool::value::StarlarkBool;
 use crate::values::typing::never::TypingNever;
+use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// A typing operation wasn't able to produce a precise result,
 /// so made some kind of approximation.
@@ -423,6 +424,16 @@ impl Ty {
     /// that is finer than that, such as the signature of a function.
     pub fn of_value(value: Value) -> Ty {
         value.get_ref().typechecker_ty()
+    }
+
+    /// The type that `value` denotes where a type is written: `int` for the function `int`,
+    /// a record's type for its record type, `list[str]` for the value of `list[str]`. An error
+    /// if `value` is not a type.
+    ///
+    /// It is not [`of_value`](Ty::of_value), the type `value` is of: the function `int` is of
+    /// a function type.
+    pub fn denoted_by(value: Value<'_>) -> anyhow::Result<Ty> {
+        TypeCompiled::ty_denoted_by(value)
     }
 
     /// Check if the value of this type can be called with given arguments and expected return type.

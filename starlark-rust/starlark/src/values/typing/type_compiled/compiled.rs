@@ -461,34 +461,8 @@ impl<'v> TypeCompiled<'v> {
         }))
     }
 
-    pub(crate) fn type_list_of(t: TypeCompiled<'v>, heap: Heap<'v>) -> TypeCompiled<'v> {
-        TypeCompiledFactory::alloc_ty(&Ty::list(t.as_ty().clone()), heap)
-    }
-
-    pub(crate) fn type_set_of(t: TypeCompiled<'v>, heap: Heap<'v>) -> TypeCompiled<'v> {
-        TypeCompiledFactory::alloc_ty(&Ty::set(t.as_ty().clone()), heap)
-    }
-
-    pub(crate) fn type_any_of_two(
-        t0: TypeCompiled<'v>,
-        t1: TypeCompiled<'v>,
-        heap: Heap<'v>,
-    ) -> TypeCompiled<'v> {
-        let ty = Ty::union2(t0.as_ty().clone(), t1.as_ty().clone());
-        TypeCompiledFactory::alloc_ty(&ty, heap)
-    }
-
     pub(crate) fn type_any_of(ts: Vec<TypeCompiled<'v>>, heap: Heap<'v>) -> TypeCompiled<'v> {
         let ty = Ty::unions(ts.into_map(|t| t.as_ty().clone()));
-        TypeCompiledFactory::alloc_ty(&ty, heap)
-    }
-
-    pub(crate) fn type_dict_of(
-        kt: TypeCompiled<'v>,
-        vt: TypeCompiled<'v>,
-        heap: Heap<'v>,
-    ) -> TypeCompiled<'v> {
-        let ty = Ty::dict(kt.as_ty().clone(), vt.as_ty().clone());
         TypeCompiledFactory::alloc_ty(&ty, heap)
     }
 
@@ -503,24 +477,24 @@ impl<'v> TypeCompiled<'v> {
             // but this branch avoids copying the type.
             Ok(TypeCompiled(ty))
         } else {
-            Ok(TypeCompiled::from_ty(&Self::ty_from_value(ty)?, heap))
+            Ok(TypeCompiled::from_ty(&Self::ty_denoted_by(ty)?, heap))
         }
     }
 
-    /// The type a type annotation value denotes.
-    fn ty_from_value(ty: Value<'_>) -> anyhow::Result<Ty> {
+    /// [`Ty::denoted_by`].
+    pub(crate) fn ty_denoted_by(ty: Value<'_>) -> anyhow::Result<Ty> {
         if let Some(s) = StringValue::new(ty) {
             Err(TypingError::StringLiteralNotAllowed(s.to_string()).into())
         } else if ty.is_none() {
             Ok(Ty::none())
         } else if let Some(t) = Tuple::from_value(ty) {
-            let elems = t.content().try_map(|t| Self::ty_from_value(*t))?;
+            let elems = t.content().try_map(|t| Self::ty_denoted_by(*t))?;
             Ok(Ty::tuple(elems))
         } else if let Some(t) = StarlarkList::from_value(ty) {
             match t.content() {
                 [] | [_] => Err(TypingError::List.into()),
                 // A union type, can match any
-                ts @ [_, _, ..] => Ok(Ty::unions(ts.try_map(|t| Self::ty_from_value(*t))?)),
+                ts @ [_, _, ..] => Ok(Ty::unions(ts.try_map(|t| Self::ty_denoted_by(*t))?)),
             }
         } else if let Some(t) = ty.get_ref().as_type_compiled_dyn() {
             Ok(t.as_ty_dyn().clone())
@@ -535,7 +509,7 @@ impl<'v> TypeCompiled<'v> {
     /// Evaluate a type annotation which is a constant of the frozen heap the compiler allocates
     /// on, into that heap.
     pub(crate) fn new_frozen(ty: Value<'v>, frozen_heap: FrozenHeap<'v>) -> anyhow::Result<Self> {
-        let ty = Self::ty_from_value(ty)?;
+        let ty = Self::ty_denoted_by(ty)?;
         // TODO(nga): trip to a heap is not free.
         Heap::temp(|heap| Ok(TypeCompiled::from_ty(&ty, heap).to_frozen(frozen_heap)))
     }

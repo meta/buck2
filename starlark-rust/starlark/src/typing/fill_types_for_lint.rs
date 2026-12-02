@@ -558,8 +558,8 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
         let Some(value) = self.eval_path(path)? else {
             return Ok(None);
         };
-        match TypeCompiled::new(value, self.heap) {
-            Ok(ty) => Ok(Some(ty.as_ty().clone())),
+        match Ty::denoted_by(value) {
+            Ok(ty) => Ok(Some(ty)),
             Err(e) => {
                 let span =
                     Span::merge_all(iter::once(first.span).chain(rem.iter().map(|x| x.span)));
@@ -616,8 +616,8 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                         } else {
                             let i_compiled = TypeCompiled::from_ty(&i, self.heap);
                             match a.get_ref().at(i_compiled.to_inner(), self.heap) {
-                                Ok(t) => match TypeCompiled::new(t, self.heap) {
-                                    Ok(ty) => Ok(ty.as_ty().clone()),
+                                Ok(t) => match Ty::denoted_by(t) {
+                                    Ok(ty) => Ok(ty),
                                     Err(_) => {
                                         self.approximations.push(Approximation::new(
                                             "TypeCompiled::new failed",
@@ -651,8 +651,8 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                         let i0 = TypeCompiled::from_ty(&i0, self.heap);
                         let i1 = TypeCompiled::from_ty(&i1, self.heap);
                         match a.get_ref().at2(i0.to_inner(), i1.to_inner(), self.heap) {
-                            Ok(t) => match TypeCompiled::new(t, self.heap) {
-                                Ok(ty) => Ok(ty.as_ty().clone()),
+                            Ok(t) => match Ty::denoted_by(t) {
+                                Ok(ty) => Ok(ty),
                                 Err(_) => {
                                     self.approximations
                                         .push(Approximation::new("TypeCompiled::new failed", x));
@@ -677,8 +677,8 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                             .get_ref()
                             .at2(r0.to_inner(), Ellipsis::new_value(), self.heap)
                         {
-                            Ok(t) => match TypeCompiled::new(t, self.heap) {
-                                Ok(ty) => Ok(ty.as_ty().clone()),
+                            Ok(t) => match Ty::denoted_by(t) {
+                                Ok(ty) => Ok(ty),
                                 Err(_) => {
                                     self.approximations
                                         .push(Approximation::new("TypeCompiled::new failed", x));
@@ -709,8 +709,8 @@ impl<'a, 'v, 'f> GlobalTypesBuilder<'a, 'v, 'f> {
                         let ret = self.from_type_expr_impl(i1)?;
                         let ret = TypeCompiled::from_ty(&ret, self.heap).to_inner();
                         match a.get_ref().at2(args, ret, self.heap) {
-                            Ok(t) => match TypeCompiled::new(t, self.heap) {
-                                Ok(ty) => Ok(ty.as_ty().clone()),
+                            Ok(t) => match Ty::denoted_by(t) {
+                                Ok(ty) => Ok(ty),
                                 Err(_) => {
                                     self.approximations
                                         .push(Approximation::new("TypeCompiled::new failed", x));

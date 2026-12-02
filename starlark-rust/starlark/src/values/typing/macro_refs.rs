@@ -16,6 +16,7 @@
  */
 
 #![doc(hidden)]
+use crate::typing::Ty;
 use crate::values::Heap;
 use crate::values::StarlarkType;
 use crate::values::Value;
@@ -40,7 +41,6 @@ pub fn starlark_value_bit_or_for_type<'v, S: StarlarkType<'v>>(
             repr,
         )));
     };
-    let this = TypeCompiled::from_ty(&this, heap);
-    let other = TypeCompiled::new(other, heap)?;
-    Ok(TypeCompiled::type_any_of_two(this, other, heap).to_inner())
+    let other = Ty::denoted_by(other)?;
+    Ok(TypeCompiled::from_ty(&Ty::union2(this, other), heap).to_inner())
 }

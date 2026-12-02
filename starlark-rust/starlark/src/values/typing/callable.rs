@@ -61,7 +61,6 @@ use crate::values::ValueTyped;
 use crate::values::list::StarlarkList;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::typing::TypeCompiled;
 use crate::values::typing::callable::param::StarlarkCallableParamAny;
 use crate::values::typing::callable::param::StarlarkCallableParamSpec;
 
@@ -118,10 +117,10 @@ See also [`typing.Callable` in the Python documentation][1].
         _private: Private,
     ) -> crate::Result<Value<'v>> {
         let param_types = <StarlarkList>::unpack_value_err(param_types)?;
-        let ret = TypeCompiled::new(ret, heap)?.as_ty().dupe();
+        let ret = Ty::denoted_by(ret)?;
         let param_types: Vec<Ty> = param_types
             .values()
-            .map(|p| Ok(TypeCompiled::new(p, heap)?.as_ty().dupe()))
+            .map(Ty::denoted_by)
             .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(heap.alloc_simple(TypingCallableAt2 {

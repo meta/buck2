@@ -43,7 +43,6 @@ use crate::configuration_info::ConfigurationInfo;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct ExecutionPlatformInfo<'v> {
     /// label of the defining rule, used in informative messages
     label: ValueOf<'v, StarlarkTargetLabel>,

@@ -41,7 +41,6 @@ use crate::interpreter::rule_defs::provider::builtin::worker_info::WorkerInfo;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct WorkerRunInfo<'v> {
     // Configuration needed to spawn a new local worker
     worker: Option<ValueOf<'v, WorkerInfo<'v>>>,

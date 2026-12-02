@@ -48,7 +48,6 @@ enum InstallInfoProviderErrors {
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 #[freeze(validator = validate_install_info)]
 pub struct InstallInfo<'v> {
     // Label for the installer

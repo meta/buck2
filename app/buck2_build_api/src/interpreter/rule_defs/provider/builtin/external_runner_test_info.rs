@@ -58,7 +58,6 @@ use crate::interpreter::rule_defs::resolved_macro::ResolvedStringWithMacros;
     StarlarkPagable
 )]
 #[freeze(validator = validate_external_runner_test_info)]
-#[repr(C)]
 pub struct ExternalRunnerTestInfo<'v> {
     /// The type of this test.
     test_type: StringValue<'v>,

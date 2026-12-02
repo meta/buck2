@@ -42,7 +42,6 @@ use crate::constraint_setting_info::ConstraintSettingInfo;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct ConstraintValueInfo<'v> {
     setting: ValueOf<'v, ConstraintSettingInfo<'v>>,
     label: ValueOf<'v, StarlarkProvidersLabel>,

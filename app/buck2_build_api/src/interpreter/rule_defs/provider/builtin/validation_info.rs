@@ -83,7 +83,6 @@ enum ValidationInfoError {
     StarlarkPagable
 )]
 #[freeze(validator = validate_validation_info)]
-#[repr(transparent)]
 pub struct ValidationInfo<'v> {
     /// Non-empty list of `ValidationSpec` values, each representing a single
     /// validation. Spec names must be unique within this provider.

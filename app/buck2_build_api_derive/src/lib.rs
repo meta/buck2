@@ -51,7 +51,6 @@ mod provider;
 /// ```ignore
 /// #[internal_provider(my_provider_creator)]
 /// #[derive(Clone, Debug, Trace, Freeze, ProvidesStaticType, Allocative, StarlarkPagable)]
-/// #[repr(C)]
 /// struct MyProvider<'v> {
 ///     field1: StringValue<'v>,
 /// }

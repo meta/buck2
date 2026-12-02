@@ -81,7 +81,6 @@ use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
     Allocative,
     StarlarkPagable
 )]
-#[repr(transparent)]
 pub struct RunInfo<'v> {
     /// The command to run.
     args: ValueOf<'v, StarlarkCmdArgsView<'v>>,

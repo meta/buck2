@@ -51,7 +51,6 @@ enum ExecutionPlatformRegistrationTypeError {
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct ExecutionPlatformRegistrationInfo<'v> {
     /// The list of execution platforms that are available for the build.
     platforms: ValueOf<'v, StarlarkList<'v, ExecutionPlatformInfo<'v>>>,

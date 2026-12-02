@@ -50,7 +50,6 @@ use crate::constraint_value_info::ConstraintValueInfo;
     methods = CONFIGURATION_INFO_METHODS,
 )]
 #[derive(Debug, Trace, Freeze, ProvidesStaticType, Allocative, StarlarkPagable)]
-#[repr(C)]
 pub struct ConfigurationInfo<'v> {
     constraints: ValueOf<'v, StarlarkDict<'v, StarlarkTargetLabel, ConstraintValueInfo<'v>>>,
     values: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkStr>>,

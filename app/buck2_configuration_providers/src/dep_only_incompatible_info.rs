@@ -71,7 +71,6 @@ use crate::dep_only_incompatible_rollout::DepOnlyIncompatibleRollout;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct DepOnlyIncompatibleInfo<'v> {
     pub custom_soft_errors:
         ValueOf<'v, StarlarkDict<'v, StarlarkStr, DepOnlyIncompatibleRollout<'v>>>,

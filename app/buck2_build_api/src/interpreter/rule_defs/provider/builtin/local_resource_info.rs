@@ -48,7 +48,6 @@ use crate::interpreter::rule_defs::cmd_args::StarlarkCommandLineValueUnpack;
     StarlarkPagable
 )]
 #[freeze(validator = validate_local_resource_info)]
-#[repr(C)]
 pub struct LocalResourceInfo<'v> {
     /// Command to run to initialize a local resource.
     ///

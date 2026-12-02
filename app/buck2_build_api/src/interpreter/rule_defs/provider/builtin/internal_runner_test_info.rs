@@ -84,7 +84,6 @@ use crate::interpreter::rule_defs::required_test_local_resource::StarlarkRequire
     StarlarkPagable
 )]
 #[freeze(validator = validate_internal_runner_test_info)]
-#[repr(C)]
 pub struct InternalRunnerTestInfo<'v> {
     /// The type of this test.
     test_type: StringValue<'v>,

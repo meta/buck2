@@ -33,7 +33,6 @@ use starlark::values::string::StarlarkStr;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct DepOnlyIncompatibleRollout<'v> {
     /// A list of target patterns (minus exclusions) that we want to soft error on.
     pub target_patterns: ValueOf<'v, StarlarkList<'v, StarlarkStr>>,

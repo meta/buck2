@@ -46,7 +46,6 @@ use starlark::values::none::NoneType;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub(crate) struct ConstraintSettingInfo<'v> {
     label: ValueOf<'v, StarlarkTargetLabel>,
     // TODO(nero): Remove NoneOr when we migrate to unified constraint

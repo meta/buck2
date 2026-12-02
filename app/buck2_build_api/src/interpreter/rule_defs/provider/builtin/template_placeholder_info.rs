@@ -62,7 +62,6 @@ use crate::interpreter::rule_defs::cmd_args::value::CommandLineArg;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct TemplatePlaceholderInfo<'v> {
     unkeyed_variables: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     keyed_variables: ValueOf<

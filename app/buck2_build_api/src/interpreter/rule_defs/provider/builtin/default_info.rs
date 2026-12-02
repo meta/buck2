@@ -120,7 +120,6 @@ use crate::interpreter::rule_defs::provider::ProviderCollection;
     StarlarkPagable
 )]
 #[freeze(validator = validate_default_info)]
-#[repr(C)]
 pub struct DefaultInfo<'v> {
     /// A mapping of names to `ProviderCollection`s. The keys are used when resolving the
     /// `ProviderName` portion of a `ProvidersLabel` in order to access the providers for a

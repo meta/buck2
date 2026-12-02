@@ -49,7 +49,6 @@ use crate::interpreter::rule_defs::cmd_args::cmd_args_like::StarlarkCmdArgsLike;
     StarlarkPagable
 )]
 #[freeze(validator = validate_worker_info)]
-#[repr(C)]
 pub struct WorkerInfo<'v> {
     // Command to spawn a new worker
     pub exe: ValueOf<'v, StarlarkCmdArgsView<'v>>,

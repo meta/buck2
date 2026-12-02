@@ -36,7 +36,6 @@ use crate::configuration_info::ConfigurationInfo;
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub struct PlatformInfo<'v> {
     label: StringValue<'v>,
     configuration: ValueOf<'v, ConfigurationInfo<'v>>,

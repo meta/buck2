@@ -68,7 +68,6 @@ impl StarlarkCallableParamSpec for TransitionImplParams {
     Allocative,
     StarlarkPagable
 )]
-#[repr(C)]
 pub(crate) struct TransitionInfo<'v> {
     pub(crate) r#impl:
         ValueOf<'v, StarlarkCallable<'v, TransitionImplParams, ImplSingleReturnTy<'static>>>,

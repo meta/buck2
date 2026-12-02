@@ -195,6 +195,127 @@ class KosabiPluginTest {
     assertEquals("2", KosabiPlugin.compilerLine("2"))
   }
 
+  @Test
+  fun dashDOptionsReachTasksAsInputsWithDocumentedDefaults() {
+    val p = compilerVersionProject(null, listOf("2.4"))
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("true", abi!!.draftOption.get())
+    assertEquals("no-compatibility", abi.standInJvmDefault.get())
+    assertEquals("", abi.standInJvmDefaultPaths.get())
+    assertEquals("true", abi.lazyStandIns.get())
+    // Not header mode: the header-mode type stays fixed.
+    assertEquals("", abi.headerModeType.get())
+  }
+
+  @Test
+  fun dashDOptionsHonorOverrides() {
+    System.setProperty("kosabi.draftOption", "false")
+    System.setProperty("kosabi.standInJvmDefault", "disable")
+    System.setProperty("kosabi.standInJvmDefaultPaths", "/tmp/si.txt")
+    System.setProperty("kosabi.lazyStandIns", "false")
+    System.setProperty("kosabi.headerModeType", "any")
+    try {
+      val p = compilerVersionProject(null, listOf("2.4"))
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      assertEquals("false", abi!!.draftOption.get())
+      assertEquals("disable", abi.standInJvmDefault.get())
+      assertEquals("/tmp/si.txt", abi.standInJvmDefaultPaths.get())
+      assertEquals("false", abi.lazyStandIns.get())
+      // Not header mode: the override is ignored there.
+      assertEquals("", abi.headerModeType.get())
+    } finally {
+      System.clearProperty("kosabi.draftOption")
+      System.clearProperty("kosabi.standInJvmDefault")
+      System.clearProperty("kosabi.standInJvmDefaultPaths")
+      System.clearProperty("kosabi.lazyStandIns")
+      System.clearProperty("kosabi.headerModeType")
+    }
+  }
+
+  @Test
+  fun standInJvmDefaultPathsFileTracksContent() {
+    // Unset: no file input.
+    val plain = compilerVersionProject(null, listOf("2.4"))
+    val plainAbi = plain.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(plainAbi)
+    assertFalse(plainAbi!!.standInJvmDefaultPathsFile.isPresent)
+    // Set: the file input points at the named file.
+    val paths = tmpDir.resolve("si-paths.txt")
+    Files.writeString(paths, "disable foo\n")
+    System.setProperty("kosabi.standInJvmDefaultPaths", paths.toString())
+    try {
+      val p = compilerVersionProject(null, listOf("2.4"))
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      assertTrue(abi!!.standInJvmDefaultPathsFile.isPresent)
+      assertEquals(paths.toFile(), abi.standInJvmDefaultPathsFile.get().asFile)
+    } finally {
+      System.clearProperty("kosabi.standInJvmDefaultPaths")
+    }
+  }
+
+  @Test
+  fun relativeStandInJvmDefaultPathsResolvesAgainstTheRootDir() {
+    // A build-wide `-D` flag names one file for every module: the root's.
+    val root = tmpDir.resolve("relroot")
+    val child = root.resolve("child")
+    val src = child.resolve("src/main/kotlin/foo")
+    Files.createDirectories(src)
+    Files.writeString(src.resolve("Foo.kt"), "package foo\npublic fun f(): Int = 1\n")
+    Files.writeString(root.resolve("modes.txt"), "disable foo\n")
+    val jars = child.resolve("jars")
+    Files.createDirectories(jars)
+    Files.writeString(jars.resolve("stubsgen_k2.jar"), "")
+    Files.writeString(jars.resolve("k2-jvm-abi-gen.jar"), "")
+    System.setProperty("kosabi.standInJvmDefaultPaths", "modes.txt")
+    try {
+      val parent = ProjectBuilder.builder().withProjectDir(root.toFile()).build()
+      val p =
+          ProjectBuilder.builder()
+              .withParent(parent)
+              .withName("child")
+              .withProjectDir(child.toFile())
+              .build()
+      p.pluginManager.apply("org.jetbrains.kotlin.jvm")
+      p.pluginManager.apply(KosabiPlugin::class.java)
+      p.extensions.getByType(KosabiExtension::class.java).pluginDir.set(jars.toFile())
+      (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      // The abi-gen string and the file input carry the same root-resolved absolute path.
+      val expected = root.resolve("modes.txt").toFile().absolutePath
+      assertEquals(expected, abi!!.standInJvmDefaultPaths.get())
+      assertTrue(abi.standInJvmDefaultPathsFile.isPresent)
+      assertEquals(expected, abi.standInJvmDefaultPathsFile.get().asFile.absolutePath)
+    } finally {
+      System.clearProperty("kosabi.standInJvmDefaultPaths")
+    }
+  }
+
+  @Test
+  fun headerModeReadsItsHeaderModeType() {
+    // Set before the project exists: providers snapshot system properties at build time.
+    System.setProperty("kosabi.headerModeType", "any")
+    try {
+      val src = tmpDir.resolve("hdr/src/main/kotlin/foo")
+      Files.createDirectories(src)
+      Files.writeString(src.resolve("Foo.kt"), "package foo\nfun f(): Int = 1\n")
+      val p = ProjectBuilder.builder().withProjectDir(tmpDir.resolve("hdr").toFile()).build()
+      p.pluginManager.apply("org.jetbrains.kotlin.jvm")
+      p.pluginManager.apply(KosabiPlugin::class.java)
+      p.extensions.getByType(KosabiExtension::class.java).mode.set("header")
+      (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      assertEquals("header", abi!!.mode.get())
+      assertEquals("any", abi.headerModeType.get())
+    } finally {
+      System.clearProperty("kosabi.headerModeType")
+    }
+  }
+
   /**
    * An evaluated project whose module compiles on [moduleVersion] (unset: the build's own
    * compiler), with a plugin directory holding the default jars and a jar directory per entry of

@@ -112,6 +112,9 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `kosabi.firstCompiles` | `3` | settings plugin: how many of the largest compiles to request first |
 | `-Dkosabi.lazyStandIns` | `true` | Kosabi `lazyStandIns` for `flatsi`/`standin` |
 | `-Dkosabi.standInJvmDefault` | `no-compatibility` | Kosabi `standInJvmDefault`: the `-jvm-default` mode of the stand-ins' modules |
+| `-Dkosabi.standInJvmDefaultPaths` | unset | `<mode> <path prefix>` lines file for stand-ins from modules in another mode; a relative path resolves against the root project dir |
+| `-Dkosabi.draftOption` | `true` | `false`: drafts do not pass abi-gen `draft=true` |
+| `-Dkosabi.headerModeType` | `compilation` | kotlinc `-Xheader-mode-type` for `header` mode |
 | `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |
 
 ## Modules on another compiler version

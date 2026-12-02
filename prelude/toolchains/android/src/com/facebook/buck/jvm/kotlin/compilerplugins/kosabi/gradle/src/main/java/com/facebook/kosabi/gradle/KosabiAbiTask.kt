@@ -101,6 +101,35 @@ abstract class KosabiAbiTask : DefaultTask() {
    */
   @get:Input abstract val draft: Property<Boolean>
 
+  /**
+   * kotlinc-run options from `-D` flags, read in the plugin: a forked worker does not inherit the
+   * daemon's system properties, so the work action must not read them itself. Inputs, so flipping
+   * one re-runs the ABI instead of leaving an up-to-date one the flag never saw.
+   */
+  /** `-Dkosabi.headerModeType` (`header` mode only; kotlinc `-Xheader-mode-type`). */
+  @get:Input abstract val headerModeType: Property<String>
+
+  /** `-Dkosabi.draftOption`: pass abi-gen `draft=true` for draft ABIs. */
+  @get:Input abstract val draftOption: Property<String>
+
+  /** `-Dkosabi.standInJvmDefault` (Kosabi `standInJvmDefault`). */
+  @get:Input abstract val standInJvmDefault: Property<String>
+
+  /** `-Dkosabi.standInJvmDefaultPaths` (Kosabi `standInJvmDefaultPaths`). */
+  @get:Input abstract val standInJvmDefaultPaths: Property<String>
+
+  /** `-Dkosabi.lazyStandIns` (Kosabi `lazyStandIns`). */
+  @get:Input abstract val lazyStandIns: Property<String>
+
+  /**
+   * The `-Dkosabi.standInJvmDefaultPaths` file, when the flag names one: abi-gen reads its content,
+   * so the content is an input, not just the path string.
+   */
+  @get:InputFile
+  @get:Optional
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val standInJvmDefaultPathsFile: RegularFileProperty
+
   /** A draft that fails publishes this (the module's previous level) instead. */
   @get:InputFile
   @get:Optional
@@ -146,6 +175,14 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.javaAbi.set(javaAbi)
       p.standIns.set(standIns)
       p.draft.set(draft)
+      p.headerModeType.set(headerModeType)
+      p.draftOption.set(draftOption)
+      p.standInJvmDefault.set(standInJvmDefault)
+      p.standInJvmDefaultPaths.set(standInJvmDefaultPaths)
+      p.lazyStandIns.set(lazyStandIns)
+      if (standInJvmDefaultPathsFile.isPresent) {
+        p.standInJvmDefaultPathsFile.set(standInJvmDefaultPathsFile)
+      }
       if (fallbackJar.isPresent) p.fallbackJar.set(fallbackJar)
       p.classpath.from(classpath)
       p.stubsgenPlugin.set(stubsgenPlugin)

@@ -43,6 +43,16 @@ internal object ReuseKey {
     add(md, "kosabi-reuse-v2")
     add(md, "mode=" + p.mode.get())
     add(md, "complete=" + p.completeClasspath.get())
+    add(md, "headerModeType=" + p.headerModeType.getOrElse(""))
+    add(md, "draftOption=" + p.draftOption.getOrElse(""))
+    add(md, "standInJvmDefault=" + p.standInJvmDefault.getOrElse(""))
+    add(md, "standInJvmDefaultPaths=" + p.standInJvmDefaultPaths.getOrElse(""))
+    if (p.standInJvmDefaultPathsFile.isPresent) {
+      hashed(md, p.standInJvmDefaultPathsFile.get().asFile, CONTENT) { path -> content(path) }
+    } else {
+      add(md, "no-standInJvmDefaultPaths-file")
+    }
+    add(md, "lazyStandIns=" + p.lazyStandIns.getOrElse(""))
     add(md, "args=" + p.compilerArgs.get().joinToString("\u0000"))
     add(md, "javac=" + p.javacArgs.get().joinToString("\u0000"))
     tool(md, pluginJar(plugin))

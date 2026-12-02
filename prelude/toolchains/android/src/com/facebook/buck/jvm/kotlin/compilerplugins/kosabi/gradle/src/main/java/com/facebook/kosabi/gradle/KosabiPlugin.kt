@@ -760,6 +760,37 @@ abstract class KosabiPlugin : Plugin<Project> {
           // project.provider, not compileKotlin.map: a value mapped from the task would
           // make kosabiAbi depend on compileKotlin and serialize the graph again.
           t.compilerArgs.set(project.provider { compilerArgs(compileKotlin.get().compilerOptions) })
+          // `-D` flags, read here: a forked worker does not inherit the daemon's system
+          // properties, and as task inputs, flipping one re-runs the ABI instead of leaving
+          // an up-to-date one the flag never saw.
+          val defaultPaths =
+              project.providers.systemProperty("kosabi.standInJvmDefaultPaths").orElse("").get()
+          // A build-wide `-D` flag holds one value for every module, so a relative path
+          // resolves once, against the root project dir: per-module resolution would read a
+          // different file in each module, and abi-gen would resolve the raw string against
+          // the worker's working dir instead. Both sides carry the same absolute path.
+          val defaultPathsFile =
+              if (defaultPaths.isEmpty()) null else project.rootProject.file(defaultPaths)
+          t.draftOption.set(project.providers.systemProperty("kosabi.draftOption").orElse("true"))
+          t.standInJvmDefault.set(
+              project.providers
+                  .systemProperty("kosabi.standInJvmDefault")
+                  .orElse("no-compatibility"),
+          )
+          t.standInJvmDefaultPaths.set(defaultPathsFile?.absolutePath ?: "")
+          if (defaultPathsFile != null) {
+            t.standInJvmDefaultPathsFile.set(defaultPathsFile)
+          }
+          t.lazyStandIns.set(project.providers.systemProperty("kosabi.lazyStandIns").orElse("true"))
+          // `header` runs no abi-gen but reads the header-mode type; other modes keep the
+          // input fixed so header-mode flips elsewhere leave their ABIs up to date.
+          if (headerMode) {
+            t.headerModeType.set(
+                project.providers.systemProperty("kosabi.headerModeType").orElse("compilation"),
+            )
+          } else {
+            t.headerModeType.set("")
+          }
         }
 
     val drafts = ArrayList<TaskProvider<KosabiAbiTask>>()

@@ -55,6 +55,18 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
 
     val draft: Property<Boolean>
 
+    val headerModeType: Property<String>
+
+    val draftOption: Property<String>
+
+    val standInJvmDefault: Property<String>
+
+    val standInJvmDefaultPaths: Property<String>
+
+    val lazyStandIns: Property<String>
+
+    val standInJvmDefaultPathsFile: RegularFileProperty
+
     val fallbackJar: RegularFileProperty
 
     val standInList: RegularFileProperty
@@ -404,7 +416,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       val headerArgs = common(p, classpath)
       headerArgs.add("-Xheader-mode")
       headerArgs.add(
-          "-Xheader-mode-type=" + System.getProperty("kosabi.headerModeType", "compilation"),
+          "-Xheader-mode-type=" + p.headerModeType.getOrElse("compilation"),
       )
       headerArgs.add("-d")
       headerArgs.add(abi.toString())
@@ -446,7 +458,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     abiArgs.add("-P")
     abiArgs.add("$ABI_GEN:outputDir=$abi")
     val draft = p.draft.getOrElse(false)
-    if (draft && System.getProperty("kosabi.draftOption", "true").toBoolean()) {
+    if (draft && p.draftOption.getOrElse("true").toBoolean()) {
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:draft=true")
     }
@@ -454,20 +466,20 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:standInSources=$standInList")
       // the -jvm-default mode the stand-ins' own modules compile with (kosabi.standInJvmDefault)
-      val siMode = System.getProperty("kosabi.standInJvmDefault", "no-compatibility")
+      val siMode = p.standInJvmDefault.getOrElse("no-compatibility")
       if (!siMode.isEmpty()) {
         abiArgs.add("-P")
         abiArgs.add("$ABI_GEN:standInJvmDefault=$siMode")
       }
       // `<mode> <path prefix>` lines for stand-ins from modules in another mode
-      val siModes = System.getProperty("kosabi.standInJvmDefaultPaths", "")
+      val siModes = p.standInJvmDefaultPaths.getOrElse("")
       if (!siModes.isEmpty()) {
         abiArgs.add("-P")
         abiArgs.add("$ABI_GEN:standInJvmDefaultPaths=$siModes")
       }
       // Lazy stand-ins emit only the classes something resolves; when javac then misses a Kotlin
       // stand-in class, the ABI is redone with every stand-in resolved (below).
-      if (System.getProperty("kosabi.lazyStandIns", "true").toBoolean()) {
+      if (p.lazyStandIns.getOrElse("true").toBoolean()) {
         abiArgs.add("-P")
         abiArgs.add("$ABI_GEN:lazyStandIns=true")
       }

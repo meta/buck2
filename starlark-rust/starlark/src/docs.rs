@@ -36,6 +36,7 @@ pub use parse::DocStringKind;
 use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
+use crate::environment::ErasedMemberTableRef;
 pub use crate::eval::runtime::params::display::FmtParam;
 use crate::eval::runtime::params::display::iter_fmt_param_spec;
 use crate::typing::Ty;
@@ -235,10 +236,23 @@ impl DocType {
 
     /// The documentation of the type `T`: its methods and attributes.
     pub fn from_starlark_type<T: StarlarkType<'static>>() -> DocType {
-        let ty = T::starlark_type_repr();
-        match T::MEMBERS {
-            Some(members) => members.table().documentation(T::DOCS, ty),
-            None => DocType::of_members(T::DOCS, [], ty),
+        Self::of_type(
+            T::DOCS,
+            T::MEMBERS.map(|members| members.erased()),
+            T::starlark_type_repr(),
+        )
+    }
+
+    /// The documentation of the type `ty`, which is documented by `docstring` and has
+    /// `members`.
+    pub(crate) fn of_type(
+        docstring: Option<&'static str>,
+        members: Option<ErasedMemberTableRef>,
+        ty: Ty,
+    ) -> DocType {
+        match members {
+            Some(members) => members.table().documentation(docstring, ty),
+            None => DocType::of_members(docstring, [], ty),
         }
     }
 

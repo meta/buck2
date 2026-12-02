@@ -125,21 +125,31 @@ fn derive_record_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::Token
         quote_spanned! { ty.span() =>
             #declared::DeclaredField {
                 name: #name_str,
-                ty: #declared::field_ty::<#ty, _, _>,
                 default: #default,
             }
         }
     });
 
-    let field_values = fields.iter().map(|field| {
-        let RecordField { name, ty, .. } = field;
+    let field_rules = fields.iter().map(|field| {
+        let ty = &field.ty;
         quote_spanned! { ty.span() =>
-            #declared::DeclaredRecordField::value(&self.#name)
+            #declared::field_type_follows_union_rules::<#ty, _, _>();
         }
     });
 
+    // The fields as `DeclaredRecord::Fields`: `(a, (b, ()))`, of what `part` gives for each.
+    fn nest<T: quote::ToTokens>(
+        parts: impl DoubleEndedIterator<Item = T>,
+    ) -> proc_macro2::TokenStream {
+        parts.rfold(quote! { () }, |rest, part| quote! { (#part, #rest) })
+    }
+    let fields_type = nest(fields.iter().map(|field| &field.ty));
+    let fields_of_self = nest(fields.iter().map(|field| {
+        let name = &field.name;
+        quote! { self.#name }
+    }));
+    let fields_pattern = nest(fields.iter().map(|field| &field.name));
     let field_names: Vec<&syn::Ident> = fields.iter().map(|field| &field.name).collect();
-    let field_types: Vec<&syn::Type> = fields.iter().map(|field| &field.ty).collect();
 
     Ok(quote_spanned! { span =>
         const _: () = {
@@ -158,26 +168,23 @@ fn derive_record_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::Token
                     &#type_static
                 }
 
-                fn field_values(&self) -> impl std::convert::AsRef<[starlark::values::Value<'v>]> {
-                    [ #(#field_values,)* ]
+                type Fields = #fields_type;
+
+                #[inline]
+                fn into_fields(self) -> Self::Fields {
+                    #fields_of_self
                 }
 
                 #[inline]
-                fn from_field_values(
-                    values: &[starlark::values::Value<'v>],
-                ) -> std::option::Option<Self> {
-                    let [ #(#field_names,)* ] = values else {
-                        return std::option::Option::None;
-                    };
-                    std::option::Option::Some(#name {
-                        #(
-                            #field_names:
-                                <#field_types as #declared::DeclaredRecordField<'v>>::of_record(
-                                    *#field_names,
-                                ),
-                        )*
-                    })
+                fn from_fields(fields: Self::Fields) -> Self {
+                    let #fields_pattern = fields;
+                    #name { #(#field_names,)* }
                 }
+            }
+
+            #[allow(dead_code)]
+            fn field_types_follow_union_rules<'v>() {
+                #(#field_rules)*
             }
 
             impl<'v> starlark::values::type_expr::StarlarkTypeExpr<'v> for #name<'v> {

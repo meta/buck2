@@ -2029,8 +2029,8 @@ fn test_frozen_record_round_trip() -> crate::Result<()> {
         let typ = ErasingHeap::restore_one(heap, record_type_fv);
         let values = ErasingHeap::restore(heap, &[x, y]);
         (
-            erase(heap.alloc_record(typ, &values)),
-            erase(heap.alloc_record(typ, &values[..1].repeat(2))),
+            erase(heap.alloc_record_with(typ, 2, |fields| fields.copy_from_slice(&values))),
+            erase(heap.alloc_record_with(typ, 2, |fields| fields.fill(values[0]))),
         )
     });
     let root = heap.alloc_tuple(&[first, second]);

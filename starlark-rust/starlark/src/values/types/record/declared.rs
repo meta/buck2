@@ -105,7 +105,8 @@ use crate::values::typing::type_compiled::compiled::TypeCompiled;
 /// }
 /// ```
 pub trait DeclaredRecord<'v>: StarlarkTypeExpr<'v> {
-    /// What the record type is built from.
+    /// What the record type is built from, but for the types of its fields, which are those of
+    /// [`Fields`](Self::Fields).
     #[doc(hidden)]
     const TYPE: DeclaredRecordType;
 
@@ -113,14 +114,86 @@ pub trait DeclaredRecord<'v>: StarlarkTypeExpr<'v> {
     #[doc(hidden)]
     fn type_static() -> &'static GlobalsStatic;
 
-    /// The values of the fields, in the order of the fields of [`TYPE`](Self::TYPE).
+    /// The fields, in the order of [`TYPE`](Self::TYPE), as pairs that nest to the right and end
+    /// in `()`: `(A, (B, ()))` for a record of an `A` and a `B`.
+    ///
+    /// The record type is built from the types in this list and a record is read as the list, so
+    /// a field is read as the type it was tested against, whoever writes this impl.
     #[doc(hidden)]
-    fn field_values(&self) -> impl AsRef<[Value<'v>]>;
+    type Fields: DeclaredRecordFields<'v>;
 
-    /// The record whose fields have `values`, in the order of [`field_values`](Self::field_values),
-    /// if there is one value for each field.
+    /// The fields of this record.
     #[doc(hidden)]
-    fn from_field_values(values: &[Value<'v>]) -> Option<Self>;
+    fn into_fields(self) -> Self::Fields;
+
+    /// The record that has `fields`.
+    #[doc(hidden)]
+    fn from_fields(fields: Self::Fields) -> Self;
+}
+
+/// The [`Fields`](DeclaredRecord::Fields) of a declared record: no fields, or a field and the
+/// fields after it.
+#[doc(hidden)]
+pub trait DeclaredRecordFields<'v>: Sized + sealed::Sealed {
+    /// How many fields there are.
+    const LEN: usize;
+
+    /// Adds the types of the fields to `tys`.
+    fn tys(tys: &mut Vec<Ty>);
+
+    /// Sets `values` to the values of the fields.
+    fn write(self, values: &mut [Value<'v>]);
+
+    /// The fields from their values, if there is one value for each field. The values are taken
+    /// to be of the fields' types without a test: `values` are these fields of a record, so
+    /// that each was tested against its type in [`tys`](Self::tys) when the record was made.
+    fn of_record(values: &[Value<'v>]) -> Option<Self>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl Sealed for () {}
+
+    impl<F, Rest: Sealed> Sealed for (F, Rest) {}
+}
+
+impl<'v> DeclaredRecordFields<'v> for () {
+    const LEN: usize = 0;
+
+    fn tys(_tys: &mut Vec<Ty>) {}
+
+    fn write(self, _values: &mut [Value<'v>]) {}
+
+    #[inline]
+    fn of_record(values: &[Value<'v>]) -> Option<Self> {
+        values.is_empty().then_some(())
+    }
+}
+
+impl<'v, F: DeclaredRecordField<'v>, Rest: DeclaredRecordFields<'v>> DeclaredRecordFields<'v>
+    for (F, Rest)
+{
+    const LEN: usize = 1 + Rest::LEN;
+
+    fn tys(tys: &mut Vec<Ty>) {
+        tys.push(F::Type::starlark_type_repr());
+        Rest::tys(tys);
+    }
+
+    #[inline]
+    fn write(self, values: &mut [Value<'v>]) {
+        if let Some((first, rest)) = values.split_first_mut() {
+            *first = self.0.value();
+            self.1.write(rest);
+        }
+    }
+
+    #[inline]
+    fn of_record(values: &[Value<'v>]) -> Option<Self> {
+        let (first, rest) = values.split_first()?;
+        Some((F::of_record(*first), Rest::of_record(rest)?))
+    }
 }
 
 /// A field of a [`DeclaredRecord`]: a `ValueOf<'v, T>`, whose Starlark type is `T`.
@@ -136,8 +209,8 @@ pub trait DeclaredRecordField<'v> {
     /// The field's value.
     fn value(&self) -> Value<'v>;
 
-    /// The field of a record, from its value. The value is of the field's type by the
-    /// record's type: it was checked when the record was made.
+    /// The field of a record, from its value, which is taken to be of the field's type without
+    /// a test: it was tested against [`Type`](Self::Type) when the record was made.
     fn of_record(value: Value<'v>) -> Self;
 }
 
@@ -158,16 +231,13 @@ impl<'v, T: StarlarkTypeExpr<'v>> DeclaredRecordField<'v> for ValueOf<'v, T> {
 pub struct DeclaredField {
     /// The field's name.
     pub name: &'static str,
-    /// The field's type.
-    pub ty: fn() -> Ty,
     /// The value of the field in an instance that is made without one, if the field has a
     /// default. It is of the field's type.
     pub default: Option<fn() -> Value<'static>>,
 }
 
-/// What the record type of a [`DeclaredRecord`] is built from. Allocating one in a frozen
-/// heap builds a record type, and the type of a [`DeclaredRecord`] is built once, by
-/// [`set_type`].
+/// What the record type of a [`DeclaredRecord`] is built from, with the types of its
+/// [`Fields`](DeclaredRecord::Fields). The type is built once, by [`set_type`].
 #[doc(hidden)]
 pub struct DeclaredRecordType {
     /// The type's name: an instance prints as `record[Name](..)`.
@@ -179,28 +249,41 @@ pub struct DeclaredRecordType {
     pub fields: &'static [DeclaredField],
 }
 
-impl<'fv> AllocFrozenValue<'fv> for DeclaredRecordType {
+/// A [`DeclaredRecordType`] and the types of its fields. Allocating one in a frozen heap
+/// builds the record type.
+struct DeclaredRecordTypeOf {
+    typ: DeclaredRecordType,
+    field_tys: Vec<Ty>,
+}
+
+impl<'fv> AllocFrozenValue<'fv> for DeclaredRecordTypeOf {
     type Type = <FrozenRecordType<'fv> as AllocFrozenValue<'fv>>::Type;
 
     fn alloc_frozen_value(self, heap: FrozenHeap<'fv>) -> ValueOf<'fv, Self::Type> {
-        let fields: SmallMap<String, Field<'fv>> = self
+        let DeclaredRecordTypeOf { typ, field_tys } = self;
+        assert_eq!(
+            typ.fields.len(),
+            field_tys.len(),
+            "the declared record `{}` has a type for each field",
+            typ.name,
+        );
+        let fields: SmallMap<String, Field<'fv>> = typ
             .fields
             .iter()
-            .map(|field| {
+            .zip(&field_tys)
+            .map(|(field, ty)| {
                 // A field's type is checked by what checks a type annotation, as for a field of
                 // a `record(..)`.
-                let ty =
-                    Heap::temp(|temp| TypeCompiled::from_ty(&(field.ty)(), temp).to_frozen(heap));
+                let ty = Heap::temp(|temp| TypeCompiled::from_ty(ty, temp).to_frozen(heap));
                 let default = field
                     .default
                     .map(|default| HeapEdge::immortal().rebrand(default()));
                 (field.name.to_owned(), Field::new(ty, default))
             })
             .collect();
-        let id =
-            TypeInstanceId::from_identity(StarlarkTypeIdDomain::DeclaredRecord, &self.identity);
+        let id = TypeInstanceId::from_identity(StarlarkTypeIdDomain::DeclaredRecord, &typ.identity);
         heap.alloc(
-            FrozenRecordType::named(self.name, id, fields)
+            FrozenRecordType::named(typ.name, id, fields)
                 .expect("the type of a record's instances and of its type are well formed"),
         )
     }
@@ -209,19 +292,25 @@ impl<'fv> AllocFrozenValue<'fv> for DeclaredRecordType {
 /// The initializer of [`DeclaredRecord::type_static`]: the record type, under its name.
 #[doc(hidden)]
 pub fn set_type<'v, R: DeclaredRecord<'v>>(globals: &mut GlobalsBuilder) {
-    globals.set(R::TYPE.name, R::TYPE);
+    let mut field_tys = Vec::with_capacity(R::Fields::LEN);
+    R::Fields::tys(&mut field_tys);
+    globals.set(
+        R::TYPE.name,
+        DeclaredRecordTypeOf {
+            typ: R::TYPE,
+            field_tys,
+        },
+    );
 }
 
-/// The type of a field that is held as `F`, for the field table of a [`DeclaredRecord`].
-///
-/// A field's type is asked the rules of a union, [`DistinctArms`] and [`OpenArmLast`], as the
-/// type of a parameter is. `DistinctKeys` and `OpenLast` are their paths, and are inferred.
+/// The type of a field that is held as `F` is asked the rules of a union, [`DistinctArms`] and
+/// [`OpenArmLast`], as the type of a parameter is. `DistinctKeys` and `OpenLast` are their
+/// paths, and are inferred.
 #[doc(hidden)]
-pub fn field_ty<'v, F: DeclaredRecordField<'v>, DistinctKeys, OpenLast>() -> Ty
+pub fn field_type_follows_union_rules<'v, F: DeclaredRecordField<'v>, DistinctKeys, OpenLast>()
 where
     F::Type: DistinctArms<'v, F::Type, DistinctKeys> + OpenArmLast<'v, OpenLast>,
 {
-    F::Type::starlark_type_repr()
 }
 
 /// The default `default` of a field that is held as `F`, for the field table of a
@@ -265,14 +354,21 @@ pub fn get<'v, R: DeclaredRecord<'v>>(value: Value<'v>) -> Option<R> {
     if !record.typ.ptr_eq(record_type::<R>()) {
         return None;
     }
-    R::from_field_values(record.content())
+    // The record is of `R`'s record type, which was built from the types of `R::Fields`, and
+    // its content is its fields.
+    let fields = R::Fields::of_record(record.content())?;
+    Some(R::from_fields(fields))
 }
 
 /// Allocates `record` as a record of its type. The fields are of their types by the claim of
 /// their handles, as wherever a handle is stored.
 #[doc(hidden)]
 pub fn alloc<'v, R: DeclaredRecord<'v>>(record: R, heap: Heap<'v>) -> ValueOf<'v, R> {
-    ValueOf::new_unchecked(heap.alloc_record(record_type::<R>(), record.field_values().as_ref()))
+    let fields = record.into_fields();
+    let value = heap.alloc_record_with(record_type::<R>(), R::Fields::LEN, |values| {
+        fields.write(values)
+    });
+    ValueOf::new_unchecked(value)
 }
 
 /// [`alloc`] on a frozen heap.
@@ -281,7 +377,11 @@ pub fn alloc_frozen<'fv, R: DeclaredRecord<'fv>>(
     record: R,
     heap: FrozenHeap<'fv>,
 ) -> ValueOf<'fv, R> {
-    ValueOf::new_unchecked(heap.alloc_record(record_type::<R>(), record.field_values().as_ref()))
+    let fields = record.into_fields();
+    let value = heap.alloc_record_with(record_type::<R>(), R::Fields::LEN, |values| {
+        fields.write(values)
+    });
+    ValueOf::new_unchecked(value)
 }
 
 impl GlobalsBuilder {

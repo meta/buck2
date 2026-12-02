@@ -15,6 +15,9 @@
  * limitations under the License.
  */
 
+// What `#[derive(Record)]` writes into a crate has no `unsafe` in it.
+#![forbid(unsafe_code)]
+
 use either::Either;
 use starlark_derive::starlark_module;
 

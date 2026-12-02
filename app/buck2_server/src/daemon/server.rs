@@ -3486,6 +3486,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_shutdown_custom_idle_timeout() {
+        // The idle timeout broadcasts a shutdown.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
         let (_cmd_tx, cmd_rx) = mpsc::unbounded::<()>();
@@ -3525,6 +3527,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_server_shutdown_command_resets_idle_timer() {
+        // The idle timeout broadcasts a shutdown.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
         tokio::time::pause();
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded::<()>();

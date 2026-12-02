@@ -81,6 +81,8 @@ static ACTIVE_LOGS: LazyLock<watch::Sender<ActiveLogs>> =
 #[derive(Default)]
 struct ActiveLogs {
     logs: Vec<TraceId>,
+    /// Why the daemon is shutting down, once it is.
+    shutdown: Option<buck2_data::DaemonShutdown>,
 }
 
 /// Lists an event log among those that the daemon is writing, until this is dropped.
@@ -102,6 +104,21 @@ impl Drop for ActiveLog {
             }
         });
     }
+}
+
+/// Has every event log that the daemon writes say that the daemon is shutting down, and why:
+/// those it is writing, and those it starts to write from now on. The client is otherwise
+/// told outside the command's events. From then on a writer flushes what it writes at once:
+/// a daemon that is shutting down may be killed before it ends a log.
+///
+/// A writer learns of this when it next writes to its log or flushes it, and not through
+/// its queue: it writes this ahead of what is queued, as the client is told ahead of the
+/// events on their way to it.
+pub(crate) fn shutting_down(shutdown: &buck2_data::DaemonShutdown) {
+    ACTIVE_LOGS.send_modify(|active| {
+        // A daemon says that it is shutting down more than once. The first reason stands.
+        active.shutdown.get_or_insert_with(|| shutdown.clone());
+    });
 }
 
 /// Waits for the event logs that the daemon is writing to be ended, though not past
@@ -326,8 +343,8 @@ impl DaemonEventLogEvents {
             .internal_error("The command's event log is open")?
             .display()
             .to_string();
-        let logs = Logs::new(logs, &self.soft_errors);
-        tokio::spawn(write_events(logs, self, active));
+        let writer = Writer::new(Logs::new(logs, &self.soft_errors), &trace_id);
+        tokio::spawn(write_events(writer, self, active));
 
         Ok(buck2_data::DaemonEventLog { path })
     }
@@ -430,46 +447,101 @@ impl Logs {
     }
 }
 
-/// Writes `batch` to `logs`. Returns false once they hold the command's result.
-async fn write_batch(logs: &mut Logs, batch: Vec<Queued>) -> bool {
-    let mut buck_events = Vec::with_capacity(batch.len());
-    for queued in batch {
-        match queued {
-            Queued::Event(Event::Buck(event), _) => buck_events.push(Arc::new(event)),
-            Queued::Event(Event::PartialResult(..), _) => {}
-            Queued::Event(Event::CommandResult(result), _) => {
-                logs.write(Write::Events(&buck_events)).await;
-                logs.write(Write::Result(&result)).await;
-                return false;
-            }
-            Queued::Flush(flushed) => {
-                logs.write(Write::Events(&mem::take(&mut buck_events)))
-                    .await;
-                logs.write(Write::Flush).await;
-                let _ignored = flushed.send(());
-            }
-        }
-    }
-    logs.write(Write::Events(&buck_events)).await;
-    true
+/// Writes what is queued for a command's event log to the log and to its copies.
+struct Writer {
+    logs: Logs,
+    trace_id: TraceId,
+    /// Whether the log says that the daemon is shutting down. It is then flushed after every
+    /// batch.
+    shutting_down: bool,
 }
 
-/// Writes events to `logs` up to the command's result, or until no more can be queued or
-/// none of `logs` can be written, and ends the logs. `_active` lists the log as one that the
-/// daemon is writing until then.
-async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents, _active: ActiveLog) {
+impl Writer {
+    fn new(logs: Logs, trace_id: &TraceId) -> Self {
+        Self {
+            logs,
+            trace_id: trace_id.dupe(),
+            shutting_down: false,
+        }
+    }
+
+    /// Writes to the log that the daemon is shutting down, once the daemon says so, and
+    /// flushes it.
+    async fn write_shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        let Some(shutdown) = ACTIVE_LOGS.borrow().shutdown.clone() else {
+            return;
+        };
+        self.shutting_down = true;
+        let shutdown = buck2_data::InstantEvent {
+            data: Some(shutdown.into()),
+        };
+        let event = BuckEvent::new(
+            SystemTime::now(),
+            self.trace_id.dupe(),
+            None,
+            None,
+            shutdown.into(),
+        );
+        let event = [Arc::new(event)];
+        self.logs.write(Write::Events(&event)).await;
+        self.logs.write(Write::Flush).await;
+    }
+
+    /// Writes `batch` to the log. Returns false once the log holds the command's result.
+    async fn write_batch(&mut self, batch: Vec<Queued>) -> bool {
+        self.write_shutdown().await;
+        let mut buck_events = Vec::with_capacity(batch.len());
+        for queued in batch {
+            match queued {
+                Queued::Event(Event::Buck(event), _) => buck_events.push(Arc::new(event)),
+                Queued::Event(Event::PartialResult(..), _) => {}
+                Queued::Event(Event::CommandResult(result), _) => {
+                    self.logs.write(Write::Events(&buck_events)).await;
+                    self.logs.write(Write::Result(&result)).await;
+                    return false;
+                }
+                Queued::Flush(flushed) => {
+                    self.write(&mem::take(&mut buck_events), true).await;
+                    let _ignored = flushed.send(());
+                }
+            }
+        }
+        self.write(&buck_events, self.shutting_down).await;
+        true
+    }
+
+    /// Writes `events` to the log, and flushes it if `flush`.
+    async fn write(&mut self, events: &[Arc<BuckEvent>], flush: bool) {
+        self.logs.write(Write::Events(events)).await;
+        if flush {
+            self.logs.write(Write::Flush).await;
+        }
+    }
+
+    async fn end(self) {
+        self.logs.exit().await;
+    }
+}
+
+/// Writes events to the log up to its end, and ends the log. `_active` lists the log as one
+/// that the daemon is writing until then.
+async fn write_events(mut writer: Writer, mut events: DaemonEventLogEvents, _active: ActiveLog) {
     let mut flush = tokio::time::interval(FLUSH_INTERVAL);
     let mut batch = Vec::new();
     let mut reported_large_queue = false;
-    while !logs.all_failed() {
+    while !writer.logs.all_failed() {
         tokio::select! {
             more = events.recv(&mut batch) => {
-                if !more || !write_batch(&mut logs, mem::take(&mut batch)).await {
+                if !more || !writer.write_batch(mem::take(&mut batch)).await {
                     break;
                 }
             }
             _ = flush.tick() => {
-                logs.write(Write::Flush).await;
+                writer.write_shutdown().await;
+                writer.write(&[], true).await;
                 if !reported_large_queue && events.queue.large.load(Ordering::Relaxed) {
                     reported_large_queue = true;
                     report_large_queue(&events.soft_errors);
@@ -477,7 +549,7 @@ async fn write_events(mut logs: Logs, mut events: DaemonEventLogEvents, _active:
             }
         }
     }
-    logs.exit().await;
+    writer.end().await;
 }
 
 /// Reports to a command that the writer of the daemon's event log of it has fallen far
@@ -518,6 +590,14 @@ mod tests {
     use super::*;
     use crate::active_commands::REGISTRY_TEST_LOCK;
 
+    /// Takes the daemon's list of logs for a test, with the daemon not shutting down.
+    fn active_logs_test(
+        guard: tokio::sync::MutexGuard<'static, ()>,
+    ) -> tokio::sync::MutexGuard<'static, ()> {
+        ACTIVE_LOGS.send_modify(|active| active.shutdown = None);
+        guard
+    }
+
     fn event(message: &str) -> Event {
         let message = buck2_data::ConsoleMessage {
             message: message.to_owned(),
@@ -552,12 +632,12 @@ mod tests {
         }
     }
 
-    /// The command's log in `dir`, which is open.
+    /// The writer of a command's log in `dir`, which is open.
     async fn open_writer(
         dir: &tempfile::TempDir,
         events: &DaemonEventLogEvents,
         trace_id: &TraceId,
-    ) -> buck2_error::Result<Logs> {
+    ) -> buck2_error::Result<Writer> {
         let dir = AbsNormPathBuf::try_from(dir.path().canonicalize()?)?;
         let client_ctx = ClientContext {
             working_dir: dir.to_string(),
@@ -578,7 +658,8 @@ mod tests {
             written_bytes,
         )?;
         log.open(trace_id.dupe(), SystemTime::now()).await?;
-        Ok(Logs::new(vec![log], &events.soft_errors))
+        let logs = Logs::new(vec![log], &events.soft_errors);
+        Ok(Writer::new(logs, trace_id))
     }
 
     /// The one log in `dir`.
@@ -665,7 +746,7 @@ mod tests {
     /// result then carries is the size of the file.
     #[tokio::test]
     async fn test_flush_writes_what_is_queued_to_the_file() -> buck2_error::Result<()> {
-        let _guard = REGISTRY_TEST_LOCK.lock().await;
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
         let dir = tempfile::tempdir()?;
         let (sink, events, _client) = sink(10);
         let flusher = sink.sender.flusher();
@@ -702,6 +783,9 @@ mod tests {
                     Some(buck2_data::instant_event::Data::ConsoleMessage(message)) => {
                         message.message.clone()
                     }
+                    Some(buck2_data::instant_event::Data::DaemonShutdown(shutdown)) => {
+                        format!("shutdown: {}", shutdown.reason)
+                    }
                     data => panic!("Unexpected event: {data:?}"),
                 },
                 data => panic!("Unexpected event: {data:?}"),
@@ -712,11 +796,47 @@ mod tests {
         Ok(written.collect())
     }
 
+    fn shutdown(reason: &str) -> buck2_data::DaemonShutdown {
+        buck2_data::DaemonShutdown {
+            reason: reason.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// A daemon that shuts down says so in the logs that it is writing, once, ahead of what
+    /// is queued for them.
+    #[tokio::test]
+    async fn test_shutdown_is_written_ahead_of_what_is_queued() -> buck2_error::Result<()> {
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
+        let dir = tempfile::tempdir()?;
+        let (_sink, events, _client) = sink(10);
+        let trace_id = TraceId::new();
+        let _active = ActiveLog::new(&trace_id);
+        let mut writer = open_writer(&dir, &events, &trace_id).await?;
+        let queued = |event| Queued::Event(event, 0);
+        let batch = vec![queued(event("a"))];
+        writer.write_batch(batch).await;
+
+        shutting_down(&shutdown("A test"));
+        // A daemon says so more than once: when it is killed, and when it starts to shut down.
+        shutting_down(&shutdown("Again"));
+        let result = Event::CommandResult(Box::default());
+        let batch = vec![queued(event("b")), queued(result)];
+        writer.write_batch(batch).await;
+        writer.end().await;
+
+        assert_eq!(
+            written(&dir).await?,
+            ["a", "shutdown: A test", "b", "result"]
+        );
+        Ok(())
+    }
+
     /// Commands can have the same trace id. The log of one stays listed when the log of the
     /// other is ended.
     #[tokio::test]
     async fn test_log_stays_listed_when_another_ends() {
-        let _guard = REGISTRY_TEST_LOCK.lock().await;
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
         let trace_id = TraceId::new();
         let listed = || {
             let active = ACTIVE_LOGS.borrow();
@@ -734,7 +854,7 @@ mod tests {
     /// `end_logs` waits for the logs that the daemon is writing to be ended.
     #[tokio::test]
     async fn test_logs_are_ended_before_the_daemon_exits() -> buck2_error::Result<()> {
-        let _guard = REGISTRY_TEST_LOCK.lock().await;
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
         let dir = tempfile::tempdir()?;
         let (sink, events, _client) = sink(10);
         let trace_id = TraceId::new();
@@ -750,6 +870,34 @@ mod tests {
         end_logs(tokio::time::Instant::now() + Duration::from_secs(60)).await;
 
         assert_eq!(written(&dir).await?, ["a", "result"]);
+        Ok(())
+    }
+
+    /// Once the daemon is shutting down, what is written to a log is in its file at once.
+    #[tokio::test]
+    async fn test_log_is_flushed_after_every_batch_once_shutting_down() -> buck2_error::Result<()> {
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
+        let dir = tempfile::tempdir()?;
+        let (_sink, events, _client) = sink(10);
+        let written_bytes = events.queue.written_bytes.dupe();
+        let mut writer = open_writer(&dir, &events, &TraceId::new()).await?;
+        let queued = |event| Queued::Event(event, 0);
+        let file_bytes = || log_file(&dir).metadata().unwrap().len();
+
+        writer.write(&[], true).await;
+        let before = file_bytes();
+        // Not flushed: the file is as it was.
+        writer.write_batch(vec![queued(event("a"))]).await;
+        assert_eq!(file_bytes(), before);
+
+        shutting_down(&shutdown("A test"));
+        writer.write_batch(Vec::new()).await;
+        let at_shutdown = file_bytes();
+        assert!(at_shutdown > before);
+
+        writer.write_batch(vec![queued(event("b"))]).await;
+        assert!(file_bytes() > at_shutdown);
+        assert_eq!(written_bytes.load(Ordering::Relaxed), file_bytes());
         Ok(())
     }
 

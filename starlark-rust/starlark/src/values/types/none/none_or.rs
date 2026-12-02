@@ -34,7 +34,8 @@ use crate::values::type_expr::StarlarkTypeExpr;
 /// whose `None` is Starlark's.
 ///
 /// It is not itself a type. Where a type is written, as in a
-/// [`ValueOf`] or as the item type of a container, `None | T` is `Either<NoneType, T>`.
+/// [`ValueOf`] or as the item type of a container, `None | T` is `Either<NoneType, T>`. A
+/// handle of that type is read as an [`Option`] with [`ValueOf::into_option`].
 #[derive(
     Debug,
     Eq,
@@ -95,6 +96,33 @@ impl<'v, T: UnpackValue<'v>> UnpackValue<'v> for NoneOr<T> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, Either<NoneType, T>> {
+    /// The value as a Rust [`Option`]: [`None`] if it is `None`, and otherwise the value as a
+    /// `T`.
+    ///
+    /// The value is tested for `None` and for nothing else, where [`get`](ValueOf::get) also
+    /// tests it for `T`: a value of `None | T` that is not `None` is a `T`. `None` is not
+    /// read as a `T`, also where `T` takes `None`.
+    #[inline]
+    pub fn into_option(self) -> Option<ValueOf<'v, T>> {
+        let value = self.to_value();
+        if value.is_none() {
+            None
+        } else {
+            Some(ValueOf::new_unchecked(value))
+        }
+    }
+
+    /// `None` for [`None`], and otherwise the value.
+    #[inline]
+    pub fn from_option(value: Option<ValueOf<'v, T>>) -> Self {
+        match value {
+            None => ValueOf::left(ValueOf::new_none()),
+            Some(value) => ValueOf::right(value),
+        }
+    }
+}
+
 impl<'v, T: AllocValue<'v>> AllocValue<'v> for NoneOr<T> {
     type Type = Either<NoneType, T::Type>;
 
@@ -114,5 +142,28 @@ impl<'fv, T: AllocFrozenValue<'fv>> AllocFrozenValue<'fv> for NoneOr<T> {
             NoneOr::None => ValueOf::left(NoneType.alloc_frozen_value(heap)),
             NoneOr::Other(x) => ValueOf::right(x.alloc_frozen_value(heap)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use either::Either;
+
+    use crate::values::Heap;
+    use crate::values::ValueOf;
+    use crate::values::none::NoneType;
+    use crate::values::string::StarlarkStr;
+
+    #[test]
+    fn test_handle_as_option() {
+        Heap::temp(|heap| {
+            let none = ValueOf::<Either<NoneType, StarlarkStr>>::from_option(None);
+            assert!(none.to_value().is_none());
+            assert!(none.into_option().is_none());
+
+            let some =
+                ValueOf::<Either<NoneType, StarlarkStr>>::from_option(Some(heap.alloc_str("a")));
+            assert_eq!(Some("a"), some.into_option().map(|s| s.as_str()));
+        });
     }
 }

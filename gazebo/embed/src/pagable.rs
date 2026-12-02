@@ -41,6 +41,7 @@ use crate::Embed;
 use crate::Emplace;
 use crate::InsertionMap;
 use crate::SelfDescribing;
+use crate::Slice2;
 use crate::SortedMap;
 use crate::ThinArc;
 use crate::ThinBox;
@@ -122,6 +123,38 @@ impl<'de, T: ?Sized + PagableEmbedDeserialize<'de>> PagableEmbedDeserialize<'de>
             builders.push(T::pagable_deserialize_builder(deserializer)?);
         }
         Ok(builders)
+    }
+}
+
+/// The length, then each pair: the encoding of `buck2_util`'s `Vec2`.
+impl<A: PagableSerialize, B: PagableSerialize> PagableSerialize for Slice2<A, B> {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        usize::serialize(&self.len(), serializer.serde())?;
+        for (a, b) in self.iter() {
+            a.pagable_serialize(serializer)?;
+            b.pagable_serialize(serializer)?;
+        }
+        Ok(())
+    }
+}
+
+impl<'de, A: PagableDeserialize<'de>, B: PagableDeserialize<'de>> PagableEmbedDeserialize<'de>
+    for Slice2<A, B>
+{
+    type Deserialized = Vec<(A, B)>;
+
+    fn pagable_deserialize_builder<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Vec<(A, B)>> {
+        let len = usize::deserialize(deserializer.serde())?;
+        let mut pairs = Vec::with_capacity(len);
+        for _ in 0..len {
+            pairs.push((
+                A::pagable_deserialize(deserializer)?,
+                B::pagable_deserialize(deserializer)?,
+            ));
+        }
+        Ok(pairs)
     }
 }
 

@@ -26,6 +26,7 @@ use crate::ErasedThinArc;
 use crate::FromIter;
 use crate::InsertionMap;
 use crate::SelfDescribing;
+use crate::Slice2;
 use crate::SortedMap;
 use crate::ThinArc;
 use crate::ThinBox;
@@ -632,6 +633,69 @@ fn sorted_map() {
 }
 
 #[test]
+fn slice2() {
+    // `u8`s then `u64`s: the second half is realigned after the first.
+    let s: Box<Slice2<u8, u64>> = alloc_box(vec![(1u8, 10u64), (2, 20), (3, 30)]);
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.a(), &[1, 2, 3]);
+    assert_eq!(s.b(), &[10, 20, 30]);
+    assert_eq!(s.get(1), Some((&2, &20)));
+    assert_eq!(s.get(3), None);
+    assert_eq!(
+        s.iter().collect::<Vec<_>>(),
+        vec![(&1, &10), (&2, &20), (&3, &30)]
+    );
+    assert_eq!(mem::size_of_val(&*s), Slice2::<u8, u64>::size_for(3));
+    assert_eq!(
+        mem::size_of_val(&*s),
+        32,
+        "4-byte count, 3 bytes, pad to 8, 24 bytes"
+    );
+
+    let halves: Box<Slice2<u8, u64>> = alloc_box((vec![1u8, 2, 3], vec![10u64, 20, 30]));
+    assert_eq!(halves, s);
+    let iter: Box<Slice2<u8, u64>> = alloc_box(FromIter::new((1u8..=3).zip([10u64, 20, 30])));
+    assert_eq!(iter, s);
+    let copy: Box<Slice2<u8, u64>> = alloc_box(&*s);
+    assert_eq!(copy, s);
+    assert_eq!(format!("{s:?}"), "[(1, 10), (2, 20), (3, 30)]");
+
+    let empty: Box<Slice2<u8, u64>> = alloc_box(Vec::new());
+    assert!(empty.is_empty());
+    assert_eq!(mem::size_of_val(&*empty), 8);
+}
+
+#[test]
+fn slice2_drops_both_halves() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let pairs: Vec<(Counted, Counted)> = (0..3)
+        .map(|_| (Counted(counter.clone()), Counted(counter.clone())))
+        .collect();
+    let s: Box<Slice2<Counted, Counted>> = alloc_box(pairs);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
+    drop(s);
+    assert_eq!(counter.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+#[should_panic(expected = "equally long")]
+fn slice2_halves_must_match() {
+    let mismatched: Box<Slice2<u8, u64>> = alloc_box((vec![1u8], vec![10u64, 20]));
+    drop(mismatched);
+}
+
+// Only a 64-bit `usize` can count more elements than fit.
+#[cfg(target_pointer_width = "64")]
+#[test]
+#[should_panic(expected = "slice too large to embed")]
+fn slice2_count_must_fit() {
+    // Zero-sized pairs take no bytes, so only the count limits how many there are.
+    let pairs = FromIter::new((0..1usize << 32).map(|_| ((), ())));
+    let too_many: Box<Slice2<(), ()>> = alloc_box(pairs);
+    drop(too_many);
+}
+
+#[test]
 fn large_map_uses_index() {
     let mut map = MiniMutInsertionMap::new();
     for k in 0..1000u32 {
@@ -1042,6 +1106,7 @@ mod pagable_tests {
     use crate::Embed;
     use crate::Emplace;
     use crate::InsertionMap;
+    use crate::Slice2;
     use crate::SortedMap;
     use crate::ThinArc;
     use crate::ThinBox;
@@ -1065,6 +1130,7 @@ mod pagable_tests {
         words: DynSlice<str>,
         map: InsertionMap<u32, String>,
         sorted: SortedMap<String, u8>,
+        pairs: Slice2<u8, String>,
     }
 
     fn roundtrip<T: ?Sized + PagableSerialize, O: for<'de> PagableDeserialize<'de>>(v: &T) -> O {
@@ -1094,6 +1160,7 @@ mod pagable_tests {
             words: vec!["x", "yy"],
             map,
             sorted,
+            pairs: vec![(1, "one".to_owned()), (2, "two".to_owned())],
         }
     }
 
@@ -1104,6 +1171,7 @@ mod pagable_tests {
         assert_eq!(b, r);
         assert_eq!(b.map().keys().copied().collect::<Vec<_>>(), vec![2, 1]);
         assert_eq!(b.sorted().get("b"), Some(&2));
+        assert_eq!(b.pairs().get(1), Some((&2, &"two".to_owned())));
         // `Arc` has its own framing (identity), so an `Arc` goes in and an `Arc` comes out.
         let a0: Arc<Root> = root().into();
         let a: Arc<Root> = roundtrip(&a0);

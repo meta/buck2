@@ -21,7 +21,8 @@
 //! - A **value type** is a `!Sized` Rust type describing the heap-side layout, implementing
 //!   [`Embed`]. `&Foo`, `Box<Foo>`, `Arc<Foo>`, `size_of_val` and `drop_in_place` all mean what
 //!   they normally mean. [`str`], `[T]`, [`DynSlice<T>`] (a slice of unsized things),
-//!   [`InsertionMap<K, V>`] and [`SortedMap<K, V>`] are value types, as is every `Sized` type
+//!   [`Slice2<A, B>`] (pairs stored as two slices), [`InsertionMap<K, V>`] and
+//!   [`SortedMap<K, V>`] are value types, as is every `Sized` type
 //!   (it embeds as itself), and so is every struct the [`embed`] macro generates.
 //! - A **builder** implements [`Emplace<T>`] for a value type `T`: it knows the size a value will
 //!   take and writes the value into memory somebody else allocated. `Vec<T>`, `&[T]` and
@@ -128,6 +129,7 @@ mod map;
 #[cfg(feature = "pagable_dep")]
 pub mod pagable;
 mod slice;
+mod slice2;
 mod str_newtype;
 #[cfg(feature = "strong_hash")]
 mod strong_hash;
@@ -150,6 +152,7 @@ pub use crate::map::InsertionMap;
 pub use crate::map::SortedMap;
 pub use crate::map::UniqueHashed;
 pub use crate::slice::FromIter;
+pub use crate::slice2::Slice2;
 pub use crate::thin_arc::ErasedThinArc;
 pub use crate::thin_arc::ThinArc;
 pub use crate::thin_arc::alloc_thin_arc;

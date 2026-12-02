@@ -1090,6 +1090,7 @@ fn is_syntactically_unsized(ty: &Type) -> bool {
                     let name = s.ident.to_string();
                     name == "str"
                         || name == "DynSlice"
+                        || name == "Slice2"
                         || name == "InsertionMap"
                         || name == "SortedMap"
                 })

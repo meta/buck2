@@ -107,10 +107,69 @@ fn hex_len(function: DigestFunction) -> usize {
     }
 }
 
+/// Where the server reports that an action it was asked to execute needs blobs it does not
+/// have. REAPI allows the first, and says to report a failure to run an action in the second;
+/// the third is an operation's own error, which servers also use.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MissingInputsReport {
+    /// The status the `Execute` call fails with.
+    ExecuteCall,
+    /// The `status` of the `ExecuteResponse` of the finished operation.
+    ExecuteResponse,
+    /// The `error` of the finished operation.
+    OperationError,
+}
+
+/// `google.rpc.PreconditionFailure`, from `google/rpc/error_details.proto`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct PreconditionFailure {
+    #[prost(message, repeated, tag = "1")]
+    pub(crate) violations: Vec<Violation>,
+}
+
+/// `google.rpc.PreconditionFailure.Violation`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct Violation {
+    #[prost(string, tag = "1")]
+    pub(crate) r#type: String,
+    #[prost(string, tag = "2")]
+    pub(crate) subject: String,
+    #[prost(string, tag = "3")]
+    pub(crate) description: String,
+}
+
+/// A `FAILED_PRECONDITION` status with `violations` as its `PreconditionFailure` detail.
+pub(crate) fn precondition_failure(message: &str, violations: Vec<Violation>) -> Status {
+    Status {
+        code: Code::FailedPrecondition as i32,
+        message: message.to_owned(),
+        details: vec![prost_types::Any {
+            type_url: "type.googleapis.com/google.rpc.PreconditionFailure".to_owned(),
+            value: PreconditionFailure { violations }.encode_to_vec(),
+        }],
+    }
+}
+
+/// The `MISSING` violation that names `digest` of `function`, as REAPI writes it.
+pub(crate) fn missing_violation(function: DigestFunction, digest: &TDigest) -> Violation {
+    let segment = match function {
+        DigestFunction::Sha1 | DigestFunction::Sha256 => "",
+        DigestFunction::Blake3 => "blake3/",
+    };
+    Violation {
+        r#type: "MISSING".to_owned(),
+        subject: format!("blobs/{segment}{}/{}", digest.hash, digest.size_in_bytes),
+        description: String::new(),
+    }
+}
+
 #[derive(Default)]
 struct State {
     blobs: HashMap<(DigestFunction, String), Vec<u8>>,
     action_results: HashMap<(DigestFunction, String), ActionResult>,
+    /// The blobs that executing an action needs besides the action itself, by the hash of the
+    /// action.
+    inputs: HashMap<String, Vec<TDigest>>,
     /// The messages of the requests so far, encoded, with the name of their call.
     requests: Vec<(&'static str, Vec<u8>)>,
 }
@@ -121,6 +180,7 @@ pub(crate) struct FakeServer {
     functions: Vec<DigestFunction>,
     capabilities: ServerCapabilities,
     keeps_its_capabilities_to_itself: bool,
+    missing_inputs_report: MissingInputsReport,
 }
 
 impl FakeServer {
@@ -157,7 +217,27 @@ impl FakeServer {
             functions: functions.to_vec(),
             capabilities,
             keeps_its_capabilities_to_itself: false,
+            missing_inputs_report: MissingInputsReport::ExecuteCall,
         }
+    }
+
+    /// The server as one that reports the inputs an action is missing in `report`.
+    pub(crate) fn reporting_missing_inputs_in(mut self, report: MissingInputsReport) -> Self {
+        self.missing_inputs_report = report;
+        self
+    }
+
+    /// Makes executing `action` need `inputs` in the CAS, under the function of the request.
+    pub(crate) fn needing(&self, action: &TDigest, inputs: &[TDigest]) {
+        let mut state = self.state.lock().unwrap();
+        state.inputs.insert(action.hash.clone(), inputs.to_vec());
+    }
+
+    /// Drops the blob of `digest` under `function`, as a server does when its CAS evicts or
+    /// loses it.
+    pub(crate) fn lose(&self, function: DigestFunction, digest: &TDigest) {
+        let mut state = self.state.lock().unwrap();
+        state.blobs.remove(&(function, digest.hash.clone()));
     }
 
     /// The server as one that is a cache and does not execute.
@@ -567,7 +647,9 @@ impl Execution for FakeServer {
     type WaitExecutionStream = BoxStream<'static, Result<Operation, tonic::Status>>;
 
     /// Runs an action that is in the CAS under the function of the request: it is done by
-    /// the time it is asked for.
+    /// the time it is asked for. If the CAS lacks any of the action's inputs, the server fails
+    /// it with `FAILED_PRECONDITION` and a `MISSING` violation for each, in the place it is
+    /// set to report them in.
     async fn execute(
         &self,
         request: Request<ExecuteRequest>,
@@ -580,10 +662,50 @@ impl Execution for FakeServer {
                 "The action is not in the CAS",
             ));
         }
-        let response = ExecuteResponse {
-            result: Some(empty_action_result()),
-            ..Default::default()
+        let inputs = {
+            let state = self.state.lock().unwrap();
+            state.inputs.get(&digest.hash).cloned().unwrap_or_default()
         };
+        let violations: Vec<Violation> = inputs
+            .iter()
+            .filter(|input| self.blob(function, input).is_none())
+            .map(|input| missing_violation(function, input))
+            .collect();
+        let (response, error) = if violations.is_empty() {
+            let response = ExecuteResponse {
+                result: Some(empty_action_result()),
+                ..Default::default()
+            };
+            (response, None)
+        } else {
+            let status = precondition_failure("Inputs are not in the CAS", violations);
+            match self.missing_inputs_report {
+                MissingInputsReport::ExecuteCall => {
+                    return Err(tonic::Status::with_details(
+                        Code::FailedPrecondition,
+                        status.message.clone(),
+                        status.encode_to_vec().into(),
+                    ));
+                }
+                MissingInputsReport::ExecuteResponse => {
+                    let response = ExecuteResponse {
+                        status: Some(status),
+                        ..Default::default()
+                    };
+                    (response, None)
+                }
+                MissingInputsReport::OperationError => (ExecuteResponse::default(), Some(status)),
+            }
+        };
+        if let Some(status) = error {
+            let done = Operation {
+                name: "operations/1".to_owned(),
+                done: true,
+                result: Some(operation::Result::Error(status)),
+                ..Default::default()
+            };
+            return Ok(Response::new(futures::stream::iter([Ok(done)]).boxed()));
+        }
         let done = Operation {
             name: "operations/1".to_owned(),
             done: true,

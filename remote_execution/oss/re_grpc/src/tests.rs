@@ -33,6 +33,8 @@ use crate::digest::DigestFunction;
 use crate::digest::DigestFunctions;
 use crate::digest::TDigest;
 use crate::digest::UnsupportedDigestFunction;
+use crate::error::REClientError;
+use crate::error::TCode;
 use crate::metadata::RemoteExecutionMetadata;
 use crate::request::ActionResultRequest;
 use crate::request::DownloadRequest;
@@ -42,6 +44,7 @@ use crate::request::InlinedBlobWithDigest;
 use crate::request::UploadRequest;
 use crate::request::WriteActionResultRequest;
 use crate::testing::FakeServer;
+use crate::testing::MissingInputsReport;
 use crate::testing::digest_of;
 
 /// Blobs smaller than this go in a batch, and others in a stream.
@@ -601,5 +604,78 @@ async fn test_a_cache_that_does_not_give_its_capabilities_is_not_waited_for() ->
         count::<BatchUpdateBlobsRequest>(&cache, "BatchUpdateBlobs"),
         1
     );
+    Ok(())
+}
+
+/// What a build does to run an action: uploads those of the action and its inputs that the
+/// client says the server does not have, and executes the action. When the server says that the
+/// action's inputs are not all there, it does that once more.
+async fn run_action(client: &REClient, blobs: &[(&[u8], &TDigest)]) -> anyhow::Result<()> {
+    let (_, action) = blobs[0];
+    let digests: Vec<&TDigest> = blobs.iter().map(|(_, digest)| *digest).collect();
+    let mut attempts = 2;
+    loop {
+        attempts -= 1;
+        let missing = missing(client, &digests).await?;
+        let upload_now: Vec<(&[u8], &TDigest)> = blobs
+            .iter()
+            .copied()
+            .filter(|(_, digest)| missing.contains(*digest))
+            .collect();
+        upload(client, &upload_now).await?;
+        match execute(client, action).await {
+            Err(error)
+                if attempts > 0
+                    && error
+                        .downcast_ref::<REClientError>()
+                        .is_some_and(|error| error.code == TCode::FAILED_PRECONDITION) => {}
+            result => return result,
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_an_input_the_server_lost_is_uploaded_again_once_execute_names_it_missing()
+-> anyhow::Result<()> {
+    let function = DigestFunction::Sha256;
+    for report in [
+        MissingInputsReport::ExecuteCall,
+        MissingInputsReport::ExecuteResponse,
+        MissingInputsReport::OperationError,
+    ] {
+        let server = FakeServer::new(&[function]).reporting_missing_inputs_in(report);
+        let client = connect(&server, [function]).await?;
+        let action = digest_of(function, b"action");
+        let input = digest_of(function, b"input");
+        let blobs: [(&[u8], &TDigest); 2] = [(b"action", &action), (b"input", &input)];
+        server.needing(&action, &[input.clone()]);
+        run_action(&client, &blobs).await?;
+        assert_eq!(missing(&client, &[&action, &input]).await?, HashSet::new());
+
+        // The server loses the input after the client was told it has it, so the client
+        // does not upload it before it executes the action again. The server then says it is
+        // missing, and the client asks again rather than believing what it was told before.
+        server.lose(function, &input);
+        let uploads = count::<BatchUpdateBlobsRequest>(&server, "BatchUpdateBlobs");
+        run_action(&client, &blobs)
+            .await
+            .map_err(|error| error.context(format!("reported in {report:?}")))?;
+
+        assert_eq!(server.blob(function, &input), Some(b"input".to_vec()));
+        let uploaded_again = server.requests::<BatchUpdateBlobsRequest>("BatchUpdateBlobs");
+        let uploaded_again: Vec<Digest> = uploaded_again[uploads..]
+            .iter()
+            .flat_map(|request| request.requests.iter())
+            .filter_map(|blob| blob.digest.clone())
+            .collect();
+        assert_eq!(
+            uploaded_again,
+            [Digest {
+                hash: input.hash.clone(),
+                size_bytes: input.size_in_bytes,
+            }],
+            "reported in {report:?}"
+        );
+    }
     Ok(())
 }

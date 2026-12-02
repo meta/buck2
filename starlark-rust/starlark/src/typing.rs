@@ -65,6 +65,7 @@ pub use oracle::traits::OperatorSignature;
 pub use oracle::traits::TypingBinOp;
 pub use oracle::traits::TypingUnOp;
 pub use predicate::TyPredicate;
+pub use recursive::TyRecursive;
 pub use starlark_value::TyStarlarkValue;
 pub use structs::TyStruct;
 pub use ty::Approximation;

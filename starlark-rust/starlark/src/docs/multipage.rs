@@ -127,7 +127,7 @@ impl<'a> PageRender<'a> {
     fn linked_ty(&self) -> Option<&Ty> {
         let ty = self.ty.as_ref()?;
         let linked = match ty.iter_union() {
-            [TyBasic::Nominal(_) | TyBasic::Predicate(_)] => true,
+            [TyBasic::Nominal(_) | TyBasic::Predicate(_) | TyBasic::Recursive(_)] => true,
             [TyBasic::Custom(c)] => c.as_name().is_some_and(|name| name == c.to_string()),
             _ => false,
         };

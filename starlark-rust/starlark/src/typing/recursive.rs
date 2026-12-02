@@ -26,20 +26,11 @@ use allocative::Allocative;
 use dupe::Dupe;
 use pagable::Pagable;
 use pagable::pagable_typetag;
-use starlark_syntax::codemap::Span;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
-use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
-use crate::typing::call_args::TyCallArgs;
-use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
 use crate::typing::error::InternalError;
-use crate::typing::error::TypingNoContextError;
-use crate::typing::error::TypingNoContextOrInternalError;
-use crate::typing::error::TypingOrInternalError;
 use crate::values::Value;
 use crate::values::recursive_type::RecursiveType;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
@@ -64,9 +55,8 @@ impl TypeMatcher for IsRecursive {
 /// It is not the expression: it prints as its name, and it is unfolded to the expression only
 /// where it is compared with another type, one step at a time. What is done with a value of
 /// the type is not checked. There is one recursive type per name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Allocative, Pagable)]
-#[pagable_typetag(TyCustomDyn)]
-pub(crate) struct TyRecursive {
+#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq, Hash, Allocative, Pagable)]
+pub struct TyRecursive {
     recursive: RecursiveType,
 }
 
@@ -90,6 +80,10 @@ impl TyRecursive {
     pub(crate) fn recursive(&self) -> RecursiveType {
         self.recursive
     }
+
+    pub(crate) fn name(&self) -> &'static str {
+        self.recursive.name()
+    }
 }
 
 impl Display for TyRecursive {
@@ -98,67 +92,28 @@ impl Display for TyRecursive {
     }
 }
 
-impl TyCustomImpl for TyRecursive {
-    fn as_name(&self) -> Option<&str> {
-        Some(self.recursive.name())
-    }
-
-    fn validate_call(
-        &self,
-        _span: Span,
-        _args: &TyCallArgs,
-        _oracle: TypingOracleCtx,
-    ) -> Result<Ty, TypingOrInternalError> {
-        Ok(Ty::any())
-    }
-
-    fn as_callable(&self) -> Option<TyCallable> {
-        Some(TyCallable::any())
-    }
-
-    fn bin_op(
-        &self,
-        _bin_op: TypingBinOp,
-        _rhs: &TyBasic,
-        _ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        Ok(Ty::any())
-    }
-
-    fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
-        Ok(Ty::any())
-    }
-
-    fn index(
-        &self,
-        _item: &TyBasic,
-        _ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        Ok(Ty::any())
-    }
-
-    fn attribute(&self, _attr: &str) -> Result<Ty, TypingNoContextError> {
-        Ok(Ty::any())
-    }
-
-    fn intersects_with(
+impl TyRecursive {
+    /// Whether a value of this type may be of `other`, as far as this type knows. Not asked
+    /// of a type and itself.
+    pub(crate) fn intersects_one_side(
         &self,
         other: &TyBasic,
         ctx: TypingOracleCtx,
     ) -> Result<bool, InternalError> {
         // Another recursive type is "maybe": two names could unfold into each other forever.
-        if let TyBasic::Custom(other) = other {
-            if other.0.as_any().is::<TyRecursive>() {
-                return Ok(true);
-            }
+        if let TyBasic::Recursive(_) = other {
+            return Ok(true);
         }
         // The type takes what its expression takes. The expression mentions the type only
         // under a container, and each step into a container looks at an item type of `other`,
         // so this ends.
-        ctx.intersects(&self.recursive.unfolded(), &Ty::basic(other.dupe()))
+        Ok(
+            ctx.intersects(&self.recursive.unfolded(), &Ty::basic(other.dupe()))?
+                || matches!(other, TyBasic::Callable(_)),
+        )
     }
 
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
+    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
         factory.alloc(IsRecursive {
             recursive: self.recursive,
         })

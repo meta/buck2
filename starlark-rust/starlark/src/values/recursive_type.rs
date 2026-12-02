@@ -34,6 +34,7 @@ use std::hash::Hasher;
 use pagable::StaticValue;
 
 use crate::typing::Ty;
+use crate::typing::TyBasic;
 use crate::typing::recursive::TyRecursive;
 use crate::values::StarlarkTypeExpr;
 use crate::values::Value;
@@ -136,7 +137,7 @@ pub trait StarlarkRecursiveType: for<'v> StarlarkTypeExpr<'v> + 'static {
 /// The `Ty` of the recursive type `T`: a named type, which the typechecker unfolds to its
 /// expression where it compares it with another type.
 pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
-    Ty::custom(TyRecursive::new(T::RECURSIVE_TYPE))
+    Ty::basic(TyBasic::Recursive(TyRecursive::new(T::RECURSIVE_TYPE)))
 }
 
 /// Declares a [recursive type](crate::values::recursive_type): a name for a type expression

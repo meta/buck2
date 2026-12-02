@@ -205,32 +205,35 @@ impl<'v> StarlarkDeserialize<'v> for FrozenEnumType<'v> {
     }
 }
 
-impl<'v> EnumType<'v> {
-    pub(super) fn new(
-        elements: Vec<StringValue<'v>>,
-        heap: Heap<'v>,
+impl<'v, V: EnumVariant> EnumTypeGen<'v, V> {
+    /// An enum type and its values, which point at each other. `alloc_type` and
+    /// `alloc_value` allocate them, in the heap of `elements`.
+    fn new_with(
         id: TypeInstanceId,
-    ) -> crate::Result<ValueTyped<'v, EnumType<'v>>> {
+        ty_enum_data: V,
+        elements: Vec<StringValue<'v>>,
+        alloc_type: impl FnOnce(Self) -> ValueTyped<'v, Self>,
+        alloc_value: impl Fn(EnumValue<'v>) -> Value<'v>,
+    ) -> crate::Result<ValueTyped<'v, Self>>
+    where
+        Self: StarlarkValue<'v>,
+    {
         // We are constructing the enum and all elements in one go.
         // They both point at each other, which adds to the complexity.
-        let typ = heap.alloc_representation(EnumType {
+        let typ = alloc_type(EnumTypeGen {
             id,
-            ty_enum_data: EnumVariantUnfrozen {
-                data: OnceCell::new(),
-            },
+            ty_enum_data,
             elements: UnsafeCell::new(SmallMap::new()),
         });
 
         let mut res = SmallMap::with_capacity(elements.len());
         for (i, x) in elements.iter().enumerate() {
-            let v = heap
-                .alloc(EnumValue {
-                    id,
-                    typ: typ.to_value(),
-                    index: i as i32,
-                    value: x.to_value(),
-                })
-                .to_value();
+            let v = alloc_value(EnumValue {
+                id,
+                typ: typ.to_value(),
+                index: i as i32,
+                value: x.to_value(),
+            });
             if res.insert_hashed(x.to_value().get_hashed()?, v).is_some() {
                 return Err(crate::Error::new_other(EnumError::DuplicateEnumValue(
                     x.to_string(),
@@ -244,6 +247,24 @@ impl<'v> EnumType<'v> {
             *typ.elements.get() = res;
         }
         Ok(typ)
+    }
+}
+
+impl<'v> EnumType<'v> {
+    pub(super) fn new(
+        elements: Vec<StringValue<'v>>,
+        heap: Heap<'v>,
+        id: TypeInstanceId,
+    ) -> crate::Result<ValueTyped<'v, EnumType<'v>>> {
+        Self::new_with(
+            id,
+            EnumVariantUnfrozen {
+                data: OnceCell::new(),
+            },
+            elements,
+            |typ| heap.alloc_representation(typ),
+            |value| heap.alloc(value).to_value(),
+        )
     }
 }
 
@@ -262,62 +283,15 @@ impl<'v, V: EnumVariant + ?Sized> EnumTypeGen<'v, V> {
     /// What `export_as` does: give the type its name, once.
     fn export_as(&self, variable_name: &str) -> crate::Result<()> {
         self.ty_enum_data.get_or_init_ty(&|| {
-            let ty_enum_value = Ty::custom(TyUser::new(
-                variable_name.to_owned(),
-                TyStarlarkValue::new::<EnumValue>(),
-                self.id,
-                TyUserParams {
-                    matcher: Some(TypeMatcherFactory::new(EnumTypeMatcher { id: self.id })),
-                    ..TyUserParams::default()
-                },
-            )?);
-
             // The unwrap here is safe because the new() method requires the elements be
             // of type StringValue<'v>
-            let fields_map: MiniFixedSortedMap<String, Ty> = self
-                .elements()
-                .keys()
-                .map(|key| {
-                    (
-                        key.to_value().unpack_str().unwrap().to_owned(),
-                        ty_enum_value.dupe(),
-                    )
-                })
-                .collect();
-
-            let ty_enum_type = Ty::custom(TyUser::new(
-                format!("enum[{variable_name}]"),
-                TyStarlarkValue::new::<EnumType>(),
-                TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &self.id),
-                TyUserParams {
-                    fields: TyUserFields {
-                        known: fields_map,
-                        unknown: false,
-                    },
-                    index: Some(TyUserIndex {
-                        index: Ty::int(),
-                        result: ty_enum_value.dupe(),
-                    }),
-                    iter_item: Some(ty_enum_value.dupe()),
-                    callable: Some(TyCallable::new(
-                        ParamSpec::pos_only(
-                            [
-                                // TODO(nga): we can do better parameter type.
-                                Ty::any(),
-                            ],
-                            [],
-                        ),
-                        ty_enum_value.dupe(),
-                    )),
-                    ..TyUserParams::default()
-                },
-            )?);
-            Ok(Arc::new(TyEnumData {
-                name: variable_name.to_owned(),
-                id: self.id,
-                ty_enum_value,
-                ty_enum_type,
-            }))
+            named_type_data(
+                variable_name,
+                self.id,
+                self.elements()
+                    .keys()
+                    .map(|key| key.to_value().unpack_str().unwrap()),
+            )
         })
     }
 
@@ -330,6 +304,62 @@ impl<'v, V: EnumVariant + ?Sized> EnumTypeGen<'v, V> {
             ))),
         }
     }
+}
+
+/// What an enum type called `name` knows once it has the name: the name, and the types of a
+/// value and of the type itself.
+fn named_type_data<'a>(
+    name: &str,
+    id: TypeInstanceId,
+    elements: impl Iterator<Item = &'a str>,
+) -> crate::Result<Arc<TyEnumData>> {
+    let ty_enum_value = Ty::custom(TyUser::new(
+        name.to_owned(),
+        TyStarlarkValue::new::<EnumValue>(),
+        id,
+        TyUserParams {
+            matcher: Some(TypeMatcherFactory::new(EnumTypeMatcher { id })),
+            ..TyUserParams::default()
+        },
+    )?);
+
+    let fields_map: MiniFixedSortedMap<String, Ty> = elements
+        .map(|element| (element.to_owned(), ty_enum_value.dupe()))
+        .collect();
+
+    let ty_enum_type = Ty::custom(TyUser::new(
+        format!("enum[{name}]"),
+        TyStarlarkValue::new::<EnumType>(),
+        TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &id),
+        TyUserParams {
+            fields: TyUserFields {
+                known: fields_map,
+                unknown: false,
+            },
+            index: Some(TyUserIndex {
+                index: Ty::int(),
+                result: ty_enum_value.dupe(),
+            }),
+            iter_item: Some(ty_enum_value.dupe()),
+            callable: Some(TyCallable::new(
+                ParamSpec::pos_only(
+                    [
+                        // TODO(nga): we can do better parameter type.
+                        Ty::any(),
+                    ],
+                    [],
+                ),
+                ty_enum_value.dupe(),
+            )),
+            ..TyUserParams::default()
+        },
+    )?);
+    Ok(Arc::new(TyEnumData {
+        name: name.to_owned(),
+        id,
+        ty_enum_value,
+        ty_enum_type,
+    }))
 }
 
 /// An enum type in either of its representations.

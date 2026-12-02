@@ -375,7 +375,6 @@ impl TyStarlarkValue {
         self == TyStarlarkValue::new::<Tuple>()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_set(self) -> bool {
         self == TyStarlarkValue::new::<FrozenSet>()
     }

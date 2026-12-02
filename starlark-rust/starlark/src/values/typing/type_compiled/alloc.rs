@@ -41,7 +41,6 @@ use crate::values::typing::type_compiled::matchers::IsSetOf;
 use crate::values::typing::type_compiled::matchers::IsStr;
 use crate::values::typing::type_compiled::matchers::IsType;
 use crate::values::typing::type_compiled::matchers::StarlarkTypeIdMatcher;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 /// Allocate runtime type matcher, either in starlark heap or in malloc.
 pub trait TypeMatcherAlloc: Sized {
@@ -53,9 +52,6 @@ pub trait TypeMatcherAlloc: Sized {
 
     /// Allocate a matcher for a custom type.
     fn custom(self, custom: &TyCustom) -> Self::Result;
-
-    /// Allocate from a [`TypeMatcherFactory`].
-    fn from_type_matcher_factory(self, factory: &TypeMatcherFactory) -> Self::Result;
 
     // Now the utilities.
 

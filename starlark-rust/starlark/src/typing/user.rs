@@ -42,7 +42,6 @@ use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 use crate::values::typing::type_compiled::matchers::UserTypeMatcher;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 #[derive(Debug, thiserror::Error)]
 enum TyUserError {
@@ -78,8 +77,6 @@ impl TyUserIndex {
 pub struct TyUserParams {
     /// Super types for this type (`base` is included in this list implicitly).
     pub supertypes: Vec<TyBasic>,
-    /// Runtime type matcher for this type (use `TyStarlarkValue` matcher if not specified).
-    pub matcher: Option<TypeMatcherFactory>,
     /// The fields of a value of this type, by name, besides the members of `base`.
     pub fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
@@ -102,7 +99,6 @@ pub struct TyUser {
     base: TyStarlarkValue,
     /// Super types for this type (`base` is included in this list implicitly).
     supertypes: Vec<TyBasic>,
-    matcher: Option<TypeMatcherFactory>,
     id: TypeInstanceId,
     fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
@@ -123,7 +119,6 @@ impl TyUser {
     ) -> crate::Result<TyUser> {
         let TyUserParams {
             supertypes,
-            matcher,
             fields,
             callable,
             index,
@@ -149,7 +144,6 @@ impl TyUser {
             name,
             base,
             supertypes,
-            matcher,
             id,
             fields,
             callable,
@@ -262,12 +256,10 @@ impl TyCustomImpl for TyUser {
     }
 
     fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        match &self.matcher {
-            Some(matcher) => factory.from_type_matcher_factory(matcher),
-            None if self.base.has_instance_ids() => {
-                factory.alloc(UserTypeMatcher::new(self.base, self.id))
-            }
-            None => self.base.matcher(factory),
+        if self.base.has_instance_ids() {
+            factory.alloc(UserTypeMatcher::new(self.base, self.id))
+        } else {
+            self.base.matcher(factory)
         }
     }
 

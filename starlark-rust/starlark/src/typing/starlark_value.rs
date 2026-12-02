@@ -83,11 +83,6 @@ pub struct TyStarlarkValueVTable {
     registration: extern "C" fn(),
 }
 
-/// A bound that every type meets.
-pub trait HasTyVTable {}
-
-impl<T: ?Sized> HasTyVTable for T {}
-
 /// The typing vtables that are in the binary, by index: a [`TyStarlarkValue`] is paged as
 /// the index of its vtable.
 ///
@@ -219,13 +214,6 @@ macro_rules! __starlark_pagable_only {
 #[macro_export]
 macro_rules! __starlark_pagable_only {
     ($($body:tt)*) => {};
-}
-
-/// Expands to nothing: the typing vtable of a type registers itself.
-#[macro_export]
-macro_rules! register_ty_starlark_value {
-    ($ty:ty) => {};
-    (generic = < $($lt:lifetime),* >, elided_ty = $elided_ty:ty, impl_ty = $impl_ty:ty) => {};
 }
 
 /// Type implementation where typing is handled by the `StarlarkValue` trait implementation.

@@ -2448,8 +2448,7 @@ fn test_arc_blanket_round_trip() -> crate::Result<()> {
 // ============================================================================
 
 /// Pure-data payload for `StarlarkAny` tests. `StarlarkPagable` derive so the
-/// inner data round-trips; `register_starlark_any!` registers the typing
-/// vtable entry needed for `StarlarkAny<AnyPayload>` to participate in ser/de.
+/// inner data round-trips.
 #[derive(Debug, Clone, PartialEq, Eq, StarlarkPagable)]
 struct AnyPayload {
     name: String,

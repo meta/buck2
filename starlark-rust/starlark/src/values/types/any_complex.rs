@@ -133,14 +133,6 @@ impl<'fv, T: crate::pagable::StarlarkDeserialize<'fv>> crate::pagable::StarlarkD
     }
 }
 
-/// Expands to nothing: a payload of a [`StarlarkAnyComplex`] needs no registration.
-#[macro_export]
-macro_rules! register_starlark_any_complex {
-    ($unfrozen:ty, frozen $frozen:ty) => {};
-    (frozen $t:ty) => {};
-    ($t:ty) => {};
-}
-
 impl<T> StarlarkAnyComplex<T> {
     /// Allocate as a value that cannot be frozen, for a payload without a
     /// [`Freeze`](crate::values::Freeze) impl; freezing the module that holds it is an error.
@@ -154,8 +146,7 @@ impl<T> StarlarkAnyComplex<T> {
         Allocator::new(heap).alloc_complex_no_freeze(self)
     }
 
-    /// Allocate a payload that freezes into another payload type, as
-    /// `register_starlark_any_complex!(T, frozen FrozenT)` declares one.
+    /// Allocate a payload that freezes into another payload type.
     ///
     /// `StarlarkAnyComplex<T>` is a Starlark type of its own for each `T`, so such a value is
     /// of another type once it is frozen: the one exception to

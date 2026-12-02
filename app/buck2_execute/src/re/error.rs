@@ -13,9 +13,12 @@ use buck2_error::ErrorTag;
 use buck2_error::TypedContext;
 #[cfg(not(fbcode_build))]
 use buck2_error::buck2_error;
+#[cfg(not(fbcode_build))]
+use remote_execution::MissingBlobs;
 use remote_execution::REClientError;
 use remote_execution::TCode;
 use remote_execution::TCodeReasonGroup;
+use remote_execution::TDigest;
 #[cfg(not(fbcode_build))]
 use remote_execution::UnsupportedDigestFunction;
 
@@ -77,6 +80,35 @@ impl TypedContext for RemoteExecutionError {
     }
 }
 
+/// The blobs that a server said it does not have when it failed to execute an action, in the
+/// context of the error of that execution. Uploading them again and executing the action again
+/// can succeed.
+#[derive(Allocative, Debug, Clone, PartialEq, Eq)]
+pub struct MissingInputBlobs {
+    #[allocative(skip)]
+    pub digests: Vec<TDigest>,
+}
+
+impl TypedContext for MissingInputBlobs {
+    fn eq(&self, other: &dyn TypedContext) -> bool {
+        match (other as &dyn std::any::Any).downcast_ref::<Self>() {
+            Some(right) => self.eq(right),
+            None => false,
+        }
+    }
+
+    fn display(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The blobs that the server named as missing when it failed the execution that `error` is of.
+pub fn missing_input_blobs(error: &buck2_error::Error) -> Option<Vec<TDigest>> {
+    error
+        .find_typed_context::<MissingInputBlobs>()
+        .map(|missing| missing.digests.clone())
+}
+
 fn re_error(
     re_action: &str,
     re_session_id: &str,
@@ -123,13 +155,14 @@ pub(crate) fn with_error_handler<T>(
                     (e.code, e.group)
                 });
 
-            Err(re_error(
-                re_action,
-                re_session_id,
-                format!("{e:#}"),
-                code,
-                group,
-            ))
+            let error = re_error(re_action, re_session_id, format!("{e:#}"), code, group);
+            #[cfg(not(fbcode_build))]
+            if let Some(missing) = e.downcast_ref::<MissingBlobs>() {
+                return Err(error.context(MissingInputBlobs {
+                    digests: missing.digests.clone(),
+                }));
+            }
+            Err(error)
         }
     }
 }
@@ -162,5 +195,53 @@ mod tests {
 
         let err = error.find_typed_context::<RemoteExecutionError>().unwrap();
         assert_eq!(err.code, TCode::UNKNOWN);
+    }
+
+    #[cfg(not(fbcode_build))]
+    fn digest(hash: &str) -> TDigest {
+        TDigest {
+            hash: hash.to_owned(),
+            size_in_bytes: 3,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[test]
+    fn test_the_blobs_a_server_is_missing_are_kept_with_the_error() {
+        let missing = MissingBlobs {
+            digests: vec![digest("aa"), digest("bb")],
+        };
+        let rpc_error = anyhow::Error::new(REClientError {
+            message: "Inputs are not in the CAS".to_owned(),
+            code: TCode::FAILED_PRECONDITION,
+            group: TCodeReasonGroup::UNKNOWN,
+        })
+        .context(missing)
+        .context("Error was returned on the stream by RE");
+
+        let error = with_error_handler::<()>("execute", "session", Err(rpc_error)).unwrap_err();
+
+        assert_eq!(
+            missing_input_blobs(&error),
+            Some(vec![digest("aa"), digest("bb")])
+        );
+        let re_error = error.find_typed_context::<RemoteExecutionError>().unwrap();
+        assert_eq!(re_error.code, TCode::FAILED_PRECONDITION);
+        assert!(error.has_tag(ErrorTag::ReFailedPrecondition));
+    }
+
+    #[test]
+    fn test_no_blobs_are_missing_for_other_errors() {
+        let rpc_error = anyhow::Error::new(REClientError {
+            message: "Inputs are not in the CAS".to_owned(),
+            code: TCode::FAILED_PRECONDITION,
+            group: TCodeReasonGroup::UNKNOWN,
+        });
+        let error = with_error_handler::<()>("execute", "session", Err(rpc_error)).unwrap_err();
+        assert_eq!(missing_input_blobs(&error), None);
+
+        let error = test_re_error("Injected error", TCode::FAILED_PRECONDITION);
+        assert_eq!(missing_input_blobs(&error), None);
     }
 }

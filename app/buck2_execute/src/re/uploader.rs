@@ -30,11 +30,13 @@ use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_directory::directory::fingerprinted_directory::FingerprintedDirectory;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
+use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
 use itertools::Itertools;
 use jiff::SignedDuration;
+use jiff::Timestamp;
 use remote_execution::InlinedBlobWithDigest;
 use remote_execution::NamedDigest;
 use remote_execution::TDigest;
@@ -115,14 +117,11 @@ struct FindMissing<'a> {
 pub struct Uploader {}
 
 impl Uploader {
-    async fn find_missing<'a>(
-        client: &RemoteExecutionClient,
+    /// Everything the action refers to: its blobs, and the directories and files of its inputs.
+    fn input_digests<'a>(
         input_dir: &'a ActionImmutableDirectory,
         blobs: &'a ActionBlobs,
-        use_case: RemoteExecutorUseCase,
-    ) -> buck2_error::Result<FindMissing<'a>> {
-        // Everything the action refers to; the presence check answers from the digest for
-        // whatever is known to be in the CAS with time to spare.
+    ) -> BuckMutSet<&'a TrackedFileDigest> {
         let mut input_digests = blobs.keys().collect::<BuckMutSet<_>>();
         for entry in input_dir.unordered_walk().without_paths() {
             let digest = match entry {
@@ -133,6 +132,18 @@ impl Uploader {
             input_digests.insert(digest);
         }
         input_digests.insert(input_dir.fingerprint());
+        input_digests
+    }
+
+    async fn find_missing<'a>(
+        client: &RemoteExecutionClient,
+        input_dir: &'a ActionImmutableDirectory,
+        blobs: &'a ActionBlobs,
+        use_case: RemoteExecutorUseCase,
+    ) -> buck2_error::Result<FindMissing<'a>> {
+        // The presence check answers from the digest for whatever is known to be in the CAS
+        // with time to spare.
+        let input_digests = Self::input_digests(input_dir, blobs);
 
         let mut upload_blobs = Vec::new();
         let mut missing_digests = BuckMutSet::default();
@@ -189,6 +200,50 @@ impl Uploader {
         })
     }
 
+    /// Selects for upload those of `digests` that the action refers to, whatever the CAS was
+    /// last said to hold, and records each as gone from the CAS for every holder of the digest.
+    /// Returns them, and those of `digests` that the action does not refer to.
+    fn select_reupload<'a>(
+        input_dir: &'a ActionImmutableDirectory,
+        blobs: &'a ActionBlobs,
+        digests: &[TDigest],
+    ) -> (FindMissing<'a>, Vec<TDigest>) {
+        let inputs: BuckMutMap<TDigest, &'a TrackedFileDigest> =
+            Self::input_digests(input_dir, blobs)
+                .into_iter()
+                .map(|digest| (digest.to_re(), digest))
+                .collect();
+        let now = Timestamp::now();
+        let mut found = FindMissing {
+            upload_blobs: Vec::new(),
+            missing_digests: BuckMutSet::default(),
+            digests_queried: 0,
+            digests_missing: 0,
+        };
+        let mut unknown = Vec::new();
+        for digest in digests {
+            let Some(&input) = inputs.get(digest) else {
+                unknown.push(digest.clone());
+                continue;
+            };
+            // An expiration at or before now is how a digest says its blob is gone; the next
+            // presence check for it then asks the CAS.
+            input.update_expires(now);
+            found.digests_missing += 1;
+            match blobs.get(input) {
+                Some(blob) => found.upload_blobs.push(InlinedBlobWithDigest {
+                    blob: blob.clone().0,
+                    digest: digest.clone(),
+                    ..Default::default()
+                }),
+                None => {
+                    found.missing_digests.insert(input);
+                }
+            }
+        }
+        (found, unknown)
+    }
+
     pub async fn upload(
         fs: &ProjectRoot,
         client: &RemoteExecutionClient,
@@ -199,19 +254,82 @@ impl Uploader {
         use_case: RemoteExecutorUseCase,
         identity: Option<&ReActionIdentity<'_>>,
     ) -> buck2_error::Result<UploadStats> {
-        let mut start = Instant::now();
+        let start = Instant::now();
+        let found = Self::find_missing(client, input_dir, blobs, use_case).await?;
+        let phases = UploadPhases {
+            find_missing: Instant::now() - start,
+            digests_queried: found.digests_queried,
+            digests_missing: found.digests_missing,
+            ..Default::default()
+        };
+        Self::upload_found(
+            fs,
+            client,
+            materializer,
+            dir_path,
+            input_dir,
+            found,
+            phases,
+            use_case,
+            identity,
+        )
+        .await
+    }
+
+    /// Uploads again those of `digests` that the action refers to, without asking the CAS
+    /// whether it holds them: a server named them as missing when it was asked to execute the
+    /// action. Every holder of such a digest learns that its blob is gone from the CAS. Returns
+    /// what was uploaded, and those of `digests` that the action does not refer to, which this
+    /// cannot upload.
+    pub async fn reupload(
+        fs: &ProjectRoot,
+        client: &RemoteExecutionClient,
+        materializer: &dyn Materializer,
+        dir_path: &ProjectRelativePath,
+        input_dir: &ActionImmutableDirectory,
+        blobs: &ActionBlobs,
+        use_case: RemoteExecutorUseCase,
+        identity: Option<&ReActionIdentity<'_>>,
+        digests: &[TDigest],
+    ) -> buck2_error::Result<(UploadStats, Vec<TDigest>)> {
+        let (found, unknown) = Self::select_reupload(input_dir, blobs, digests);
+        let phases = UploadPhases {
+            digests_missing: found.digests_missing,
+            ..Default::default()
+        };
+        let stats = Self::upload_found(
+            fs,
+            client,
+            materializer,
+            dir_path,
+            input_dir,
+            found,
+            phases,
+            use_case,
+            identity,
+        )
+        .await?;
+        Ok((stats, unknown))
+    }
+
+    /// Uploads what `found` says the CAS does not hold: its blobs as they are, and its digests
+    /// from the files and directories of `input_dir` that they are of.
+    async fn upload_found<'a>(
+        fs: &ProjectRoot,
+        client: &RemoteExecutionClient,
+        materializer: &dyn Materializer,
+        dir_path: &ProjectRelativePath,
+        input_dir: &'a ActionImmutableDirectory,
+        found: FindMissing<'a>,
+        mut phases: UploadPhases,
+        use_case: RemoteExecutorUseCase,
+        identity: Option<&ReActionIdentity<'_>>,
+    ) -> buck2_error::Result<UploadStats> {
         let FindMissing {
             mut upload_blobs,
             mut missing_digests,
-            digests_queried,
-            digests_missing,
-        } = Self::find_missing(client, input_dir, blobs, use_case).await?;
-        let mut phases = UploadPhases {
-            find_missing: Instant::now() - start,
-            digests_queried,
-            digests_missing,
-            ..Default::default()
-        };
+            ..
+        } = found;
 
         if upload_blobs.is_empty() && missing_digests.is_empty() {
             return Ok(UploadStats {
@@ -273,7 +391,7 @@ impl Uploader {
             // we are asked to upload B. But since we defer local copies until
             // it's actually needed for a local run, B might not have been
             // copied yet (or ever), so we should upload A directly instead.
-            start = Instant::now();
+            let start = Instant::now();
             let upload_file_paths = materializer
                 .get_materialized_file_paths(upload_file_paths)
                 .await?;
@@ -382,7 +500,7 @@ impl Uploader {
         }
 
         // The upload reads these files; the lease covers it.
-        start = Instant::now();
+        let start = Instant::now();
         let _materialized_lease = if artifacts_to_materialize.is_empty() {
             None
         } else {
@@ -436,7 +554,7 @@ impl Uploader {
         };
 
         // Upload
-        start = Instant::now();
+        let start = Instant::now();
         if !upload_files.is_empty() || !upload_blobs.is_empty() {
             Self::send(client, use_case, identity, upload_files, upload_blobs).await?;
         };
@@ -631,7 +749,65 @@ fn extract_file_extension(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use buck2_common::file_ops::metadata::FileMetadata;
+    use buck2_core::fs::project_rel_path::ProjectRelativePath;
+
     use super::*;
+    use crate::directory::ActionDirectoryBuilder;
+    use crate::directory::insert_file;
+    use crate::execute::request::ActionMetadataBlobData;
+
+    #[test]
+    fn test_a_reupload_takes_the_named_inputs_and_marks_them_gone() -> buck2_error::Result<()> {
+        let digest_config = DigestConfig::testing_default();
+        let cas = digest_config.cas_digest_config();
+        let file = TrackedFileDigest::from_content(b"an input the CAS lost", cas);
+        let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
+        insert_file(
+            &mut builder,
+            ProjectRelativePath::new("dir/file").unwrap().to_buf(),
+            FileMetadata {
+                digest: file.dupe(),
+                is_executable: false,
+            },
+        )?;
+        let input_dir = builder.fingerprint(digest_config.as_directory_serializer());
+        let command = TrackedFileDigest::from_content(b"a command the CAS lost", cas);
+        let mut blobs = ActionBlobs::new(digest_config);
+        blobs.add_blob(
+            command.dupe(),
+            ActionMetadataBlobData(b"a command the CAS lost".to_vec()),
+        );
+        let later = Timestamp::now() + SignedDuration::from_hours(4);
+        file.update_expires(later);
+        command.update_expires(later);
+        let elsewhere = TrackedFileDigest::from_content(b"not the action's", cas).to_re();
+
+        let (found, unknown) = Uploader::select_reupload(
+            &input_dir,
+            &blobs,
+            &[file.to_re(), command.to_re(), elsewhere.clone()],
+        );
+
+        assert_eq!(unknown, vec![elsewhere]);
+        let uploads: Vec<(TDigest, Vec<u8>)> = found
+            .upload_blobs
+            .iter()
+            .map(|blob| (blob.digest.clone(), blob.blob.clone()))
+            .collect();
+        assert_eq!(
+            uploads,
+            vec![(command.to_re(), b"a command the CAS lost".to_vec())]
+        );
+        let from_inputs: Vec<&TrackedFileDigest> = found.missing_digests.into_iter().collect();
+        assert_eq!(from_inputs, vec![&file]);
+        assert_eq!(found.digests_missing, 2);
+        // Every holder of the digests now asks the CAS about them before relying on them.
+        let now = Timestamp::now();
+        assert!(file.expires()? <= now);
+        assert!(command.expires()? <= now);
+        Ok(())
+    }
 
     #[test]
     fn test_upload_stats_to_proto() {

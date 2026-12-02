@@ -50,6 +50,7 @@ use buck2_execute::re::client::CancellationReason;
 use buck2_execute::re::client::ExecuteResponseOrCancelled;
 use buck2_execute::re::error::RemoteExecutionError;
 use buck2_execute::re::error::get_re_error_tag;
+use buck2_execute::re::error::missing_input_blobs;
 use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::output_trees_download_config::OutputTreesDownloadConfig;
 use buck2_execute::re::remote_action_result::ExecuteResponseWithQueueStats;
@@ -64,6 +65,7 @@ use itertools::Either;
 use remote_execution as RE;
 use remote_execution::TCode;
 use remote_execution::TCodeReasonGroup;
+use remote_execution::TDigest;
 use tracing::info;
 
 use crate::re::download::DownloadResult;
@@ -130,27 +132,63 @@ impl ReExecutor {
         .await;
 
         match upload_response {
-            Ok(()) => {}
-            Err(e) => {
-                let e: buck2_error::Error = e;
-                let is_storage_resource_exhausted = e
-                    .find_typed_context::<RemoteExecutionError>()
-                    .is_some_and(|re_client_error| {
-                        is_storage_resource_exhausted(re_client_error.as_ref())
-                    });
-                let error_type = if is_storage_resource_exhausted {
-                    CommandExecutionErrorType::StorageResourceExhausted
-                } else {
-                    CommandExecutionErrorType::Other
-                };
-                return ControlFlow::Break(manager.error_classified(
-                    "remote_upload_error",
-                    e,
-                    error_type,
-                ));
-            }
-        };
+            Ok(()) => ControlFlow::Continue(manager),
+            Err(e) => ControlFlow::Break(upload_error(manager, e)),
+        }
+    }
 
+    /// Uploads again the blobs that the server said it does not have when it failed to execute
+    /// the action with `error`: those of `digests` that the action's inputs, or else the inputs
+    /// of its worker tool, refer to. A blob that neither refers to cannot be uploaded, and fails
+    /// the action.
+    async fn reupload(
+        &self,
+        manager: CommandExecutionManager,
+        identity: &ReActionIdentity<'_>,
+        inputs: [Option<(&ActionBlobs, &CommandExecutionPaths)>; 2],
+        digests: Vec<TDigest>,
+        error: buck2_error::Error,
+    ) -> ControlFlow<CommandExecutionResult, CommandExecutionManager> {
+        tracing::warn!(
+            "Uploading {} blob(s) again that the server does not have: {:#}",
+            digests.len(),
+            error
+        );
+        let mut unknown = digests;
+        for (blobs, paths) in inputs.into_iter().flatten() {
+            if unknown.is_empty() {
+                break;
+            }
+            let re_client = &self.re_client;
+            let pending = &unknown;
+            let upload_response = span_async(buck2_data::ReUploadStart {}, async move {
+                let res = re_client
+                    .reupload(
+                        &self.project_fs,
+                        self.materializer.as_ref(),
+                        blobs,
+                        ProjectRelativePath::empty(),
+                        paths.input_directory(),
+                        Some(identity),
+                        pending,
+                    )
+                    .await;
+                match res {
+                    Ok((stats, rest)) => (Ok(rest), stats.to_proto()),
+                    Err(e) => (Err(e), buck2_data::ReUploadEnd::default()),
+                }
+            })
+            .await;
+            match upload_response {
+                Ok(rest) => unknown = rest,
+                Err(e) => return ControlFlow::Break(upload_error(manager, e)),
+            }
+        }
+        if !unknown.is_empty() {
+            return ControlFlow::Break(
+                manager.error("remote_missing_inputs", cannot_reupload(error, &unknown)),
+            );
+        }
         ControlFlow::Continue(manager)
     }
 
@@ -166,8 +204,8 @@ impl ReExecutor {
         re_gang_workers: &[buck2_core::execution_types::executor_config::ReGangWorker],
         meta_internal_extra_params: &MetaInternalExtraParams,
         worker_tool_action_digest: Option<ActionDigest>,
-    ) -> ControlFlow<CommandExecutionResult, (CommandExecutionManager, ExecuteResponseWithQueueStats)>
-    {
+        reuploads: usize,
+    ) -> ControlFlow<CommandExecutionResult, Attempt> {
         info!(
             "RE command line:\n```\n$ {}\n```\n for action `{}`",
             request.all_args_str(),
@@ -220,55 +258,64 @@ impl ReExecutor {
             worker_tool_action_digest.is_some(),
         );
 
-        let response =
-            match execute_response {
-                Ok(ExecuteResponseOrCancelled::Response(result)) => result,
-                Ok(ExecuteResponseOrCancelled::Cancelled(cancelled, queue_stats, _)) => {
-                    let reason = cancelled.reason.map_or(
-                        CommandCancellationReason::NotSpecified,
-                        |reason| match reason {
-                            CancellationReason::NotSpecified => {
-                                CommandCancellationReason::NotSpecified
-                            }
-                            CancellationReason::ReQueueTimeout => {
-                                CommandCancellationReason::ReQueueTimeout
-                            }
-                        },
-                    );
+        let response = match execute_response {
+            Ok(ExecuteResponseOrCancelled::Response(result)) => result,
+            Ok(ExecuteResponseOrCancelled::Cancelled(cancelled, queue_stats, _)) => {
+                let reason =
+                    cancelled
+                        .reason
+                        .map_or(
+                            CommandCancellationReason::NotSpecified,
+                            |reason| match reason {
+                                CancellationReason::NotSpecified => {
+                                    CommandCancellationReason::NotSpecified
+                                }
+                                CancellationReason::ReQueueTimeout => {
+                                    CommandCancellationReason::ReQueueTimeout
+                                }
+                            },
+                        );
+                return ControlFlow::Break(manager.cancel(
+                    CommandExecutionKind::Remote {
+                        details: remote_details,
+                        queue_time: queue_stats.cumulative_queue_duration,
+                        materialized_inputs_for_failed: None,
+                        materialized_outputs_for_failed_actions: None,
+                        origin: RemoteExecutionOrigin::Executed,
+                        re_worker: None,
+                    },
+                    reason,
+                    CommandExecutionMetadata {
+                        queue_duration: Some(queue_stats.cumulative_queue_duration),
+                        ..CommandExecutionMetadata::empty(TimeSpan::empty_now())
+                    },
+                ));
+            }
+            Err(e) => {
+                if is_re_queue_full(&e) {
                     return ControlFlow::Break(manager.cancel(
                         CommandExecutionKind::Remote {
                             details: remote_details,
-                            queue_time: queue_stats.cumulative_queue_duration,
+                            queue_time: Duration::ZERO,
                             materialized_inputs_for_failed: None,
                             materialized_outputs_for_failed_actions: None,
                             origin: RemoteExecutionOrigin::Executed,
                             re_worker: None,
                         },
-                        reason,
-                        CommandExecutionMetadata {
-                            queue_duration: Some(queue_stats.cumulative_queue_duration),
-                            ..CommandExecutionMetadata::empty(TimeSpan::empty_now())
-                        },
+                        CommandCancellationReason::ReQueueTimeout,
+                        CommandExecutionMetadata::empty(TimeSpan::empty_now()),
                     ));
                 }
-                Err(e) => {
-                    if is_re_queue_full(&e) {
-                        return ControlFlow::Break(manager.cancel(
-                            CommandExecutionKind::Remote {
-                                details: remote_details,
-                                queue_time: Duration::ZERO,
-                                materialized_inputs_for_failed: None,
-                                materialized_outputs_for_failed_actions: None,
-                                origin: RemoteExecutionOrigin::Executed,
-                                re_worker: None,
-                            },
-                            CommandCancellationReason::ReQueueTimeout,
-                            CommandExecutionMetadata::empty(TimeSpan::empty_now()),
-                        ));
-                    }
-                    return ControlFlow::Break(manager.error("remote_call_error", e));
-                }
-            };
+                return match reupload_or_fail(e, reuploads) {
+                    Ok(Reupload { digests, error }) => ControlFlow::Continue(Attempt::Reupload {
+                        manager,
+                        digests,
+                        error,
+                    }),
+                    Err(e) => ControlFlow::Break(manager.error("remote_call_error", e)),
+                };
+            }
+        };
 
         let execution_kind = response.execution_kind(remote_details);
         let manager = manager.with_execution_kind(execution_kind.clone());
@@ -350,7 +397,7 @@ impl ReExecutor {
             }
         }
 
-        ControlFlow::Continue((manager, response))
+        ControlFlow::Continue(Attempt::Done(manager, response))
     }
 }
 
@@ -472,22 +519,49 @@ impl ReExecutor {
             None => Either::Right(remote_execution_dependencies),
         };
 
-        let (manager, response) = measure_returned_attempt(
-            execution_time,
-            self.re_execute(
-                manager,
-                &identity,
-                request,
-                &action_and_blobs.action,
-                *digest_config,
-                platform,
-                remote_execution_dependencies,
-                &re_gang_workers,
-                command.request.meta_internal_extra_params(),
-                worker_tool_action_digest,
-            ),
-        )
-        .await?;
+        let worker_inputs = match (request.remote_worker(), worker_tool_init_action) {
+            (Some(worker), Some(init)) => Some((&init.blobs, &worker.input_paths)),
+            _ => None,
+        };
+        let mut manager = manager;
+        let mut reuploads = 0;
+        let (manager, response) = loop {
+            let attempt = measure_returned_attempt(
+                execution_time,
+                self.re_execute(
+                    manager,
+                    &identity,
+                    request,
+                    &action_and_blobs.action,
+                    *digest_config,
+                    platform,
+                    remote_execution_dependencies.clone(),
+                    &re_gang_workers,
+                    command.request.meta_internal_extra_params(),
+                    worker_tool_action_digest.dupe(),
+                    reuploads,
+                ),
+            )
+            .await?;
+            match attempt {
+                Attempt::Done(manager, response) => break (manager, response),
+                Attempt::Reupload {
+                    manager: attempted,
+                    digests,
+                    error,
+                } => {
+                    reuploads += 1;
+                    let inputs = [
+                        Some((&action_and_blobs.blobs, request.paths())),
+                        worker_inputs,
+                    ];
+                    manager = self
+                        .reupload(attempted, &identity, inputs, digests, error)
+                        .boxed()
+                        .await?;
+                }
+            }
+        };
 
         let exit_code = response.execute_response.action_result.exit_code;
         let additional_message = if response.execute_response.status.message.is_empty() {
@@ -615,6 +689,72 @@ fn enforced_timeout(
     }
 }
 
+/// How an execution that was not cut short went.
+#[allow(clippy::large_enum_variant)] // One per execution, and moved straight out of.
+enum Attempt {
+    Done(CommandExecutionManager, ExecuteResponseWithQueueStats),
+    /// The server does not have blobs that the action needs, and executing it again after
+    /// uploading them can succeed.
+    Reupload {
+        manager: CommandExecutionManager,
+        digests: Vec<TDigest>,
+        error: buck2_error::Error,
+    },
+}
+
+/// How many times one action uploads again the blobs that a server said it does not have, and is
+/// executed again. A server that is still missing blobs after that keeps losing them, and the
+/// action fails.
+const MAX_REUPLOADS: usize = 2;
+
+/// Blobs to upload before executing an action again, and the error that named them.
+#[derive(Debug)]
+struct Reupload {
+    digests: Vec<TDigest>,
+    error: buck2_error::Error,
+}
+
+/// What to do after an execution failed with `error`, when the action's blobs were uploaded
+/// again `reuploads` times already: upload the blobs the server named as missing, or fail.
+fn reupload_or_fail(
+    error: buck2_error::Error,
+    reuploads: usize,
+) -> Result<Reupload, buck2_error::Error> {
+    let Some(digests) = missing_input_blobs(&error) else {
+        return Err(error);
+    };
+    if reuploads >= MAX_REUPLOADS {
+        return Err(error.context(format!(
+            "The server still does not have blobs the action needs after they were uploaded \
+             again {reuploads} time(s)"
+        )));
+    }
+    Ok(Reupload { digests, error })
+}
+
+/// The error of an action whose server said it does not have blobs that the action does not
+/// refer to, so that the client cannot upload them.
+fn cannot_reupload(error: buck2_error::Error, unknown: &[TDigest]) -> buck2_error::Error {
+    let unknown: Vec<String> = unknown.iter().map(|digest| digest.to_string()).collect();
+    error.context(format!(
+        "The server does not have blob(s) that the action does not refer to, so they cannot be \
+         uploaded: {}",
+        unknown.join(" ")
+    ))
+}
+
+fn upload_error(manager: CommandExecutionManager, e: buck2_error::Error) -> CommandExecutionResult {
+    let is_storage_resource_exhausted = e
+        .find_typed_context::<RemoteExecutionError>()
+        .is_some_and(|re_client_error| is_storage_resource_exhausted(re_client_error.as_ref()));
+    let error_type = if is_storage_resource_exhausted {
+        CommandExecutionErrorType::StorageResourceExhausted
+    } else {
+        CommandExecutionErrorType::Other
+    };
+    manager.error_classified("remote_upload_error", e, error_type)
+}
+
 fn is_re_queue_full(e: &buck2_error::Error) -> bool {
     #[cfg(all(fbcode_build, target_os = "linux"))]
     let enabled = justknobs::eval(
@@ -643,9 +783,12 @@ mod tests {
     use buck2_common::cas_digest::CasDigest;
     use buck2_common::liveliness_observer::LivelinessGuard;
     use buck2_data::local_command::EnvironmentRule;
+    use buck2_error::ErrorTag;
     use buck2_events::dispatch::EventDispatcher;
     use buck2_execute::execute::claim::MutexClaimManager;
     use buck2_execute::execute::result::CommandExecutionStatus;
+    use buck2_execute::re::error::MissingInputBlobs;
+    use buck2_execute::re::error::test_re_error;
 
     use super::*;
 
@@ -702,6 +845,67 @@ mod tests {
             .continue_value(),
             Some(42),
         );
+    }
+
+    fn digest(hash: &str) -> TDigest {
+        TDigest {
+            hash: hash.to_owned(),
+            size_in_bytes: 3,
+            ..Default::default()
+        }
+    }
+
+    /// The error of an execution whose server says it does not have `digests`.
+    fn missing_inputs(digests: &[TDigest]) -> buck2_error::Error {
+        test_re_error("Inputs are not in the CAS", TCode::FAILED_PRECONDITION).context(
+            MissingInputBlobs {
+                digests: digests.to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn test_blobs_the_server_does_not_have_are_uploaded_again_a_bounded_number_of_times() {
+        let digests = [digest("aa"), digest("bb")];
+        for reuploads in 0..MAX_REUPLOADS {
+            let reupload = reupload_or_fail(missing_inputs(&digests), reuploads).unwrap();
+            assert_eq!(reupload.digests, digests);
+            assert!(reupload.error.has_tag(ErrorTag::ReFailedPrecondition));
+        }
+
+        let error = reupload_or_fail(missing_inputs(&digests), MAX_REUPLOADS).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(
+                "The server still does not have blobs the action needs after they were uploaded \
+                 again 2 time(s)"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Inputs are not in the CAS"), "{message}");
+        assert!(error.has_tag(ErrorTag::ReFailedPrecondition));
+    }
+
+    #[test]
+    fn test_an_execution_error_that_names_no_missing_blob_is_not_retried() {
+        let error = test_re_error("Injected error", TCode::FAILED_PRECONDITION);
+        let message = format!("{error:#}");
+        let error = reupload_or_fail(error, 0).unwrap_err();
+        assert_eq!(format!("{error:#}"), message);
+    }
+
+    #[test]
+    fn test_a_blob_the_action_does_not_refer_to_is_named_in_the_error() {
+        let error = cannot_reupload(missing_inputs(&[digest("aa")]), &[digest("aa")]);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(
+                "The server does not have blob(s) that the action does not refer to, so they \
+                 cannot be uploaded: aa:3"
+            ),
+            "{message}"
+        );
+        assert!(message.contains("Inputs are not in the CAS"), "{message}");
     }
 
     #[cfg(fbcode_build)]

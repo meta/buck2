@@ -6,6 +6,8 @@ write(name = "write", content = read_config("test", "content"))
 # probe with the other.
 write(name = "write_again", content = read_config("test", "content"))
 
+write(name = "write_last", content = read_config("test", "content"))
+
 consume(name = "consume", dep = ":write")
 
 # `src.txt` gets its content from the test, so that no earlier run has put it in the CAS.

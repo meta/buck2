@@ -1309,4 +1309,57 @@ mod pagable_tests {
         assert_ne!(ra.payload_size(), rb.payload_size());
         assert_eq!(unsafe { rb.bytes(xs_of_b, 1) }, &[7]);
     }
+
+    mod tag {
+        use pagable::Pagable;
+
+        #[derive(Debug, PartialEq, Eq, crate::Transparent)]
+        #[repr(transparent)]
+        pub struct Tag(str);
+
+        impl Tag {
+            pub fn new(s: &str) -> &Tag {
+                // SAFETY: `repr(transparent)`.
+                unsafe { &*(s as *const str as *const Tag) }
+            }
+        }
+
+        impl AsRef<str> for Tag {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+
+        #[derive(Pagable, crate::Transparent)]
+        #[repr(transparent)]
+        pub struct TagBuf(pub String);
+
+        crate::str_newtype!(Tag, TagBuf, pagable);
+    }
+
+    /// The `pagable` arm of `str_newtype!` pages the newtype as its `str`.
+    #[test]
+    fn str_newtype_pages() {
+        use self::tag::Tag;
+        use self::tag::TagBuf;
+
+        #[embed(derive(Debug, PartialEq, Pagable))]
+        struct Labelled {
+            tags: DynSlice<Tag>,
+            #[embed]
+            main: Tag,
+        }
+        let l: Box<Labelled> = LabelledBuilder {
+            tags: vec![Tag::new("b"), Tag::new("a")],
+            main: TagBuf("main".to_owned()),
+        }
+        .into();
+        let back: Box<Labelled> = roundtrip(&*l);
+        assert_eq!(back, l);
+        // The newtype and its owned form share an encoding.
+        let owned: TagBuf = roundtrip(l.main());
+        assert_eq!(owned.0, "main");
+        let s: String = roundtrip(Tag::new("x"));
+        assert_eq!(s, "x");
+    }
 }

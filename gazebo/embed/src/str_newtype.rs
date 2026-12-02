@@ -18,10 +18,11 @@
 /// between sizing a value and filling it. The invariants `Name` keeps about its contents are
 /// preserved because every builder starts from a valid `Name` or `NameBuf`.
 ///
-/// `str_newtype!(Name, NameBuf, pagable)` additionally makes `Name` deserializable as an
-/// embedded value (so it can be a field of a `#[embed(derive(Pagable))]` struct) by reading a
-/// `NameBuf`: it requires `NameBuf: PagableDeserialize`, with the encoding `Name:
-/// PagableSerialize` writes, and needs the `pagable_dep` feature and a `pagable` dependency.
+/// `str_newtype!(Name, NameBuf, pagable)` additionally makes `Name` page, given
+/// `Name: AsRef<str>`: it serializes as the `str` does, and
+/// deserializes as an embedded value (so it can be a field of a `#[embed(derive(Pagable))]`
+/// struct) by reading a `NameBuf`, which must deserialize what the `str` serializes. This arm
+/// needs the `pagable_dep` feature and a `pagable` dependency.
 #[macro_export]
 macro_rules! str_newtype {
     ($t:ty, $owned:ty) => {
@@ -91,6 +92,19 @@ macro_rules! str_newtype {
     };
     ($t:ty, $owned:ty, pagable) => {
         $crate::str_newtype!($t, $owned);
+
+        impl ::pagable::PagableSerialize for $t {
+            #[inline]
+            fn pagable_serialize(
+                &self,
+                serializer: &mut dyn ::pagable::PagableSerializer,
+            ) -> ::pagable::Result<()> {
+                <str as ::pagable::PagableSerialize>::pagable_serialize(
+                    ::core::convert::AsRef::<str>::as_ref(self),
+                    serializer,
+                )
+            }
+        }
 
         impl<'de> $crate::pagable::PagableEmbedDeserialize<'de> for $t {
             type Deserialized = $owned;

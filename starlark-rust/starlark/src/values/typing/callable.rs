@@ -33,9 +33,11 @@ use starlark_derive::starlark_value;
 use crate as starlark;
 use crate::any::IsStaticType;
 use crate::any::ProvidesStaticType;
+use crate::any::ReinfectStatic;
 use crate::docs::DocItem;
 use crate::docs::DocString;
 use crate::docs::DocType;
+use crate::eval::Evaluator;
 use crate::private::Private;
 use crate::static_starlark_value;
 use crate::typing::ParamSpec;
@@ -326,6 +328,80 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> Freeze<'v>
     }
 }
 
+impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>>
+    ValueOf<'v, StarlarkCallable<'v, P, R>>
+{
+    /// Calls the callable, and tests that what it returned is an `R`: the callable's type says
+    /// so, and nothing has held the callable to it.
+    pub fn invoke(
+        self,
+        pos: &[Value<'v>],
+        named: &[(&str, Value<'v>)],
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> crate::Result<ValueOf<'v, ReinfectStatic<'v, R>>>
+    where
+        R: ProvidesStaticType<'static>,
+        R::StaticType: IsStaticType,
+        ReinfectStatic<'v, R>: StarlarkTypeExpr<'v> + Sized,
+    {
+        let result = eval.eval_function(self.to_value(), pos, named)?;
+        ValueOf::new(result).ok_or_else(|| {
+            crate::Error::new_value(CallableResultMismatch {
+                callable: self.to_value().to_repr(),
+                expected: <ReinfectStatic<'v, R>>::starlark_type_repr(),
+                actual: result.to_repr(),
+                actual_type: result.get_type(),
+            })
+        })
+    }
+
+    /// Fails unless the callable's own signature can be that of a `Callable[P, R]`.
+    /// `typing.Callable[P, R]` accepts every callable at runtime, so this is what refuses one
+    /// that takes other parameters or says it returns something else.
+    ///
+    /// The test is the typechecker's, with its limitations: a signature it cannot compare,
+    /// such as one with optional parameters on both sides, is let through. It is not cheap:
+    /// right for code that runs once per definition (like `rule()`), wrong for code that runs
+    /// per call (like `partial()`).
+    pub fn check_signature(self) -> crate::Result<()> {
+        // We need generic statics to cache this.
+        let expected = Ty::callable(P::params(), R::starlark_type_repr());
+        let actual = Ty::of_value(self.to_value());
+        match actual.check_intersects(&expected)? {
+            true => Ok(()),
+            false => Err(crate::Error::new_value(CallableSignatureMismatch {
+                expected,
+                actual,
+            })),
+        }
+    }
+
+    /// The same callable at another signature: at runtime a callable is one of any signature.
+    #[inline]
+    pub fn with_signature<P2: StarlarkCallableParamSpec, R2: StarlarkTypeExpr<'static>>(
+        self,
+    ) -> ValueOf<'v, StarlarkCallable<'v, P2, R2>> {
+        ValueOf::new_unchecked(self.to_value())
+    }
+
+    /// The callable without its signature.
+    #[inline]
+    pub fn erase(self) -> ValueOf<'v, StarlarkCallable<'v>> {
+        self.with_signature()
+    }
+}
+
+#[derive(thiserror::Error, Debug)]
+#[error(
+    "Callable `{callable}` returned `{actual}` of type `{actual_type}`, which is not a `{expected}`"
+)]
+struct CallableResultMismatch {
+    callable: String,
+    expected: Ty,
+    actual: String,
+    actual_type: &'static str,
+}
+
 /// A callable whose signature has been checked: the conversion from
 /// [`StarlarkCallable<P, R>`](StarlarkCallable) that fails for a callable with another
 /// signature.
@@ -427,17 +503,8 @@ impl<'v, P: StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>> UnpackValue
         value: ValueOf<'v, Self::Type>,
         _get: StarlarkCallable<'v, P, R>,
     ) -> crate::Result<Self> {
-        // We need generic statics to cache this.
-        let ty = Ty::callable(P::params(), R::starlark_type_repr());
-
-        let actual = Ty::of_value(value.to_value());
-        match actual.check_intersects(&ty)? {
-            true => Ok(StarlarkCallableChecked(value)),
-            false => Err(crate::Error::new_value(CallableSignatureMismatch {
-                expected: ty,
-                actual,
-            })),
-        }
+        value.check_signature()?;
+        Ok(StarlarkCallableChecked(value))
     }
 }
 
@@ -454,6 +521,9 @@ mod tests {
     use crate::assert;
     use crate::assert::Assert;
     use crate::environment::GlobalsBuilder;
+    use crate::eval::Evaluator;
+    use crate::values::Value;
+    use crate::values::ValueOf;
     use crate::values::int::IntView;
     use crate::values::none::NoneType;
     use crate::values::string::StarlarkStr;
@@ -641,6 +711,64 @@ def test():
 test()
         "#,
             "does not match the expected signature `typing.Callable[[], None]`",
+        );
+    }
+    #[starlark_module]
+    fn handle_globals(globals: &mut GlobalsBuilder) {
+        fn call_for_int<'v>(
+            f: ValueOf<'v, StarlarkCallable<'v, (StarlarkStr,), IntView<'static>>>,
+            x: Value<'v>,
+            eval: &mut Evaluator<'v, '_, '_>,
+        ) -> starlark::Result<ValueOf<'v, IntView<'v>>> {
+            f.invoke(&[x], &[], eval)
+        }
+
+        fn check_signature<'v>(
+            f: ValueOf<'v, StarlarkCallable<'v, (StarlarkStr,), IntView<'static>>>,
+        ) -> starlark::Result<NoneType> {
+            f.check_signature()?;
+            Ok(NoneType)
+        }
+    }
+
+    /// The handle's `invoke` gives the result as the type the callable's signature names, and
+    /// fails for a result that is not of it.
+    #[test]
+    fn test_invoke_tests_the_result() {
+        let mut a = Assert::new();
+        a.globals_add(handle_globals);
+        a.eq("call_for_int(len, 'abc')", "3");
+        a.eq("call_for_int(lambda x: 7, 'abc')", "7");
+        a.fail(
+            "call_for_int(noop(lambda x: x), 'abc')",
+            "returned `\"abc\"` of type `string`, which is not a `int`",
+        );
+        // An error of the call itself is that error.
+        a.fail(
+            "call_for_int(noop(lambda x: fail('inside')), 'abc')",
+            "inside",
+        );
+    }
+
+    /// `typing.Callable[P, R]` takes every callable at runtime; `check_signature` is what
+    /// refuses one whose own signature cannot be that.
+    #[test]
+    fn test_check_signature() {
+        let mut a = Assert::new();
+        a.globals_add(handle_globals);
+        a.pass("def f(x: str) -> int:\n    return 1\ncheck_signature(noop(f))");
+        a.pass("check_signature(noop(lambda x: x))");
+        a.fail(
+            "def f(x: list) -> int:\n    return 1\ncheck_signature(noop(f))",
+            "does not match the expected signature `typing.Callable[[str], int]`",
+        );
+        a.fail(
+            "def f(x: str, y: str) -> int:\n    return 1\ncheck_signature(noop(f))",
+            "does not match the expected signature",
+        );
+        a.fail(
+            "def f(x: str) -> str:\n    return x\ncheck_signature(noop(f))",
+            "does not match the expected signature",
         );
     }
 }

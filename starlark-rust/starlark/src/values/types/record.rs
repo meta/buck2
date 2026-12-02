@@ -43,6 +43,7 @@
 
 #[cfg(test)]
 pub(crate) mod behaviour;
+pub mod declared;
 pub(crate) mod field;
 pub(crate) mod globals;
 pub(crate) mod instance;

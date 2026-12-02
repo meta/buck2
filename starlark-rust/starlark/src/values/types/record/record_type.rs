@@ -174,6 +174,26 @@ impl<'v> RecordType<'v> {
     }
 }
 
+impl<'v> FrozenRecordType<'v> {
+    /// A record type that is frozen and called `name` from the start, where one made by
+    /// `record(..)` is named by the first variable it is assigned to and frozen with its
+    /// module. It is what a record type [declared in Rust](crate::values::record::declared)
+    /// is.
+    pub(crate) fn named(
+        name: &str,
+        id: TypeInstanceId,
+        fields: SmallMap<String, Field<'v>>,
+    ) -> crate::Result<Self> {
+        Ok(FrozenRecordType {
+            id,
+            ty_record_data: RecordVariantFrozen {
+                ty: Some(Self::named_type_data(name, id, &fields)?),
+            },
+            fields,
+        })
+    }
+}
+
 impl<'v> Freeze<'v> for RecordType<'v> {
     type Frozen<'fv> = FrozenRecordType<'fv>;
 

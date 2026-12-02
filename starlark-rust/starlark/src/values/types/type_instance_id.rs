@@ -77,6 +77,8 @@ pub trait TypeIdDomain {
 pub enum StarlarkTypeIdDomain {
     /// A `record(...)` type.
     Record,
+    /// A record type that is declared in Rust.
+    DeclaredRecord,
     /// An `enum(...)` type.
     Enum,
     /// The type-of-the-type `record[X]` (whose sole instance is the record type
@@ -91,6 +93,7 @@ impl TypeIdDomain for StarlarkTypeIdDomain {
     fn tag(&self) -> &'static str {
         match self {
             StarlarkTypeIdDomain::Record => "starlark.record",
+            StarlarkTypeIdDomain::DeclaredRecord => "starlark.declared_record",
             StarlarkTypeIdDomain::Enum => "starlark.enum",
             StarlarkTypeIdDomain::RecordTypeOfType => "starlark.record_type_of_type",
             StarlarkTypeIdDomain::EnumTypeOfType => "starlark.enum_type_of_type",

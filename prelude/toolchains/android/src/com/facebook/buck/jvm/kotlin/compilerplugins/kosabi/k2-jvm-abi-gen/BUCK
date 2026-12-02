@@ -16,8 +16,6 @@ _KOTLIN_FULL_VERSION = kotlin_version() # @oss-enable
 _KOTLIN_VERSION_PARTS = _KOTLIN_FULL_VERSION.split(".")
 
 _COMPAT_VERSION_MAP = {
-    "2.5.0-Beta2": "2.5.0",
-    "2.5.0-RC": "2.5.0",
     "2.5.0-RC2": "2.5.0",
 }
 KOTLIN_VERSION = _COMPAT_VERSION_MAP.get(
@@ -27,7 +25,7 @@ KOTLIN_VERSION = _COMPAT_VERSION_MAP.get(
     else _KOTLIN_VERSION_PARTS[0] + "." + _KOTLIN_VERSION_PARTS[1] + ".0",
 )
 
-# These adapters retain the same APIs on the selected Beta2; only the classpath seam differs.
+# These adapters retain the same APIs on the selected 2.5 compiler; only the classpath seam differs.
 _KOTLIN_25_SHARED_COMPAT_SRCS = [
     "src/main/kotlin/compilercompat/2.4.21/" + filename
     for filename in [

@@ -66,7 +66,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn none(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::none() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_NONE.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_NONE.at())
         } else {
             self.alloc(IsNone)
         }
@@ -74,7 +74,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn bool(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::bool() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_BOOL.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_BOOL.at())
         } else {
             self.alloc(IsBool)
         }
@@ -82,7 +82,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn int(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::int() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_INT.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_INT.at())
         } else {
             self.alloc(IsInt)
         }
@@ -90,7 +90,7 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn str(self) -> TypeCompiled<'v> {
         if self.ty == &Ty::string() {
-            TypeCompiled::unchecked_new(TYPE_COMPILED_STRING.at().to_value())
+            TypeCompiled::from_representation(TYPE_COMPILED_STRING.at())
         } else {
             self.alloc(IsStr)
         }

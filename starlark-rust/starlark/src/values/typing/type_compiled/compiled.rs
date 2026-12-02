@@ -58,6 +58,7 @@ use crate::values::ValueTyped;
 use crate::values::dict::DictRef;
 use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
+use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::types::tuple::value::Tuple;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_BOOL;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_INT;
@@ -107,7 +108,7 @@ where
         self.type_compiled_impl.is_wildcard()
     }
     fn to_frozen_dyn<'f>(&self, heap: FrozenHeap<'f>) -> TypeCompiled<'f> {
-        TypeCompiled(heap.alloc_simple::<TypeCompiledImplAsStarlarkValue<T>>(Self::clone(self)))
+        TypeCompiled::from_representation(heap.alloc_simple_typed(Self::clone(self)))
     }
 }
 
@@ -272,7 +273,7 @@ where
 
     #[inline]
     fn get_typed(this: ValueTyped<'v, Self>) -> TypeCompiled<'v> {
-        TypeCompiled(this.to_value())
+        TypeCompiled::from_representation(this)
     }
 
     fn type_matches_value(&self, value: Value<'v>, _private: Private) -> bool {
@@ -328,8 +329,12 @@ impl<'v> AllocValue<'v> for TypeCompiled<'v> {
 }
 
 impl<'v> TypeCompiled<'v> {
-    pub(crate) fn unchecked_new(value: Value<'v>) -> Self {
-        TypeCompiled(value)
+    /// A typed value of one of the representations, which is a compiled type by construction.
+    #[inline]
+    pub(crate) fn from_representation<M: TypeMatcher>(
+        value: ValueTyped<'v, TypeCompiledImplAsStarlarkValue<M>>,
+    ) -> Self {
+        TypeCompiled(value.to_value())
     }
 
     fn downcast(self) -> anyhow::Result<&'v dyn TypeCompiledDyn> {
@@ -414,7 +419,7 @@ impl<'v> TypeCompiled<'v> {
         macro_rules! try_static {
             ($s:expr) => {
                 if self.0.ptr_eq($s.at().to_value()) {
-                    return Some(TypeCompiled($s.at().to_value()));
+                    return Some(TypeCompiled::from_representation($s.at()));
                 }
             };
         }
@@ -455,10 +460,12 @@ impl<'v> TypeCompiled<'v> {
         ty: Ty,
         heap: Heap<'v>,
     ) -> TypeCompiled<'v> {
-        TypeCompiled(heap.alloc_simple(TypeCompiledImplAsStarlarkValue {
-            type_compiled_impl,
-            ty,
-        }))
+        TypeCompiled::from_representation(heap.alloc_simple_typed(
+            TypeCompiledImplAsStarlarkValue {
+                type_compiled_impl,
+                ty,
+            },
+        ))
     }
 
     pub(crate) fn type_any_of(ts: Vec<TypeCompiled<'v>>, heap: Heap<'v>) -> TypeCompiled<'v> {
@@ -472,10 +479,10 @@ impl<'v> TypeCompiled<'v> {
 
     /// Evaluate type annotation at runtime.
     pub fn new(ty: Value<'v>, heap: Heap<'v>) -> anyhow::Result<Self> {
-        if ty.get_ref().as_type_compiled_dyn().is_some() {
+        if let Some(ty) = <Self as StarlarkTypeExpr>::get(ty) {
             // This branch is optimization: `TypeCompiledAsStarlarkValue` implements `eval_type`,
             // but this branch avoids copying the type.
-            Ok(TypeCompiled(ty))
+            Ok(ty)
         } else {
             Ok(TypeCompiled::from_ty(&Self::ty_denoted_by(ty)?, heap))
         }
@@ -518,7 +525,7 @@ impl<'v> TypeCompiled<'v> {
 impl<'v> TypeCompiled<'v> {
     /// `typing.Any`.
     pub fn any() -> TypeCompiled<'v> {
-        TypeCompiled(TYPE_COMPILED_ANY.at().to_value())
+        TypeCompiled::from_representation(TYPE_COMPILED_ANY.at())
     }
 }
 

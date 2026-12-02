@@ -149,6 +149,7 @@ impl<'fh> FrozenHeap<'fh> {
     }
 
     /// [`alloc_simple_typed`](Self::alloc_simple_typed) as a [`Value`].
+    #[cfg(test)]
     pub(crate) fn alloc_simple<T: AValueSimpleBound<'fh>>(self, val: T) -> Value<'fh> {
         self.alloc_simple_typed(val).to_value()
     }
@@ -158,9 +159,16 @@ impl<'v> Heap<'v> {
     /// Allocate a `'static` value: it holds no `Value`s, so it is neither traced nor frozen, and
     /// freezing the module moves it to the frozen heap as it is. Being `'static`, it is [`Send`]
     /// and [`Sync`] like the contents of every frozen value.
-    pub(crate) fn alloc_simple<T: for<'a> AValueSimpleBound<'a>>(self, x: T) -> Value<'v> {
+    pub(crate) fn alloc_simple_typed<T: for<'a> AValueSimpleBound<'a>>(
+        self,
+        x: T,
+    ) -> ValueTyped<'v, T> {
         assert!(!T::is_special(Private));
         self.alloc_raw(AValueImpl::<AValueSimple<T>>::new(x))
-            .to_value()
+    }
+
+    /// [`alloc_simple_typed`](Self::alloc_simple_typed) as a [`Value`].
+    pub(crate) fn alloc_simple<T: for<'a> AValueSimpleBound<'a>>(self, x: T) -> Value<'v> {
+        self.alloc_simple_typed(x).to_value()
     }
 }

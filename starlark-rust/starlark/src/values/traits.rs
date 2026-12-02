@@ -198,7 +198,7 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 /// * A *simple* value needs neither tracing nor freezing. On a [`Heap`] that means it holds no
 ///   [`Value`]s at all and is `Send + Sync + 'static` ([`Heap::alloc_simple`]); on a
 ///   [`FrozenHeap`](crate::values::FrozenHeap) it may hold values at that heap's brand, since
-///   nothing there is ever traced or moved ([`FrozenHeap::alloc_simple`](crate::values::FrozenHeap::alloc_simple)). Freezing copies a
+///   nothing there is ever traced or moved ([`FrozenHeap::alloc_simple_typed`](crate::values::FrozenHeap::alloc_simple_typed)). Freezing copies a
 ///   simple value to the frozen heap as it is.
 /// * A *complex* value holds [`Value`]s of an unfrozen heap, or interior mutability. It
 ///   implements [`Trace`](crate::values::Trace), so the garbage collector can find what it
@@ -1156,7 +1156,7 @@ pub trait StarlarkType<'v>:
     }
 }
 
-/// [`FrozenHeap::alloc_simple`]: crate::values::FrozenHeap::alloc_simple
+/// [`FrozenHeap::alloc_simple_typed`]: crate::values::FrozenHeap::alloc_simple_typed
 pub trait StarlarkValue<'v>:
     'v + ProvidesStaticType<'v> + Allocative + Debug + Display + Serialize + Sized
 {

@@ -63,8 +63,8 @@ use crate::values::type_expr::StarlarkTypeExprStable;
 ///
 /// `T` is a [`StarlarkTypeExpr`], spelled as the type is: `Foo` for a nominal type, its view
 /// for a type with several representations,
-/// [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) for `list[T]`, [`NoneOr<T>`](crate::values::none::NoneOr) for `None | T`,
-/// `Either<A, B>` for a union. A `ValueOf<T>` is an `UnpackValue` and an
+/// [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) for `list[T]`,
+/// `Either<A, B>` for a union, which for `None | T` is `Either<NoneType, T>`. A `ValueOf<T>` is an `UnpackValue` and an
 /// `AllocValue`, so it is both a parameter binding and a return type; and it is the field type
 /// for a Starlark value that Rust code holds on to, because it freezes to a `ValueOf` at the
 /// frozen brand after checking that the value still is a `T` (a mutable container may have been

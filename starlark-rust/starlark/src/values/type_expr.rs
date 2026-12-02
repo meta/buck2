@@ -34,8 +34,8 @@ use crate::values::Value;
 /// `bool` is the Rust `bool`), for which
 /// [`#[starlark_value]`](crate::values::starlark_value) writes this impl,
 /// `list[T]` is [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) and the other
-/// containers likewise, `A | B` is `Either<A, B>`, `None | T` is
-/// [`NoneOr<T>`](crate::values::none::NoneOr), `typing.Any` is [`Value`], and so on. Each
+/// containers likewise, `A | B` is `Either<A, B>`, `None | T` is `Either<NoneType, T>`,
+/// `typing.Any` is [`Value`], and so on. Each
 /// Starlark type has one implementer, so that two Rust spellings never have to be reconciled;
 /// unions are the exception, since a union can be spelled in several orders. The handles to a
 /// value (`ValueTyped<T>`, `&T`, `&str` and the like) are what a type is read through,
@@ -57,7 +57,6 @@ pub trait StarlarkTypeExpr<'v>: Sized {
     /// What a value of this type is read through: `ValueTyped<'v, Foo>` for a nominal type with
     /// one representation, the view for one with several, the type itself for a container
     /// ([`StarlarkList`](crate::values::list::StarlarkList) and the other three),
-    /// `Option<T::Get>` for `NoneOr<T>`,
     /// `Either<A::Get, B::Get>` for a union.
     ///
     /// For a [`StarlarkType`](crate::values::StarlarkType) it is a handle: it is copied freely
@@ -206,9 +205,8 @@ impl<'v, TLeft: StarlarkTypeExprHashable<'v>, TRight: StarlarkTypeExprHashable<'
 /// where a `Self` is wanted, without looking at the value.
 ///
 /// It holds for a type and itself, and for a union and whatever one of its alternatives takes:
-/// [`NoneOr<T>`](crate::values::none::NoneOr) takes `None` and what `T` takes, `Either<A, B>`
-/// what `A` or `B` takes, and a [recursive type](crate::values::recursive_type) what its
-/// expression takes.
+/// `Either<A, B>` takes what `A` or `B` takes, and a
+/// [recursive type](crate::values::recursive_type) what its expression takes.
 ///
 /// The one rule about values is for the empty list and dict, which are `list[typing.Never]`
 /// and `dict[typing.Never, typing.Never]`: every list type and every iterable takes the first,
@@ -216,8 +214,8 @@ impl<'v, TLeft: StarlarkTypeExprHashable<'v>, TRight: StarlarkTypeExprHashable<'
 /// `list[A | B]` does not take a `list[A]`, which would be wrong for a list that can change.
 ///
 /// `Path` says which of these it is, so that the impls do not overlap, and is always inferred:
-/// write `_`. Where a `T` fits in two ways, as `None` does in `NoneOr<Either<NoneType, A>>`,
-/// there is nothing to infer it from and the relation does not hold. So `typing.Any` inside a
+/// write `_`. Where a `T` fits in two ways, as `None` does in
+/// `Either<NoneType, Either<NoneType, A>>`, there is nothing to infer it from and the relation does not hold. So `typing.Any` inside a
 /// union takes only itself, not everything.
 #[diagnostic::on_unimplemented(
     message = "a value of type `{T}` is not of type `{Self}`",
@@ -231,10 +229,6 @@ pub mod accepts {
 
     /// The type itself.
     pub struct Itself;
-    /// `None`, of a `NoneOr<T>`.
-    pub struct IsNone;
-    /// What `T` takes, of a `NoneOr<T>`.
-    pub struct InOther<P>(PhantomData<P>);
     /// What `A` takes, of an `Either<A, B>`.
     pub struct InLeft<P>(PhantomData<P>);
     /// What `B` takes, of an `Either<A, B>`.
@@ -293,10 +287,6 @@ pub mod arms {
     pub struct Left<P>(PhantomData<P>);
     /// An arm of the right side of an `Either`.
     pub struct Right<P>(PhantomData<P>);
-    /// `None`, of a `NoneOr<T>`.
-    pub struct NoneArm;
-    /// An arm of `T`, of a `NoneOr<T>`.
-    pub struct Other<P>(PhantomData<P>);
     /// An arm of the expression of a recursive type.
     pub struct Unfolded<P>(PhantomData<P>);
     /// Both sides of a union.
@@ -548,7 +538,6 @@ mod tests {
     use crate::values::dict::StarlarkDict;
     use crate::values::list::AllocList;
     use crate::values::list::StarlarkList;
-    use crate::values::none::NoneOr;
     use crate::values::none::NoneType;
     use crate::values::set::StarlarkSet;
     use crate::values::string::str_type::StarlarkStr;
@@ -654,7 +643,7 @@ mod tests {
             agrees::<StarlarkTuple<IntView>>(&vs);
             agrees::<(IntView, IntView)>(&vs);
             agrees::<(IntView, StarlarkStr)>(&vs);
-            agrees::<NoneOr<StarlarkStr>>(&vs);
+            agrees::<Either<NoneType, StarlarkStr>>(&vs);
             agrees::<Either<bool, StarlarkStr>>(&vs);
             agrees::<StarlarkIter<IntView>>(&vs);
         });

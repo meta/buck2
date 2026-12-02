@@ -76,17 +76,17 @@ fn test_accepts() {
     // A type takes itself.
     takes::<IntView, IntView, _>();
     // A union takes what an alternative takes.
-    takes::<NoneOr<IntView>, NoneType, _>();
-    takes::<NoneOr<IntView>, IntView, _>();
+    takes::<TypeOf<NoneOr<i32>>, NoneType, _>();
+    takes::<TypeOf<NoneOr<i32>>, IntView, _>();
     takes::<Either<IntView, StarlarkStr>, StarlarkStr, _>();
-    takes::<NoneOr<Either<IntView, StarlarkStr>>, StarlarkStr, _>();
+    takes::<TypeOf<NoneOr<Either<i32, &str>>>, StarlarkStr, _>();
     takes::<TypeOf<IntOrStr>, IntView, _>();
     takes::<TypeOf<IntOrStr>, StarlarkStr, _>();
     takes::<TypeOf<TransparentIntOrStr>, StarlarkStr, _>();
-    takes::<NoneOr<TypeOf<IntOrStrWhere>>, StarlarkStr, _>();
+    takes::<TypeOf<NoneOr<IntOrStrWhere>>, StarlarkStr, _>();
     // The empty list and the empty dict.
     takes::<StarlarkList<StarlarkStr>, StarlarkList<StarlarkNever>, _>();
-    takes::<NoneOr<StarlarkList<StarlarkStr>>, StarlarkList<StarlarkNever>, _>();
+    takes::<TypeOf<NoneOr<StarlarkList<StarlarkStr>>>, StarlarkList<StarlarkNever>, _>();
     takes::<StarlarkIter<Value>, StarlarkList<StarlarkNever>, _>();
     takes::<StarlarkDict<StarlarkStr, IntView>, StarlarkDict<StarlarkNever, StarlarkNever>, _>();
 }

@@ -2749,6 +2749,7 @@ def rust_link_binary(
         opts = link_options(
             binary_links = [LinkArgs(flags = binary_link_args)] if binary_link_args else [],
             links = links,
+            link_weight = compile_ctx.cxx_toolchain_info.linker_info.link_weight,
             link_execution_preference = link_execution_preference,
             # The link is local only so the fbcode linker wrapper can stamp
             # build info from the repo (D115067153); dwp needs no repo and is

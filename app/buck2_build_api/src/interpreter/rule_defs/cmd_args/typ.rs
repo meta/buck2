@@ -1029,7 +1029,7 @@ impl<'v> StarlarkValue<'v> for StarlarkCmdArgs<'v> {
     type Type = StarlarkCmdArgsView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkCmdArgs<'v> {
     type Type = StarlarkCmdArgsView<'v>;
 }

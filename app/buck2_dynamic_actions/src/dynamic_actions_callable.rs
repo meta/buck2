@@ -230,7 +230,7 @@ impl<'v> StarlarkValue<'v> for DynamicActionsCallable<'v> {
     type Type = DynamicActionsCallableView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkDynamicActionsCallable<'v> {
     type Type = DynamicActionsCallableView<'v>;
 }

@@ -230,7 +230,7 @@ pub(crate) struct FrozenBxlFunction<'v> {
 /// A bxl function kept alive by its owning frozen heap; usable across threads and awaits.
 pub(crate) type OwnedBxlFunction = OwnedFrozen<ValueTyped<'static, FrozenBxlFunction<'static>>>;
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenBxlFunction<'v> {
     type Type = BxlFunctionView<'v>;
 }

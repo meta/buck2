@@ -395,7 +395,7 @@ impl ProviderCollection<'static> {
 /// ....
 /// collection.get(FooInfo) # None if absent, a FooInfo instance if present
 /// ```
-#[starlark_value(type = "ProviderCollection", frozen_vtable, alloc = by_hand)]
+#[starlark_value(type = "ProviderCollection", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
     fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
         Ok(this.require(index)?)

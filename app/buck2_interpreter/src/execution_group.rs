@@ -64,7 +64,7 @@ enum InnerStarlarkExecutionGroup {
 #[display("{}", RefCell::borrow(_0))]
 pub struct StarlarkExecutionGroup(RefCell<InnerStarlarkExecutionGroup>);
 
-#[starlark_value(skip_vtable)]
+#[starlark_value(alloc = complex)]
 impl<'v> StarlarkValue<'v> for StarlarkExecutionGroup {
     type Type = StarlarkExecutionGroupView<'v>;
 }

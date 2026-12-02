@@ -67,7 +67,7 @@ struct StarlarkCfgConstructor<'v> {
     extra_data: Option<Value<'v>>,
 }
 
-#[starlark_value(type = "StarlarkCfgConstructor", frozen_vtable, alloc = complex)]
+#[starlark_value(type = "StarlarkCfgConstructor", alloc = complex_and_frozen)]
 impl<'v> StarlarkValue<'v> for StarlarkCfgConstructor<'v> {}
 
 fn make_cfg_constructor(

@@ -1017,7 +1017,7 @@ impl<'v> FrozenStarlarkRuleCallable<'v> {
     }
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkRuleCallable<'v> {
     type Type = StarlarkRuleCallableView<'v>;
 }

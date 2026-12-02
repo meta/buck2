@@ -108,7 +108,7 @@ impl<'v> StarlarkValue<'v> for PackageFileExtra<'v> {
     type Type = PackageFileExtraView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenPackageFileExtra<'v> {
     type Type = PackageFileExtraView<'v>;
 }

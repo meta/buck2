@@ -196,7 +196,7 @@ impl<'v> StarlarkValue<'v> for Transition<'v> {
     type Type = TransitionView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenTransition<'v> {
     type Type = TransitionView<'v>;
 }

@@ -394,7 +394,7 @@ impl<'v> Serialize for FrozenTransitiveSetDefinition<'v> {
     }
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenTransitiveSetDefinition<'v> {
     type Type = TransitiveSetDefinitionView<'v>;
 }

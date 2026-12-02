@@ -69,7 +69,7 @@ enum InnerStarlarkPluginKind {
 #[display("{}", RefCell::borrow(_0))]
 pub struct StarlarkPluginKind(RefCell<InnerStarlarkPluginKind>);
 
-#[starlark_value(skip_vtable)]
+#[starlark_value(alloc = complex)]
 impl<'v> StarlarkValue<'v> for StarlarkPluginKind {
     type Type = StarlarkPluginKindView<'v>;
 }

@@ -293,7 +293,7 @@ impl<'v> StarlarkValue<'v> for StarlarkOutputArtifact<'v> {
     type Type = StarlarkOutputArtifactView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkOutputArtifact<'v> {
     type Type = StarlarkOutputArtifactView<'v>;
 }

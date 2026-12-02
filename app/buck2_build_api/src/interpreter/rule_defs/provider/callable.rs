@@ -541,7 +541,7 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
     }
 }
 
-#[starlark_value(skip_vtable)]
+#[starlark_value]
 impl<'v> StarlarkValue<'v> for UserProviderCallable<'v> {
     type Type = UserProviderCallableView<'v>;
 }
@@ -583,7 +583,7 @@ impl<'v> ProviderCallableLike for FrozenUserProviderCallable<'v> {
     }
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenUserProviderCallable<'v> {
     type Type = UserProviderCallableView<'v>;
 }

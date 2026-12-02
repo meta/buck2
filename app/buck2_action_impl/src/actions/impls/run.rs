@@ -392,7 +392,7 @@ impl<'v> StarlarkValue<'v> for StarlarkRunActionValues<'v> {
     type Type = StarlarkRunActionValuesView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkRunActionValues<'v> {
     type Type = StarlarkRunActionValuesView<'v>;
 }

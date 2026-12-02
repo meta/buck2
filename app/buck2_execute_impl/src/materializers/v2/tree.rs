@@ -53,14 +53,13 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_execute::directory::ActionSharedDirectory;
 use buck2_fs::paths::file_name::FileName;
-use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
-use buck2_hash::BuckMutMap;
 use dupe::Dupe;
 use jiff::Timestamp;
 
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+use crate::materializers::v2::children::Children;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::task::Task;
 
@@ -315,7 +314,7 @@ struct Below {
 #[derive(Allocative)]
 #[allocative(bound = "")]
 struct Node<R> {
-    children: BuckMutMap<FileNameBuf, Node<R>>,
+    children: Children<Node<R>>,
     /// A tracked root ends here. Nothing below is tracked, a tracked directory's contents being
     /// in its entry, but nodes below may exist: they carry leases, waiting requests and tasks on
     /// paths inside the root.
@@ -339,7 +338,7 @@ struct Node<R> {
 impl<R> Default for Node<R> {
     fn default() -> Self {
         Self {
-            children: BuckMutMap::default(),
+            children: Children::default(),
             tracked: None,
             lease: None,
             waiting: VecDeque::new(),
@@ -383,8 +382,7 @@ impl<R> Node<R> {
             None => self,
             Some(name) => self
                 .children
-                .entry(name.to_owned())
-                .or_default()
+                .get_or_insert_default(name)
                 .get_or_insert(components),
         }
     }
@@ -726,7 +724,10 @@ impl<R> DiskTree<R> {
             if node.tracked.is_some() {
                 return at;
             }
-            node = &node.children[name];
+            node = node
+                .children
+                .get(name)
+                .expect("a path with a tracked root above it has nodes down to that root");
             at.push(name);
         }
         at
@@ -1360,6 +1361,7 @@ mod tests {
     use buck2_execute::directory::ActionDirectoryBuilder;
     use buck2_execute::directory::ActionDirectoryMember;
     use buck2_execute::directory::INTERNER;
+    use buck2_hash::BuckMutMap;
     use futures::FutureExt;
 
     use super::*;
@@ -1367,6 +1369,9 @@ mod tests {
 
     /// The reply handle in these tests is a label the test picks for the request.
     type Tree = DiskTree<u32>;
+
+    /// See `tree_memory_per_root_stays_small`.
+    const BYTES_PER_ROOT_BOUND: usize = 700;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())
@@ -1407,6 +1412,36 @@ mod tests {
             last_access_time: Timestamp::UNIX_EPOCH,
             classification: ArtifactClassification::IntermediateOnly,
         }
+    }
+
+    /// A tree shaped like a buck-out: per target, a chain of single-child directories ending in a
+    /// few outputs. On a measured buck-out 46% of nodes had one child and 46% none.
+    fn buck_out_shaped_tree(targets: usize, outputs: usize) -> Tree {
+        let mut tree = Tree::new();
+        for t in 0..targets {
+            for o in 0..outputs {
+                let p = format!(
+                    "buck-out/v2/gen/fbcode/0123456789abcdef/project{}/target{t}/__target{t}__/out{o}.o",
+                    t % 50
+                );
+                tree.load(path(&p), tracked(file(&p)));
+            }
+        }
+        tree
+    }
+
+    #[test]
+    fn tree_memory_per_root_stays_small() {
+        let (targets, outputs) = (2000, 2);
+        let tree = buck_out_shaped_tree(targets, outputs);
+        let bytes = allocative::size_of_unique_allocated_data(&tree);
+        let per_root = bytes / (targets * outputs);
+        // With a hash map per node this shape cost 1,238 bytes per root, most of it empty
+        // buckets; with `Children` it costs 483.
+        assert!(
+            per_root < BYTES_PER_ROOT_BOUND,
+            "{per_root} bytes per tracked root, expected under {BYTES_PER_ROOT_BOUND}"
+        );
     }
 
     fn roots<R>(tree: &DiskTree<R>) -> Vec<String> {

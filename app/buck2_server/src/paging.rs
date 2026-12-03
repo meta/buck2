@@ -1028,25 +1028,32 @@ pub(crate) async fn evict_at_memory_pressure_onset(dice: &Arc<Dice>, gate: &Evic
         tracing::debug!("Skipping eviction: this command has already evicted once");
         return;
     }
-    if dice
+    let evicts_dep_files = dice
         .eviction_policy()
-        .is_some_and(EvictionPolicy::evicts_on_memory_pressure)
-    {
-        // Before the graph's eviction, which purges what both free.
-        let dep_file_entries = gate.evict_dep_files();
-        tracing::info!("Evicted {dep_file_entries} dep-file entries on memory pressure");
-    }
-    measure_eviction(dice, dice.evict_backed_on_memory_pressure()).await;
+        .is_some_and(EvictionPolicy::evicts_on_memory_pressure);
+    measure_eviction(dice, async {
+        let dep_file_entries = if evicts_dep_files {
+            gate.evict_dep_files()
+        } else {
+            0
+        };
+        (
+            dice.evict_backed_on_memory_pressure().await,
+            dep_file_entries,
+        )
+    })
+    .await;
 }
 
 /// Evicts an engine's backed values, and what the dep-file caches of its tenants can get back
 /// from disk, and returns the freed memory to the OS, logging what it moved. `gate` is the
 /// engine's. Returns how many values were evicted, and how many dep-file entries.
 pub(crate) async fn evict_backed_measured(dice: &Arc<Dice>, gate: &EvictionGate) -> (u64, u64) {
-    // Before the graph's eviction, which purges what both free.
-    let dep_file_entries = gate.evict_dep_files();
-    let evicted = measure_eviction(dice, dice.evict_backed()).await;
-    (evicted, dep_file_entries)
+    measure_eviction(dice, async {
+        let dep_file_entries = gate.evict_dep_files();
+        (dice.evict_backed().await, dep_file_entries)
+    })
+    .await
 }
 
 /// As [`evict_backed_measured`], evicting of the graph's backed values the cold ones.
@@ -1065,15 +1072,26 @@ pub(crate) async fn evict_lru_measured(
              before building the graph."
         ));
     }
-    let dep_file_entries = gate.evict_dep_files();
-    let evicted = measure_eviction(dice, dice.reclaim(ReclaimOptions::default(), || false)).await;
-    Ok((evicted, dep_file_entries))
+    Ok(measure_eviction(dice, async {
+        let dep_file_entries = gate.evict_dep_files();
+        (
+            dice.reclaim(ReclaimOptions::default(), || false).await,
+            dep_file_entries,
+        )
+    })
+    .await)
 }
 
-async fn measure_eviction(dice: &Arc<Dice>, eviction: impl Future<Output = u64>) -> u64 {
+/// Runs `eviction`, which evicts dep-file entries and then backed values of the graph and
+/// returns how many values and how many entries, and then returns the memory both freed to
+/// the OS. Logs the process's memory before all of it and after.
+async fn measure_eviction(
+    dice: &Arc<Dice>,
+    eviction: impl Future<Output = (u64, u64)>,
+) -> (u64, u64) {
     let (resident_before, allocated_before, _) = page_out_memory_snapshot(dice);
     let start = Instant::now();
-    let evicted = eviction.await;
+    let (evicted, dep_file_entries) = eviction.await;
     let eviction_us = (Instant::now() - start).as_micros() as u64;
     let purge_start = Instant::now();
     if let Err(e) = memory::purge_jemalloc() {
@@ -1084,12 +1102,12 @@ async fn measure_eviction(dice: &Arc<Dice>, eviction: impl Future<Output = u64>)
     tracing::info!(
         eviction_us,
         purge_us,
-        "Evicted {evicted} backed DICE values in {:?}; \
+        "Evicted {evicted} backed DICE values and {dep_file_entries} dep-file entries in {:?}; \
          RSS {resident_before:?} -> {resident_after:?} bytes, \
          allocated {allocated_before:?} -> {allocated_after:?} bytes",
         start.elapsed(),
     );
-    evicted
+    (evicted, dep_file_entries)
 }
 
 /// `(resident RSS, jemalloc allocated)` in bytes, each `None` when unavailable: no RSS on this

@@ -107,6 +107,22 @@ impl ContentHash {
         Self(NonZeroU64::new(v as u64).unwrap(), (v >> 64) as u64)
     }
 
+    /// The hash whose two halves these 16 bytes hold, for a backend that reads back a hash it
+    /// recorded.
+    ///
+    /// Fails if the first half is zero, which it never is in a hash; bytes read back from
+    /// storage are untrusted.
+    pub fn from_stored_bytes(bytes: [u8; 16]) -> anyhow::Result<Self> {
+        let lo = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        let hi = u64::from_ne_bytes(bytes[8..].try_into().unwrap());
+        let Some(lo) = NonZeroU64::new(lo) else {
+            return Err(anyhow::anyhow!(
+                "corrupt ContentHash: first half must be non-zero"
+            ));
+        };
+        Ok(Self(lo, hi))
+    }
+
     pub fn get(self) -> u128 {
         ((self.1 as u128) << 64) + (self.0.get() as u128)
     }

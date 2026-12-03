@@ -8,9 +8,12 @@
  * above-listed licenses.
  */
 
+use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::env;
 use std::fs::File;
+use std::hash::BuildHasherDefault;
+use std::hash::Hasher;
 use std::io;
 use std::io::Read;
 use std::io::Seek;
@@ -43,6 +46,8 @@ use pagable::storage::traits::WriteTicket;
 use pagable::traits::StorageContext;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+
+use crate::storage::key_filter::KeyFilter;
 
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
@@ -332,6 +337,10 @@ impl Drop for KeyReadAhead {
 /// file; keeping them out of the value file keeps those pages together, and leaves
 /// the value file free to hold values in the order they were handed to the shard,
 /// which keeps values that were written together next to each other.
+///
+/// A row has its id from when it is handed to the shard, before it is written:
+/// the next unused one, or the id of the row with the same key if the shard
+/// was handed that before. See [`ShardInner::enqueue`].
 pub struct SqliteBackedPagableStorage {
     shards: Vec<Shard>,
     /// Shared with every shard; see [`ShardInner::next_seq`].
@@ -363,6 +372,29 @@ struct ShardInner {
     write_state_changed: Condvar,
 }
 
+/// Content hashes are hashes already.
+#[derive(Default)]
+struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = self.0.rotate_left(32) ^ value;
+    }
+}
+
+/// The ids of rows waiting to be written, by the hash of their content.
+type RowIdsByHash = HashMap<ContentHash, u64, BuildHasherDefault<KeyHasher>>;
+
 /// A row waiting to be written.
 struct QueuedRow {
     /// The hash of the row's content, which the key file records with the row's id.
@@ -372,12 +404,27 @@ struct QueuedRow {
     bytes: Vec<u8>,
 }
 
+/// A full buffer of rows, for the writer thread.
+struct PendingBuffer {
+    rows: Vec<QueuedRow>,
+    ids: RowIdsByHash,
+}
+
 struct ShardWriteState {
     max_rows: usize,
     max_bytes: usize,
-    /// The id the next row handed to the shard takes. An id is never given to a second row,
-    /// also when the first was never written.
+    /// The id the next row not handed to the shard before takes. An id is never given to a
+    /// second row, also when the first was never written.
     next_id: u64,
+    /// Says of a key that no row with it was ever handed to the shard, or that one may have
+    /// been.
+    filter: KeyFilter,
+    /// The ids of the rows in `active_buffer`.
+    active_ids: RowIdsByHash,
+    /// The ids of the rows the writer thread is writing.
+    writing_ids: Option<RowIdsByHash>,
+    /// How many writes the writer thread has finished.
+    writes_finished: u64,
     /// The buffer that producers enqueue writes into. Once full it's moved to pending_buffers
     active_buffer: Vec<QueuedRow>,
     /// First sequence number of each buffer holding rows not yet committed,
@@ -392,7 +439,7 @@ struct ShardWriteState {
     /// May grow dynamically during page-out; flush and release_memory trim extras.
     spare_buffers: Vec<Vec<QueuedRow>>,
     /// Buffers that are full and ready to be written to the database by the writer thread
-    pending_buffers: VecDeque<Vec<QueuedRow>>,
+    pending_buffers: VecDeque<PendingBuffer>,
     /// Published buffers not yet committed, the one being written included,
     /// before producers block; see [`DEFAULT_QUEUE_DEPTH`].
     queue_depth: usize,
@@ -429,9 +476,24 @@ impl ShardWriteState {
             .spare_buffers
             .pop()
             .unwrap_or_else(|| Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS));
-        self.pending_buffers
-            .push_back(std::mem::replace(&mut self.active_buffer, replacement));
+        let rows = std::mem::replace(&mut self.active_buffer, replacement);
+        self.pending_buffers.push_back(PendingBuffer {
+            ids: std::mem::take(&mut self.active_ids),
+            rows,
+        });
         self.active_bytes = 0;
+    }
+
+    /// The id of the row with this content hash that is waiting to be written, if there is
+    /// one.
+    fn queued_id(&self, hash: ContentHash) -> Option<u64> {
+        self.active_ids.get(&hash).copied().or_else(|| {
+            self.pending_buffers
+                .iter()
+                .map(|buffer| &buffer.ids)
+                .chain(&self.writing_ids)
+                .find_map(|ids| ids.get(&hash).copied())
+        })
     }
 
     /// Whether another buffer may be published within the queue depth.
@@ -462,6 +524,15 @@ struct ConnectionPool {
     /// How long a read waits for the shard, in milliseconds: for a reader connection, and
     /// then for SQLite's lock on the file. `BUSY_TIMEOUT`, except in tests.
     read_timeout_ms: AtomicU64,
+    /// Looks up the keys of rows handed to the shard that it may hold already. It keeps its
+    /// read transaction open between lookups, as the readers do, and the writer ends that
+    /// before each commit.
+    ///
+    /// Unlike the readers it is not held for the length of a write, so that rows can be
+    /// handed to the shard while it writes. Its read transaction holds the shared lock on
+    /// the key file, under which the writer cannot write key file pages out before its
+    /// commit; see [`Self::keep_key_pages_until_commit`].
+    lookup: Mutex<Connection>,
     /// Present when the store was opened with key read-ahead. Declared last: it holds the key
     /// file open, and lets go of it only after the connections above have closed.
     key_read_ahead: Option<KeyReadAhead>,
@@ -552,6 +623,7 @@ impl ConnectionPool {
         Self::init_writer_pragmas(&writer)?;
         create_key_file(&key_file_path(path))?;
         Self::attach_key_file(&writer, path)?;
+        Self::keep_key_pages_until_commit(&writer)?;
         writer.execute_batch(CREATE_TABLES_SQL)?;
 
         // Readers load the schema with their first statement and keep it. One
@@ -574,8 +646,17 @@ impl ConnectionPool {
             readers.push(parking_lot::Mutex::new(reader));
         }
 
+        let lookup = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init_pragmas(&lookup)?;
+        Self::attach_key_file(&lookup, path)?;
+        lookup.prepare_cached(FIND_ID_SQL)?;
+
         Ok(Self {
             readwrite: Mutex::new(writer),
+            lookup: Mutex::new(lookup),
             readers,
             next_reader: AtomicUsize::new(0),
             read_timeout_ms: AtomicU64::new(BUSY_TIMEOUT.as_millis() as u64),
@@ -598,6 +679,20 @@ impl ConnectionPool {
             PRAGMA keys.journal_mode=OFF;
             PRAGMA keys.page_size=8192;",
         )?;
+        Ok(())
+    }
+
+    /// Has the writer keep the key file pages that a write changes in memory until the write
+    /// commits, however many they are: at most the key file, a shard at a time.
+    ///
+    /// SQLite otherwise writes changed pages out once they outgrow its page cache, which
+    /// takes the file's exclusive lock. Key lookups hold the key file's shared lock while a
+    /// write is under way, so the writer would wait `BUSY_TIMEOUT` for it, give up, and wait
+    /// again for the next page. The value file is not looked up in, and its pages are
+    /// written out as before.
+    fn keep_key_pages_until_commit(writer: &Connection) -> anyhow::Result<()> {
+        // The number of pages below which the key file's are not written out early.
+        writer.execute_batch(&format!("PRAGMA keys.cache_spill={};", i32::MAX))?;
         Ok(())
     }
 
@@ -695,6 +790,16 @@ impl Shard {
             [],
             |row| row.get(0),
         )?;
+        // A shard opened over a store that has rows was handed the keys of those rows.
+        let mut filter = KeyFilter::new();
+        if next_id > 1 {
+            let conn = conns.get_readwrite();
+            let mut keys = conn.prepare("SELECT key_lo, key_hi FROM keys.pagable_keys")?;
+            let mut rows = keys.query([])?;
+            while let Some(row) = rows.next()? {
+                filter.add(hash_from_parts(row.get(0)?, row.get(1)?)?);
+            }
+        }
         let inner = Arc::new(ShardInner {
             conns,
             next_seq,
@@ -703,6 +808,10 @@ impl Shard {
                 max_rows: write_buffer_rows(),
                 max_bytes: write_buffer_bytes(),
                 next_id: next_id as u64,
+                filter,
+                active_ids: RowIdsByHash::default(),
+                writing_ids: None,
+                writes_finished: 0,
                 active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
                 unwritten_first_seqs: VecDeque::new(),
                 active_bytes: 0,
@@ -733,7 +842,7 @@ impl Shard {
     }
 
     #[inline]
-    fn enqueue(&self, item: (ContentHash, Vec<u8>)) -> anyhow::Result<u64> {
+    fn enqueue(&self, item: (ContentHash, Vec<u8>)) -> anyhow::Result<(u64, Option<u64>)> {
         self.inner.enqueue(item)
     }
 }
@@ -796,29 +905,80 @@ impl ShardInner {
         state.trim_idle_write_buffers();
     }
 
-    /// Buffers a row under the next row id and returns its sequence number, assigned under
-    /// the state lock so the shard's rows are in sequence order.
-    #[inline]
-    fn enqueue(&self, (hash, bytes): (ContentHash, Vec<u8>)) -> anyhow::Result<u64> {
-        let mut state = self.write_state.lock().expect("lock poisoned");
-        Self::check_error(&state)?;
-        state = self.queue_full_active_for_later_flush(state)?;
-        debug_assert!(!state.active_is_full());
+    /// Takes a row for the shard and returns its id, and the sequence number that a ticket
+    /// for it carries, or `None` if the row is committed already.
+    ///
+    /// A row with a key the shard was never handed takes the next id and is buffered for
+    /// the writer thread. The filter says so of most such rows, and only the others are
+    /// looked up: among the rows waiting to be written, then in the key file. One found
+    /// there is not buffered again, and has the id it was given then.
+    ///
+    /// Sequence numbers are assigned under the state lock, so the shard's rows are in
+    /// sequence order.
+    fn enqueue(&self, (hash, bytes): (ContentHash, Vec<u8>)) -> anyhow::Result<(u64, Option<u64>)> {
+        // How many writes the shard had finished when the hash was last looked up.
+        let mut looked_up_after = None;
+        loop {
+            let mut state = self.write_state.lock().expect("lock poisoned");
+            Self::check_error(&state)?;
+            state = self.queue_full_active_for_later_flush(state)?;
+            debug_assert!(!state.active_is_full());
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        if state.active_buffer.is_empty() {
-            state.unwritten_first_seqs.push_back(seq);
-        }
-        let id = state.next_id;
-        state.next_id += 1;
-        state.active_bytes += bytes.len();
-        state.active_buffer.push(QueuedRow { hash, id, bytes });
-        if !state.active_is_full() {
-            return Ok(seq);
-        }
+            let may_hold = state.filter.may_hold(hash);
+            if may_hold {
+                if let Some(id) = state.queued_id(hash) {
+                    // Later than the sequence number of the row waiting, so not covered
+                    // before that row commits.
+                    return Ok((id, Some(self.next_seq.fetch_add(1, Ordering::Relaxed))));
+                }
+                if looked_up_after != Some(state.writes_finished) {
+                    // The key file is read without the state lock. A row handed over
+                    // meanwhile is among those waiting when the lock is taken again, unless
+                    // a write finished in between and took it to the key file: then the
+                    // key file is read again.
+                    looked_up_after = Some(state.writes_finished);
+                    drop(state);
+                    if let Some(id) = self.find_stored(hash)? {
+                        return Ok((id, None));
+                    }
+                    continue;
+                }
+            }
 
-        drop(self.queue_full_active_for_later_flush(state)?);
-        Ok(seq)
+            let id = state.next_id;
+            state.next_id += 1;
+            // The filter already answers "may hold" for the hash, as it does for a row that
+            // was dropped before it was written and is handed over again. Adding it again
+            // would count towards the filter's next part.
+            if !may_hold {
+                state.filter.add(hash);
+            }
+            state.active_ids.insert(hash, id);
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            if state.active_buffer.is_empty() {
+                state.unwritten_first_seqs.push_back(seq);
+            }
+            state.active_bytes += bytes.len();
+            state.active_buffer.push(QueuedRow { hash, id, bytes });
+            if state.active_is_full() {
+                drop(self.queue_full_active_for_later_flush(state)?);
+            }
+            return Ok((id, Some(seq)));
+        }
+    }
+
+    /// The id of the committed row with this content hash, if there is one.
+    fn find_stored(&self, hash: ContentHash) -> anyhow::Result<Option<u64>> {
+        let lookup = self.conns.lookup.lock().expect("lock poisoned");
+        if lookup.is_autocommit() {
+            lookup.execute_batch("BEGIN")?;
+        }
+        let (key_lo, key_hi) = hash_parts(hash);
+        let id: Option<i64> = lookup
+            .prepare_cached(FIND_ID_SQL)?
+            .query_row(rusqlite::params![key_lo, key_hi], |row| row.get(0))
+            .optional()?;
+        Ok(id.map(|id| id as u64))
     }
 
     fn oldest_unwritten_seq(&self) -> Option<u64> {
@@ -837,13 +997,19 @@ impl ShardInner {
         if state.writing {
             self.stop_write.store(true, Ordering::Relaxed);
         }
-        for mut buffer in state.pending_buffers.drain(..) {
-            buffer.clear();
-            state.spare_buffers.push(buffer);
+        for PendingBuffer { mut rows, .. } in state.pending_buffers.drain(..) {
+            rows.clear();
+            state.spare_buffers.push(rows);
         }
         state.active_buffer.clear();
         state.active_bytes = 0;
         state.unwritten_first_seqs.clear();
+        // A row dropped here is not written, so a row handed over later with its key must
+        // not be taken for it. The rows of the write in progress that were inserted are
+        // found in the key file once that write has committed. Until then, a row handed
+        // over with the key of one of them takes a new id and is written under it as well.
+        state.active_ids.clear();
+        state.writing_ids = None;
         self.write_state_changed.notify_all();
     }
 
@@ -887,10 +1053,14 @@ impl ShardInner {
 
             while state.error.is_none() && !state.pending_buffers.is_empty() {
                 // Fetch a pending buffer for writing to the database.
-                let mut items = state
+                let PendingBuffer {
+                    rows: mut items,
+                    ids,
+                } = state
                     .pending_buffers
                     .pop_front()
                     .expect("writer was woken with no pending work");
+                state.writing_ids = Some(ids);
                 // One freed pending slot can only unblock one producer.
                 self.write_state_changed.notify_one();
                 drop(state);
@@ -911,6 +1081,9 @@ impl ShardInner {
                 items.clear();
                 state = self.write_state.lock().expect("lock poisoned");
                 state.spare_buffers.push(items);
+                // Committed rows are found in the key file.
+                state.writing_ids = None;
+                state.writes_finished += 1;
                 // A discard during the write already dropped this buffer's
                 // frontier entry, whether or not the write finished.
                 let discarded = self.stop_write.swap(false, Ordering::Relaxed);
@@ -937,6 +1110,10 @@ impl ShardInner {
         let _readers = self.conns.pause_readers()?;
         let tx = conn.transaction()?;
         insert_items(&tx, items, &self.stop_write)?;
+        // A key lookup's read transaction holds the shared lock on the key file, which the
+        // commit cannot be made under. Held until the commit is done.
+        let lookup = self.conns.lookup.lock().expect("lock poisoned");
+        ConnectionPool::end_read_transaction(&lookup)?;
         tx.commit()?;
         Ok(())
     }
@@ -1109,6 +1286,10 @@ impl SqliteBackedPagableStorage {
                 let _unused = ConnectionPool::end_read_transaction(&conn);
                 let _unused = conn.execute_batch("PRAGMA shrink_memory;");
             }
+            if let Ok(conn) = shard.inner.conns.lookup.lock() {
+                let _unused = ConnectionPool::end_read_transaction(&conn);
+                let _unused = conn.execute_batch("PRAGMA shrink_memory;");
+            }
         }
     }
 
@@ -1185,8 +1366,9 @@ impl PagableStorage for SqliteBackedPagableStorage {
         let key = DataKey::from_content_hash(content);
         let bytes = Self::encode_pagable_data(&data);
         let shard = self.shard_index(&key);
-        let seq = self.shards[shard].enqueue((content, bytes))?;
-        Ok((key, WriteTicket::new(shard, seq)))
+        let (_id, seq) = self.shards[shard].enqueue((content, bytes))?;
+        let ticket = seq.map_or(WriteTicket::DURABLE, |seq| WriteTicket::new(shard, seq));
+        Ok((key, ticket))
     }
 
     fn commit_frontier(&self) -> CommitFrontier {
@@ -1244,11 +1426,18 @@ fn hash_parts(hash: ContentHash) -> (i64, i64) {
     )
 }
 
-/// Records the key of each of `items` with its row id, and writes under that id, in the order
-/// given, the value of every key the shard did not already hold.
+/// The content hash that [`hash_parts`] gave these two halves for.
+fn hash_from_parts(key_lo: i64, key_hi: i64) -> anyhow::Result<ContentHash> {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&(key_lo as u64).to_ne_bytes());
+    bytes[8..].copy_from_slice(&(key_hi as u64).to_ne_bytes());
+    ContentHash::from_stored_bytes(bytes)
+}
+
+/// Writes `items` under their row ids, in the order given, and records with its row id each
+/// key that the shard did not already hold.
 ///
-/// Once `stop` is set no further key is recorded. The transaction stays committable either
-/// way.
+/// Once `stop` is set no further row is taken. The transaction stays committable either way.
 fn insert_items(
     tx: &rusqlite::Transaction<'_>,
     items: &[QueuedRow],
@@ -1258,22 +1447,28 @@ fn insert_items(
     // once, whatever order their values are in.
     let mut by_key: Vec<usize> = (0..items.len()).collect();
     by_key.sort_unstable_by_key(|&i| items[i].hash.get());
-    let mut is_new = vec![false; items.len()];
+    let mut taken = vec![false; items.len()];
     let mut insert_key = tx.prepare_cached(INSERT_KEY_SQL)?;
     for i in by_key {
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let (key_lo, key_hi) = hash_parts(items[i].hash);
-        is_new[i] = insert_key.execute(rusqlite::params![key_lo, key_hi, items[i].id as i64])? == 1;
+        insert_key.execute(rusqlite::params![key_lo, key_hi, items[i].id as i64])?;
+        taken[i] = true;
     }
 
-    // Every key recorded above gets its value, `stop` or not: a later page-out skips a value
-    // whose key it finds, so a key without one would stay that way. Taking the keys back out
-    // instead is another pass over the key file, which costs more than writing the values.
+    // Every row taken above is written, `stop` or not: a later page-out takes a row whose key
+    // it finds for stored, so a key without its row would stay that way. Taking the keys back
+    // out instead is another pass over the key file, which costs more than writing the rows.
+    //
+    // That includes a row whose key was recorded with another row's id already. Its own id
+    // has been handed out, and an id handed out is one its row is stored under. It happens
+    // only to a row handed over while a write that a discard cut short was still committing
+    // a row equal to it.
     let mut insert_value = tx.prepare_cached(INSERT_VALUE_SQL)?;
-    for (row, is_new) in items.iter().zip(is_new) {
-        if is_new {
+    for (row, taken) in items.iter().zip(taken) {
+        if taken {
             insert_value
                 .execute(rusqlite::params![row.id as i64, row.bytes])
                 .map_err(|error| insert_error(tx, error, row.hash, row.bytes.len()))?;
@@ -1684,6 +1879,145 @@ mod tests {
         Ok(())
     }
 
+    /// A store opened over the files of an earlier one holds that store's rows: a row equal to
+    /// one of them is that row, and is not written again.
+    #[test]
+    fn sqlite_reopened_store_does_not_store_a_row_again() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("reopened")?;
+        let key = {
+            let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+            let key = storage.store_data(data_in_shard(0, "row"))?;
+            storage.flush()?;
+            key
+        };
+
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let (again, ticket) = storage.store_data_ticketed(data_in_shard(0, "row"))?;
+        assert_eq!(again, key);
+        assert_eq!(ticket, WriteTicket::DURABLE, "the row is stored already");
+        assert_eq!(shard_row_count(&storage.shards[0])?, 1);
+        let (other, _) = storage.store_data_ticketed(data_in_shard(0, "other row"))?;
+        assert_ne!(other, key);
+        assert_eq!(shard_row_count(&storage.shards[0])?, 2);
+        assert_eq!(
+            storage.fetch_data_blocking(&key)?.data,
+            data_in_shard(0, "row").data
+        );
+        Ok(())
+    }
+
+    /// A row handed over while a row with its key waits to be written is that row: it has
+    /// the same id, and is committed when that row is.
+    #[test]
+    fn sqlite_row_handed_over_twice_before_its_write_is_one_row() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("handed_over_twice")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = ContentHash::testing_new(1);
+
+        let (id, seq) = shard.enqueue((key, b"row".to_vec()))?;
+        let (again, again_seq) = shard.enqueue((key, b"row".to_vec()))?;
+        assert_eq!(again, id);
+        let ticket = WriteTicket::new(0, again_seq.expect("the row is not committed yet"));
+        assert!(again_seq > seq);
+        assert!(!storage.commit_frontier().covers(&ticket));
+
+        // A row handed over meanwhile takes the next id.
+        let (other, _) = shard.enqueue((ContentHash::testing_new(2), b"other".to_vec()))?;
+        assert_eq!(other, id + 1);
+
+        shard.flush()?;
+        assert!(storage.commit_frontier().covers(&ticket));
+        assert_eq!(shard_row_count(shard)?, 2);
+        Ok(())
+    }
+
+    /// A row handed over after a row with its key was committed is that row, and needs no
+    /// write waited for.
+    #[test]
+    fn sqlite_row_handed_over_after_its_write_is_committed_already() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("handed_over_after_commit")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = ContentHash::testing_new(1);
+
+        let (id, _) = shard.enqueue((key, b"row".to_vec()))?;
+        shard.flush()?;
+        assert_eq!(shard.enqueue((key, b"row".to_vec()))?, (id, None));
+        assert!(
+            shard
+                .inner
+                .write_state
+                .lock()
+                .unwrap()
+                .active_buffer
+                .is_empty(),
+            "the row is not buffered again"
+        );
+        Ok(())
+    }
+
+    /// A write of more key file pages than the writer's page cache holds does not ask for the
+    /// lock that key lookups keep on the key file. It would wait `BUSY_TIMEOUT` for it, and
+    /// again for the next page.
+    #[test]
+    fn sqlite_write_larger_than_the_page_cache_does_not_wait_for_key_lookups() -> anyhow::Result<()>
+    {
+        static WAITS: AtomicUsize = AtomicUsize::new(0);
+        fn count_and_give_up(_waits_so_far: i32) -> bool {
+            WAITS.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+        const ROWS: usize = 20_000;
+        let key = |n: usize| ContentHash::compute(n, b"key", &[]);
+
+        let dir = TempStorageDir::new("write_during_lookups")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        {
+            let writer = shard.inner.conns.get_readwrite();
+            // Called whenever the writer finds a lock it needs held, in place of waiting.
+            writer.busy_handler(Some(count_and_give_up))?;
+            // A page cache of a few pages for each file, so that this write outgrows both.
+            writer.execute_batch("PRAGMA cache_size=16; PRAGMA keys.cache_size=16;")?;
+        }
+
+        let (id, _) = shard.enqueue((key(0), b"row".to_vec()))?;
+        shard.flush()?;
+        // Looks the key up, which leaves the lookup connection holding the key file's lock.
+        assert_eq!(shard.enqueue((key(0), b"row".to_vec()))?, (id, None));
+        assert!(!shard.inner.conns.lookup.lock().unwrap().is_autocommit());
+
+        for n in 1..ROWS {
+            shard.enqueue((key(n), vec![0u8; 100]))?;
+        }
+        assert_eq!(shard_row_count(shard)?, ROWS);
+        assert_eq!(
+            WAITS.load(Ordering::Relaxed),
+            0,
+            "the write asked for a lock that a key lookup held"
+        );
+        Ok(())
+    }
+
+    /// A row dropped before it was written has an id that nothing was written under. A row
+    /// handed over later with its key is a new row, with an id of its own.
+    #[test]
+    fn sqlite_row_handed_over_after_a_discard_takes_a_new_id() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("handed_over_after_discard")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = ContentHash::testing_new(1);
+
+        let (dropped, _) = shard.enqueue((key, b"row".to_vec()))?;
+        storage.discard_unwritten();
+        let (id, seq) = shard.enqueue((key, b"row".to_vec()))?;
+        assert_ne!(id, dropped);
+        assert!(seq.is_some());
+        assert_eq!(shard_row_count(shard)?, 1);
+        Ok(())
+    }
+
     /// Discarding drops queued rows; a later page-out writes them afresh.
     #[test]
     fn sqlite_discard_drops_queued_rows() -> anyhow::Result<()> {
@@ -1704,6 +2038,31 @@ mod tests {
         storage.flush()?;
         assert_eq!(again, key);
         assert_eq!(storage.fetch_data_blocking(&key)?.data, b"dropped");
+        Ok(())
+    }
+
+    /// Rows that are dropped before they are written and handed over again, as a cancelled
+    /// page-out's are, do not make the filter larger each time.
+    #[test]
+    fn sqlite_rows_handed_over_again_after_a_discard_do_not_grow_the_filter() -> anyhow::Result<()>
+    {
+        let dir = TempStorageDir::new("discard_filter")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let rows = 100;
+        for _ in 0..3 {
+            for n in 0..rows {
+                let key = ContentHash::compute(n, &[], &[]);
+                shard.enqueue((key, vec![0u8; 1]))?;
+            }
+            storage.discard_unwritten();
+        }
+        let state = shard.inner.write_state.lock().expect("lock poisoned");
+        assert_eq!(
+            rows,
+            state.filter.keys_added(),
+            "each key is added to the filter once, however often its row is dropped"
+        );
         Ok(())
     }
 
@@ -1767,6 +2126,10 @@ mod tests {
             max_rows: 2,
             max_bytes: 100,
             next_id: 1,
+            filter: KeyFilter::new(),
+            active_ids: RowIdsByHash::default(),
+            writing_ids: None,
+            writes_finished: 0,
             active_buffer: Vec::new(),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -1833,6 +2196,10 @@ mod tests {
             max_bytes: DEFAULT_WRITE_BUFFER_BYTES,
             // The rows put in the buffer below have the ids before this one.
             next_id: WRITE_BUFFER_PREALLOC_ROWS as u64 + 1,
+            filter: KeyFilter::new(),
+            active_ids: RowIdsByHash::default(),
+            writing_ids: None,
+            writes_finished: 0,
             active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -1998,6 +2365,35 @@ mod tests {
         let fetched = storage.fetch_data_blocking(&key)?;
         assert_eq!(b"duplicate payload", fetched.data.as_slice());
         assert_eq!(vec![DataKey::testing_new(11)], fetched.arcs);
+        Ok(())
+    }
+
+    /// A row is written under its own id also when its key is recorded with another row's.
+    #[test]
+    fn sqlite_insert_writes_a_row_whose_key_is_recorded_already() -> anyhow::Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
+        conn.execute_batch(CREATE_TABLES_SQL)?;
+        let row_with_id = |id| {
+            [QueuedRow {
+                hash: ContentHash::testing_new(1),
+                id,
+                bytes: vec![1],
+            }]
+        };
+        let tx = conn.transaction()?;
+        insert_items(&tx, &row_with_id(1), &AtomicBool::new(false))?;
+        insert_items(&tx, &row_with_id(2), &AtomicBool::new(false))?;
+        tx.commit()?;
+
+        let ids = |table: &str| -> anyhow::Result<Vec<i64>> {
+            Ok(conn
+                .prepare(&format!("SELECT id FROM {table} ORDER BY id"))?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?)
+        };
+        assert_eq!(ids("pagable_data")?, [1, 2]);
+        assert_eq!(ids("keys.pagable_keys")?, [1]);
         Ok(())
     }
 

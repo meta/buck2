@@ -106,6 +106,13 @@ impl KeyFilter {
         }
     }
 
+    /// How many keys were added, counting one added twice as two. This is what decides when
+    /// the filter takes its next part.
+    #[cfg(test)]
+    pub(crate) fn keys_added(&self) -> usize {
+        self.parts.iter().map(|part| part.keys).sum()
+    }
+
     /// The memory the filter has allocated for its bits.
     #[cfg(test)]
     fn allocated_bytes(&self) -> usize {

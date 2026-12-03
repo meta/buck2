@@ -1,0 +1,145 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+package com.facebook.kosabi.gradle
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+
+class KosabiReturnValueStatusTest {
+  @Test
+  fun checkerFlagForms() {
+    assertTrue(KosabiReturnValueStatus.hasCheckerFlag(listOf("-Xreturn-value-checker=check")))
+    assertTrue(KosabiReturnValueStatus.hasCheckerFlag(listOf("-Xreturn-value-checker=full")))
+    assertTrue(KosabiReturnValueStatus.hasCheckerFlag(listOf("-other", "-Xreturn-value-checker")))
+    // `disable` passes the flag with the checker off: `resolved` stays exact under it.
+    assertFalse(KosabiReturnValueStatus.hasCheckerFlag(listOf("-Xreturn-value-checker=disable")))
+    // A longer flag that merely starts the same way is not the checker.
+    assertFalse(KosabiReturnValueStatus.hasCheckerFlag(listOf("-Xreturn-value-checkerX")))
+    assertFalse(KosabiReturnValueStatus.hasCheckerFlag(listOf("-Xreturn-value-checkerfoo=check")))
+    assertFalse(KosabiReturnValueStatus.hasCheckerFlag(emptyList()))
+    assertFalse(KosabiReturnValueStatus.hasCheckerFlag(listOf("-opt-in=foo")))
+  }
+
+  @Test
+  fun defaultNeedsNoChecker() {
+    assertEquals("resolved", KosabiReturnValueStatus.defaultFor(emptyList()))
+    assertEquals("mustUse", KosabiReturnValueStatus.defaultFor(listOf(":b")))
+  }
+
+  @Test
+  fun overrideWinsOverDetection() {
+    assertEquals("fail", KosabiReturnValueStatus.effective("fail", listOf(":b")))
+    assertEquals("mustUse", KosabiReturnValueStatus.effective("mustUse", emptyList()))
+    assertEquals("resolved", KosabiReturnValueStatus.effective("", emptyList()))
+    assertEquals("mustUse", KosabiReturnValueStatus.effective("", listOf(":b")))
+  }
+
+  @Test
+  fun unreadableJarsDoNotSupportTheOption(@TempDir tmp: Path) {
+    val empty = tmp.resolve("k2-jvm-abi-gen.jar")
+    Files.writeString(empty, "")
+    assertFalse(KosabiReturnValueStatus.supports(empty.toFile(), emptyList(), "resolved"))
+    assertFalse(
+        KosabiReturnValueStatus.supports(
+            tmp.resolve("missing.jar").toFile(),
+            emptyList(),
+            "resolved",
+        ),
+    )
+  }
+
+  @Test
+  fun probeErrorSurvivesDaemonReuse(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    // A jar whose processor entry is not a class: defining it fails with ClassFormatError,
+    // an unexpected probe failure the info line must carry.
+    val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
+    JarOutputStream(Files.newOutputStream(jar.toPath())).use { jos ->
+      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiCommandLineProcessor.class"))
+      jos.write("not a class".toByteArray())
+      jos.closeEntry()
+    }
+    assertFalse(KosabiReturnValueStatus.supports(jar, emptyList(), "resolved"))
+    val first = KosabiReturnValueNotices.probeError(jar.absolutePath)
+    assertNotNull(first)
+    // A reused daemon resets the properties between builds but keeps the probe memo.
+    KosabiReturnValueNotices.clearForTests()
+    assertFalse(KosabiReturnValueStatus.supports(jar, emptyList(), "resolved"))
+    assertEquals(first, KosabiReturnValueNotices.probeError(jar.absolutePath))
+  }
+
+  @Test
+  fun checkerWarningGoesOutOnce() {
+    KosabiReturnValueNotices.clearForTests()
+    assertNull(KosabiReturnValueNotices.checkersWarning(emptyList()))
+    val first = KosabiReturnValueNotices.checkersWarning(listOf(":b", ":c"))
+    assertNotNull(first)
+    assertTrue(first!!.contains(":b") && first.contains(":c"), first)
+    assertTrue(first.contains("mustUse"), first)
+    assertNull(KosabiReturnValueNotices.checkersWarning(listOf(":b", ":c")))
+  }
+
+  @Test
+  fun oldJarInfoGoesOutOncePerJar(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    val a = tmp.resolve("a.jar").toFile()
+    val b = tmp.resolve("b.jar").toFile()
+    val first = KosabiReturnValueNotices.oldJarInfo(a, "resolved")
+    assertNotNull(first)
+    assertTrue(first!!.contains("resolved"), first)
+    assertNull(KosabiReturnValueNotices.oldJarInfo(a, "resolved"))
+    assertNotNull(KosabiReturnValueNotices.oldJarInfo(b, "resolved"))
+  }
+
+  @Test
+  fun checkerModulesFileRoundTrip(@TempDir tmp: Path) {
+    val file = tmp.resolve("checker-modules.txt").toFile()
+    Files.writeString(file.toPath(), ":c\n:d\n\n")
+    assertEquals(listOf(":c", ":d"), KosabiReturnValueStatus.readCheckerModules(file))
+  }
+
+  @Test
+  fun missingCheckerModulesFileReadsNull(@TempDir tmp: Path) {
+    assertNull(KosabiReturnValueStatus.readCheckerModules(tmp.resolve("absent.txt").toFile()))
+  }
+
+  @Test
+  fun defaultFromRecordFallsBackToMustUse(@TempDir tmp: Path) {
+    assertEquals(
+        "mustUse",
+        KosabiReturnValueStatus.defaultFromRecord(tmp.resolve("absent.txt").toFile()),
+    )
+    val empty = tmp.resolve("empty.txt").toFile()
+    Files.writeString(empty.toPath(), "")
+    assertEquals("resolved", KosabiReturnValueStatus.defaultFromRecord(empty))
+    val flagged = tmp.resolve("flagged.txt").toFile()
+    Files.writeString(flagged.toPath(), ":b\n")
+    assertEquals("mustUse", KosabiReturnValueStatus.defaultFromRecord(flagged))
+  }
+
+  @Test
+  fun missingCheckerFileWarnsOnce() {
+    KosabiReturnValueNotices.clearForTests()
+    val first = KosabiReturnValueNotices.missingCheckerFile("/r/.gradle/kosabi/checker-modules.txt")
+    assertNotNull(first)
+    assertTrue(first!!.contains("mustUse"), first)
+    assertNull(KosabiReturnValueNotices.missingCheckerFile("/r/.gradle/kosabi/checker-modules.txt"))
+  }
+}

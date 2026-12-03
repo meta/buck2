@@ -53,6 +53,7 @@ internal object ReuseKey {
       add(md, "no-standInJvmDefaultPaths-file")
     }
     add(md, "lazyStandIns=" + p.lazyStandIns.getOrElse(""))
+    add(md, "unknownReturnValueStatus=" + p.unknownReturnValueStatus.getOrElse(""))
     add(md, "args=" + p.compilerArgs.get().joinToString("\u0000"))
     add(md, "javac=" + p.javacArgs.get().joinToString("\u0000"))
     tool(md, pluginJar(plugin))

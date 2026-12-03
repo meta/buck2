@@ -93,6 +93,33 @@ abstract class KosabiAbiTask : DefaultTask() {
    */
   @get:Input abstract val javaAbi: Property<String>
 
+  /**
+   * abi-gen's `unknownReturnValueStatus`: the `-Dkosabi.unknownReturnValueStatus` override when
+   * set, else the build-wide default (`resolved` when no Kotlin compilation passes
+   * `-Xreturn-value-checker`, `mustUse` when one does). An input, so flipping it re-runs the ABI
+   * rather than leaving an up-to-date one that the check never saw. The task action still passes
+   * nothing to jars whose abi-gen predates the option or the value.
+   */
+  @get:Input abstract val unknownReturnValueStatus: Property<String>
+
+  /**
+   * Whether [unknownReturnValueStatus] came from the override (else the default). An input: an
+   * explicit value passes verbatim and fails loud on jars that reject it, while the default
+   * degrades to passing nothing, so the same value means different args.
+   */
+  @get:Input abstract val unknownReturnValueStatusExplicit: Property<Boolean>
+
+  /**
+   * The recorded checker modules (one project path per line): the `whenReady` recording every copy
+   * registers, read as plain strings. Unset for `header`, which runs no abi-gen and must not rerun
+   * when checker flags elsewhere change the record. A missing file falls back to `mustUse` with a
+   * warning, never silently `resolved`.
+   */
+  @get:InputFile
+  @get:Optional
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val checkerModulesFile: RegularFileProperty
+
   /** Flat mode: the siblings' sources stand in for their ABIs (Kosabi standInSources). */
   @get:Input abstract val standIns: Property<Boolean>
 
@@ -168,11 +195,44 @@ abstract class KosabiAbiTask : DefaultTask() {
     for (f in substitutionFallbacks.get()) {
       logger.warn("kosabi: {} does not substitute {}", path, f)
     }
+    // Explicit passes verbatim; the default passes only to jars whose abi-gen accepts it, so
+    // older jars get no option (and one info line) instead of `unsupported plugin option`.
+    // `header` runs no abi-gen: nothing to gate and nothing to announce.
+    val header = mode.get() == "header"
+    val explicit = unknownReturnValueStatusExplicit.get()
+    val value = unknownReturnValueStatus.get()
+    val passing =
+        if (explicit || header) {
+          value
+        } else if (
+            KosabiReturnValueStatus.supports(
+                abiGenPlugin.get().asFile,
+                compilerClasspath.files,
+                value,
+            )
+        ) {
+          value
+        } else {
+          KosabiReturnValueNotices.oldJarInfo(abiGenPlugin.get().asFile, value)?.let {
+            logger.info(it)
+          }
+          ""
+        }
+    if (!explicit && !header) {
+      val file = checkerModulesFile.get().asFile
+      val mods = KosabiReturnValueStatus.readCheckerModules(file)
+      if (mods == null) {
+        KosabiReturnValueNotices.missingCheckerFile(file.absolutePath)?.let { logger.warn(it) }
+      } else {
+        KosabiReturnValueNotices.checkersWarning(mods)?.let { logger.warn(it) }
+      }
+    }
     queue.submit(KosabiWorkAction::class.java) { p ->
       p.sources.from(sources)
       p.javaSources.from(javaSources)
       p.javacArgs.set(javacArgs)
       p.javaAbi.set(javaAbi)
+      p.unknownReturnValueStatus.set(passing)
       p.standIns.set(standIns)
       p.draft.set(draft)
       p.headerModeType.set(headerModeType)

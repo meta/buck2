@@ -115,6 +115,7 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `-Dkosabi.standInJvmDefaultPaths` | unset | `<mode> <path prefix>` lines file for stand-ins from modules in another mode; a relative path resolves against the root project dir |
 | `-Dkosabi.draftOption` | `true` | `false`: drafts do not pass abi-gen `draft=true` |
 | `-Dkosabi.headerModeType` | `compilation` | kotlinc `-Xheader-mode-type` for `header` mode |
+| `-Dkosabi.unknownReturnValueStatus` | `resolved` (`mustUse` when a module passes `-Xreturn-value-checker`) | `fail`: stop the build when an override's inherited return-value status is unreadable (below); `mustUse`/`resolved` pin the value |
 | `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |
 
 ## Modules on another compiler version
@@ -186,6 +187,48 @@ jars the ABI read. Some differences do not fail: a constant whose value differs 
 consumers' ABIs from the jar, and a call can resolve to another overload or extension than the
 project's sources declare. `kosabiCompareAbi` (which `check` runs) compares each ABI with the real
 classes and reports these mismatches, so run it when enabling the property.
+
+## Unknown return-value status
+
+A member that overrides one whose own declaration the ABI classpath does not carry -- a Kosabi
+stub stands in for it, or its class is off the classpath -- leaves abi-gen unable to read the
+return-value status the member inherits. abi-gen then writes `MustUse`, never laxer than the
+class ABI but not necessarily what a class-ABI build writes, and `kosabiCompareAbi` prints the
+difference as a soft one (`ABI_SOFT RETURN_VALUE_STATUS`), so its verdict stays MATCH and
+nothing fails. A consumer compiled with `-Xreturn-value-checker` can therefore disagree between
+this ABI and the classes.
+
+`-Dkosabi.unknownReturnValueStatus=fail` stops the build instead, naming the unreadable class.
+Unset, the plugin chooses: `resolved` when no Kotlin compilation of the build passes
+`-Xreturn-value-checker`, `mustUse` when one does, with one warning naming the modules. The
+default is build-wide: one module's flag flips every module's ABI.
+(`-Xreturn-value-checker=disable` passes the flag with the checker off and keeps `resolved`.)
+
+`fail` stays opt-in because it is not a narrow check. In a `flat` module every override of a
+sibling's member is such a case, whatever the member returns -- a `Unit`-returning callback
+override included, where no consumer could ever disagree -- and so is an override of a sibling
+that `flatsi` leaves out of its stand-in list. A build that is green today can therefore stop.
+Turn it on when a build's ABIs have to match the class ABI exactly, after reading how many
+members it names: internally, `kosabiCompareAbi`'s `ABI_SOFT RETURN_VALUE_STATUS` lines list
+them without failing anything; otherwise set `fail` on a throwaway build and read the errors.
+
+The error names the unreadable class. The fixes, cheapest first: name that project in the
+module's mode (`c=flat:b`, or `kosabi { sourceOnlyAbiDeps.add(":b") }`), add it to the module's
+stand-ins (`flatsi` with `kosabi-standins/<path with : as _>.txt`, or `standin`, which takes
+every sibling source), or give the module a mode whose classpath carries it (`chained`, `wave`).
+`header` mode runs no abi-gen, and a draft ABI reports it as a warning, so `kosabi.draft=true`
+and the `wave` levels keep building.
+
+Explicit values pass verbatim: on jars that predate the option they fail at the abi-gen
+step with `unsupported plugin option: com.facebook.k2.jvm.abi.gen:unknownReturnValueStatus`,
+and an explicit `resolved` on a jar that predates the value fails with abi-gen's value error.
+The default instead probes the jar and passes nothing to one that does not accept the value
+(with one info line), so older jars keep working. Setting the option through `freeCompilerArgs`
+does not work: the plugin passes its own value, and the compiler rejects the option twice.
+
+Detection covers every Kotlin compile task the build configures (JVM, Android, multiplatform,
+and JS modules alike, whatever their Kosabi mode); tasks registered after their module's
+evaluation are missed. The plugin is not Isolated-Projects-compatible.
 
 ## Results
 

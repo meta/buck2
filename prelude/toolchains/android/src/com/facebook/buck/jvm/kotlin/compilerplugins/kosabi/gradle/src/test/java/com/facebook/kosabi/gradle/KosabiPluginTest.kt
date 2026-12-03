@@ -10,6 +10,7 @@
 
 package com.facebook.kosabi.gradle
 
+import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
@@ -19,6 +20,7 @@ import org.gradle.api.attributes.LibraryElements
 import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -564,5 +566,227 @@ class KosabiPluginTest {
     p.extensions.getByType(KosabiExtension::class.java).pluginDir.set(jars.toFile())
     (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
     return p
+  }
+
+  @Test
+  fun unsetPropertyDefaultsToResolvedWithoutTheChecker() {
+    // No module passes the checker flag: the default is `resolved`, passed to abi-gen.
+    val p = compilerVersionProject(null, listOf("2.4"))
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("resolved", abi!!.unknownReturnValueStatus.get())
+    assertFalse(abi.unknownReturnValueStatusExplicit.get())
+    assertEquals(
+        emptyList<String>(),
+        KosabiReturnValueStatus.readCheckerModules(abi.checkerModulesFile.get().asFile),
+    )
+  }
+
+  @Test
+  fun aCheckerFlagDefaultsTheBuildToMustUse() {
+    val p = compilerVersionProject(null, listOf("2.4"))
+    // Set after evaluation: the recording reads the tasks' final args, not a snapshot.
+    p.extensions
+        .getByType(KotlinJvmProjectExtension::class.java)
+        .compilerOptions
+        .freeCompilerArgs
+        .add("-Xreturn-value-checker=check")
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("mustUse", abi!!.unknownReturnValueStatus.get())
+    assertFalse(abi.unknownReturnValueStatusExplicit.get())
+    assertEquals(
+        listOf(":"),
+        KosabiReturnValueStatus.readCheckerModules(abi.checkerModulesFile.get().asFile),
+    )
+  }
+
+  @Test
+  fun aDisabledCheckerFlagKeepsResolved() {
+    val p = compilerVersionProject(null, listOf("2.4"))
+    p.extensions
+        .getByType(KotlinJvmProjectExtension::class.java)
+        .compilerOptions
+        .freeCompilerArgs
+        .add("-Xreturn-value-checker=disable")
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("resolved", abi!!.unknownReturnValueStatus.get())
+    assertEquals(
+        emptyList<String>(),
+        KosabiReturnValueStatus.readCheckerModules(abi.checkerModulesFile.get().asFile),
+    )
+  }
+
+  @Test
+  fun missingCheckerFileFallsBackToMustUse() {
+    // No recording ran (a wiped `.gradle` on a configuration-cache hit): the default is
+    // `mustUse`, never silently `resolved`.
+    val p = compilerVersionProject(null, listOf("2.4"))
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("mustUse", abi!!.unknownReturnValueStatus.get())
+    assertFalse(abi.unknownReturnValueStatusExplicit.get())
+  }
+
+  @Test
+  fun theOverrideWinsOverCheckerDetection() {
+    System.setProperty("kosabi.unknownReturnValueStatus", "fail")
+    try {
+      val p = compilerVersionProject(null, listOf("2.4"))
+      p.extensions
+          .getByType(KotlinJvmProjectExtension::class.java)
+          .compilerOptions
+          .freeCompilerArgs
+          .add("-Xreturn-value-checker=full")
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      assertEquals("fail", abi!!.unknownReturnValueStatus.get())
+      assertTrue(abi.unknownReturnValueStatusExplicit.get())
+      // The record is neither read nor fingerprinted under an explicit value.
+      assertFalse(abi.checkerModulesFile.isPresent)
+    } finally {
+      System.clearProperty("kosabi.unknownReturnValueStatus")
+    }
+  }
+
+  @Test
+  fun recordingTwiceOverwrites() {
+    val p = compilerVersionProject(null, listOf("2.4"))
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    p.extensions
+        .getByType(KotlinJvmProjectExtension::class.java)
+        .compilerOptions
+        .freeCompilerArgs
+        .add("-Xreturn-value-checker=check")
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val dir = p.rootProject.projectDir.resolve(".gradle/kosabi")
+    assertEquals(
+        listOf(":"),
+        KosabiReturnValueStatus.readCheckerModules(File(dir, "checker-modules.txt")),
+    )
+    assertTrue(dir.listFiles { it.extension == "tmp" }!!.isEmpty())
+  }
+
+  @Test
+  fun aCheckerFlagInOneModuleDrivesTheDefaultInItsSiblings() {
+    val root = tmpDir.resolve("multi")
+    for (s in listOf("b", "c", "d", "e", "f")) {
+      val src = root.resolve("$s/src/main/kotlin/foo")
+      Files.createDirectories(src)
+      Files.writeString(src.resolve("Foo.kt"), "package foo\nfun f(): Int = 1\n")
+    }
+    val parent = ProjectBuilder.builder().withProjectDir(root.toFile()).build()
+    val children = HashMap<String, Project>()
+    // All children exist before any plugin applies, as in a real build (the project set is
+    // fixed at settings time): the first `apply` hooks every module, late siblings included.
+    for (s in listOf("b", "c", "d", "e", "f")) {
+      children[s] =
+          ProjectBuilder.builder()
+              .withParent(parent)
+              .withName(s)
+              .withProjectDir(root.resolve(s).toFile())
+              .build()
+    }
+    // `:d` never applies the Kosabi plugin, and `:e` disables it: both still compile, so
+    // their flags still count. `:f` applies nothing at all.
+    for (s in listOf("b", "c", "e")) {
+      val c = children[s]!!
+      c.pluginManager.apply("org.jetbrains.kotlin.jvm")
+      c.pluginManager.apply(KosabiPlugin::class.java)
+    }
+    children["d"]!!.pluginManager.apply("org.jetbrains.kotlin.jvm")
+    children["e"]!!.extensions.getByType(KosabiExtension::class.java).enabled.set(false)
+    for (s in listOf("c", "d", "e")) {
+      children[s]!!
+          .extensions
+          .getByType(KotlinJvmProjectExtension::class.java)
+          .compilerOptions
+          .freeCompilerArgs
+          .add("-Xreturn-value-checker=check")
+    }
+    (parent as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    for (s in listOf("b", "c", "d", "e", "f")) {
+      (children[s]!! as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    }
+    KosabiReturnValueStatus.recordCheckerModules(parent)
+    // No ABI task where Kosabi is absent or disabled, but every ABI task sees every flag.
+    // The Java-only module is skipped without touching its loader.
+    assertNull(children["d"]!!.tasks.findByName("kosabiAbi"))
+    assertNull(children["e"]!!.tasks.findByName("kosabiAbi"))
+    assertNull(children["f"]!!.tasks.findByName("kosabiAbi"))
+    val file = parent.projectDir.resolve(KosabiReturnValueStatus.CHECKER_MODULES_PATH)
+    assertEquals(listOf(":c", ":d", ":e"), KosabiReturnValueStatus.readCheckerModules(file))
+    for (s in listOf("b", "c")) {
+      val abi = children[s]!!.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi, s)
+      assertEquals("mustUse", abi!!.unknownReturnValueStatus.get(), s)
+    }
+  }
+
+  @Test
+  fun evaluationOrderDoesNotAffectDetection() {
+    // Include order a, b: `:a` (Kotlin only) evaluates before `:b` applies Kosabi. The
+    // recording covers every module uniformly, so order never matters.
+    val root = tmpDir.resolve("latehook")
+    for (s in listOf("a", "b")) {
+      val src = root.resolve("$s/src/main/kotlin/foo")
+      Files.createDirectories(src)
+      Files.writeString(src.resolve("Foo.kt"), "package foo\nfun f(): Int = 1\n")
+    }
+    val parent = ProjectBuilder.builder().withProjectDir(root.toFile()).build()
+    val a =
+        ProjectBuilder.builder()
+            .withParent(parent)
+            .withName("a")
+            .withProjectDir(root.resolve("a").toFile())
+            .build()
+    a.pluginManager.apply("org.jetbrains.kotlin.jvm")
+    a.extensions
+        .getByType(KotlinJvmProjectExtension::class.java)
+        .compilerOptions
+        .freeCompilerArgs
+        .add("-Xreturn-value-checker=check")
+    (parent as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    (a as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    val b =
+        ProjectBuilder.builder()
+            .withParent(parent)
+            .withName("b")
+            .withProjectDir(root.resolve("b").toFile())
+            .build()
+    b.pluginManager.apply("org.jetbrains.kotlin.jvm")
+    b.pluginManager.apply(KosabiPlugin::class.java)
+    (b as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    KosabiReturnValueStatus.recordCheckerModules(parent)
+    val abi = b.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("mustUse", abi!!.unknownReturnValueStatus.get())
+    assertEquals(
+        listOf(":a"),
+        KosabiReturnValueStatus.readCheckerModules(abi.checkerModulesFile.get().asFile),
+    )
+  }
+
+  @Test
+  fun aCheckerFlagOnTheTestCompilationFlipsTheBuildDefault() {
+    val p = compilerVersionProject(null, listOf("2.4"))
+    p.tasks
+        .named("compileTestKotlin", KotlinJvmCompile::class.java)
+        .get()
+        .compilerOptions
+        .freeCompilerArgs
+        .add("-Xreturn-value-checker=check")
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertEquals("mustUse", abi!!.unknownReturnValueStatus.get())
+    assertEquals(
+        listOf(":"),
+        KosabiReturnValueStatus.readCheckerModules(abi.checkerModulesFile.get().asFile),
+    )
   }
 }

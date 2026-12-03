@@ -51,6 +51,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
 
     val javaAbi: Property<String>
 
+    /** abi-gen's `unknownReturnValueStatus`; empty passes the option not at all. */
+    val unknownReturnValueStatus: Property<String>
+
     val standIns: Property<Boolean>
 
     val draft: Property<Boolean>
@@ -457,6 +460,14 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     abiArgs.add("-Xplugin=" + plugin(p, p.abiGenPlugin.get().asFile, work, "abigen"))
     abiArgs.add("-P")
     abiArgs.add("$ABI_GEN:outputDir=$abi")
+    // An override whose overridden member is unreadable -- a Kosabi stub stands in for the
+    // supertype -- has no status to inherit, so abi-gen writes `MustUse` over the resolved one.
+    // Unset, abi-gen keeps that; `fail` stops the build and names the unreadable class.
+    val unknownStatus = p.unknownReturnValueStatus.getOrElse("")
+    if (!unknownStatus.isEmpty()) {
+      abiArgs.add("-P")
+      abiArgs.add("$ABI_GEN:unknownReturnValueStatus=$unknownStatus")
+    }
     val draft = p.draft.getOrElse(false)
     if (draft && p.draftOption.getOrElse("true").toBoolean()) {
       abiArgs.add("-P")

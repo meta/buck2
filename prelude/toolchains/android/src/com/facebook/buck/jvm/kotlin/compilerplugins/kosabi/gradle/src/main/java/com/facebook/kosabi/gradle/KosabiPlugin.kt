@@ -219,6 +219,9 @@ abstract class KosabiPlugin : Plugin<Project> {
     /** Jar directories per compiler line: "<version prefix>=<directory>", comma-separated. */
     const val PLUGIN_DIRS = "kosabi.pluginDirs"
 
+    /** abi-gen's handling of an override whose inherited return-value status it cannot read. */
+    const val UNKNOWN_RETURN_VALUE_STATUS = "kosabi.unknownReturnValueStatus"
+
     /**
      * The Kotlin version a module's own compile runs when that is not the build's: KGP's
      * `compilerVersion`, the version its Build Tools API compilation uses, when it differs from the
@@ -451,6 +454,7 @@ abstract class KosabiPlugin : Plugin<Project> {
       s.compatibilityRules.add(KosabiCompatibilityRule::class.java)
       s.disambiguationRules.add(KosabiDisambiguationRule::class.java)
     }
+    KosabiReturnValueStatus.registerCheckerRecorder(project)
     project.pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
       project.afterEvaluate { pr -> configure(pr, ext) }
     }
@@ -754,6 +758,41 @@ abstract class KosabiPlugin : Plugin<Project> {
           )
           t.mode.set(if (headerMode) "header" else "kosabi")
           t.javaAbi.set(project.providers.gradleProperty("kosabi.javaAbi").orElse("javac"))
+          // The `-D...` override when set, else the build-wide default (`resolved` when no
+          // Kotlin compilation passes `-Xreturn-value-checker`, `mustUse` when one does). Read
+          // here, not in the work action: a worker in `kosabi.isolation=process` does not
+          // inherit the daemon's system properties, and as task inputs, flipping them re-runs
+          // the ABI instead of leaving an up-to-date one the check never saw. The default comes
+          // from the recorded checker-modules file as plain strings: providers holding task
+          // objects neither serialize for the configuration cache nor survive parallel task
+          // realization. `header` runs no abi-gen, so its inputs stay fixed and checker flips
+          // elsewhere leave header ABIs up to date.
+          if (headerMode) {
+            t.unknownReturnValueStatus.set("")
+            t.unknownReturnValueStatusExplicit.set(false)
+          } else {
+            val statusOverride =
+                project.providers.systemProperty(UNKNOWN_RETURN_VALUE_STATUS).orElse("")
+            t.unknownReturnValueStatusExplicit.set(statusOverride.map { it.isNotEmpty() })
+            // Read now, not mapped: under an explicit value the record is neither read nor
+            // fingerprinted, so checker flips elsewhere leave explicit-mode ABIs up to date.
+            // The read is configuration-cache tracked: flipping the override misses the cache
+            // and rewires.
+            if (statusOverride.get().isNotEmpty()) {
+              t.unknownReturnValueStatus.set(statusOverride)
+            } else {
+              val modulesFile =
+                  project.rootProject.projectDir.resolve(
+                      KosabiReturnValueStatus.CHECKER_MODULES_PATH,
+                  )
+              t.checkerModulesFile.set(modulesFile)
+              // The path is eager but the content reads when the input resolves: the record
+              // is written after this.
+              t.unknownReturnValueStatus.set(
+                  project.provider { KosabiReturnValueStatus.defaultFromRecord(modulesFile) },
+              )
+            }
+          }
           t.isolation.set(project.providers.gradleProperty("kosabi.isolation").orElse("daemon"))
           t.stubsgenPlugin.set(pluginJars.map { it.file("stubsgen_k2.jar") })
           t.abiGenPlugin.set(pluginJars.map { it.file("k2-jvm-abi-gen.jar") })

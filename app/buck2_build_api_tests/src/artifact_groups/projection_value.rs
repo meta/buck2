@@ -291,8 +291,14 @@ async fn check_set_equality(defer_reads: bool) -> anyhow::Result<()> {
         assert!(after.data_keys_in - before.data_keys_in > count as u64);
     }
 
+    // Whichever of the two equal values DICE kept holds the set that was just computed.
     let cached = tx.compute(&SetKey(count)).await?.as_ref().unwrap();
     assert!(cached.values().unwrap().iter().eq(set(1, count).iter()));
+    assert_eq!(
+        dice.storage_io_metrics().unwrap().data_keys_in,
+        after.data_keys_in,
+        "using the value should not read back a set equal to one in memory"
+    );
     drop(tx);
 
     // 2 % 2 != 3 % 2: a different set does reach the dependent.

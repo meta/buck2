@@ -360,13 +360,27 @@ impl DiceArtifactGroupValues {
     }
 
     /// Whether both hold the same set.
+    ///
+    /// DICE keeps one of two equal values and drops the other. If the one it keeps was read
+    /// back from the paging store and its set is still unread, it would have to read back a
+    /// set equal to one already in memory, so here it takes that one over instead.
     pub(super) fn same_set(&self, other: &Self) -> bool {
-        match (self.set_in_memory(), other.set_in_memory()) {
+        let same = match (self.set_in_memory(), other.set_in_memory()) {
             (Some(set), Some(other_set)) => set.same_set(other_set),
             _ => self
                 .known_fingerprint()
                 .is_some_and(|fingerprint| Some(fingerprint) == other.known_fingerprint()),
+        };
+        if same {
+            for (unread, read) in [(self, other), (other, self)] {
+                if !unread.0.is_resolved()
+                    && let Some(set) = read.set_in_memory()
+                {
+                    unread.0.adopt(set.0.dupe());
+                }
+            }
         }
+        same
     }
 
     pub fn values(&self) -> buck2_error::Result<ArtifactGroupValues> {

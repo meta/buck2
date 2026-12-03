@@ -22,6 +22,12 @@ import kotlin.metadata.jvm.setterSignature
 import kotlin.metadata.jvm.signature
 import kotlin.metadata.visibility
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
+import org.jetbrains.kotlin.metadata.ProtoBuf
+import org.jetbrains.kotlin.metadata.deserialization.Flags
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmNameResolver
+import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
+import org.jetbrains.kotlin.metadata.jvm.serialization.JvmStringTable
+import org.jetbrains.kotlin.protobuf.MessageLite
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
@@ -208,6 +214,29 @@ class ThrowsAnnotationStripper : BytecodeTransformer {
 }
 
 /**
+ * Fails the protobuf-level stripping of [PrivateMetadataStripper] for the named classes (internal
+ * names, separated by commas), so tests can reach what a failed stripping does.
+ */
+const val CONTRACT_METADATA_INJECTED_FAILURES_PROPERTY = "kosabi.abi.contractMetadata.injectFailure"
+
+/**
+ * Fails the compiler's protobuf read of the metadata in [PrivateMetadataStripper] for the named
+ * classes (internal names, separated by commas), so tests can reach what a failed read does.
+ */
+const val CONTRACT_METADATA_INJECTED_READ_FAILURES_PROPERTY =
+    "kosabi.abi.contractMetadata.injectReadFailure"
+
+private fun isInjectedFailure(property: String, className: String): Boolean =
+    System.getProperty(property)?.split(',')?.any { it.trim() == className } == true
+
+/**
+ * A class whose metadata [PrivateMetadataStripper] kept whole: one of its functions has a `holdsIn`
+ * or "implies returns" contract clause, and stripping its private declarations at the protobuf
+ * level failed with [detail].
+ */
+data class UnstrippedContractMetadata(val className: String, val detail: String)
+
+/**
  * Strips private declarations from @Metadata annotation in bytecode.
  *
  * Private methods, properties, and constructors persist in Kotlin metadata (serialized into
@@ -224,6 +253,12 @@ class ThrowsAnnotationStripper : BytecodeTransformer {
 class PrivateMetadataStripper : BytecodeTransformer {
   private val privateVisibilities =
       setOf(Visibility.PRIVATE, Visibility.PRIVATE_TO_THIS, Visibility.LOCAL)
+
+  /**
+   * The classes whose metadata [transform] kept whole, private declarations included, because its
+   * protobuf-level stripping failed.
+   */
+  val unstrippedContractMetadata: MutableList<UnstrippedContractMetadata> = mutableListOf()
 
   override fun transform(bytes: ByteArray): ByteArray? = transform(bytes) {}
 
@@ -310,6 +345,25 @@ class PrivateMetadataStripper : BytecodeTransformer {
           return null
         }
 
+    // When the protobuf-level stripping fails, the metadata may have a `holdsIn` clause that the
+    // kotlin-metadata-jvm path below would drop, so the class keeps its metadata whole instead.
+    val withContracts: Pair<Metadata, KotlinClassMetadata>?
+    try {
+      withContracts =
+          stripWithContracts(header, reader.className)?.let {
+            it to if (it === header) metadata else KotlinClassMetadata.readStrict(it)
+          }
+    } catch (e: Exception) {
+      unstrippedContractMetadata += UnstrippedContractMetadata(reader.className, e.toString())
+      onMetadata(metadata)
+      return null
+    }
+    if (withContracts != null) {
+      val (newHeader, newMetadata) = withContracts
+      onMetadata(newMetadata)
+      return if (newHeader === header) null else rewrite(reader, newHeader)
+    }
+
     // Filter private declarations based on metadata type
     var modified = false
     when (metadata) {
@@ -362,7 +416,137 @@ class PrivateMetadataStripper : BytecodeTransformer {
           return null
         }
 
-    // Second pass: rewrite the class file with updated metadata
+    return rewrite(reader, newHeader).also { onMetadata(metadata) }
+  }
+
+  /**
+   * The metadata in [header] without its private declarations, stripped at the protobuf level, when
+   * one of its non-private functions has a contract clause with a condition kind
+   * ([hasConditionalContract]): [header] itself when it declares nothing private, and null when no
+   * such function has such a clause, or when [readConditionalContractData] cannot tell.
+   * kotlin-metadata-jvm does not model a `holdsIn` clause (`condition.holdsIn(block)`, an effect
+   * with a condition kind in the protobuf): writing its model back drops the clause, and a consumer
+   * compiled against the ABI loses the smart cast it gives (`runIf(x != null) { x.length }`). The
+   * compiler's own protobuf classes read and write every field, and the string table is kept whole,
+   * so the rest of the metadata is the full compile's.
+   */
+  private fun stripWithContracts(header: Metadata, className: String): Metadata? {
+    val (resolver, proto) = readConditionalContractData(header, className) ?: return null
+    val message: MessageLite =
+        when (proto) {
+          is ProtoBuf.Class -> {
+            val functions = proto.functionList.filterNot { isPrivate(it.flags) }
+            val properties = proto.propertyList.filterNot { isPrivate(it.flags) }
+            val constructors = proto.constructorList.filterNot { isPrivate(it.flags) }
+            if (
+                functions.size == proto.functionCount &&
+                    properties.size == proto.propertyCount &&
+                    constructors.size == proto.constructorCount
+            ) {
+              return header
+            }
+            proto
+                .toBuilder()
+                .clearFunction()
+                .addAllFunction(functions)
+                .clearProperty()
+                .addAllProperty(properties)
+                .clearConstructor()
+                .addAllConstructor(constructors)
+                .build()
+          }
+          is ProtoBuf.Package -> {
+            val functions = proto.functionList.filterNot { isPrivate(it.flags) }
+            val properties = proto.propertyList.filterNot { isPrivate(it.flags) }
+            if (functions.size == proto.functionCount && properties.size == proto.propertyCount) {
+              return header
+            }
+            proto
+                .toBuilder()
+                .clearFunction()
+                .addAllFunction(functions)
+                .clearProperty()
+                .addAllProperty(properties)
+                .build()
+          }
+          else -> return null
+        }
+    check(!isInjectedFailure(CONTRACT_METADATA_INJECTED_FAILURES_PROPERTY, className)) {
+      "injected failure for `$className`"
+    }
+    val strings = JvmStringTable(resolver)
+    val newData1 = JvmProtoBufUtil.writeData(message, strings)
+    return Metadata(
+        kind = header.kind,
+        metadataVersion = header.metadataVersion,
+        data1 = newData1,
+        data2 = strings.strings.toTypedArray(),
+        extraString = header.extraString,
+        packageName = header.packageName,
+        extraInt = header.extraInt,
+    )
+  }
+
+  /**
+   * [header]'s metadata as read by the compiler's protobuf classes, when one of its non-private
+   * functions has a contract clause with a condition kind ([hasConditionalContract]). Null when
+   * none has, and when the read fails: such metadata is not known to have such a clause, so it
+   * takes the kotlin-metadata-jvm path, which already read it, as before. A `holdsIn` clause on a
+   * private function goes with the function, so it does not count.
+   */
+  private fun readConditionalContractData(
+      header: Metadata,
+      className: String,
+  ): Pair<JvmNameResolver, MessageLite>? {
+    val data: Triple<JvmNameResolver, MessageLite, List<ProtoBuf.Function>> =
+        try {
+          check(!isInjectedFailure(CONTRACT_METADATA_INJECTED_READ_FAILURES_PROPERTY, className)) {
+            "injected read failure for `$className`"
+          }
+          when (header.kind) {
+            CLASS_KIND ->
+                JvmProtoBufUtil.readClassDataFrom(header.data1, header.data2).let { (r, p) ->
+                  Triple(r, p, p.functionList)
+                }
+            FILE_FACADE_KIND,
+            MULTI_FILE_CLASS_PART_KIND ->
+                JvmProtoBufUtil.readPackageDataFrom(header.data1, header.data2).let { (r, p) ->
+                  Triple(r, p, p.functionList)
+                }
+            else -> return null
+          }
+        } catch (e: Exception) {
+          return null
+        }
+    val (resolver, proto, functions) = data
+    return if (functions.any { !isPrivate(it.flags) && hasConditionalContract(it) }) {
+      resolver to proto
+    } else {
+      null
+    }
+  }
+
+  /**
+   * Whether [function]'s contract has a clause with a condition kind (`holdsIn`, or "implies
+   * returns"), which kotlin-metadata-jvm does not model.
+   */
+  private fun hasConditionalContract(function: ProtoBuf.Function): Boolean =
+      function.hasContract() &&
+          function.contract.effectList.any {
+            it.hasConditionKind() &&
+                it.conditionKind != ProtoBuf.Effect.EffectConditionKind.CONCLUSION_CONDITION
+          }
+
+  private fun isPrivate(flags: Int): Boolean =
+      when (Flags.VISIBILITY.get(flags)) {
+        ProtoBuf.Visibility.PRIVATE,
+        ProtoBuf.Visibility.PRIVATE_TO_THIS,
+        ProtoBuf.Visibility.LOCAL -> true
+        else -> false
+      }
+
+  /** [reader]'s class with the `kotlin.Metadata` of [newHeader]. */
+  private fun rewrite(reader: ClassReader, newHeader: Metadata): ByteArray {
     val writer = ClassWriter(0)
     val visitor =
         object : ClassVisitor(Opcodes.ASM9, writer) {
@@ -403,8 +587,13 @@ class PrivateMetadataStripper : BytecodeTransformer {
         }
 
     reader.accept(visitor, 0)
-    onMetadata(metadata)
     return writer.toByteArray()
+  }
+
+  private companion object {
+    const val CLASS_KIND = 1
+    const val FILE_FACADE_KIND = 2
+    const val MULTI_FILE_CLASS_PART_KIND = 5
   }
 }
 

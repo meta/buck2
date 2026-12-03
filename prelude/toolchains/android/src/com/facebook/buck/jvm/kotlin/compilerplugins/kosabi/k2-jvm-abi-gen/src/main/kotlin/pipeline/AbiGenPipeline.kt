@@ -1339,11 +1339,13 @@ internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) 
 
   private val donorStubber = NumberingDonorStubber()
 
+  private val metadataStripper = PrivateMetadataStripper()
+
   private val transformers = listOfNotNull(
       WhenMappingsOrderMethodRemover(),
       NumberingPlaceholderRemover(),
       ThrowsAnnotationStripper(),
-      PrivateMetadataStripper(),
+      metadataStripper,
       SuspendInlineDispatchStubber(),
       StubLineNumberStripper(),
       donorStubber,
@@ -1362,6 +1364,10 @@ internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) 
 
   /** Recorded donors no class file matched: their real bodies would ship silently. */
   fun unmatchedDonors(): Set<DonorMethod> = donorStubber.unmatched()
+
+  /** Classes whose metadata kept its private declarations to keep a `holdsIn` contract clause. */
+  fun unstrippedContractMetadata(): List<UnstrippedContractMetadata> =
+      metadataStripper.unstrippedContractMetadata.toList()
 
   /** Transform class bytecode in-memory, applying all sanitization transformers. */
   fun transform(bytes: ByteArray): ByteArray {
@@ -1624,6 +1630,26 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               "no view of the build graph, so no target is named or guessed. " +
               "KOSABI_MISSING_CONST_DEP const=`${cleared.owner}` " +
               "symbols=`${symbols.joinToString("|")}` fix=`ADD_SOURCE_ONLY_ABI_DEP`",
+      )
+    }
+
+    // Unconditional: PrivateMetadataStripper kept the metadata of these classes whole, private
+    // declarations included, rather than drop a `holdsIn` contract clause. The ABI keeps every
+    // contract, so this is INFO unless `abiValidationMode` asks for more.
+    val unstrippedSeverity =
+        when (policy) {
+          AbiRepairPolicy.ERROR -> CompilerMessageSeverity.ERROR
+          AbiRepairPolicy.WARN -> CompilerMessageSeverity.WARNING
+          AbiRepairPolicy.OFF -> CompilerMessageSeverity.INFO
+        }
+    for (unstripped in repairLog.unstrippedContractMetadata) {
+      messageCollector.report(
+          unstrippedSeverity,
+          "Kosabi ABI validation: the private declarations of `${unstripped.className}` could " +
+              "not be stripped from its metadata (${unstripped.detail}). A function of the class " +
+              "has a `holdsIn` or \"implies returns\" contract clause, which the fallback " +
+              "stripping drops, so the metadata is kept whole, private declarations included. " +
+              "KOSABI_UNSTRIPPED_CONTRACT_METADATA class=`${unstripped.className}`",
       )
     }
 

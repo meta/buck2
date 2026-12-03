@@ -825,6 +825,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       AbiValidationOutputFile(outputFile.relativePath, bytes)
     }
     val outputFiles = ownOutputs.sanitized()
+    pipeline.repairLog.unstrippedContractMetadata +=
+        pipeline.bytecodeSanitizer.unstrippedContractMetadata()
     val standInClassesDir = configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR)
     // Every recorded donor must have been stubbed: an unstubbed donor ships its real body, and a
     // kept body behind it may be misnumbered. Fail the compilation instead of shipping it.

@@ -194,6 +194,12 @@ class AbiGenRepairLog {
   val stubInferredTypes: MutableList<StubInferredType> = mutableListOf()
 
   /**
+   * Classes whose metadata kept its private declarations because stripping them would have dropped
+   * a `holdsIn` contract clause. Not a repair: [ValidationStage] reports each on its own.
+   */
+  val unstrippedContractMetadata: MutableList<UnstrippedContractMetadata> = mutableListOf()
+
+  /**
    * Repairs that did not even complete - a reflective mutation threw, so the FIR tree is in
    * whatever state the failure left it in. Previously these were swallowed by empty catch blocks.
    */

@@ -281,8 +281,13 @@ internal class InlineBodyStage : AbiGenStage {
       )
       val kept = mutableListOf<FirFunction>()
       val files: MutableMap<FirFunction, FirFile> = IdentityHashMap()
+      val ownDeclarations: MutableSet<FirDeclaration> = Collections.newSetFromMap(IdentityHashMap())
       if (unreadableShadowing != null) {
-        for (firFile in output.fir) forEachFunction(firFile.declarations) { files[it] = firFile }
+        for (firFile in output.fir) {
+          forEachFunction(firFile.declarations) { files[it] = firFile }
+          val path = firFile.sourceFile?.path
+          if (path !in stubPaths && path !in standInPaths) ownDeclarations += firFile.declarations
+        }
       }
       for (firFile in output.fir) {
         if (firFile.sourceFile?.path in stubPaths) continue
@@ -290,7 +295,7 @@ internal class InlineBodyStage : AbiGenStage {
         forEachFunction(firFile.declarations) {
           val shadowed =
               if (unreadableShadowing != null && rule.isCandidate(it) && rule.isKeepable(it)) {
-                shadowedCall(it, rule, standInFiles, files)
+                shadowedCall(it, rule, standInFiles, files, ownDeclarations)
               } else {
                 null
               }
@@ -391,6 +396,7 @@ internal class InlineBodyStage : AbiGenStage {
       rule: InlineBodyKeepability,
       standInFiles: Map<FirFunction, String>,
       files: Map<FirFunction, FirFile>,
+      ownDeclarations: Set<FirDeclaration>,
   ): String? {
     val shadowing = unreadableShadowing ?: return null
     val seen: MutableSet<FirFunction> = Collections.newSetFromMap(IdentityHashMap())
@@ -399,7 +405,7 @@ internal class InlineBodyStage : AbiGenStage {
       val next = pending.removeAt(pending.lastIndex)
       if (!seen.add(next)) continue
       val file = files[next] ?: continue
-      shadowing.shadowedCall(next, file)?.let {
+      shadowing.shadowedCall(next, file, ownDeclarations)?.let {
         return if (next === function) it else "$it, in `${functionDisplayName(next)}`"
       }
       pending += rule.privateInlineCalleesOf(next)

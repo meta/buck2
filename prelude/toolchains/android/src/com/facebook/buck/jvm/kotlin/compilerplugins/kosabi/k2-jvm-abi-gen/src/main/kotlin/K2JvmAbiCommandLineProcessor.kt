@@ -216,9 +216,16 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    /**
+     * The version of the `unreadableDeclarations` rules, which the option's value description
+     * carries for plugins to probe. v2: an entry that lists the declaration a call resolved to does
+     * not refuse the body.
+     */
+    const val UNREADABLE_DECLARATIONS_VERSION = "kosabi-unreadable-v2"
+
     val UNREADABLE_DECLARATIONS_OPTION: CliOption = CliOption(
         "unreadableDeclarations",
-        "<path>",
+        "<path> ($UNREADABLE_DECLARATIONS_VERSION)",
         "A file of `<package> <kind> <name> [<min>-<max|*>] [ctx=<n>]` lines (kind: " +
             "fun|ext-fun|val|ext-val; package `<root>` for the root package) naming the top-level " +
             "functions and properties of the module's dependencies that this compile cannot " +
@@ -229,7 +236,9 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "listed one of the same name, kind and a shape that takes the call's arguments sits " +
             "in a scope that resolution searches no later (an explicit import, the file's " +
             "package, a star import) is not kept: the full compile may resolve that call to the " +
-            "listed declaration. Without it, nothing changes.",
+            "listed declaration. When the call resolves to a dependency's declaration, one line " +
+            "with its package, name, kind and shape (or no shape) is taken to list it and is " +
+            "skipped; every line counts as a separate declaration. Without it, nothing changes.",
         false,
     )
   }

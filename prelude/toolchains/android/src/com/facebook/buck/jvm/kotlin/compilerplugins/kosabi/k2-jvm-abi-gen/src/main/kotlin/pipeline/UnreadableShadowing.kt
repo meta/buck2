@@ -9,13 +9,17 @@
  */
 
 @file:Suppress("PackageLocationMismatch")
+@file:OptIn(org.jetbrains.kotlin.fir.symbols.SymbolInternals::class)
 
 package com.facebook
 
 import java.util.IdentityHashMap
 import org.jetbrains.kotlin.fir.FirElement
+import org.jetbrains.kotlin.fir.declarations.FirCallableDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
+import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.expressions.FirImplicitInvokeCall
@@ -52,6 +56,10 @@ class UnreadableDeclarations(private val entries: Map<FqName, Map<Name, List<Ent
       val contextParameters: Int? = null,
       private val shape: String? = null,
   ) {
+    /** Whether this entry may be a declaration of [kind] that takes [min] to [max] arguments. */
+    fun describes(kind: Kind, min: Int, max: Int): Boolean =
+        this.kind == kind && (shape == null || (minArguments == min && maxArguments == max))
+
     override fun toString(): String = kind.token + (shape?.let { " ($it arguments)" } ?: "")
   }
 
@@ -125,8 +133,16 @@ class UnreadableDeclarations(private val entries: Map<FqName, Map<Name, List<Ent
  */
 internal class UnreadableShadowing(private val declarations: UnreadableDeclarations) {
 
-  /** The first call of [function] that [declarations] could shadow, described, or null. */
-  fun shadowedCall(function: FirFunction, file: FirFile): String? {
+  /**
+   * The first call of [function] that [declarations] could shadow, described, or null.
+   * [ownDeclarations] are the top-level declarations of the module's own sources, which no entry
+   * lists.
+   */
+  fun shadowedCall(
+      function: FirFunction,
+      file: FirFile,
+      ownDeclarations: Set<FirDeclaration>,
+  ): String? {
     val scopes = FileScopes(file)
     // The property reads called through `invoke`, with the number of arguments of the call.
     val invoked = IdentityHashMap<FirElement, Int>()
@@ -139,7 +155,7 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
               element.explicitReceiver?.let { invoked[it] = argumentCount(element) }
             }
             if (element is FirQualifiedAccessExpression) {
-              found = check(element, scopes, invoked[element])
+              found = check(element, scopes, invoked[element], ownDeclarations)
             }
             element.acceptChildren(this)
           }
@@ -157,9 +173,11 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
       expression: FirQualifiedAccessExpression,
       scopes: FileScopes,
       invokeArguments: Int?,
+      ownDeclarations: Set<FirDeclaration>,
   ): String? {
     val reference = expression.calleeReference as? FirResolvedNamedReference ?: return null
-    val callableId = (reference.resolvedSymbol as? FirCallableSymbol<*>)?.callableId ?: return null
+    val symbol = reference.resolvedSymbol as? FirCallableSymbol<*> ?: return null
+    val callableId = symbol.callableId ?: return null
     if (callableId.classId != null || callableId.isLocal) return null
     val name = reference.name
     val resolvedPackage = callableId.packageName
@@ -187,9 +205,24 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
         } else {
           scopes.candidates(name, resolvedPackage, callableId.callableName)
         }
+    // The resolved declaration itself, when a dependency provides it: the entry that lists it
+    // is not another declaration. One entry stands for one declaration, so only one is set aside.
+    val resolved = if (symbol.fir in ownDeclarations) null else shapeOf(symbol.fir)
     for ((packageFqName, candidateName) in candidates) {
-      val entry =
-          declarations.entriesOf(packageFqName, candidateName).firstOrNull(::fits) ?: continue
+      val fitting =
+          declarations.entriesOf(packageFqName, candidateName).filter(::fits).toMutableList()
+      if (
+          resolved != null &&
+              packageFqName == resolvedPackage &&
+              candidateName == callableId.callableName
+      ) {
+        val (kind, min, max) = resolved
+        fitting
+            .indexOfFirst { it.describes(kind, min, max) }
+            .takeIf { it >= 0 }
+            ?.let(fitting::removeAt)
+      }
+      val entry = fitting.firstOrNull() ?: continue
       val shadowing = packageFqName.asString().ifEmpty { UnreadableDeclarations.ROOT_PACKAGE }
       return "its call `$name` resolves to `$callableId` here, but a dependency that this " +
           "compile cannot read declares $entry `$candidateName` in package `$shadowing`, " +
@@ -198,6 +231,38 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
           "shadowing=$shadowing)"
     }
     return null
+  }
+
+  /** The kind of [declaration] and the numbers of arguments it takes, as an entry writes them. */
+  private fun shapeOf(
+      declaration: FirCallableDeclaration,
+  ): Triple<UnreadableDeclarations.Kind, Int, Int>? {
+    val extension = declaration.receiverParameter != null
+    return when (declaration) {
+      is FirFunction -> {
+        val parameters = declaration.valueParameters
+        Triple(
+            if (extension) {
+              UnreadableDeclarations.Kind.EXTENSION_FUNCTION
+            } else {
+              UnreadableDeclarations.Kind.FUNCTION
+            },
+            parameters.count { it.defaultValue == null && !it.isVararg },
+            if (parameters.any { it.isVararg }) Int.MAX_VALUE else parameters.size,
+        )
+      }
+      is FirProperty ->
+          Triple(
+              if (extension) {
+                UnreadableDeclarations.Kind.EXTENSION_PROPERTY
+              } else {
+                UnreadableDeclarations.Kind.PROPERTY
+              },
+              0,
+              Int.MAX_VALUE,
+          )
+      else -> null
+    }
   }
 
   /** The importing scopes of one file. */

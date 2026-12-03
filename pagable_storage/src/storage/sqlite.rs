@@ -357,19 +357,29 @@ struct ShardInner {
     stop_write: AtomicBool,
     /// The connection pool for this shard.
     conns: ConnectionPool,
-    /// The row id the next value written takes. Only the writer thread advances it.
-    next_id: AtomicU64,
     /// The state of the writer thread.
     write_state: Mutex<ShardWriteState>,
     /// The condition variable to signal the writer thread.
     write_state_changed: Condvar,
 }
 
+/// A row waiting to be written.
+struct QueuedRow {
+    /// The hash of the row's content, which the key file records with the row's id.
+    hash: ContentHash,
+    /// The row id it is written under.
+    id: u64,
+    bytes: Vec<u8>,
+}
+
 struct ShardWriteState {
     max_rows: usize,
     max_bytes: usize,
+    /// The id the next row handed to the shard takes. An id is never given to a second row,
+    /// also when the first was never written.
+    next_id: u64,
     /// The buffer that producers enqueue writes into. Once full it's moved to pending_buffers
-    active_buffer: Vec<(ContentHash, Vec<u8>)>,
+    active_buffer: Vec<QueuedRow>,
     /// First sequence number of each buffer holding rows not yet committed,
     /// oldest first. Pushed with a buffer's first row and popped when it
     /// commits, which stays in step only because a buffer is never published
@@ -380,9 +390,9 @@ struct ShardWriteState {
     active_bytes: usize,
     /// Empty buffers available to replace active_buffer once it becomes pending.
     /// May grow dynamically during page-out; flush and release_memory trim extras.
-    spare_buffers: Vec<Vec<(ContentHash, Vec<u8>)>>,
+    spare_buffers: Vec<Vec<QueuedRow>>,
     /// Buffers that are full and ready to be written to the database by the writer thread
-    pending_buffers: VecDeque<Vec<(ContentHash, Vec<u8>)>>,
+    pending_buffers: VecDeque<Vec<QueuedRow>>,
     /// Published buffers not yet committed, the one being written included,
     /// before producers block; see [`DEFAULT_QUEUE_DEPTH`].
     queue_depth: usize,
@@ -687,12 +697,12 @@ impl Shard {
         )?;
         let inner = Arc::new(ShardInner {
             conns,
-            next_id: AtomicU64::new(next_id as u64),
             next_seq,
             stop_write: AtomicBool::new(false),
             write_state: Mutex::new(ShardWriteState {
                 max_rows: write_buffer_rows(),
                 max_bytes: write_buffer_bytes(),
+                next_id: next_id as u64,
                 active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
                 unwritten_first_seqs: VecDeque::new(),
                 active_bytes: 0,
@@ -786,10 +796,10 @@ impl ShardInner {
         state.trim_idle_write_buffers();
     }
 
-    /// Buffers `item` and returns its sequence number, assigned under the
-    /// state lock so the shard's rows are in sequence order.
+    /// Buffers a row under the next row id and returns its sequence number, assigned under
+    /// the state lock so the shard's rows are in sequence order.
     #[inline]
-    fn enqueue(&self, item: (ContentHash, Vec<u8>)) -> anyhow::Result<u64> {
+    fn enqueue(&self, (hash, bytes): (ContentHash, Vec<u8>)) -> anyhow::Result<u64> {
         let mut state = self.write_state.lock().expect("lock poisoned");
         Self::check_error(&state)?;
         state = self.queue_full_active_for_later_flush(state)?;
@@ -799,8 +809,10 @@ impl ShardInner {
         if state.active_buffer.is_empty() {
             state.unwritten_first_seqs.push_back(seq);
         }
-        state.active_bytes += item.1.len();
-        state.active_buffer.push(item);
+        let id = state.next_id;
+        state.next_id += 1;
+        state.active_bytes += bytes.len();
+        state.active_buffer.push(QueuedRow { hash, id, bytes });
         if !state.active_is_full() {
             return Ok(seq);
         }
@@ -915,7 +927,7 @@ impl ShardInner {
         }
     }
 
-    fn write_items_impl(&self, items: &[(ContentHash, Vec<u8>)]) -> anyhow::Result<()> {
+    fn write_items_impl(&self, items: &[QueuedRow]) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -924,10 +936,7 @@ impl ShardInner {
         // Declared before the transaction, so released after it has committed.
         let _readers = self.conns.pause_readers()?;
         let tx = conn.transaction()?;
-        let first_id = self
-            .next_id
-            .fetch_add(items.len() as u64, Ordering::Relaxed);
-        insert_items(&tx, items, first_id, &self.stop_write)?;
+        insert_items(&tx, items, &self.stop_write)?;
         tx.commit()?;
         Ok(())
     }
@@ -1235,42 +1244,39 @@ fn hash_parts(hash: ContentHash) -> (i64, i64) {
     )
 }
 
-/// Gives `items` the row ids from `first_id` on, in the order given, records each key with
-/// its row id, and writes the value of every key the shard did not already hold.
+/// Records the key of each of `items` with its row id, and writes under that id, in the order
+/// given, the value of every key the shard did not already hold.
 ///
 /// Once `stop` is set no further key is recorded. The transaction stays committable either
 /// way.
 fn insert_items(
     tx: &rusqlite::Transaction<'_>,
-    items: &[(ContentHash, Vec<u8>)],
-    first_id: u64,
+    items: &[QueuedRow],
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let id = |i: usize| (first_id + i as u64) as i64;
-
     // Keys are content hashes. Recording them in key order writes each page of the key file
     // once, whatever order their values are in.
     let mut by_key: Vec<usize> = (0..items.len()).collect();
-    by_key.sort_unstable_by_key(|&i| items[i].0.get());
+    by_key.sort_unstable_by_key(|&i| items[i].hash.get());
     let mut is_new = vec![false; items.len()];
     let mut insert_key = tx.prepare_cached(INSERT_KEY_SQL)?;
     for i in by_key {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (key_lo, key_hi) = hash_parts(items[i].0);
-        is_new[i] = insert_key.execute(rusqlite::params![key_lo, key_hi, id(i)])? == 1;
+        let (key_lo, key_hi) = hash_parts(items[i].hash);
+        is_new[i] = insert_key.execute(rusqlite::params![key_lo, key_hi, items[i].id as i64])? == 1;
     }
 
     // Every key recorded above gets its value, `stop` or not: a later page-out skips a value
     // whose key it finds, so a key without one would stay that way. Taking the keys back out
     // instead is another pass over the key file, which costs more than writing the values.
     let mut insert_value = tx.prepare_cached(INSERT_VALUE_SQL)?;
-    for (i, (key, bytes)) in items.iter().enumerate() {
-        if is_new[i] {
+    for (row, is_new) in items.iter().zip(is_new) {
+        if is_new {
             insert_value
-                .execute(rusqlite::params![id(i), bytes])
-                .map_err(|error| insert_error(tx, error, *key, bytes.len()))?;
+                .execute(rusqlite::params![row.id as i64, row.bytes])
+                .map_err(|error| insert_error(tx, error, row.hash, row.bytes.len()))?;
         }
     }
     Ok(())
@@ -1760,6 +1766,7 @@ mod tests {
         let mut state = ShardWriteState {
             max_rows: 2,
             max_bytes: 100,
+            next_id: 1,
             active_buffer: Vec::new(),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -1770,9 +1777,11 @@ mod tests {
             shutdown: false,
             error: None,
         };
-        state
-            .active_buffer
-            .push((ContentHash::testing_new(1), Vec::new()));
+        state.active_buffer.push(QueuedRow {
+            hash: ContentHash::testing_new(1),
+            id: 1,
+            bytes: Vec::new(),
+        });
         state.active_bytes = 99;
         assert!(
             !state.is_full_at(2, 100),
@@ -1822,6 +1831,8 @@ mod tests {
         let mut state = ShardWriteState {
             max_rows: DEFAULT_WRITE_BUFFER_ROWS,
             max_bytes: DEFAULT_WRITE_BUFFER_BYTES,
+            // The rows put in the buffer below have the ids before this one.
+            next_id: WRITE_BUFFER_PREALLOC_ROWS as u64 + 1,
             active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -1833,10 +1844,13 @@ mod tests {
             error: None,
         };
 
-        state.active_buffer.extend(
-            (0..WRITE_BUFFER_PREALLOC_ROWS)
-                .map(|i| (ContentHash::testing_new((i + 1) as u128), Vec::new())),
-        );
+        state
+            .active_buffer
+            .extend((1..=WRITE_BUFFER_PREALLOC_ROWS as u64).map(|id| QueuedRow {
+                hash: ContentHash::testing_new(u128::from(id)),
+                id,
+                bytes: Vec::new(),
+            }));
         state.active_bytes = 1;
         state.queue_active_for_later_flush();
 
@@ -1929,8 +1943,12 @@ mod tests {
         )?;
         let tx = conn.transaction()?;
         let hash = ContentHash::testing_new(1);
-        let items = vec![(hash, vec![0; VALUE_BYTES])];
-        let error = insert_items(&tx, &items, 1, &AtomicBool::new(false))
+        let items = [QueuedRow {
+            hash,
+            id: 1,
+            bytes: vec![0; VALUE_BYTES],
+        }];
+        let error = insert_items(&tx, &items, &AtomicBool::new(false))
             .expect_err("SQLite should reject a BLOB larger than SQLITE_LIMIT_LENGTH");
         let message = format!("{error:#}");
 
@@ -2154,12 +2172,13 @@ mod tests {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
         conn.execute_batch(CREATE_TABLES_SQL)?;
-        let items = vec![
-            (ContentHash::testing_new(1), vec![1]),
-            (ContentHash::testing_new(2), vec![2]),
-        ];
+        let items = [1, 2].map(|id| QueuedRow {
+            hash: ContentHash::testing_new(u128::from(id)),
+            id,
+            bytes: vec![id as u8],
+        });
         let tx = conn.transaction()?;
-        insert_items(&tx, &items, 1, &AtomicBool::new(true))?;
+        insert_items(&tx, &items, &AtomicBool::new(true))?;
         tx.commit()?;
 
         for table in ["keys.pagable_keys", "pagable_data"] {

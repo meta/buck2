@@ -1501,6 +1501,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       uncomputedApplierSeverity: String? = null,
       draft: Boolean = false,
       unknownReturnValueStatusFails: Boolean = false,
+      unknownReturnValueStatusResolved: Boolean = false,
   ) {
     // A draft ABI only has to serve signature resolution for consumers whose own ABI is checked
     // again: the findings about types and constants a missing dependency would provide are
@@ -1716,6 +1717,26 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       }
     }
 
+    // Unconditional with `unknownReturnValueStatus=resolved`: every override that kept the
+    // `mustUse`
+    // status because this compile saw that the hidden member's module has the checker.
+    if (unknownReturnValueStatusResolved) {
+      for (status in repairLog.unknownReturnValueStatuses) {
+        val evidence =
+            status.evidence ?: "the members its class implements by delegation could not be read"
+        messageCollector.report(
+            CompilerMessageSeverity.WARNING,
+            "Kosabi ABI validation: the return-value status of `${status.owner}.${status.member}` " +
+                "depends on ${status.inheritedFrom()}, and $evidence, so that member may not have " +
+                "the default status that `unknownReturnValueStatus=resolved` assumes. " +
+                "`${status.emitted}`, never laxer than the class ABI, was emitted where this " +
+                "compile resolved `${status.computed}`. To make the status exact, add " +
+                "${status.provider()} to THIS target's `source_only_abi_deps` (or pass its " +
+                "sources as stand-ins). ${status.marker()}",
+        )
+      }
+    }
+
     // Unconditional: the declarations whose applier the reduced classpath hid are consumed by
     // the applicability rule, the codemod and the driver on default builds, where no validation
     // policy is set. INFO never fails a build under `-Werror`, and the KOSABI_ prefix keeps the
@@ -1883,8 +1904,9 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // Assertion 7: every return-value status ReturnValueStatusStage changed. Such a member may
     // inherit its status from a member that is not on the source-only ABI classpath, so the stage
     // wrote `MustUse` over the status the compiler resolved here, never laxer than the class ABI.
-    // With `unknownReturnValueStatus=fail` these were reported above, before the policy check.
-    if (unknownReturnValueStatusFails) return
+    // With `unknownReturnValueStatus=fail` or `resolved` these were reported above, before the
+    // policy check.
+    if (unknownReturnValueStatusFails || unknownReturnValueStatusResolved) return
     for (status in repairLog.unknownReturnValueStatuses) {
       messageCollector.report(
           severity,

@@ -74,7 +74,10 @@ object K2JvmAbiConfigurationKeys {
   val STAND_IN_JVM_DEFAULT_PATHS: CompilerConfigurationKey<List<Pair<String, Boolean>>> =
       CompilerConfigurationKey.create("-jvm-default modes of stand-in sources by path prefix")
 
-  /** `fail` or `mustUse`, see [K2JvmAbiCommandLineProcessor.UNKNOWN_RETURN_VALUE_STATUS_OPTION]. */
+  /**
+   * `fail`, `mustUse` or `resolved`, see
+   * [K2JvmAbiCommandLineProcessor.UNKNOWN_RETURN_VALUE_STATUS_OPTION].
+   */
   val UNKNOWN_RETURN_VALUE_STATUS: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create(
           "what to do with a return-value status that depends on an unreadable member",

@@ -130,7 +130,9 @@ data class StubInferredType(
  * A member whose return-value status [ReturnValueStatusStage] changed because it may inherit it
  * from a member that is not on the source-only ABI classpath. [computed] is the status the compiler
  * resolved without that member, [emitted] the one written to the ABI; [unreadableClasses] are the
- * classes off the classpath it may inherit through, empty when the stage could not decide.
+ * classes off the classpath it may inherit through, empty when the stage could not decide. With
+ * `unknownReturnValueStatus=resolved`, [evidence] says what showed that the module of the hidden
+ * member has the return-value checker.
  */
 data class UnknownReturnValueStatus(
     val owner: String,
@@ -138,6 +140,7 @@ data class UnknownReturnValueStatus(
     val computed: String,
     val emitted: String,
     val unreadableClasses: List<String>,
+    val evidence: String? = null,
 )
 
 /** How an unresolvable applier reference was written: a call, or a property read. */

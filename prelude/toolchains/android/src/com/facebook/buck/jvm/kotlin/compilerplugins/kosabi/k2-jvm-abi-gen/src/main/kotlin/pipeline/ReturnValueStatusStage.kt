@@ -17,7 +17,9 @@ import java.io.File
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.containingClassLookupTag
 import org.jetbrains.kotlin.fir.declarations.FirCallableDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
+import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
@@ -33,21 +35,38 @@ import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeErrorType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
 import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
+import org.jetbrains.kotlin.fir.types.classId
+import org.jetbrains.kotlin.fir.types.coneTypeOrNull
 import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.load.java.sources.JavaSourceElement
 import org.jetbrains.kotlin.load.java.structure.impl.VirtualFileBoundJavaClass
 import org.jetbrains.kotlin.load.kotlin.KotlinJvmBinarySourceElement
 import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
 
 private const val MUST_USE_RETURN_VALUE_STATUS = "MustUse"
+
+private const val UNSPECIFIED_RETURN_VALUE_STATUS = "Unspecified"
+
+/** Annotations that a module without the return-value checker rejects. */
+private val CHECKER_ANNOTATIONS: Set<ClassId> =
+    listOf("MustUseReturnValues", "MustUseReturnValue", "IgnorableReturnValue").mapTo(HashSet()) {
+      ClassId(FqName("kotlin"), Name.identifier(it))
+    }
+
+/** The evidence of `unknownReturnValueStatus=resolved` when the stage could not look for any. */
+private const val UNKNOWN_CHECKER_EVIDENCE =
+    "the stage could not tell whether the module of that member has the return-value checker"
 
 /** Stands for a supertype that does not resolve at all, which has no class id to name. */
 private const val UNRESOLVED_SUPERTYPE = "<unresolved supertype>"
 
 /**
  * Fails the named steps of this stage, separated by commas, so tests can reach the fallbacks for a
- * stage that throws: `decide:<class id>.<member>` and `repair:<class id>.<member>` for an override,
- * `delegate:<class id>` and `delegateCopies:<class id>` for the members a class delegates.
+ * stage that throws: `decide:<class id>.<member>`, `evidence:<class id>.<member>` and
+ * `repair:<class id>.<member>` for an override, `delegate:<class id>` and `delegateCopies:<class
+ * id>` for the members a class delegates.
  */
 const val RETURN_VALUE_STATUS_INJECTED_FAILURES_PROPERTY =
     "kosabi.abi.returnValueStatus.injectFailure"
@@ -78,6 +97,17 @@ const val RETURN_VALUE_STATUS_INJECTED_FAILURES_PROPERTY =
  * the ABI has to equal the class ABI (`unknownReturnValueStatus=fail`), every status that depends
  * on an unreadable member is recorded instead, changed or not: `MustUse` is then wrong where the
  * hidden member is not `MustUse`, and so is the compiler's status where it is.
+ *
+ * With `unknownReturnValueStatus=resolved` an override keeps the status the compiler resolved, as
+ * if the hidden member had the default status of its module, which it has where that module does
+ * not enable the checker. Where this compile sees that it does, the stage writes `MustUse` as above
+ * and records the evidence, looked for only on the way from the supertypes the override may inherit
+ * its status through to the unreadable classes: a stand-in source of the unreadable class's
+ * package, or of the package of a class between, carries an annotation that only a module with the
+ * checker accepts, or a readable class between has a member of its own whose status in its metadata
+ * is not the default. When the stage cannot look, it writes `MustUse` too. Nothing else in this
+ * compile shows the providing module's mode, so `resolved` is laxer than the class ABI where that
+ * module enables the checker without such evidence.
  */
 internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : AbiGenStage {
   override val name = "ReturnValueStatus"
@@ -87,7 +117,13 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
    * status for [ValidationStage], or with [dependents] every status that depends on an unreadable
    * member.
    */
-  fun repair(analysisResults: FrontendOutputCompat, record: Boolean, dependents: Boolean = false) {
+  fun repair(
+      analysisResults: FrontendOutputCompat,
+      record: Boolean,
+      dependents: Boolean = false,
+      resolved: Boolean = false,
+      standInPaths: Set<String> = emptySet(),
+  ) {
     // The compiler has no return-value statuses before Kotlin 2.3.
     if (RETURN_VALUE_STATUS_NAMES.isEmpty()) return
     val injectedFailures =
@@ -103,7 +139,17 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
           if (declaration is FirRegularClass) collect(declaration, overrides, classes)
         }
       }
-      ModuleRepair(output.session, output.scopeSession, record, dependents, injectedFailures)
+      val standInEvidence =
+          if (resolved) checkerAnnotationsByPackage(output.fir, standInPaths) else emptyMap()
+      ModuleRepair(
+          output.session,
+          output.scopeSession,
+          record,
+          dependents,
+          resolved,
+          standInEvidence,
+          injectedFailures,
+      )
           .run(overrides, classes)
     }
   }
@@ -115,13 +161,77 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
       val generated: Boolean,
   )
 
-  /** A status this stage wrote, over [computed], the status the compiler resolved. */
+  /**
+   * The direct [supertypes] of an override's class that it may inherit its status through, and the
+   * unreadable [classes] they are or reach.
+   */
+  private class Origins(val supertypes: List<ConeKotlinType?>, val classes: List<String>)
+
+  /**
+   * A status this stage wrote, over [computed], the status the compiler resolved, with the
+   * [evidence] of `unknownReturnValueStatus=resolved`.
+   */
   private class Change(
       val owner: FirRegularClass,
       val computed: String,
       val emitted: String,
       val unreadableClasses: List<String>,
+      val evidence: String?,
   )
+
+  /**
+   * For each package of the stand-in files of [files] ([standInPaths]), the first annotation of
+   * [CHECKER_ANNOTATIONS] they carry, as evidence that the module providing the package has the
+   * checker.
+   */
+  private fun checkerAnnotationsByPackage(
+      files: List<FirFile>,
+      standInPaths: Set<String>,
+  ): Map<FqName, String> {
+    val found = HashMap<FqName, String>()
+    for (file in files) {
+      val packageFqName = file.packageDirective.packageFqName
+      if (file.sourceFile?.path !in standInPaths || packageFqName in found) continue
+      val annotated =
+          checkerAnnotation(file)?.let { "file `${file.name}`" to it }
+              ?: annotatedIn(file.declarations)
+              ?: continue
+      found[packageFqName] =
+          "the stand-in source `${file.name}` annotates ${annotated.first} with " +
+              "`@${annotated.second.shortClassName}`, which only a module with the return-value " +
+              "checker accepts"
+    }
+    return found
+  }
+
+  private fun annotatedIn(
+      declarations: List<FirDeclaration>,
+      owner: String? = null,
+  ): Pair<String, ClassId>? {
+    for (declaration in declarations) {
+      val name =
+          when (declaration) {
+            is FirRegularClass -> declaration.symbol.classId.asString()
+            is FirCallableDeclaration ->
+                listOfNotNull(owner, declaration.symbol.name.asString()).joinToString(".")
+            else -> continue
+          }
+      checkerAnnotation(declaration)?.let {
+        return "`$name`" to it
+      }
+      if (declaration is FirRegularClass) {
+        annotatedIn(declaration.declarations, name)?.let {
+          return it
+        }
+      }
+    }
+    return null
+  }
+
+  private fun checkerAnnotation(declaration: FirDeclaration): ClassId? =
+      declaration.annotations.firstNotNullOfOrNull { annotation ->
+        annotation.annotationTypeRef.coneTypeOrNull?.classId?.takeIf { it in CHECKER_ANNOTATIONS }
+      }
 
   private fun collect(
       owner: FirRegularClass,
@@ -150,6 +260,8 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
       val scopeSession: ScopeSession,
       val record: Boolean,
       val dependents: Boolean,
+      val resolved: Boolean,
+      val standInEvidence: Map<FqName, String>,
       val injectedFailures: Set<String>,
   ) {
     /** Members whose status this stage changed, in the order it changed them. */
@@ -160,10 +272,13 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
 
     /** The members this stage reports and gives their delegated copies' status. */
     private val tracked
-      get() = if (dependents) dependent else changed
+      get() = if (dependents || resolved) dependent else changed
 
     /** The first unreadable class a class is or reaches, or `null` if it reaches none. */
     private val unreadableClass = HashMap<ClassId, String?>()
+
+    /** [checkerEvidenceIn] for each class it was asked about. */
+    private val checkerEvidence = HashMap<ClassId, String?>()
 
     fun run(overrides: List<Override>, classes: List<FirRegularClass>) {
       for (override in overrides) {
@@ -175,12 +290,27 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
               unreadableOrigins(override, overridden)
             }
         // Without a decision the override may inherit from anything: `MustUse` is never laxer.
-        val origins = if (decision.isFailure) emptyList() else (decision.getOrNull() ?: continue)
-        if (attempt(owner, member, "repair") { repair(member, owner, origins) }.isFailure) {
+        val decided = if (decision.isFailure) null else (decision.getOrNull() ?: continue)
+        val origins = decided?.classes.orEmpty()
+        // `resolved` keeps the compiler's status unless this compile sees the checker behind it,
+        // and fails closed when it cannot look.
+        val evidence =
+            when {
+              !resolved -> null
+              decided == null -> UNKNOWN_CHECKER_EVIDENCE
+              else -> {
+                val found =
+                    attempt(owner, member, "evidence") { checkerEvidence(decided.supertypes) }
+                if (found.isFailure) UNKNOWN_CHECKER_EVIDENCE else found.getOrNull() ?: continue
+              }
+            }
+        if (
+            attempt(owner, member, "repair") { repair(member, owner, origins, evidence) }.isFailure
+        ) {
           attempt(owner, member, "force") {
             // An own ignorable-like annotation decides the status in both compiles.
             if (!isIgnorableByOwnAnnotationCompat(session, member)) {
-              write(member, owner, MUST_USE_RETURN_VALUE_STATUS, origins)
+              write(member, owner, MUST_USE_RETURN_VALUE_STATUS, origins, evidence)
             }
           }
         }
@@ -196,6 +326,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
                   computed = change.computed,
                   emitted = change.emitted,
                   unreadableClasses = change.unreadableClasses,
+                  evidence = change.evidence,
               ),
           )
         }
@@ -214,22 +345,83 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
     private fun unreadableOrigins(
         override: Override,
         overridden: List<FirCallableDeclaration>,
-    ): List<String>? {
+    ): Origins? {
       val supertypes = override.owner.superTypeRefs.map { (it as? FirResolvedTypeRef)?.coneType }
-      if (overridden.isEmpty() && !override.generated) {
-        return supertypes.mapNotNull { unreadableIn(it, HashSet()) }.distinct()
-      }
+      if (overridden.isEmpty() && !override.generated) return origins(supertypes)
       val barriers =
           overridden.mapNotNullTo(HashSet()) { member ->
             val declaration = member.unwrapFakeOverrides()
             val classId = declaration.symbol.containingClassLookupTag()?.classId
             classId?.takeUnless { declaration.status.isOverride || isJavaClass(it) }
           }
-      return supertypes
-          .filter { (it as? ConeClassLikeType)?.lookupTag?.classId !in barriers }
-          .mapNotNull { unreadableIn(it, HashSet()) }
-          .distinct()
-          .ifEmpty { null }
+      return origins(
+          supertypes.filter { (it as? ConeClassLikeType)?.lookupTag?.classId !in barriers },
+      )
+          .takeUnless { it.classes.isEmpty() }
+    }
+
+    private fun origins(supertypes: List<ConeKotlinType?>): Origins {
+      val reaching = supertypes.filter { unreadableIn(it, HashSet()) != null }
+      return Origins(reaching, reaching.mapNotNull { unreadableIn(it, HashSet()) }.distinct())
+    }
+
+    /**
+     * What shows that a module on the way from [supertypes] to an unreadable class has the
+     * return-value checker, or `null` when nothing does.
+     */
+    private fun checkerEvidence(supertypes: List<ConeKotlinType?>): String? =
+        supertypes.firstNotNullOfOrNull {
+          checkerEvidenceIn(it, HashSet())
+        }
+
+    /**
+     * The evidence of [checkerEvidence] in [type]'s class or a supertype on its way to an
+     * unreadable class: an annotated stand-in source of the class's package, or, for a readable
+     * dependency class, a member of its own whose status in its metadata is not the default.
+     */
+    @OptIn(SymbolInternals::class)
+    private fun checkerEvidenceIn(type: ConeKotlinType?, visiting: MutableSet<ClassId>): String? {
+      val classId = (type as? ConeClassLikeType)?.lookupTag?.classId ?: return null
+      if (checkerEvidence.containsKey(classId)) return checkerEvidence[classId]
+      if (!visiting.add(classId)) return null
+      val found =
+          when (val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId)) {
+            null -> standInEvidence[classId.packageFqName]
+            is FirTypeAliasSymbol ->
+                checkerEvidenceIn(symbol.resolvedExpandedTypeRef.coneType, visiting)
+            is FirClassSymbol<*> ->
+                when {
+                  symbol.isFabricatedStub() -> standInEvidence[classId.packageFqName]
+                  unreadableIn(type, HashSet()) == null -> null
+                  else ->
+                      standInEvidence[classId.packageFqName]
+                          ?: metadataEvidence(symbol)
+                          ?: symbol.resolvedSuperTypes.firstNotNullOfOrNull {
+                            checkerEvidenceIn(it, visiting)
+                          }
+                }
+            else -> null
+          }
+      checkerEvidence[classId] = found
+      return found
+    }
+
+    /**
+     * A member of [symbol]'s own, not an override, whose status in its metadata is not the default,
+     * which only a module with the checker writes.
+     */
+    @OptIn(SymbolInternals::class)
+    private fun metadataEvidence(symbol: FirClassSymbol<*>): String? {
+      if (symbol.origin != FirDeclarationOrigin.Library) return null
+      for (declaration in symbol.fir.declarations) {
+        val member = declaration as? FirCallableDeclaration ?: continue
+        if (member.status.isOverride) continue
+        val status = returnValueStatusCompat(member) ?: continue
+        if (status == UNSPECIFIED_RETURN_VALUE_STATUS) continue
+        return "`${symbol.classId.asString()}.${member.symbol.name.asString()}` is `$status` in " +
+            "its metadata, which only a module with the return-value checker writes"
+      }
+      return null
     }
 
     private fun isJavaClass(classId: ClassId): Boolean {
@@ -270,12 +462,13 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
         member: FirCallableDeclaration,
         owner: FirRegularClass,
         origins: List<String>,
+        evidence: String?,
     ) {
       val possible = RETURN_VALUE_STATUS_NAMES.associateWith { overriddenStatus ->
         returnValueStatusOverridingCompat(session, member, owner, overriddenStatus)
       }
       if (possible.values.toSet().size == 1) return
-      write(member, owner, possible.getValue(MUST_USE_RETURN_VALUE_STATUS), origins)
+      write(member, owner, possible.getValue(MUST_USE_RETURN_VALUE_STATUS), origins, evidence)
     }
 
     private fun write(
@@ -283,10 +476,11 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
         owner: FirRegularClass,
         status: String,
         origins: List<String>,
+        evidence: String? = null,
     ) {
       val current = returnValueStatusCompat(member) ?: return
       if (current == status) {
-        dependent[member] = Change(owner, current, status, origins)
+        dependent[member] = Change(owner, current, status, origins, evidence)
         return
       }
       val key = key(owner, member)
@@ -297,11 +491,11 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
         )
         // The member keeps `current`: record what the ABI emits, so reports and delegated copies
         // match it, and `unknownReturnValueStatus=fail` still fails it.
-        dependent[member] = Change(owner, current, current, origins)
+        dependent[member] = Change(owner, current, current, origins, evidence)
         return
       }
-      dependent[member] = Change(owner, current, status, origins)
-      changed[member] = Change(owner, current, status, origins)
+      dependent[member] = Change(owner, current, status, origins, evidence)
+      changed[member] = Change(owner, current, status, origins, evidence)
     }
 
     /**
@@ -323,7 +517,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
         if (delegated.isSuccess) {
           for ((copy, wrapped) in delegated.getOrThrow()) {
             val change = wrapped.firstNotNullOfOrNull { tracked[it] } ?: continue
-            write(copy, klass, change.emitted, change.unreadableClasses)
+            write(copy, klass, change.emitted, change.unreadableClasses, change.evidence)
           }
           continue
         }

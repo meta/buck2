@@ -166,6 +166,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   private fun unknownReturnValueStatusFails(configuration: CompilerConfiguration): Boolean =
       configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == "fail"
 
+  /**
+   * Whether such an override keeps the status this compile resolved
+   * (`unknownReturnValueStatus=resolved`) unless the compile sees that the hidden member's module
+   * has the checker.
+   */
+  private fun unknownReturnValueStatusResolved(configuration: CompilerConfiguration): Boolean =
+      configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == "resolved"
+
   override fun doKosabiAnalysis(project: Project?, configuration: CompilerConfiguration): Boolean {
     val standInPaths =
         configuration
@@ -260,14 +268,18 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
       // Reads the supertypes as resolution saw them, so it runs before missing ones are stripped.
       val unknownReturnValueStatusFails = unknownReturnValueStatusFails(configuration)
+      val unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration)
       pipeline.returnValueStatus.repair(
           analysisResults,
           record =
               unknownReturnValueStatusFails ||
+                  unknownReturnValueStatusResolved ||
                   AbiRepairPolicy.parse(
                       configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
                   ) != AbiRepairPolicy.OFF,
           dependents = unknownReturnValueStatusFails,
+          resolved = unknownReturnValueStatusResolved,
+          standInPaths = standIns.paths,
       )
 
       // Decide before any FIR cleanup below rewrites declarations.
@@ -912,6 +924,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
         draft = configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
         unknownReturnValueStatusFails = unknownReturnValueStatusFails(configuration),
+        unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration),
     )
     if (
         configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false) &&

@@ -74,11 +74,13 @@ where
         claim_manager: Box<dyn ClaimManager>,
         events: EventDispatcher,
         liveliness_observer: Arc<dyn LivelinessObserver>,
+        command_liveliness_observer: Arc<dyn LivelinessObserver>,
         cancellations: &CancellationContext,
         waiting_data: WaitingData,
     ) -> CommandExecutionResult {
         let local_manager =
-            CommandExecutionManager::new(claim_manager, events, liveliness_observer, waiting_data);
+            CommandExecutionManager::new(claim_manager, events, liveliness_observer, waiting_data)
+                .with_command_liveliness_observer(command_liveliness_observer);
         self.local
             .exec_cmd(command, local_manager, cancellations)
             .await
@@ -174,6 +176,9 @@ where
                     .dupe()
                     .and(local_execution_liveliness_observer.dupe()),
             ),
+            // The claim guard above is restored when RE fails after claiming, so the local leg
+            // must not treat it as the command ending: only the command's own liveliness does.
+            manager.inner.command_liveliness_observer.dupe(),
             cancellations,
             manager.inner.waiting_data.clone(),
         );

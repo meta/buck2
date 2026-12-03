@@ -66,6 +66,7 @@ use buck2_execute::execute::request::CommandExecutionOutputRef;
 use buck2_execute::execute::request::CommandExecutionRequest;
 use buck2_execute::execute::request::ExecutorPreference;
 use buck2_execute::execute::request::NetworkAccess;
+use buck2_execute::execute::result::CommandCancellationReason;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::result::ContentBasedOutputsAt;
@@ -588,6 +589,24 @@ impl LocalExecutor {
         let args = &request.all_args_vec();
         if args.is_empty() {
             return manager.error("no_args", LocalExecutionError::NoArgs);
+        }
+
+        // Cancel-before-materialization: a supersede that landed while this action was queued
+        // must not pay for input fetch. Skip materialization entirely when the command's own
+        // liveliness has already ended (see `superseded_before_materialization`); the timing
+        // below carries zero materialization cost.
+        if superseded_before_materialization(&manager.inner.command_liveliness_observer).await {
+            return manager.cancel(
+                CommandExecutionKind::Local {
+                    digest: action_digest.dupe(),
+                    command: args.to_vec(),
+                    env: request.env().clone(),
+                    working_directory: request.working_directory().to_owned(),
+                    environment_rule: request.local_environment_rule(),
+                },
+                CommandCancellationReason::NotSpecified,
+                CommandExecutionMetadata::empty(TimeSpan::start_now().end_now()),
+            );
         }
 
         manager.start_waiting_category(WaitingCategory::MaterializingInputs);
@@ -1373,6 +1392,17 @@ impl LocalExecutor {
     }
 }
 
+/// Whether a queued action was superseded before it fetched its inputs: its command's own
+/// liveliness ended (a superseded test session, or one past `--overall-timeout`; test executions
+/// run under a never-cancelled context, so liveliness is how a supersede reaches them). A hybrid
+/// local leg's claim guard is deliberately not part of this: the remote leg restores it when it
+/// fails after claiming, and the local leg then has to run as the fallback.
+async fn superseded_before_materialization(
+    command_liveliness: &Arc<dyn LivelinessObserver>,
+) -> bool {
+    !command_liveliness.is_alive().await
+}
+
 /// Fills every output at once, as input materialization fetches its roots, and answers with
 /// the first error once every fill has ended. None is abandoned over another's failure: a fill
 /// dropped part-way may go on writing under the lease.
@@ -1971,6 +2001,7 @@ mod tests {
     use std::cell::Cell;
     use std::str;
 
+    use buck2_common::liveliness_observer::LivelinessGuard;
     use buck2_common::liveliness_observer::NoopLivelinessObserver;
     use buck2_core::cells::CellResolver;
     use buck2_core::cells::cell_root_path::CellRootPathBuf;
@@ -2186,5 +2217,47 @@ mod tests {
 
         gate.let_through(2);
         assert!(fills.await.is_err());
+    }
+
+    /// A hybrid local leg's manager liveliness is the command's own ANDed with the remote leg's
+    /// claim guard (hybrid.rs `local_exec_cmd`). RE cancels that guard when it claims and restores
+    /// it when it fails after claiming, so the leg must not be read as superseded while RE holds
+    /// its claim: only the command's own liveliness counts.
+    #[tokio::test]
+    async fn test_hybrid_claim_guard_is_not_a_supersede() {
+        let (command, _command_guard) = LivelinessGuard::create();
+        let (claim, claim_guard) = LivelinessGuard::create();
+        let leg: Arc<dyn LivelinessObserver> = Arc::new(command.dupe().and(claim));
+
+        let claimed = claim_guard.cancel();
+        assert!(
+            !leg.is_alive().await,
+            "the leg's liveliness reads ended while RE holds its claim"
+        );
+        assert!(
+            !superseded_before_materialization(&command).await,
+            "RE's claim alone must not cancel the local leg before materialization"
+        );
+
+        let _released = claimed.restore().expect("RE released its claim");
+        assert!(
+            leg.is_alive().await,
+            "the leg's liveliness is back once RE fails after claiming"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_superseded_when_command_liveliness_ends() {
+        let (command, command_guard) = LivelinessGuard::create();
+        assert!(
+            !superseded_before_materialization(&command).await,
+            "a live command is not superseded"
+        );
+
+        drop(command_guard);
+        assert!(
+            superseded_before_materialization(&command).await,
+            "a command whose own liveliness ended (a superseded test session) is superseded"
+        );
     }
 }

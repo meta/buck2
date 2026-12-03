@@ -106,6 +106,13 @@ thread_local! {
         const { RefCell::new([const { None }; RECENT_CHUNKS]) };
 }
 
+/// Puts `T` on its own 128-byte block, so that a write to it does not invalidate the cache
+/// line that holds a neighboring field. 128 bytes covers a 64-byte line and the line that
+/// is prefetched with it.
+#[derive(Allocative)]
+#[repr(align(128))]
+struct IsolatedCacheLine<T>(T);
+
 /// The next [`StarlarkSerState::id`].
 static NEXT_STATE_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -130,7 +137,7 @@ pub(crate) struct StarlarkSerState {
     /// Unlike that of any other state the process has had.
     id: u64,
     /// Per-chunk index keyed by chunk base address.
-    chunks: RwLock<BTreeMap<usize, Arc<ChunkEntry>>>,
+    chunks: IsolatedCacheLine<RwLock<BTreeMap<usize, Arc<ChunkEntry>>>>,
     /// Exact heap registrations used when resolving pointers for serialization.
     registered_heaps: DashMap<FrozenHeapPtr, ResidentHeapEntry>,
 }
@@ -151,7 +158,7 @@ impl StarlarkSerState {
     pub(crate) fn new() -> Self {
         Self {
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
-            chunks: RwLock::new(BTreeMap::new()),
+            chunks: IsolatedCacheLine(RwLock::new(BTreeMap::new())),
             registered_heaps: DashMap::new(),
         }
     }
@@ -182,7 +189,7 @@ impl StarlarkSerState {
             .collect();
 
         {
-            let mut chunks = self.chunks.write().expect("chunks lock poisoned");
+            let mut chunks = self.chunks.0.write().expect("chunks lock poisoned");
             for (base, entry) in &chunks_by_value_index {
                 if let Some(replaced) = chunks.insert(base.addr(), entry.dupe()) {
                     replaced.removed.store(true, Ordering::Release);
@@ -276,7 +283,7 @@ impl StarlarkSerState {
         // Let future registrations proceed before removing this still-live
         // arena's addresses, which cannot be reused until Drop completes.
         self.registered_heaps.remove(&heap_ptr);
-        let mut chunks = self.chunks.write().expect("chunks lock poisoned");
+        let mut chunks = self.chunks.0.write().expect("chunks lock poisoned");
         for base in chunk_bases {
             if chunks
                 .get(&base)
@@ -372,7 +379,7 @@ impl StarlarkSerState {
 
     /// The chunk that `raw_ptr` points into, from the index.
     fn find_chunk(&self, raw_ptr: usize) -> Option<RecentChunk> {
-        let chunks = self.chunks.read().expect("chunks lock poisoned");
+        let chunks = self.chunks.0.read().expect("chunks lock poisoned");
         let (&base, entry) = chunks.range(..=raw_ptr).next_back()?;
         let end = base + entry.size as usize;
         if raw_ptr >= end {
@@ -425,7 +432,7 @@ impl StarlarkSerState {
 
     #[cfg(all(test, feature = "pagable"))]
     pub(crate) fn chunk_entry_identity_for_ptr(&self, raw_ptr: usize) -> Option<usize> {
-        let chunks = self.chunks.read().expect("chunks lock poisoned");
+        let chunks = self.chunks.0.read().expect("chunks lock poisoned");
         let (&base, entry) = chunks.range(..=raw_ptr).next_back()?;
         (raw_ptr < base + entry.size as usize).then_some(Arc::as_ptr(entry) as usize)
     }
@@ -435,7 +442,7 @@ impl StarlarkSerState {
 impl StarlarkSerState {
     #[cold]
     pub(crate) fn lookup_ptr_diagnostic(&self, raw_ptr: usize) -> String {
-        let chunks = self.chunks.read().expect("chunks lock poisoned");
+        let chunks = self.chunks.0.read().expect("chunks lock poisoned");
         let registered_heap_count = self.registered_heaps.len();
         let registered_chunk_count = chunks.len();
         let previous = chunks.range(..=raw_ptr).next_back().map(|(&base, entry)| {

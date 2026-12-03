@@ -82,6 +82,10 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
 
     val compilerArgs: ListProperty<String>
 
+    val jdkHome: Property<String>
+
+    val jdkVersion: Property<String>
+
     val mode: Property<String>
 
     val completeClasspath: Property<Boolean>
@@ -709,6 +713,11 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     args.add("-no-reflect")
     args.add("-Xsuppress-version-warnings")
     args.addAll(p.compilerArgs.get())
+    val jdkHome = p.jdkHome.getOrElse("")
+    if (!jdkHome.isEmpty()) {
+      args.add("-jdk-home")
+      args.add(jdkHome)
+    }
     if (!classpath.isEmpty()) {
       args.add("-cp")
       args.add(classpath)

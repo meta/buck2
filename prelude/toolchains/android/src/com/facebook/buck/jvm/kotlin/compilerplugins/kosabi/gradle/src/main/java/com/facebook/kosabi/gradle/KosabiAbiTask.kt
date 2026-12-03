@@ -82,6 +82,15 @@ abstract class KosabiAbiTask : DefaultTask() {
 
   @get:Input abstract val compilerArgs: ListProperty<String>
 
+  /**
+   * The compile task's `-jdk-home` ("" for none). The path is machine-specific; [jdkVersion] is the
+   * input, as in KGP's own compile task.
+   */
+  @get:Internal abstract val jdkHome: Property<String>
+
+  /** The Java version of the compile task's Kotlin toolchain. */
+  @get:Input abstract val jdkVersion: Property<String>
+
   @get:Input abstract val mode: Property<String>
 
   /** Every sibling the module compiles against is on [classpath] as its ABI. */
@@ -251,6 +260,8 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.stubsgenPlugin.set(stubsgenPlugin)
       p.abiGenPlugin.set(abiGenPlugin)
       p.compilerArgs.set(compilerArgs)
+      p.jdkHome.set(jdkHome)
+      p.jdkVersion.set(jdkVersion)
       p.mode.set(mode)
       p.completeClasspath.set(completeClasspath)
       p.compilerClasspath.from(compilerClasspath)

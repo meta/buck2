@@ -55,6 +55,8 @@ internal object ReuseKey {
     add(md, "lazyStandIns=" + p.lazyStandIns.getOrElse(""))
     add(md, "unknownReturnValueStatus=" + p.unknownReturnValueStatus.getOrElse(""))
     add(md, "args=" + p.compilerArgs.get().joinToString("\u0000"))
+    add(md, "jdkHome=" + p.jdkHome.getOrElse(""))
+    add(md, "jdkVersion=" + p.jdkVersion.getOrElse(""))
     add(md, "javac=" + p.javacArgs.get().joinToString("\u0000"))
     tool(md, pluginJar(plugin))
     tool(md, p.stubsgenPlugin.get().asFile)

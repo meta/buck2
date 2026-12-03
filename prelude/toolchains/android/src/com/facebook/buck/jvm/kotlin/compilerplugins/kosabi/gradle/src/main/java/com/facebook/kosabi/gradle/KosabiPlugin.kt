@@ -199,8 +199,45 @@ abstract class KosabiPlugin : Plugin<Project> {
       if (o.javaParameters.getOrElse(false)) {
         args.add("-java-parameters")
       }
+      if (o.noJdk.getOrElse(false)) {
+        args.add("-no-jdk")
+      }
       args.addAll(o.freeCompilerArgs.get())
       return args
+    }
+
+    /**
+     * The JDK that [compile]'s kotlinc resolves against, as a `-jdk-home` value: its Kotlin
+     * toolchain's JDK, or "" when the task sets `-no-jdk` or its own `-jdk-home` (KGP passes the
+     * toolchain's too, but kotlinc takes the last value, the task's own). Without it, Kosabi's
+     * in-process kotlinc runs resolve against the JDK that runs them, and a call such as
+     * `list.removeLast()` binds to a different declaration in a kept inline body than in the real
+     * one.
+     */
+    internal fun jdkHome(compile: KotlinJvmCompile): String {
+      val o = compile.compilerOptions
+      if (o.noJdk.getOrElse(false)) return ""
+      if (o.freeCompilerArgs.get().any { a -> a == "-jdk-home" || a.startsWith("-jdk-home=") }) {
+        return ""
+      }
+      // KGP passes `buildJvm`'s home (KotlinCompile.callCompilerAsync); it is internal to KGP.
+      val toolchain: Any = compile.kotlinJavaToolchainProvider.get()
+      val cannot = "kosabi: cannot read the JDK of ${compile.path} from ${toolchain.javaClass.name}"
+      val getter =
+          generateSequence<Class<*>>(toolchain.javaClass) { c -> c.superclass }
+              .flatMap { c -> c.declaredMethods.asSequence() }
+              .firstOrNull { m ->
+                m.parameterCount == 0 &&
+                    (m.name == "getBuildJvm" || m.name.startsWith("getBuildJvm$"))
+              } ?: throw GradleException("$cannot: this Kotlin Gradle plugin has no buildJvm")
+      try {
+        val jvm = (getter.invoke(toolchain) as Provider<*>).get()
+        return (jvm.javaClass.getMethod("getJavaHome").invoke(jvm) as File).absolutePath
+      } catch (e: ReflectiveOperationException) {
+        throw GradleException(cannot, e)
+      } catch (e: ClassCastException) {
+        throw GradleException(cannot, e)
+      }
     }
 
     /**
@@ -801,6 +838,12 @@ abstract class KosabiPlugin : Plugin<Project> {
           // project.provider, not compileKotlin.map: a value mapped from the task would
           // make kosabiAbi depend on compileKotlin and serialize the graph again.
           t.compilerArgs.set(project.provider { compilerArgs(compileKotlin.get().compilerOptions) })
+          t.jdkHome.set(project.provider { jdkHome(compileKotlin.get()) })
+          t.jdkVersion.set(
+              project.provider {
+                compileKotlin.get().kotlinJavaToolchain.javaVersion.get().majorVersion
+              },
+          )
           // `-D` flags, read here: a forked worker does not inherit the daemon's system
           // properties, and as task inputs, flipping one re-runs the ABI instead of leaving
           // an up-to-date one the flag never saw.

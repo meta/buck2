@@ -15,6 +15,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicReference
 import org.gradle.api.GradleException
+import org.gradle.api.JavaVersion
 import org.gradle.api.Project
 import org.gradle.api.attributes.LibraryElements
 import org.gradle.testfixtures.ProjectBuilder
@@ -378,6 +379,51 @@ class KosabiPluginTest {
     assertEquals("2.1", args[args.indexOf("-api-version") + 1], "$args")
     assertTrue(args.contains("-Xsam-conversions=class"), "$args")
     assertTrue(args.contains("-Xexplicit-api=strict"), "$args")
+  }
+
+  /** A stand-in JDK home directory: KGP's `jdk.use` reads only the path and the given version. */
+  private fun fakeJdk(name: String): java.io.File {
+    val home = tmpDir.resolve(name)
+    Files.createDirectories(home.resolve("bin"))
+    Files.writeString(home.resolve("bin/java"), "")
+    return home.toFile()
+  }
+
+  @Test
+  fun abiCompilesGetTheCompileTasksToolchainJdk() {
+    val p = compilerVersionProject(null, emptyList())
+    val compile = p.tasks.getByName("compileKotlin") as KotlinJvmCompile
+    val jdk = fakeJdk("jdk11")
+    compile.kotlinJavaToolchain.jdk.use(jdk, JavaVersion.VERSION_11)
+    assertEquals(jdk.absolutePath, KosabiPlugin.jdkHome(compile))
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertEquals(jdk.absolutePath, abi.jdkHome.get())
+    assertEquals("11", abi.jdkVersion.get())
+    assertFalse(abi.compilerArgs.get().contains("-no-jdk"), "${abi.compilerArgs.get()}")
+  }
+
+  @Test
+  fun abiCompilesGetNoJdkHomeUnderNoJdk() {
+    val p = compilerVersionProject(null, emptyList())
+    val compile = p.tasks.getByName("compileKotlin") as KotlinJvmCompile
+    compile.kotlinJavaToolchain.jdk.use(fakeJdk("jdk11"), JavaVersion.VERSION_11)
+    compile.compilerOptions.noJdk.set(true)
+    assertEquals("", KosabiPlugin.jdkHome(compile))
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertEquals("", abi.jdkHome.get())
+    assertTrue(abi.compilerArgs.get().contains("-no-jdk"), "${abi.compilerArgs.get()}")
+  }
+
+  @Test
+  fun abiCompilesKeepTheTasksOwnJdkHome() {
+    val p = compilerVersionProject(null, emptyList())
+    val compile = p.tasks.getByName("compileKotlin") as KotlinJvmCompile
+    compile.kotlinJavaToolchain.jdk.use(fakeJdk("jdk11"), JavaVersion.VERSION_11)
+    val own = fakeJdk("own").absolutePath
+    compile.compilerOptions.freeCompilerArgs.addAll("-jdk-home", own)
+    assertEquals("", KosabiPlugin.jdkHome(compile))
+    val args = (p.tasks.getByName("kosabiAbi") as KosabiAbiTask).compilerArgs.get()
+    assertEquals(own, args[args.indexOf("-jdk-home") + 1], "$args")
   }
 
   @Test

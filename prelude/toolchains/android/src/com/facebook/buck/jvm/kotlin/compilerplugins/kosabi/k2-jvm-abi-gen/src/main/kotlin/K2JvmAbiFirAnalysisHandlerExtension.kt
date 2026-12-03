@@ -681,6 +681,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         add(pipeline.composeAbi.createCallSiteExtension())
       }
       if (!standIns.isEmpty()) add(standIns.createLazyFacadeExtension())
+      if (
+          !standIns.isEmpty() &&
+              configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT) == true &&
+              !configuration.languageVersionSettings.jvmDefaultMode.isEnabled
+      ) {
+        add(standIns.createJvmDefaultExtension())
+      }
     }
 
     // A mixed module's javac step reads the classes of the Kotlin stand-ins that its Java sources
@@ -1628,7 +1635,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       val firFiles = session.buildFirFromKtFiles(sources)
       standIns.recordJvmDefaultMode(
           firFiles,
-          configuration.languageVersionSettings.jvmDefaultMode.isEnabled,
+          configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT)
+              ?: configuration.languageVersionSettings.jvmDefaultMode.isEnabled,
       )
       // Compose ABI emulation reads composable bodies (the applier inference runs on them
       // below), so body skipping stays off while it is enabled.

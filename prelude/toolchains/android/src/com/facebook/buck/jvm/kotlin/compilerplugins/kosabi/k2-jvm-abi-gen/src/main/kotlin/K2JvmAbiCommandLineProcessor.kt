@@ -150,6 +150,15 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val STAND_IN_JVM_DEFAULT_OPTION: CliOption = CliOption(
+        "standInJvmDefault",
+        "enable|no-compatibility|disable",
+        "The `-jvm-default` mode that the stand-ins' own modules are compiled with. It decides " +
+            "whether the module's classes delegate inherited stand-in interface member bodies to " +
+            "`DefaultImpls`. Default: the module's own `-jvm-default` mode.",
+        false,
+    )
+
     val DRAFT_OPTION: CliOption = CliOption(
         "draft",
         "true|false",
@@ -182,6 +191,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         STAND_IN_SOURCES_OPTION,
         STAND_IN_CLASSES_DIR_OPTION,
         LAZY_STAND_INS_OPTION,
+        STAND_IN_JVM_DEFAULT_OPTION,
         DRAFT_OPTION,
     )
 
@@ -230,6 +240,19 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.LAZY_STAND_INS, value.toBoolean())
       STAND_IN_CLASSES_DIR_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR, value)
+      STAND_IN_JVM_DEFAULT_OPTION ->
+          configuration.put(
+              K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT,
+              when (value) {
+                "enable",
+                "no-compatibility" -> true
+                "disable" -> false
+                else ->
+                    throw CliOptionProcessingException(
+                        "Unknown standInJvmDefault: $value (expected enable|no-compatibility|disable)",
+                    )
+              },
+          )
       DRAFT_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.DRAFT, value == "true")
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }

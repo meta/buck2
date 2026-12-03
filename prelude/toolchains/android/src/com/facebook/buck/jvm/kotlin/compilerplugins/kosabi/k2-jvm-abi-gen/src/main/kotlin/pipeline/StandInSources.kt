@@ -15,10 +15,12 @@ package com.facebook
 import java.io.File
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
+import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
 import org.jetbrains.kotlin.backend.common.output.OutputFile
 import org.jetbrains.kotlin.backend.jvm.classNameOverride
 import org.jetbrains.kotlin.backend.jvm.createJvmFileFacadeClass
 import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.SourceElement
 import org.jetbrains.kotlin.fileClasses.JvmFileClassUtil
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
@@ -40,10 +42,16 @@ import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrExternalPackageFragment
 import org.jetbrains.kotlin.ir.declarations.IrMemberWithContainerSource
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
+import org.jetbrains.kotlin.ir.declarations.IrMutableAnnotationContainer
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
+import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.createThisReceiverParameter
+import org.jetbrains.kotlin.ir.util.isInterface
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
 import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtFile
@@ -199,12 +207,13 @@ internal class StandInSources(
 
   /**
    * Records on the interfaces of the stand-in files whether their non-abstract members are compiled
-   * to JVM default methods: [jvmDefaultEnabled], the module's own `-jvm-default` mode. The JVM
-   * backend reads this for a lazy IR interface (`IrLazyClassBase.isNewPlaceForBodyGeneration`) to
-   * decide whether a class that inherits a member body delegates to `DefaultImpls`. A dependency's
-   * class file carries it in its metadata; for a stand-in's source FIR it is unset, which the
-   * backend reads as "not JVM default", so every implementing class got delegations (and bridges)
-   * that the class compiled against the dependency's jar does not have.
+   * to JVM default methods: [jvmDefaultEnabled], the `-jvm-default` mode of the stand-ins' own
+   * modules (`standInJvmDefault`; by default the module's own mode). The JVM backend reads this for
+   * a lazy IR interface (`IrLazyClassBase.isNewPlaceForBodyGeneration`) to decide whether a class
+   * that inherits a member body delegates to `DefaultImpls`. A dependency's class file carries it
+   * in its metadata; for a stand-in's source FIR it is unset, which the backend reads as "not JVM
+   * default", so every implementing class got delegations (and bridges) that the class compiled
+   * against the dependency's jar does not have.
    */
   @OptIn(DirectDeclarationsAccess::class)
   fun recordJvmDefaultMode(firFiles: List<FirFile>, jvmDefaultEnabled: Boolean) {
@@ -217,6 +226,55 @@ internal class StandInSources(
       }
     }
   }
+
+  /**
+   * Marks the member bodies of the stand-in interfaces that fir2ir converts from source (the files
+   * that [forIr] keeps) as JVM default methods. For an interface compiled from source the JVM
+   * backend reads the module's own `-jvm-default` mode (`isCompiledToJvmDefault`), not
+   * [recordJvmDefaultMode]; the legacy `@kotlin.jvm.JvmDefault` it checks first marks one member.
+   * For stand-ins compiled with JVM default methods in a module compiled without them
+   * (`standInJvmDefault`).
+   */
+  fun createJvmDefaultExtension(): IrGenerationExtension =
+      object : IrGenerationExtension {
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          // Resolved at the first member to mark: without it the stand-ins' `DefaultImpls`
+          // forwarders come back, so it fails loud rather than marking nothing.
+          val constructor by lazy {
+            pluginContext.referenceClass(JVM_DEFAULT_CLASS_ID)?.constructors?.firstOrNull()
+                ?: error(
+                    "standInJvmDefault: `kotlin.jvm.JvmDefault` does not resolve on this " +
+                        "compilation's classpath, so the stand-in interfaces cannot be marked as " +
+                        "compiled to JVM default methods.",
+                )
+          }
+          fun visit(irClass: IrClass) {
+            irClass.declarations.filterIsInstance<IrClass>().forEach(::visit)
+            if (!irClass.isInterface) return
+            for (member in irClass.declarations) {
+              val hasBody =
+                  when (member) {
+                    is IrSimpleFunction ->
+                        !member.isFakeOverride && member.modality != Modality.ABSTRACT
+                    is IrProperty ->
+                        !member.isFakeOverride &&
+                            listOfNotNull(member.getter, member.setter).any {
+                              it.modality != Modality.ABSTRACT
+                            }
+                    else -> false
+                  }
+              if (!hasBody) continue
+              (member as IrMutableAnnotationContainer).annotations +=
+                  pluginContext.irBuiltIns.createIrBuilder(irClass.symbol).run {
+                    irAnnotationCompat(constructor, emptyList())
+                  }
+            }
+          }
+          moduleFragment.files
+              .filter { it.fileEntry.name in paths }
+              .forEach { file -> file.declarations.filterIsInstance<IrClass>().forEach(::visit) }
+        }
+      }
 
   @OptIn(DirectDeclarationsAccess::class)
   private fun forEachClass(declarations: List<FirDeclaration>, action: (FirRegularClass) -> Unit) {
@@ -322,6 +380,8 @@ internal class StandInSources(
   }
 
   companion object {
+    private val JVM_DEFAULT_CLASS_ID = ClassId(FqName("kotlin.jvm"), Name.identifier("JvmDefault"))
+
     /** Reads a `standInSources` list: one absolute path per line; blank lines are ignored. */
     fun readPaths(listFile: String): List<String> =
         File(listFile).readLines().map { it.trim() }.filter { it.isNotEmpty() }

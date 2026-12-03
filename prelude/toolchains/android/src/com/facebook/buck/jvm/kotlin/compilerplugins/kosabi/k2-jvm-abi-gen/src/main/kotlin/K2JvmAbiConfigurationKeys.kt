@@ -59,6 +59,9 @@ object K2JvmAbiConfigurationKeys {
   val LAZY_STAND_INS: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("resolve stand-in bodies only when the module reaches them")
 
+  val STAND_IN_JVM_DEFAULT: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create("stand-in interfaces compiled with JVM default methods")
+
   val DRAFT: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create(
           "write a draft ABI instead of failing on missing dependencies",

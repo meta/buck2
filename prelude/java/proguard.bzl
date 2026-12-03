@@ -6,6 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+# @oss-disable[end= ]: load("@prelude//android/meta_only:compose_proguard_compat.bzl", "compose_animation_legacy_proguard_configs")
 load(
     "@prelude//java:java_providers.bzl",
     "JavaPackagingDep",  # @unused Used as type
@@ -157,6 +158,8 @@ def get_proguard_output(
     skip_proguard: bool = False,
 ) -> ProguardOutput:
     proguard_configs = [packaging_dep.proguard_config for packaging_dep in java_packaging_deps if packaging_dep.proguard_config]
+    # @oss-disable[end= ]: if not skip_proguard:
+        # @oss-disable[end= ]: proguard_configs = compose_animation_legacy_proguard_configs(ctx, proguard_configs)
     if ctx.attrs.proguard_config:
         proguard_configs.append(ctx.attrs.proguard_config)
     proguard_configs.extend(additional_proguard_configs)

@@ -856,6 +856,17 @@ abstract class KosabiPlugin : Plugin<Project> {
           val defaultPathsFile =
               if (defaultPaths.isEmpty()) null else project.rootProject.file(defaultPaths)
           t.draftOption.set(project.providers.systemProperty("kosabi.draftOption").orElse("true"))
+          t.inProcessStubsgen.set(
+              project.providers
+                  .systemProperty("kosabi.inProcessStubsgen")
+                  .map { v ->
+                    if (v != "true" && v != "false") {
+                      throw GradleException("kosabi.inProcessStubsgen must be true or false: $v")
+                    }
+                    v
+                  }
+                  .orElse(""),
+          )
           t.standInJvmDefault.set(
               project.providers
                   .systemProperty("kosabi.standInJvmDefault")

@@ -149,6 +149,9 @@ abstract class KosabiAbiTask : DefaultTask() {
   /** `-Dkosabi.draftOption`: pass abi-gen `draft=true` for draft ABIs. */
   @get:Input abstract val draftOption: Property<String>
 
+  /** `-Dkosabi.inProcessStubsgen`: run stubgen inside the ABI compile (empty: the default). */
+  @get:Input abstract val inProcessStubsgen: Property<String>
+
   /** `-Dkosabi.standInJvmDefault` (Kosabi `standInJvmDefault`). */
   @get:Input abstract val standInJvmDefault: Property<String>
 
@@ -249,6 +252,7 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.draft.set(draft)
       p.headerModeType.set(headerModeType)
       p.draftOption.set(draftOption)
+      p.inProcessStubsgen.set(inProcessStubsgen)
       p.standInJvmDefault.set(standInJvmDefault)
       p.standInJvmDefaultPaths.set(standInJvmDefaultPaths)
       p.lazyStandIns.set(lazyStandIns)

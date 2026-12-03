@@ -16,8 +16,12 @@ import java.util.Collections
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
+import org.gradle.api.GradleException
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
+import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 
@@ -77,5 +81,73 @@ class KosabiWorkActionTest {
     val plugin = jar("plain.jar", mapOf("com/facebook/A.class" to "x"))
     val out = tmpDir.resolve("work/plain-services.jar")
     assertSame(plugin, KosabiWorkAction.servicesJar(plugin, out))
+  }
+
+  private val cli = "META-INF/services/org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor"
+
+  /** A class file whose constant pool holds [s] (ASCII, under 256 characters) as a whole entry. */
+  private fun utf8(s: String): String = "\u0001\u0000" + s.length.toChar() + s
+
+  @Test
+  fun aProcessorThatDeclaresTheOptionSupportsIt() {
+    val j = jar(
+        "new.jar",
+        mapOf(cli to "com.facebook.P\n", "com/facebook/P.class" to "x" + utf8("stubsgenDir") + "y"),
+    )
+    assertTrue(KosabiWorkAction.declaresOption(j.toFile(), "stubsgenDir"))
+  }
+
+  @Test
+  fun anOptionOfTheProcessorsCompanionCounts() {
+    val j = jar(
+        "companion.jar",
+        mapOf(cli to "com.facebook.P", "com/facebook/P\$Companion.class" to utf8("stubsgenDir")),
+    )
+    assertTrue(KosabiWorkAction.declaresOption(j.toFile(), "stubsgenDir"))
+  }
+
+  @Test
+  fun aNameInsideLongerTextOrInAnotherClassIsNoOption() {
+    val j = jar(
+        "old.jar",
+        mapOf(
+            cli to "com.facebook.P",
+            "com/facebook/P.class" to utf8("see `stubsgenDir`") + utf8("stubsgenDirX"),
+            "com/facebook/Other.class" to utf8("stubsgenDir"),
+        ),
+    )
+    assertFalse(KosabiWorkAction.declaresOption(j.toFile(), "stubsgenDir"))
+  }
+
+  @Test
+  fun aJarWithoutAProcessorOrNoJarSupportsNothing() {
+    val j = jar("plain.jar", mapOf("com/facebook/P.class" to utf8("stubsgenDir")))
+    assertFalse(KosabiWorkAction.declaresOption(j.toFile(), "stubsgenDir"))
+    assertFalse(KosabiWorkAction.declaresOption(tmpDir.resolve("missing.jar").toFile(), "x"))
+  }
+
+  @Test
+  fun inProcessStubsgenNeedsTheOptionAndWarnsOnlyWhenAskedFor() {
+    var probes = 0
+    var warnings = 0
+    fun run(value: String, supported: Boolean): Boolean =
+        KosabiWorkAction.inProcessStubsgen(
+            value,
+            {
+              probes++
+              supported
+            },
+        ) {
+          warnings++
+        }
+    assertTrue(run("true", true))
+    assertFalse(run("true", false))
+    assertEquals(1, warnings)
+    assertFalse(run("false", true))
+    assertEquals(2, probes) // false never reads the jar
+    assertEquals(KosabiWorkAction.IN_PROCESS_STUBSGEN_DEFAULT, run("", true))
+    assertFalse(run("", false))
+    assertEquals(1, warnings) // the default falls back silently
+    assertThrows(GradleException::class.java) { run("yes", true) }
   }
 }

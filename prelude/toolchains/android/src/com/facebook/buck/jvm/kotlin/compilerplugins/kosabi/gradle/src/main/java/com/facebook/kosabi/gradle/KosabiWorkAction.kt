@@ -22,6 +22,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Collections
 import java.util.Comparator
+import java.util.concurrent.ConcurrentHashMap
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import java.util.regex.Pattern
@@ -35,6 +36,7 @@ import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.logging.Logging
 import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.workers.WorkAction
@@ -61,6 +63,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val headerModeType: Property<String>
 
     val draftOption: Property<String>
+
+    /** `-Dkosabi.inProcessStubsgen`: `true`, `false`, or empty for the default. */
+    val inProcessStubsgen: Property<String>
 
     val standInJvmDefault: Property<String>
 
@@ -109,6 +114,88 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     private const val STUBSGEN = "plugin:com.facebook.kotlin.compilerplugins.kosabi.stubsgen_k2"
     private const val ABI_GEN = "plugin:com.facebook.k2.jvm.abi.gen"
     private const val FIXED_TIME = 315532800000L // 1980-01-01, reproducible jars
+
+    /** The abi-gen option that runs stubgen inside the ABI compile. */
+    internal const val STUBSGEN_DIR = "stubsgenDir"
+
+    /** Whether an unset `kosabi.inProcessStubsgen` runs stubgen inside the ABI compile. */
+    internal const val IN_PROCESS_STUBSGEN_DEFAULT = true
+
+    private const val CLI_SERVICE =
+        "META-INF/services/org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor"
+
+    private val DECLARED = ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * Whether stubgen runs inside the ABI compile, for the `kosabi.inProcessStubsgen` [value]. Only
+     * an abi-gen jar that [supports] the option can; an explicit `true` on one that does not
+     * [warn]s and keeps stubgen as its own compile.
+     */
+    internal fun inProcessStubsgen(
+        value: String,
+        supports: () -> Boolean,
+        warn: () -> Unit,
+    ): Boolean {
+      val on =
+          when (value) {
+            "" -> IN_PROCESS_STUBSGEN_DEFAULT
+            "true" -> true
+            "false" -> false
+            else -> throw GradleException("kosabi.inProcessStubsgen must be true or false: $value")
+          }
+      if (!on) return false
+      if (supports()) return true
+      if (value == "true") warn()
+      return false
+    }
+
+    /**
+     * Whether the `CommandLineProcessor` of compiler plugin [jar] declares the option [name], that
+     * is, whether one of its classes holds [name] as a whole string constant. Read from the jar
+     * without loading it, once per path, size and modification time.
+     */
+    internal fun declaresOption(jar: File, name: String): Boolean =
+        DECLARED.computeIfAbsent(
+            "${jar.absolutePath}:${jar.length()}:${jar.lastModified()}:$name",
+        ) {
+          readDeclaresOption(jar, name)
+        }
+
+    private fun readDeclaresOption(jar: File, name: String): Boolean {
+      val utf = name.toByteArray(StandardCharsets.UTF_8)
+      // A CONSTANT_Utf8 entry of the constant pool: tag 1, a two-byte length, the bytes.
+      val constant = byteArrayOf(1, (utf.size shr 8).toByte(), utf.size.toByte()) + utf
+      try {
+        ZipFile(jar).use { z ->
+          val service = z.getEntry(CLI_SERVICE) ?: return false
+          val classes =
+              z.getInputStream(service)
+                  .readBytes()
+                  .decodeToString()
+                  .lines()
+                  .map { l -> l.substringBefore('#').trim().replace('.', '/') }
+                  .filter { c -> !c.isEmpty() }
+          for (e in Collections.list(z.entries())) {
+            val n = e.name
+            val own = classes.any { c ->
+              n == "$c.class" || (n.startsWith("$c$") && n.endsWith(".class"))
+            }
+            if (own && indexOf(z.getInputStream(e).readBytes(), constant) >= 0) return true
+          }
+        }
+      } catch (e: IOException) {
+        return false
+      }
+      return false
+    }
+
+    private fun indexOf(bytes: ByteArray, part: ByteArray): Int {
+      outer@ for (i in 0..bytes.size - part.size) {
+        for (j in part.indices) if (bytes[i + j] != part[j]) continue@outer
+        return i
+      }
+      return -1
+    }
 
     /** Writes a reproducible jar: sorted entries, fixed timestamps, no manifest. */
     private fun isEmpty(dir: Path): Boolean {
@@ -450,18 +537,43 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     // Stubsgen sees the selected stand-ins as sources: it stubs only what neither declares.
     stubArgs.addAll(standInKotlin)
     stubArgs.addAll(standInJava)
-    if (runStubsgen) {
+    // In-process: the ABI compile runs stubgen itself, on the sources it parses anyway, and reads
+    // the stubs as the separate run's output would be read.
+    val abiGenJar = p.abiGenPlugin.get().asFile
+    val inProcess =
+        runStubsgen &&
+            inProcessStubsgen(
+                p.inProcessStubsgen.getOrElse(""),
+                { declaresOption(abiGenJar, STUBSGEN_DIR) },
+            ) {
+              // One warning per jar for every copy of these classes: once per build in the Gradle
+              // daemon, which replaces the system properties between builds, and once per worker
+              // process under process isolation.
+              val warned = "kosabi.warned.$STUBSGEN_DIR:" + abiGenJar.absolutePath
+              if (System.getProperties().putIfAbsent(warned, "true") == null) {
+                Logging.getLogger(KosabiWorkAction::class.java)
+                    .warn(
+                        "kosabi: {} has no {} option; stubgen runs as its own compile",
+                        abiGenJar,
+                        STUBSGEN_DIR,
+                    )
+              }
+            }
+    if (runStubsgen && !inProcess) {
       compile("stubsgen", stubArgs, "We're done with Stubgen", work)
     }
     lap("stubsgen")
-    jar(stubClasses, stubsJar)
-    lap("stubsjar")
+    if (!inProcess) {
+      jar(stubClasses, stubsJar)
+      lap("stubsjar")
+    }
 
-    val abiArgs = common(
-        p,
-        if (classpath.isEmpty()) stubsJar.toString() else classpath + File.pathSeparator + stubsJar,
-    )
-    abiArgs.add("-Xplugin=" + plugin(p, p.abiGenPlugin.get().asFile, work, "abigen"))
+    val abiCp =
+        if (inProcess) classpath
+        else if (classpath.isEmpty()) stubsJar.toString()
+        else classpath + File.pathSeparator + stubsJar
+    val abiArgs = common(p, abiCp)
+    abiArgs.add("-Xplugin=" + plugin(p, abiGenJar, work, "abigen"))
     abiArgs.add("-P")
     abiArgs.add("$ABI_GEN:outputDir=$abi")
     // An override whose overridden member is unreadable -- a Kosabi stub stands in for the
@@ -471,6 +583,13 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     if (!unknownStatus.isEmpty()) {
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:unknownReturnValueStatus=$unknownStatus")
+    }
+    if (inProcess) {
+      steps.append("stubsgen-in-abigen 1\n")
+      abiArgs.add("-P")
+      abiArgs.add("$ABI_GEN:$STUBSGEN_DIR=$stubs")
+      abiArgs.add("-P")
+      abiArgs.add("$ABI_GEN:stubsClassDir=$stubClasses")
     }
     val draft = p.draft.getOrElse(false)
     if (draft && p.draftOption.getOrElse("true").toBoolean()) {
@@ -507,20 +626,27 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     abiArgs.add(abi.toString())
     abiArgs.addAll(sources)
     abiArgs.addAll(javaSources)
-    try {
-      Files.walk(stubs).use { s ->
-        s.filter { f -> f.toString().endsWith(".kt") }
-            .sorted()
-            .forEach { f ->
-              abiArgs.add(f.toString())
-            }
+    if (!inProcess) {
+      try {
+        Files.walk(stubs).use { s ->
+          s.filter { f -> f.toString().endsWith(".kt") }
+              .sorted()
+              .forEach { f ->
+                abiArgs.add(f.toString())
+              }
+        }
+      } catch (e: IOException) {
+        throw UncheckedIOException(e)
       }
-    } catch (e: IOException) {
-      throw UncheckedIOException(e)
     }
     lap("abiargs")
     compile("abigen", abiArgs, "We're done with ABI", work)
     lap("abigen")
+    if (inProcess && !javaSources.isEmpty()) {
+      // javac of a mixed module reads the stubs as a jar, as after a separate stubgen run.
+      jar(stubClasses, stubsJar)
+      lap("stubsjar")
+    }
     if (!javaSources.isEmpty()) {
       var javaCp = classpath
       if (standIns && Files.isDirectory(standInClasses)) {
@@ -568,8 +694,15 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         abiArgs.removeAt(lazy - 1)
         deleteRecursively(abi)
         deleteRecursively(standInClasses)
+        if (inProcess) {
+          // The retry runs stubgen again, into empty directories; javac reads its stubs.
+          deleteRecursively(stubs)
+          deleteRecursively(stubClasses)
+          mkdirs(stubs, stubClasses)
+        }
         steps.append("javac-retry-eager 1\n")
         compile("abigen", abiArgs, "We're done with ABI", work)
+        if (inProcess) jar(stubClasses, stubsJar)
         javaCp = classpath
         if (Files.isDirectory(standInClasses)) {
           val j = work.resolve("stand-in-classes.jar")

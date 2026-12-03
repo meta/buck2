@@ -45,6 +45,7 @@ internal object ReuseKey {
     add(md, "complete=" + p.completeClasspath.get())
     add(md, "headerModeType=" + p.headerModeType.getOrElse(""))
     add(md, "draftOption=" + p.draftOption.getOrElse(""))
+    add(md, "inProcessStubsgen=" + p.inProcessStubsgen.getOrElse(""))
     add(md, "standInJvmDefault=" + p.standInJvmDefault.getOrElse(""))
     add(md, "standInJvmDefaultPaths=" + p.standInJvmDefaultPaths.getOrElse(""))
     if (p.standInJvmDefaultPathsFile.isPresent) {

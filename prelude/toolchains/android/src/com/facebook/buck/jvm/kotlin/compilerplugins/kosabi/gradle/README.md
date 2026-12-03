@@ -114,6 +114,7 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `-Dkosabi.standInJvmDefault` | `no-compatibility` | Kosabi `standInJvmDefault`: the `-jvm-default` mode of the stand-ins' modules |
 | `-Dkosabi.standInJvmDefaultPaths` | unset | `<mode> <path prefix>` lines file for stand-ins from modules in another mode; a relative path resolves against the root project dir |
 | `-Dkosabi.draftOption` | `true` | `false`: drafts do not pass abi-gen `draft=true` |
+| `-Dkosabi.inProcessStubsgen` | `true` when the abi-gen jar has `stubsgenDir` | in modules that run stubgen, the ABI compile runs it itself (abi-gen `stubsgenDir`) instead of a separate compile; `false`: the separate compile; an abi-gen jar without the option keeps the separate compile, and an explicit `true` then warns once per build (once per worker process under `kosabi.isolation=process`) |
 | `-Dkosabi.headerModeType` | `compilation` | kotlinc `-Xheader-mode-type` for `header` mode |
 | `-Dkosabi.unknownReturnValueStatus` | `resolved` (`mustUse` when a module passes `-Xreturn-value-checker`) | `fail`: stop the build when an override's inherited return-value status is unreadable (below); `mustUse`/`resolved` pin the value |
 | `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |

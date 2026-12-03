@@ -24,6 +24,7 @@ import java.nio.file.Files
 import kotlin.collections.forEach
 import org.jetbrains.kotlin.com.intellij.openapi.project.Project
 import org.jetbrains.kotlin.config.CompilerConfiguration
+import org.jetbrains.kotlin.config.JVMConfigurationKeys
 import org.jetbrains.kotlin.psi.KtFile
 
 open class StubsGenAPI(
@@ -85,6 +86,13 @@ open class StubsGenAPI(
         lightweight = false,
         javaSources,
     )
+    // The stubsgen classpath lacks the JDK, which kotlinc reads from its home, so an import of a
+    // JDK
+    // class outside `java.*` (`javax.script.ScriptEngine`) gets a stub, and the stub shadows the
+    // JDK
+    // class in the ABI compilation with a guessed shape (a class for an interface). Not with
+    // `-no-jdk`, where nothing else provides the class.
+    val hasJdk = !configuration.getBoolean(JVMConfigurationKeys.NO_JDK)
     val stubs = StubShadowGuard(
         context.kotlinClasspathDeclarations,
         (additionalSrcs + knownSources).map { file ->
@@ -92,6 +100,7 @@ open class StubsGenAPI(
         } + javaSources.map { it.packageSegments },
     )
         .filter(generateStubs(stubsGenerators + configureExtraGenerators(), context))
+        .filterNot { stub -> hasJdk && isJdkStub(stub) }
     val enableBytecodeStub = stubsClassOutputDir != null
     val renderedStubs: List<RenderedKStub> =
         stubs
@@ -158,5 +167,12 @@ open class StubsGenAPI(
       generator.generateStubs(context)
     }
     return context.stubsContainer.all()
+  }
+}
+
+private fun isJdkStub(stub: KStub): Boolean {
+  val pkg = stub.pkg?.split('.')?.filter { it.isNotEmpty() }.orEmpty()
+  return isJdkClass(pkg, stub.name).also { jdk ->
+    if (jdk) Logger.log("  [JDK stub dropped] ${(pkg + stub.name).joinToString(".")}")
   }
 }

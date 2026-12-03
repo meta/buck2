@@ -9,11 +9,7 @@
  */
 
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
-use std::time::Instant;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -30,12 +26,9 @@ use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use derive_more::Display;
-use dice::ActivationData;
-use dice::ActivationTracker;
 use dice::DetectCycles;
 use dice::Dice;
 use dice::DiceComputations;
-use dice::DynKey;
 use dice::EqualityBehavior;
 use dice::EvictionPolicy;
 use dice::EvictionStrategy;
@@ -53,51 +46,10 @@ use pagable::pagable_typetag;
 use pagable::storage::in_memory::InMemoryPagableStorage;
 use starlark::pagable::DeferredFieldReadsEnabled;
 
-#[derive(Default, Allocative)]
-struct Tracker {
-    values_computed: AtomicUsize,
-    observers_computed: AtomicUsize,
-    readers_computed: AtomicUsize,
-    #[allocative(skip)]
-    phases: Mutex<Vec<PageInPhase>>,
-}
-
-impl ActivationTracker for Tracker {
-    fn key_activated(
-        &self,
-        _key: &DynKey,
-        _deps: &mut dyn Iterator<Item = &DynKey>,
-        _data: ActivationData,
-    ) {
-    }
-
-    fn key_paged_in(&self, key: &DynKey, _start: Instant, _duration: Duration, phase: PageInPhase) {
-        if key.downcast_ref::<OutputKey>().is_some() {
-            self.phases.lock().unwrap().push(phase);
-        }
-    }
-}
-
-#[derive(Allocative, Clone, Debug, Display, PartialEq, Eq, Hash, Pagable)]
-#[pagable_typetag(dice::DiceKeyDyn)]
-struct Input;
-
-#[async_trait]
-impl Key for Input {
-    type Value = u64;
-
-    async fn compute(&self, _ctx: &mut DiceComputations, _cancel: &CancellationContext) -> u64 {
-        unreachable!("test input is injected")
-    }
-
-    fn equality_behavior() -> EqualityBehavior<u64> {
-        EqualityBehavior::Compare(|a, b| a == b)
-    }
-
-    fn value_serialize() -> impl ValueSerialize<Value = u64> {
-        NoValueSerialize::new()
-    }
-}
+use crate::paging::Input;
+use crate::paging::Tracker;
+use crate::paging::paging_dice;
+use crate::paging::user_data;
 
 #[derive(Allocative, Clone, Debug, Display, PartialEq, Eq, Hash, Pagable)]
 #[pagable_typetag(dice::DiceKeyDyn)]
@@ -322,26 +274,10 @@ async fn check_output_equality(
     drop_storage_before_demand: bool,
     count: usize,
 ) -> anyhow::Result<()> {
-    let backing = InMemoryPagableStorage::new();
-    let mut storage = dice::DiceStorage::new(backing.handle());
-    if defer_reads {
-        storage
-            .storage_context()
-            .get_or_init(|| DeferredFieldReadsEnabled);
-    }
-    storage.set_page_out_policy(PageOutPolicy::OncePerValue);
-    storage.set_eviction_policy(EvictionPolicy::OnIdle(EvictionStrategy::Default));
-    let mut builder = Dice::builder();
-    builder.set_pagable_storage(storage);
-    let dice = builder.build(DetectCycles::Disabled);
+    let (dice, backing) = paging_dice(defer_reads);
     let root = dice.new_root().await;
     let tracker = Arc::new(Tracker::default());
-    let data = || {
-        let mut data = UserComputationData::new();
-        data.data.set(tracker.dupe());
-        data.activation_tracker = Some(tracker.dupe());
-        data
-    };
+    let data = || user_data(&tracker);
     let mut updater = dice.updater_with_data(root, data());
     updater.changed_to([(Input, 1)])?;
     let tx = updater.commit().await;

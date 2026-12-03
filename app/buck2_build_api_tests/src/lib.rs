@@ -18,6 +18,7 @@ mod attrs;
 mod build;
 mod interpreter;
 mod nodes;
+mod paging;
 
 #[test]
 fn init_late_bindings_for_test() {

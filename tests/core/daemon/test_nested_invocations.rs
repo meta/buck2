@@ -117,6 +117,69 @@ async fn test_different_user_version_and_state(buck: &Buck, tmp_path: &Path) -> 
     Ok(())
 }
 
+/// A daemon-less invocation inside a build action of the same isolation dir would either wait
+/// forever on the daemon-less slot its own build holds, or kill the daemon running the action; the
+/// nested client refuses instead.
+async fn assert_no_buckd_in_action_fails_fast(
+    buck: &Buck,
+    tmp_path: &Path,
+    outer_args: &[&str],
+) -> anyhow::Result<()> {
+    let log = tmp_path.join("logfile.json-lines");
+    let log = log.to_str().unwrap();
+    let nested_buck2_path = nested_buck2_path(buck);
+    let mut args = vec![
+        "root//:nested_no_buckd",
+        "--event-log",
+        log,
+        "-c",
+        &nested_buck2_path,
+    ];
+    args.extend_from_slice(outer_args);
+    buck.build(&args)
+        .env("SANDCASTLE_ID", "")
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Failed to build 'root//:nested_no_buckd");
+    let res = buck
+        .log(&["what-ran", "--failed", "--show-std-err", log])
+        .await?;
+    assert!(res.stdout.contains("cannot be used inside a build action"));
+    Ok(())
+}
+
+#[buck_test(allow_soft_errors = true)]
+async fn test_no_buckd_in_action_fails_fast(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
+    assert_no_buckd_in_action_fails_fast(buck, tmp_path, &[]).await
+}
+
+#[buck_test(allow_soft_errors = true)]
+async fn test_no_buckd_in_no_buckd_action_fails_fast(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    assert_no_buckd_in_action_fails_fast(buck, tmp_path, &["--no-buckd"]).await
+}
+
+#[buck_test(allow_soft_errors = true)]
+async fn test_no_buckd_in_action_of_other_isolation_dir(buck: &Buck) -> anyhow::Result<()> {
+    // A daemon in the nested invocation's isolation dir, which is not the one running the action,
+    // so the nested invocation replaces it.
+    let mut other = buck.clone();
+    other.set_isolation_prefix("other");
+    other
+        .targets(&["root//:", "-c", &nested_buck2_path(buck)])
+        .await?;
+    buck.build(&[
+        "root//:nested_no_buckd_other_isolation",
+        "-c",
+        &nested_buck2_path(buck),
+    ])
+    .env("SANDCASTLE_ID", "")
+    .await?;
+    Ok(())
+}
+
 #[buck_test(allow_soft_errors = true)]
 async fn test_trace_io_mismatch(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
     let log = tmp_path.join("logfile.json-lines");

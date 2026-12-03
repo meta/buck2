@@ -9,6 +9,7 @@
  */
 
 use std::hash::Hash;
+use std::hash::Hasher;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -25,11 +26,15 @@ use buck2_execute::directory::INTERNER;
 use buck2_execute::directory::LazyActionDirectoryBuilder;
 use buck2_execute::directory::insert_artifact_lazy;
 use buck2_hash::BuckMutSet;
+use buck2_util::strong_hasher::Blake3StrongHasher;
+use buck2_util::strong_hasher::OnceStrongHash128;
+use buck2_util::strong_hasher::StrongHash128;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
 use pagable::Pagable;
 use smallvec::SmallVec;
 use smallvec::smallvec;
+use strong_hash::StrongHash;
 
 /// The [`ArtifactValue`]s for an [`crate::artifact_groups::ArtifactGroup`].
 #[derive(Clone, Dupe, Allocative, Pagable)]
@@ -83,6 +88,7 @@ impl ArtifactGroupValues {
             values,
             children: children.into(),
             directory: Some(directory),
+            fingerprint: OnceStrongHash128::new(),
         })))
     }
 
@@ -91,6 +97,7 @@ impl ArtifactGroupValues {
             values: smallvec![(artifact, value)],
             children: MiniBoxSlice::new(),
             directory: None,
+            fingerprint: OnceStrongHash128::new(),
         }))
     }
 
@@ -130,6 +137,14 @@ impl ArtifactGroupValues {
         TransitiveSetIterator::new_many(values)
     }
 
+    /// Equal for two sets exactly when they hold the same artifacts with the same values,
+    /// grouped into the same children in the same order.
+    ///
+    /// The first call computes it, and that of every set under this one that has none.
+    pub fn fingerprint(&self) -> StrongHash128 {
+        self.0.fingerprint()
+    }
+
     pub fn shallow_equals(&self, other: &Self) -> bool {
         let this = &self.0;
         let other = &other.0;
@@ -149,6 +164,64 @@ pub struct ArtifactGroupValuesData {
     /// If set, a precomputed directory represented the union of all values in this
     /// ArtifactGroupValuesData.
     pub(super) directory: Option<ActionSharedDirectory>,
+    /// See [`ArtifactGroupValues::fingerprint`]. Empty until something asks for it, so that
+    /// a build which never does is not made to compute it.
+    fingerprint: OnceStrongHash128,
+}
+
+// With the `Arc` header a set fills the 96 byte allocation size.
+buck2_util::size_assert::words_of_type!(ArtifactGroupValuesData, 10);
+
+impl ArtifactGroupValuesData {
+    fn fingerprint(&self) -> StrongHash128 {
+        // Sets nest as deep as the dependency graph, so the sets to visit are kept here and
+        // not on the call stack.
+        let mut pending = vec![self];
+        loop {
+            let set = *pending
+                .last()
+                .expect("holds `self` until its fingerprint is returned");
+            if let Some(fingerprint) = set.fingerprint.get() {
+                pending.pop();
+                if pending.is_empty() {
+                    return fingerprint;
+                }
+                continue;
+            }
+            let visited = pending.len();
+            pending.extend(
+                set.children
+                    .iter()
+                    .map(|child| &*child.0)
+                    .filter(|child| child.fingerprint.get().is_none()),
+            );
+            if pending.len() == visited {
+                set.fingerprint.set(set.hash_with_children());
+            }
+        }
+    }
+
+    /// A hash of the set's own artifacts and values, then of its children's fingerprints,
+    /// which they must have.
+    fn hash_with_children(&self) -> StrongHash128 {
+        let mut hasher = Blake3StrongHasher::new();
+        // The counts keep a set's own values from being read as a child's, and the reverse.
+        hasher.write_usize(self.values.len());
+        for (artifact, value) in self.values.iter() {
+            artifact.strong_hash(&mut hasher);
+            value.strong_hash(&mut hasher);
+        }
+        hasher.write_usize(self.children.len());
+        for child in self.children.iter() {
+            child
+                .0
+                .fingerprint
+                .get()
+                .expect("a set's children are fingerprinted before it")
+                .hash(&mut hasher);
+        }
+        hasher.finalize128()
+    }
 }
 
 /// An opaque identifier for the identity of a ArtifactGroupValue. There is no operation on this
@@ -284,10 +357,35 @@ impl ArtifactGroupValuesDyn for ArtifactGroupValues {
 #[cfg(test)]
 mod tests {
     use buck2_artifact::actions::key::ActionIndex;
+    use buck2_artifact::actions::key::ActionKey;
     use buck2_artifact::artifact::artifact_type::testing::BuildArtifactTestingExt;
     use buck2_artifact::artifact::build_artifact::BuildArtifact;
+    use buck2_artifact::artifact::output_type::OutputType;
+    use buck2_artifact::artifact::source_artifact::SourceArtifact;
+    use buck2_common::external_symlink::ExternalSymlink;
+    use buck2_common::file_ops::metadata::FileMetadata;
+    use buck2_common::file_ops::metadata::TrackedFileDigest;
+    use buck2_core::cells::CellResolver;
+    use buck2_core::cells::cell_root_path::CellRootPathBuf;
+    use buck2_core::cells::name::CellName;
     use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::content_hash::ContentBasedPathHash;
+    use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+    use buck2_core::deferred::key::DeferredHolderKey;
+    use buck2_core::fs::buck_out_path::BuckOutPathKind;
+    use buck2_core::fs::buck_out_path::BuckOutPathResolver;
+    use buck2_core::fs::buck_out_path::BuildArtifactPath;
+    use buck2_core::fs::project::ProjectRoot;
+    use buck2_core::fs::project_rel_path::ProjectRelativePath;
+    use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+    use buck2_core::package::source_path::SourcePath;
     use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
+    use buck2_execute::directory::ActionDirectoryBuilder;
+    use buck2_execute::directory::insert_artifact;
+    use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+    use buck2_util::arc_str::ThinArcS;
 
     use super::*;
 
@@ -325,7 +423,349 @@ mod tests {
             values: Default::default(),
             children: Default::default(),
             directory: None,
+            fingerprint: OnceStrongHash128::new(),
         }
+    }
+
+    fn other_action_artifact(name: &str) -> (Artifact, ArtifactValue) {
+        let target =
+            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
+        let artifact = BuildArtifact::testing_new(target, name, ActionIndex::new(1));
+        let value = ArtifactValue::file(DigestConfig::testing_default().empty_file());
+        (Artifact::from(artifact), value)
+    }
+
+    /// The values of a transitive set projection.
+    fn set(
+        values: &[(Artifact, ArtifactValue)],
+        children: &[&ArtifactGroupValues],
+    ) -> ArtifactGroupValues {
+        let fs = ArtifactFs::new(
+            CellResolver::testing_with_name_and_path(
+                CellName::testing_new("cell"),
+                CellRootPathBuf::new(ProjectRelativePathBuf::unchecked_new("cell_path".into())),
+            ),
+            BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck_out".into())),
+            ProjectRoot::new(AbsNormPathBuf::try_from(std::env::current_dir().unwrap()).unwrap())
+                .unwrap(),
+        );
+        ArtifactGroupValues::new(
+            values.iter().cloned().collect(),
+            children.iter().map(|child| (*child).dupe()).collect(),
+            &fs,
+            DigestConfig::testing_default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_fingerprint_is_equal_for_equal_sets_only() {
+        let a0 = artifact("a0");
+        let a1 = artifact("a1");
+        let a2 = artifact("a2");
+        let child1 = set(std::slice::from_ref(&a1), &[]);
+        let child2 = set(std::slice::from_ref(&a2), &[]);
+        let fingerprint = set(std::slice::from_ref(&a0), &[&child1, &child2]).fingerprint();
+
+        let rebuilt1 = set(&[artifact("a1")], &[]);
+        let rebuilt2 = set(&[artifact("a2")], &[]);
+        assert_eq!(
+            fingerprint,
+            set(&[artifact("a0")], &[&rebuilt1, &rebuilt2]).fingerprint(),
+            "a set rebuilt from equal artifacts and children has the same fingerprint"
+        );
+        assert_ne!(
+            child1.fingerprint(),
+            child2.fingerprint(),
+            "a different artifact path"
+        );
+        assert_ne!(
+            child1.fingerprint(),
+            set(&[other_action_artifact("a1")], &[]).fingerprint(),
+            "the same path produced by a different action"
+        );
+        assert_ne!(
+            fingerprint,
+            set(std::slice::from_ref(&a0), &[&child2, &child1]).fingerprint(),
+            "the same children in a different order"
+        );
+        assert_ne!(
+            fingerprint,
+            set(std::slice::from_ref(&a0), &[&child1]).fingerprint(),
+            "a child fewer"
+        );
+        assert_ne!(
+            set(&[a1.clone(), a2.clone()], &[]).fingerprint(),
+            set(std::slice::from_ref(&a1), &[&child2]).fingerprint(),
+            "an artifact held directly rather than through a child"
+        );
+    }
+
+    /// Pairs of an artifact and its value, each unlike the first in one way.
+    fn pairs_differing_in_one_way() -> Vec<(&'static str, (Artifact, ArtifactValue))> {
+        let digest_config = DigestConfig::testing_default();
+        let target = |label: &str, configuration: ConfigurationData| {
+            ConfiguredTargetLabel::testing_parse(label, configuration)
+        };
+        let foo = || target("cell//pkg:foo", ConfigurationData::testing_new());
+        let key = |target: ConfiguredTargetLabel, action: u32| {
+            ActionKey::new(
+                DeferredHolderKey::Base(BaseDeferredKey::TargetLabel(target)),
+                ActionIndex::new(action),
+            )
+        };
+        let path = |target: ConfiguredTargetLabel, kind: BuckOutPathKind| {
+            BuildArtifactPath::new(
+                BaseDeferredKey::TargetLabel(target),
+                ForwardRelativePath::new("out").unwrap().to_buf(),
+                kind,
+            )
+        };
+        let built = |target: ConfiguredTargetLabel, action: u32| {
+            BuildArtifact::new(
+                path(target.dupe(), BuckOutPathKind::Configuration),
+                key(target, action),
+                OutputType::File,
+            )
+            .unwrap()
+        };
+        let artifact = || Artifact::from(built(foo(), 0));
+        let no_projection = || ThinArcS::from(ForwardRelativePath::empty());
+        let file = |content: &str, is_executable: bool| {
+            ArtifactValue::file(FileMetadata {
+                digest: TrackedFileDigest::from_content(
+                    content.as_bytes(),
+                    digest_config.cas_digest_config(),
+                ),
+                is_executable,
+            })
+        };
+        let value = || file("content", false);
+        let directory = |entries: &[(&str, ArtifactValue)]| {
+            let mut builder = ActionDirectoryBuilder::empty_non_exhaustive();
+            for (name, value) in entries {
+                insert_artifact(
+                    &mut builder,
+                    ProjectRelativePath::unchecked_new(name).to_owned(),
+                    value,
+                )
+                .unwrap();
+            }
+            builder
+                .fingerprint(digest_config.as_directory_serializer())
+                .shared(&*INTERNER)
+        };
+
+        vec![
+            ("the first", (artifact(), value())),
+            ("file content", (artifact(), file("other content", false))),
+            ("executable bit", (artifact(), file("content", true))),
+            (
+                "a directory",
+                (
+                    artifact(),
+                    ArtifactValue::dir(directory(&[("content", value())])),
+                ),
+            ),
+            (
+                "a symlink",
+                (
+                    artifact(),
+                    ArtifactValue::external_symlink(Arc::new(
+                        ExternalSymlink::new("/content".into(), ForwardRelativePathBuf::default())
+                            .unwrap(),
+                    )),
+                ),
+            ),
+            (
+                "what the value depends on",
+                (
+                    artifact(),
+                    ArtifactValue::new(
+                        value().entry().dupe(),
+                        Some(directory(&[("dep", value())])),
+                    ),
+                ),
+            ),
+            (
+                "content-based path hash",
+                (
+                    artifact(),
+                    value().with_content_based_path_hash(ContentBasedPathHash::Scratch),
+                ),
+            ),
+            (
+                "output type",
+                (
+                    Artifact::from(
+                        BuildArtifact::new(
+                            path(foo(), BuckOutPathKind::Configuration),
+                            key(foo(), 0),
+                            OutputType::Directory,
+                        )
+                        .unwrap(),
+                    ),
+                    value(),
+                ),
+            ),
+            (
+                "how the path is resolved",
+                (
+                    Artifact::from(
+                        BuildArtifact::new(
+                            path(foo(), BuckOutPathKind::ContentHash),
+                            key(foo(), 0),
+                            OutputType::File,
+                        )
+                        .unwrap(),
+                    ),
+                    value(),
+                ),
+            ),
+            (
+                "a path inside the artifact",
+                (
+                    Artifact::new(
+                        built(foo(), 0),
+                        ThinArcS::from(ForwardRelativePath::new("inside").unwrap()),
+                        0,
+                    ),
+                    value(),
+                ),
+            ),
+            (
+                "hidden path components",
+                (Artifact::new(built(foo(), 0), no_projection(), 1), value()),
+            ),
+            ("the action", (Artifact::from(built(foo(), 1)), value())),
+            (
+                "the target",
+                (
+                    Artifact::from(built(
+                        target("cell//pkg:bar", ConfigurationData::testing_new()),
+                        0,
+                    )),
+                    value(),
+                ),
+            ),
+            (
+                "the target's configuration",
+                (
+                    Artifact::from(built(
+                        target("cell//pkg:foo", ConfigurationData::unspecified()),
+                        0,
+                    )),
+                    value(),
+                ),
+            ),
+            (
+                "a source file",
+                (
+                    Artifact::new(
+                        SourceArtifact::new(SourcePath::testing_new("cell//pkg", "out")),
+                        no_projection(),
+                        0,
+                    ),
+                    value(),
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn test_fingerprint_differs_wherever_an_artifact_or_its_value_does() {
+        let fingerprint =
+            |pair: &(Artifact, ArtifactValue)| builder().value(pair).build().fingerprint();
+        let pairs = pairs_differing_in_one_way();
+        let rebuilt = pairs_differing_in_one_way();
+        for (i, (what, pair)) in pairs.iter().enumerate() {
+            assert_eq!(pair, &rebuilt[i].1, "{what}: built again");
+            assert_eq!(
+                fingerprint(pair),
+                fingerprint(&rebuilt[i].1),
+                "{what}: built again"
+            );
+            for (other_what, other) in &pairs[..i] {
+                assert_ne!(pair, other, "{what} and {other_what}");
+                assert_ne!(
+                    fingerprint(pair),
+                    fingerprint(other),
+                    "{what} and {other_what}"
+                );
+            }
+        }
+
+        let (first, second) = (&pairs[0].1, &pairs[1].1);
+        assert_ne!(
+            builder().value(first).value(second).build().fingerprint(),
+            builder().value(second).value(first).build().fingerprint(),
+            "the same pairs in another order"
+        );
+    }
+
+    #[test]
+    fn test_fingerprint_computed_by_several_threads_at_once() {
+        let a = artifact("a");
+        let children = |count: usize| -> Vec<_> {
+            (0..count)
+                .map(|_| set(std::slice::from_ref(&a), &[]))
+                .collect()
+        };
+        let shared = children(100);
+        let shared: Vec<_> = shared.iter().collect();
+        let roots: Vec<_> = (0..8).map(|_| set(&[], &shared)).collect();
+
+        let fingerprints: Vec<_> = std::thread::scope(|scope| {
+            let threads: Vec<_> = roots
+                .iter()
+                .map(|root| scope.spawn(move || root.fingerprint()))
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+
+        // An equal set, fingerprinted by this thread alone.
+        let alone = children(100);
+        let expected = set(&[], &alone.iter().collect::<Vec<_>>()).fingerprint();
+        assert!(fingerprints.iter().all(|f| *f == expected));
+    }
+
+    #[test]
+    fn test_fingerprint_is_computed_when_asked_for() {
+        let child = set(&[artifact("a1")], &[]);
+        let parent = set(&[artifact("a0")], &[&child]);
+        let grandparent = set(&[], &[&parent]);
+        assert_eq!(parent.0.fingerprint.get(), None);
+
+        let fingerprint = grandparent.fingerprint();
+        assert_eq!(grandparent.0.fingerprint.get(), Some(fingerprint));
+        assert!(
+            parent.0.fingerprint.get().is_some() && child.0.fingerprint.get().is_some(),
+            "a set's fingerprint needs those of the sets under it"
+        );
+    }
+
+    #[test]
+    fn test_fingerprint_of_deeply_nested_sets() {
+        let mut nested = set(&[artifact("a")], &[]);
+        for _ in 0..100_000 {
+            nested = set(&[], &[&nested]);
+        }
+
+        // A call per set would need far more stack than this.
+        let fingerprinted = std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                nested.fingerprint();
+                nested
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        // Dropping the sets is a call per set.
+        std::mem::forget(fingerprinted);
     }
 
     #[test]

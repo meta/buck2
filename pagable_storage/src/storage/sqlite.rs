@@ -419,7 +419,8 @@ impl Drop for KeyReadAhead {
 ///
 /// A row has its id from when it is handed to the shard, before it is written:
 /// the next unused one, or the id of the row with the same content if the shard
-/// was handed that before. See [`ShardInner::enqueue`].
+/// was handed that before, also when that row was dropped before it was written.
+/// See [`ShardInner::enqueue`].
 pub struct SqliteBackedPagableStorage {
     shards: Vec<Shard>,
     /// Shared with every shard; see [`ShardInner::next_seq`].
@@ -474,6 +475,21 @@ impl Hasher for KeyHasher {
 /// The ids of rows waiting to be written, by the hash of their content.
 type RowIdsByHash = HashMap<ContentHash, u64, BuildHasherDefault<KeyHasher>>;
 
+/// How many rows of earlier drops a shard remembers the ids of; see
+/// [`ShardWriteState::dropped_ids`].
+const MAX_DROPPED_ROWS_REMEMBERED: usize = DEFAULT_WRITE_BUFFER_ROWS;
+
+/// Moves the ids of `from` into `into`. No key is in both.
+///
+/// The larger map is kept and takes the ids of the smaller, so that a large map is not built
+/// a second time while it is still allocated.
+fn move_ids(into: &mut RowIdsByHash, mut from: RowIdsByHash) {
+    if into.len() < from.len() {
+        std::mem::swap(into, &mut from);
+    }
+    into.extend(from);
+}
+
 /// A row waiting to be written.
 struct QueuedRow {
     /// The hash of the row's content, which the key file records with the row's id.
@@ -492,8 +508,9 @@ struct PendingBuffer {
 struct ShardWriteState {
     max_rows: usize,
     max_bytes: usize,
-    /// The id the next row not handed to the shard before takes. An id is never given to a
-    /// second row, also when the first was never written.
+    /// The id the next row takes whose key the shard was not handed before. An id is given
+    /// to rows with one key only: to a row, and again to a row with its key if the first
+    /// was dropped before it was written.
     next_id: u64,
     /// Says of a key that no row with it was ever handed to the shard, or that one may have
     /// been.
@@ -504,6 +521,13 @@ struct ShardWriteState {
     writing_ids: Option<RowIdsByHash>,
     /// How many writes the writer thread has finished.
     writes_finished: u64,
+    /// The ids of rows dropped before they were written, by key. A row handed over with one
+    /// of these keys is that row again and takes its id back, so that the rows written
+    /// before the drop that refer to the id refer to a row.
+    ///
+    /// A drop keeps at most [`MAX_DROPPED_ROWS_REMEMBERED`] rows of earlier drops: past
+    /// that it forgets them, and they take new ids if they are handed over again.
+    dropped_ids: RowIdsByHash,
     /// The buffer that producers enqueue writes into. Once full it's moved to pending_buffers
     active_buffer: Vec<QueuedRow>,
     /// First sequence number of each buffer holding rows not yet committed,
@@ -541,6 +565,7 @@ impl ShardWriteState {
         if self.active_buffer.is_empty() {
             self.active_buffer.shrink_to(WRITE_BUFFER_PREALLOC_ROWS);
         }
+        self.dropped_ids.shrink_to_fit();
         for spare in &mut self.spare_buffers {
             spare.shrink_to(WRITE_BUFFER_PREALLOC_ROWS);
         }
@@ -889,6 +914,7 @@ impl Shard {
                 active_ids: RowIdsByHash::default(),
                 writing_ids: None,
                 writes_finished: 0,
+                dropped_ids: RowIdsByHash::default(),
                 active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
                 unwritten_first_seqs: VecDeque::new(),
                 active_bytes: 0,
@@ -987,8 +1013,10 @@ impl ShardInner {
     ///
     /// A row with a key the shard was never handed takes the next id and is buffered for
     /// the writer thread. The filter says so of most such rows, and only the others are
-    /// looked up: among the rows waiting to be written, then in the key file. One found
-    /// there is not buffered again, and has the id it was given then.
+    /// looked up: among the rows waiting to be written, then among the rows dropped before
+    /// they were written, then in the key file. One found waiting or in the key file is not
+    /// buffered again, and has the id it was given then. One found among the dropped rows is
+    /// buffered under the id it had.
     ///
     /// Sequence numbers are assigned under the state lock, so the shard's rows are in
     /// sequence order.
@@ -1002,13 +1030,15 @@ impl ShardInner {
             debug_assert!(!state.active_is_full());
 
             let may_hold = state.filter.may_hold(hash);
+            let mut dropped_id = None;
             if may_hold {
                 if let Some(id) = state.queued_id(hash) {
                     // Later than the sequence number of the row waiting, so not covered
                     // before that row commits.
                     return Ok((id, Some(self.next_seq.fetch_add(1, Ordering::Relaxed))));
                 }
-                if looked_up_after != Some(state.writes_finished) {
+                dropped_id = state.dropped_ids.remove(&hash);
+                if dropped_id.is_none() && looked_up_after != Some(state.writes_finished) {
                     // The key file is read without the state lock. A row handed over
                     // meanwhile is among those waiting when the lock is taken again, unless
                     // a write finished in between and took it to the key file: then the
@@ -1022,14 +1052,20 @@ impl ShardInner {
                 }
             }
 
-            let id = state.next_id;
-            state.next_id += 1;
-            // The filter already answers "may hold" for the hash, as it does for a row that
-            // was dropped before it was written and is handed over again. Adding it again
-            // would count towards the filter's next part.
-            if !may_hold {
-                state.filter.add(hash);
-            }
+            let id = match dropped_id {
+                Some(id) => id,
+                None => {
+                    let id = state.next_id;
+                    state.next_id += 1;
+                    // The filter already answers "may hold" for the hash, as it does for a
+                    // dropped row whose id is no longer remembered and that is handed over
+                    // again. Adding it again would count towards the filter's next part.
+                    if !may_hold {
+                        state.filter.add(hash);
+                    }
+                    id
+                }
+            };
             state.active_ids.insert(hash, id);
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
             if state.active_buffer.is_empty() {
@@ -1078,18 +1114,32 @@ impl ShardInner {
         if state.writing {
             self.stop_write.store(true, Ordering::Relaxed);
         }
-        for PendingBuffer { mut rows, .. } in state.pending_buffers.drain(..) {
+        // A row dropped here is not written, so it is no longer a row waiting to be written.
+        // Its id is kept for when a row with its key is handed over again: rows committed
+        // before now may refer to it.
+        let dropped = state.active_buffer.len()
+            + state
+                .pending_buffers
+                .iter()
+                .map(|buffer| buffer.rows.len())
+                .sum::<usize>();
+        if state.dropped_ids.len() + dropped > MAX_DROPPED_ROWS_REMEMBERED {
+            state.dropped_ids.clear();
+        }
+        for PendingBuffer { mut rows, ids } in state.pending_buffers.drain(..) {
+            move_ids(&mut state.dropped_ids, ids);
             rows.clear();
             state.spare_buffers.push(rows);
         }
+        let active_ids = std::mem::take(&mut state.active_ids);
+        move_ids(&mut state.dropped_ids, active_ids);
         state.active_buffer.clear();
         state.active_bytes = 0;
         state.unwritten_first_seqs.clear();
-        // A row dropped here is not written, so a row handed over later with its key must
-        // not be taken for it. The rows of the write in progress that were inserted are
-        // found in the key file once that write has committed. Until then, a row handed
-        // over with the key of one of them takes a new id and is written under it as well.
-        state.active_ids.clear();
+        // The ids of the rows in the write in progress are not kept. Those it has taken are
+        // found in the key file once it has committed; until then, a row handed over with the
+        // key of one of them takes a new id and is written under it as well. Those it has
+        // not taken are dropped, and take new ids if they are handed over again.
         state.writing_ids = None;
         self.write_state_changed.notify_all();
     }
@@ -2115,9 +2165,9 @@ mod tests {
     }
 
     /// A row dropped before it was written has an id that nothing was written under. A row
-    /// handed over later with its key is a new row, with an id of its own.
+    /// handed over later with its key is that row, and is written under that id.
     #[test]
-    fn sqlite_row_handed_over_after_a_discard_takes_a_new_id() -> anyhow::Result<()> {
+    fn sqlite_row_handed_over_after_a_discard_takes_its_id_back() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("handed_over_after_discard")?;
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
         let shard = &storage.shards[0];
@@ -2125,15 +2175,119 @@ mod tests {
 
         let (dropped, _) = shard.enqueue((key, b"row".to_vec()))?;
         storage.discard_unwritten();
+        assert_eq!(shard_row_count(shard)?, 0);
+
         let (id, seq) = shard.enqueue((key, b"row".to_vec()))?;
-        assert_ne!(id, dropped);
-        assert!(seq.is_some());
+        assert_eq!(id, dropped);
+        assert!(seq.is_some(), "the row is written this time");
         assert_eq!(shard_row_count(shard)?, 1);
+        assert_eq!(shard.enqueue((key, b"row".to_vec()))?, (id, None));
         Ok(())
     }
 
-    /// Discarding drops queued rows; a later page-out writes them afresh, under keys of their
-    /// own.
+    /// A row committed before a discard may refer to a row the discard dropped. Stored
+    /// again, the dropped row has its key back, so the row that refers to it is the one
+    /// already stored, and is not written a second time.
+    #[test]
+    fn sqlite_row_that_refers_to_a_dropped_row_is_not_stored_twice() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("refers_to_dropped_row")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let child = storage.store_data(data_in_shard(0, "child"))?;
+        // In another shard than the child, so that it can be written and the child not.
+        let parent_data = || {
+            (0..100)
+                .map(|i| pagable_data(format!("parent {i}").as_bytes(), vec![child]))
+                .find(|data| data.content_hash().get() % NUM_SHARDS as u128 != 0)
+                .expect("fixture should find a parent outside shard 0")
+        };
+        let parent = storage.store_data(parent_data())?;
+        let parent_shard = storage.shard_for(&parent)?;
+        parent_shard.flush()?;
+        storage.discard_unwritten();
+        assert!(
+            storage.fetch_data_blocking(&child).is_err(),
+            "the child was dropped"
+        );
+
+        assert_eq!(storage.store_data(data_in_shard(0, "child"))?, child);
+        let (again, ticket) = storage.store_data_ticketed(parent_data())?;
+        assert_eq!(again, parent);
+        assert_eq!(ticket, WriteTicket::DURABLE, "the parent is stored already");
+        storage.flush()?;
+        assert_eq!(shard_row_count(parent_shard)?, 1);
+        assert_eq!(storage.fetch_data_blocking(&parent)?.arcs, vec![child]);
+        storage.fetch_data_blocking(&child)?;
+        Ok(())
+    }
+
+    /// A drop that would leave a shard remembering more rows than its limit forgets the rows
+    /// of earlier drops, which then take new ids.
+    #[test]
+    fn sqlite_discard_forgets_rows_of_earlier_drops_past_the_limit() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("forgets_earlier_drops")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let earlier = |n: usize| ContentHash::compute(n, b"dropped earlier", &[]);
+        shard
+            .inner
+            .write_state
+            .lock()
+            .unwrap()
+            .dropped_ids
+            .extend((0..MAX_DROPPED_ROWS_REMEMBERED).map(|n| (earlier(n), n as u64 + 1000)));
+        let key = ContentHash::testing_new(1);
+
+        let (dropped, _) = shard.enqueue((key, b"row".to_vec()))?;
+        storage.discard_unwritten();
+        assert_eq!(shard.inner.write_state.lock().unwrap().dropped_ids.len(), 1);
+        let (id, _) = shard.enqueue((key, b"row".to_vec()))?;
+        assert_eq!(id, dropped);
+        let (id, _) = shard.enqueue((earlier(0), b"earlier".to_vec()))?;
+        assert_ne!(id, 1000);
+        Ok(())
+    }
+
+    /// A drop keeps the id map its rows already had, and adds the rows of a smaller drop to
+    /// it: the ids of a large drop are not copied into a second map.
+    #[test]
+    fn sqlite_discard_keeps_the_id_map_of_the_dropped_rows() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("keeps_id_map")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let shard = &storage.shards[0];
+        let key = |n: usize| ContentHash::compute(n, b"dropped", &[]);
+        let rows = 100;
+        // Room that a map built for these rows alone would not have.
+        let capacity = {
+            let mut state = shard.inner.write_state.lock().unwrap();
+            state.active_ids.reserve(16 * rows);
+            state.active_ids.capacity()
+        };
+
+        let ids = (0..rows)
+            .map(|n| Ok(shard.enqueue((key(n), b"row".to_vec()))?.0))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        storage.discard_unwritten();
+        let (later, _) = shard.enqueue((key(rows), b"row".to_vec()))?;
+        storage.discard_unwritten();
+
+        {
+            let state = shard.inner.write_state.lock().unwrap();
+            assert_eq!(state.dropped_ids.len(), rows + 1);
+            assert_eq!(
+                state.dropped_ids.capacity(),
+                capacity,
+                "the map of the larger drop is the one kept"
+            );
+        }
+        for (n, id) in ids.into_iter().enumerate() {
+            assert_eq!(shard.enqueue((key(n), b"row".to_vec()))?.0, id, "row {n}");
+        }
+        assert_eq!(shard.enqueue((key(rows), b"row".to_vec()))?.0, later);
+        Ok(())
+    }
+
+    /// Discarding drops queued rows; a later page-out writes them afresh, under the keys they
+    /// had.
     #[test]
     fn sqlite_discard_drops_queued_rows() -> anyhow::Result<()> {
         let dir = TempStorageDir::new("discard")?;
@@ -2151,9 +2305,8 @@ mod tests {
         );
         let (again, _) = storage.store_data_ticketed(pagable_data(b"dropped", Vec::new()))?;
         storage.flush()?;
-        assert_ne!(again, key, "a key is not given to a second row");
-        assert_eq!(storage.fetch_data_blocking(&again)?.data, b"dropped");
-        assert!(storage.fetch_data_blocking(&key).is_err());
+        assert_eq!(again, key, "the row has the key it had");
+        assert_eq!(storage.fetch_data_blocking(&key)?.data, b"dropped");
         Ok(())
     }
 
@@ -2246,6 +2399,7 @@ mod tests {
             active_ids: RowIdsByHash::default(),
             writing_ids: None,
             writes_finished: 0,
+            dropped_ids: RowIdsByHash::default(),
             active_buffer: Vec::new(),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),
@@ -2316,6 +2470,7 @@ mod tests {
             active_ids: RowIdsByHash::default(),
             writing_ids: None,
             writes_finished: 0,
+            dropped_ids: RowIdsByHash::default(),
             active_buffer: Vec::with_capacity(WRITE_BUFFER_PREALLOC_ROWS),
             active_bytes: 0,
             unwritten_first_seqs: VecDeque::new(),

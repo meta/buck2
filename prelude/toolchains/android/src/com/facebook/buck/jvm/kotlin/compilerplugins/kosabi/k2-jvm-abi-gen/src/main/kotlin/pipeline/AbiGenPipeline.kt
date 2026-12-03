@@ -1755,6 +1755,18 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       )
     }
 
+    // A constructor whose superclass has no constructor here got a stub body that delegates to
+    // `kotlin.Any`. Consumers never run it, so this is reported as the other repairs are, not
+    // under every policy: production targets (`fbui/drawable:loader`) reach such a superclass.
+    for (constructor in repairLog.undelegatableConstructors) {
+      messageCollector.report(
+          severity,
+          "Kosabi ABI validation: the constructor of `${constructor.owner}` cannot delegate to its " +
+              "superclass `${constructor.detail}`, which has no constructor on the source-only ABI " +
+              "classpath; its stub body delegates to `kotlin.Any` instead.",
+      )
+    }
+
     // Assertion 3: a repair that threw leaves the tree in an unknown state. Unlike a placeholder
     // value there is no claim that can be made about the result at all, which makes this the first
     // check that should be promoted to a hard error once the rate is known to be zero.

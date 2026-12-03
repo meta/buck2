@@ -947,7 +947,8 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
               }
       if (!isBodyWellFormed) {
         declaration.body =
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
       }
       return super.visitConstructor(declaration)
     }
@@ -967,10 +968,41 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
             createValueClassDelegatingConstructorBody(declaration)
                 ?: irFactory.createBlockBody(-1, -1)
           } else {
-            createSuperDelegatingConstructorBody(declaration) ?: irFactory.createBlockBody(-1, -1)
+            createSuperDelegatingConstructorBody(declaration)
+                ?: createUndelegatableConstructorBody(declaration)
           }
     }
     return super.visitConstructor(declaration)
+  }
+
+  /**
+   * The stub body of a constructor whose superclass has no constructor (see
+   * [AbiGenRepairLog.undelegatableConstructors]): a delegation to `kotlin.Any` with an instance
+   * initializer. An empty body would be a bare RETURN, or crash InnerClassesLowering for an inner
+   * class; this one is well formed for both.
+   */
+  private fun createUndelegatableConstructorBody(constructor: IrConstructor): IrBody {
+    val ownerClass = constructor.parentAsClass
+    val superClass =
+        ownerClass.superTypes.firstNotNullOfOrNull { superType ->
+          superType.classOrNull?.owner?.takeIf { it.kind == ClassKind.CLASS }
+        }
+    repairLog.recordUndelegatableConstructor(
+        ownerClass.kotlinFqName.asString(),
+        superClass?.kotlinFqName?.asString() ?: "kotlin.Any",
+    )
+    val anyConstructor = irBuiltins.anyClass.owner.constructors.first()
+    val delegatingCall =
+        DeclarationIrBuilder(pluginContext, constructor.symbol)
+            .irDelegatingConstructorCall(
+                anyConstructor,
+            )
+    return irFactory.createBlockBody(-1, -1).apply {
+      statements.add(delegatingCall)
+      statements.add(
+          IrInstanceInitializerCallImpl(-1, -1, ownerClass.symbol, irBuiltins.unitType),
+      )
+    }
   }
 
   /**

@@ -205,6 +205,13 @@ class AbiGenRepairLog {
    */
   val failedRepairs: MutableList<DiscardedInitializer> = mutableListOf()
 
+  /**
+   * Constructors that cannot delegate to their superclass because it has no constructor on the
+   * source-only ABI classpath, such as a Kosabi stub. Their stub bodies delegate to `kotlin.Any`,
+   * which no compile-classpath consumer runs.
+   */
+  val undelegatableConstructors: MutableList<DiscardedInitializer> = mutableListOf()
+
   private val errorTypedApiPositionsByDeclaration: IdentityHashMap<Any, MutableSet<String>> =
       IdentityHashMap()
 
@@ -266,6 +273,10 @@ class AbiGenRepairLog {
 
   fun recordUnknownReturnValueStatus(status: UnknownReturnValueStatus) {
     unknownReturnValueStatuses.add(status)
+  }
+
+  fun recordUndelegatableConstructor(owner: String, superclass: String) {
+    undelegatableConstructors += DiscardedInitializer(owner, superclass)
   }
 
   fun recordFailedRepair(owner: String, detail: String) {

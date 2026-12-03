@@ -341,6 +341,126 @@ async fn test_incremental_build_after_page_out_True(buck: &Buck) -> anyhow::Resu
     incremental_build_after_page_out(buck, true).await
 }
 
+/// The actions the last command ran, each as its category and identifier, sorted.
+async fn actions_run(buck: &Buck) -> anyhow::Result<Vec<String>> {
+    let actions = filter_events(
+        buck,
+        &["Event", "data", "SpanEnd", "data", "ActionExecution"],
+    )
+    .await?;
+    let mut names = actions
+        .iter()
+        .map(|action| {
+            let name = &action["name"];
+            let category = name["category"].as_str().context("No `category`")?;
+            let identifier = name["identifier"].as_str().context("No `identifier`")?;
+            Ok(format!("{category} {identifier}"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    names.sort();
+    Ok(names)
+}
+
+// Each `file_set_node` in `projection/rules.bzl` runs one action that writes `kept.txt`,
+// which does not depend on `src.txt`, and `copied.txt`, a copy of it. `kept_user`
+// concatenates a transitive set of `kept.txt` files; the set `copied_user` concatenates
+// holds a `copied.txt` too.
+async fn transitive_set_projection_after_page_out(
+    buck: &Buck,
+    projection_fingerprints: bool,
+) -> anyhow::Result<()> {
+    hydration_settings(
+        buck,
+        &[
+            ("defer_field_reads", Bool(true)),
+            ("page_out_policy", Str("once_per_value")),
+            ("projection_fingerprints", Bool(projection_fingerprints)),
+        ],
+    )?;
+    let users = ["//projection:kept_user", "//projection:copied_user"];
+    let output = |result: &BuckOutput, target: &str| -> anyhow::Result<String> {
+        let output = result
+            .build_report()?
+            .output_for_target(&format!("root//projection:{target}"))?;
+        Ok(std::fs::read_to_string(output)?)
+    };
+    let projections = "EnsureTransitiveSetProjectionKey";
+    let write_src = |content: &str| std::fs::write(buck.cwd().join("projection/src.txt"), content);
+
+    write_src("INITIAL\n")?;
+    let built = buck.build(&users).await?;
+    assert_eq!(output(&built, "kept_user")?, "kept_middle\nkept_leaf\n");
+    assert_eq!(
+        output(&built, "copied_user")?,
+        "INITIAL\nkept_middle\nkept_leaf\n"
+    );
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, projections).await?,
+        (0, 3),
+        "expected the three sets to be paged out and evicted"
+    );
+
+    // Every node's action runs again and gives another `copied.txt`, so every set is
+    // computed again. The sets of `kept.txt` files are equal to the paged-out ones, and
+    // the action that uses them does not run again.
+    write_src("CHANGED\n")?;
+    let rebuilt = buck.build(&users).await?;
+    assert_eq!(
+        actions_run(buck).await?,
+        [
+            "concatenate copied_user",
+            "write_both copied_top",
+            "write_both kept_leaf",
+            "write_both kept_middle",
+        ]
+    );
+    assert_eq!(output(&rebuilt, "kept_user")?, "kept_middle\nkept_leaf\n");
+    assert_eq!(
+        output(&rebuilt, "copied_user")?,
+        "CHANGED\nkept_middle\nkept_leaf\n"
+    );
+
+    // An action that has not run yet takes its inputs from a paged-out set.
+    buck.debug(&["hydration", "page-out"]).await?;
+    buck.debug(&["hydration", "evict"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, projections).await?,
+        (0, 3)
+    );
+    let later = buck.build(&["//projection:kept_user_built_later"]).await?;
+    assert_eq!(
+        actions_run(buck).await?,
+        ["concatenate kept_user_built_later"]
+    );
+    assert!(paged_in_count_for_key_type(&later, projections)? > 0);
+    assert_eq!(
+        output(&later, "kept_user_built_later")?,
+        "kept_middle\nkept_leaf\n"
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_transitive_set_projection_after_page_out(buck: &Buck) -> anyhow::Result<()> {
+    transitive_set_projection_after_page_out(buck, true).await
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    allow_soft_errors = true
+)]
+async fn test_transitive_set_projection_after_page_out_without_fingerprints(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    transitive_set_projection_after_page_out(buck, false).await
+}
+
 #[buck_test(data_dir = "paging", write_invocation_record = true)]
 async fn test_eviction_on_memory_pressure_keeps_paged_out_values_resident(
     buck: &Buck,

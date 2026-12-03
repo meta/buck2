@@ -1,0 +1,34 @@
+load(":rules.bzl", "file_set_node", "file_set_user")
+
+file_set_node(
+    name = "kept_leaf",
+    src = "src.txt",
+)
+
+file_set_node(
+    name = "kept_middle",
+    src = "src.txt",
+    deps = [":kept_leaf"],
+)
+
+file_set_node(
+    name = "copied_top",
+    src = "src.txt",
+    holds_copy = True,
+    deps = [":kept_middle"],
+)
+
+file_set_user(
+    name = "kept_user",
+    dep = ":kept_middle",
+)
+
+file_set_user(
+    name = "kept_user_built_later",
+    dep = ":kept_middle",
+)
+
+file_set_user(
+    name = "copied_user",
+    dep = ":copied_top",
+)

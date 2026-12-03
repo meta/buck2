@@ -31,14 +31,17 @@ use buck2_util::strong_hasher::OnceStrongHash128;
 use buck2_util::strong_hasher::StrongHash128;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
+use pagable::DeferredValue;
 use pagable::Pagable;
 use pagable::PagableDeserialize;
 use pagable::PagableDeserializer;
 use pagable::PagableSerialize;
 use pagable::PagableSerializer;
 use pagable::StorageState;
+use ref_cast::RefCast;
 use smallvec::SmallVec;
 use smallvec::smallvec;
+use starlark::pagable::DeferredFieldReadsEnabled;
 use strong_hash::StrongHash;
 
 /// Present in the context of a paging store whose page-outs store a fingerprint with the
@@ -48,7 +51,8 @@ pub struct ProjectionFingerprintsEnabled;
 impl StorageState for ProjectionFingerprintsEnabled {}
 
 /// The [`ArtifactValue`]s for an [`crate::artifact_groups::ArtifactGroup`].
-#[derive(Clone, Dupe, Allocative)]
+#[derive(Clone, Dupe, Allocative, RefCast)]
+#[repr(transparent)]
 pub struct ArtifactGroupValues(pub(super) Arc<ArtifactGroupValuesData>);
 
 impl PagableSerialize for ArtifactGroupValues {
@@ -301,6 +305,111 @@ impl ArtifactGroupValuesData {
                 .hash(&mut hasher);
         }
         hasher.finalize128()
+    }
+}
+
+/// The DICE value of a transitive set projection.
+///
+/// Stored with the set's fingerprint ahead of the set, so a value read back from the paging
+/// store is compared by fingerprint without restoring the set below it. Consumers use
+/// `values`, which restores it and can fail when the stored data is unreadable.
+///
+/// With `hydration.projection_fingerprints` off it is stored without a fingerprint, and
+/// read back with its set.
+#[derive(Allocative)]
+pub struct DiceArtifactGroupValues(DeferredValue<Arc<ArtifactGroupValuesData>, StrongHash128>);
+
+impl DiceArtifactGroupValues {
+    pub fn new(values: ArtifactGroupValues) -> Self {
+        Self(DeferredValue::new(values.0))
+    }
+
+    /// The set, unless it is still to be read back from the paging store.
+    fn set_in_memory(&self) -> Option<&ArtifactGroupValues> {
+        if self.0.is_resolved() {
+            self.0.read().ok().map(ArtifactGroupValues::ref_cast)
+        } else {
+            None
+        }
+    }
+
+    /// The set's fingerprint, if it has one. A value whose set is still to be read back does.
+    fn known_fingerprint(&self) -> Option<StrongHash128> {
+        match self.set_in_memory() {
+            Some(set) => set.0.fingerprint.get(),
+            None => Some(
+                *self
+                    .0
+                    .metadata_or_else(|_| unreachable!("a set built in memory is in memory")),
+            ),
+        }
+    }
+
+    /// Called before `cached.same_set(recomputed)`, on the thread that recomputed the value.
+    pub(super) fn prepare_same_set(cached: &Self, recomputed: &Self) {
+        let Some(recomputed) = recomputed.set_in_memory() else {
+            return;
+        };
+        match cached.set_in_memory() {
+            Some(cached) => ArtifactGroupValues::prepare_same_set(cached, recomputed),
+            // What was read back of the cached value is its fingerprint.
+            None => {
+                recomputed.fingerprint();
+            }
+        }
+    }
+
+    /// Whether both hold the same set.
+    pub(super) fn same_set(&self, other: &Self) -> bool {
+        match (self.set_in_memory(), other.set_in_memory()) {
+            (Some(set), Some(other_set)) => set.same_set(other_set),
+            _ => self
+                .known_fingerprint()
+                .is_some_and(|fingerprint| Some(fingerprint) == other.known_fingerprint()),
+        }
+    }
+
+    pub fn values(&self) -> buck2_error::Result<ArtifactGroupValues> {
+        Ok(ArtifactGroupValues(
+            self.0
+                .read()
+                .buck_error_context("Failed to restore transitive set projection values")?
+                .dupe(),
+        ))
+    }
+}
+
+impl PagableSerialize for DiceArtifactGroupValues {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        let set = self.0.read()?;
+        let fingerprint = serializer
+            .storage_context()
+            .get::<ProjectionFingerprintsEnabled>()
+            .map(|_| ArtifactGroupValues::ref_cast(set).fingerprint());
+        fingerprint.pagable_serialize(serializer)?;
+        set.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for DiceArtifactGroupValues {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        let Some(fingerprint) = Option::<StrongHash128>::pagable_deserialize(deserializer)? else {
+            // The set is all there is to compare the value by, so it is read back now.
+            return Ok(Self(DeferredValue::new(Arc::pagable_deserialize(
+                deserializer,
+            )?)));
+        };
+        let enabled = deserializer
+            .storage_context()
+            .get::<DeferredFieldReadsEnabled>()
+            .is_some();
+        Ok(Self(DeferredValue::deserialize_arc_with_metadata(
+            deserializer,
+            enabled,
+            fingerprint,
+        )?))
     }
 }
 

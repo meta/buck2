@@ -18,6 +18,7 @@ use buck2_artifact::artifact::artifact_type::Artifact;
 use buck2_artifact::artifact::artifact_type::testing::BuildArtifactTestingExt;
 use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_build_api::artifact_groups::ArtifactGroupValues;
+use buck2_build_api::artifact_groups::DiceArtifactGroupValues;
 use buck2_build_api::artifact_groups::calculation::EnsureTransitiveSetProjectionKey;
 use buck2_common::file_ops::metadata::FileMetadata;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
@@ -117,7 +118,7 @@ impl Key for SetKey {
         // Inputs with the same parity give the same content, and below 100 the same actions.
         let input = *ctx.compute(&Input).await?;
         let version = input / 100 * 100 + input % 2;
-        Ok(set(version, self.0))
+        Ok(DiceArtifactGroupValues::new(set(version, self.0)))
     }
 
     fn equality_behavior() -> EqualityBehavior<Self::Value> {
@@ -214,13 +215,55 @@ async fn paged_out_set(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn equal_set_read_back_from_a_page_out_does_not_reach_its_dependent() -> anyhow::Result<()> {
+async fn set_equality_after_eviction_does_not_restore_the_set() -> anyhow::Result<()> {
+    check_set_equality(true).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_equality_with_eager_field_reads() -> anyhow::Result<()> {
+    check_set_equality(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_out_set_is_read_back_when_used() -> anyhow::Result<()> {
     let count = 100;
     let (dice, tracker, _backing) = paged_out_set(true, true, count).await?;
     let root = dice.new_root().await;
 
-    // 3 % 2 == 1 % 2: the set is recomputed to an equal value, every child of it another
-    // allocation than those of the set read back.
+    let before = dice.storage_io_metrics().unwrap();
+    let mut updater = dice.updater_with_data(root, user_data(&tracker));
+    updater.changed_to([(Input, 1)])?;
+    let tx = updater.commit().await;
+    let cached = tx.compute(&SetKey(count)).await?.as_ref().unwrap();
+    let paged_in = dice.storage_io_metrics().unwrap();
+    assert_eq!(
+        paged_in.data_keys_in - before.data_keys_in,
+        1,
+        "paging the value in should read only the row holding the fingerprint"
+    );
+
+    assert!(cached.values().unwrap().iter().eq(set(1, count).iter()));
+    let used = dice.storage_io_metrics().unwrap().data_keys_in;
+    assert!(
+        used > paged_in.data_keys_in + count as u64,
+        "using the value should read the set below it"
+    );
+    assert_eq!(cached.values().unwrap().iter().count(), count + 1);
+    assert_eq!(
+        dice.storage_io_metrics().unwrap().data_keys_in,
+        used,
+        "the set should be read once"
+    );
+    Ok(())
+}
+
+async fn check_set_equality(defer_reads: bool) -> anyhow::Result<()> {
+    let count = 100;
+    let (dice, tracker, _backing) = paged_out_set(defer_reads, true, count).await?;
+    let root = dice.new_root().await;
+
+    // 3 % 2 == 1 % 2: the set is recomputed to an equal value.
+    let before = dice.storage_io_metrics().unwrap();
     let mut updater = dice.updater_with_data(root, user_data(&tracker));
     updater.changed_to([(Input, 3)])?;
     let tx = updater.commit().await;
@@ -235,6 +278,21 @@ async fn equal_set_read_back_from_a_page_out_does_not_reach_its_dependent() -> a
         *tracker.phases.lock().unwrap(),
         [PageInPhase::AfterRecompute]
     );
+    let after = dice.storage_io_metrics().unwrap();
+    if defer_reads {
+        assert_eq!(
+            after.data_keys_in - before.data_keys_in,
+            1,
+            "equality should read only the row holding the fingerprint: before={before:?} after={after:?}"
+        );
+        // The fingerprint, and a byte saying that it is there.
+        assert_eq!(after.bytes_in - before.bytes_in, 17);
+    } else {
+        assert!(after.data_keys_in - before.data_keys_in > count as u64);
+    }
+
+    let cached = tx.compute(&SetKey(count)).await?.as_ref().unwrap();
+    assert!(cached.values().unwrap().iter().eq(set(1, count).iter()));
     drop(tx);
 
     // 2 % 2 != 3 % 2: a different set does reach the dependent.

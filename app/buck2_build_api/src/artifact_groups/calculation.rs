@@ -52,6 +52,7 @@ use dice::OkPagableValueSerialize;
 use dice::ValueSerialize;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
+use dupe::ResultDupedErrExt;
 use futures::Future;
 use futures::FutureExt;
 use itertools::Itertools;
@@ -65,6 +66,7 @@ use crate::actions::calculation::ActionCalculation;
 use crate::actions::execute::action_executor::ActionOutputs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::ArtifactGroupValues;
+use crate::artifact_groups::DiceArtifactGroupValues;
 use crate::artifact_groups::ResolvedArtifactGroup;
 use crate::artifact_groups::TransitiveSetProjectionKey;
 use crate::keep_going::KeepGoing;
@@ -121,7 +123,11 @@ pub(crate) fn ensure_artifact_group_staged<'a, 'd>(
         }
         ResolvedArtifactGroup::TransitiveSetProjection(key) => ctx
             .compute(EnsureTransitiveSetProjectionKey::ref_cast(key))
-            .map(|v| Ok(EnsureArtifactGroupReady::TransitiveSet(v?.dupe()?)))
+            .map(|v| {
+                Ok(EnsureArtifactGroupReady::TransitiveSet(
+                    v?.as_ref().duped_err()?.values()?,
+                ))
+            })
             .right_future(),
     }
 }
@@ -542,7 +548,7 @@ pub struct EnsureTransitiveSetProjectionKey(pub TransitiveSetProjectionKey);
 
 #[async_trait]
 impl Key for EnsureTransitiveSetProjectionKey {
-    type Value = buck2_error::Result<ArtifactGroupValues>;
+    type Value = buck2_error::Result<DiceArtifactGroupValues>;
 
     async fn compute(
         &self,
@@ -609,7 +615,7 @@ impl Key for EnsureTransitiveSetProjectionKey {
             ctx.store_evaluation_data(EnsureTransitiveSetProjectionKeyActivationData {
                 time_span: time_span.end_now(),
             })?;
-            Ok(values)
+            Ok(DiceArtifactGroupValues::new(values))
         })()
     }
 
@@ -617,7 +623,7 @@ impl Key for EnsureTransitiveSetProjectionKey {
         EqualityBehavior::PrepareAndCompare {
             prepare: |cached, recomputed| {
                 if let (Ok(cached), Ok(recomputed)) = (cached, recomputed) {
-                    ArtifactGroupValues::prepare_same_set(cached, recomputed);
+                    DiceArtifactGroupValues::prepare_same_set(cached, recomputed);
                 }
             },
             compare: |x, y| match (x, y) {

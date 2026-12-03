@@ -571,6 +571,7 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
         })
         .unwrap()
     }
@@ -677,6 +678,7 @@ mod tests {
             eviction_policy,
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
         })
         .unwrap()
     }
@@ -913,6 +915,7 @@ mod tests {
             eviction_policy: Default::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
         })?;
         let (manager, _) = provider.create(configuration, DiceData::new()).await?;
         assert!(path.is_dir());

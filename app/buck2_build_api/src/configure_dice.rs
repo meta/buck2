@@ -41,6 +41,7 @@ use dice::PageOutPolicy;
 use starlark::pagable::DeferredFieldReadsEnabled;
 
 use crate::actions::execute::dice_data::SetInvalidationTrackingConfig;
+use crate::artifact_groups::ProjectionFingerprintsEnabled;
 use crate::build::detailed_aggregated_metrics::dice::SetDetailedAggregatedMetricsHandle;
 use crate::build::detailed_aggregated_metrics::events::DetailedAggregatedMetricsHandle;
 
@@ -57,6 +58,7 @@ pub struct DiceEngineConfiguration {
     eviction_policy: EvictionPolicy,
     defer_field_reads: bool,
     key_read_ahead: bool,
+    projection_fingerprints: bool,
 }
 
 /// Inputs used to resolve the settings shared by every root in an engine.
@@ -68,6 +70,8 @@ pub struct DiceEngineConfigurationInputs<'a> {
     pub defer_field_reads: bool,
     /// `hydration.key_read_ahead`.
     pub key_read_ahead: bool,
+    /// `hydration.projection_fingerprints`.
+    pub projection_fingerprints: bool,
 }
 
 impl DiceEngineConfiguration {
@@ -80,13 +84,15 @@ impl DiceEngineConfiguration {
             eviction_policy,
             defer_field_reads,
             key_read_ahead,
+            projection_fingerprints,
         } = inputs;
         let dice_state_path = match std::env::var_os("BUCK2_DICE_DB_PATH") {
             Some(path) => Some(PathBuf::from(path)),
             None => dice_state_path.map(Path::to_path_buf),
         };
-        // Backend overrides, deferred reads and key read-ahead apply only when paging is
-        // enabled.
+        // Backend overrides, deferred reads, key read-ahead and projection fingerprints apply
+        // only when paging is enabled.
+        let projection_fingerprints = projection_fingerprints && dice_state_path.is_some();
         let (pagable_storage_backend, defer_field_reads, key_read_ahead) =
             if dice_state_path.is_some() {
                 (
@@ -118,6 +124,7 @@ impl DiceEngineConfiguration {
             pagable_storage_backend,
             defer_field_reads,
             key_read_ahead,
+            projection_fingerprints,
         })
     }
 
@@ -151,6 +158,11 @@ impl DiceEngineConfiguration {
                 storage
                     .storage_context()
                     .get_or_init(|| DeferredFieldReadsEnabled);
+            }
+            if self.projection_fingerprints {
+                storage
+                    .storage_context()
+                    .get_or_init(|| ProjectionFingerprintsEnabled);
             }
             dice.set_pagable_storage(storage);
         }
@@ -233,6 +245,8 @@ pub async fn configure_dice_for_buck(
     defer_field_reads: bool,
     // Whether the paging store reads its key files ahead (`hydration.key_read_ahead`).
     key_read_ahead: bool,
+    // Whether a page-out fingerprints projection values (`hydration.projection_fingerprints`).
+    projection_fingerprints: bool,
 ) -> buck2_error::Result<(Arc<Dice>, BranchId)> {
     let engine_config = DiceEngineConfiguration::resolve(DiceEngineConfigurationInputs {
         dice_state_path,
@@ -241,6 +255,7 @@ pub async fn configure_dice_for_buck(
         eviction_policy,
         defer_field_reads,
         key_read_ahead,
+        projection_fingerprints,
     })?;
 
     let data = configure_dice_data_for_buck(DiceRootConfiguration {
@@ -278,6 +293,7 @@ mod tests {
             eviction_policy: EvictionPolicy::default(),
             defer_field_reads: false,
             key_read_ahead: false,
+            projection_fingerprints: false,
         }
     }
 
@@ -338,6 +354,7 @@ mod tests {
                 eviction_policy: EvictionPolicy::default(),
                 defer_field_reads: false,
                 key_read_ahead: true,
+                projection_fingerprints: true,
             })
         };
         assert!(resolve(Some(Path::new("dice-state")))?.key_read_ahead);

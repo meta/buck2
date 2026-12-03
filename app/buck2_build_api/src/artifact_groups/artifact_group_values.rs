@@ -32,9 +32,16 @@ use buck2_util::strong_hasher::StrongHash128;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
 use pagable::Pagable;
+use pagable::StorageState;
 use smallvec::SmallVec;
 use smallvec::smallvec;
 use strong_hash::StrongHash;
+
+/// Present in the context of a paging store whose page-outs store a fingerprint with the
+/// values of a transitive set projection (`hydration.projection_fingerprints`).
+pub struct ProjectionFingerprintsEnabled;
+
+impl StorageState for ProjectionFingerprintsEnabled {}
 
 /// The [`ArtifactValue`]s for an [`crate::artifact_groups::ArtifactGroup`].
 #[derive(Clone, Dupe, Allocative, Pagable)]

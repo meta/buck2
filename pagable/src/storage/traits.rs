@@ -631,9 +631,9 @@ pub trait PagableStorage: Send + Sync + 'static {
     /// covers the item's row and every arc row it references, including those
     /// another worker wrote during this page-out, and how many rows the call
     /// stored: the item's, and one for each arc that no other item had
-    /// claimed. The arcs it writes are left in `finished` until the caller
-    /// binds them with [`ArcSerCache::bind_covered`] once their rows have
-    /// committed.
+    /// claimed. The arcs it writes, also when it returns an error, are left in
+    /// `finished` until the caller binds them with [`ArcSerCache::bind_covered`]
+    /// once their rows have committed.
     ///
     /// `cancelled` is asked before each row is written. Once it returns true the
     /// item's row is not written and this returns [`PageOutError::Cancelled`].
@@ -670,12 +670,13 @@ pub trait PagableStorage: Send + Sync + 'static {
             .map(|arc| cache.get_or_insert(&**arc))
             .collect();
 
-        // Pushed once per item: a page-out writes about twenty arc rows per
-        // value, and a push per arc from every worker contends on one lock.
         // Holds every arc this item's row references, written here or by
         // another item still in progress, so that once this item is handed
         // back and its value evicted, nothing its row references is unbound.
-        let mut written = Vec::new();
+        let mut written = WrittenArcs {
+            finished,
+            arcs: Vec::new(),
+        };
         let mut arc_rows = 0;
         let mut tasks: Vec<Task> = item_arcs
             .iter()
@@ -701,7 +702,7 @@ pub trait PagableStorage: Send + Sync + 'static {
                         let Some((key, ticket)) = slot.wait() else {
                             return Err(not_written_elsewhere(cancelled));
                         };
-                        written.push((arc, key, ticket));
+                        written.arcs.push((arc, key, ticket));
                         continue;
                     };
 
@@ -751,16 +752,33 @@ pub trait PagableStorage: Send + Sync + 'static {
                     let (key, ticket) = resolve_and_store(self, data, &child_slots, cancelled)?;
                     arc_rows += 1;
                     slot.set_success(key, ticket);
-                    written.push((arc, key, ticket));
+                    written.arcs.push((arc, key, ticket));
                 }
             }
         }
 
-        if !written.is_empty() {
-            finished.unbound.lock().append(&mut written);
-        }
         let (key, ticket) = resolve_and_store(self, item_data, &item_slots, cancelled)?;
         Ok((key, ticket, arc_rows + 1))
+    }
+}
+
+/// The arcs an item has written, or has waited for another item to write. They go to
+/// the cache's list of arcs to bind when this is dropped.
+///
+/// Once per item, because a page-out writes about twenty arc rows per value, and a push
+/// per arc from every worker contends on one lock. However the item ends, because the
+/// row of an item that is handed back can reference an arc written by an item that
+/// then fails or is cancelled.
+struct WrittenArcs<'a> {
+    finished: &'a ArcSerCache,
+    arcs: Vec<UnboundArc>,
+}
+
+impl Drop for WrittenArcs<'_> {
+    fn drop(&mut self) {
+        if !self.arcs.is_empty() {
+            self.finished.unbound.lock().append(&mut self.arcs);
+        }
     }
 }
 

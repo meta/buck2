@@ -9,6 +9,7 @@
  */
 
 use std::any::TypeId;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::Barrier;
 use std::sync::Weak;
@@ -448,6 +449,53 @@ fn arc_a_handed_back_item_references_is_bindable() -> anyhow::Result<()> {
 
     gated.release.wait();
     writer.join().expect("writer thread should not panic")?;
+    Ok(())
+}
+
+/// A cancelled item has written some of its arcs by the time it stops, and the row of
+/// an item that was handed back before the cancellation can reference one of them
+/// through an arc of its own. That item's value may be evicted, so the arc must be
+/// bindable although the item that wrote it never finished.
+#[test]
+fn arc_a_cancelled_item_wrote_is_bindable() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::new(mem.handle());
+    let finished = ArcSerCache::new();
+    let shared = PartialPagableArc::new(ResidentArcValue(7));
+    let holder = PartialPagableArc::new(shared.dupe());
+
+    // The writer asks whether it is cancelled once it has written `shared`. Before it
+    // is told so, the referrer writes `holder`, whose row references `shared`, and is
+    // handed back.
+    let referrer = Cell::new(None);
+    let writer = try_page_out_item_ticketed(&storage, &finished, 0, &[&shared], &|| {
+        if storage.store_count.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        referrer.set(Some(page_out_item_ticketed(
+            &storage,
+            &finished,
+            1,
+            &[&holder],
+        )));
+        true
+    });
+    assert!(matches!(writer, Err(PageOutError::Cancelled)));
+    let referrer = referrer
+        .take()
+        .expect("the writer wrote `shared` before it was cancelled")?;
+
+    let holder_key = storage.fetch_data_blocking(&referrer)?.arcs[0];
+    let shared_key = storage.fetch_data_blocking(&holder_key)?.arcs[0];
+    finished.bind_covered(&storage, &storage.commit_frontier());
+    let bound = storage.arc_cache().get(
+        &TypeId::of::<PartialPagableArc<ResidentArcValue>>(),
+        &shared_key,
+    );
+    assert!(
+        bound.is_some_and(|arc| arc.identity() == ArcErase::identity(&shared)),
+        "the referrer was handed back, but the arc its row references is not bound"
+    );
     Ok(())
 }
 

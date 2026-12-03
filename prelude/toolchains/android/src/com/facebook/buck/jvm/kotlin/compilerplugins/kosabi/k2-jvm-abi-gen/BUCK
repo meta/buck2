@@ -19,6 +19,8 @@ _COMPAT_VERSION_MAP = {
     "2.5.0": "2.5.0",
     "2.5.0-RC2": "2.5.0",
 }
+# Kotlin 2.4.20 (JetBrains' Gradle-compatibility modules) uses the 2.4.21 bucket unchanged.
+_COMPAT_VERSION_MAP["2.4.20"] = "2.4.21"
 # Every 2.5.20 build (JetBrains' master compiler, e.g. 2.5.20-dev-6103) uses the 2.5.20 bucket.
 KOTLIN_VERSION = (
     "2.5.20"

@@ -33,6 +33,7 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.config.AnalysisFlags
 import org.jetbrains.kotlin.config.JvmClosureGenerationScheme
 import org.jetbrains.kotlin.config.KotlinCompilerVersion
 import org.jetbrains.kotlin.config.LanguageFeature
@@ -252,6 +253,8 @@ internal class InlineBodyStage : AbiGenStage {
             standInFiles[function]?.let(resolveStandIn)
             resolveImplicitTypesReadBy(function)
           },
+          optInArgumentMarkers =
+              output.session.languageVersionSettings.getFlag(AnalysisFlags.optIn).toSet(),
       )
       val kept = mutableListOf<FirFunction>()
       for (firFile in output.fir) {
@@ -322,6 +325,15 @@ internal class InlineBodyStage : AbiGenStage {
           check(rule.isKeepable(callee)) { "${functionDisplayName(callee)} is not keepable" }
           kept += callee
         }
+      }
+      for ((function, markers) in rule.optInArgumentMarkersOf) {
+        if (function !in keptFirFunctions) continue
+        messageCollector.report(
+            CompilerMessageSeverity.WARNING,
+            "kosabi inline bodies: the body of inline function `${functionDisplayName(function)}` " +
+                "is kept with ${markers.joinToString { "'$it'" }}, which the classpath does not " +
+                "show as an opt-in marker (a Kosabi stub); `-opt-in` names it, so it is kept as one.",
+        )
       }
       numberingPlaceholders += rule.numberingPlaceholders(keptFirFunctions)
     }

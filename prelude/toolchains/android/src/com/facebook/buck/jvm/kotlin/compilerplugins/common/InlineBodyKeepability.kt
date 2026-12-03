@@ -317,7 +317,13 @@ class InlineBodyKeepability(
     // Called before the rule reads a function's body, which can still be unresolved then (see
     // k2-jvm-abi-gen's lazily resolved stand-in sources).
     private val prepare: (FirFunction) -> Unit = {},
+    // Annotations that the compilation names in `-opt-in`: accepted as opt-in markers when their
+    // class does not show `@RequiresOptIn`, as a Kosabi stub of a dependency's marker does not.
+    private val optInArgumentMarkers: Set<String> = emptySet(),
 ) {
+  /** The [optInArgumentMarkers] that each function's signature or body carries. */
+  val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
+
   private val verdicts = HashMap<FirFunction, Boolean>()
   private val rejectDetails = HashMap<FirFunction, String>()
   private val inProgress = HashSet<FirFunction>()
@@ -2127,7 +2133,7 @@ class InlineBodyKeepability(
           is FirFunction -> element === function || element.symbol.isMemberOfLocalClass()
           is FirAnnotation ->
               annotationFqn(element)?.let { isKeepableAnnotation(it, pluginTriggerAnnotations) } ==
-                  true || isOptInMarker(element)
+                  true || isOptInMarker(element) || isOptInArgumentMarker(element)
           is FirWhenExpression -> !isWhenOverEnum(element) || whenMappingsReject == null
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
@@ -2173,6 +2179,21 @@ class InlineBodyKeepability(
       if (classId.asSingleFqName().asString() in pluginTriggerAnnotations) return false
       val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
       return REQUIRES_OPT_IN in symbol.resolvedAnnotationClassIds
+    }
+
+    // A marker's stub carries no `@RequiresOptIn`; the compilation's `-opt-in` naming it says the
+    // module uses it as a marker. Plugin triggers and Compose annotations stay rejected.
+    private fun isOptInArgumentMarker(element: FirAnnotation): Boolean {
+      val fqName = annotationFqn(element) ?: return false
+      if (
+          fqName !in optInArgumentMarkers ||
+              fqName in pluginTriggerAnnotations ||
+              isComposeAnnotation(element)
+      ) {
+        return false
+      }
+      optInArgumentMarkersOf.getOrPut(function) { sortedSetOf() } += fqName
+      return true
     }
 
     private fun annotationFqn(element: FirAnnotation): String? =

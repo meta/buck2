@@ -80,6 +80,9 @@ _EXCLUDES = [
 PrebuiltRustCompilerInfo = provider(
     fields = {
         "clippy_driver": RunInfo,
+        # Whether the tools are only on the machine running the build, like a
+        # `rustc` from PATH, so actions running them must stay local.
+        "local_only": bool,
         "rustc": RunInfo,
         "rustdoc": RunInfo,
     }
@@ -156,6 +159,7 @@ def prebuilt_sysroot_providers(ctx: AnalysisContext, dist: Artifact) -> list[Pro
             native_libs_src,
         ),
         category = "rust_sysroot_native_libs",
+        local_only = compiler.local_only,
     )
 
     return [

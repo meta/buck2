@@ -115,6 +115,7 @@ def _rustup_compiler_impl(ctx: AnalysisContext) -> list[Provider]:
         ),
         PrebuiltRustCompilerInfo(
             clippy_driver = tools["clippy-driver"],
+            local_only = False,
             rustc = tools["rustc"],
             rustdoc = tools["rustdoc"],
         ),

@@ -17,10 +17,15 @@ crates --libdir DIR --out DIR --private FILE [--exclude CRATE...] CRATE...
     Copies the rlib and rmeta of each CRATE in DIR to `libCRATE.rlib` and
     `libCRATE.rmeta` in OUT, without the hash in their names, and lists the
     paths of the other rlibs in DIR, except those of --exclude, in FILE.
+
+copy-sysroot --triple TRIPLE --out DIR -- RUSTC...
+    Copies the rlibs and rmetas of the standard library for TRIPLE out of the
+    sysroot of RUSTC into DIR, with rustup's layout.
 """
 
 import argparse
 import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -68,6 +73,25 @@ def _crates(
     private.write_text("".join(f"{file.as_posix()}\n" for file in others))
 
 
+def _copy_sysroot(rustc: list[str], triple: str, out: Path) -> None:
+    sysroot = subprocess.run(
+        [*rustc, "--print", "sysroot"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    relative = Path("lib", "rustlib", triple, "lib")
+    libdir = Path(sysroot) / relative
+    if not libdir.is_dir():
+        sys.exit(
+            f"The sysroot of `{' '.join(rustc)}`, {sysroot}, has no standard library "
+            f"for `{triple}`. With rustup, install it with `rustup target add {triple}`."
+        )
+    (out / relative).mkdir(parents=True)
+    for file in libdir.iterdir():
+        if file.suffix in (".rlib", ".rmeta"):
+            # A copy rather than a symlink, so that a different standard
+            # library is a different input to the actions using it.
+            shutil.copyfile(file, out / relative / file.name)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -80,12 +104,18 @@ def main() -> None:
     crates.add_argument("--private", type=Path, required=True)
     crates.add_argument("--exclude", action="append", default=[])
     crates.add_argument("crates", nargs="+")
+    copy_sysroot = commands.add_parser("copy-sysroot")
+    copy_sysroot.add_argument("--triple", required=True)
+    copy_sysroot.add_argument("--out", type=Path, required=True)
+    copy_sysroot.add_argument("rustc", nargs="+")
     args = parser.parse_args()
 
     if args.command == "extract":
         _extract(args.out, args.archives)
     elif args.command == "crates":
         _crates(args.libdir, args.crates, args.exclude, args.out, args.private)
+    elif args.command == "copy-sysroot":
+        _copy_sysroot(args.rustc, args.triple, args.out)
 
 
 if __name__ == "__main__":

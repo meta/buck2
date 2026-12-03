@@ -1637,6 +1637,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           firFiles,
           configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT)
               ?: configuration.languageVersionSettings.jvmDefaultMode.isEnabled,
+          configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT_PATHS).orEmpty(),
       )
       // Compose ABI emulation reads composable bodies (the applier inference runs on them
       // below), so body skipping stays off while it is enabled.

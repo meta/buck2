@@ -213,15 +213,25 @@ internal class StandInSources(
    * that inherits a member body delegates to `DefaultImpls`. A dependency's class file carries it
    * in its metadata; for a stand-in's source FIR it is unset, which the backend reads as "not JVM
    * default", so every implementing class got delegations (and bridges) that the class compiled
-   * against the dependency's jar does not have.
+   * against the dependency's jar does not have. A stand-in under a prefix of [byPathPrefix]
+   * (`standInJvmDefaultPaths`, the longest prefix first) follows that prefix's mode instead: the
+   * stand-ins can come from modules compiled in different modes.
    */
   @OptIn(DirectDeclarationsAccess::class)
-  fun recordJvmDefaultMode(firFiles: List<FirFile>, jvmDefaultEnabled: Boolean) {
+  fun recordJvmDefaultMode(
+      firFiles: List<FirFile>,
+      jvmDefaultEnabled: Boolean,
+      byPathPrefix: List<Pair<String, Boolean>> = emptyList(),
+  ) {
+    val longestFirst = byPathPrefix.sortedByDescending { it.first.length }
     for (firFile in firFiles) {
-      if (firFile.sourceFile?.path !in paths) continue
+      val path = firFile.sourceFile?.path
+      if (path !in paths) continue
+      val enabled =
+          longestFirst.firstOrNull { isUnder(path!!, it.first) }?.second ?: jvmDefaultEnabled
       forEachClass(firFile.declarations) { firClass ->
         if (firClass.classKind == ClassKind.INTERFACE) {
-          firClass.isNewPlaceForBodyGeneration = jvmDefaultEnabled
+          firClass.isNewPlaceForBodyGeneration = enabled
         }
       }
     }
@@ -275,6 +285,12 @@ internal class StandInSources(
               .forEach { file -> file.declarations.filterIsInstance<IrClass>().forEach(::visit) }
         }
       }
+
+  /** Whether [path] is [prefix] or lies under it: `/src/a` does not cover `/src/a.jvm/B.kt`. */
+  private fun isUnder(path: String, prefix: String): Boolean {
+    val dir = prefix.trimEnd('/')
+    return path == dir || path.startsWith("$dir/")
+  }
 
   @OptIn(DirectDeclarationsAccess::class)
   private fun forEachClass(declarations: List<FirDeclaration>, action: (FirRegularClass) -> Unit) {

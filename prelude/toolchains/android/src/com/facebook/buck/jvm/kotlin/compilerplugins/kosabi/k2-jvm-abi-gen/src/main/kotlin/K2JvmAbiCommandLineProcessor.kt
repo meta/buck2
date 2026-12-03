@@ -159,6 +159,16 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val STAND_IN_JVM_DEFAULT_PATHS_OPTION: CliOption = CliOption(
+        "standInJvmDefaultPaths",
+        "<path>",
+        "A file of `<mode> <path prefix>` lines (mode: enable|no-compatibility|disable): stand-ins " +
+            "under a prefix follow that `-jvm-default` mode, the longest prefix first; the other " +
+            "stand-ins follow `standInJvmDefault`. For stand-ins from modules compiled in different " +
+            "modes.",
+        false,
+    )
+
     val DRAFT_OPTION: CliOption = CliOption(
         "draft",
         "true|false",
@@ -192,6 +202,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         STAND_IN_CLASSES_DIR_OPTION,
         LAZY_STAND_INS_OPTION,
         STAND_IN_JVM_DEFAULT_OPTION,
+        STAND_IN_JVM_DEFAULT_PATHS_OPTION,
         DRAFT_OPTION,
     )
 
@@ -241,20 +252,38 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
       STAND_IN_CLASSES_DIR_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR, value)
       STAND_IN_JVM_DEFAULT_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT, jvmDefaultMode(value))
+      STAND_IN_JVM_DEFAULT_PATHS_OPTION ->
           configuration.put(
-              K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT,
-              when (value) {
-                "enable",
-                "no-compatibility" -> true
-                "disable" -> false
-                else ->
-                    throw CliOptionProcessingException(
-                        "Unknown standInJvmDefault: $value (expected enable|no-compatibility|disable)",
-                    )
-              },
+              K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT_PATHS,
+              java.io
+                  .File(value)
+                  .readLines()
+                  .map { it.trim() }
+                  .filter { it.isNotEmpty() }
+                  .map {
+                    val parts = it.split(Regex("\\s+"), limit = 2)
+                    if (parts.size != 2) {
+                      throw CliOptionProcessingException(
+                          "standInJvmDefaultPaths: expected `<mode> <path prefix>`, got `$it`",
+                      )
+                    }
+                    parts[1] to jvmDefaultMode(parts[0])
+                  },
           )
       DRAFT_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.DRAFT, value == "true")
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }
+
+  private fun jvmDefaultMode(value: String): Boolean =
+      when (value) {
+        "enable",
+        "no-compatibility" -> true
+        "disable" -> false
+        else ->
+            throw CliOptionProcessingException(
+                "Unknown -jvm-default mode: $value (expected enable|no-compatibility|disable)",
+            )
+      }
 }

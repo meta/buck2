@@ -62,6 +62,10 @@ object K2JvmAbiConfigurationKeys {
   val STAND_IN_JVM_DEFAULT: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("stand-in interfaces compiled with JVM default methods")
 
+  /** Per stand-in path prefix: whether that module's interfaces have JVM default methods. */
+  val STAND_IN_JVM_DEFAULT_PATHS: CompilerConfigurationKey<List<Pair<String, Boolean>>> =
+      CompilerConfigurationKey.create("-jvm-default modes of stand-in sources by path prefix")
+
   val DRAFT: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create(
           "write a draft ABI instead of failing on missing dependencies",

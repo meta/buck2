@@ -32,6 +32,10 @@ use buck2_util::strong_hasher::StrongHash128;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
 use pagable::Pagable;
+use pagable::PagableDeserialize;
+use pagable::PagableDeserializer;
+use pagable::PagableSerialize;
+use pagable::PagableSerializer;
 use pagable::StorageState;
 use smallvec::SmallVec;
 use smallvec::smallvec;
@@ -44,8 +48,30 @@ pub struct ProjectionFingerprintsEnabled;
 impl StorageState for ProjectionFingerprintsEnabled {}
 
 /// The [`ArtifactValue`]s for an [`crate::artifact_groups::ArtifactGroup`].
-#[derive(Clone, Dupe, Allocative, Pagable)]
+#[derive(Clone, Dupe, Allocative)]
 pub struct ArtifactGroupValues(pub(super) Arc<ArtifactGroupValuesData>);
+
+impl PagableSerialize for ArtifactGroupValues {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        // A stored set has its fingerprint, so that one read back is compared by it.
+        if serializer
+            .storage_context()
+            .get::<ProjectionFingerprintsEnabled>()
+            .is_some()
+        {
+            self.fingerprint();
+        }
+        self.0.pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for ArtifactGroupValues {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        Ok(Self(Arc::pagable_deserialize(deserializer)?))
+    }
+}
 
 impl ArtifactGroupValues {
     /// Create a new instance of ArtifactGroupValues for a TransitiveSetProjection. This expects
@@ -152,6 +178,11 @@ impl ArtifactGroupValues {
         self.0.fingerprint()
     }
 
+    /// Whether both sets hold equal artifacts and values of their own, and the very same
+    /// children.
+    ///
+    /// A child is the value of another projection, of which DICE keeps one, so while nothing
+    /// is paged out an equal child is the very same child.
     pub fn shallow_equals(&self, other: &Self) -> bool {
         let this = &self.0;
         let other = &other.0;
@@ -161,6 +192,48 @@ impl ArtifactGroupValues {
                 .children
                 .iter()
                 .eq_by(&other.children, |x, y| Arc::ptr_eq(&x.0, &y.0))
+    }
+
+    /// Whether `shallow_equals` could say no for equal sets: it does where a child is not
+    /// the very same, and a child that was paged out is read back as another one. Such a
+    /// child has a fingerprint.
+    fn may_equal_a_paged_out_child(&self, other: &Self) -> bool {
+        let has_fingerprint = |set: &Self| set.0.fingerprint.get().is_some();
+        self.0.values == other.0.values
+            && self.0.children.len() == other.0.children.len()
+            && self
+                .0
+                .children
+                .iter()
+                .zip(other.0.children.iter())
+                .any(|(child, other_child)| {
+                    !Arc::ptr_eq(&child.0, &other_child.0)
+                        && (has_fingerprint(child) || has_fingerprint(other_child))
+                })
+    }
+
+    /// Called before `cached.same_set(recomputed)`, with both sets in memory, on the thread
+    /// that recomputed the value.
+    ///
+    /// Computes the fingerprints `same_set` needs, which it must not compute itself. A
+    /// daemon that has paged nothing out needs none.
+    pub(super) fn prepare_same_set(cached: &Self, recomputed: &Self) {
+        if cached.0.fingerprint.get().is_some() {
+            // A page-out or an earlier comparison gave the cached set its fingerprint.
+            recomputed.fingerprint();
+        } else if cached.may_equal_a_paged_out_child(recomputed) {
+            cached.fingerprint();
+            recomputed.fingerprint();
+        }
+    }
+
+    /// Whether both are the same set: by fingerprint where both have one, and otherwise as
+    /// `shallow_equals`.
+    pub(super) fn same_set(&self, other: &Self) -> bool {
+        match (self.0.fingerprint.get(), other.0.fingerprint.get()) {
+            (Some(fingerprint), Some(other_fingerprint)) => fingerprint == other_fingerprint,
+            _ => self.shallow_equals(other),
+        }
     }
 }
 
@@ -773,6 +846,61 @@ mod tests {
             .unwrap();
         // Dropping the sets is a call per set.
         std::mem::forget(fingerprinted);
+    }
+
+    #[test]
+    fn test_same_set_without_a_page_out() {
+        let child = set(&[artifact("a2")], &[]);
+        let cached = set(&[artifact("a1")], &[&child]);
+
+        let recomputed = set(&[artifact("a1")], &[&child]);
+        ArtifactGroupValues::prepare_same_set(&cached, &recomputed);
+        assert!(cached.same_set(&recomputed));
+        let changed = set(&[artifact("a1")], &[&set(&[artifact("a3")], &[])]);
+        ArtifactGroupValues::prepare_same_set(&cached, &changed);
+        assert!(!cached.same_set(&changed));
+        assert!(
+            [&cached, &recomputed, &changed, &child]
+                .iter()
+                .all(|set| set.0.fingerprint.get().is_none()),
+            "no fingerprint should be computed for sets that were never paged out"
+        );
+    }
+
+    #[test]
+    fn test_same_set_after_a_page_out() {
+        // A page-out gives the sets it writes their fingerprints, and a set read back is
+        // another allocation.
+        let stored = |set: ArtifactGroupValues| {
+            set.fingerprint();
+            set
+        };
+        let cached = stored(set(&[artifact("a1")], &[&set(&[artifact("a2")], &[])]));
+        let recomputed = set(&[artifact("a1")], &[&set(&[artifact("a2")], &[])]);
+        ArtifactGroupValues::prepare_same_set(&cached, &recomputed);
+        assert!(cached.same_set(&recomputed));
+
+        let changed = set(&[artifact("a1")], &[&set(&[artifact("a3")], &[])]);
+        ArtifactGroupValues::prepare_same_set(&cached, &changed);
+        assert!(!cached.same_set(&changed));
+    }
+
+    #[test]
+    fn test_same_set_with_only_a_child_paged_out() {
+        // This page-out was cancelled after it wrote the child and before the set above it.
+        let child = set(&[artifact("a2")], &[]);
+        child.fingerprint();
+        let cached = set(&[artifact("a1")], &[&child]);
+        let read_back = set(&[artifact("a2")], &[]);
+        let recomputed = set(&[artifact("a1")], &[&read_back]);
+
+        assert!(!cached.same_set(&recomputed), "not prepared");
+        ArtifactGroupValues::prepare_same_set(&cached, &recomputed);
+        assert!(cached.same_set(&recomputed));
+
+        let changed = set(&[artifact("a1")], &[&set(&[artifact("a3")], &[])]);
+        ArtifactGroupValues::prepare_same_set(&cached, &changed);
+        assert!(!cached.same_set(&changed));
     }
 
     #[test]

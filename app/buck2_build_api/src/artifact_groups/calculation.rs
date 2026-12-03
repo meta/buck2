@@ -614,10 +614,17 @@ impl Key for EnsureTransitiveSetProjectionKey {
     }
 
     fn equality_behavior() -> EqualityBehavior<Self::Value> {
-        EqualityBehavior::Compare(|x, y| match (x, y) {
-            (Ok(x), Ok(y)) => x.shallow_equals(y),
-            _ => false,
-        })
+        EqualityBehavior::PrepareAndCompare {
+            prepare: |cached, recomputed| {
+                if let (Ok(cached), Ok(recomputed)) = (cached, recomputed) {
+                    ArtifactGroupValues::prepare_same_set(cached, recomputed);
+                }
+            },
+            compare: |x, y| match (x, y) {
+                (Ok(x), Ok(y)) => x.same_set(y),
+                _ => false,
+            },
+        }
     }
 
     fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {

@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use allocative::Allocative;
 use async_trait::async_trait;
+use buck2_build_api::artifact_groups::ProjectionFingerprintsEnabled;
 use derive_more::Display;
 use dice::ActivationData;
 use dice::ActivationTracker;
@@ -95,13 +96,21 @@ impl Key for Input {
 }
 
 /// A DICE that pages every value out when asked to and evicts it, with the storage it pages to.
-pub(crate) fn paging_dice(defer_reads: bool) -> (Arc<Dice>, InMemoryPagableStorage) {
+pub(crate) fn paging_dice(
+    defer_reads: bool,
+    projection_fingerprints: bool,
+) -> (Arc<Dice>, InMemoryPagableStorage) {
     let backing = InMemoryPagableStorage::new();
     let mut storage = dice::DiceStorage::new(backing.handle());
     if defer_reads {
         storage
             .storage_context()
             .get_or_init(|| DeferredFieldReadsEnabled);
+    }
+    if projection_fingerprints {
+        storage
+            .storage_context()
+            .get_or_init(|| ProjectionFingerprintsEnabled);
     }
     storage.set_page_out_policy(PageOutPolicy::OncePerValue);
     storage.set_eviction_policy(EvictionPolicy::OnIdle(EvictionStrategy::Default));

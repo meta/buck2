@@ -274,7 +274,7 @@ async fn check_output_equality(
     drop_storage_before_demand: bool,
     count: usize,
 ) -> anyhow::Result<()> {
-    let (dice, backing) = paging_dice(defer_reads);
+    let (dice, backing) = paging_dice(defer_reads, false);
     let root = dice.new_root().await;
     let tracker = Arc::new(Tracker::default());
     let data = || user_data(&tracker);

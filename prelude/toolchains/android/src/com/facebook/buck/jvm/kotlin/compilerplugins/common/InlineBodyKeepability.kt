@@ -887,7 +887,8 @@ class InlineBodyKeepability(
    * Whether [function]'s body declares a named local function: it compiles to a private static
    * helper (`nested$inner`, ground truth by javap) that the stubber cannot name exactly, so such
    * donors fail closed. Lambdas and anonymous objects generate numbered classes instead, which the
-   * numbering side effect reproduces exactly.
+   * numbering side effect reproduces exactly. The members of an anonymous object or a local class
+   * (its constructor, accessors and functions) compile into that class.
    */
   private fun hasNestedNamedFunction(function: FirFunction): Boolean {
     val body = function.body ?: return false
@@ -896,6 +897,7 @@ class InlineBodyKeepability(
         object : FirVisitorVoid() {
           override fun visitElement(element: FirElement) {
             if (found) return
+            if (element is FirClass) return
             if (element is FirFunction && element !is FirAnonymousFunction) {
               found = true
               return

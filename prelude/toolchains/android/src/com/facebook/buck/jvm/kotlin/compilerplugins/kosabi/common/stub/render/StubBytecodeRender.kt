@@ -270,6 +270,14 @@ object StubBytecodeRender {
         stub.superClass(),
         stub.interfaces(),
     )
+    if (stub.type == KStub.Type.ANNOTATION && stub.requiresOptIn) {
+      // `kotlin.RequiresOptIn` has binary retention. The marker's own level is unknown; WARNING
+      // never fails a use site the full compile accepts.
+      classWriter.visitAnnotation(REQUIRES_OPT_IN_DESCRIPTOR, false)?.apply {
+        visitEnum("level", REQUIRES_OPT_IN_LEVEL_DESCRIPTOR, "WARNING")
+        visitEnd()
+      }
+    }
 
     stub.apply {
       if (type == KStub.Type.TOP_LEVEL_DECLARATION) {
@@ -300,3 +308,7 @@ object StubBytecodeRender {
     }
   }
 }
+
+private const val REQUIRES_OPT_IN_DESCRIPTOR = "Lkotlin/RequiresOptIn;"
+
+private const val REQUIRES_OPT_IN_LEVEL_DESCRIPTOR = "Lkotlin/RequiresOptIn\$Level;"

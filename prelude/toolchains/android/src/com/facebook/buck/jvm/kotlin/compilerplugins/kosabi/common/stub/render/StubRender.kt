@@ -106,6 +106,13 @@ private fun KStub.renderType(stubType: KStub.Type): TypeSpec {
       }
       .stubGenericTypes(genericTypes, typeVariableList)
       .apply {
+        if (stubType == ANNOTATION && requiresOptIn) {
+          addAnnotation(
+              AnnotationSpec.builder(ClassName("kotlin", "RequiresOptIn"))
+                  .addMember("level = %T.WARNING", ClassName("kotlin", "RequiresOptIn", "Level"))
+                  .build(),
+          )
+        }
         stubAnnotations.forEach { annotation ->
           addAnnotation(
               AnnotationSpec.builder(ClassName(annotation.pkg, annotation.name))

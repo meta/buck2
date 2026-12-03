@@ -30,6 +30,17 @@ androidx.compose.material3:material3
 androidx.compose.ui:ui-tooling-preview
 ```
 
+A Gradle project can pass its version catalog instead of a list:
+
+```sh
+python3 path/to/buck2/tools/maven_to_buck/maven_to_buck.py \
+    gradle/libs.versions.toml --out app/libs --package //app/libs
+```
+
+Every entry in its `[libraries]` is read, in any of the catalog's forms, with versions from
+`[versions]`; `[bundles]` and `[plugins]` are ignored. Reading a catalog needs Python 3.11 or
+newer.
+
 It resolves the compile and runtime dependencies of those libraries and writes one BUCK file per
 artifact, such as `app/libs/androidx/activity/activity-ktx/BUCK`. Depend on
 `//app/libs/androidx/activity/activity-ktx:activity-ktx`.

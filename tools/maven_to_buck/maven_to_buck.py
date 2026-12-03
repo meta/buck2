@@ -9,7 +9,8 @@
 
 """Generate BUCK files for Maven dependencies.
 
-Reads Maven coordinates (`group:artifact:version`, one per line, `#` starts a comment), resolves
+Reads Maven coordinates (`group:artifact:version`, one per line, `#` starts a comment, or the
+`[libraries]` of a Gradle version catalog such as `gradle/libs.versions.toml`), resolves
 their compile and runtime dependencies from Maven repositories, and writes one `BUCK` file per
 artifact: `remote_file` targets for the artifact and its sources, and a `prebuilt_jar` or
 `android_prebuilt_aar` that depends on the artifact's own dependencies.
@@ -40,6 +41,11 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    tomllib = None
 
 logger: logging.Logger = logging.getLogger(__name__)
 
@@ -522,6 +528,51 @@ def parse_deps_file(text: str) -> list[tuple[str, str, str]]:
     return roots
 
 
+def _catalog_version(version: object, versions: dict[str, object], alias: str) -> str:
+    """A catalog version: a string, a `{ ref = ... }` into `[versions]`, or a rich version, of
+    which the strict, required or preferred version is taken."""
+    if isinstance(version, dict) and "ref" in version:
+        if version["ref"] not in versions:
+            raise SystemExit(f"error: library `{alias}`: no `{version['ref']}` in [versions]")
+        version = versions[version["ref"]]
+    if isinstance(version, dict):
+        version = version.get("strictly") or version.get("require") or version.get("prefer") or ""
+    if not isinstance(version, str):
+        raise SystemExit(f"error: library `{alias}`: unsupported version `{version}`")
+    return version.split("!!")[0]  # `1.0!!` is Gradle's short form of `strictly = "1.0"`
+
+
+def _catalog_library(alias: str, library: object, versions: dict[str, object]) -> tuple[str, str, str]:
+    if isinstance(library, str):  # "group:artifact:version" or "group:artifact"
+        library = dict(zip(("group", "name", "version"), library.split(":", 2)))
+    if not isinstance(library, dict):
+        raise SystemExit(f"error: library `{alias}`: expected a string or a table")
+    module = library.get("module")
+    group, _, name = module.partition(":") if isinstance(module, str) else (library.get("group"), "", library.get("name"))
+    if not isinstance(group, str) or not isinstance(name, str) or not group or not name or ":" in name:
+        raise SystemExit(f"error: library `{alias}`: expected a group and a name")
+    return (group, name, _catalog_version(library.get("version", ""), versions, alias))
+
+
+def parse_version_catalog(text: str) -> list[tuple[str, str, str]]:
+    """Reads the `[libraries]` of a Gradle version catalog, such as `gradle/libs.versions.toml`.
+    The version is empty for a library without one, which a BOM among them versions (see
+    `split_platforms`)."""
+    if tomllib is None:
+        raise SystemExit("error: reading a version catalog needs Python 3.11 or newer")
+    try:
+        catalog = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"error: {e}") from e
+    versions = catalog.get("versions", {})
+    return [_catalog_library(alias, library, versions) for alias, library in catalog.get("libraries", {}).items()]
+
+
+def read_roots(path: Path) -> list[tuple[str, str, str]]:
+    text = path.read_text()
+    return parse_version_catalog(text) if path.suffix == ".toml" else parse_deps_file(text)
+
+
 def write_buck_files(files: dict[GA, str], out: Path, prune: bool) -> tuple[int, int]:
     """Writes one BUCK file per artifact under `out`; returns (written, stale)."""
     written = set()
@@ -540,7 +591,11 @@ def write_buck_files(files: dict[GA, str], out: Path, prune: bool) -> tuple[int,
 def _args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument(
-        "deps_file", help="Maven coordinates, one `group:artifact:version` per line, or `group:artifact` when a BOM in the list manages the version"
+        "deps_file",
+        help=(
+            "Maven coordinates, one `group:artifact:version` per line, or `group:artifact` when a BOM in the list"
+            " manages the version; or a Gradle version catalog (`.toml`)"
+        ),
     )
     parser.add_argument("--out", required=True, help="directory to write the BUCK files to")
     parser.add_argument("--package", required=True, help="Buck package of --out, for example //app/libs")
@@ -560,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _args(argv)
     repos = Repos(args.repo or DEFAULT_REPOS, http_fetcher(Path(args.cache) if args.cache else None), args.mirror)
     reader = PomReader(repos)
-    libraries, platform = split_platforms(parse_deps_file(Path(args.deps_file).read_text()), reader)
+    libraries, platform = split_platforms(read_roots(Path(args.deps_file)), reader)
     graph = resolve(libraries, reader, platform)
     package = args.package.rstrip("/")
     with concurrent.futures.ThreadPoolExecutor(16) as pool:

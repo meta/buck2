@@ -240,6 +240,59 @@ class FilesTest(unittest.TestCase):
             with self.assertRaises(SystemExit, msg=bad):
                 m.parse_deps_file(bad)
 
+    def test_parse_version_catalog(self) -> None:
+        catalog = """
+[versions]
+core = "1.13.1"
+room = { require = "2.6.1" }
+kotlin = "2.1.0!!"
+
+[libraries]
+core = { module = "androidx.core:core-ktx", version.ref = "core" }
+room = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
+stdlib = { module = "org.jetbrains.kotlin:kotlin-stdlib", version.ref = "kotlin" }
+okhttp = "com.squareup.okhttp3:okhttp:4.12.0"
+compose-bom = { module = "androidx.compose:compose-bom", version = "2025.01.00" }
+material3 = { module = "androidx.compose.material3:material3" }
+ui = "androidx.compose.ui:ui"
+junit = { module = "junit:junit", version = { strictly = "4.13.2" } }
+
+[bundles]
+compose = ["material3", "ui"]
+
+[plugins]
+ksp = { id = "com.google.devtools.ksp", version = "2.1.0-1.0.29" }
+"""
+        self.assertEqual(
+            m.parse_version_catalog(catalog),
+            [
+                ("androidx.core", "core-ktx", "1.13.1"),
+                ("androidx.room", "room-runtime", "2.6.1"),
+                ("org.jetbrains.kotlin", "kotlin-stdlib", "2.1.0"),
+                ("com.squareup.okhttp3", "okhttp", "4.12.0"),
+                ("androidx.compose", "compose-bom", "2025.01.00"),
+                ("androidx.compose.material3", "material3", ""),
+                ("androidx.compose.ui", "ui", ""),
+                ("junit", "junit", "4.13.2"),
+            ],
+        )
+        for bad in (
+            '[libraries]\na = { module = "g:a", version.ref = "missing" }',
+            '[libraries]\na = { module = "g" }',
+            '[libraries]\na = "g"',
+            "[libraries\n",
+        ):
+            with self.assertRaises(SystemExit, msg=bad):
+                m.parse_version_catalog(bad)
+
+    def test_read_roots_by_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            toml, txt = Path(d) / "libs.versions.toml", Path(d) / "deps.txt"
+            toml.write_text('[libraries]\na = "g:a:1"\n')
+            txt.write_text("g:b:2\n")
+            self.assertEqual(m.read_roots(toml), [("g", "a", "1")])
+            self.assertEqual(m.read_roots(txt), [("g", "b", "2")])
+
     def test_write_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             out = Path(d)

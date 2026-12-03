@@ -33,6 +33,7 @@ use std::time::Instant;
 use bytesize::ByteSize;
 use pagable::ReadTimedOut;
 use pagable::arc_erase::ArcEraseDyn;
+use pagable::storage::data::ContentHash;
 use pagable::storage::data::DataKey;
 use pagable::storage::data::PagableData;
 use pagable::storage::traits::CommitFrontier;
@@ -366,7 +367,7 @@ struct ShardWriteState {
     max_rows: usize,
     max_bytes: usize,
     /// The buffer that producers enqueue writes into. Once full it's moved to pending_buffers
-    active_buffer: Vec<(DataKey, Vec<u8>)>,
+    active_buffer: Vec<(ContentHash, Vec<u8>)>,
     /// First sequence number of each buffer holding rows not yet committed,
     /// oldest first. Pushed with a buffer's first row and popped when it
     /// commits, which stays in step only because a buffer is never published
@@ -377,9 +378,9 @@ struct ShardWriteState {
     active_bytes: usize,
     /// Empty buffers available to replace active_buffer once it becomes pending.
     /// May grow dynamically during page-out; flush and release_memory trim extras.
-    spare_buffers: Vec<Vec<(DataKey, Vec<u8>)>>,
+    spare_buffers: Vec<Vec<(ContentHash, Vec<u8>)>>,
     /// Buffers that are full and ready to be written to the database by the writer thread
-    pending_buffers: VecDeque<Vec<(DataKey, Vec<u8>)>>,
+    pending_buffers: VecDeque<Vec<(ContentHash, Vec<u8>)>>,
     /// Published buffers not yet committed, the one being written included,
     /// before producers block; see [`DEFAULT_QUEUE_DEPTH`].
     queue_depth: usize,
@@ -720,7 +721,7 @@ impl Shard {
     }
 
     #[inline]
-    fn enqueue(&self, item: (DataKey, Vec<u8>)) -> anyhow::Result<u64> {
+    fn enqueue(&self, item: (ContentHash, Vec<u8>)) -> anyhow::Result<u64> {
         self.inner.enqueue(item)
     }
 }
@@ -786,7 +787,7 @@ impl ShardInner {
     /// Buffers `item` and returns its sequence number, assigned under the
     /// state lock so the shard's rows are in sequence order.
     #[inline]
-    fn enqueue(&self, item: (DataKey, Vec<u8>)) -> anyhow::Result<u64> {
+    fn enqueue(&self, item: (ContentHash, Vec<u8>)) -> anyhow::Result<u64> {
         let mut state = self.write_state.lock().expect("lock poisoned");
         Self::check_error(&state)?;
         state = self.queue_full_active_for_later_flush(state)?;
@@ -912,7 +913,7 @@ impl ShardInner {
         }
     }
 
-    fn write_items_impl(&self, items: &[(DataKey, Vec<u8>)]) -> anyhow::Result<()> {
+    fn write_items_impl(&self, items: &[(ContentHash, Vec<u8>)]) -> anyhow::Result<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -1169,10 +1170,11 @@ impl PagableStorage for SqliteBackedPagableStorage {
     }
 
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
-        let key = data.compute_key();
+        let content = data.content_hash();
+        let key = DataKey::from_content_hash(content);
         let bytes = Self::encode_pagable_data(&data);
         let shard = self.shard_index(&key);
-        let seq = self.shards[shard].enqueue((key, bytes))?;
+        let seq = self.shards[shard].enqueue((content, bytes))?;
         Ok((key, WriteTicket::new(shard, seq)))
     }
 
@@ -1223,6 +1225,14 @@ fn data_key_parts(key: DataKey) -> (i64, i64) {
     ((key.get() as u64) as i64, ((key.get() >> 64) as u64) as i64)
 }
 
+/// The two halves of a content hash, as the key file records them.
+fn hash_parts(hash: ContentHash) -> (i64, i64) {
+    (
+        (hash.get() as u64) as i64,
+        ((hash.get() >> 64) as u64) as i64,
+    )
+}
+
 /// Gives `items` the row ids from `first_id` on, in the order given, records each key with
 /// its row id, and writes the value of every key the shard did not already hold.
 ///
@@ -1230,7 +1240,7 @@ fn data_key_parts(key: DataKey) -> (i64, i64) {
 /// way.
 fn insert_items(
     tx: &rusqlite::Transaction<'_>,
-    items: &[(DataKey, Vec<u8>)],
+    items: &[(ContentHash, Vec<u8>)],
     first_id: u64,
     stop: &AtomicBool,
 ) -> anyhow::Result<()> {
@@ -1246,7 +1256,7 @@ fn insert_items(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let (key_lo, key_hi) = data_key_parts(items[i].0);
+        let (key_lo, key_hi) = hash_parts(items[i].0);
         is_new[i] = insert_key.execute(rusqlite::params![key_lo, key_hi, id(i)])? == 1;
     }
 
@@ -1258,7 +1268,7 @@ fn insert_items(
         if is_new[i] {
             insert_value
                 .execute(rusqlite::params![id(i), bytes])
-                .map_err(|error| insert_error(tx, error, key, bytes.len()))?;
+                .map_err(|error| insert_error(tx, error, *key, bytes.len()))?;
         }
     }
     Ok(())
@@ -1268,7 +1278,7 @@ fn insert_items(
 fn insert_error(
     conn: &Connection,
     error: rusqlite::Error,
-    key: &DataKey,
+    hash: ContentHash,
     value_bytes: usize,
 ) -> anyhow::Error {
     if matches!(
@@ -1278,7 +1288,7 @@ fn insert_error(
     ) && let Ok(limit) = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
     {
         return anyhow::Error::new(error).context(format!(
-            "SQLite rejected the page-out insert of {key:?}: its serialized value is {} ({} bytes); SQLITE_LIMIT_LENGTH is {} ({} bytes)",
+            "SQLite rejected the page-out insert of the row with content hash {hash:?}: its serialized value is {} ({} bytes); SQLITE_LIMIT_LENGTH is {} ({} bytes)",
             ByteSize::b(value_bytes as u64).display().iec(),
             value_bytes,
             ByteSize::b(limit as u64).display().iec(),
@@ -1329,7 +1339,7 @@ mod tests {
     fn data_in_shard(shard_id: u128, label: &str) -> PagableData {
         (0..10000)
             .map(|i| pagable_data(format!("{label}-{i}").as_bytes(), Vec::new()))
-            .find(|data| data.compute_key().get() % NUM_SHARDS as u128 == shard_id)
+            .find(|data| data.content_hash().get() % NUM_SHARDS as u128 == shard_id)
             .expect("fixture should find a key in the requested shard")
     }
 
@@ -1760,7 +1770,7 @@ mod tests {
         };
         state
             .active_buffer
-            .push((DataKey::testing_new(1), Vec::new()));
+            .push((ContentHash::testing_new(1), Vec::new()));
         state.active_bytes = 99;
         assert!(
             !state.is_full_at(2, 100),
@@ -1781,8 +1791,8 @@ mod tests {
             state.max_bytes = 19;
         }
 
-        shard.enqueue((DataKey::testing_new(1), vec![0u8; 7]))?;
-        shard.enqueue((DataKey::testing_new(2), vec![0u8; 11]))?;
+        shard.enqueue((ContentHash::testing_new(1), vec![0u8; 7]))?;
+        shard.enqueue((ContentHash::testing_new(2), vec![0u8; 11]))?;
 
         let state = shard.inner.write_state.lock().expect("lock poisoned");
         assert_eq!(
@@ -1792,7 +1802,7 @@ mod tests {
         );
         assert_eq!(2, state.active_buffer.len());
         drop(state);
-        shard.enqueue((DataKey::testing_new(3), vec![0u8; 1]))?;
+        shard.enqueue((ContentHash::testing_new(3), vec![0u8; 1]))?;
         let state = shard.inner.write_state.lock().unwrap();
         assert_eq!(
             0, state.active_bytes,
@@ -1823,7 +1833,7 @@ mod tests {
 
         state.active_buffer.extend(
             (0..WRITE_BUFFER_PREALLOC_ROWS)
-                .map(|i| (DataKey::testing_new((i + 1) as u128), Vec::new())),
+                .map(|i| (ContentHash::testing_new((i + 1) as u128), Vec::new())),
         );
         state.active_bytes = 1;
         state.queue_active_for_later_flush();
@@ -1916,8 +1926,8 @@ mod tests {
             SQLITE_LENGTH_LIMIT,
         )?;
         let tx = conn.transaction()?;
-        let data_key = DataKey::testing_new(1);
-        let items = vec![(data_key, vec![0; VALUE_BYTES])];
+        let hash = ContentHash::testing_new(1);
+        let items = vec![(hash, vec![0; VALUE_BYTES])];
         let error = insert_items(&tx, &items, 1, &AtomicBool::new(false))
             .expect_err("SQLite should reject a BLOB larger than SQLITE_LIMIT_LENGTH");
         let message = format!("{error:#}");
@@ -1927,7 +1937,7 @@ mod tests {
             "missing value size in error: {message}",
         );
         assert!(
-            message.contains(&format!("{data_key:?}")),
+            message.contains(&format!("{hash:?}")),
             "missing data key in error: {message}",
         );
         assert!(
@@ -1947,7 +1957,7 @@ mod tests {
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
 
         let data = pagable_data(b"duplicate payload", vec![DataKey::testing_new(11)]);
-        let key = data.compute_key();
+        let key = DataKey::from_content_hash(data.content_hash());
         assert_eq!(key, storage.store_data(data)?);
         assert_eq!(
             key,
@@ -2112,7 +2122,7 @@ mod tests {
         let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
         let in_shard_0: Vec<PagableData> = (0..2000)
             .map(|i| pagable_data(format!("value-{i}").as_bytes(), Vec::new()))
-            .filter(|data| data.compute_key().get() % NUM_SHARDS as u128 == 0)
+            .filter(|data| data.content_hash().get() % NUM_SHARDS as u128 == 0)
             .collect();
         assert!(
             in_shard_0.len() > 50,
@@ -2143,8 +2153,8 @@ mod tests {
         conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
         conn.execute_batch(CREATE_TABLES_SQL)?;
         let items = vec![
-            (DataKey::testing_new(1), vec![1]),
-            (DataKey::testing_new(2), vec![2]),
+            (ContentHash::testing_new(1), vec![1]),
+            (ContentHash::testing_new(2), vec![2]),
         ];
         let tx = conn.transaction()?;
         insert_items(&tx, &items, 1, &AtomicBool::new(true))?;

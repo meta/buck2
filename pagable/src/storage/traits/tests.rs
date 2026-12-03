@@ -835,7 +835,7 @@ fn exhausted_arc_slots_preserve_cursor_and_report_context() -> anyhow::Result<()
         data: vec![17],
         arcs: Vec::new(),
     };
-    let mut de = handle.root_deserializer(data.compute_key(), &data);
+    let mut de = handle.root_deserializer(DataKey::from_content_hash(data.content_hash()), &data);
     let before = de.position();
     let error = de.take_arc_key().expect_err("there are no arc slots");
     assert_eq!(

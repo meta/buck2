@@ -209,7 +209,7 @@ impl InMemoryPagableStorage {
                             }
 
                             let data = PagableData { data, arcs };
-                            let key = data.compute_key();
+                            let key = DataKey::from_content_hash(data.content_hash());
                             self.handle.cache.insert_data(key, Arc::new(data));
                             finished.insert(arc.identity(), key);
 
@@ -272,7 +272,7 @@ impl PagableStorage for InMemoryPagableStorageHandle {
     }
 
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
-        let key = data.compute_key();
+        let key = DataKey::from_content_hash(data.content_hash());
         self.cache.insert_data(key, Arc::new(data));
         Ok((key, WriteTicket::DURABLE))
     }

@@ -1995,7 +1995,7 @@ async fn recovery_demands_use_the_transaction_cache() {
     let new_eval = || {
         let cache = SharedCache::new();
         let value = MaybeResidentComputedValue::new(
-            MaybeResident::PagedOut(DataKey::compute(0, b"owner-check", &[])),
+            MaybeResident::PagedOut(DataKey::testing_new(1)),
             InvalidationSources::NONE,
             Revision::FIRST,
         );

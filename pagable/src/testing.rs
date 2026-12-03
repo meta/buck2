@@ -329,7 +329,10 @@ impl PagableStorage for EmptyPagableStorage {
     }
 
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
-        Ok((data.compute_key(), WriteTicket::DURABLE))
+        Ok((
+            DataKey::from_content_hash(data.content_hash()),
+            WriteTicket::DURABLE,
+        ))
     }
 }
 

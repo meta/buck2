@@ -128,9 +128,16 @@ object StubBytecodeRender {
     return if (type == KStub.Type.ANNOTATION) arrayOf("java/lang/annotation/Annotation") else null
   }
 
+  /**
+   * The class signature of a generic stub: its type parameters, then its superclass and interfaces,
+   * which a class signature must name (JVMS 4.7.9.1). javac rejects a class file whose signature
+   * stops after the type parameters ("class file is invalid"); Kotlin reads it.
+   */
   fun KStub.signature(): String? {
     if (genericTypes == 0) return null
-    return "<${(0 until genericTypes).map { "T$it:Ljava/lang/Object;" }.joinToString("")}>"
+    val typeParameters = (0 until genericTypes).joinToString("") { "T$it:Ljava/lang/Object;" }
+    val supertypes = (listOf(superClass()) + interfaces().orEmpty()).joinToString("") { "L$it;" }
+    return "<$typeParameters>$supertypes"
   }
 
   private fun KStub.renderInnerClass(visitor: ClassVisitor, dir: File) {

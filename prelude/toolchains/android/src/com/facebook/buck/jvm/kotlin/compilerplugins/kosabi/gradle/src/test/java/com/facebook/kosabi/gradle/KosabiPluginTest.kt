@@ -891,4 +891,113 @@ class KosabiPluginTest {
         KosabiReturnValueStatus.readCheckerModules(abi.checkerModulesFile.get().asFile),
     )
   }
+
+  @Test
+  fun theUnreadableDeclarationsCheckIsOnByDefault() {
+    val p = substitutionProject("")
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertTrue(abi.unreadableDeclarations.get())
+    assertFalse(abi.unreadableDeclarationsExplicit.get())
+  }
+
+  @Test
+  fun theUnreadableDeclarationsCheckCanBeTurnedOff() {
+    val p = substitutionProject("kosabi.unreadableDeclarations=false\n")
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertFalse(abi.unreadableDeclarations.get())
+    assertTrue(abi.topLevels.isEmpty)
+    // Nothing reads the declarations lists, so no module writes one.
+    val aliases = p.tasks.getByName("kosabiAliases") as KosabiAliasesTask
+    assertFalse(aliases.listTopLevels.get())
+    val src = p.projectDir.resolve("src/main/kotlin/F.kt")
+    src.parentFile.mkdirs()
+    src.writeText("package p\n\nfun f(): Int = 0\n")
+    aliases.sources.from(src)
+    aliases.run()
+    assertEquals("", aliases.topLevels.get().asFile.readText())
+  }
+
+  @Test
+  fun theUnreadableDeclarationsCheckReadsTheStubbedSiblingsLists() {
+    val p = substitutionProject("kosabi.unreadableDeclarations=true\n")
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertTrue(abi.unreadableDeclarations.get())
+    // Every module publishes its own list for its consumers.
+    val aliases = p.tasks.getByName("kosabiAliases") as KosabiAliasesTask
+    assertEquals("top-levels.txt", aliases.topLevels.get().asFile.name)
+    assertNotNull(
+        p.configurations.getByName("apiElements").outgoing.variants.findByName("kosabiTopLevels"),
+    )
+  }
+
+  @Test
+  fun aChainedAbiReadsEverySiblingAndGetsNoUnreadableDeclarations() {
+    val p = substitutionProject("kosabi.unreadableDeclarations=true\nkosabi.mode=chained\n")
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertFalse(abi.unreadableDeclarations.get())
+  }
+
+  @Test
+  fun aWaveDraftGetsNoUnreadableDeclarations() {
+    val p = substitutionProject("kosabi.unreadableDeclarations=true\nkosabi.mode=wave\n")
+    val draft = p.tasks.getByName("kosabiDraft1") as KosabiAbiTask
+    assertFalse(draft.unreadableDeclarations.get())
+  }
+
+  /**
+   * `:cons` (mode [consumerMode]) depending on `:lib` (flat), `:cls` (class) and `:loose` (flat),
+   * with the check on; every module carries KGP and the Kosabi plugin.
+   */
+  private fun siblingsBuild(consumerMode: String): Project {
+    Files.writeString(tmpDir.resolve("gradle.properties"), "kosabi.unreadableDeclarations=true\n")
+    Files.writeString(
+        tmpDir.resolve("kosabi-modes.properties"),
+        "lib=flat\ncls=class\nloose=flat\ncons=$consumerMode\n",
+    )
+    val jars = tmpDir.resolve("jars")
+    Files.createDirectories(jars)
+    Files.writeString(jars.resolve("stubsgen_k2.jar"), "")
+    Files.writeString(jars.resolve("k2-jvm-abi-gen.jar"), "")
+    val root = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    val projects =
+        listOf("lib", "cls", "loose", "cons").map { name ->
+          val dir = tmpDir.resolve(name)
+          val src = dir.resolve("src/main/kotlin/$name")
+          Files.createDirectories(src)
+          Files.writeString(src.resolve("F.kt"), "package $name\nfun f(): Int = 1\n")
+          val p =
+              ProjectBuilder.builder()
+                  .withName(name)
+                  .withParent(root)
+                  .withProjectDir(dir.toFile())
+                  .build()
+          p.pluginManager.apply("org.jetbrains.kotlin.jvm")
+          p.pluginManager.apply(KosabiPlugin::class.java)
+          p.extensions.getByType(KosabiExtension::class.java).pluginDir.set(jars.toFile())
+          p
+        }
+    val cons = projects.last()
+    for (dep in listOf(":lib", ":cls", ":loose")) {
+      cons.dependencies.add("implementation", cons.dependencies.project(mapOf("path" to dep)))
+    }
+    for (p in projects) (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
+    return cons
+  }
+
+  /** The projects whose top-level lists the consumer's ABI reads. */
+  private fun listOwners(cons: Project): List<String> {
+    val abi = cons.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    return abi.topLevels.files.map { it.parentFile.parentFile.parentFile.name }.sorted()
+  }
+
+  @Test
+  fun aFlatAbiReadsTheListsOfTheSiblingsItStubs() {
+    // `:cls` keeps its class jar on the ABI classpath: the ABI compile reads it.
+    assertEquals(listOf("lib", "loose"), listOwners(siblingsBuild("flat")))
+  }
+
+  @Test
+  fun aSiblingTheModeNamesIsReadAndListsNothing() {
+    assertEquals(listOf("loose"), listOwners(siblingsBuild("flat:lib")))
+  }
 }

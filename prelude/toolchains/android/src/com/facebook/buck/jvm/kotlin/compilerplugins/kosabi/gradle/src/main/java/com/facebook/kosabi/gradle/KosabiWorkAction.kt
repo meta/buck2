@@ -56,6 +56,15 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     /** abi-gen's `unknownReturnValueStatus`; empty passes the option not at all. */
     val unknownReturnValueStatus: Property<String>
 
+    /** Pass abi-gen's `unreadableDeclarations`, from [topLevels] minus the stand-ins. */
+    val unreadableDeclarations: Property<Boolean>
+
+    /** The [TopLevels] lists of the siblings the ABI stubs. */
+    val topLevels: ConfigurableFileCollection
+
+    /** The build's root directory, against which the lists name their sources. */
+    val rootDir: DirectoryProperty
+
     val standIns: Property<Boolean>
 
     val draft: Property<Boolean>
@@ -345,6 +354,29 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     private const val PLUGIN_SERVICES = "META-INF/services/org.jetbrains.kotlin.compiler.plugin."
 
     /**
+     * The stand-in sources of a flat ABI, absolute: the selected list (flatsi), or every sibling
+     * source (stand-in mode); none otherwise.
+     */
+    internal fun standInSources(p: Params): List<String> =
+        when {
+          p.completeClasspath.get() -> emptyList()
+          p.standInList.isPresent ->
+              KosabiPlugin.lines(p.standInList.get().asFile).map { it.absolutePath }
+          p.standIns.get() ->
+              StandIns.collect(p.sources.files, p.javaSources.files, p.depAliases.files)
+          else -> emptyList()
+        }
+
+    /**
+     * The `unreadableDeclarations` entries abi-gen reads: the siblings' lists minus the stand-ins.
+     */
+    internal fun unreadableEntries(p: Params, standIns: Collection<String>): List<String> {
+      val lists = p.topLevels.files
+      val readable = TopLevels.readable(p.rootDir.get().asFile, standIns.map { File(it) }, lists)
+      return TopLevels.unreadable(lists, readable)
+    }
+
+    /**
      * A jar holding [plugin]'s compiler-plugin service entries alone, written to [out].
      *
      * kotlinc scans what `-Xplugin` names for service entries on every compilation, and holds it
@@ -490,16 +522,15 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val standInKotlin = ArrayList<String>()
     val standInList = work.resolve("stand-ins.txt")
     val standInClasses = work.resolve("stand-in-classes")
+    // The stand-ins' declarations are readable: they shadow in this compile as in the full one.
+    val standInPaths = standInSources(p)
     if (selected) {
-      val all = ArrayList<String>()
-      for (f in KosabiPlugin.lines(p.standInList.get().asFile)) all.add(f.absolutePath)
-      write(standInList, all.joinToString("\n") + "\n")
-      for (f in all) (if (f.endsWith(".java")) standInJava else standInKotlin).add(f)
+      write(standInList, standInPaths.joinToString("\n") + "\n")
+      for (f in standInPaths) (if (f.endsWith(".java")) standInJava else standInKotlin).add(f)
       standIns = true
     } else if (standIns) {
-      val all = StandIns.collect(p.sources.files, p.javaSources.files, p.depAliases.files)
-      write(standInList, all.joinToString("\n") + "\n")
-      for (f in all) if (f.endsWith(".java")) standInJava.add(f)
+      write(standInList, standInPaths.joinToString("\n") + "\n")
+      for (f in standInPaths) if (f.endsWith(".java")) standInJava.add(f)
     }
     val javaSources = ArrayList<String>()
     for (f in p.javaSources.files) javaSources.add(f.absolutePath)
@@ -590,6 +621,13 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       abiArgs.add("$ABI_GEN:$STUBSGEN_DIR=$stubs")
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:stubsClassDir=$stubClasses")
+    }
+    if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
+      val unreadable = work.resolve("unreadable-declarations.txt")
+      val entries = unreadableEntries(p, standInPaths)
+      write(unreadable, entries.joinToString("\n") + (if (entries.isEmpty()) "" else "\n"))
+      abiArgs.add("-P")
+      abiArgs.add("$ABI_GEN:unreadableDeclarations=$unreadable")
     }
     val draft = p.draft.getOrElse(false)
     if (draft && p.draftOption.getOrElse("true").toBoolean()) {

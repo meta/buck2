@@ -248,15 +248,20 @@ internal object KosabiReturnValueStatus {
       val size: Long,
       val modified: Long,
       val classpath: List<String>,
-      val value: String,
+      val option: String,
+      val value: String?,
   )
 
   /**
-   * A probe answer with the unexpected failure behind a `false`, if any. The memo outlives the
-   * build, so the failure rides it: every call re-records the memoized failure for the build's info
-   * line (see [supports]).
+   * A probe answer with the unexpected failure behind a `false`, if any, and the option's value
+   * description when supported. The memo outlives the build, so the failure rides it: every call
+   * re-records the memoized failure for the build's info line (see [supports]).
    */
-  private data class ProbeOutcome(val supported: Boolean, val error: String?)
+  internal data class ProbeOutcome(
+      val supported: Boolean,
+      val error: String?,
+      val valueDescription: String? = null,
+  )
 
   private val PROBE = ConcurrentHashMap<ProbeKey, ProbeOutcome>()
 
@@ -276,6 +281,32 @@ internal object KosabiReturnValueStatus {
       compilerClasspath: Collection<File>,
       value: String,
   ): Boolean {
+    val outcome = outcome(abiGenJar, compilerClasspath, "unknownReturnValueStatus", value)
+    outcome.error?.let { KosabiReturnValueNotices.recordProbeError(abiGenJar.absolutePath, it) }
+    return outcome.supported
+  }
+
+  /**
+   * Whether the abi-gen jar's `CommandLineProcessor` declares [option] and its `processOption`
+   * takes [value] (only the declaration when null), probed and memoized as in [supports]; any
+   * failure answers false, with the unexpected ones in [ProbeOutcome.error].
+   */
+  internal fun accepts(
+      abiGenJar: File,
+      compilerClasspath: Collection<File>,
+      option: String,
+      value: String?,
+  ): ProbeOutcome {
+    return outcome(abiGenJar, compilerClasspath, option, value)
+  }
+
+  /** [value] null: only whether [option] is declared. */
+  private fun outcome(
+      abiGenJar: File,
+      compilerClasspath: Collection<File>,
+      option: String,
+      value: String?,
+  ): ProbeOutcome {
     // The classpath too, sorted: the same jar under another compiler is another probe.
     val classpath =
         compilerClasspath
@@ -286,17 +317,17 @@ internal object KosabiReturnValueStatus {
         abiGenJar.length(),
         abiGenJar.lastModified(),
         classpath,
+        option,
         value,
     )
-    val outcome = PROBE.computeIfAbsent(key) { probe(abiGenJar, compilerClasspath, value) }
-    outcome.error?.let { KosabiReturnValueNotices.recordProbeError(abiGenJar.absolutePath, it) }
-    return outcome.supported
+    return PROBE.computeIfAbsent(key) { probe(abiGenJar, compilerClasspath, option, value) }
   }
 
   private fun probe(
       abiGenJar: File,
       compilerClasspath: Collection<File>,
-      value: String,
+      option: String,
+      value: String?,
   ): ProbeOutcome {
     try {
       val files = ArrayList(compilerClasspath)
@@ -312,12 +343,19 @@ internal object KosabiReturnValueStatus {
       var target: Any? = null
       for (o in options) {
         val name = o.javaClass.getMethod("getOptionName").invoke(o) as String
-        if (name == "unknownReturnValueStatus") {
+        if (name == option) {
           target = o
           break
         }
       }
       if (target == null) return ProbeOutcome(false, null)
+      val description =
+          try {
+            target.javaClass.getMethod("getValueDescription").invoke(target) as? String
+          } catch (e: ReflectiveOperationException) {
+            null
+          }
+      if (value == null) return ProbeOutcome(true, null, description)
       val configClass = Class.forName("org.jetbrains.kotlin.config.CompilerConfiguration", true, cl)
       val config = configClass.getDeclaredConstructor().newInstance()
       val cliOptionClass =
@@ -326,7 +364,7 @@ internal object KosabiReturnValueStatus {
         procClass
             .getMethod("processOption", cliOptionClass, String::class.java, configClass)
             .invoke(proc, target, value, config)
-        ProbeOutcome(true, null)
+        ProbeOutcome(true, null, description)
       } catch (e: InvocationTargetException) {
         // `CliOptionProcessingException`: declared, but this value rejected. Anything else the
         // option's processing throws is unexpected: same answer, but the failure rides the

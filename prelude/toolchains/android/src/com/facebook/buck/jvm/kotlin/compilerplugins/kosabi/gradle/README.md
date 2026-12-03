@@ -116,6 +116,7 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `-Dkosabi.draftOption` | `true` | `false`: drafts do not pass abi-gen `draft=true` |
 | `-Dkosabi.inProcessStubsgen` | `true` when the abi-gen jar has `stubsgenDir` | in modules that run stubgen, the ABI compile runs it itself (abi-gen `stubsgenDir`) instead of a separate compile; `false`: the separate compile; an abi-gen jar without the option keeps the separate compile, and an explicit `true` then warns once per build (once per worker process under `kosabi.isolation=process`) |
 | `-Dkosabi.headerModeType` | `compilation` | kotlinc `-Xheader-mode-type` for `header` mode |
+| `kosabi.unreadableDeclarations` | `true` | flat ABIs refuse a kept inline body whose call a declaration of a stubbed sibling could shadow (below); `false` turns the check off |
 | `-Dkosabi.unknownReturnValueStatus` | `resolved` (`mustUse` when a module passes `-Xreturn-value-checker`) | `fail`: stop the build when an override's inherited return-value status is unreadable (below); `mustUse`/`resolved` pin the value |
 | `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |
 
@@ -232,6 +233,48 @@ does not work: the plugin passes its own value, and the compiler rejects the opt
 Detection covers every Kotlin compile task the build configures (JVM, Android, multiplatform,
 and JS modules alike, whatever their Kosabi mode); tasks registered after their module's
 evaluation are missed. The plugin is not Isolated-Projects-compatible.
+
+## Kept inline bodies and unreadable siblings
+
+A flat ABI cannot read the siblings it stubs, so a kept inline body can call another function than
+the full compile does. When a stubbed sibling declares `ifEmpty` in the caller's own package, the
+full compile calls that one, but the ABI compile sees only stdlib `ifEmpty` and keeps a body that
+calls it. Every consumer then inlines the stdlib call: the build stays green and its classes differ
+from a stock build's.
+
+`kosabi.unreadableDeclarations` (on by default) hands abi-gen the public top-level functions and
+properties, with their parameter counts, of the siblings that each `flat`, `flat:<deps>`, `flatsi`
+and `standin` ABI stubs. A stand-in source's declarations are left out, as the ABI compile reads
+them; a stand-in inside the root counts only for its own file, and one outside it for the file
+under the root whose path from the root is the longest that its own path ends with, if that file is
+a listed sibling's, so copies in a headers tree outside the root count and a copy of an unlisted
+file counts for none. A file that appears or goes at such a path reruns the `flatsi` ABI. `chained`,
+`wave` and `header` ABIs read every sibling and get nothing. abi-gen then refuses a body whose call
+or property read such a declaration could shadow, and the ABI fails with
+`KOSABI_UNREADABLE_SHADOWING call=<name> resolved=<declaration> shadowing=<package>` (a draft ABI
+gives the function a throwing body and warns). The fixes: add the sibling file that declares the
+name to the module's stand-ins (`flatsi`), name the sibling in the module's mode
+(`flat:<sibling>`), or give the module a mode that reads every sibling (`chained`).
+
+abi-gen refuses only when a listed function could take the call's arguments: a sibling's
+same-named overload with other parameters does not refuse. By default, an abi-gen jar without the
+option, or whose option predates parameter counts, gets nothing (an info line per jar), and so does
+every ABI when neither the root's `.gradle/kosabi` nor the task's temporary directory takes the
+probe's sample file. By default the option also needs a jar whose option description names
+`kosabi-unreadable-v2` or a later version: an older jar can refuse a call resolved to the very
+declaration its entry lists, so it gets nothing (an info line per jar). When the build sets
+`kosabi.unreadableDeclarations=true`, a jar without the option or an unwritable sample fails the
+ABI task, and an older jar gets the option with a warning, once per build and jar.
+
+The plugin finds the declarations by a text scan, not a parse: a declaration starts in column 0
+outside comments and strings, and `private`, `internal` and `expect` ones are left out. Gaps that
+list a declaration a consumer cannot call, so the ABI fails loudly: a multi-line comment between a
+declaration and its modifiers, modifiers before a multi-line annotation on the same line,
+`@DeprecatedSinceKotlin(hiddenSince = ...)`, and files with a `#!` line or lone carriage-return
+line ends. A stand-in on another file system root than the build's (another Windows drive) fails
+the ABI task; a module source there is left out of its module's list (an info line). Each module
+writes its list (`build/kosabi/top-levels.txt`) only when the check is on, and leaves it empty
+otherwise.
 
 ## Results
 

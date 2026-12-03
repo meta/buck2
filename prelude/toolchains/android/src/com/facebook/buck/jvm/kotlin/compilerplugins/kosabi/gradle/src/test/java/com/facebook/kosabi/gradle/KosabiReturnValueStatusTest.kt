@@ -10,15 +10,18 @@
 
 package com.facebook.kosabi.gradle
 
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
+import org.gradle.api.GradleException
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -64,6 +67,46 @@ class KosabiReturnValueStatusTest {
             "resolved",
         ),
     )
+  }
+
+  @Test
+  fun unreadableJarsDeclareNoOption(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
+    JarOutputStream(Files.newOutputStream(jar.toPath())).use { jos ->
+      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiCommandLineProcessor.class"))
+      jos.write("not a class".toByteArray())
+      jos.closeEntry()
+    }
+    val broken = KosabiReturnValueStatus.accepts(jar, emptyList(), "unreadableDeclarations", null)
+    assertFalse(broken.supported)
+    // The unexpected failure rides the answer, not the return-value status probe's record.
+    assertNotNull(broken.error)
+    assertNull(KosabiReturnValueNotices.probeError(jar.absolutePath))
+    assertFalse(
+        KosabiReturnValueStatus.accepts(
+                tmp.resolve("missing.jar").toFile(),
+                emptyList(),
+                "unreadableDeclarations",
+                null,
+            )
+            .supported,
+    )
+  }
+
+  @Test
+  fun aJarLackingAnOptionIsNamedOncePerBuild(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
+    val first = KosabiReturnValueNotices.lacksOptionWarning(jar, "unreadableDeclarations", "boom")
+    assertNotNull(first)
+    assertTrue(first!!.contains("boom"))
+    assertNull(KosabiReturnValueNotices.lacksOptionWarning(jar, "unreadableDeclarations", null))
+    val other = tmp.resolve("other.jar").toFile()
+    assertNotNull(
+        KosabiReturnValueNotices.lacksOptionWarning(other, "unreadableDeclarations", null),
+    )
+    KosabiReturnValueNotices.clearForTests()
   }
 
   @Test
@@ -188,5 +231,83 @@ class KosabiReturnValueStatusTest {
     assertNotNull(first)
     assertTrue(first!!.contains("mustUse"), first)
     assertNull(KosabiReturnValueNotices.unrecordedCheckers())
+  }
+
+  @Test
+  fun theDefaultNeedsUnreadableRulesV2OrLater() {
+    assertFalse(KosabiAbiTask.unreadableRulesCurrent(null))
+    assertFalse(KosabiAbiTask.unreadableRulesCurrent("<path>"))
+    assertFalse(KosabiAbiTask.unreadableRulesCurrent("<path> (kosabi-unreadable-v1)"))
+    assertFalse(KosabiAbiTask.unreadableRulesCurrent("<path> (kosabi-unreadable-v2x)"))
+    assertTrue(KosabiAbiTask.unreadableRulesCurrent("<path> (kosabi-unreadable-v2)"))
+    assertTrue(KosabiAbiTask.unreadableRulesCurrent("<path> (kosabi-unreadable-v3)"))
+    assertTrue(KosabiAbiTask.unreadableRulesCurrent("<path> (kosabi-unreadable-v10)"))
+  }
+
+  @Test
+  fun aJarBeforeUnreadableRulesV2IsNamedOncePerBuild(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
+    val skipped = KosabiReturnValueNotices.predatesUnreadableRules(jar, passed = false)
+    assertNotNull(skipped)
+    assertTrue(skipped!!.contains("passing no option"))
+    assertNull(KosabiReturnValueNotices.predatesUnreadableRules(jar, passed = false))
+    val passed = KosabiReturnValueNotices.predatesUnreadableRules(jar, passed = true)
+    assertNotNull(passed)
+    assertTrue(passed!!.contains("passing the option"))
+    KosabiReturnValueNotices.clearForTests()
+  }
+
+  @Test
+  fun anExplicitRequestFailsOnAJarLackingTheOption(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    val jar = tmp.resolve("lacks.jar").toFile()
+    val lacks = KosabiReturnValueStatus.ProbeOutcome(supported = false, error = "boom")
+    val e =
+        assertThrows(GradleException::class.java) {
+          KosabiAbiTask.unreadableUse(jar, true, lacks, null) { _, _ -> }
+        }
+    assertTrue(e.message!!.contains("kosabi.unreadableDeclarations=true"))
+    assertTrue(e.message!!.contains("boom"))
+    val notices = ArrayList<Pair<String, Boolean>>()
+    assertFalse(
+        KosabiAbiTask.unreadableUse(jar, false, lacks, null) { t, w ->
+          notices.add(t to w)
+        },
+    )
+    assertEquals(listOf(false), notices.map { it.second })
+    KosabiReturnValueNotices.clearForTests()
+  }
+
+  @Test
+  fun anExplicitRequestFailsWhenNoProbeSampleCanBeWritten(@TempDir tmp: Path) {
+    val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
+    val error = IOException("read-only")
+    val e =
+        assertThrows(GradleException::class.java) {
+          KosabiAbiTask.unreadableUse(jar, true, null, error) { _, _ -> }
+        }
+    assertTrue(e.message!!.contains("read-only"))
+    val notices = ArrayList<Pair<String, Boolean>>()
+    assertFalse(
+        KosabiAbiTask.unreadableUse(jar, false, null, error) { t, w ->
+          notices.add(t to w)
+        },
+    )
+    assertEquals(listOf(false), notices.map { it.second })
+  }
+
+  @Test
+  fun anExplicitRequestOnAJarBeforeRulesV2WarnsOncePerBuild(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    val jar = tmp.resolve("pre-v2.jar").toFile()
+    val old = KosabiReturnValueStatus.ProbeOutcome(supported = true, error = null, "<path>")
+    val warnings = ArrayList<String>()
+    val log: (String, Boolean) -> Unit = { t, w -> if (w) warnings.add(t) }
+    assertTrue(KosabiAbiTask.unreadableUse(jar, true, old, null, log))
+    assertTrue(KosabiAbiTask.unreadableUse(jar, true, old, null, log))
+    assertEquals(1, warnings.size)
+    assertTrue(warnings[0].contains("passing the option"))
+    KosabiReturnValueNotices.clearForTests()
   }
 }

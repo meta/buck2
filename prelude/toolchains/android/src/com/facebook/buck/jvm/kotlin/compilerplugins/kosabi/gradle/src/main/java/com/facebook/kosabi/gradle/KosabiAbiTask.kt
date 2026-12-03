@@ -10,8 +10,14 @@
 
 package com.facebook.kosabi.gradle
 
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.RegularFileProperty
@@ -130,6 +136,33 @@ abstract class KosabiAbiTask : DefaultTask() {
   @get:PathSensitive(PathSensitivity.NONE)
   abstract val checkerModulesFile: RegularFileProperty
 
+  /**
+   * `kosabi.unreadableDeclarations`: pass abi-gen the top-level functions and properties of the
+   * siblings this ABI stubs ([topLevels] minus the stand-ins), so it refuses a kept inline body
+   * whose call one of them could shadow. Jars whose abi-gen lacks the option get nothing.
+   */
+  @get:Input abstract val unreadableDeclarations: Property<Boolean>
+
+  /** Whether the build set `kosabi.unreadableDeclarations`: a jar lacking it then warns. */
+  @get:Internal abstract val unreadableDeclarationsExplicit: Property<Boolean>
+
+  /**
+   * The paths under the [rootDir] whose existence decides which [TopLevels] list entries a stand-in
+   * outside the root makes readable ([TopLevels.probes]): a file that appears or goes there reruns
+   * the task. With [unreadableDeclarations] only.
+   */
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.ABSOLUTE)
+  abstract val standInProbes: ConfigurableFileCollection
+
+  /** The [TopLevels] lists of the siblings this ABI stubs; with [unreadableDeclarations] only. */
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.NONE)
+  abstract val topLevels: ConfigurableFileCollection
+
+  /** The build's root directory, against which the [topLevels] lists name their sources. */
+  @get:Internal abstract val rootDir: DirectoryProperty
+
   /** Flat mode: the siblings' sources stand in for their ABIs (Kosabi standInSources). */
   @get:Input abstract val standIns: Property<Boolean>
 
@@ -199,6 +232,93 @@ abstract class KosabiAbiTask : DefaultTask() {
 
   @Inject protected abstract fun getWorkerExecutor(): WorkerExecutor
 
+  internal companion object {
+    const val UNREADABLE_DECLARATIONS = "unreadableDeclarations"
+    const val UNREADABLE_PROBE_LINE = "<root> fun kosabiProbe 0-1 ctx=1\n"
+    private val UNREADABLE_RULES = Regex("""\bkosabi-unreadable-v(\d+)\b""")
+
+    /**
+     * Whether an `unreadableDeclarations` option's value description names rules version 2 or
+     * later: from version 2 abi-gen does not refuse a call resolved to the declaration it lists.
+     */
+    fun unreadableRulesCurrent(valueDescription: String?): Boolean =
+        UNREADABLE_RULES.findAll(valueDescription ?: "").any {
+          (it.groupValues[1].toIntOrNull() ?: Int.MAX_VALUE) >= 2
+        }
+
+    /**
+     * Whether the task passes `unreadableDeclarations` to [jar], given the jar's [probe] answer
+     * (null when [sampleError] kept the probe sample from being written). [explicit] when the build
+     * set `kosabi.unreadableDeclarations`: a jar that cannot take the option then fails the task,
+     * and one that predates `kosabi-unreadable-v2` takes it with a warning. [notice] gets each line
+     * to log, and whether it warns.
+     */
+    fun unreadableUse(
+        jar: File,
+        explicit: Boolean,
+        probe: KosabiReturnValueStatus.ProbeOutcome?,
+        sampleError: IOException?,
+        notice: (String, Boolean) -> Unit,
+    ): Boolean {
+      if (probe == null) {
+        val text = "kosabi: cannot write the $UNREADABLE_DECLARATIONS probe sample ($sampleError)"
+        if (explicit)
+            throw GradleException("$text, which kosabi.unreadableDeclarations=true needs.")
+        notice("$text: passing no option instead.", false)
+        return false
+      }
+      if (!probe.supported) {
+        if (explicit) {
+          throw GradleException(
+              "kosabi: ${jar.absolutePath} lacks abi-gen's $UNREADABLE_DECLARATIONS option (with " +
+                  "shapes), which kosabi.unreadableDeclarations=true needs." +
+                  (probe.error?.let { " Probe error: $it." } ?: ""),
+          )
+        }
+        KosabiReturnValueNotices.lacksOptionWarning(jar, UNREADABLE_DECLARATIONS, probe.error)
+            ?.let {
+              notice(it, false)
+            }
+        return false
+      }
+      if (!unreadableRulesCurrent(probe.valueDescription)) {
+        KosabiReturnValueNotices.predatesUnreadableRules(jar, explicit)?.let {
+          notice(it, explicit)
+        }
+        return explicit
+      }
+      return true
+    }
+
+    /**
+     * The probe file, written whole by a rename so a concurrent probe never reads half: shared
+     * under [root]'s `.gradle/kosabi`, else in [fallback]. Throws when neither directory is
+     * writable.
+     */
+    fun unreadableProbeSample(root: File, fallback: File): File =
+        try {
+          writeProbeSample(root.toPath().resolve(".gradle/kosabi"))
+        } catch (e: IOException) {
+          writeProbeSample(fallback.toPath())
+        }
+
+    private fun writeProbeSample(dir: Path): File {
+      val file = dir.resolve("unreadable-declarations-probe.txt")
+      if (Files.isRegularFile(file) && Files.readString(file) == UNREADABLE_PROBE_LINE) {
+        return file.toFile()
+      }
+      Files.createDirectories(dir)
+      val tmp = Files.createTempFile(dir, "unreadable-declarations-probe", ".tmp")
+      try {
+        Files.writeString(tmp, UNREADABLE_PROBE_LINE)
+        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+      } finally {
+        Files.deleteIfExists(tmp)
+      }
+      return file.toFile()
+    }
+  }
+
   @TaskAction
   fun run() {
     // "daemon" (default): run in the Gradle daemon with a JVM-wide cached compiler classloader.
@@ -242,12 +362,45 @@ abstract class KosabiAbiTask : DefaultTask() {
         KosabiReturnValueNotices.checkersWarning(mods)?.let { logger.warn(it) }
       }
     }
+    var unreadable = unreadableDeclarations.get()
+    if (unreadable) {
+      // abi-gen reads the file in `processOption`: a jar that predates the shape fields rejects it.
+      // One sample per build root, else per task: the probe memo answers a jar's tasks at once.
+      var sampleError: IOException? = null
+      val sample =
+          try {
+            unreadableProbeSample(rootDir.get().asFile, temporaryDir)
+          } catch (e: IOException) {
+            sampleError = e
+            null
+          }
+      val probe = sample?.let {
+        KosabiReturnValueStatus.accepts(
+            abiGenPlugin.get().asFile,
+            compilerClasspath.files,
+            UNREADABLE_DECLARATIONS,
+            it.absolutePath,
+        )
+      }
+      unreadable =
+          unreadableUse(
+              abiGenPlugin.get().asFile,
+              unreadableDeclarationsExplicit.get(),
+              probe,
+              sampleError,
+          ) { text, warn ->
+            if (warn) logger.warn(text) else logger.info(text)
+          }
+    }
     queue.submit(KosabiWorkAction::class.java) { p ->
       p.sources.from(sources)
       p.javaSources.from(javaSources)
       p.javacArgs.set(javacArgs)
       p.javaAbi.set(javaAbi)
       p.unknownReturnValueStatus.set(passing)
+      p.unreadableDeclarations.set(unreadable)
+      if (unreadable) p.topLevels.from(topLevels)
+      p.rootDir.set(rootDir)
       p.standIns.set(standIns)
       p.draft.set(draft)
       p.headerModeType.set(headerModeType)

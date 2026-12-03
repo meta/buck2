@@ -67,6 +67,48 @@ internal object KosabiReturnValueNotices {
   }
 
   /**
+   * The warning for an abi-gen jar that lacks [option], or null when this jar was already named for
+   * it in this build. It carries the probe's unexpected failure, if any.
+   */
+  fun lacksOptionWarning(jar: File, option: String, error: String?): String? {
+    synchronized(LOCK) {
+      val key = PREFIX + "lacks:" + option + ":" + jar.absolutePath
+      if (System.getProperty(key) != null) return null
+      System.setProperty(key, "true")
+    }
+    var text =
+        "kosabi: " +
+            jar.absolutePath +
+            " lacks abi-gen's $option option (with shapes): passing no option instead."
+    if (error != null) text += " Probe error: $error."
+    return text
+  }
+
+  /**
+   * The notice, once per build and jar, that [jar]'s `unreadableDeclarations` predates the rules
+   * version `kosabi-unreadable-v2`; [passed] when the build set the property, so the option goes
+   * in.
+   */
+  fun predatesUnreadableRules(jar: File, passed: Boolean): String? {
+    synchronized(LOCK) {
+      val key = PREFIX + "rules:" + passed + ":" + jar.absolutePath
+      if (System.getProperty(key) != null) return null
+      System.setProperty(key, "true")
+    }
+    val head =
+        "kosabi: " +
+            jar.absolutePath +
+            "'s unreadableDeclarations option predates kosabi-unreadable-v2, so it can refuse a" +
+            " call resolved to the very declaration its entry lists: "
+    return head +
+        if (passed) {
+          "passing the option, as kosabi.unreadableDeclarations=true asks."
+        } else {
+          "passing no option instead (kosabi.unreadableDeclarations=true passes it)."
+        }
+  }
+
+  /**
    * Records an unexpected probe failure for [oldJarInfo] to carry; first record wins. The probe
    * re-records its memoized failure on every call, so a reused daemon's build still carries it.
    */

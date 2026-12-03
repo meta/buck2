@@ -55,6 +55,12 @@ internal object ReuseKey {
     }
     add(md, "lazyStandIns=" + p.lazyStandIns.getOrElse(""))
     add(md, "unknownReturnValueStatus=" + p.unknownReturnValueStatus.getOrElse(""))
+    if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
+      // The entries abi-gen reads, which also depend on which files exist under the root.
+      add(md, "unreadableDeclarations")
+      val standIns = KosabiWorkAction.standInSources(p)
+      for (e in KosabiWorkAction.unreadableEntries(p, standIns)) add(md, e)
+    }
     add(md, "args=" + p.compilerArgs.get().joinToString("\u0000"))
     add(md, "jdkHome=" + p.jdkHome.getOrElse(""))
     add(md, "jdkVersion=" + p.jdkVersion.getOrElse(""))

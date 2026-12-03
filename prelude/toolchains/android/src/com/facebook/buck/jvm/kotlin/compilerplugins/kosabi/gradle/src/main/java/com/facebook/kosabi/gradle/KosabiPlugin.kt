@@ -28,6 +28,7 @@ import org.gradle.api.file.Directory
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.Provider
+import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.compile.JavaCompile
@@ -52,6 +53,11 @@ abstract class KosabiPlugin : Plugin<Project> {
   companion object {
     const val KOSABI_ABI = "kosabi-abi"
     const val KOSABI_ALIASES = "kosabi-aliases"
+
+    /** A module's public top-level functions and properties ([TopLevels]). */
+    const val KOSABI_TOP_LEVELS = "kosabi-top-levels"
+
+    const val UNREADABLE_DECLARATIONS = "kosabi.unreadableDeclarations"
 
     /** The ABI as a jar, for Kosabi's own tasks: stubsgen reads sibling declarations from jars. */
     const val KOSABI_ABI_JAR = "kosabi-abi-jar"
@@ -526,6 +532,14 @@ abstract class KosabiPlugin : Plugin<Project> {
             t.javaSources.from(main.java.matching { f -> f.include("**/*.java") })
           }
           t.outputDir.set(project.layout.buildDirectory.dir("kosabi/aliases"))
+          t.topLevels.set(project.layout.buildDirectory.file("kosabi/top-levels.txt"))
+          t.rootDir.set(project.rootDir)
+          t.listTopLevels.set(
+              project.providers
+                  .gradleProperty(UNREADABLE_DECLARATIONS)
+                  .map { it.toBoolean() }
+                  .orElse(true),
+          )
         }
     project.configurations.getByName("apiElements").outgoing.variants.create("kosabiAliases") { v ->
       v.attributes.attribute(
@@ -533,6 +547,14 @@ abstract class KosabiPlugin : Plugin<Project> {
           getObjects().named(LibraryElements::class.java, KOSABI_ALIASES),
       )
       v.artifact(aliases.flatMap { it.outputDir }) { a -> a.type = "directory" }
+    }
+    project.configurations.getByName("apiElements").outgoing.variants.create("kosabiTopLevels") { v
+      ->
+      v.attributes.attribute(
+          LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+          getObjects().named(LibraryElements::class.java, KOSABI_TOP_LEVELS),
+      )
+      v.artifact(aliases.flatMap { it.topLevels }) { a -> a.type = "txt" }
     }
 
     // flat: Kosabi source-only ABI from sources + external jars (no wait on siblings).
@@ -685,6 +707,15 @@ abstract class KosabiPlugin : Plugin<Project> {
               },
           )
         }
+    // The siblings a flat ABI stubs. The listed siblings' ABIs, the class jars of the siblings
+    // without a Kosabi ABI and the substitution jars are on its classpath: it reads those.
+    val stubbed =
+        Spec<ComponentIdentifier> { id ->
+          id is ProjectComponentIdentifier &&
+              !substituted(id.projectPath) &&
+              !sourceOnlyAbiDeps.contains(id.projectPath) &&
+              hasKosabiAbi(siblingModes, id.projectPath)
+        }
     val depAliases =
         if (fullClasspath) {
           project.files()
@@ -698,15 +729,32 @@ abstract class KosabiPlugin : Plugin<Project> {
                       getObjects().named(LibraryElements::class.java, KOSABI_ALIASES),
                   )
                 }
-                // The listed siblings' ABIs carry their typealiases, and so do the class
-                // jars of the siblings without a Kosabi ABI and the substitution jars:
-                // none of them needs alias summaries.
-                v.componentFilter { id ->
-                  id is ProjectComponentIdentifier &&
-                      !substituted(id.projectPath) &&
-                      !sourceOnlyAbiDeps.contains(id.projectPath) &&
-                      hasKosabiAbi(siblingModes, id.projectPath)
+                // Only the stubbed siblings need alias summaries: the rest carry their own.
+                v.componentFilter(stubbed)
+                v.isLenient = true
+              }
+              .files
+        }
+    // kosabi.unreadableDeclarations (default true): a flat ABI hands abi-gen the top-level
+    // functions and properties of the siblings it stubs, so abi-gen refuses a kept inline body
+    // whose
+    // call one of them could shadow in the full compile. A full classpath reads every sibling:
+    // none.
+    val unreadableSetting = project.providers.gradleProperty(UNREADABLE_DECLARATIONS).orNull
+    val unreadableDeclarations = !fullClasspath && (unreadableSetting?.toBoolean() ?: true)
+    val topLevels =
+        if (!unreadableDeclarations) {
+          project.files()
+        } else {
+          compileClasspath.incoming
+              .artifactView { v ->
+                v.attributes { a ->
+                  a.attribute(
+                      LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+                      getObjects().named(LibraryElements::class.java, KOSABI_TOP_LEVELS),
+                  )
                 }
+                v.componentFilter(stubbed)
                 v.isLenient = true
               }
               .files
@@ -833,6 +881,9 @@ abstract class KosabiPlugin : Plugin<Project> {
             }
           }
           t.isolation.set(project.providers.gradleProperty("kosabi.isolation").orElse("daemon"))
+          t.unreadableDeclarations.set(false)
+          t.unreadableDeclarationsExplicit.set(false)
+          t.rootDir.set(project.rootDir)
           t.stubsgenPlugin.set(pluginJars.map { it.file("stubsgen_k2.jar") })
           t.abiGenPlugin.set(pluginJars.map { it.file("k2-jvm-abi-gen.jar") })
           // project.provider, not compileKotlin.map: a value mapped from the task would
@@ -993,9 +1044,18 @@ abstract class KosabiPlugin : Plugin<Project> {
                 siblings.get().filter(substituted).map { "$it=${abiSubstitutionJars.getValue(it)}" }
               },
           )
+          t.unreadableDeclarations.set(unreadableDeclarations)
+          t.unreadableDeclarationsExplicit.set(unreadableSetting != null)
+          t.topLevels.from(topLevels)
           if (selectedStandIns != null) {
             t.standInList.set(selectedStandIns)
             t.standInFiles.from(project.provider { lines(selectedStandIns) })
+            if (unreadableDeclarations) {
+              val root = project.rootDir
+              t.standInProbes.from(
+                  project.provider { TopLevels.probes(root, lines(selectedStandIns)) },
+              )
+            }
           }
           t.completeClasspath.set(completeClasspath)
           t.standIns.set(

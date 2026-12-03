@@ -1,0 +1,10 @@
+load(":rules.bzl", "group_test", "override_test", "tool")
+
+tool(name = "tool")
+
+override_test(name = "override_test")
+
+group_test(
+    name = "group_test",
+    run_on = ["//config:remote"],
+)

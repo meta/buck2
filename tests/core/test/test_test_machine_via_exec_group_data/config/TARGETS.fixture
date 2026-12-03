@@ -1,0 +1,33 @@
+load(":defs.bzl", "constraint_setting", "constraint_value", "platform", "platforms")
+
+constraint_setting(name = "executor")
+
+constraint_value(
+    name = "local",
+    setting = ":executor",
+)
+
+constraint_value(
+    name = "remote",
+    setting = ":executor",
+)
+
+platform(
+    name = "linux_local",
+    constraint = ":local",
+)
+
+platform(
+    name = "linux_remote",
+    constraint = ":remote",
+    remote = True,
+)
+
+# `linux_local` comes first, so it is the execution platform of targets without constraints.
+platforms(
+    name = "platforms",
+    platforms = [
+        ":linux_local",
+        ":linux_remote",
+    ],
+)

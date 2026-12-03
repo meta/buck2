@@ -240,7 +240,18 @@ export const sidebars: SidebarsConfig = {
         'rule_authors/transitive_sets',
         'rule_authors/configurations',
         'rule_authors/configuration_transitions',
-        'rule_authors/execution_groups',
+        {
+          type: 'category' as const,
+          label: 'Execution Groups',
+          collapsed: false,
+          link: {
+            type: 'doc',
+            id: 'rule_authors/execution_groups',
+          },
+          items: [
+            'rule_authors/execution_groups/test_machine',
+          ],
+        },
         'rule_authors/custom_macros',
         'rule_authors/dynamic_dependencies',
         'rule_authors/anon_targets',

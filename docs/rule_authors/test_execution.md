@@ -228,7 +228,10 @@ Instead of `default_executor`, a rule with
 [execution groups](execution_groups.md) can pass `exec_group` to
 `ExternalRunnerTestInfo` or `InternalRunnerTestInfo` to run the test on the
 executor of that group. If both are set, `default_executor` wins. An executor
-override that the test runner picks still takes precedence over either.
+override that the test runner picks still takes precedence over either. Unlike
+`default_executor`, a group can also hold the tools that the test runs, so that
+they are configured for the machine that runs the test; see
+[Choosing a Test's Machine](execution_groups/test_machine.md).
 
 ## Working Directory
 

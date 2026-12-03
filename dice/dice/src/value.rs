@@ -50,6 +50,11 @@ impl DiceValidValue {
         self.0.equality(&*other.0)
     }
 
+    /// Calls the `prepare` of `EqualityBehavior::PrepareAndCompare` for this cached value.
+    pub(crate) fn prepare_equality(&self, recomputed: &DiceValidValue) {
+        self.0.prepare_equality(&*recomputed.0)
+    }
+
     pub(crate) fn as_dyn(&self) -> &dyn DiceValueDyn {
         &*self.0
     }
@@ -156,16 +161,6 @@ impl MaybeValidDiceValue {
 pub(crate) enum MaybeResident<V> {
     Resident(V),
     PagedOut(DataKey),
-}
-
-impl<V> MaybeResident<V> {
-    /// The on-disk key to read the value back from, or `None` if it is already resident.
-    pub(crate) fn data_key(&self) -> Option<DataKey> {
-        match self {
-            MaybeResident::Resident(_) => None,
-            MaybeResident::PagedOut(data_key) => Some(*data_key),
-        }
-    }
 }
 
 impl MaybeResident<DiceValidValue> {
@@ -450,6 +445,8 @@ pub trait DiceValueDyn: Allocative + Any + Send + Sync + 'static {
     fn value_as_any(&self) -> &dyn Any;
     /// For `Compare` values, panics if called with an incompatible value.
     fn equality(&self, other: &dyn DiceValueDyn) -> bool;
+    /// The `prepare` of `EqualityBehavior::PrepareAndCompare`, if the key has one.
+    fn prepare_equality(&self, recomputed: &dyn DiceValueDyn);
     fn validity(&self) -> bool;
     /// Whether this is what a key that failed computed: see [`MaybeFailure`].
     fn is_failure(&self) -> bool {
@@ -505,13 +502,25 @@ where
 
     fn equality(&self, other: &dyn DiceValueDyn) -> bool {
         match K::equality_behavior() {
-            EqualityBehavior::Compare(compare) => compare(
+            EqualityBehavior::Compare(compare)
+            | EqualityBehavior::PrepareAndCompare { compare, .. } => compare(
                 &self.value,
                 other
                     .downcast_ref()
                     .expect("values for the same DICE key must have the same type"),
             ),
             EqualityBehavior::AlwaysUnequal => false,
+        }
+    }
+
+    fn prepare_equality(&self, recomputed: &dyn DiceValueDyn) {
+        if let EqualityBehavior::PrepareAndCompare { prepare, .. } = K::equality_behavior() {
+            prepare(
+                &self.value,
+                recomputed
+                    .downcast_ref()
+                    .expect("values for the same DICE key must have the same type"),
+            )
         }
     }
 
@@ -548,7 +557,8 @@ where
 
     fn equality(&self, other: &dyn DiceValueDyn) -> bool {
         match K::equality_behavior() {
-            EqualityBehavior::Compare(compare) => compare(
+            EqualityBehavior::Compare(compare)
+            | EqualityBehavior::PrepareAndCompare { compare, .. } => compare(
                 &self.value,
                 other
                     .downcast_ref()
@@ -557,6 +567,9 @@ where
             EqualityBehavior::AlwaysUnequal => false,
         }
     }
+
+    // A projection is computed where its base value is, with no cached value at hand.
+    fn prepare_equality(&self, _recomputed: &dyn DiceValueDyn) {}
 
     fn validity(&self) -> bool {
         K::validity(&self.value)

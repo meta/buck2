@@ -53,6 +53,7 @@ use crate::epoch::worker::state::DiceWorkerStateLookupNode;
 use crate::key::DiceKey;
 use crate::key::DiceKeyErased;
 use crate::key::ParentKey;
+use crate::value::MaybeResident;
 use crate::value::MaybeResidentComputedValue;
 use crate::value::ResidentComputedValue;
 
@@ -258,27 +259,32 @@ impl DiceTaskWorker {
             match result.value.into_valid_value() {
                 Ok(value) => {
                     let v = self.eval.version_state.get_version();
-                    // If the dependencies still match and equality can reuse the old value,
-                    // restore it so `update_computed` can compare it with the recomputed value.
+                    let key = self.eval.dice.key_index.get(self.k);
                     if let Some(stale) = candidate.as_ref()
-                        && let Some(data_key) = stale.entry.data_key()
-                        && result.deps.equal_ignoring_revisions(&stale.cert.deps)
-                        && !self
-                            .eval
-                            .dice
-                            .key_index
-                            .get(self.k)
-                            .equality_is_always_unequal()
+                        && !key.equality_is_always_unequal()
                     {
-                        if let Err(e) = self
-                            .hydrate_and_rehydrate(
-                                &state_handle,
-                                data_key,
-                                PageInPhase::AfterRecompute,
-                            )
-                            .await
-                        {
-                            self.eval.hydration_failed(self.k, &e);
+                        let cached = match &stale.entry {
+                            MaybeResident::Resident(cached) => {
+                                key.equality_has_prepare().then(|| cached.dupe())
+                            }
+                            // If the dependencies still match, restore the old value so
+                            // `update_computed` can compare it with the recomputed value.
+                            MaybeResident::PagedOut(data_key)
+                                if result.deps.equal_ignoring_revisions(&stale.cert.deps) =>
+                            {
+                                self.hydrate_and_rehydrate(
+                                    &state_handle,
+                                    *data_key,
+                                    PageInPhase::AfterRecompute,
+                                )
+                                .await
+                                .inspect_err(|e| self.eval.hydration_failed(self.k, e))
+                                .ok()
+                            }
+                            MaybeResident::PagedOut(_) => None,
+                        };
+                        if let Some(cached) = cached {
+                            cached.prepare_equality(&value);
                         }
                     }
                     state_handle

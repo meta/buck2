@@ -2329,6 +2329,96 @@ async fn always_unequal_recompute_skips_old_value_page_in() -> anyhow::Result<()
     Ok(())
 }
 
+/// What `PreparedEqualityKey` was asked: `(call, cached, recomputed, on the state thread)`.
+static PREPARED_EQUALITY_CALLS: std::sync::Mutex<Vec<(&str, u64, u64, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn record_prepared_equality_call(call: &'static str, cached: u64, recomputed: u64) {
+    let on_state_thread = std::thread::current().name() == Some("buck2-dice");
+    PREPARED_EQUALITY_CALLS
+        .lock()
+        .unwrap()
+        .push((call, cached, recomputed, on_state_thread));
+}
+
+#[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
+#[pagable_typetag(DiceKeyDyn)]
+struct PreparedEqualityKey;
+
+#[async_trait]
+impl Key for PreparedEqualityKey {
+    type Value = u64;
+
+    async fn compute(
+        &self,
+        ctx: &mut DiceComputations,
+        _cancellations: &CancellationContext,
+    ) -> Self::Value {
+        ctx.compute(&DeferredInput(0))
+            .await
+            .expect("injected input should compute")
+            % 10
+    }
+
+    fn equality_behavior() -> EqualityBehavior<Self::Value> {
+        EqualityBehavior::PrepareAndCompare {
+            prepare: |cached, recomputed| {
+                record_prepared_equality_call("prepare", *cached, *recomputed);
+            },
+            compare: |cached, recomputed| {
+                record_prepared_equality_call("compare", *cached, *recomputed);
+                cached == recomputed
+            },
+        }
+    }
+
+    fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+        PagableValueSerialize::<Self::Value>::new()
+    }
+}
+
+#[tokio::test]
+async fn equality_is_prepared_off_the_state_thread_before_the_comparison() -> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let (dice, root) = make_dice(DiceStorage::open(
+        tmp.path(),
+        PagableStorageBackend::Sqlite,
+    )?)
+    .await;
+    let compute_with_input = async |input: u64| -> anyhow::Result<u64> {
+        let mut updater = dice.updater_with_data(root, UserComputationData::new());
+        updater.changed_to([(DeferredInput(0), input)])?;
+        Ok(*updater.commit().await.compute(&PreparedEqualityKey).await?)
+    };
+    let take_calls = || std::mem::take(&mut *PREPARED_EQUALITY_CALLS.lock().unwrap());
+
+    assert_eq!(compute_with_input(11).await?, 1);
+    assert_eq!(
+        take_calls(),
+        [],
+        "a first value has nothing to compare with"
+    );
+
+    assert_eq!(compute_with_input(22).await?, 2);
+    assert_eq!(
+        take_calls(),
+        [("prepare", 1, 2, false), ("compare", 1, 2, true)],
+        "a cached value in memory"
+    );
+
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+    assert_eq!(compute_with_input(32).await?, 2);
+    assert_eq!(
+        take_calls(),
+        [("prepare", 2, 2, false), ("compare", 2, 2, true)],
+        "a cached value read back from the store"
+    );
+    assert_eq!(page_in_count::<PreparedEqualityKey>(&dice), 1);
+
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn page_out_racing_check_deps_keeps_reused_value_hydrated() {
     let _test_lock = PAGE_OUT_RACE_TEST_LOCK.lock().await;

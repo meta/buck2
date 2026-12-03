@@ -13,6 +13,7 @@
 
 package com.facebook
 
+import org.jetbrains.kotlin.backend.jvm.JvmIrCodegenFactory
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 
@@ -23,4 +24,5 @@ internal fun generateCodeFromIrWithInlineBodiesCompat(
     environment: ModuleCompilerEnvironmentCompat,
     keptInlineBodies: Set<IrSimpleFunction>,
     messageCollector: MessageCollector,
-): ModuleCompilerOutputCompat = generateCodeFromIrCompat(input, environment)
+    beforeCodegen: (JvmIrCodegenFactory.CodegenInput) -> Unit = {},
+): ModuleCompilerOutputCompat = generateCodeFromIrCompat(input, environment, beforeCodegen)

@@ -808,12 +808,31 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         if (keptInlineBodies.isEmpty()) {
           generateCodeFromIrCompat(irInput, compilerEnvironment)
         } else {
-          generateCodeFromIrWithInlineBodiesCompat(
+          // A kept body inlines the inline functions of these stand-in files.
+          val keptStandInPaths = pipeline.inlineBodies.keptStandInPaths
+          var standInNodesFailure: String? =
+              "the compiler's code generation runs without a step before it"
+          val output = generateCodeFromIrWithInlineBodiesCompat(
               irInput,
               compilerEnvironment,
               keptInlineBodies,
               messageCollector,
-          )
+          ) {
+            standInNodesFailure = StandInInlineMethodNodes.replace(it, keptStandInPaths)
+          }
+          if (keptStandInPaths.isNotEmpty()) {
+            standInNodesFailure?.let {
+              messageCollector.report(
+                  CompilerMessageSeverity.ERROR,
+                  "Kosabi inline bodies: the kept bodies that inline the inline functions of " +
+                      "stand-in sources cannot be kept: $it, so they would inline those " +
+                      "functions as generated in this compilation instead of as the dependency's " +
+                      "jar has them. Remove those stand-ins, or set abi_generation_mode = " +
+                      "\"class\".",
+              )
+            }
+          }
+          output
         }
 
     // Write bytecode from generationState.factory to disk.

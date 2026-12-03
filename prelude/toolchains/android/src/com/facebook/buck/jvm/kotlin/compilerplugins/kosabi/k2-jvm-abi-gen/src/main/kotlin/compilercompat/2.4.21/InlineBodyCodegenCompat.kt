@@ -15,6 +15,7 @@ package com.facebook
 import java.lang.reflect.Method as ReflectMethod
 import org.jetbrains.kotlin.backend.jvm.JvmBackendContext
 import org.jetbrains.kotlin.backend.jvm.JvmBackendExtension
+import org.jetbrains.kotlin.backend.jvm.JvmIrCodegenFactory
 import org.jetbrains.kotlin.backend.jvm.localDelegatedProperties
 import org.jetbrains.kotlin.backend.jvm.mapping.IrTypeMapper
 import org.jetbrains.kotlin.backend.jvm.metadata.MetadataSerializer
@@ -53,6 +54,7 @@ internal fun generateCodeFromIrWithInlineBodiesCompat(
     environment: ModuleCompilerEnvironmentCompat,
     keptInlineBodies: Set<IrSimpleFunction>,
     messageCollector: MessageCollector,
+    beforeCodegen: (JvmIrCodegenFactory.CodegenInput) -> Unit = {},
 ): ModuleCompilerOutputCompat {
   val backendExtension =
       try {
@@ -67,9 +69,9 @@ internal fun generateCodeFromIrWithInlineBodiesCompat(
       } catch (e: Exception) {
         if (!isKosabiCompilerInternalsFailure(e)) throw e
         reportCompilerInternalsFailure(messageCollector, e)
-        return generateCodeFromIrCompat(input, environment)
+        return generateCodeFromIrCompat(input, environment, beforeCodegen = beforeCodegen)
       }
-  return generateCodeFromIrCompat(input, environment, backendExtension)
+  return generateCodeFromIrCompat(input, environment, backendExtension, beforeCodegen)
 }
 
 /**

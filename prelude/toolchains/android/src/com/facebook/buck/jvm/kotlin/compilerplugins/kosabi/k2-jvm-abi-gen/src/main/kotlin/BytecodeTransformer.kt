@@ -24,6 +24,9 @@ import kotlin.metadata.visibility
 import org.jetbrains.kotlin.load.java.JvmAnnotationNames
 import org.jetbrains.kotlin.metadata.ProtoBuf
 import org.jetbrains.kotlin.metadata.deserialization.Flags
+import org.jetbrains.kotlin.metadata.deserialization.NameResolver
+import org.jetbrains.kotlin.metadata.deserialization.TypeTable
+import org.jetbrains.kotlin.metadata.jvm.JvmProtoBuf
 import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmNameResolver
 import org.jetbrains.kotlin.metadata.jvm.deserialization.JvmProtoBufUtil
 import org.jetbrains.kotlin.metadata.jvm.serialization.JvmStringTable
@@ -260,13 +263,18 @@ class PrivateMetadataStripper : BytecodeTransformer {
    */
   val unstrippedContractMetadata: MutableList<UnstrippedContractMetadata> = mutableListOf()
 
-  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes) {}
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes, {}, {})
 
   /**
-   * As [transform], and passes [onMetadata] the metadata of the class that this returns (the input
-   * class when this returns null), when this read it.
+   * As [transform]. Passes [onDeclarations] the declarations of the class when it has no private
+   * declaration (this then returns null), and otherwise [onMetadata] the metadata of the class that
+   * this returns (the input class when this returns null), when this read it.
    */
-  fun transform(bytes: ByteArray, onMetadata: (KotlinClassMetadata) -> Unit): ByteArray? {
+  fun transform(
+      bytes: ByteArray,
+      onDeclarations: (MetadataDeclarations) -> Unit,
+      onMetadata: (KotlinClassMetadata) -> Unit,
+  ): ByteArray? {
     val reader = ClassReader(bytes)
 
     // First pass: collect metadata annotation values
@@ -321,6 +329,14 @@ class PrivateMetadataStripper : BytecodeTransformer {
         },
         ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES,
     )
+
+    // Only the metadata of a class with a private declaration changes, and only that needs
+    // kotlin-metadata-jvm to rewrite it.
+    val declarations = MetadataDeclarations.read(metadataKind, metadataVersion, data1, data2)
+    if (declarations != null && !declarations.hasPrivateDeclarations) {
+      onDeclarations(declarations)
+      return null
+    }
 
     // If no metadata annotation found, skip this file
     if (metadataKind == null || data1 == null || data2 == null) {
@@ -732,9 +748,14 @@ class StubLineNumberStripper : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? = transform(bytes, metadata = null)
 
   /**
-   * As [transform], with the Kotlin [metadata] of the class when the caller has already read it.
+   * As [transform], with the Kotlin [metadata] of the class or its [declarations] when the caller
+   * has already read either.
    */
-  fun transform(bytes: ByteArray, metadata: KotlinClassMetadata?): ByteArray? {
+  fun transform(
+      bytes: ByteArray,
+      metadata: KotlinClassMetadata?,
+      declarations: MetadataDeclarations? = null,
+  ): ByteArray? {
     // The attribute's name is in the constant pool of every class with a line number.
     if (!containsBytes(bytes, LINE_NUMBER_TABLE)) return null
     val node = ClassNode()
@@ -743,7 +764,7 @@ class StubLineNumberStripper : BytecodeTransformer {
     if (node.outerClass != null) {
       return null
     }
-    val isKept = keptInlineMethodPredicate(node, metadata) ?: return null
+    val isKept = keptInlineMethodPredicate(node, metadata, declarations) ?: return null
     var stripped = false
     for (method in node.methods) {
       if (isKept(method.name, method.desc)) {
@@ -773,8 +794,14 @@ class StubLineNumberStripper : BytecodeTransformer {
   internal fun keptInlineMethodPredicate(
       node: ClassNode,
       metadata: KotlinClassMetadata? = null,
+      declarations: MetadataDeclarations? = null,
   ): ((String, String) -> Boolean)? {
-    val inline = inlineSignatures(node, metadata ?: readMetadata(node)) ?: return null
+    val inline =
+        when {
+          metadata != null -> inlineSignatures(node, metadata)
+          declarations != null -> declarations.inlineSignatures(node.name)
+          else -> inlineSignatures(node, readMetadata(node))
+        } ?: return null
     val signatures = inline.mapTo(HashSet()) { it.name + it.descriptor }
     val names = inline.mapTo(HashSet()) { it.name }
     return { name, descriptor ->
@@ -830,6 +857,167 @@ class StubLineNumberStripper : BytecodeTransformer {
   private companion object {
     val VARIANT_SUFFIXES = listOf("\$default", "\$\$forInline")
     val LINE_NUMBER_TABLE = "LineNumberTable".toByteArray(Charsets.UTF_8)
+  }
+}
+
+/**
+ * What [PrivateMetadataStripper] and [StubLineNumberStripper] read of the Kotlin metadata of a
+ * class: whether a function, property or constructor is private, and the JVM signatures of the
+ * inline functions and accessors.
+ *
+ * Reads them with the compiler's metadata classes. kotlinc loads a compiler plugin in a new class
+ * loader for every compilation, so the plugin's kotlin-metadata-jvm runs cold in each one, while
+ * the compiler's metadata classes have already read the classpath. The answers are those of
+ * `KotlinClassMetadata.readLenient`, which reads the same protobuf messages; [read] returns null
+ * where that throws.
+ */
+class MetadataDeclarations
+private constructor(
+    private val kind: Int,
+    /** Whether a function, property or constructor is private, private to this, or local. */
+    val hasPrivateDeclarations: Boolean,
+    private val inlineSignatures: Set<JvmMethodSignature>?,
+) {
+  /**
+   * The inline functions and accessors of the class named [internalName], as
+   * [StubLineNumberStripper] reads them from `KotlinClassMetadata`: null to leave the class
+   * unchanged.
+   */
+  fun inlineSignatures(internalName: String): Set<JvmMethodSignature>? =
+      when (kind) {
+        KotlinClassMetadata.CLASS_KIND,
+        KotlinClassMetadata.FILE_FACADE_KIND,
+        KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND -> inlineSignatures
+        KotlinClassMetadata.SYNTHETIC_CLASS_KIND ->
+            if (internalName.endsWith("\$DefaultImpls")) emptySet() else null
+        else -> null
+      }
+
+  companion object {
+    /** The declarations of the `kotlin.Metadata` with these arguments, or null if unreadable. */
+    fun read(
+        kind: Int?,
+        metadataVersion: IntArray?,
+        data1: Array<String>?,
+        data2: Array<String>?,
+    ): MetadataDeclarations? {
+      if (kind == null || !isReadable(metadataVersion)) return null
+      return try {
+        when (kind) {
+          KotlinClassMetadata.CLASS_KIND -> {
+            if (data1.isNullOrEmpty()) return null
+            val (strings, proto) = JvmProtoBufUtil.readClassDataFrom(data1, data2 ?: emptyArray())
+            of(
+                kind,
+                strings,
+                TypeTable(proto.typeTable),
+                proto.functionList,
+                proto.propertyList,
+                proto.constructorList,
+            )
+          }
+          KotlinClassMetadata.FILE_FACADE_KIND,
+          KotlinClassMetadata.MULTI_FILE_CLASS_PART_KIND -> {
+            if (data1.isNullOrEmpty()) return null
+            val (strings, proto) = JvmProtoBufUtil.readPackageDataFrom(data1, data2 ?: emptyArray())
+            of(
+                kind,
+                strings,
+                TypeTable(proto.typeTable),
+                proto.functionList,
+                proto.propertyList,
+                emptyList(),
+            )
+          }
+          else -> MetadataDeclarations(kind, hasPrivateDeclarations = false, null)
+        }
+      } catch (e: Exception) {
+        null
+      }
+    }
+
+    // `readLenient` reads every version from 1.1.0, Kotlin 1.0's, on.
+    private fun isReadable(version: IntArray?): Boolean {
+      if (version == null || version.isEmpty()) return false
+      val major = version[0]
+      val minor = version.getOrElse(1) { -1 }
+      val patch = version.getOrElse(2) { -1 }
+      return major > 1 || (major == 1 && (minor > 1 || (minor == 1 && patch >= 0)))
+    }
+
+    private val privateVisibilities = setOf(
+        ProtoBuf.Visibility.PRIVATE,
+        ProtoBuf.Visibility.PRIVATE_TO_THIS,
+        ProtoBuf.Visibility.LOCAL,
+    )
+
+    private fun isPrivate(flags: Int): Boolean = Flags.VISIBILITY.get(flags) in privateVisibilities
+
+    private fun of(
+        kind: Int,
+        strings: NameResolver,
+        types: TypeTable,
+        functions: List<ProtoBuf.Function>,
+        properties: List<ProtoBuf.Property>,
+        constructors: List<ProtoBuf.Constructor>,
+    ): MetadataDeclarations {
+      val hasPrivateDeclarations =
+          functions.any { isPrivate(it.flags) } ||
+              properties.any { isPrivate(it.flags) } ||
+              constructors.any { isPrivate(it.flags) }
+      return MetadataDeclarations(
+          kind,
+          hasPrivateDeclarations,
+          inlineSignatures(strings, types, functions, properties),
+      )
+    }
+
+    // As `KmFunction.signature`, `KmProperty.getterSignature` and `setterSignature`, and the
+    // `isInline` of a function and of an accessor, whose flags default to non-inline ones.
+    private fun inlineSignatures(
+        strings: NameResolver,
+        types: TypeTable,
+        functions: List<ProtoBuf.Function>,
+        properties: List<ProtoBuf.Property>,
+    ): Set<JvmMethodSignature>? {
+      val signatures = mutableSetOf<JvmMethodSignature>()
+      for (function in functions) {
+        if (Flags.IS_INLINE.get(function.flags)) {
+          val signature =
+              JvmProtoBufUtil.getJvmMethodSignature(function, strings, types) ?: return null
+          signatures += JvmMethodSignature(signature.name, signature.desc)
+        }
+      }
+      for (property in properties) {
+        val signature =
+            if (property.hasExtension(JvmProtoBuf.propertySignature)) {
+              property.getExtension(JvmProtoBuf.propertySignature)
+            } else {
+              null
+            }
+        if (property.hasGetterFlags() && Flags.IS_INLINE_ACCESSOR.get(property.getterFlags)) {
+          if (signature == null || !signature.hasGetter()) return null
+          signatures +=
+              JvmMethodSignature(
+                  strings.getString(signature.getter.name),
+                  strings.getString(signature.getter.desc),
+              )
+        }
+        if (
+            Flags.HAS_SETTER.get(property.flags) &&
+                property.hasSetterFlags() &&
+                Flags.IS_INLINE_ACCESSOR.get(property.setterFlags)
+        ) {
+          if (signature == null || !signature.hasSetter()) return null
+          signatures +=
+              JvmMethodSignature(
+                  strings.getString(signature.setter.name),
+                  strings.getString(signature.setter.desc),
+              )
+        }
+      }
+      return signatures
+    }
   }
 }
 

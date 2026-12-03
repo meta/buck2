@@ -174,7 +174,8 @@ mod imp {
 /// Cargo builds on Linux (glibc) and macOS use jemalloc through `tikv-jemallocator` as the global
 /// allocator (see `app/buck2/bin/buck2.rs`), so the stats and tuning that need only `mallctl` work
 /// there too. Heap and recent-allocation dumps need jemalloc's profiler, which these builds do not
-/// enable. Musl builds use the system allocator instead (see below).
+/// enable. Musl builds use jemalloc too, but must not use `tikv-jemalloc-ctl` here: see
+/// `app/buck2/bin/buck2.rs`.
 #[cfg(all(
     not(fbcode_build),
     not(buck_build),

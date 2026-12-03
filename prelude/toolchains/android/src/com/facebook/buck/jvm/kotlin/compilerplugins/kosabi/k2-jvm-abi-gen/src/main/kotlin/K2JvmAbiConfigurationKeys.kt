@@ -91,4 +91,14 @@ object K2JvmAbiConfigurationKeys {
   /** See [K2JvmAbiCommandLineProcessor.UNREADABLE_DECLARATIONS_OPTION]. */
   val UNREADABLE_DECLARATIONS: CompilerConfigurationKey<UnreadableDeclarations> =
       CompilerConfigurationKey.create("top-level declarations of unreadable dependencies")
+
+  /** See [K2JvmAbiCommandLineProcessor.INEXACT_TYPES_FILE_OPTION]. */
+  val INEXACT_TYPES_FILE: CompilerConfigurationKey<String> =
+      CompilerConfigurationKey.create("report of declarations whose implicit type may be inexact")
+
+  /** See [K2JvmAbiCommandLineProcessor.INEXACT_TYPES_SOURCE_ROOTS_OPTION]. */
+  val INEXACT_TYPES_SOURCE_ROOTS: CompilerConfigurationKey<List<String>> =
+      CompilerConfigurationKey.create(
+          "source roots that inexact-types report paths are relative to",
+      )
 }

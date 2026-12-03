@@ -124,6 +124,12 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
   private var standIns = StandInSources(emptyList())
 
+  /** The `inexactTypesFile` lines of the sessions resolved so far in this analysis. */
+  private val inexactTypes = mutableListOf<InexactType>()
+
+  /** Whether a `KOSABI_INEXACT_TYPES_FAILED` error was reported in this analysis. */
+  private var inexactTypesFailed = false
+
   /** The stand-in files whose implicit types and bodies are not resolved yet (`lazyStandIns`). */
   private var deferredStandIns: DeferredResolution? = null
 
@@ -188,6 +194,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         }
     javaReferencedStandInPaths = null
     deferredStandIns = null
+    configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE)?.let(::deleteInexactTypesReport)
     val updatedConfiguration =
         configuration.copy().apply {
           retainOutputInMemoryCompat()
@@ -234,12 +241,29 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       val sourceFiles = ownSourceFiles + standIns.files
 
       // Run FIR frontend to analyze source files
+      inexactTypes.clear()
+      inexactTypesFailed = false
       val analysisResults = runFrontendForKosabi(
           projectEnvironment,
           updatedConfiguration,
           sourceFiles,
           module,
       )
+      if (inexactTypesFailed) return false
+      configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE)?.let { report ->
+        writeInexactTypes(
+            File(report),
+            inexactTypes,
+            directoryRoots =
+                configuration.kotlinSourceRoots
+                    .map { it.path }
+                    .filter {
+                      File(it).isDirectory
+                    },
+            listedRoots =
+                configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_SOURCE_ROOTS).orEmpty(),
+        )
+      }
       // The stand-in files that the backend reads whole: those of the supertypes of the module's
       // classes (fake overrides), and, for standInClassesDir, those that the Java sources name.
       deferredStandIns?.let { deferred ->
@@ -1749,6 +1773,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // signal even when a later phase fails.
       reportFabricatedConstants(state, configuration)
       recordStubInferredTypes(session, fir, configuration)
+      if (configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE) != null) {
+        val found = findInexactTypes(session, fir, standIns.paths)
+        inexactTypes += found.types
+        for (failure in found.failures) {
+          configuration.messageCollector.report(CompilerMessageSeverity.ERROR, failure)
+          inexactTypesFailed = true
+        }
+      }
       moduleFrontendOutputCompat(session, scopeSession, fir)
     }
 

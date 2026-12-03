@@ -241,6 +241,33 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "skipped; every line counts as a separate declaration. Without it, nothing changes.",
         false,
     )
+
+    val INEXACT_TYPES_FILE_OPTION: CliOption = CliOption(
+        "inexactTypesFile",
+        "<path>",
+        "Write to this file, one sorted line each, the module's declarations without a written " +
+            "type (functions with an expression body and properties, any visibility) whose type " +
+            "the source-only ABI may not compute exactly: the type, or the expression it is " +
+            "inferred from, holds an error or names a class that this compile cannot resolve or " +
+            "has only as a Kosabi stub, or the type is inferred from such a declaration. A line " +
+            "is `<package> <fun|val|var> <name> <owner class or -> <source path>` (package " +
+            "`<root>` for the root package), with `%` and whitespace percent-encoded in each " +
+            "field. The source path is relative to the longest directory source root that " +
+            "contains the file, else to the longest `inexactTypesSourceRoots` entry, else " +
+            "absolute. A type written on the getter counts as written. Any earlier file is " +
+            "deleted first; the file is written, empty when there is no such declaration, when " +
+            "the frontend completes. When a declaration cannot be inspected, the compile fails " +
+            "with `KOSABI_INEXACT_TYPES_FAILED` and writes no file.",
+        false,
+    )
+
+    val INEXACT_TYPES_SOURCE_ROOTS_OPTION: CliOption = CliOption(
+        "inexactTypesSourceRoots",
+        "<path>",
+        "A file of directories, one per line, that `inexactTypesFile` source paths are relative " +
+            "to when no directory source root contains the file.",
+        false,
+    )
   }
 
   override val pluginId: String
@@ -248,6 +275,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
 
   override val pluginOptions: Collection<CliOption>
     get() = listOf(
+        // First, so that no earlier option's failure leaves a report from an earlier compile.
+        INEXACT_TYPES_FILE_OPTION,
         OUTPUT_PATH_OPTION,
         EARLY_TERMINATION_OPTION,
         ENABLE_MIXED_COMPILATION,
@@ -270,6 +299,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         DRAFT_OPTION,
         UNKNOWN_RETURN_VALUE_STATUS_OPTION,
         UNREADABLE_DECLARATIONS_OPTION,
+        INEXACT_TYPES_SOURCE_ROOTS_OPTION,
     )
 
   override fun processOption(
@@ -357,6 +387,27 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
                 UnreadableDeclarations.parse(java.io.File(value).readLines())
               } catch (e: IllegalArgumentException) {
                 throw CliOptionProcessingException("unreadableDeclarations: ${e.message}")
+              },
+          )
+      INEXACT_TYPES_FILE_OPTION -> {
+        try {
+          deleteInexactTypesReport(value)
+        } catch (e: IllegalStateException) {
+          throw CliOptionProcessingException(
+              e.message ?: "inexactTypesFile: cannot delete `$value`",
+          )
+        }
+        configuration.put(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE, value)
+      }
+      INEXACT_TYPES_SOURCE_ROOTS_OPTION ->
+          configuration.put(
+              K2JvmAbiConfigurationKeys.INEXACT_TYPES_SOURCE_ROOTS,
+              try {
+                java.io.File(value).readLines().map { it.trim() }.filter { it.isNotEmpty() }
+              } catch (e: java.io.IOException) {
+                throw CliOptionProcessingException(
+                    "inexactTypesSourceRoots: cannot read `$value`: $e",
+                )
               },
           )
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")

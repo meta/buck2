@@ -13,6 +13,7 @@
 package com.facebook
 
 import java.io.File
+import java.lang.reflect.Field
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
@@ -22,16 +23,22 @@ import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.SourceElement
 import org.jetbrains.kotlin.fileClasses.JvmFileClassUtil
+import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirCallableDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
+import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.utils.isData
+import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.isNewPlaceForBodyGeneration
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.fir.psi
+import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
+import org.jetbrains.kotlin.fir.scopes.unsubstitutedScope
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneTypeOrNull
@@ -56,6 +63,7 @@ import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
 import org.jetbrains.kotlin.resolve.jvm.JvmClassName
+import org.jetbrains.kotlin.util.OperatorNameConventions
 
 /**
  * The Kotlin sources of dependencies that stand in for their ABIs (`standInSources`).
@@ -303,7 +311,9 @@ internal class StandInSources(
 
   /**
    * [analysisResults] without the stand-in files that declare no kept inline body
-   * ([keptStandInPaths]) and that are not in [alsoKeptPaths].
+   * ([keptStandInPaths]) and that are not in [alsoKeptPaths]. The generated `equals`, `hashCode`
+   * and `toString` of the data and value classes in the files left out get the origin of a
+   * dependency's members ([detachGeneratedAnyMembers]).
    */
   fun forIr(
       analysisResults: FrontendOutputCompat,
@@ -313,17 +323,60 @@ internal class StandInSources(
     if (files.isEmpty()) return analysisResults
     return frontendOutputCompat(
         analysisResults.outputs.map { output ->
-          moduleFrontendOutputCompat(
-              output.session,
-              output.scopeSession,
-              output.fir.filter { file ->
+          val (kept, lazy) =
+              output.fir.partition { file ->
                 val path = file.sourceFile?.path
                 path !in paths || path in keptStandInPaths || path in alsoKeptPaths
-              },
-          )
+              }
+          lazy.forEach { detachGeneratedAnyMembers(it, output.session, output.scopeSession) }
+          moduleFrontendOutputCompat(output.session, output.scopeSession, kept)
         },
     )
   }
+
+  /**
+   * Gives the `equals`, `hashCode` and `toString` that the frontend synthesizes for the data and
+   * value classes of [firFile] (in their use-site member scopes) the origin of a dependency's
+   * members, as a dependency's class file declares them. fir2ir generates the IR of these members
+   * only for a class that it converts from source; for a lazy class (a stand-in file left out of
+   * IR) it creates them as lazy functions, and its declaration storage rejects a lazy function with
+   * a synthesized-member origin unless it is a `componentN` or `copy` ("Only componentN functions
+   * should be cached this way"). So a call to the `equals` of a stand-in data class, or anything
+   * that listed the members of its lazy class, failed the module.
+   */
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun detachGeneratedAnyMembers(
+      firFile: FirFile,
+      session: FirSession,
+      scopeSession: ScopeSession,
+  ) {
+    forEachClass(firFile.declarations) { firClass ->
+      if (!firClass.isData && !firClass.status.isValue && !firClass.isInline) return@forEachClass
+      val scope =
+          firClass.unsubstitutedScope(
+              session,
+              scopeSession,
+              withForcedTypeCalculator = false,
+              memberRequiredPhase = null,
+          )
+      for (name in GENERATED_ANY_MEMBERS) {
+        scope.processFunctionsByName(name) { symbol ->
+          @OptIn(SymbolInternals::class) val function = symbol.fir
+          if (
+              function.origin.generatedAnyMethod &&
+                  symbol.callableId.classId == firClass.symbol.classId
+          ) {
+            originField(function.javaClass).set(function, FirDeclarationOrigin.Library)
+          }
+        }
+      }
+    }
+  }
+
+  private fun originField(implClass: Class<*>): Field =
+      generateSequence(implClass) { it.superclass }
+          .firstNotNullOf { klass -> klass.declaredFields.firstOrNull { it.name == "origin" } }
+          .apply { isAccessible = true }
 
   /**
    * Gives the lazy top-level functions and properties of the stand-in files that [forIr] left out
@@ -395,6 +448,12 @@ internal class StandInSources(
   }
 
   companion object {
+    private val GENERATED_ANY_MEMBERS = setOf(
+        OperatorNameConventions.EQUALS,
+        OperatorNameConventions.HASH_CODE,
+        OperatorNameConventions.TO_STRING,
+    )
+
     private val JVM_DEFAULT_CLASS_ID = ClassId(FqName("kotlin.jvm"), Name.identifier("JvmDefault"))
 
     /** Reads a `standInSources` list: one absolute path per line; blank lines are ignored. */

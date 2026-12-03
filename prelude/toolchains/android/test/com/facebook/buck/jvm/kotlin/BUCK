@@ -12,6 +12,7 @@ buck_kotlin_test(
         "*Test.kt",
     ]),
     deps = [
+        "fbsource//third-party/java/com/google/code/findbugs/jsr305:jsr305",
         "prelude//toolchains/android/src/com/facebook/buck/android:helpers",
         "prelude//toolchains/android/src/com/facebook/buck/cd/resources/proto:javacd-model",
         "prelude//toolchains/android/src/com/facebook/buck/core/filesystems:filesystems",

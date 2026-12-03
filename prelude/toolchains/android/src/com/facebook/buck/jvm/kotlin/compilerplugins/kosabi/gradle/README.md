@@ -41,6 +41,12 @@ plugins { kotlin("jvm"); id("com.facebook.kosabi") }
 `kosabiAbi` builds a module's ABI (`build/kosabi/abi.jar`, `build/kosabi/abi-classes`);
 `kosabiCompareAbi` compares it with the ABI of the real classes (CompareABI, as Buck's tests do).
 
+A consumer's `compileJava` reads the ABIs too, unless javac runs annotation processors in it or it
+compiles a module (`module-info.java`, `--module-path`): an annotation processor sees what an ABI
+leaves out, such as private members, and would generate different code. Such a compile reads the
+real classes, and the build logs one line naming it. Processors that kapt or KSP run still read the
+ABIs.
+
 ### Keep the plugin off the root project's buildscript classpath
 
 Apply the plugin to the Kotlin modules, never to the root project, and put its jars on their

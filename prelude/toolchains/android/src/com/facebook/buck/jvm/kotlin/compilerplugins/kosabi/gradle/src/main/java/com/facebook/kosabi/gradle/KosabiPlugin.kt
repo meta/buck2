@@ -518,9 +518,19 @@ abstract class KosabiPlugin : Plugin<Project> {
     // keep the real classes; the ABI tasks then run only when the graph requests them.
     val compileClasspath = project.configurations.getByName("compileClasspath")
     if (ext.consume.get()) {
+      val stock =
+          compileClasspath.attributes.getAttribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE)
+              ?: getObjects().named(LibraryElements::class.java, LibraryElements.JAR)
       compileClasspath.attributes.attribute(
           LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
           getObjects().named(LibraryElements::class.java, KOSABI_ABI),
+      )
+      JavaCompileGuard.guard(
+          project,
+          project.tasks.named("compileJava", JavaCompile::class.java),
+          compileClasspath,
+          stock,
+          main.java,
       )
     }
 

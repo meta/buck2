@@ -1619,12 +1619,12 @@ class InlineBodyKeepability(
    * The source-only ABI lowers only kept bodies. When another function or accessor of the class has
    * such a `when` too, the ABI pipeline resolves its body (see `NonAbiBodySkipping`) and replays
    * the order in which the full compile meets its enums and entries ahead of the kept bodies (see
-   * `InlineBodyStage`). That body must resolve without Kosabi stubs, its enum `when`s must be
-   * lowered in place (not in a lambda that is not inlined, which the backend may compile to its own
-   * class, or in a local function or a default value), and their enums must be in the ABI. Any
-   * other declaration with such a `when` (a property initializer or delegate, an `init` block, a
-   * constructor, an enum entry), or one in a value class, still rejects the kept body, and so do
-   * the property initializers and `init` blocks of the class's companion object.
+   * `InlineBodyStage`). The subjects of its `when`s must resolve without Kosabi stubs, its enum
+   * `when`s must be lowered in place (not in a lambda that is not inlined, which the backend may
+   * compile to its own class, or in a local function or a default value), and their enums must be
+   * in the ABI. Any other declaration with such a `when` (a property initializer or delegate, an
+   * `init` block, a constructor, an enum entry), or one in a value class, still rejects the kept
+   * body, and so do the property initializers and `init` blocks of the class's companion object.
    */
   @OptIn(DirectDeclarationsAccess::class)
   private fun whenMappingsRejectReason(function: FirFunction): String? {
@@ -1699,7 +1699,9 @@ class InlineBodyKeepability(
    */
   private fun replayedBodyRejectReason(function: FirFunction, name: String): String? {
     val prefix = "not lowerable: when over enum; `$name` shares its `\$WhenMappings` class and"
-    if (!resolvesWithoutStubs(function)) return "$prefix does not resolve without Kosabi stubs"
+    if (!whenSubjectsResolveWithoutStubs(function)) {
+      return "$prefix has a `when` whose subject does not resolve without Kosabi stubs"
+    }
     if (function.valueParameters.any { it.defaultValue?.let(::hasEnumWhenShapes) == true }) {
       return "$prefix has a `when` over an enum in a default value"
     }
@@ -1755,6 +1757,30 @@ class InlineBodyKeepability(
     }
     function.body?.let { visit(it, null) }
     return reason
+  }
+
+  /**
+   * Whether the subject of every `when` in [function] has a type that resolves without Kosabi
+   * stubs. Only the `when`s over an enum, their enums and their entries decide the order the full
+   * compile meets them in; a subject typed through a stub may be an enum in the full compile.
+   */
+  private fun whenSubjectsResolveWithoutStubs(function: FirFunction): Boolean {
+    var resolves = true
+    function.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (!resolves) return
+            if (element is FirWhenExpression) {
+              val subject = element.subjectVariable
+              resolves =
+                  subject == null ||
+                      subject.returnTypeRef.coneTypeOrNull?.let(::resolvesWithoutStubs) == true
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return resolves
   }
 
   /** The enum class of the subject of [expression], if it has a subject of an enum type. */

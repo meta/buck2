@@ -18,11 +18,16 @@ _KOTLIN_VERSION_PARTS = _KOTLIN_FULL_VERSION.split(".")
 _COMPAT_VERSION_MAP = {
     "2.5.0-RC2": "2.5.0",
 }
-KOTLIN_VERSION = _COMPAT_VERSION_MAP.get(
-    _KOTLIN_FULL_VERSION,
-    _KOTLIN_FULL_VERSION
-    if (int(_KOTLIN_VERSION_PARTS[0]), int(_KOTLIN_VERSION_PARTS[1])) >= (2, 4)
-    else _KOTLIN_VERSION_PARTS[0] + "." + _KOTLIN_VERSION_PARTS[1] + ".0",
+# Every 2.5.20 build (JetBrains' master compiler, e.g. 2.5.20-dev-6103) uses the 2.5.20 bucket.
+KOTLIN_VERSION = (
+    "2.5.20"
+    if _KOTLIN_FULL_VERSION.startswith("2.5.20")
+    else _COMPAT_VERSION_MAP.get(
+        _KOTLIN_FULL_VERSION,
+        _KOTLIN_FULL_VERSION
+        if (int(_KOTLIN_VERSION_PARTS[0]), int(_KOTLIN_VERSION_PARTS[1])) >= (2, 4)
+        else _KOTLIN_VERSION_PARTS[0] + "." + _KOTLIN_VERSION_PARTS[1] + ".0",
+    )
 )
 
 # These adapters retain the same APIs on the selected 2.5 compiler; only the classpath seam differs.
@@ -52,6 +57,16 @@ _KOTLIN_25_SHARED_COMPAT_SRCS = [
     ]
 ]
 
+# 2.5.20 holds only the adapters whose APIs moved since 2.5.0; it takes the others from the 2.5.0
+# selection, its own files replacing those of the same name.
+_KOTLIN_2520_OWN_COMPAT_SRCS = glob(["src/main/kotlin/compilercompat/2.5.20/*.kt"])
+
+_KOTLIN_2520_OWN_NAMES = [f.split("/")[-1] for f in _KOTLIN_2520_OWN_COMPAT_SRCS]
+
+_KOTLIN_2520_COMPAT_SRCS = _KOTLIN_2520_OWN_COMPAT_SRCS + [
+    f for f in _KOTLIN_25_SHARED_COMPAT_SRCS + glob(["src/main/kotlin/compilercompat/2.5.0/*.kt"]) if f.split("/")[-1] not in _KOTLIN_2520_OWN_NAMES
+]
+
 # The Compose compiler's applier inference (androidx.compose.compiler.plugins.kotlin.inference), cut
 # out of the toolchain's Compose compiler plugin jar. The whole jar would also register the Compose
 # compiler plugin in every compilation that loads abi-gen.
@@ -74,10 +89,14 @@ buck_kotlin_library(
         exclude = ["src/main/kotlin/compilercompat/*/*.kt"],
     )
     + (
-        glob(["src/main/kotlin/compilercompat/" + KOTLIN_VERSION + "/*.kt"])
-        or fail("No k2-jvm-abi-gen compilercompat bucket for Kotlin " + _KOTLIN_FULL_VERSION)
-    )
-    + (_KOTLIN_25_SHARED_COMPAT_SRCS if KOTLIN_VERSION == "2.5.0" else []),
+        _KOTLIN_2520_COMPAT_SRCS
+        if KOTLIN_VERSION == "2.5.20"
+        else (
+            glob(["src/main/kotlin/compilercompat/" + KOTLIN_VERSION + "/*.kt"])
+            or fail("No k2-jvm-abi-gen compilercompat bucket for Kotlin " + _KOTLIN_FULL_VERSION)
+        )
+        + (_KOTLIN_25_SHARED_COMPAT_SRCS if KOTLIN_VERSION == "2.5.0" else [])
+    ),
     labels = ["codegen_rule"],
     provided_deps = [
         "prelude//toolchains/android/third-party:kotlin-compiler-embeddable",

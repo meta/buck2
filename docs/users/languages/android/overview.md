@@ -211,8 +211,10 @@ python3 maven_to_buck.py app/libs/external_deps.txt --out app/libs --package //a
 ```
 
 It adds the libraries' dependencies, picks one version of each library as Gradle
-does, and writes one BUCK file per library. To change a version, edit the list
-and run it again.
+does, and writes one BUCK file per library. A BOM in the list, such as
+`androidx.compose:compose-bom:2025.01.00`, versions the libraries listed as
+`group:artifact`, as Gradle's `platform()` does. To change a version, edit the
+list and run it again.
 
 ## IntelliJ and Android Studio
 

@@ -21,6 +21,15 @@ python3 path/to/buck2/tools/maven_to_buck/maven_to_buck.py \
     app/libs/external_deps.txt --out app/libs --package //app/libs
 ```
 
+A BOM in the list versions the libraries listed as `group:artifact`, as Gradle's `platform()`
+does:
+
+```
+androidx.compose:compose-bom:2025.01.00
+androidx.compose.material3:material3
+androidx.compose.ui:ui-tooling-preview
+```
+
 It resolves the compile and runtime dependencies of those libraries and writes one BUCK file per
 artifact, such as `app/libs/androidx/activity/activity-ktx/BUCK`. Depend on
 `//app/libs/androidx/activity/activity-ktx:activity-ktx`.
@@ -32,6 +41,8 @@ How it resolves:
   the AndroidX libraries of one family stay on one version.
 - Test, provided and optional dependencies are left out, as are exclusions.
 - Parent POMs, properties, imported BOMs and version ranges are followed.
+- A BOM in the list raises the versions of the libraries it manages anywhere in the graph, but
+  never lowers them. It gets no BUCK file of its own.
 
 Options:
 

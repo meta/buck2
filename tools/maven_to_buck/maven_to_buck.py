@@ -15,6 +15,7 @@ artifact: `remote_file` targets for the artifact and its sources, and a `prebuil
 `android_prebuilt_aar` that depends on the artifact's own dependencies.
 
 When two artifacts ask for different versions of a third, the highest version wins, as in Gradle.
+A BOM in the list versions the libraries listed without one, as Gradle's `platform()` does.
 
 Example, from `examples/android/demoapp`:
 
@@ -371,7 +372,33 @@ def pick_version(dep: Dependency, repos: Repos) -> str:
     return max_version(matching)
 
 
-def _walk(roots: list[tuple[str, str, str]], selected: dict[GA, str], reader: PomReader):
+def is_bom(pom: Pom) -> bool:
+    """Whether a POM only manages versions, as `androidx.compose:compose-bom` does."""
+    return pom.packaging == "pom" and not pom.dependencies and bool(pom.managed)
+
+
+def split_platforms(roots: list[tuple[str, str, str]], reader: PomReader) -> tuple[list[tuple[str, str, str]], dict[GA, str]]:
+    """Separates the BOMs in the list from the libraries, as Gradle's `platform()` does: a
+    library listed without a version gets the version a BOM manages for it. Returns the
+    libraries and the versions the BOMs manage."""
+    managed: dict[GA, set[str]] = {}
+    libraries = []
+    for g, a, v in roots:
+        pom = reader.read(g, a, v) if v else None
+        if pom is None or not is_bom(pom):
+            libraries.append((g, a, v))
+            continue
+        for ga, entry in pom.managed.items():
+            if entry["version"]:
+                managed.setdefault(ga, set()).add(entry["version"])
+    platform = {ga: max_version(vs) for ga, vs in managed.items()}
+    missing = [f"{g}:{a}" for g, a, v in libraries if not v and (g, a) not in platform]
+    if missing:
+        raise SystemExit(f"error: no version for {', '.join(missing)}: give one, or list a BOM that manages it")
+    return [(g, a, v or platform[(g, a)]) for g, a, v in libraries], platform
+
+
+def _walk(roots: list[tuple[str, str, str]], selected: dict[GA, str], reader: PomReader, platform: dict[GA, str]):
     """One pass over the graph with the versions in `selected` (else the highest requested).
     Returns the graph and every version requested in it."""
     requested: dict[GA, set[str]] = {}
@@ -398,20 +425,21 @@ def _walk(roots: list[tuple[str, str, str]], selected: dict[GA, str], reader: Po
             if dga not in node.compile_deps + node.runtime_deps:
                 (node.runtime_deps if dep.scope == "runtime" else node.compile_deps).append(dga)
             queue.append((dga, exclusions | dep.exclusions))
-    for node in graph.values():
-        for cga, v in node.constraints.items():
-            if cga in graph:
-                requested[cga].add(pick_version(Dependency(cga[0], cga[1], v, "compile", frozenset()), reader.repos))
+    constraints = [platform] + [node.constraints for node in graph.values()]
+    for cga, v in (item for c in constraints for item in c.items()):
+        if cga in graph:
+            requested[cga].add(pick_version(Dependency(cga[0], cga[1], v, "compile", frozenset()), reader.repos))
     return graph, requested
 
 
-def resolve(roots: list[tuple[str, str, str]], reader: PomReader) -> dict[GA, Resolved]:
+def resolve(roots: list[tuple[str, str, str]], reader: PomReader, platform: dict[GA, str] | None = None) -> dict[GA, Resolved]:
     """Resolves the roots and their compile and runtime dependencies. The highest version
     requested anywhere in the graph wins, counting the constraints of the POMs in it (see
-    `Pom.constraints`); passes repeat until the selection stops changing."""
+    `Pom.constraints`) and the versions in `platform` (see `split_platforms`); passes repeat
+    until the selection stops changing."""
     selected: dict[GA, str] = {}
     for _ in range(50):
-        graph, requested = _walk(roots, selected, reader)
+        graph, requested = _walk(roots, selected, reader, platform or {})
         new = {ga: max_version(vs) for ga, vs in requested.items() if ga in graph}
         if new == selected:
             return graph
@@ -475,14 +503,20 @@ def render(r: Resolved, repos: Repos, package: str, deps_file: str) -> str:
 
 
 def parse_deps_file(text: str) -> list[tuple[str, str, str]]:
+    """Reads `group:artifact:version` lines. The version is empty for `group:artifact`, which a
+    BOM in the list versions (see `split_platforms`)."""
     roots = []
     for n, line in enumerate(text.splitlines(), 1):
         parts = line.split("#", 1)[0].strip().split(":")
         if parts == [""]:
             continue
         if len(parts) == 4:  # group:artifact:packaging:version
-            parts = [parts[0], parts[1], parts[3]]
-        if len(parts) != 3 or not all(parts):
+            del parts[2]
+        if len(parts) == 2:
+            parts.append("")
+        elif len(parts) != 3 or not parts[2]:
+            parts = []
+        if len(parts) != 3 or not parts[0] or not parts[1]:
             raise SystemExit(f"error: line {n}: expected group:artifact:version, got `{line.strip()}`")
         roots.append((parts[0], parts[1], parts[2]))
     return roots
@@ -505,7 +539,9 @@ def write_buck_files(files: dict[GA, str], out: Path, prune: bool) -> tuple[int,
 
 def _args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
-    parser.add_argument("deps_file", help="Maven coordinates, one `group:artifact:version` per line")
+    parser.add_argument(
+        "deps_file", help="Maven coordinates, one `group:artifact:version` per line, or `group:artifact` when a BOM in the list manages the version"
+    )
     parser.add_argument("--out", required=True, help="directory to write the BUCK files to")
     parser.add_argument("--package", required=True, help="Buck package of --out, for example //app/libs")
     parser.add_argument("--repo", action="append", help=f"repository, in lookup order, repeatable (default: {' '.join(DEFAULT_REPOS)})")
@@ -523,7 +559,9 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     args = _args(argv)
     repos = Repos(args.repo or DEFAULT_REPOS, http_fetcher(Path(args.cache) if args.cache else None), args.mirror)
-    graph = resolve(parse_deps_file(Path(args.deps_file).read_text()), PomReader(repos))
+    reader = PomReader(repos)
+    libraries, platform = split_platforms(parse_deps_file(Path(args.deps_file).read_text()), reader)
+    graph = resolve(libraries, reader, platform)
     package = args.package.rstrip("/")
     with concurrent.futures.ThreadPoolExecutor(16) as pool:
         texts = pool.map(lambda r: render(r, repos, package, args.deps_file), graph.values())

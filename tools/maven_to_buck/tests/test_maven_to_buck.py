@@ -203,12 +203,42 @@ class RenderTest(unittest.TestCase):
         self.assertIn('exported_deps = [\n        "//libs/g/kmp-jvm:kmp-jvm",', text)
 
 
+class PlatformTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.repo = FakeRepo()
+        managed = "<dependencyManagement>" + deps(dep("g", "c", "4"), dep("g", "d", "2")) + "</dependencyManagement>"
+        self.repo.add("g", "bom", "1", pom("g", "bom", "1", managed, "pom"), ext="")
+        self.repo.add("g", "app", "1", pom("g", "app", "1", deps(dep("g", "c", "3"))))
+        self.repo.add("g", "new", "1", pom("g", "new", "1", deps(dep("g", "c", "5"))))
+        for v in ("3", "4", "5"):
+            self.repo.add("g", "c", v, pom("g", "c", v))
+        self.repo.add("g", "d", "2", pom("g", "d", "2"))
+        self.reader = m.PomReader(m.Repos([REPO], self.repo.fetch))
+
+    def resolve(self, *roots: tuple[str, str, str]) -> dict[str, str]:
+        libraries, platform = m.split_platforms(list(roots), self.reader)
+        return versions(m.resolve(libraries, self.reader, platform))
+
+    def test_bom_versions_libraries_and_raises_their_dependencies(self) -> None:
+        libraries, _ = m.split_platforms([("g", "bom", "1"), ("g", "app", "1"), ("g", "d", "")], self.reader)
+        self.assertEqual(libraries, [("g", "app", "1"), ("g", "d", "2")])
+        self.assertEqual(self.resolve(("g", "bom", "1"), ("g", "app", "1"), ("g", "d", "")), {"g:app": "1", "g:c": "4", "g:d": "2"})
+
+    def test_bom_does_not_lower_versions(self) -> None:
+        self.assertEqual(self.resolve(("g", "bom", "1"), ("g", "new", "1"))["g:c"], "5")
+
+    def test_library_without_version_needs_a_bom(self) -> None:
+        with self.assertRaises(SystemExit):
+            m.split_platforms([("g", "app", "1"), ("g", "d", "")], self.reader)
+
+
 class FilesTest(unittest.TestCase):
     def test_parse_deps_file(self) -> None:
-        text = "# comment\n\ng:a:1  # trailing\ng:b:aar:2\n"
-        self.assertEqual(m.parse_deps_file(text), [("g", "a", "1"), ("g", "b", "2")])
-        with self.assertRaises(SystemExit):
-            m.parse_deps_file("g:a\n")
+        text = "# comment\n\ng:a:1  # trailing\ng:b:aar:2\ng:c\n"
+        self.assertEqual(m.parse_deps_file(text), [("g", "a", "1"), ("g", "b", "2"), ("g", "c", "")])
+        for bad in ("g\n", "g:a:\n", ":a:1\n", "g:a:b:c:d\n"):
+            with self.assertRaises(SystemExit, msg=bad):
+                m.parse_deps_file(bad)
 
     def test_write_and_prune(self) -> None:
         with tempfile.TemporaryDirectory() as d:

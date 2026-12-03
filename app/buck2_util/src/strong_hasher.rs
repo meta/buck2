@@ -11,6 +11,8 @@
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::marker::PhantomData;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
 use derivative::Derivative;
@@ -138,6 +140,65 @@ impl<'de, T: ?Sized> PagableDeserialize<'de> for ContentIdentity<T> {
     }
 }
 
+/// A [`StrongHash128`] that is set at most once, in the room one takes: an empty one is all
+/// zero bits, where a `OnceLock` keeps a flag beside its value.
+///
+/// So that a hash can never be all zero bits, one bit of it is forced when it is set. `set`
+/// returns the hash as kept, and that is the hash to use from then on.
+#[derive(Debug, Default, Allocative)]
+pub struct OnceStrongHash128 {
+    first: AtomicU64,
+    /// Never zero once set.
+    second: AtomicU64,
+}
+
+impl OnceStrongHash128 {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self) -> Option<StrongHash128> {
+        // `set` stores this half last, so once it is seen the other half is there too.
+        let second = self.second.load(Ordering::Acquire);
+        if second == 0 {
+            return None;
+        }
+        let first = self.first.load(Ordering::Relaxed);
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&first.to_le_bytes());
+        bytes[8..].copy_from_slice(&second.to_le_bytes());
+        Some(StrongHash128(bytes))
+    }
+
+    /// Callers that race must set the same hash.
+    pub fn set(&self, hash: StrongHash128) -> StrongHash128 {
+        let (first, second) = hash.0.split_at(8);
+        let first = u64::from_le_bytes(first.try_into().expect("half of 16 bytes"));
+        let second = u64::from_le_bytes(second.try_into().expect("half of 16 bytes")) | 1;
+        self.first.store(first, Ordering::Relaxed);
+        self.second.store(second, Ordering::Release);
+        self.get().expect("set above")
+    }
+}
+
+impl PagableSerialize for OnceStrongHash128 {
+    fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
+        self.get().pagable_serialize(serializer)
+    }
+}
+
+impl<'de> PagableDeserialize<'de> for OnceStrongHash128 {
+    fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
+        deserializer: &mut D,
+    ) -> pagable::Result<Self> {
+        let once = Self::new();
+        if let Some(hash) = Option::<StrongHash128>::pagable_deserialize(deserializer)? {
+            once.set(hash);
+        }
+        Ok(once)
+    }
+}
+
 // Other than for `usize`/`isize`, this `Hasher` impl only provides `write`
 // and `finish` (not the full set of `write_*` forwarding methods). That is
 // acceptable here because blake3 is a streaming hash that processes all data
@@ -176,5 +237,25 @@ mod tests {
         let mut hasher = Blake3StrongHasher::new();
         hasher.write(b"some content");
         assert_eq!(hasher.finalize128().prefix64(), hasher.finish());
+    }
+
+    #[test]
+    fn once_strong_hash_128_keeps_the_hash_it_is_set_to() {
+        assert_eq!(
+            std::mem::size_of::<OnceStrongHash128>(),
+            std::mem::size_of::<StrongHash128>()
+        );
+
+        let once = OnceStrongHash128::new();
+        assert_eq!(once.get(), None);
+        let mut hasher = Blake3StrongHasher::new();
+        hasher.write(b"some bytes");
+        let kept = once.set(hasher.finalize128());
+        assert_eq!(once.get(), Some(kept));
+        assert_eq!(once.set(kept), kept, "a kept hash is kept as it is");
+
+        let zero = OnceStrongHash128::new();
+        let kept = zero.set(StrongHash128([0; 16]));
+        assert_eq!(zero.get(), Some(kept), "a hash of zero bits is still kept");
     }
 }

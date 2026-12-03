@@ -9,6 +9,14 @@
  */
 
 pub mod storage {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the SQLite backend starts using it in the next change"
+        )
+    )]
+    mod key_filter;
     pub mod sled;
     pub mod sqlite;
 }

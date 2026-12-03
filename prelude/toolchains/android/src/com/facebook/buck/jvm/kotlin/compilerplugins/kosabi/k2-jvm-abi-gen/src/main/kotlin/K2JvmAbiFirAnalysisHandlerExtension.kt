@@ -1669,11 +1669,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(
               ?: configuration.languageVersionSettings.jvmDefaultMode.isEnabled,
           configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT_PATHS).orEmpty(),
       )
-      // Compose ABI emulation reads composable bodies (the applier inference runs on them
-      // below), so body skipping stays off while it is enabled.
+      val composeEmu =
+          configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
       val skipNonAbiBodies =
-          configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false &&
-              configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) != true
+          configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false
       val (scopeSession, fir) =
           if (skipNonAbiBodies) {
             val scopeSession = ScopeSession()
@@ -1691,6 +1690,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 deferred = if (lazyStandIns) standIns.paths else emptySet(),
                 scopeSession = scopeSession,
                 bodyReturnTypeCalculator = deferredStandIns?.returnTypeCalculator,
+                keepComposableBodies = composeEmu,
             )
           } else {
             session.runResolution(firFiles)

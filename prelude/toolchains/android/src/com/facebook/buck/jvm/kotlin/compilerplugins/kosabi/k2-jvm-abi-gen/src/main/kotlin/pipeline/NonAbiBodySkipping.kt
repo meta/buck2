@@ -23,6 +23,7 @@ import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalDelegatedProp
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalFunctionShapes
 import java.util.IdentityHashMap
 import org.jetbrains.kotlin.builtins.StandardNames
+import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirElementWithResolveState
 import org.jetbrains.kotlin.fir.FirSession
@@ -37,8 +38,12 @@ import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirResolvePhase
+import org.jetbrains.kotlin.fir.declarations.toAnnotationClassIdSafe
 import org.jetbrains.kotlin.fir.declarations.utils.effectiveVisibility
+import org.jetbrains.kotlin.fir.declarations.utils.isFun
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
+import org.jetbrains.kotlin.fir.declarations.utils.isOverride
+import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirBlock
 import org.jetbrains.kotlin.fir.expressions.FirQualifiedAccessExpression
 import org.jetbrains.kotlin.fir.expressions.builder.buildEmptyExpressionBlock
@@ -46,6 +51,9 @@ import org.jetbrains.kotlin.fir.references.FirNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.resolve.ResolutionMode
 import org.jetbrains.kotlin.fir.resolve.ScopeSession
+import org.jetbrains.kotlin.fir.resolve.fullyExpandedType
+import org.jetbrains.kotlin.fir.resolve.toRegularClassSymbol
+import org.jetbrains.kotlin.fir.resolve.toSymbol
 import org.jetbrains.kotlin.fir.resolve.transformers.FirGlobalResolveProcessor
 import org.jetbrains.kotlin.fir.resolve.transformers.FirTransformerBasedResolveProcessor
 import org.jetbrains.kotlin.fir.resolve.transformers.ReturnTypeCalculator
@@ -58,12 +66,25 @@ import org.jetbrains.kotlin.fir.symbols.FirLazyDeclarationResolver
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirTypeParameterSymbol
+import org.jetbrains.kotlin.fir.types.ConeDefinitelyNotNullType
+import org.jetbrains.kotlin.fir.types.ConeKotlinType
+import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
+import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
 import org.jetbrains.kotlin.fir.types.FirImplicitTypeRef
 import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
+import org.jetbrains.kotlin.fir.types.classId
+import org.jetbrains.kotlin.fir.types.coneType
+import org.jetbrains.kotlin.fir.types.coneTypeOrNull
+import org.jetbrains.kotlin.fir.types.customAnnotations
 import org.jetbrains.kotlin.fir.types.hasResolvedType
+import org.jetbrains.kotlin.fir.types.lowerBoundIfFlexible
 import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 import org.jetbrains.kotlin.fir.withFileAnalysisExceptionWrapping
+import org.jetbrains.kotlin.name.ClassId
+import org.jetbrains.kotlin.name.FqName
+import org.jetbrains.kotlin.name.Name
 
 /**
  * Runs every compiler resolve phase over [firFiles], like `FirSession.runResolution`, but empties
@@ -89,14 +110,17 @@ import org.jetbrains.kotlin.fir.withFileAnalysisExceptionWrapping
  * replays the order in which the full compile meets their enums and entries (see
  * `InlineBodyKeepability`).
  *
- * Compose ABI emulation is the exception: the applier inference reads composable bodies, so callers
- * leave skipping off while `ENABLE_COMPOSE_ABI_EMULATION` is set.
+ * When [keepComposableBodies] is true (Compose ABI emulation), bodies that
+ * [ComposableTargetInference] reads are kept as well: `@Composable` and target-marked functions,
+ * overrides, and functions whose signature mentions a composable lambda, `Composer`, or a `fun
+ * interface`. All other non-ABI bodies are still emptied.
  */
 internal fun FirSession.runResolutionSkippingNonAbiBodies(
     firFiles: List<FirFile>,
     deferred: Set<String> = emptySet(),
     scopeSession: ScopeSession = ScopeSession(),
     bodyReturnTypeCalculator: ReturnTypeCalculator? = null,
+    keepComposableBodies: Boolean = false,
 ): Pair<ScopeSession, List<FirFile>> {
   for (processor in createAllCompilerResolveProcessors(this, scopeSession)) {
     val files =
@@ -106,8 +130,9 @@ internal fun FirSession.runResolutionSkippingNonAbiBodies(
           firFiles
         }
     if (processor.phase == FirResolvePhase.BODY_RESOLVE) {
+      val composeSession = if (keepComposableBodies) this else null
       for (file in files) {
-        emptyNonAbiBodies(file.declarations)
+        emptyNonAbiBodies(file.declarations, composeSession)
       }
     }
     processor.beforePhase()
@@ -319,15 +344,141 @@ internal class DeferredResolution(
   }
 }
 
-private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
+private val COMPOSE_RUNTIME = FqName("androidx.compose.runtime")
+private val COMPOSE_INTERNAL = FqName("androidx.compose.runtime.internal")
+private val COMPOSABLE_CLASS_ID = ClassId(COMPOSE_RUNTIME, Name.identifier("Composable"))
+private val COMPOSABLE_TARGET_CLASS_ID =
+    ClassId(COMPOSE_RUNTIME, Name.identifier("ComposableTarget"))
+private val COMPOSABLE_OPEN_TARGET_CLASS_ID =
+    ClassId(COMPOSE_RUNTIME, Name.identifier("ComposableOpenTarget"))
+private val COMPOSABLE_INFERRED_TARGET_CLASS_ID =
+    ClassId(COMPOSE_RUNTIME, Name.identifier("ComposableInferredTarget"))
+private val COMPOSABLE_TARGET_MARKER_CLASS_ID =
+    ClassId(COMPOSE_RUNTIME, Name.identifier("ComposableTargetMarker"))
+private val COMPOSER_CLASS_ID = ClassId(COMPOSE_RUNTIME, Name.identifier("Composer"))
+private val COMPOSABLE_LAMBDA_CLASS_ID =
+    ClassId(COMPOSE_INTERNAL, Name.identifier("ComposableLambda"))
+
+private val DIRECT_COMPOSE_ANNOTATIONS = setOf(
+    COMPOSABLE_CLASS_ID,
+    COMPOSABLE_TARGET_CLASS_ID,
+    COMPOSABLE_OPEN_TARGET_CLASS_ID,
+    COMPOSABLE_INFERRED_TARGET_CLASS_ID,
+)
+
+private fun isComposableFunctionClassId(classId: ClassId): Boolean {
+  if (classId.packageFqName != COMPOSE_INTERNAL) return false
+  val name = classId.shortClassName.asString()
+  return name.startsWith("ComposableFunction") || name.startsWith("KComposableFunction")
+}
+
+private fun List<FirAnnotation>.hasComposeTargetAnnotation(session: FirSession): Boolean =
+    any { ann ->
+      val classId = ann.toAnnotationClassIdSafe(session) ?: return@any false
+      if (classId in DIRECT_COMPOSE_ANNOTATIONS) return@any true
+      val annClass =
+          ann.annotationTypeRef.coneTypeOrNull
+              ?.fullyExpandedType(session)
+              ?.toRegularClassSymbol(
+                  session,
+              ) ?: return@any false
+      annClass.resolvedAnnotationClassIds.any { it == COMPOSABLE_TARGET_MARKER_CLASS_ID }
+    }
+
+private fun ConeKotlinType.mayMentionComposable(
+    session: FirSession,
+    visited: MutableSet<ConeKotlinType> = HashSet(),
+): Boolean {
+  val expanded = fullyExpandedType(session).lowerBoundIfFlexible()
+  if (!visited.add(expanded)) return false
+  if (expanded is ConeDefinitelyNotNullType) {
+    return expanded.original.mayMentionComposable(session, visited)
+  }
+  if (expanded is ConeTypeParameterType) {
+    val typeParam = expanded.lookupTag.toSymbol(session) as? FirTypeParameterSymbol ?: return false
+    return typeParam.resolvedBounds.any { bound ->
+      bound.coneType.mayMentionComposable(session, visited)
+    }
+  }
+  val classId = expanded.classId
+  if (
+      classId == COMPOSABLE_LAMBDA_CLASS_ID ||
+          classId == COMPOSER_CLASS_ID ||
+          (classId != null && isComposableFunctionClassId(classId))
+  ) {
+    return true
+  }
+  if (
+      expanded.customAnnotations.any {
+        it.toAnnotationClassIdSafe(session) == COMPOSABLE_CLASS_ID
+      }
+  ) {
+    return true
+  }
+  val cls = expanded.toRegularClassSymbol(session)
+  if (cls != null && cls.classKind == ClassKind.INTERFACE && cls.resolvedStatus.isFun) {
+    return true
+  }
+  return expanded.typeArguments.any { projection ->
+    (projection as? ConeKotlinTypeProjection)?.type?.mayMentionComposable(session, visited) == true
+  }
+}
+
+private fun FirFunction.needsComposableBody(
+    session: FirSession?,
+    ownerProperty: FirProperty? = null,
+): Boolean {
+  if (session == null) return false
+  if (isOverride || ownerProperty?.isOverride == true) return true
+  if (
+      annotations.hasComposeTargetAnnotation(session) ||
+          ownerProperty?.annotations?.hasComposeTargetAnnotation(session) == true
+  ) {
+    return true
+  }
+  if (
+      valueParameters.any {
+        it.returnTypeRef.coneTypeOrNull?.mayMentionComposable(session) == true
+      }
+  ) {
+    return true
+  }
+  if (
+      contextParameters.any {
+        it.returnTypeRef.coneTypeOrNull?.mayMentionComposable(session) == true
+      } ||
+          ownerProperty?.contextParameters?.any {
+            it.returnTypeRef.coneTypeOrNull?.mayMentionComposable(session) == true
+          } == true
+  ) {
+    return true
+  }
+  if (receiverParameter?.typeRef?.coneTypeOrNull?.mayMentionComposable(session) == true) {
+    return true
+  }
+  if (
+      ownerProperty?.receiverParameter?.typeRef?.coneTypeOrNull?.mayMentionComposable(session) ==
+          true
+  ) {
+    return true
+  }
+  if (returnTypeRef.coneTypeOrNull?.mayMentionComposable(session) == true) return true
+  return false
+}
+
+private fun emptyNonAbiBodies(
+    declarations: List<FirDeclaration>,
+    composeSession: FirSession? = null,
+) {
   val keepEnumWhens = declarations.any { it.isInlineWithEnumWhens() }
   for ((index, declaration) in declarations.withIndex()) {
     when (declaration) {
-      is FirRegularClass -> emptyNonAbiBodies(declaration.declarations)
+      is FirRegularClass -> emptyNonAbiBodies(declaration.declarations, composeSession)
       is FirFunction ->
           if (
               !declaration.isInline &&
-                  !hasLaterSameNamedInlineCandidate(declarations, index, declaration)
+                  !hasLaterSameNamedInlineCandidate(declarations, index, declaration) &&
+                  !declaration.needsComposableBody(composeSession)
           ) {
             declaration.emptyUnresolvedBody(keepEnumWhens)
           }
@@ -343,8 +494,12 @@ private fun emptyNonAbiBodies(declarations: List<FirDeclaration>) {
                   !declaration.getter?.body.mentionsField() &&
                   !declaration.setter?.body.mentionsField()
           ) {
-            declaration.getter?.takeUnless { it.isInline }?.emptyUnresolvedBody(keepEnumWhens)
-            declaration.setter?.takeUnless { it.isInline }?.emptyUnresolvedBody(keepEnumWhens)
+            declaration.getter
+                ?.takeUnless { it.isInline || it.needsComposableBody(composeSession, declaration) }
+                ?.emptyUnresolvedBody(keepEnumWhens)
+            declaration.setter
+                ?.takeUnless { it.isInline || it.needsComposableBody(composeSession, declaration) }
+                ?.emptyUnresolvedBody(keepEnumWhens)
           }
       is FirAnonymousInitializer ->
           if (declaration.body.isUnresolved()) {

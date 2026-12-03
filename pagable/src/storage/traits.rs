@@ -558,10 +558,10 @@ pub trait PagableStorage: Send + Sync + 'static {
     /// Access state owned by this storage backend.
     fn storage_context(&self) -> &StorageContext;
 
-    /// Stores a single content-addressable [`PagableData`] blob and returns its
-    /// [`DataKey`]. The key is made from the data's
-    /// [`ContentHash`](crate::storage::data::ContentHash); if the same data is stored twice
-    /// the second write is expected to be idempotent (or skipped).
+    /// Stores a single [`PagableData`] blob and returns the [`DataKey`] that reads it
+    /// back. The backend chooses the key. Storing the same data twice is expected to
+    /// return the same key and write once, unless the first write was dropped
+    /// ([`discard_unwritten`](Self::discard_unwritten)) or failed.
     ///
     /// Implementations may buffer writes internally and defer the actual I/O
     /// until [`flush`](Self::flush) is called.

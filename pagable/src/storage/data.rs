@@ -45,6 +45,11 @@ impl DataKey {
         Self(hash.0, hash.1)
     }
 
+    /// A key with these two halves, for a backend that names data by where it put it.
+    pub fn new(lo: NonZeroU64, hi: u64) -> Self {
+        Self(lo, hi)
+    }
+
     pub fn testing_new(v: u128) -> Self {
         assert_ne!(v as u64, 0);
         DataKey(NonZeroU64::new(v as u64).unwrap(), (v >> 64) as u64)

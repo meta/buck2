@@ -102,18 +102,7 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     }
 
     // Strip SOURCE retention annotations (not needed in ABI)
-    for (retentionAnnotation in annotationClass.annotations) {
-      val retentionClass = retentionAnnotation.symbol.owner.parent as? IrClass ?: continue
-      if (retentionClass.kotlinFqName.asString() == "kotlin.annotation.Retention") {
-        if (retentionAnnotation.valueArgumentsCountCompat > 0) {
-          val arg = retentionAnnotation.getValueArgumentCompat(0)
-          if (arg is IrGetEnumValue && arg.symbol.owner.name.asString() == "SOURCE") {
-            return true
-          }
-        }
-      }
-    }
-    return false
+    return annotation.hasSourceRetention()
   }
 
   // Check if an annotation contains error types in its arguments.
@@ -201,8 +190,15 @@ internal class NonAbiDeclarationsStrippingIrExtension(
           }
 
           override fun visitProperty(declaration: IrProperty) {
-            declaration.annotations =
+            val kept =
                 declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            // The JVM backend writes a `get<Name>$annotations` holder for every property that has
+            // annotations left in IR (JvmPropertiesLowering), and codegen leaves the SOURCE ones
+            // out of the class file: a property annotated only with `@Suppress` gets an empty
+            // holder in the full compile. Keep its SOURCE annotations so the ABI has it too.
+            declaration.annotations = kept.ifEmpty {
+              declaration.annotations.filter { !hasErrorType(it) }
+            }
             super.visitProperty(declaration)
           }
 

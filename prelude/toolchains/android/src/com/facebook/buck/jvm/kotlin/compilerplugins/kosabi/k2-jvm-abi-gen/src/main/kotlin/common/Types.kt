@@ -37,6 +37,8 @@ import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrTypeParametersContainer
 import org.jetbrains.kotlin.ir.expressions.IrClassReference
+import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
+import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeProjection
@@ -232,15 +234,16 @@ private fun collectClassesFromType(type: IrType, keep: MutableSet<String>) {
   }
 }
 
-// Annotations on a kept declaration survive stripping (only SOURCE-retention and
-// error-typed ones go first), so their annotation class must stay as a stub: the
-// annotation table and Kotlin metadata name it. jvm-abi-gen likewise copies
-// annotation classes unchanged into the class ABI.
+// Annotations on a kept declaration survive stripping, so their annotation class must
+// stay as a stub: the annotation table and Kotlin metadata name it. jvm-abi-gen likewise
+// copies annotation classes unchanged into the class ABI. A SOURCE-retention annotation
+// reaches neither (codegen does not write it), so it confers no keep.
 private fun scanAnnotations(
     owner: IrAnnotationContainer,
     keep: MutableSet<String>,
 ) {
   for (annotation in owner.annotations) {
+    if (annotation.hasSourceRetention()) continue
     (annotation.symbol.owner.parent as? IrClass)?.let { keep.addWithOuters(it) }
     annotation.acceptChildren(
         object : IrElementVisitorVoidCompat() {
@@ -295,3 +298,15 @@ internal fun isStdlibOrJdkPackage(packageName: String): Boolean =
         packageName.startsWith("kotlin.") ||
         packageName == "java" ||
         packageName.startsWith("java.")
+
+// Whether the annotation's class has `@Retention(SOURCE)`.
+internal fun IrConstructorCall.hasSourceRetention(): Boolean {
+  val annotationClass = symbol.owner.parent as? IrClass ?: return false
+  return annotationClass.annotations.any { retention ->
+    (retention.symbol.owner.parent as? IrClass)?.kotlinFqName?.asString() ==
+        "kotlin.annotation.Retention" &&
+        retention.valueArgumentsCountCompat > 0 &&
+        (retention.getValueArgumentCompat(0) as? IrGetEnumValue)?.symbol?.owner?.name?.asString() ==
+            "SOURCE"
+  }
+}

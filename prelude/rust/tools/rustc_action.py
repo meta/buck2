@@ -146,7 +146,6 @@ class Args(NamedTuple):
     failure_filter: Optional[IO[bytes]]
     required_output: Optional[list[tuple[str, str]]]
     keep_outputs_on_error: bool
-    cache_guard: Optional[str]
     echo: Optional[IO[bytes]]
     strip_dwo_members: Optional[str]
     archiver: Optional[list[str]]
@@ -222,11 +221,6 @@ def arg_parse(argv: Optional[list[str]] = None) -> Args:
         action="store_true",
         help="Count the required outputs rustc writes even when it reports errors "
         "(an expansion is usable even if the expanded crate does not compile)",
-    )
-    parser.add_argument(
-        "--cache-guard",
-        metavar="PATH",
-        help="Output made a symlink on a filtered failure, so buck2 does not cache the result",
     )
     parser.add_argument(
         "--echo",
@@ -561,10 +555,6 @@ async def main() -> int:  # noqa: C901
             if Path(path).exists():
                 Path(path).unlink()
 
-    # A kept output from the previous run would make os.symlink fail.
-    if args.cache_guard is not None:
-        Path(args.cache_guard).unlink(missing_ok=True)
-
     with tempfile.NamedTemporaryFile(
         mode="wb",
         prefix="rustc-args-",
@@ -648,21 +638,12 @@ async def main() -> int:  # noqa: C901
 
         # OK to actually report success, but keep buck happy by making sure all
         # the required outputs are present
-        filtered = got_error_diag and res != 0
-        if filtered:
+        if got_error_diag and res != 0:
             for _short, path in required_output:
                 path = Path(path)
                 if not path.exists():
                     path.touch()
             res = 0
-
-        # A filtered failure (a full disk, say) is not a property of the inputs, so keep
-        # it out of the cache: buck2 does not upload a result with a symlink output.
-        if args.cache_guard is not None:
-            if filtered:
-                os.symlink("rustc-failed", args.cache_guard)
-            elif res == 0:
-                Path(args.cache_guard).touch()
 
     return res
 

@@ -46,6 +46,8 @@ use rusqlite::OptionalExtension;
 
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
+/// A stored row starts with the lengths of its data and of its list of references.
+const ROW_HEADER_LEN: usize = 16;
 
 /// How long a connection waits for a shard's file lock before its statement
 /// fails with `SQLITE_BUSY`.
@@ -1078,7 +1080,7 @@ impl SqliteBackedPagableStorage {
     }
 
     fn encode_pagable_data(data: &PagableData) -> Vec<u8> {
-        let bytes_size = 8 + 8 + data.data.len() + data.arcs.len() * 16;
+        let bytes_size = ROW_HEADER_LEN + data.data.len() + data.arcs.len() * 16;
         let mut bytes = Vec::with_capacity(bytes_size);
         bytes.extend_from_slice(&(data.data.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&(data.arcs.len() as u64).to_le_bytes());
@@ -1102,7 +1104,7 @@ impl SqliteBackedPagableStorage {
     }
 
     fn decode_pagable_data(bytes: &[u8], key: &DataKey) -> anyhow::Result<Arc<PagableData>> {
-        if bytes.len() < 16 {
+        if bytes.len() < ROW_HEADER_LEN {
             return Err(anyhow::anyhow!(
                 "corrupt sqlite entry for key {:?}: too short for header",
                 key
@@ -1113,7 +1115,7 @@ impl SqliteBackedPagableStorage {
         let expected_len = arcs_len
             .checked_mul(16)
             .and_then(|v| v.checked_add(data_len))
-            .and_then(|v| v.checked_add(16))
+            .and_then(|v| v.checked_add(ROW_HEADER_LEN))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "corrupt sqlite entry for key {:?}: length overflow (data_len={}, arcs_len={})",
@@ -1130,10 +1132,10 @@ impl SqliteBackedPagableStorage {
                 bytes.len()
             ));
         }
-        let data = bytes[16..16 + data_len].to_vec();
+        let data = bytes[ROW_HEADER_LEN..ROW_HEADER_LEN + data_len].to_vec();
         let arcs = (0..arcs_len)
             .map(|i| {
-                let offset = 16 + data_len + i * 16;
+                let offset = ROW_HEADER_LEN + data_len + i * 16;
                 DataKey::from_stored_bytes(bytes[offset..offset + 16].try_into()?)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;

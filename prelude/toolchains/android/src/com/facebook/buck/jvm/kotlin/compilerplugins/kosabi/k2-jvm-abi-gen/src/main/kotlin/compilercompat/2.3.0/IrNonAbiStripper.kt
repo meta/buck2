@@ -183,15 +183,24 @@ internal class NonAbiDeclarationsStrippingIrExtension(
           }
 
           override fun visitProperty(declaration: IrProperty) {
-            val kept =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
-            // The JVM backend writes a `get<Name>$annotations` holder for every property that has
-            // annotations left in IR (JvmPropertiesLowering), and codegen leaves the SOURCE ones
-            // out of the class file: a property annotated only with `@Suppress` gets an empty
-            // holder in the full compile. Keep its SOURCE annotations so the ABI has it too.
-            declaration.annotations = kept.ifEmpty {
-              declaration.annotations.filter { !hasErrorType(it) }
-            }
+            declaration.annotations =
+                if (declaration.origin == IrDeclarationOrigin.DELEGATED_MEMBER) {
+                  // A property delegated with `by` gets no annotations in the full compile: fir2ir
+                  // drops them when it generates its accessor bodies
+                  // (Fir2IrDelegatedMembersGenerationStrategy.generateDelegatedPropertyBody), which
+                  // it skips under SKIP_BODIES. The backend would otherwise write a `$annotations`
+                  // method.
+                  emptyList()
+                } else {
+                  // The JVM backend writes a `get<Name>$annotations` holder for every property
+                  // that has annotations left in IR (JvmPropertiesLowering), and codegen leaves the
+                  // SOURCE ones out of the class file: a property annotated only with `@Suppress`
+                  // gets an empty holder in the full compile. Keep its SOURCE annotations so the
+                  // ABI has it too.
+                  declaration.annotations
+                      .filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+                      .ifEmpty { declaration.annotations.filter { !hasErrorType(it) } }
+                }
             super.visitProperty(declaration)
           }
 

@@ -48,6 +48,7 @@ load(
     "prepare_final_jar",
     "setup_dep_files",
 )
+load("@prelude//jvm:launcher_runtime.bzl", "JvmLauncherRuntimeInfo")
 load("@prelude//kotlin:kotlin_toolchain.bzl", "KotlinToolchainInfo")
 load("@prelude//kotlin:kotlin_utils.bzl", "get_kotlinc_compatible_target", "jvm_abi_gen_preserves_declaration_order")
 load("@prelude//utils:argfile.bzl", "at_argfile")
@@ -680,6 +681,10 @@ def _define_kotlincd_action(
         extra_jvm_args_target = kotlin_toolchain.kotlincd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
         non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs) else [],
+        launcher_runtime = kotlin_toolchain.kotlincd_launcher_runtime[JvmLauncherRuntimeInfo] if kotlin_toolchain.kotlincd_launcher_runtime else None,
+        aot_cache = kotlin_toolchain.kotlincd_aot_cache,
+        aot_mode = kotlin_toolchain.kotlincd_aot_mode,
+        aot_cache_target_percent = kotlin_toolchain.kotlincd_aot_cache_target_percent,
     )
 
     args = cmd_args()

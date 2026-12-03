@@ -52,45 +52,64 @@ use crate::storage::key_filter::KeyFilter;
 
 const NUM_SHARDS: usize = 10;
 const _: () = assert!(NUM_SHARDS <= WriteTicket::MAX_SHARDS);
-/// A stored row starts with the lengths of its data and of its list of references.
-const ROW_HEADER_LEN: usize = 16;
+/// A stored row starts with the lengths of its data and of its list of references, and its
+/// check byte.
+const ROW_HEADER_LEN: usize = 17;
 /// A stored reference to a row holds the row's shard in this many bits, below its row id.
 const SHARD_BITS: u32 = 4;
 const _: () = assert!(NUM_SHARDS <= 1 << SHARD_BITS);
 
-/// Where a row is: its shard, and its row id in that shard's value file. A row's [`DataKey`]
-/// holds this, and so does a stored reference to the row.
+/// The check byte of a row: a byte of the hash of its content, which the row holds, as do its
+/// key and every stored reference to it.
+///
+/// A read fails when the row it finds has another check byte than the key it was given. So
+/// a key or a reference that names the wrong row is an error, and not that row's data, for
+/// 255 in 256 of the rows it could name.
+fn check_byte_of(content: ContentHash) -> u8 {
+    (content.get() >> 120) as u8
+}
+
+/// Where a row is: its shard, and its row id in that shard's value file. With it goes the
+/// row's check byte ([`check_byte_of`]). A row's [`DataKey`] holds these, and so does a
+/// stored reference to the row.
 #[derive(Clone, Copy)]
 struct RowLocation {
     shard: usize,
     id: NonZeroU64,
+    check: u8,
 }
 
 impl RowLocation {
-    /// The key that holds this location: the row id in its low half, the shard in its high
-    /// half.
+    /// The key that holds this location: the row id in its low half, and in its high half
+    /// the shard in [`SHARD_BITS`] bits and above them the check byte.
     fn key(self) -> DataKey {
-        DataKey::new(self.id, self.shard as u64)
+        DataKey::new(
+            self.id,
+            self.shard as u64 | (u64::from(self.check) << SHARD_BITS),
+        )
     }
 
     /// The location a key holds, or `None` for a key this store gave no row.
     fn of_key(key: &DataKey) -> Option<Self> {
-        let shard = (key.get() >> 64) as u64;
+        let high = (key.get() >> 64) as u64;
+        let shard = (high & ((1 << SHARD_BITS) - 1)) as usize;
         let id = NonZeroU64::new(key.get() as u64)?;
-        (shard < NUM_SHARDS as u64).then_some(Self {
-            shard: shard as usize,
+        (shard < NUM_SHARDS && high >> (SHARD_BITS + u8::BITS) == 0).then_some(Self {
+            shard,
             id,
+            check: (high >> SHARD_BITS) as u8,
         })
     }
 
     /// Appends the reference to this row that another row stores: the row id and, in the low
-    /// [`SHARD_BITS`] bits, the shard, as a variable-length integer. `None`, with nothing
-    /// appended, for a row id that leaves no room for the shard.
+    /// [`SHARD_BITS`] bits, the shard, as a variable-length integer, and then the check byte.
+    /// `None`, with nothing appended, for a row id that leaves no room for the shard.
     fn write_reference(self, out: &mut Vec<u8>) -> Option<()> {
         if self.id.get() >> (u64::BITS - SHARD_BITS) != 0 {
             return None;
         }
         put_varint(out, (self.id.get() << SHARD_BITS) | self.shard as u64);
+        out.push(self.check);
         Some(())
     }
 
@@ -99,9 +118,11 @@ impl RowLocation {
     /// shard the store does not have.
     fn read_reference(bytes: &[u8], at: &mut usize) -> Option<Self> {
         let reference = take_varint(bytes, at)?;
+        let check = *bytes.get(*at)?;
+        *at += 1;
         let shard = (reference & ((1 << SHARD_BITS) - 1)) as usize;
         let id = NonZeroU64::new(reference >> SHARD_BITS)?;
-        (shard < NUM_SHARDS).then_some(Self { shard, id })
+        (shard < NUM_SHARDS).then_some(Self { shard, id, check })
     }
 }
 
@@ -385,7 +406,9 @@ impl Drop for KeyReadAhead {
 ///
 /// A shard is two files. `pagable.N.db` holds the rows, each under a row id. A
 /// row's `DataKey` is its shard and its row id, and that is how a row refers to
-/// another, so reading a row is one lookup by row id.
+/// another, so reading a row is one lookup by row id. A key and a reference also
+/// carry the row's check byte ([`check_byte_of`]), which says of a row read that
+/// it is the one meant.
 ///
 /// `pagable.N.keys.db` holds a hash of each row's content with the row's id, and
 /// is what tells a row already stored from a new one. Looking a hash up lands
@@ -1318,12 +1341,13 @@ impl SqliteBackedPagableStorage {
         Self::decode_pagable_data(&bytes, key)
     }
 
-    /// A row as stored: the lengths of its data and of its list of references, the data, then
-    /// each reference ([`RowLocation::write_reference`]).
-    fn encode_pagable_data(data: &PagableData) -> anyhow::Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(ROW_HEADER_LEN + data.data.len() + data.arcs.len() * 5);
+    /// A row as stored: the lengths of its data and of its list of references, its check
+    /// byte, the data, then each reference ([`RowLocation::write_reference`]).
+    fn encode_pagable_data(data: &PagableData, check: u8) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::with_capacity(ROW_HEADER_LEN + data.data.len() + data.arcs.len() * 6);
         bytes.extend_from_slice(&(data.data.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&(data.arcs.len() as u64).to_le_bytes());
+        bytes.push(check);
         bytes.extend_from_slice(&data.data);
         for arc in &data.arcs {
             RowLocation::of_key(arc)
@@ -1361,12 +1385,19 @@ impl SqliteBackedPagableStorage {
         }
         let data_len = u64::from_le_bytes(bytes[..8].try_into()?) as usize;
         let arcs_len = u64::from_le_bytes(bytes[8..16].try_into()?) as usize;
+        let check = bytes[16];
+        if RowLocation::of_key(key).is_none_or(|location| location.check != check) {
+            return Err(anyhow::anyhow!(
+                "the row read for key {key:?} is not the row the key names: its check byte is \
+                 {check:#04x}"
+            ));
+        }
         let data_end = data_len
             .checked_add(ROW_HEADER_LEN)
             .filter(|end| *end <= bytes.len())
             .ok_or_else(|| corrupt("its data is longer than the entry"))?;
-        // A reference takes a byte or more.
-        if arcs_len > bytes.len() - data_end {
+        // A reference takes two bytes or more.
+        if arcs_len > (bytes.len() - data_end) / 2 {
             return Err(corrupt("more references than bytes left for them"));
         }
         let data = bytes[ROW_HEADER_LEN..data_end].to_vec();
@@ -1438,12 +1469,13 @@ impl PagableStorage for SqliteBackedPagableStorage {
         // A row names the rows it refers to by their keys, and equal rows have one key, so
         // this is a hash of all the row holds.
         let content = data.content_hash();
-        let bytes = Self::encode_pagable_data(&data)?;
+        let check = check_byte_of(content);
+        let bytes = Self::encode_pagable_data(&data, check)?;
         let shard = self.shard_of_content(content);
         let (id, seq) = self.shards[shard].enqueue((content, bytes))?;
         let id = NonZeroU64::new(id).ok_or_else(|| anyhow::anyhow!("a row was given id 0"))?;
         let ticket = seq.map_or(WriteTicket::DURABLE, |seq| WriteTicket::new(shard, seq));
-        Ok((RowLocation { shard, id }.key(), ticket))
+        Ok((RowLocation { shard, id, check }.key(), ticket))
     }
 
     fn commit_frontier(&self) -> CommitFrontier {
@@ -1614,7 +1646,7 @@ mod tests {
 
     /// The shard of the row with this key.
     fn shard_id_of(key: DataKey) -> u128 {
-        key.get() >> 64
+        RowLocation::of_key(&key).expect("the key of a row").shard as u128
     }
 
     /// The row id of the row with this key.
@@ -2466,12 +2498,57 @@ mod tests {
             .conns
             .get_readwrite()
             .query_row(FETCH_VALUE_SQL, [row_id_of(parent)], |row| row.get(0))?;
-        // The header, the data, and a byte for each reference to the first row of a shard.
-        assert_eq!(stored.len(), ROW_HEADER_LEN + b"parent".len() + 2);
+        // The header, the data, and for each reference to the first row of a shard a byte and
+        // that row's check byte.
+        assert_eq!(stored.len(), ROW_HEADER_LEN + b"parent".len() + 2 * 2);
         let fetched = storage.fetch_data_blocking(&parent)?;
         assert_eq!(fetched.data, b"parent");
         assert_eq!(fetched.arcs, vec![child, child]);
         assert_eq!(storage.fetch_data_blocking(&child)?.data, b"child");
+        Ok(())
+    }
+
+    /// A key carries a byte of the hash of its row's content. A key with the id of another
+    /// row does not read that row.
+    #[test]
+    fn sqlite_read_fails_for_a_key_that_names_another_row() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("check_byte")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let rows = (0..8)
+            .map(|i| {
+                let data = data_in_shard(0, &format!("row {i}"));
+                let check = check_byte_of(data.content_hash());
+                let key = storage.store_data(data)?;
+                let location = RowLocation::of_key(&key).expect("the key of a row");
+                assert_eq!((location.shard, location.check), (0, check));
+                Ok((key, check))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        storage.flush()?;
+        let (key, check) = rows[0];
+        let (other, _) = *rows
+            .iter()
+            .find(|(_, other_check)| *other_check != check)
+            .expect("eight rows do not all have one check byte");
+
+        let other_id = NonZeroU64::new(row_id_of(other) as u64).unwrap();
+        let error = storage
+            .fetch_data_blocking(
+                &RowLocation {
+                    shard: 0,
+                    id: other_id,
+                    check,
+                }
+                .key(),
+            )
+            .err()
+            .expect("the row with that id is another row");
+        assert!(
+            format!("{error:#}").contains("is not the row the key names"),
+            "{error:#}"
+        );
+        storage.fetch_data_blocking(&key)?;
+        storage.fetch_data_blocking(&other)?;
         Ok(())
     }
 
@@ -2482,12 +2559,21 @@ mod tests {
         let arcs: Vec<DataKey> = [1, 127, 128, u64::from(u32::MAX), u64::MAX >> SHARD_BITS]
             .into_iter()
             .flat_map(|id| {
-                [0, NUM_SHARDS as u64 - 1]
-                    .map(|shard| DataKey::new(NonZeroU64::new(id).unwrap(), shard))
+                [(0, 0), (NUM_SHARDS - 1, u8::MAX)].map(|(shard, check)| {
+                    RowLocation {
+                        shard,
+                        id: NonZeroU64::new(id).unwrap(),
+                        check,
+                    }
+                    .key()
+                })
             })
             .collect();
-        let stored =
-            SqliteBackedPagableStorage::encode_pagable_data(&pagable_data(b"data", arcs.clone()))?;
+        // The check byte of `key`.
+        let stored = SqliteBackedPagableStorage::encode_pagable_data(
+            &pagable_data(b"data", arcs.clone()),
+            0,
+        )?;
         let read = SqliteBackedPagableStorage::decode_pagable_data(&stored, &key)?;
         assert_eq!(read.data, b"data");
         assert_eq!(read.arcs, arcs);
@@ -2711,7 +2797,10 @@ mod tests {
         );
         let handed_over = in_shard_0
             .iter()
-            .map(SqliteBackedPagableStorage::encode_pagable_data)
+            .map(|data| {
+                let check = check_byte_of(data.content_hash());
+                SqliteBackedPagableStorage::encode_pagable_data(data, check)
+            })
             .collect::<anyhow::Result<Vec<Vec<u8>>>>()?;
         for data in in_shard_0 {
             storage.store_data(data)?;

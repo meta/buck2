@@ -44,8 +44,9 @@ plugins { kotlin("jvm"); id("com.facebook.kosabi") }
 A consumer's `compileJava` reads the ABIs too, unless javac runs annotation processors in it or it
 compiles a module (`module-info.java`, `--module-path`): an annotation processor sees what an ABI
 leaves out, such as private members, and would generate different code. Such a compile reads the
-real classes, and the build logs one line naming it. Processors that kapt or KSP run still read the
-ABIs.
+real classes, and the build logs one line naming it. The processors that kapt and KSP run read the
+real classes too (their main tasks, `kaptKotlin` and `kspKotlin`), with one log line per task;
+`compileKotlin` and kapt's stub generation keep reading ABIs.
 
 ### Keep the plugin off the root project's buildscript classpath
 

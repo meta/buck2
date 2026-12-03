@@ -532,6 +532,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           stock,
           main.java,
       )
+      ProcessorTaskGuard.guard(project, compileClasspath, stock)
     }
 
     // Every Kotlin module publishes its public typealiases for flat consumers.

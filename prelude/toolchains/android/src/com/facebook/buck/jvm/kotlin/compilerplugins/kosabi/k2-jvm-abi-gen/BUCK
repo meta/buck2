@@ -30,7 +30,6 @@ _KOTLIN_25_SHARED_COMPAT_SRCS = [
     "src/main/kotlin/compilercompat/2.4.21/" + filename
     for filename in [
         "DependencyListCompat.kt",
-        "DraftErrorTypesCompat.kt",
         "ErrorTypeMetadataCompat.kt",
         "FirCollectionLiteralCompat.kt",
         "FirDefaultVisitorVoidCompat.kt",

@@ -9,7 +9,7 @@ source_listing()
 buck_kotlin_library(
     name = "stub",
     srcs = glob(
-        ["**/*.kt"],
+        ["**/*.kt", "**/*.java"],
     ),
     extra_kotlinc_arguments = kotlin_implementation_detail_opt_in_args(),
     labels = ["codegen_rule"],

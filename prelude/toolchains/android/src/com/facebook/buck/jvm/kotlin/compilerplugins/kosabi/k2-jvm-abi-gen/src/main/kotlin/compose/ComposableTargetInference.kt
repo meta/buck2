@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 @file:OptIn(SymbolInternals::class, DirectDeclarationsAccess::class)
 
 package com.facebook

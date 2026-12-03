@@ -26,6 +26,7 @@ import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousInitializer
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousObject
+import org.jetbrains.kotlin.fir.declarations.FirClass
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationDataKey
@@ -1110,7 +1111,7 @@ class InlineBodyKeepability(
 
   private fun isInlineOrValueClass(classId: ClassId): Boolean {
     val fir = session.symbolProvider.getClassLikeSymbolByClassId(classId)?.fir
-    return fir is FirRegularClass && fir.isInlineOrValue
+    return fir is FirRegularClass && fir.isInlineOrValueCompat
   }
 
   /**
@@ -1427,7 +1428,7 @@ class InlineBodyKeepability(
         function.isSuspend -> reject("it is a suspend function")
         function.emptiedBodyHadLocalClasses == true ||
             function.emptiedBodyHadLocalFunctions == true -> reject("its body is not resolved")
-        owner?.isInlineOrValue == true -> reject("it is a member of a value class")
+        owner?.isInlineOrValueCompat == true -> reject("it is a member of a value class")
         function.valueParameters.any { parameter ->
           parameter.defaultValue?.let { hasLocalClassShapes(it) || hasLocalFunctionShapes(it) } ==
               true
@@ -1602,7 +1603,9 @@ class InlineBodyKeepability(
     val owner = function.symbol.callableId?.classId?.let(::regularClass) ?: return null
     // A member of a single-field value class compiles to a static `name-impl` method that takes
     // the underlying value, from the same IR as in the full compile.
-    if (owner.isInlineOrValue && owner.valueClassRepresentation !is InlineClassRepresentation) {
+    if (
+        owner.isInlineOrValueCompat && owner.valueClassRepresentation !is InlineClassRepresentation
+    ) {
       return "not lowerable: member of a multi-field value class"
     }
     if (owner.classKind == ClassKind.INTERFACE || owner.classKind == ClassKind.ANNOTATION_CLASS) {
@@ -1652,7 +1655,7 @@ class InlineBodyKeepability(
               (other.symbol !is FirNamedFunctionSymbol && other !is FirPropertyAccessor) ||
               other.emptiedBodyHadEnumWhens == true ||
               other.body == null ||
-              owner?.isInlineOrValue == true -> unkept(declaration)
+              owner?.isInlineOrValueCompat == true -> unkept(declaration)
           else -> replayedBodyRejectReason(other, displayName(declaration))
         }
     for (declaration in declarations) {
@@ -2458,3 +2461,12 @@ private fun isTodoCall(element: FirElement): Boolean {
   }
   return false
 }
+
+/**
+ * Kotlin 2.5.20 deprecates `isInlineOrValue` with an error in favor of `isValue`, which earlier
+ * compilers flag as not covering inline classes; `isInlineOrValue` is right for every supported
+ * compiler.
+ */
+@Suppress("DEPRECATION_ERROR")
+private val FirClass.isInlineOrValueCompat: Boolean
+  get() = isInlineOrValue

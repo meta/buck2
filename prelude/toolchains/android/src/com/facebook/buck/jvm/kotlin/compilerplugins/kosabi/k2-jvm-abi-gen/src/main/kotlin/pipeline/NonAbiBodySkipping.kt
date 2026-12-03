@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 @file:OptIn(org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess::class)
 
 package com.facebook
@@ -203,7 +203,7 @@ internal class DeferredResolution(
   }
 
   private val lazyResolver =
-      object : FirLazyDeclarationResolver() {
+      object : FirLazyDeclarationResolverCompat() {
         override fun startResolvingPhase(phase: FirResolvePhase) {}
 
         override fun finishResolvingPhase(phase: FirResolvePhase) {}

@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 @file:OptIn(
     com.facebook.DeprecatedForRemovalCompilerApiCompat::class,
     com.facebook.DirectDeclarationsAccessCompat::class,

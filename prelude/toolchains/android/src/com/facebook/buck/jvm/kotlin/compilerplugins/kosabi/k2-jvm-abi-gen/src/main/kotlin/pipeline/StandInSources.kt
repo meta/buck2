@@ -8,7 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
+@file:Suppress("PackageLocationMismatch")
 
 package com.facebook
 
@@ -18,7 +18,6 @@ import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.createIrBuilder
 import org.jetbrains.kotlin.backend.common.output.OutputFile
 import org.jetbrains.kotlin.backend.jvm.classNameOverride
-import org.jetbrains.kotlin.backend.jvm.createJvmFileFacadeClass
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.SourceElement
@@ -368,7 +367,7 @@ internal class StandInSources(
         )
     val facade =
         facades.getOrPut(facadeName.internalName) {
-          createJvmFileFacadeClass(
+          createJvmFileFacadeClassCompat(
               if (info.withJvmMultifileClass) IrDeclarationOrigin.JVM_MULTIFILE_CLASS
               else IrDeclarationOrigin.FILE_CLASS,
               facadeName.fqNameForTopLevelClassMaybeWithDollars.shortName(),

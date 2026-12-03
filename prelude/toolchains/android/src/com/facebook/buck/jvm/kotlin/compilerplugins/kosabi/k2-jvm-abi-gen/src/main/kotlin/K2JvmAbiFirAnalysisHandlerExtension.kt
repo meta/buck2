@@ -17,6 +17,7 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.pluginTriggerAnnotations
+import com.facebook.kotlin.compilerplugins.kosabi.common.stub.compat.KosabiFirAnalysisHandlerExtension
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -49,8 +50,6 @@ import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.EffectiveVisibility
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.Visibilities
-import org.jetbrains.kotlin.extensions.CompilerConfigurationExtension
-import org.jetbrains.kotlin.extensions.PreprocessedFileCreator
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
@@ -64,7 +63,6 @@ import org.jetbrains.kotlin.fir.declarations.utils.isFromLibrary
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousObjectExpression
 import org.jetbrains.kotlin.fir.expressions.builder.buildLiteralExpression
 import org.jetbrains.kotlin.fir.extensions.ExperimentalTopLevelDeclarationsGenerationApi
-import org.jetbrains.kotlin.fir.extensions.FirAnalysisHandlerExtension
 import org.jetbrains.kotlin.fir.extensions.FirDeclarationGenerationExtension
 import org.jetbrains.kotlin.fir.extensions.FirExtensionRegistrar
 import org.jetbrains.kotlin.fir.extensions.FirExtensionSessionComponent
@@ -112,7 +110,7 @@ import org.jetbrains.kotlin.types.ConstantValueKind
 class K2JvmAbiFirAnalysisHandlerExtension(
     private val outputPath: String,
     preserveDeclarationOrder: Boolean = true,
-) : FirAnalysisHandlerExtension() {
+) : KosabiFirAnalysisHandlerExtension() {
 
   private val pipeline =
       AbiGenPipeline(bytecodeSanitizer = BytecodeSanitizerStage(preserveDeclarationOrder))
@@ -160,7 +158,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             javaReferencedStandInPaths = it
           }
 
-  override fun doAnalysis(project: Project, configuration: CompilerConfiguration): Boolean {
+  override fun doKosabiAnalysis(project: Project?, configuration: CompilerConfiguration): Boolean {
     val standInPaths =
         configuration
             .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
@@ -981,12 +979,12 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     val processedFiles = mutableSetOf<VirtualFile>()
 
-    val virtualFileCreator = PreprocessedFileCreator(project)
+    val preprocessedFile = preprocessedFileCreatorCompat(project)
 
     var pluginsConfigured = false
     fun ensurePluginsConfigured() {
       if (!pluginsConfigured) {
-        for (extension in CompilerConfigurationExtension.getInstances(project)) {
+        for (extension in compilerConfigurationExtensionsCompat(project, configuration)) {
           extension.updateFileRegistryCompat(project)
         }
         pluginsConfigured = true
@@ -1032,7 +1030,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
         val virtualFile: VirtualFile? =
             localFileSystem.findFileByPath(file.absoluteFile.normalize().path)?.let {
-              virtualFileCreator.create(it)
+              preprocessedFile(it)
             }
         if (virtualFile != null) {
           val hasNotBeenProcessedBefore = processedFiles.add(virtualFile)

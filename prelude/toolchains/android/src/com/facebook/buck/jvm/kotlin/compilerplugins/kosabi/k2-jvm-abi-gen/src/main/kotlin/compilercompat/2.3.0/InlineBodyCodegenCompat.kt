@@ -8,8 +8,7 @@
  * above-listed licenses.
  */
 
-@file:SuppressWarnings("PackageLocationMismatch")
-@file:Suppress("DEPRECATION_ERROR")
+@file:Suppress("PackageLocationMismatch", "DEPRECATION_ERROR")
 @file:OptIn(org.jetbrains.kotlin.cli.common.LegacyK2CliPipeline::class)
 
 package com.facebook

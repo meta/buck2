@@ -479,6 +479,10 @@ mod tests {
     /// Two threads that intern the same new value at once: the one whose insert finds the
     /// entry of the other reports `Interned`.
     #[test]
+    #[cfg_attr(
+        all(miri, windows),
+        ignore = "a contended `parking_lot` lock calls `GetModuleHandleA`, which Miri does not implement"
+    )]
     fn test_disposition_of_racing_interns() {
         let (a, b) = std::thread::scope(|s| {
             let ta = s.spawn(|| RACE_INTERNER.observed_intern(RacingKey("new value")));

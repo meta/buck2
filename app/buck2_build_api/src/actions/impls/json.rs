@@ -299,7 +299,7 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
                         if singleton {
                             serializer.serialize_str("")
                         } else {
-                            serializer.collect_seq(&[""])
+                            serializer.collect_seq([""])
                         }
                     }
                     Some(fs) => {

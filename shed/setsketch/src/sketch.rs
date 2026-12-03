@@ -572,7 +572,7 @@ where
         if weight == 0 {
             return;
         }
-        let hval: u64 = self.b_hasher.hash_one(&to_sketch);
+        let hval: u64 = self.b_hasher.hash_one(to_sketch);
         // We'd like to use `dart_sketch_weighted`, but need to do some trickery to work around the
         // odd performance characteristics of that. We do something like this: Imagine we have an
         // item with weight 21; instead of sketching that item directly, we sketch virtual items

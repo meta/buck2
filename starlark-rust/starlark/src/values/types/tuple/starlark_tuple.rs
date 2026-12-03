@@ -29,7 +29,10 @@ use dupe::Dupe_;
 
 use crate::any::IsStaticType;
 use crate::any::ProvidesStaticType;
+use crate::environment::HasTypeSymbol;
+use crate::environment::TypeSymbol;
 use crate::typing::Ty;
+use crate::typing::TyStarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
@@ -148,6 +151,12 @@ impl<'v> From<ValueTyped<'v, Tuple<'v>>> for StarlarkTuple<'v> {
     fn from(tuple: ValueTyped<'v, Tuple<'v>>) -> Self {
         StarlarkTuple::of_tuple(tuple)
     }
+}
+
+/// Written by hand, as the type expression is: the symbol names a representation.
+impl HasTypeSymbol for StarlarkTuple<'static> {
+    const TYPE_SYMBOL: TypeSymbol =
+        TypeSymbol::constructor(TyStarlarkValue::new::<Tuple<'static>>());
 }
 
 impl<'v> StarlarkTuple<'v> {

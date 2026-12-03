@@ -31,13 +31,17 @@ use starlark_map::small_set::SmallSet;
 
 use crate::any::IsStaticType;
 use crate::any::ProvidesStaticType;
+use crate::environment::HasTypeSymbol;
+use crate::environment::TypeSymbol;
 use crate::typing::Ty;
+use crate::typing::TyStarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::set::SetMut;
 use crate::values::set::SetRef;
+use crate::values::set::value::FrozenSet;
 use crate::values::set::value::SetData;
 use crate::values::set::value::SetGen;
 use crate::values::set::value::SetRepr;
@@ -160,6 +164,11 @@ impl<'v> From<ValueTyped<'v, SetGen<RefCell<SetData<'v>>>>> for StarlarkSet<'v> 
     fn from(set: ValueTyped<'v, SetGen<RefCell<SetData<'v>>>>) -> Self {
         StarlarkSet::of_repr(SetRepr::Unfrozen(set))
     }
+}
+
+/// Written by hand, as the type expression is: the symbol names a representation.
+impl HasTypeSymbol for StarlarkSet<'static> {
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::constructor(TyStarlarkValue::new::<FrozenSet>());
 }
 
 impl<'v> StarlarkSet<'v> {

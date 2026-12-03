@@ -65,14 +65,14 @@ def test():
 }
 
 #[test]
-fn test_function_as_type_parameterize() {
+fn test_type_with_constructor_unsupported_param() {
     let a = Assert::new();
     a.fail(
         r#"
 def f(x: str[int]):
     pass
 "#,
-        "not supported",
+        "Type `str` does not support type parameters",
     );
 }
 

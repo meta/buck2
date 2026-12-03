@@ -495,9 +495,9 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// What goes before the block to declare the type's symbol. With a `constructor` that is
-    /// the module of globals that holds it; without one the symbol is an object that is only
-    /// the type. A block that is generic over a type declares none, because a symbol is
+    /// What goes before the block to declare the type's symbol, and the type's `CONSTRUCTOR`
+    /// if the block has a `constructor`. Without one the symbol is an object that is only the
+    /// type. A block that is generic over a type declares none, because a symbol is
     /// registered for one type.
     fn type_symbol(
         &self,
@@ -533,10 +533,26 @@ impl ImplStarlarkValue {
             ));
         };
         let (function, function_name) = constructor_function(constructor, &self.input.self_ty, lt)?;
-        let statics_name =
-            quote::format_ident!("{}_STATICS", function_name.to_string().to_uppercase());
-        let name = constructor.sig.ident.to_string();
-        let name = name.strip_prefix("r#").unwrap_or(&name);
+        // The symbol holds the type's descriptor, which is made from a representation. A type
+        // that says `type_expr = by_hand` has no derived view to say one, and writes the
+        // symbol itself.
+        let has_symbol = match self.impl_of {
+            _ if self.attrs.type_expr_by_hand => None,
+            ImplOf::Value => Some(quote! { #ty }),
+            ImplOf::Type => Some(quote! {
+                <#ty as starlark::__derive_refs::ViewOfRepresentations<'static>>::Canonical
+            }),
+        }
+        .map(|representation| {
+            quote! {
+                impl starlark::environment::HasTypeSymbol for #ty {
+                    const TYPE_SYMBOL: starlark::environment::TypeSymbol =
+                        starlark::environment::TypeSymbol::constructor(
+                            starlark::typing::TyStarlarkValue::new::<#representation>(),
+                        );
+                }
+            }
+        });
         let constructor_const = syn::parse_quote! {
             const CONSTRUCTOR: std::option::Option<starlark::__derive_refs::NativeConstructor> =
                 std::option::Option::Some(starlark::__derive_refs::NativeConstructor::new(
@@ -548,19 +564,7 @@ impl ImplStarlarkValue {
 
             #function
 
-            // The one function value that every `Globals` shares, made from the type's
-            // `CONSTRUCTOR`.
-            starlark::globals_static!(
-                #statics_name = starlark::__derive_refs::set_constructor::<#ty>
-            );
-
-            impl starlark::environment::HasTypeSymbol for #ty {
-                const TYPE_SYMBOL: starlark::environment::TypeSymbol =
-                    starlark::environment::TypeSymbol::constructor(
-                        #name,
-                        |globals| #statics_name.populate(globals),
-                    );
-            }
+            #has_symbol
         };
         Ok((symbol, Some(constructor_const)))
     }

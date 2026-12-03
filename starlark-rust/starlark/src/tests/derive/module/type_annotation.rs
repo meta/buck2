@@ -27,6 +27,7 @@ use crate::assert::Assert;
 use crate::environment::GlobalsBuilder;
 use crate::values::StarlarkValue;
 use crate::values::function::NativeFunction;
+use crate::values::types::type_object::TypeObject;
 
 #[derive(
     Debug,
@@ -63,10 +64,11 @@ fn test_every_as_type_global_has_a_typecheckable_type_attr() {
     let globals = GlobalsBuilder::extended().build();
     let mut checked = Vec::new();
     for (name, value) in globals.iter() {
-        let Some(func) = value.value().downcast_ref::<NativeFunction>() else {
-            continue;
-        };
-        if func.as_type.is_none() {
+        let value = value.value();
+        let as_type = value
+            .downcast_ref::<NativeFunction>()
+            .is_some_and(|func| func.as_type.is_some());
+        if !as_type && value.downcast_ref::<TypeObject>().is_none() {
             continue;
         }
         // `.type` works at runtime for this global, so it must typecheck too.

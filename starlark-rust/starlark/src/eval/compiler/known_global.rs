@@ -21,9 +21,12 @@ use dupe::Dupe;
 use pagable::StaticStr;
 
 use crate::environment::Globals;
+use crate::typing::TyStarlarkValue;
 use crate::values::Value;
 use crate::values::function::NativeFunction;
+use crate::values::types::type_object::TypeObject;
 use crate::values::typing::callable::TypingCallable;
+use crate::values::typing::ty::AbstractType;
 
 /// A global of the standard library that the compiler knows: it writes an instruction of its
 /// own for a call of `len`, `type` or `isinstance`, and it reads the type parameters of
@@ -41,12 +44,23 @@ pub(crate) enum KnownGlobal {
 impl KnownGlobal {
     /// Which known global `value` is, if it is one.
     ///
-    /// A value is told by what it is, and not by where it is: a function by where it is
-    /// declared. So a `Globals` that defines its own `len` has another function, and nothing
-    /// here applies to it.
+    /// A value is told by what it is, and not by where it is: a type object by its type, and
+    /// a function by where it is declared. So a `Globals` that defines its own `len` has
+    /// another function, and nothing here applies to it.
     pub(crate) fn of(value: Value) -> Option<KnownGlobal> {
         if let Some(function) = value.downcast_ref::<NativeFunction>() {
             KnownFunctions::get().of(function)
+        } else if let Some(object) = value.downcast_ref::<TypeObject>() {
+            let ty = object.ty();
+            if ty == TyStarlarkValue::new::<AbstractType>() {
+                Some(KnownGlobal::Type)
+            } else if ty.is_dict() {
+                Some(KnownGlobal::Dict)
+            } else if ty.is_tuple() {
+                Some(KnownGlobal::Tuple)
+            } else {
+                None
+            }
         } else if value.downcast_ref::<TypingCallable>().is_some() {
             Some(KnownGlobal::TypingCallable)
         } else {
@@ -59,9 +73,6 @@ impl KnownGlobal {
 struct KnownFunctions {
     len: StaticStr,
     isinstance: StaticStr,
-    typ: StaticStr,
-    dict: StaticStr,
-    tuple: StaticStr,
 }
 
 impl KnownFunctions {
@@ -84,9 +95,6 @@ impl KnownFunctions {
             KnownFunctions {
                 len: declared_in("len"),
                 isinstance: declared_in("isinstance"),
-                typ: declared_in("type"),
-                dict: declared_in("dict"),
-                tuple: declared_in("tuple"),
             }
         });
         LazyLock::force(&RES)
@@ -97,12 +105,6 @@ impl KnownFunctions {
             Some(KnownGlobal::Len)
         } else if function.is(self.isinstance, "isinstance") {
             Some(KnownGlobal::IsInstance)
-        } else if function.is(self.typ, "type") {
-            Some(KnownGlobal::Type)
-        } else if function.is(self.dict, "dict") {
-            Some(KnownGlobal::Dict)
-        } else if function.is(self.tuple, "tuple") {
-            Some(KnownGlobal::Tuple)
         } else {
             None
         }

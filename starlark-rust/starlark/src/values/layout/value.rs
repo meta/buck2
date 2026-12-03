@@ -101,6 +101,7 @@ use crate::values::types::list::value::FrozenListData;
 use crate::values::types::list::value::ListGen;
 use crate::values::types::num::value::NumRef;
 use crate::values::types::tuple::value::Tuple;
+use crate::values::types::type_object::TypeObject;
 
 // We already import another `ValueError`, hence the odd name.
 #[derive(Debug, thiserror::Error)]
@@ -635,6 +636,7 @@ impl<'v> Value<'v> {
             || self.downcast_ref::<Range>().is_some()
             || self.downcast_ref::<Def<'v>>().is_some()
             || self.downcast_ref::<NativeFunction<'v>>().is_some()
+            || self.downcast_ref::<TypeObject>().is_some()
             || self.downcast_ref::<Struct<'v>>().is_some()
     }
 
@@ -643,6 +645,8 @@ impl<'v> Value<'v> {
     pub(crate) fn speculative_exec_safe(self) -> bool {
         if let Some(v) = self.downcast_ref::<NativeFunction>() {
             v.speculative_exec_safe
+        } else if let Some(v) = self.downcast_ref::<TypeObject>() {
+            v.speculative_exec_safe()
         } else if let Some(v) = self.downcast_ref::<BoundMethod>() {
             v.method.speculative_exec_safe
         } else {
@@ -688,6 +692,8 @@ impl<'v> Value<'v> {
             Some(def.def_info.value.name.as_str())
         } else if let Some(native) = self.downcast_ref::<NativeFunction>() {
             Some(&native.name)
+        } else if let Some(object) = self.downcast_ref::<TypeObject>() {
+            Some(object.name())
         } else {
             None
         }
@@ -1033,7 +1039,8 @@ impl<'v> Value<'v> {
     /// Plan is to make this return a data type at some point in the future, possibly
     /// move on to `StarlarkValue` and include data from members.
     pub fn describe(self, name: &str) -> String {
-        if self.get_type() == FUNCTION_TYPE {
+        // A type object that is called is described as a function is.
+        if self.get_type() == FUNCTION_TYPE || self.downcast_ref::<TypeObject>().is_some() {
             format!("def {}: pass", self.to_repr().replace(" = ...", " = None"))
         } else {
             format!("# {} = {}", name, self.to_repr())
@@ -1336,6 +1343,12 @@ mod tests {
     }
 
     #[test]
+    fn test_describe_type_with_constructor() {
+        let g = Globals::standard();
+        assert_eq!("def bool: pass", g.get("bool").unwrap().describe("bool"));
+    }
+
+    #[test]
     fn test_function_name_non_callable() {
         assert_eq!(None, Value::new_none().function_name());
         assert_eq!(None, Value::testing_new_int(5).function_name());
@@ -1356,7 +1369,7 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains("Value `function (repr: bool)` is not compatible with"),
+                .contains("Value `type (repr: bool)` is not compatible with"),
             "{e}"
         );
 
@@ -1366,7 +1379,7 @@ mod tests {
             .unwrap_err();
         assert!(
             e.to_string()
-                .contains("Value `function (repr: bool)` is not compatible with"),
+                .contains("Value `type (repr: bool)` is not compatible with"),
             "{e}"
         );
     }

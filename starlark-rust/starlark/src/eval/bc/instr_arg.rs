@@ -58,7 +58,6 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::any_complex::StarlarkAnyComplex;
-use crate::values::function::NativeFunction;
 use crate::values::int::pointer_i32::PointerI32;
 use crate::values::layout::value_not_special::ValueNotSpecial;
 use crate::values::string::StarlarkStr;
@@ -407,7 +406,7 @@ macro_rules! impl_bc_instr_arg_for_value_typed {
     };
 }
 
-impl_bc_instr_arg_for_value_typed!(PointerI32, Def<'v>, NativeFunction<'v>);
+impl_bc_instr_arg_for_value_typed!(PointerI32, Def<'v>);
 
 impl<'v> BcInstrArg<'v> for ValueOf<'v, StarlarkStr> {
     fn fmt_append(
@@ -456,7 +455,7 @@ impl<'v> BcInstrArg<'v> for BcNativeFunction<'v> {
         end_arg: Option<&BcInstrEndArg<'v>>,
         f: &mut dyn Write,
     ) -> fmt::Result {
-        BcInstrArg::fmt_append(&param.fun(), ip, end_arg, f)
+        BcInstrArg::fmt_append(&param.to_value(), ip, end_arg, f)
     }
 
     fn visit_jump_addr(_param: &Self, _ip: BcAddr, _consumer: &mut dyn FnMut(BcAddr)) {}

@@ -29,13 +29,17 @@ use either::Either;
 
 use crate::any::IsStaticType;
 use crate::any::ProvidesStaticType;
+use crate::environment::HasTypeSymbol;
+use crate::environment::TypeSymbol;
 use crate::typing::Ty;
+use crate::typing::TyStarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::array::Array;
 use crate::values::error::ValueError;
+use crate::values::list::value::FrozenList;
 use crate::values::list::value::FrozenListData;
 use crate::values::list::value::ListData;
 use crate::values::list::value::ListGen;
@@ -169,6 +173,11 @@ impl<'v> From<ValueTyped<'v, ListGen<ListData<'v>>>> for StarlarkList<'v> {
     fn from(list: ValueTyped<'v, ListGen<ListData<'v>>>) -> Self {
         StarlarkList::of_repr(ListRepr::Unfrozen(list))
     }
+}
+
+/// Written by hand, as the type expression is: the symbol names a representation.
+impl HasTypeSymbol for StarlarkList<'static> {
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::constructor(TyStarlarkValue::new::<FrozenList>());
 }
 
 impl<'v> StarlarkList<'v> {

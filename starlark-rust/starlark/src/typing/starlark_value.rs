@@ -29,6 +29,7 @@ use dupe::Dupe;
 use starlark_map::Hashed;
 use starlark_syntax::codemap::Span;
 
+use crate::docs::DocType;
 use crate::environment::NativeMethod;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
@@ -39,10 +40,13 @@ use crate::typing::error::TypingError;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::values::StarlarkType;
+use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
+use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::dict::value::FrozenDict;
 use crate::values::float::StarlarkFloat;
+use crate::values::function::NativeConstructor;
 use crate::values::list::value::FrozenList;
 use crate::values::none::NoneType;
 use crate::values::predicate::AnyRepresentation;
@@ -77,6 +81,10 @@ pub struct TyStarlarkValueVTable {
     /// What the vtable of a representation holds: the typechecker reads the list that the
     /// runtime check reads.
     memberships: &'static [Membership<AnyRepresentation>],
+    /// The type's `starlark_type_repr`, `DOCS` and `CONSTRUCTOR`.
+    type_repr: fn() -> Ty,
+    docs: Option<&'static str>,
+    constructor: Option<NativeConstructor>,
     /// Never called: a function whose compilation emits the program constructor that
     /// registers this vtable for paging, see [`registry`]. Being named here is what keeps it
     /// in a binary that has the vtable.
@@ -198,6 +206,9 @@ impl<'v, T: StarlarkValue<'v>> TyStarlarkValueVTableGet<'v, T> {
         vtable: StarlarkTypeVTableGet::<T::Type>::VTABLE,
         starlark_type_id: StarlarkTypeId::of::<T>(),
         memberships: Membership::in_vtable(<T::Type as Memberships<'v, T>>::MEMBERSHIPS),
+        type_repr: <T::Type as StarlarkTypeExpr<'v>>::starlark_type_repr,
+        docs: <T::Type as StarlarkType<'v>>::DOCS,
+        constructor: <T::Type as StarlarkType<'v>>::CONSTRUCTOR,
         #[cfg(feature = "pagable")]
         registration: registry::anchor::<'v, T>,
     };
@@ -341,6 +352,30 @@ impl TyStarlarkValue {
 
     pub(crate) fn as_name(self) -> &'static str {
         self.vtable.type_name
+    }
+
+    /// The type's name as a string value: what `type(x)` is for a value of the type.
+    pub(crate) fn type_value(self) -> StringValue<'static> {
+        (self.vtable.vtable.get_type_value_static)()
+    }
+
+    /// The type as a `Ty`, which for most types is this nominal type, and for a container
+    /// or a type that is told apart by more than its Rust type is not.
+    pub(crate) fn type_repr(self) -> Ty {
+        (self.vtable.type_repr)()
+    }
+
+    /// The documentation of the type: its methods and attributes.
+    pub(crate) fn documentation(self) -> DocType {
+        DocType::of_type(
+            self.vtable.docs,
+            self.vtable.vtable.members,
+            self.type_repr(),
+        )
+    }
+
+    pub(crate) fn constructor(self) -> Option<NativeConstructor> {
+        self.vtable.constructor
     }
 
     pub(crate) const fn int() -> TyStarlarkValue {

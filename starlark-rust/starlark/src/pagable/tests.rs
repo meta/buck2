@@ -6491,6 +6491,9 @@ def use_list_method():
 def use_native():
     return len([10, 20, 30, 40])
 
+def use_type_object(xs):
+    return list(xs)
+
 def use_loop(n):
     total = 0
     for i in range(n):
@@ -6567,6 +6570,16 @@ def many_locals():
             "use_string_method()"
         );
 
+        // BcNativeFunction: a type object, which is called as its type's constructor. It is in
+        // the heap of the globals, which is paged out with the module.
+        let pair = eval.heap().alloc((1, 2)).to_value();
+        assert_eq!(
+            eval.eval_function(get_fn("use_type_object")?, &[pair], &[])?
+                .to_string(),
+            "[1, 2]",
+            "use_type_object((1, 2))"
+        );
+
         // Remaining zero-arg fns, compared via Display.
         for (name, expected) in [
             ("call_named", "42"),             // BcCallArgsFull: named args
@@ -6584,6 +6597,46 @@ def many_locals():
     })?;
 
     Ok(())
+}
+
+pagable::static_str!(TEST_TYPE_OBJECT_HEAP_NAME = "test_type_object");
+
+/// A type object is paged as its type: the one that is read back is the type and is called
+/// as its constructor.
+#[test]
+fn test_type_object_round_trip() -> crate::Result<()> {
+    use crate::environment::Globals;
+    use crate::environment::Module;
+    use crate::eval::Evaluator;
+
+    // `list` is set on the builder itself, so each `Globals` has its own.
+    let globals = GlobalsBuilder::standard().build_named(GlobalFrozenHeapName {
+        name: TEST_TYPE_OBJECT_HEAP_NAME,
+    });
+    let list = globals.get_owned("list").unwrap();
+    drop(globals);
+    let restored = round_trip_owned_pagable_ser_de_impl(list)?;
+    let other = Globals::standard().get_owned("list").unwrap();
+
+    Module::with_temp_heap(|module| -> crate::Result<()> {
+        let mut eval = Evaluator::new(&module);
+        let heap = eval.heap();
+        let restored = restored.as_ref().add_to_heap(heap);
+        let other = other.as_ref().add_to_heap(heap);
+
+        assert_eq!(restored.get_type(), "type");
+        assert_eq!(restored.to_string(), "list");
+        assert!(!restored.ptr_eq(other));
+        assert!(restored.equals(other)?);
+        assert_eq!(restored.get_hash()?, other.get_hash()?);
+
+        let items = heap.alloc((1, 2)).to_value();
+        assert_eq!(
+            eval.eval_function(restored, &[items], &[])?.to_string(),
+            "[1, 2]"
+        );
+        Ok(())
+    })
 }
 
 pagable::static_str!(TEST_BOUND_METHOD_HEAP_NAME = "test_bound_method");

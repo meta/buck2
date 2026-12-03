@@ -88,10 +88,10 @@ mod tests {
     /// What a program sees of the global that names a type with a constructor.
     #[test]
     fn test_global_of_a_type_with_a_constructor() {
-        assert::eq("'function'", "type(str)");
-        assert::eq("'function'", "type(list)");
-        assert::fail("str + 1", "not supported for types `function` and `int`");
-        assert::is_false("hasattr(str, 'type')");
+        assert::eq("'type'", "type(str)");
+        assert::eq("'type'", "type(list)");
+        assert::fail("str + 1", "not supported for types `type` and `int`");
+        assert::is_true("hasattr(str, 'type')");
         assert::eq("'string'", "str.type");
         assert::eq("['type']", "dir(str)");
         assert::eq("'str'", "repr(str)");
@@ -146,21 +146,15 @@ mod tests {
         assert::eq("'(int, str)'", "repr(tuple[int, str])");
         assert::eq("'tuple[int, ...]'", "repr(tuple[int, ...])");
         assert::eq("'dict[str, int]'", "repr(dict[str, int])");
-        assert::fail(
-            "str[int]",
-            "Operation `[]` not supported on type `function`",
-        );
-        assert::fail(
-            "dict[int]",
-            "Operation `[]` not supported on type `function`",
-        );
+        assert::fail("str[int]", "Type `str` does not support type parameters");
+        assert::fail("dict[int]", "Type `dict` takes 2 type parameters, not 1");
         assert::fail(
             "list[int, str]",
-            "Operation `[,]` not supported on type `function`",
+            "Type `list` takes 1 type parameter, not 2",
         );
         assert::fail(
             "str[int, str]",
-            "Operation `[,]` not supported on type `function`",
+            "Type `str` does not support type parameters",
         );
     }
 

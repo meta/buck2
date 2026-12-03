@@ -461,9 +461,12 @@ f(compiler_args("hello"))
     }
 
     #[test]
-    fn test_the_symbol_of_a_type_with_a_constructor_is_the_constructor() {
+    fn test_the_symbol_of_a_type_with_a_constructor_is_called_as_the_constructor() {
         let mut a = Assert::new();
-        a.globals_add(|globals| globals.type_symbol::<StarlarkPoint>());
+        a.globals_add(|globals| {
+            globals.type_symbol::<StarlarkPoint>();
+            globals.type_symbol_as::<StarlarkPoint>("Point");
+        });
         a.pass(
             r#"
 def f(p: point) -> point:
@@ -473,6 +476,12 @@ assert_eq(str(f(point(3))), "point(3)")
 assert_eq(str(point()), "point(0)")
 assert_true(isinstance(point(1), point))
 assert_true(not isinstance(1, point))
+
+# Under another name it is the same type object.
+assert_eq(str(Point(2)), "point(2)")
+assert_eq(Point, point)
+assert_eq(repr(Point), "point")
+assert_true(isinstance(Point(1), point))
         "#,
         );
         a.fail(

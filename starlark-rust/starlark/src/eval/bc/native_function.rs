@@ -17,6 +17,7 @@
 
 use allocative::Allocative;
 use dupe::Dupe;
+use starlark_syntax::internal_error;
 
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -26,14 +27,17 @@ use crate::pagable::StarlarkSerialize;
 use crate::pagable::StarlarkSerializeContext;
 use crate::pagable::starlark_deserialize_context::deserialize_for_inspection;
 use crate::values::Value;
-use crate::values::ValueTyped;
 use crate::values::function::NativeFunc;
 use crate::values::function::NativeFunction;
+use crate::values::types::type_object::TypeObject;
 
-/// Pointer to a native function optimized for bytecode execution, at the brand of the bytecode.
+/// What a call of a constant runs, if that is native code: a native function, or a type object
+/// that is called as its type's constructor. Optimized for bytecode execution, and at the brand
+/// of the bytecode.
 #[derive(Copy, Clone, Dupe, Allocative)]
 pub(crate) struct BcNativeFunction<'v> {
-    fun: ValueTyped<'v, NativeFunction<'v>>,
+    /// The value that is called.
+    fun: Value<'v>,
     /// Copy function here from `fun` to avoid extra dereference when calling.
     #[allocative(skip)]
     imp: &'v NativeFunc<'v>,
@@ -51,27 +55,32 @@ impl<'v> StarlarkDeserialize<'v> for BcNativeFunction<'v> {
     fn starlark_deserialize(
         ctx: &mut dyn StarlarkDeserializeContext<'_, 'v>,
     ) -> crate::Result<Self> {
-        let fun = deserialize_for_inspection(ctx)?;
-        Ok(BcNativeFunction::new(fun))
+        let fun: Value<'v> = deserialize_for_inspection(ctx)?;
+        BcNativeFunction::new(fun).ok_or_else(|| {
+            internal_error!(
+                "The callee of a native call was paged out, and `{}` is read back",
+                fun.get_type()
+            )
+        })
     }
 }
 
 impl<'v> BcNativeFunction<'v> {
-    pub(crate) fn new(fun: ValueTyped<'v, NativeFunction<'v>>) -> BcNativeFunction<'v> {
-        BcNativeFunction {
-            fun,
-            imp: &fun.as_ref().function,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn fun(&self) -> ValueTyped<'v, NativeFunction<'v>> {
-        self.fun
+    /// `fun` as native code to call; `None` if calling it runs none.
+    pub(crate) fn new(fun: Value<'v>) -> Option<BcNativeFunction<'v>> {
+        let imp = if let Some(function) = fun.downcast_ref::<NativeFunction>() {
+            &function.function
+        } else if let Some(object) = fun.downcast_ref::<TypeObject>() {
+            object.constructor()
+        } else {
+            return None;
+        };
+        Some(BcNativeFunction { fun, imp })
     }
 
     #[inline]
     pub(crate) fn to_value(&self) -> Value<'v> {
-        self.fun.to_value()
+        self.fun
     }
 
     #[inline]

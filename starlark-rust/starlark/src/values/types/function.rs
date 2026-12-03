@@ -110,8 +110,8 @@ impl<'v> NativeFunc<'v> {
 /// [`CONSTRUCTOR`](crate::values::StarlarkType::CONSTRUCTOR) holds.
 ///
 /// It is a function that says the constructor's name, signature, types and body. Nothing is
-/// allocated for it and no static stands behind it; whatever is called as the constructor is
-/// made from it, in the heap that needs it.
+/// allocated for it and no static stands behind it; the type object that is called as the
+/// constructor is made from it.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NativeConstructor(fn(&mut NativeConstructorSink));
@@ -136,7 +136,6 @@ pub(crate) struct NativeConstructorParts {
     pub(crate) signature: fn() -> ParametersSpec<Value<'static>>,
     /// The type of the function, where it is not what `components` say.
     pub(crate) ty: Option<Ty>,
-    pub(crate) special_builtin_function: Option<SpecialBuiltinFunction>,
     pub(crate) function: NativeFuncFn,
 }
 
@@ -147,8 +146,9 @@ pub(crate) struct NativeConstructorParts {
 pub struct NativeConstructorSink(Option<NativeConstructorParts>);
 
 impl NativeConstructorSink {
-    /// The type the function names is the type whose constructor it is, so `_as_type` says
-    /// nothing new.
+    /// The type the function names is the type whose constructor it is, and the type object
+    /// answers `[]` from its type, so `_as_type` and `_special_builtin_function` say nothing
+    /// new.
     pub fn set_function(
         &mut self,
         name: &'static str,
@@ -156,7 +156,7 @@ impl NativeConstructorSink {
         signature: fn() -> ParametersSpec<Value<'static>>,
         _as_type: Option<(Ty, DocType)>,
         ty: Option<Ty>,
-        special_builtin_function: Option<SpecialBuiltinFunction>,
+        _special_builtin_function: Option<SpecialBuiltinFunction>,
         function: NativeFuncFn,
     ) {
         assert!(self.0.is_none(), "a constructor declares one function");
@@ -165,7 +165,6 @@ impl NativeConstructorSink {
             components,
             signature,
             ty,
-            special_builtin_function,
             function,
         });
     }

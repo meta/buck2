@@ -50,7 +50,6 @@ use crate::eval::compiler::span::IrSpanned;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::values::Value;
 use crate::values::ValueTyped;
-use crate::values::function::NativeFunction;
 use crate::values::types::known_methods::get_known_method;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
@@ -144,8 +143,7 @@ impl<'f> IrSpanned<'f, CallCompiled<'f>> {
                     (fun, args.resolve(fun.as_ref()), file_span, target),
                 ),
             })
-        } else if let Some(fun) = ValueTyped::<NativeFunction>::new(fun) {
-            let fun = BcNativeFunction::new(fun);
+        } else if let Some(fun) = BcNativeFunction::new(fun) {
             Self::write_args(args, bc, |args, bc| match args {
                 Either::Left(npops) => {
                     bc.write_instr::<InstrCallFrozenNativePos>(

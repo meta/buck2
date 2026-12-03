@@ -291,7 +291,8 @@ pub fn derive_starlark_representations(input: proc_macro::TokenStream) -> proc_m
 /// - `no_freeze`: the type is never frozen. It need not be `StarlarkPagable`, and is
 ///   allocated with `alloc_complex_no_freeze`. Not together with `alloc`.
 /// - `type_expr = by_hand`: do not write the type's `StarlarkTypeExpr`,
-///   `StarlarkTypeExprStable` and `Keyed` impls. For a type that writes them
+///   `StarlarkTypeExprStable` and `Keyed` impls, nor the `HasTypeSymbol` of a type with a
+///   constructor. For a type that writes them
 ///   itself because its Rust type is generic and only one instantiation is the `StarlarkType`:
 ///   `StarlarkList<'v, T>` is `list[T]` for every `T` and the type `list` at `T = Value<'v>`.
 ///

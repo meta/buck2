@@ -59,26 +59,6 @@ pub use crate::values::types::starlark_value_as_type::StarlarkValueAsType;
 // Re-export for TypeMatcher pagable typetag registration macro.
 pub use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
 
-/// Sets the constructor of the type that `T` names as a function: the initializer of the
-/// static heap that holds the one function value every `Globals` shares.
-pub fn set_constructor<T: crate::values::starlark_value_as_type::NamesStarlarkType>(
-    globals: &mut crate::environment::GlobalsBuilder,
-) {
-    use crate::values::StarlarkType;
-    let parts = T::Type::CONSTRUCTOR
-        .expect("a type whose symbol is its constructor has one")
-        .parts();
-    globals.set_function(
-        parts.name,
-        parts.components,
-        parts.signature,
-        Some(as_type::<T>()),
-        parts.ty,
-        parts.special_builtin_function,
-        parts.function,
-    );
-}
-
 /// What `as_type = T` on a native function says: the type that `T` names, and its
 /// documentation.
 pub fn as_type<T: crate::values::starlark_value_as_type::NamesStarlarkType>()

@@ -45,6 +45,7 @@ use crate::pagable::starlark_deserialize_context::StarlarkDeserializerImpl;
 use crate::stdlib;
 pub use crate::stdlib::LibraryExtension;
 use crate::typing::Ty;
+use crate::typing::TyStarlarkValue;
 use crate::util::leak_check::OwnedByAStatic;
 use crate::values::AllocFrozenValue;
 use crate::values::FrozenHeap;
@@ -65,6 +66,7 @@ use crate::values::namespace::Namespace;
 use crate::values::namespace::value::MaybeDocHiddenValue;
 use crate::values::starlark_value_as_type::NamesStarlarkType;
 use crate::values::types::function::NativeFunction;
+use crate::values::types::type_object::TypeObject;
 
 /// The global values available during execution: the builtins, and whatever the embedder adds
 /// through a [`GlobalsBuilder`]. Always frozen.
@@ -561,40 +563,42 @@ impl GlobalsBuilder {
     }
 
     /// Sets the global that names the type `T`, which is what a Starlark program writes in a
-    /// type annotation and passes to `isinstance`: the type's constructor, if its
-    /// `#[starlark_value]` block has a function marked `#[starlark(constructor)]`, and
-    /// otherwise an object that is only the type.
+    /// type annotation and passes to `isinstance`: the type object of `T`. If the type's
+    /// `#[starlark_value]` block has a function marked `#[starlark(constructor)]`, calling
+    /// the object runs it; otherwise the object is only the type.
     ///
-    /// A constructor is called what its function is called. A type without one is called what
-    /// its `TYPE` says, without the namespaces in front: `Foo` for `bxl.Foo`.
+    /// The global of a type with a constructor is called what the function is called. That
+    /// of a type without one is called what its `TYPE` says, without the namespaces in
+    /// front: `Foo` for `bxl.Foo`.
     ///
     /// `T` is the type or any of its representations.
     pub fn type_symbol<T: NamesStarlarkType>(&mut self)
     where
         T::Type: HasTypeSymbol,
     {
-        let symbol = T::Type::TYPE_SYMBOL;
-        match symbol.set {
-            TypeSymbolSet::Object(set) => set(self, symbol.name),
-            TypeSymbolSet::Constructor(module) => module(self),
+        match T::Type::TYPE_SYMBOL.0 {
+            TypeSymbolSet::Object { name, set } => set(self, name),
+            TypeSymbolSet::Constructor(ty) => self.set_type_object(ty, None),
         }
     }
 
-    /// Sets what [`type_symbol`](Self::type_symbol) sets, called `name`. A constructor has
-    /// the one name.
+    /// Sets what [`type_symbol`](Self::type_symbol) sets, called `name`.
     pub fn type_symbol_as<T: NamesStarlarkType>(&mut self, name: &str)
     where
         T::Type: HasTypeSymbol,
     {
-        let symbol = T::Type::TYPE_SYMBOL;
-        match symbol.set {
-            TypeSymbolSet::Object(set) => set(self, name),
-            TypeSymbolSet::Constructor(_) => panic!(
-                "the symbol of `{}` is its constructor `{}`, which cannot be called `{name}`",
-                T::Type::TYPE,
-                symbol.name,
-            ),
+        match T::Type::TYPE_SYMBOL.0 {
+            TypeSymbolSet::Object { set, .. } => set(self, name),
+            TypeSymbolSet::Constructor(ty) => self.set_type_object(ty, Some(name)),
         }
+    }
+
+    /// Sets the type object of `ty`, which has a constructor, called `name` or else what
+    /// the constructor is called.
+    fn set_type_object(&mut self, ty: TyStarlarkValue, name: Option<&str>) {
+        let object =
+            TypeObject::new(ty).expect("a type whose symbol is called as its constructor has one");
+        self.set(name.unwrap_or(object.name()), object);
     }
 
     /// Allocate on the heap where globals are allocated.
@@ -613,10 +617,11 @@ impl GlobalsBuilder {
 
 /// A type that has a symbol, the global that names it: see [`GlobalsBuilder::type_symbol`].
 ///
-/// `#[starlark_value]` implements this for the type of its block: the symbol is the function
-/// marked `#[starlark(constructor)]`, if the block has one, and otherwise an object that is
-/// only the type. A block that is generic over a type cannot, because a symbol is registered
-/// for one type; [`type_symbol!`] declares the symbol of one instantiation of such a type.
+/// `#[starlark_value]` implements this for the type of its block: the symbol is the type's
+/// type object, which is called as the function marked `#[starlark(constructor)]`, if the
+/// block has one, and otherwise is only the type. A block that is generic over a type
+/// cannot, because a symbol is registered for one type; [`type_symbol!`] declares the symbol
+/// of one instantiation of such a type.
 ///
 /// [`type_symbol!`]: crate::type_symbol
 #[diagnostic::on_unimplemented(
@@ -631,17 +636,19 @@ pub trait HasTypeSymbol: StarlarkType<'static> {
 
 /// The global that names a type: see [`GlobalsBuilder::type_symbol`].
 #[derive(Clone, Copy)]
-pub struct TypeSymbol {
-    name: &'static str,
-    set: TypeSymbolSet,
-}
+pub struct TypeSymbol(TypeSymbolSet);
 
 #[derive(Clone, Copy)]
 enum TypeSymbolSet {
-    /// Sets an object that is only the type, under the given name.
-    Object(fn(&mut GlobalsBuilder, &str)),
-    /// The module of globals that holds the type's constructor.
-    Constructor(fn(&mut GlobalsBuilder)),
+    /// An object that is only the type, which `set` sets under a name: `name`, unless
+    /// another is asked for.
+    Object {
+        name: &'static str,
+        set: fn(&mut GlobalsBuilder, &str),
+    },
+    /// The type, which has a constructor: the symbol is its type object, called what the
+    /// constructor is called unless another name is asked for.
+    Constructor(TyStarlarkValue),
 }
 
 impl TypeSymbol {
@@ -656,23 +663,21 @@ impl TypeSymbol {
             start -= 1;
         }
         let (_, name) = bytes.split_at(start);
-        TypeSymbol {
+        TypeSymbol(TypeSymbolSet::Object {
             // The split is after an ASCII character.
             name: match std::str::from_utf8(name) {
                 Ok(name) => name,
                 Err(_) => panic!("split at a character boundary"),
             },
-            set: TypeSymbolSet::Object(set),
-        }
+            set,
+        })
     }
 
-    /// The symbol of a type with a constructor: the function `name` of `module`.
+    /// The symbol of the type `ty`, which has a constructor. `ty` is made from a
+    /// representation of the type.
     #[doc(hidden)]
-    pub const fn constructor(name: &'static str, module: fn(&mut GlobalsBuilder)) -> TypeSymbol {
-        TypeSymbol {
-            name,
-            set: TypeSymbolSet::Constructor(module),
-        }
+    pub const fn constructor(ty: TyStarlarkValue) -> TypeSymbol {
+        TypeSymbol(TypeSymbolSet::Constructor(ty))
     }
 }
 

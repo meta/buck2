@@ -12,13 +12,16 @@
 
 package com.facebook
 
+import java.util.IdentityHashMap
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
+import org.jetbrains.kotlin.fir.expressions.FirImplicitInvokeCall
 import org.jetbrains.kotlin.fir.expressions.FirQualifiedAccessExpression
 import org.jetbrains.kotlin.fir.expressions.FirResolvedQualifier
+import org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
@@ -27,10 +30,9 @@ import org.jetbrains.kotlin.name.Name
 
 /**
  * The top-level functions and properties that the module's dependencies declare but the source-only
- * ABI compile cannot read (the `unreadableDeclarations` option): per package and simple name, the
- * kinds declared.
+ * ABI compile cannot read (the `unreadableDeclarations` option), per package and simple name.
  */
-class UnreadableDeclarations(private val kinds: Map<FqName, Map<Name, Set<Kind>>>) {
+class UnreadableDeclarations(private val entries: Map<FqName, Map<Name, List<Entry>>>) {
 
   enum class Kind(val token: String, val isProperty: Boolean, val isExtension: Boolean) {
     FUNCTION("fun", isProperty = false, isExtension = false),
@@ -39,33 +41,71 @@ class UnreadableDeclarations(private val kinds: Map<FqName, Map<Name, Set<Kind>>
     EXTENSION_PROPERTY("ext-val", isProperty = true, isExtension = true),
   }
 
-  fun kindsOf(packageFqName: FqName, name: Name): Set<Kind> =
-      kinds[packageFqName]?.get(name).orEmpty()
+  /**
+   * One declaration. A function takes from [minArguments] to [maxArguments] value arguments
+   * ([Int.MAX_VALUE] for a vararg or an unknown shape); [contextParameters] is recorded only.
+   */
+  class Entry(
+      val kind: Kind,
+      val minArguments: Int = 0,
+      val maxArguments: Int = Int.MAX_VALUE,
+      val contextParameters: Int? = null,
+      private val shape: String? = null,
+  ) {
+    override fun toString(): String = kind.token + (shape?.let { " ($it arguments)" } ?: "")
+  }
+
+  fun entriesOf(packageFqName: FqName, name: Name): List<Entry> =
+      entries[packageFqName]?.get(name).orEmpty()
 
   companion object {
     /** The package of top-level declarations in the root package. */
     const val ROOT_PACKAGE = "<root>"
 
+    private const val FORMAT =
+        "`<package> <fun|ext-fun|val|ext-val> <name> [<min>-<max|*>] [ctx=<n>]`"
+    private val SHAPE = Regex("(\\d+)-(\\d+|\\*)")
+    private val CONTEXT = Regex("ctx=(\\d+)")
+
     /**
-     * Lines of `<package> <kind> <name>`, kind one of `fun`, `ext-fun`, `val`, `ext-val` (a `var`
-     * is a `val` here); blank lines and lines starting with `#` are skipped.
+     * Lines of `<package> <kind> <name> [<min>-<max|*>] [ctx=<n>]`: kind one of `fun`, `ext-fun`,
+     * `val`, `ext-val` (a `var` is a `val` here); for a function, `<min>` counts the value
+     * parameters without a default value other than a vararg, `<max>` all value parameters, `*`
+     * when one is a vararg; `ctx=<n>` counts context parameters. A line without a shape takes any
+     * arguments. Blank lines and lines starting with `#` are skipped.
      */
     fun parse(lines: List<String>): UnreadableDeclarations {
-      val kinds = HashMap<FqName, HashMap<Name, MutableSet<Kind>>>()
+      val entries = HashMap<FqName, HashMap<Name, MutableList<Entry>>>()
       for (raw in lines) {
         val line = raw.trim()
         if (line.isEmpty() || line.startsWith("#")) continue
         val parts = line.split(Regex("\\s+"))
         val kind = Kind.entries.firstOrNull { it.token == parts.getOrNull(1) }
-        require(parts.size == 3 && kind != null && Name.isValidIdentifier(parts[2])) {
-          "expected `<package> <fun|ext-fun|val|ext-val> <name>`, got `$line`"
+        require(parts.size in 3..5 && kind != null && Name.isValidIdentifier(parts[2])) {
+          "expected $FORMAT, got `$line`"
         }
+        var shape: MatchResult? = null
+        var context: Int? = null
+        for ((index, part) in parts.drop(3).withIndex()) {
+          val shapeMatch = SHAPE.matchEntire(part)
+          val contextMatch = CONTEXT.matchEntire(part)
+          when {
+            shapeMatch != null && index == 0 && !kind.isProperty -> shape = shapeMatch
+            contextMatch != null && context == null -> context = contextMatch.groupValues[1].toInt()
+            else -> throw IllegalArgumentException("expected $FORMAT, got `$line`")
+          }
+        }
+        val min = shape?.groupValues?.get(1)?.toInt() ?: 0
+        val max = shape?.groupValues?.get(2)?.let { if (it == "*") Int.MAX_VALUE else it.toInt() }
+        require(max == null || min <= max) { "expected <min> <= <max> in `$line`" }
         val packageFqName = if (parts[0] == ROOT_PACKAGE) FqName.ROOT else FqName(parts[0])
-        kinds
+        entries
             .getOrPut(packageFqName) { HashMap() }
-            .getOrPut(Name.identifier(parts[2])) { HashSet() } += kind
+            .getOrPut(Name.identifier(parts[2])) {
+              mutableListOf()
+            } += Entry(kind, min, max ?: Int.MAX_VALUE, context, shape?.value)
       }
-      return UnreadableDeclarations(kinds)
+      return UnreadableDeclarations(entries)
     }
   }
 }
@@ -73,22 +113,34 @@ class UnreadableDeclarations(private val kinds: Map<FqName, Map<Name, Set<Kind>>
 /**
  * Finds the calls and property reads of a body whose resolution a declaration from
  * [UnreadableDeclarations] could change: the call resolved to a top-level declaration, and a
- * declaration of the same simple name and a fitting kind sits in a scope that Kotlin's resolution
- * tower searches no later than the one the call resolved in. The importing scopes in priority order
- * are the explicit imports, the file's own package, the star imports, then the default imports.
- * Members and local declarations win over all of them and are never reported.
+ * declaration of the same simple name and a fitting kind and shape sits in a scope that Kotlin's
+ * resolution tower searches no later than the one the call resolved in. The importing scopes in
+ * priority order are the explicit imports, the file's own package, the star imports, then the
+ * default imports. Members and local declarations win over all of them and are never reported.
+ *
+ * A function fits a call when it could take the call's value arguments (a trailing lambda is one):
+ * a candidate takes each argument in one value parameter, a vararg several, and a value for each
+ * parameter without a default, whether the arguments are named or not. Context parameters are not
+ * checked: a declaration that needs one the call site lacks still counts.
  */
 internal class UnreadableShadowing(private val declarations: UnreadableDeclarations) {
 
   /** The first call of [function] that [declarations] could shadow, described, or null. */
   fun shadowedCall(function: FirFunction, file: FirFile): String? {
     val scopes = FileScopes(file)
+    // The property reads called through `invoke`, with the number of arguments of the call.
+    val invoked = IdentityHashMap<FirElement, Int>()
     var found: String? = null
     function.acceptChildren(
         object : FirVisitorVoid() {
           override fun visitElement(element: FirElement) {
             if (found != null) return
-            if (element is FirQualifiedAccessExpression) found = check(element, scopes)
+            if (element is FirImplicitInvokeCall) {
+              element.explicitReceiver?.let { invoked[it] = argumentCount(element) }
+            }
+            if (element is FirQualifiedAccessExpression) {
+              found = check(element, scopes, invoked[element])
+            }
             element.acceptChildren(this)
           }
         },
@@ -96,7 +148,16 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
     return found
   }
 
-  private fun check(expression: FirQualifiedAccessExpression, scopes: FileScopes): String? {
+  private fun argumentCount(call: FirFunctionCall): Int =
+      call.argumentList.arguments.sumOf {
+        if (it is FirVarargArgumentsExpression) it.arguments.size else 1
+      }
+
+  private fun check(
+      expression: FirQualifiedAccessExpression,
+      scopes: FileScopes,
+      invokeArguments: Int?,
+  ): String? {
     val reference = expression.calleeReference as? FirResolvedNamedReference ?: return null
     val callableId = (reference.resolvedSymbol as? FirCallableSymbol<*>)?.callableId ?: return null
     if (callableId.classId != null || callableId.isLocal) return null
@@ -106,9 +167,19 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
     // A call qualified by its package only competes with the package's own declarations.
     val packageQualified = receiver is FirResolvedQualifier && receiver.relativeClassFqName == null
     val withReceiver = receiver != null && !packageQualified
-    val call = expression is FirFunctionCall || expression is FirCallableReferenceAccess
-    fun fits(kind: UnreadableDeclarations.Kind): Boolean =
-        (call || kind.isProperty) && (!withReceiver || kind.isExtension)
+    val call =
+        expression is FirFunctionCall ||
+            expression is FirCallableReferenceAccess ||
+            invokeArguments != null
+    // Null for a callable reference, which takes any shape.
+    val arguments =
+        if (expression is FirFunctionCall) argumentCount(expression) else invokeArguments
+    fun fits(entry: UnreadableDeclarations.Entry): Boolean =
+        (call || entry.kind.isProperty) &&
+            (!withReceiver || entry.kind.isExtension) &&
+            (entry.kind.isProperty ||
+                arguments == null ||
+                arguments in entry.minArguments..entry.maxArguments)
 
     val candidates: List<Pair<FqName, Name>> =
         if (packageQualified) {
@@ -117,10 +188,11 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
           scopes.candidates(name, resolvedPackage, callableId.callableName)
         }
     for ((packageFqName, candidateName) in candidates) {
-      val kind = declarations.kindsOf(packageFqName, candidateName).firstOrNull(::fits) ?: continue
+      val entry =
+          declarations.entriesOf(packageFqName, candidateName).firstOrNull(::fits) ?: continue
       val shadowing = packageFqName.asString().ifEmpty { UnreadableDeclarations.ROOT_PACKAGE }
       return "its call `$name` resolves to `$callableId` here, but a dependency that this " +
-          "compile cannot read declares ${kind.token} `$candidateName` in package `$shadowing`, " +
+          "compile cannot read declares $entry `$candidateName` in package `$shadowing`, " +
           "which the call sees no later than `$callableId`, so the full compile may resolve the " +
           "call to it (KOSABI_UNREADABLE_SHADOWING call=$name resolved=$callableId " +
           "shadowing=$shadowing)"

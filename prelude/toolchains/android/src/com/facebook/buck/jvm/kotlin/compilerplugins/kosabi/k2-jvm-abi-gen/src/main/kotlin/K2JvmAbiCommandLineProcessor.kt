@@ -219,13 +219,17 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
     val UNREADABLE_DECLARATIONS_OPTION: CliOption = CliOption(
         "unreadableDeclarations",
         "<path>",
-        "A file of `<package> <kind> <name>` lines (kind: fun|ext-fun|val|ext-val; package " +
-            "`<root>` for the root package) naming the top-level functions and properties of the " +
-            "module's dependencies that this compile cannot read. A kept inline body with a call " +
-            "or property read that resolves to a top-level declaration while a listed one of the " +
-            "same name and kind sits in a scope that resolution searches no later (an explicit " +
-            "import, the file's package, a star import) is not kept: the full compile may " +
-            "resolve that call to the listed declaration. Without it, nothing changes.",
+        "A file of `<package> <kind> <name> [<min>-<max|*>] [ctx=<n>]` lines (kind: " +
+            "fun|ext-fun|val|ext-val; package `<root>` for the root package) naming the top-level " +
+            "functions and properties of the module's dependencies that this compile cannot " +
+            "read. For a function, `<min>` counts the value parameters without a default other " +
+            "than a vararg and `<max>` all of them (`*` with a vararg); without them it takes any " +
+            "arguments. `ctx=<n>` counts context parameters and is not checked. A kept inline " +
+            "body with a call or property read that resolves to a top-level declaration while a " +
+            "listed one of the same name, kind and a shape that takes the call's arguments sits " +
+            "in a scope that resolution searches no later (an explicit import, the file's " +
+            "package, a star import) is not kept: the full compile may resolve that call to the " +
+            "listed declaration. Without it, nothing changes.",
         false,
     )
   }

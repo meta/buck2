@@ -320,6 +320,24 @@ message PageOutSummary {
   /// bytes are an estimate; see `EvictionSnapshot::bytes_first_evicted`.
   optional uint64 daemon_first_evicted_count = 44;
   optional int64 daemon_first_evicted_bytes = 45;
+  /// Daemon-lifetime totals over the evictions that ran while the daemon was
+  /// idle: with no command active and no page-out running, both when the
+  /// eviction started and when it ended. Little else moves the process's
+  /// memory then, so its change across the eviction is what the eviction
+  /// freed: `resident_bytes_freed` is the fall in resident memory, read after
+  /// the freed pages went back to the OS, and `allocated_bytes_freed` the fall
+  /// in allocated memory. Both cover the dep-file entries the eviction dropped
+  /// as well as the graph's values, and are negative if the memory grew.
+  /// `daemon_idle_evicted_count` and `daemon_idle_evicted_bytes` are the part
+  /// of `daemon_evicted_count` and `daemon_evicted_bytes` from the same
+  /// evictions, to compare them with. Absent until such an eviction has run.
+  /// In a daemon whose tenants each have an engine, the engines evict at the
+  /// same onset of memory pressure, so the memory one sees freed includes what
+  /// the others freed meanwhile.
+  optional uint64 daemon_idle_evicted_count = 46;
+  optional int64 daemon_idle_evicted_bytes = 47;
+  optional int64 daemon_idle_eviction_resident_bytes_freed = 48;
+  optional int64 daemon_idle_eviction_allocated_bytes_freed = 49;
 }
 
 // An event that represents a single point in time.

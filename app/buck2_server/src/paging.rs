@@ -76,6 +76,7 @@ use starlark::pagable::starlark_serialization_state_retained_bytes;
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
+use crate::active_commands::active_commands;
 use crate::active_commands::is_only_active_command;
 use crate::daemon::state::DropOnOwnThread;
 use crate::daemon::state::TenantState;
@@ -790,7 +791,7 @@ async fn paging_measured(
         .paged_out_node_total()
         .zip(nodes_before)
         .map_or(0, |(after, before)| after.saturating_sub(before));
-    let summary = buck2_data::PageOutSummary {
+    let mut summary = buck2_data::PageOutSummary {
         metadata: metadata::collect(dispatcher.daemon_id()),
         command_uuid: Some(dispatcher.trace_id().to_string()),
         paged_out_count,
@@ -836,7 +837,12 @@ async fn paging_measured(
         command_page_in_restored_bytes: None,
         daemon_first_evicted_count: evictions.map(|e| e.values_first_evicted),
         daemon_first_evicted_bytes: evictions.and_then(|e| e.bytes_first_evicted),
+        daemon_idle_evicted_count: None,
+        daemon_idle_evicted_bytes: None,
+        daemon_idle_eviction_resident_bytes_freed: None,
+        daemon_idle_eviction_allocated_bytes_freed: None,
     };
+    set_idle_evictions(&mut summary, gate.idle_evictions());
     (result, summary)
 }
 
@@ -873,6 +879,7 @@ fn command_only_page_out_summary(
     };
     set_command_evictions(&mut summary, command_evictions);
     set_command_page_in(&mut summary, command_page_in);
+    set_idle_evictions(&mut summary, tenant.eviction_gate.idle_evictions());
     summary
 }
 
@@ -903,6 +910,13 @@ fn set_command_evictions(
     summary.command_evicted_bytes = command_evictions.and_then(|e| e.bytes_evicted);
 }
 
+fn set_idle_evictions(summary: &mut buck2_data::PageOutSummary, idle: Option<IdleEvictions>) {
+    summary.daemon_idle_evicted_count = idle.map(|e| e.values_evicted);
+    summary.daemon_idle_evicted_bytes = idle.and_then(|e| e.bytes_evicted);
+    summary.daemon_idle_eviction_resident_bytes_freed = idle.and_then(|e| e.resident_bytes_freed);
+    summary.daemon_idle_eviction_allocated_bytes_freed = idle.and_then(|e| e.allocated_bytes_freed);
+}
+
 fn set_command_page_in(
     summary: &mut buck2_data::PageOutSummary,
     command_page_in: buck2_data::DicePageInKeyTypeStats,
@@ -929,6 +943,56 @@ struct EvictionGateState {
     /// goes over all of them, since it evicts the values of every tenant. With
     /// `buck2.share_dice` that is several tenants, each with a cache of its own.
     dep_files: Vec<Weak<dyn DepFileCache>>,
+    /// What the engine's evictions freed while the daemon was idle; `None` until one ran.
+    idle_evictions: Option<IdleEvictions>,
+}
+
+/// What evictions freed while the daemon was idle (see [`daemon_is_idle`]), when the change in
+/// the process's memory across an eviction is the eviction's doing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IdleEvictions {
+    /// Backed values of the graph they dropped.
+    values_evicted: u64,
+    /// The memory dropping those freed as DICE measures it (see
+    /// [`EvictionSnapshot::bytes_evicted`]). `None` if it was never measured.
+    bytes_evicted: Option<i64>,
+    /// How far the process's resident memory fell across them, dep-file entries included;
+    /// negative if it grew. `None` if it was never measured.
+    resident_bytes_freed: Option<i64>,
+    /// The same for its allocated memory.
+    allocated_bytes_freed: Option<i64>,
+}
+
+impl IdleEvictions {
+    fn add(&mut self, eviction: IdleEvictions) {
+        fn add_measured(total: &mut Option<i64>, measured: Option<i64>) {
+            if let Some(measured) = measured {
+                *total = Some(total.unwrap_or(0) + measured);
+            }
+        }
+
+        self.values_evicted += eviction.values_evicted;
+        add_measured(&mut self.bytes_evicted, eviction.bytes_evicted);
+        add_measured(
+            &mut self.resident_bytes_freed,
+            eviction.resident_bytes_freed,
+        );
+        add_measured(
+            &mut self.allocated_bytes_freed,
+            eviction.allocated_bytes_freed,
+        );
+    }
+}
+
+/// How far a reading of the process's memory fell between `before` and `after`.
+fn bytes_freed(before: Option<u64>, after: Option<u64>) -> Option<i64> {
+    Some(before? as i64 - after? as i64)
+}
+
+/// Whether nothing but an eviction is moving the daemon's memory: no command is active and
+/// no page-out is running.
+fn daemon_is_idle() -> bool {
+    active_commands().is_empty() && !page_out_in_progress()
 }
 
 impl EvictionGate {
@@ -957,6 +1021,15 @@ impl EvictionGate {
         let mut state = self.state.lock();
         state.dep_files.retain(|cache| cache.strong_count() != 0);
         state.dep_files.push(Arc::downgrade(dep_files));
+    }
+
+    fn record_idle_eviction(&self, eviction: IdleEvictions) {
+        let mut state = self.state.lock();
+        state.idle_evictions.get_or_insert_default().add(eviction);
+    }
+
+    fn idle_evictions(&self) -> Option<IdleEvictions> {
+        self.state.lock().idle_evictions
     }
 
     /// The dep-file caches of the tenants on the engine that are still alive.
@@ -1031,7 +1104,7 @@ pub(crate) async fn evict_at_memory_pressure_onset(dice: &Arc<Dice>, gate: &Evic
     let evicts_dep_files = dice
         .eviction_policy()
         .is_some_and(EvictionPolicy::evicts_on_memory_pressure);
-    measure_eviction(dice, async {
+    measure_eviction(dice, gate, async {
         let dep_file_entries = if evicts_dep_files {
             gate.evict_dep_files()
         } else {
@@ -1049,7 +1122,7 @@ pub(crate) async fn evict_at_memory_pressure_onset(dice: &Arc<Dice>, gate: &Evic
 /// from disk, and returns the freed memory to the OS, logging what it moved. `gate` is the
 /// engine's. Returns how many values were evicted, and how many dep-file entries.
 pub(crate) async fn evict_backed_measured(dice: &Arc<Dice>, gate: &EvictionGate) -> (u64, u64) {
-    measure_eviction(dice, async {
+    measure_eviction(dice, gate, async {
         let dep_file_entries = gate.evict_dep_files();
         (dice.evict_backed().await, dep_file_entries)
     })
@@ -1072,7 +1145,7 @@ pub(crate) async fn evict_lru_measured(
              before building the graph."
         ));
     }
-    Ok(measure_eviction(dice, async {
+    Ok(measure_eviction(dice, gate, async {
         let dep_file_entries = gate.evict_dep_files();
         (
             dice.reclaim(ReclaimOptions::default(), || false).await,
@@ -1084,11 +1157,15 @@ pub(crate) async fn evict_lru_measured(
 
 /// Runs `eviction`, which evicts dep-file entries and then backed values of the graph and
 /// returns how many values and how many entries, and then returns the memory both freed to
-/// the OS. Logs the process's memory before all of it and after.
+/// the OS. Logs the process's memory before all of it and after, and adds the change to
+/// `gate`'s [`IdleEvictions`] if the daemon was idle throughout.
 async fn measure_eviction(
     dice: &Arc<Dice>,
+    gate: &EvictionGate,
     eviction: impl Future<Output = (u64, u64)>,
 ) -> (u64, u64) {
+    let idle_before = daemon_is_idle();
+    let evictions_before = dice.eviction_metrics();
     let (resident_before, allocated_before, _) = page_out_memory_snapshot(dice);
     let start = Instant::now();
     let (evicted, dep_file_entries) = eviction.await;
@@ -1099,6 +1176,19 @@ async fn measure_eviction(
     }
     let purge_us = (Instant::now() - purge_start).as_micros() as u64;
     let (resident_after, allocated_after, _) = page_out_memory_snapshot(dice);
+    // A command that came and went meanwhile is missed; an eviction is short.
+    if idle_before && daemon_is_idle() {
+        let evictions = dice
+            .eviction_metrics()
+            .zip(evictions_before)
+            .map(|(after, before)| after.since(before));
+        gate.record_idle_eviction(IdleEvictions {
+            values_evicted: evicted,
+            bytes_evicted: evictions.and_then(|e| e.bytes_evicted),
+            resident_bytes_freed: bytes_freed(resident_before, resident_after),
+            allocated_bytes_freed: bytes_freed(allocated_before, allocated_after),
+        });
+    }
     tracing::info!(
         eviction_us,
         purge_us,
@@ -1140,14 +1230,17 @@ mod tests {
     use dice::PagableNodeCounts;
 
     use super::EvictionGate;
+    use super::IdleEvictions;
     use super::PageOutGuard;
     use super::PageOutThresholds;
     use super::PagingWork;
+    use super::bytes_freed;
     use super::cancel_active_page_out;
     use super::compute_page_in_delta;
     use super::page_in_total;
     use super::page_out_cancelled;
     use super::page_out_in_progress;
+    use super::set_idle_evictions;
     use super::should_page_out_decision;
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -1201,6 +1294,58 @@ mod tests {
         assert!(!page_out_cancelled());
         drop(next);
         assert!(!page_out_in_progress());
+    }
+
+    #[test]
+    fn idle_evictions_add_up_what_was_measured() {
+        let gate = EvictionGate::default();
+        assert_eq!(gate.idle_evictions(), None, "none has run");
+
+        gate.record_idle_eviction(IdleEvictions {
+            values_evicted: 10,
+            bytes_evicted: Some(4000),
+            resident_bytes_freed: bytes_freed(Some(9000), Some(6000)),
+            allocated_bytes_freed: None,
+        });
+        gate.record_idle_eviction(IdleEvictions {
+            values_evicted: 5,
+            bytes_evicted: None,
+            resident_bytes_freed: bytes_freed(Some(6000), Some(6500)),
+            allocated_bytes_freed: bytes_freed(Some(5000), Some(4200)),
+        });
+
+        let idle = gate.idle_evictions();
+        assert_eq!(
+            idle,
+            Some(IdleEvictions {
+                values_evicted: 15,
+                // An eviction without a reading leaves the total of the others.
+                bytes_evicted: Some(4000),
+                // 3000 freed, then the process grew by 500.
+                resident_bytes_freed: Some(2500),
+                allocated_bytes_freed: Some(800),
+            })
+        );
+        assert_eq!(bytes_freed(None, Some(1)), None);
+        assert_eq!(bytes_freed(Some(1), None), None);
+
+        let mut summary = buck2_data::PageOutSummary::default();
+        set_idle_evictions(&mut summary, idle);
+        assert_eq!(summary.daemon_idle_evicted_count, Some(15));
+        assert_eq!(summary.daemon_idle_evicted_bytes, Some(4000));
+        assert_eq!(
+            summary.daemon_idle_eviction_resident_bytes_freed,
+            Some(2500)
+        );
+        assert_eq!(
+            summary.daemon_idle_eviction_allocated_bytes_freed,
+            Some(800)
+        );
+
+        let mut summary = buck2_data::PageOutSummary::default();
+        set_idle_evictions(&mut summary, None);
+        assert_eq!(summary.daemon_idle_evicted_count, None);
+        assert_eq!(summary.daemon_idle_eviction_resident_bytes_freed, None);
     }
 
     #[test]

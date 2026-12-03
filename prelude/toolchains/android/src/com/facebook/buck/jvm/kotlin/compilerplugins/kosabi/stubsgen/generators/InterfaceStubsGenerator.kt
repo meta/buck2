@@ -15,7 +15,9 @@ import com.facebook.kotlin.compilerplugins.kosabi.common.Logger
 import com.facebook.kotlin.compilerplugins.kosabi.common.filterDifferentOuterClassIn
 import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.calculateQualifierList
+import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtUserType
+import org.jetbrains.kotlin.psi.psiUtil.parents
 
 /** [InnerClassStubsGenerator] should be after [CtorStubsGenerator] in the generation pipeline. */
 class InterfaceStubsGenerator : StubsGenerator {
@@ -83,6 +85,11 @@ class InterfaceStubsGenerator : StubsGenerator {
       // carrying none names a type of the using file's own package, and a trailing segment
       // here names a nested type whatever its case.
       val written = FullTypeQualifier(qualifierList).withMemberAsNestedName()
+      if (written.pkg.isEmpty()) {
+        starImportedStub(context, iType, qualifierList)?.let {
+          return it
+        }
+      }
       val full =
           if (written.pkg.isEmpty()) {
             val filePkg = context.packageSegmentsOf(iType.containingKtFile)
@@ -122,6 +129,71 @@ class InterfaceStubsGenerator : StubsGenerator {
       )
     }
     return stub
+  }
+
+  /**
+   * The stub that a name with no import and no package resolves to through a star import of the
+   * using file, when nothing binds the name first ([boundBeforeStarImports]) and no stub of the
+   * file's own package has it: Kotlin resolves explicit imports, then the file's package, then star
+   * imports. Another file's import of the type creates the stub; null when no star-imported package
+   * has one or more than one does.
+   */
+  private fun starImportedStub(
+      context: GenerationContext,
+      iType: KtUserType,
+      qualifierList: List<String>,
+  ): KStub? {
+    if (boundBeforeStarImports(context, iType, qualifierList.first())) return null
+    val file = iType.containingKtFile
+    val filePkg = context.packageSegmentsOf(file)
+    val own = FullTypeQualifier(filePkg + qualifierList).withMemberAsNestedName()
+    if (
+        own.names.isNotEmpty() &&
+            context.stubsContainer.find(own.pkgAsString(), own.names.first(), own.names.drop(1)) !=
+                null
+    ) {
+      return null
+    }
+    val stubs =
+        file.importDirectives
+            .filter { it.isAllUnder && it.aliasName == null }
+            .mapNotNull { it.importedFqName?.asString() }
+            .filter { it != filePkg.joinToString(".") }
+            .mapNotNull { pkg ->
+              context.stubsContainer.find(pkg, qualifierList.first(), qualifierList.drop(1))
+            }
+            .distinct()
+    return stubs.singleOrNull()
+  }
+
+  /**
+   * Whether something other than a star import binds [name] at [iType]: an explicit import of the
+   * using file, or a type that the module declares, or the classpath holds, in the file's package
+   * or nested in a class enclosing [iType]. Kotlin resolves those before star imports, and the
+   * module's own declarations are never stubbed, so no stub stands for them.
+   */
+  private fun boundBeforeStarImports(
+      context: GenerationContext,
+      iType: KtUserType,
+      name: String,
+  ): Boolean {
+    val file = iType.containingKtFile
+    val imported =
+        file.importDirectives.any {
+          !it.isAllUnder && (it.aliasName ?: it.importedFqName?.shortName()?.asString()) == name
+        }
+    if (imported) return true
+    val scopes = buildList {
+      add(file.packageFqName.pathSegments().map { it.asString() })
+      add(context.packageSegmentsOf(file))
+      iType.parents.filterIsInstance<KtClassOrObject>().forEach { klass ->
+        klass.fqName?.let { fq -> add(fq.pathSegments().map { it.asString() }) }
+      }
+    }
+    return scopes.any { scope ->
+      val qualifier = FullTypeQualifier.unsafeBuildQualifier(scope + name)
+      qualifier in context.declaredTypes || qualifier in context.externalTypeReferences
+    }
   }
 
   // Retyping a nested stub would leave its enclosing stub a class whose InnerClasses entry

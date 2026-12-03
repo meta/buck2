@@ -17,10 +17,12 @@ import com.facebook.kotlin.compilerplugins.common.isSameModuleJava
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
+import org.jetbrains.kotlin.builtins.StandardNames
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.InlineClassRepresentation
 import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirElement
+import org.jetbrains.kotlin.fir.FirEvaluatorResult
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
@@ -54,6 +56,7 @@ import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirEqualityOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirErrorExpression
 import org.jetbrains.kotlin.fir.expressions.FirExpression
+import org.jetbrains.kotlin.fir.expressions.FirExpressionEvaluator
 import org.jetbrains.kotlin.fir.expressions.FirFunctionCall
 import org.jetbrains.kotlin.fir.expressions.FirGetClassCall
 import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
@@ -2307,7 +2310,8 @@ class InlineBodyKeepability(
     // A same-module `const val` read is keepable only when the constant survives into the ABI
     // with its value; see [isFoldableConst].
     private fun isHealthyConst(property: FirProperty): Boolean =
-        isFoldableConst(property) && foldableConstLiteral(property) != null
+        isFoldableConst(property) &&
+            foldableConstLiteral(property) { !isStubDeclaration(it) } != null
   }
 
   // Public for tests: the keepability predicate without a compilation.
@@ -2377,18 +2381,36 @@ fun isFoldableConst(property: FirProperty): Boolean {
   return !constInitializerHasErrors(initializer, HashSet())
 }
 
-/** Walks a healthy const to its ultimate literal, following const-to-const chains. */
-fun foldableConstLiteral(property: FirProperty): FirLiteralExpression? {
+/**
+ * Walks a healthy const to its ultimate literal, following const-to-const chains. An initializer
+ * that applies Kotlin's built-in operators only to literals and to own consts of the same kind
+ * (`16 * 1024 * 1024`, `-1L`, `MAX * 4L`) folds to the literal that the frontend's const evaluator
+ * computes for it, the value the full compile gives the const. [isAllowedConst] must accept every
+ * const that the walk reads.
+ */
+fun foldableConstLiteral(
+    property: FirProperty,
+    isAllowedConst: (FirPropertySymbol) -> Boolean = { true },
+): FirLiteralExpression? {
   val seen = HashSet<FirPropertySymbol>()
+  var owner = property
   var current: FirElement? = property.initializer
   while (current != null) {
     when (current) {
       is FirLiteralExpression -> return current
+      is FirFunctionCall -> {
+        seen += owner.symbol
+        if (!isBuiltinOperatorTree(current, isAllowedConst, seen)) return null
+        val evaluated =
+            FirExpressionEvaluator.evaluatePropertyInitializer(owner, owner.moduleData.session)
+        return (evaluated as? FirEvaluatorResult.Evaluated)?.result as? FirLiteralExpression
+      }
       is FirQualifiedAccessExpression -> {
         val symbol =
             (current.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
                 as? FirPropertySymbol ?: return null
-        if (!symbol.fir.isConst || !seen.add(symbol)) return null
+        if (!symbol.fir.isConst || !seen.add(symbol) || !isAllowedConst(symbol)) return null
+        owner = symbol.fir
         current = symbol.fir.initializer
       }
       else -> return null
@@ -2396,6 +2418,58 @@ fun foldableConstLiteral(property: FirProperty): FirLiteralExpression? {
   }
   return null
 }
+
+private val BUILTIN_OPERAND_CLASSES =
+    setOf("Boolean", "Byte", "Char", "Double", "Float", "Int", "Long", "Short", "String").mapTo(
+        HashSet(),
+    ) {
+      ClassId(StandardNames.BUILT_INS_PACKAGE_FQ_NAME, Name.identifier(it))
+    }
+
+/**
+ * Whether [expression] is a literal, a read of an own source const whose initializer is such a
+ * tree, or a call of a member of a built-in primitive or `String` class on such trees. A library
+ * const, a const of a Kosabi stub (see [isAllowedConst]), a const already in [seen] (a cycle) and
+ * any other call do not qualify.
+ */
+private fun isBuiltinOperatorTree(
+    expression: FirExpression,
+    isAllowedConst: (FirPropertySymbol) -> Boolean,
+    seen: MutableSet<FirPropertySymbol>,
+): Boolean =
+    when (expression) {
+      is FirLiteralExpression -> true
+      is FirFunctionCall -> {
+        val callee =
+            (expression.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+                as? FirNamedFunctionSymbol
+        val receiver = expression.explicitReceiver
+        callee?.callableId?.classId in BUILTIN_OPERAND_CLASSES &&
+            receiver != null &&
+            isBuiltinOperatorTree(receiver, isAllowedConst, seen) &&
+            expression.argumentList.arguments.all {
+              isBuiltinOperatorTree(it, isAllowedConst, seen)
+            }
+      }
+      is FirQualifiedAccessExpression -> {
+        val symbol =
+            (expression.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+                as? FirPropertySymbol
+        val initializer = symbol?.fir?.initializer
+        symbol != null &&
+            symbol.fir.isConst &&
+            symbol.fir.origin.fromSource &&
+            isAllowedConst(symbol) &&
+            initializer != null &&
+            seen.add(symbol) &&
+            try {
+              isBuiltinOperatorTree(initializer, isAllowedConst, seen)
+            } finally {
+              seen.remove(symbol)
+            }
+      }
+      else -> false
+    }
 
 private fun constInitializerHasErrors(
     element: FirElement,

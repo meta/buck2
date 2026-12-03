@@ -112,6 +112,21 @@ data class SourcePosition(val path: String, val line: Int, val column: Int) {
 data class ErrorTypedApiMember(val owner: String, val member: String, val where: String)
 
 /**
+ * A non-private declaration without a written type whose inferred type reads a Kosabi stub.
+ *
+ * A stub declares only what the module uses: members return `Unit` or `Any?`, and classes have no
+ * supertypes. A type inferred through one compiles, but it can differ from the type a class-ABI
+ * build infers (`Any` for the common supertype of stubbed objects, `Unit` for a stubbed call), so
+ * the ABI is wrong without any other error. [stubSymbols] are the stub classes and members the
+ * inference read.
+ */
+data class StubInferredType(
+    val declaration: String,
+    val stubSymbols: List<String>,
+    val position: SourcePosition?,
+)
+
+/**
  * A member whose return-value status [ReturnValueStatusStage] changed because it may inherit it
  * from a member that is not on the source-only ABI classpath. [computed] is the status the compiler
  * resolved without that member, [emitted] the one written to the ABI; [unreadableClasses] are the
@@ -176,6 +191,7 @@ class AbiGenRepairLog {
   val replacedFieldInitializers: MutableList<DiscardedInitializer> = mutableListOf()
   val strippedSupertypes: MutableList<DiscardedInitializer> = mutableListOf()
   val unknownReturnValueStatuses: MutableList<UnknownReturnValueStatus> = mutableListOf()
+  val stubInferredTypes: MutableList<StubInferredType> = mutableListOf()
 
   /**
    * Repairs that did not even complete - a reflective mutation threw, so the FIR tree is in

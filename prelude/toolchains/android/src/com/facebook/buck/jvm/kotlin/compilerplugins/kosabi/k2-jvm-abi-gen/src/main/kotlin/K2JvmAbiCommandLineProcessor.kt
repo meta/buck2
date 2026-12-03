@@ -102,6 +102,14 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val STUB_INFERRED_TYPE_CHECK_OPTION: CliOption = CliOption(
+        "stubInferredTypeCheck",
+        "<boolean>",
+        "Fail the source-only ABI when a non-private declaration without a written type infers " +
+            "its type from an expression that reads a Kosabi stub. Default is false.",
+        false,
+    )
+
     val PRESERVE_DECLARATION_ORDER_OPTION: CliOption = CliOption(
         "preserveDeclarationOrder",
         "<boolean>",
@@ -196,6 +204,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         SHALLOW_CLASS_USAGE_OPTION,
         SKIP_NON_ABI_BODIES_OPTION,
         KEPT_BODY_STUB_CHECK_OPTION,
+        STUB_INFERRED_TYPE_CHECK_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
         STAND_IN_SOURCES_OPTION,
@@ -234,6 +243,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES, value != "false")
       KEPT_BODY_STUB_CHECK_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, value != "false")
+      STUB_INFERRED_TYPE_CHECK_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, value == "true")
       PRESERVE_DECLARATION_ORDER_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.PRESERVE_DECLARATION_ORDER, value != "false")
       UNCOMPUTED_APPLIER_SEVERITY_OPTION -> {

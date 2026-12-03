@@ -366,7 +366,7 @@ private fun FirCallableDeclaration.isGeneratedComponent(): Boolean =
 
 /** Whether stubgen fabricated this class: its class file comes from the stub classpath. */
 @OptIn(SymbolInternals::class)
-private fun FirClassSymbol<*>.isFabricatedStub(): Boolean {
+internal fun FirClassSymbol<*>.isFabricatedStub(): Boolean {
   val location =
       when (val fir = fir) {
         is FirJavaClass ->
@@ -384,6 +384,11 @@ private fun FirClassSymbol<*>.isFabricatedStub(): Boolean {
             }
         else -> null
       } ?: return false
+  return isStubClassFileLocation(location)
+}
+
+/** Whether a class file at [location] (`/a.jar!/p/C.class` or a path) is on the stub classpath. */
+internal fun isStubClassFileLocation(location: String): Boolean {
   val path = location.replace('\\', '/')
   val jar = path.substringBefore("!/", missingDelimiterValue = "")
   if (jar.isNotEmpty()) return File(jar).isStubClasspathRoot()

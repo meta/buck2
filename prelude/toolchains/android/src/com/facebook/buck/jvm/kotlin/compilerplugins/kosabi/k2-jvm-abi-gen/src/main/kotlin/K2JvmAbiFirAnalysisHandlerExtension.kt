@@ -55,6 +55,7 @@ import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirEnumEntry
+import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
 import org.jetbrains.kotlin.fir.declarations.impl.FirResolvedDeclarationStatusImpl
@@ -1669,10 +1670,22 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // which the full set is known. Reporting here rather than in ValidationStage keeps the
       // signal even when a later phase fails.
       reportFabricatedConstants(state, configuration)
+      recordStubInferredTypes(session, fir, configuration)
       moduleFrontendOutputCompat(session, scopeSession, fir)
     }
 
     return frontendOutputCompat(outputs)
+  }
+
+  // Only a resolved tree shows what an inferred type read, so the stage records it here and
+  // ValidationStage reports it.
+  private fun recordStubInferredTypes(
+      session: FirSession,
+      files: List<FirFile>,
+      configuration: CompilerConfiguration,
+  ) {
+    if (!configuration.get(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, false)) return
+    pipeline.repairLog.stubInferredTypes += findStubInferredTypes(session, files)
   }
 
   private fun reportFabricatedConstants(state: AbiGenState, configuration: CompilerConfiguration) {

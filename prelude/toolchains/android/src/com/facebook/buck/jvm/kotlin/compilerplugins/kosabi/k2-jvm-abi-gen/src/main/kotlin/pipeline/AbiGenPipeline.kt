@@ -1564,6 +1564,26 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       )
     }
 
+    // Unconditional when asked for (`stubInferredTypeCheck`, default off): no consumer-visible
+    // declaration without a written type inferred its type from a Kosabi stub. A stub declares no
+    // return types and no supertypes, so such a type compiles and can still differ from the class
+    // ABI: `Any` for the common supertype of two stubbed objects, `Unit` for a call to a stubbed
+    // function. As for the kept-body check, warn mode reports it as a warning.
+    for (inferred in repairLog.stubInferredTypes) {
+      messageCollector.report(
+          keptBodySeverity,
+          "Kosabi inferred types: the type of `${inferred.declaration}`" +
+              (inferred.position?.let { " ($it)" } ?: "") +
+              " is inferred from Kosabi stubs: `${inferred.stubSymbols.joinToString("`, `")}`. " +
+              "A stub declares no return types and no supertypes, so a class-ABI build can " +
+              "infer a different type. Write the type of `${inferred.declaration}` explicitly, " +
+              "or add the targets that declare these stubs to THIS target's " +
+              "`source_only_abi_deps`. KOSABI_STUB_INFERRED_TYPE " +
+              "declaration=`${inferred.declaration}` " +
+              "symbols=`${inferred.stubSymbols.joinToString("|")}` fix=`WRITE_TYPE`",
+      )
+    }
+
     // Assertion 2 (unconditional): no *consumer-visible* const val silently lost its
     // ConstantValue attribute. Unlike every other assertion here this one runs even when
     // validation is off, because a valueless public const is never a correct ABI: any consumer

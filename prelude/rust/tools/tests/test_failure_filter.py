@@ -55,6 +55,7 @@ class FailureFilterTest(unittest.TestCase):
         self.out = self.tmp / "LPPMDI" / "libfoo.rmeta"
         self.out.parent.mkdir()
         self.status = self.tmp / "build_status.json"
+        self.guard = self.tmp / "cache_guard"
 
     def compile(
         self,
@@ -75,6 +76,7 @@ class FailureFilterTest(unittest.TestCase):
             f"--diag-txt={self.tmp / 'diag.txt'}",
             "--buck-target=//foo:foo",
             f"--failure-filter={self.status}",
+            f"--cache-guard={self.guard}",
             "--required-output",
             SHORT,
             str(self.out),
@@ -111,6 +113,19 @@ class FailureFilterTest(unittest.TestCase):
     def build_status(self) -> dict:
         return json.loads(self.status.read_text())
 
+    def assert_cacheable(self, cacheable: bool) -> None:
+        self.assertEqual(self.guard.is_symlink(), not cacheable)
+        if cacheable:
+            self.assertTrue(self.guard.is_file())
+
+    def test_cache_guard_follows_the_latest_compile(self) -> None:
+        self.assertEqual(self.compile(diags=[], write=True, exit_code=0), 0)
+        self.assert_cacheable(True)
+        self.assertEqual(self.compile(diags=[ERROR_DIAG], write=False, exit_code=1), 0)
+        self.assert_cacheable(False)
+        self.assertEqual(self.compile(diags=[], write=True, exit_code=0), 0)
+        self.assert_cacheable(True)
+
     def test_check_fails_after_a_failed_compile_despite_a_previous_rmeta(self) -> None:
         self.assertEqual(self.compile(diags=[], write=True, exit_code=0), 0)
         self.assertEqual(self.check(), (0, "fresh-rmeta"))
@@ -118,6 +133,7 @@ class FailureFilterTest(unittest.TestCase):
         # The source now has a type error: rustc fails and writes nothing.
         self.assertEqual(self.compile(diags=[ERROR_DIAG], write=False, exit_code=1), 0)
         self.assertEqual(self.build_status(), {"status": 1, "files": []})
+        self.assert_cacheable(False)
         self.assertEqual(self.check(), (1, None))
 
     def test_check_fails_on_a_placeholder_from_a_failed_compile(self) -> None:
@@ -132,11 +148,13 @@ class FailureFilterTest(unittest.TestCase):
             self.compile(diags=[DENY_UNUSED_DIAG], write=True, exit_code=0), 0
         )
         self.assertEqual(self.build_status(), {"status": 1, "files": []})
+        self.assert_cacheable(False)
         self.assertEqual(self.check(), (1, None))
 
     def test_check_succeeds_after_a_successful_compile(self) -> None:
         self.assertEqual(self.compile(diags=[], write=True, exit_code=0), 0)
         self.assertEqual(self.build_status(), {"status": 0, "files": [SHORT]})
+        self.assert_cacheable(True)
         self.assertEqual(self.check(), (0, "fresh-rmeta"))
 
     def test_expand_succeeds_on_the_expansion_of_a_crate_with_errors(self) -> None:
@@ -148,6 +166,7 @@ class FailureFilterTest(unittest.TestCase):
             0,
         )
         self.assertEqual(self.build_status(), {"status": 1, "files": [SHORT]})
+        self.assert_cacheable(False)
         self.assertEqual(self.check(), (0, "fresh-rmeta"))
 
     def test_expand_fails_on_a_previous_expansion_after_a_failed_compile(self) -> None:

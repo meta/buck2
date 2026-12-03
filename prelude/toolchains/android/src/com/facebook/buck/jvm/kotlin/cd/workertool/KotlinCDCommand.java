@@ -85,6 +85,14 @@ public class KotlinCDCommand implements JvmCDCommand {
   private static final PathMatcher KT_PATH_MATCHER = FileExtensionMatcher.of("kt");
   private static final PathMatcher JAVA_PATH_MATCHER = FileExtensionMatcher.of("java");
 
+  static {
+    // kotlinc's embedded IntelliJ platform propagates thread contexts unless this is false, and
+    // that path needs kotlinx.coroutines.internal.intellij.IntellijCoroutines, which the compiler's
+    // runtime does not have. Every kotlincd entry point creates a command before it compiles, so
+    // this runs before kotlinc reads the property.
+    System.setProperty("ide.propagate.context", "false");
+  }
+
   @Option(name = "--action-id", required = true)
   protected String actionId;
 

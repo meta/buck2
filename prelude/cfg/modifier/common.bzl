@@ -236,7 +236,7 @@ def json_to_tagged_modifiers(j: dict[str, typing.Any]) -> TaggedModifiers:
     )
 
 def _json_to_location(j: dict[str, str]) -> ModifierLocation:
-    modifier_type = j.pop("_type")
+    modifier_type = j["_type"]
     if modifier_type == "ModifierPackageLocation":
         return ModifierPackageLocation(package_path = j["package_path"])
     if modifier_type == "ModifierTargetLocation":

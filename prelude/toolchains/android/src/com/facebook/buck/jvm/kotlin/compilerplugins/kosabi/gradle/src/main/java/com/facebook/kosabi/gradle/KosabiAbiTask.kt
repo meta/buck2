@@ -112,10 +112,11 @@ abstract class KosabiAbiTask : DefaultTask() {
   /**
    * The recorded checker modules (one project path per line): the `whenReady` recording every copy
    * registers, read as plain strings. Unset for `header`, which runs no abi-gen and must not rerun
-   * when checker flags elsewhere change the record. A missing file falls back to `mustUse` with a
-   * warning, never silently `resolved`.
+   * when checker flags elsewhere change the record, and when no location for the record is
+   * writable. A missing file falls back to `mustUse` with a warning, never silently `resolved`:
+   * `@InputFiles`, not `@InputFile`, which fails validation on a set path with no file behind it.
    */
-  @get:InputFile
+  @get:InputFiles
   @get:Optional
   @get:PathSensitive(PathSensitivity.NONE)
   abstract val checkerModulesFile: RegularFileProperty
@@ -219,9 +220,11 @@ abstract class KosabiAbiTask : DefaultTask() {
           ""
         }
     if (!explicit && !header) {
-      val file = checkerModulesFile.get().asFile
-      val mods = KosabiReturnValueStatus.readCheckerModules(file)
-      if (mods == null) {
+      val file = checkerModulesFile.orNull?.asFile
+      val mods = file?.let { KosabiReturnValueStatus.readCheckerModules(it) }
+      if (file == null) {
+        KosabiReturnValueNotices.unrecordedCheckers()?.let { logger.warn(it) }
+      } else if (mods == null) {
         KosabiReturnValueNotices.missingCheckerFile(file.absolutePath)?.let { logger.warn(it) }
       } else {
         KosabiReturnValueNotices.checkersWarning(mods)?.let { logger.warn(it) }

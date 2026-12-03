@@ -16,6 +16,7 @@ import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -141,5 +142,51 @@ class KosabiReturnValueStatusTest {
     assertNotNull(first)
     assertTrue(first!!.contains("mustUse"), first)
     assertNull(KosabiReturnValueNotices.missingCheckerFile("/r/.gradle/kosabi/checker-modules.txt"))
+  }
+
+  @Test
+  fun aWritableRootHoldsTheRecord(@TempDir tmp: Path) {
+    val root = Files.createDirectories(tmp.resolve("root")).toFile()
+    val home = Files.createDirectories(tmp.resolve("home")).toFile()
+    assertEquals(
+        root.resolve(".gradle/kosabi/checker-modules.txt"),
+        KosabiReturnValueStatus.resolveRecordFile(root, home),
+    )
+    // The probe leaves nothing behind.
+    assertTrue(root.resolve(".gradle/kosabi").listFiles()!!.isEmpty())
+  }
+
+  @Test
+  fun anUnwritableRootFallsBackToTheGradleUserHome(@TempDir tmp: Path) {
+    val root = Files.createDirectories(tmp.resolve("root"))
+    // A file where `.gradle` should be: no `.gradle/kosabi` can exist, whoever runs the test.
+    Files.writeString(root.resolve(".gradle"), "")
+    val other = Files.createDirectories(tmp.resolve("other"))
+    Files.writeString(other.resolve(".gradle"), "")
+    val home = Files.createDirectories(tmp.resolve("home")).toFile()
+    val record = KosabiReturnValueStatus.resolveRecordFile(root.toFile(), home)
+    assertNotNull(record)
+    assertEquals(home.resolve("kosabi/checker-modules"), record!!.parentFile)
+    // Keyed by the root: the same root finds the same record, another root another one.
+    assertEquals(record, KosabiReturnValueStatus.resolveRecordFile(root.toFile(), home))
+    assertNotEquals(record, KosabiReturnValueStatus.resolveRecordFile(other.toFile(), home))
+  }
+
+  @Test
+  fun noWritableLocationResolvesNull(@TempDir tmp: Path) {
+    val root = Files.createDirectories(tmp.resolve("root"))
+    Files.writeString(root.resolve(".gradle"), "")
+    val home = Files.createDirectories(tmp.resolve("home"))
+    Files.writeString(home.resolve("kosabi"), "")
+    assertNull(KosabiReturnValueStatus.resolveRecordFile(root.toFile(), home.toFile()))
+  }
+
+  @Test
+  fun unrecordedCheckersWarnsOnce() {
+    KosabiReturnValueNotices.clearForTests()
+    val first = KosabiReturnValueNotices.unrecordedCheckers()
+    assertNotNull(first)
+    assertTrue(first!!.contains("mustUse"), first)
+    assertNull(KosabiReturnValueNotices.unrecordedCheckers())
   }
 }

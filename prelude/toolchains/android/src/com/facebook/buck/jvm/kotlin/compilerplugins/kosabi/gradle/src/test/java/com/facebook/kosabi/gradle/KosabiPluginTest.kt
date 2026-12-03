@@ -331,6 +331,7 @@ class KosabiPluginTest {
       moduleVersion: String?,
       lineDirs: List<String>,
       properties: String = "",
+      userHome: Path? = null,
   ): Project {
     Files.writeString(tmpDir.resolve("gradle.properties"), properties)
     val src = tmpDir.resolve("src/main/kotlin/foo")
@@ -342,7 +343,9 @@ class KosabiPluginTest {
       Files.writeString(dir.resolve("stubsgen_k2.jar"), "")
       Files.writeString(dir.resolve("k2-jvm-abi-gen.jar"), "")
     }
-    val p = ProjectBuilder.builder().withProjectDir(tmpDir.toFile()).build()
+    val builder = ProjectBuilder.builder().withProjectDir(tmpDir.toFile())
+    if (userHome != null) builder.withGradleUserHomeDir(userHome.toFile())
+    val p = builder.build()
     p.pluginManager.apply("org.jetbrains.kotlin.jvm")
     val kotlin = p.extensions.getByType(KotlinJvmProjectExtension::class.java)
     if (moduleVersion != null) kotlin.compilerVersion.set(moduleVersion)
@@ -630,6 +633,59 @@ class KosabiPluginTest {
     assertNotNull(abi)
     assertEquals("mustUse", abi!!.unknownReturnValueStatus.get())
     assertFalse(abi.unknownReturnValueStatusExplicit.get())
+  }
+
+  @Test
+  fun anUnwritableRootRecordsUnderTheGradleUserHome() {
+    // A file where `.gradle` should be: no `.gradle/kosabi` can exist, whoever runs the test.
+    Files.writeString(tmpDir.resolve(".gradle"), "")
+    val home = tmpDir.resolve("home")
+    val p = compilerVersionProject(null, listOf("2.4"), userHome = home)
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    val record = abi!!.checkerModulesFile.get().asFile
+    assertEquals(home.resolve("kosabi/checker-modules").toFile(), record.parentFile)
+    assertEquals(emptyList<String>(), KosabiReturnValueStatus.readCheckerModules(record))
+    assertEquals("resolved", abi.unknownReturnValueStatus.get())
+    p.extensions
+        .getByType(KotlinJvmProjectExtension::class.java)
+        .compilerOptions
+        .freeCompilerArgs
+        .add("-Xreturn-value-checker=check")
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    assertEquals(listOf(":"), KosabiReturnValueStatus.readCheckerModules(record))
+    assertEquals("mustUse", abi.unknownReturnValueStatus.get())
+  }
+
+  @Test
+  fun noWritableRecordLocationDefaultsToMustUse() {
+    Files.writeString(tmpDir.resolve(".gradle"), "")
+    val home = tmpDir.resolve("home")
+    Files.createDirectories(home)
+    Files.writeString(home.resolve("kosabi"), "")
+    val p = compilerVersionProject(null, listOf("2.4"), userHome = home)
+    // Nothing to write and nothing thrown: the build goes on with the safe value.
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    // Unset, not a path with no file: input validation would reject the latter.
+    assertFalse(abi!!.checkerModulesFile.isPresent)
+    assertEquals("mustUse", abi.unknownReturnValueStatus.get())
+    assertFalse(abi.unknownReturnValueStatusExplicit.get())
+  }
+
+  @Test
+  fun aRecordThatCannotBeWrittenDefaultsToMustUse() {
+    // A non-empty directory where the record should be: the directory takes new files, but
+    // nothing replaces the record.
+    Files.createDirectories(tmpDir.resolve(".gradle/kosabi/checker-modules.txt/keep"))
+    val p = compilerVersionProject(null, listOf("2.4"))
+    KosabiReturnValueStatus.recordCheckerModules(p.rootProject)
+    val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(abi)
+    assertNull(KosabiReturnValueStatus.readCheckerModules(abi!!.checkerModulesFile.get().asFile))
+    assertEquals("mustUse", abi.unknownReturnValueStatus.get())
   }
 
   @Test

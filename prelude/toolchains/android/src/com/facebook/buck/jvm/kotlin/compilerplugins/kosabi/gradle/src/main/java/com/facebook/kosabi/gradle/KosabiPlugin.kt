@@ -724,6 +724,9 @@ abstract class KosabiPlugin : Plugin<Project> {
         )
 
     val compileKotlin = project.tasks.named("compileKotlin", KotlinJvmCompile::class.java)
+    // Resolved now, in `afterEvaluate`, not in the task's configuration action: realization at
+    // execution must not reach into the root project.
+    val checkerRecord = KosabiReturnValueStatus.checkerRecordFile(project.rootProject)
 
     // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: no
     // bound).
@@ -780,16 +783,15 @@ abstract class KosabiPlugin : Plugin<Project> {
             // and rewires.
             if (statusOverride.get().isNotEmpty()) {
               t.unknownReturnValueStatus.set(statusOverride)
+            } else if (checkerRecord == null) {
+              // No writable place for the record: the safe value, with one warning per build.
+              t.unknownReturnValueStatus.set(KosabiReturnValueStatus.MUST_USE)
             } else {
-              val modulesFile =
-                  project.rootProject.projectDir.resolve(
-                      KosabiReturnValueStatus.CHECKER_MODULES_PATH,
-                  )
-              t.checkerModulesFile.set(modulesFile)
+              t.checkerModulesFile.set(checkerRecord)
               // The path is eager but the content reads when the input resolves: the record
               // is written after this.
               t.unknownReturnValueStatus.set(
-                  project.provider { KosabiReturnValueStatus.defaultFromRecord(modulesFile) },
+                  project.provider { KosabiReturnValueStatus.defaultFromRecord(checkerRecord) },
               )
             }
           }

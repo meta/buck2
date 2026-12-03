@@ -201,7 +201,9 @@ this ABI and the classes.
 `-Dkosabi.unknownReturnValueStatus=fail` stops the build instead, naming the unreadable class.
 Unset, the plugin chooses: `resolved` when no Kotlin compilation of the build passes
 `-Xreturn-value-checker`, `mustUse` when one does, with one warning naming the modules. The
-default is build-wide: one module's flag flips every module's ABI.
+default is build-wide: one module's flag flips every module's ABI. The plugin records the flagged
+modules in `.gradle/kosabi` of the root project, or under the Gradle user home when that directory
+is not writable; with neither writable, the default is `mustUse`, with one warning.
 (`-Xreturn-value-checker=disable` passes the flag with the checker off and keeps `resolved`.)
 
 `fail` stays opt-in because it is not a narrow check. In a `flat` module every override of a

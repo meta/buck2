@@ -97,6 +97,21 @@ internal object KosabiReturnValueNotices {
         "somewhere, unknownReturnValueStatus defaults to mustUse. Reconfigure to re-record."
   }
 
+  /**
+   * The warning for a build with no writable location for the checker-modules record, or null when
+   * it already went out. The build falls back to `mustUse`, the safe value. The caller logs the
+   * text.
+   */
+  fun unrecordedCheckers(): String? {
+    synchronized(LOCK) {
+      if (System.getProperty(PREFIX + "unrecorded-checkers") != null) return null
+      System.setProperty(PREFIX + "unrecorded-checkers", "true")
+    }
+    return "kosabi: neither <root>/.gradle/kosabi nor <Gradle user home>/kosabi/checker-modules " +
+        "is writable: cannot record -Xreturn-value-checker modules, unknownReturnValueStatus " +
+        "defaults to mustUse (override with -Dkosabi.unknownReturnValueStatus)."
+  }
+
   /** Forgets every entry; tests call it so cases stay hermetic. Builds never call it. */
   internal fun clearForTests() {
     synchronized(LOCK) {

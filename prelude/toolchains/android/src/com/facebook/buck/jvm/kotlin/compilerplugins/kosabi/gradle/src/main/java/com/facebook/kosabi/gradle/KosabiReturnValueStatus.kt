@@ -15,9 +15,10 @@ import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.provider.ListProperty
@@ -41,10 +42,15 @@ internal object KosabiReturnValueStatus {
 
   private const val HOOK_KEY = "kosabi.returnValueCheckerHook"
 
+  /** The record's location for this build, as a path string ("" when none is writable). */
+  private const val RECORD_KEY = "kosabi.checkerModulesRecord"
+
   /**
    * The checker-flag record, relative to the root project dir: one sorted project path per line for
    * every module with [CHECKER_FLAG] on a Kotlin compile task. Under `.gradle`, where `clean` does
    * not reach, so a configuration-cache hit after a clean still reads the recording build's flags.
+   * When that directory is not writable, the record lives under the Gradle user home instead (see
+   * [resolveRecordFile]).
    */
   internal const val CHECKER_MODULES_PATH = ".gradle/kosabi/checker-modules.txt"
 
@@ -70,18 +76,76 @@ internal object KosabiReturnValueStatus {
   internal fun registerCheckerRecorder(project: Project) {
     val root = project.rootProject
     if (root.extensions.extraProperties.has(HOOK_KEY)) return
+    checkerRecordFile(root)
     root.extensions.extraProperties.set(HOOK_KEY, true)
     root.gradle.taskGraph.whenReady { recordCheckerModules(root) }
   }
 
   /**
-   * Writes [CHECKER_MODULES_PATH]: the sorted project paths (":lib") with [CHECKER_FLAG] on any
-   * Kotlin compile task. Reads every module's tasks reflectively (each module's base class resolved
-   * through its own buildscript loader, so per-project plugin copies see every copy's tasks) and
-   * writes atomically through a unique temp file, so concurrent same-checkout builds cannot tear
-   * it. Call only after configuration (the `whenReady` action): task containers are stable then.
+   * Where this build records the checker modules, or null when no candidate directory is writable:
+   * the ABI tasks then default to `mustUse` with one warning. Resolved once per build and kept in
+   * the root project's extra properties as a plain string, so the recording and every module's
+   * wiring, whichever plugin copy runs them, agree on one file. A parallel first call resolves the
+   * same answer.
+   */
+  internal fun checkerRecordFile(root: Project): File? {
+    val extra = root.extensions.extraProperties
+    if (!extra.has(RECORD_KEY)) {
+      extra.set(
+          RECORD_KEY,
+          resolveRecordFile(root.projectDir, root.gradle.gradleUserHomeDir)?.path ?: "",
+      )
+    }
+    return (extra.get(RECORD_KEY) as String).takeIf { it.isNotEmpty() }?.let { File(it) }
+  }
+
+  /**
+   * The first record whose directory takes a new file: [CHECKER_MODULES_PATH] under [rootDir], else
+   * `kosabi/checker-modules/<hash of the canonical root path>.txt` under [gradleUserHome]. Both
+   * outlive `clean`, so a configuration-cache hit after a clean reads the recording build's flags.
+   * Null when neither is writable. The probe only creates and deletes a file: no existence check,
+   * which the configuration cache would track as an input.
+   */
+  internal fun resolveRecordFile(rootDir: File, gradleUserHome: File): File? {
+    val candidates = listOf(
+        rootDir.resolve(CHECKER_MODULES_PATH),
+        gradleUserHome.resolve("kosabi/checker-modules/${rootHash(rootDir)}.txt"),
+    )
+    return candidates.firstOrNull { takesNewFiles(it.parentFile.toPath()) }
+  }
+
+  private fun takesNewFiles(dir: Path): Boolean =
+      try {
+        Files.createDirectories(dir)
+        Files.delete(Files.createTempFile(dir, "checker-modules", ".probe"))
+        true
+      } catch (e: IOException) {
+        false
+      }
+
+  private fun rootHash(rootDir: File): String {
+    val path =
+        try {
+          rootDir.canonicalPath
+        } catch (e: IOException) {
+          rootDir.absolutePath
+        }
+    return MessageDigest.getInstance("SHA-256")
+        .digest(path.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+  }
+
+  /**
+   * Writes the record ([checkerRecordFile]): the sorted project paths (":lib") with [CHECKER_FLAG]
+   * on any Kotlin compile task. Reads every module's tasks reflectively (each module's base class
+   * resolved through its own buildscript loader, so per-project plugin copies see every copy's
+   * tasks) and writes atomically through a unique temp file, so concurrent same-checkout builds
+   * cannot tear it. Call only after configuration (the `whenReady` action): task containers are
+   * stable then. Writes nothing when no location is writable, and never fails the build: a record
+   * it cannot write is deleted where it can be, and a missing record reads as `mustUse`.
    */
   internal fun recordCheckerModules(root: Project) {
+    val target = checkerRecordFile(root) ?: return
     val found = sortedSetOf<String>()
     // The project set is fixed at settings time; the Kotlin check skips Java-only modules
     // without touching their loaders.
@@ -98,21 +162,27 @@ internal object KosabiReturnValueStatus {
         if (taskHasCheckerFlag(t)) found.add(t.project.path)
       }
     }
-    val target = root.projectDir.resolve(CHECKER_MODULES_PATH)
-    target.parentFile.mkdirs()
     // A unique temp name per recording: concurrent same-checkout builds must not share it.
     // Atomic replace, falling back to plain replace where the filesystem declines it
     // (`File.renameTo` neither replaces on Windows nor reports why).
-    val tmp = Files.createTempFile(target.parentFile.toPath(), target.name, ".tmp")
-    Files.writeString(tmp, found.joinToString("\n", postfix = if (found.isEmpty()) "" else "\n"))
+    var tmp: Path? = null
     try {
+      Files.createDirectories(target.parentFile.toPath())
+      tmp = Files.createTempFile(target.parentFile.toPath(), target.name, ".tmp")
+      Files.writeString(tmp, found.joinToString("\n", postfix = if (found.isEmpty()) "" else "\n"))
       try {
         Files.move(tmp, target.toPath(), StandardCopyOption.ATOMIC_MOVE)
       } catch (e: AtomicMoveNotSupportedException) {
         Files.move(tmp, target.toPath(), StandardCopyOption.REPLACE_EXISTING)
       }
     } catch (e: IOException) {
-      throw GradleException("kosabi: cannot write $target", e)
+      // The probe passed but the write did not: drop what is left, so no stale record answers.
+      for (f in listOfNotNull(tmp, target.toPath())) {
+        try {
+          Files.deleteIfExists(f)
+        } catch (ignored: IOException) {}
+      }
+      root.logger.warn("kosabi: cannot write {}: {}", target, e.toString())
     }
   }
 

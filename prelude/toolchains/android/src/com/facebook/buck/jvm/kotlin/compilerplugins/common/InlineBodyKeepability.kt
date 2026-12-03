@@ -24,6 +24,7 @@ import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirEvaluatorResult
 import org.jetbrains.kotlin.fir.FirSession
+import org.jetbrains.kotlin.fir.contracts.FirContractDescription
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousInitializer
@@ -71,6 +72,7 @@ import org.jetbrains.kotlin.fir.expressions.FirVarargArgumentsExpression
 import org.jetbrains.kotlin.fir.expressions.FirWhenExpression
 import org.jetbrains.kotlin.fir.expressions.FirWrappedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.FirWrappedDelegateExpression
+import org.jetbrains.kotlin.fir.expressions.impl.FirContractCallBlock
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.FirErrorNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedErrorReference
@@ -138,7 +140,8 @@ var FirDeclaration.emptiedBodyHadLocalClasses: Boolean? by
  * Whether [element] declares something the JVM backend numbers as a local class of its enclosing
  * declaration (`Outer$name$1`): an anonymous object, a lambda (inlined and invokedynamic ones take
  * a number too), a callable reference or a local class, including in a body emptied before body
- * resolution. Works on raw and on resolved FIR.
+ * resolution. Works on raw and on resolved FIR. A contract (`contract { ... }`) generates no code,
+ * so its lambda is not one.
  */
 fun hasLocalClassShapes(element: FirElement): Boolean {
   var found = false
@@ -146,6 +149,7 @@ fun hasLocalClassShapes(element: FirElement): Boolean {
       object : FirVisitorVoid() {
         override fun visitElement(element: FirElement) {
           if (found) return
+          if (element is FirContractCallBlock || element is FirContractDescription) return
           if (
               element is FirAnonymousFunction ||
                   element is FirAnonymousObject ||

@@ -26,10 +26,9 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use allocative::Allocative;
-use allocative::size_of_reachable;
 use dashmap::DashMap;
 use dupe::Dupe;
 use pagable::PagableSerialize;
@@ -58,7 +57,6 @@ use crate::values::layout::pointer::PointerTags;
 /// Per-chunk entry in [`StarlarkSerState::chunks`]. The chunk's base address
 /// is the BTreeMap key. Native heaps use `values_before + k`; paged in heaps
 /// resolve the wire index through their retained page-in recipe.
-#[derive(Allocative)]
 pub(crate) struct ChunkEntry {
     /// Chunk size in bytes.
     size: u32,
@@ -78,6 +76,19 @@ pub(crate) struct ChunkEntry {
     /// Set, with the write lock on [`StarlarkSerState::chunks`] held, when the index stops
     /// holding this entry: its heap is gone, or the heap was registered again.
     removed: AtomicBool,
+}
+
+impl ChunkEntry {
+    /// The memory a state holds for the chunk: this entry, and its place in each of the
+    /// state's two indexes.
+    fn retained_bytes(&self) -> usize {
+        // The entry is in an `Arc`, with its two counts.
+        mem::size_of::<Self>()
+            + 2 * mem::size_of::<usize>()
+            + mem::size_of_val(&*self.payload_offsets)
+            + mem::size_of::<(usize, Arc<Self>)>()
+            + mem::size_of::<(ChunkBase, Arc<Self>)>()
+    }
 }
 
 /// A chunk that a pointer lookup on this thread found.
@@ -109,7 +120,6 @@ thread_local! {
 /// Puts `T` on its own 128-byte block, so that a write to it does not invalidate the cache
 /// line that holds a neighboring field. 128 bytes covers a 64-byte line and the line that
 /// is prefetched with it.
-#[derive(Allocative)]
 #[repr(align(128))]
 struct IsolatedCacheLine<T>(T);
 
@@ -124,15 +134,15 @@ enum ValueIndex {
     InRecipeOf(FrozenHeapPtr),
 }
 
-#[derive(Allocative)]
 struct ResidentHeapEntry {
     heap: WeakFrozenHeapRef,
     /// Chunks ordered by `values_before` for value-index lookup.
     chunks_by_value_index: Box<[(ChunkBase, Arc<ChunkEntry>)]>,
+    /// The memory the state holds for the heap: this registration and its chunks.
+    retained_bytes: usize,
 }
 
 /// Shared resident-heap state owned by the pagable storage backend.
-#[derive(Allocative)]
 pub(crate) struct StarlarkSerState {
     /// Unlike that of any other state the process has had.
     id: u64,
@@ -140,18 +150,21 @@ pub(crate) struct StarlarkSerState {
     chunks: IsolatedCacheLine<RwLock<BTreeMap<usize, Arc<ChunkEntry>>>>,
     /// Exact heap registrations used when resolving pointers for serialization.
     registered_heaps: DashMap<FrozenHeapPtr, ResidentHeapEntry>,
+    /// The sum of [`ResidentHeapEntry::retained_bytes`] over `registered_heaps`.
+    retained_bytes: AtomicUsize,
 }
 
 impl StorageState for StarlarkSerState {}
 
-/// Estimate the memory retained by the Starlark serialization state in this storage.
+/// Estimate the memory retained by the Starlark serialization state in this storage: the
+/// state, and what it holds for each heap registered with it. The estimate leaves out the
+/// spare capacity of the state's maps.
 ///
-/// Shared allocations such as `ChunkEntry` are counted once, and weak heap references are not
-/// followed. Returns zero before Starlark serialization has initialized its storage state.
+/// Returns zero before Starlark serialization has initialized its storage state.
 pub fn starlark_serialization_state_retained_bytes(storage: &StorageContext) -> usize {
-    storage
-        .get::<StarlarkSerState>()
-        .map_or(0, |state| size_of_reachable(state.as_ref()))
+    storage.get::<StarlarkSerState>().map_or(0, |state| {
+        mem::size_of::<StarlarkSerState>() + state.retained_bytes.load(Ordering::Relaxed)
+    })
 }
 
 impl StarlarkSerState {
@@ -160,6 +173,7 @@ impl StarlarkSerState {
             id: NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             chunks: IsolatedCacheLine(RwLock::new(BTreeMap::new())),
             registered_heaps: DashMap::new(),
+            retained_bytes: AtomicUsize::new(0),
         }
     }
 
@@ -196,15 +210,27 @@ impl StarlarkSerState {
                 }
             }
         }
+        let retained_bytes = mem::size_of::<(FrozenHeapPtr, ResidentHeapEntry)>()
+            + chunks_by_value_index
+                .iter()
+                .map(|(_, entry)| entry.retained_bytes())
+                .sum::<usize>();
+        self.retained_bytes
+            .fetch_add(retained_bytes, Ordering::Relaxed);
         // Publish the heap after its chunks so a completed registration is
         // guaranteed to have a complete pointer index.
-        self.registered_heaps.insert(
+        let replaced = self.registered_heaps.insert(
             heap_ptr,
             ResidentHeapEntry {
                 heap,
                 chunks_by_value_index: chunks_by_value_index.into_boxed_slice(),
+                retained_bytes,
             },
         );
+        if let Some(replaced) = replaced {
+            self.retained_bytes
+                .fetch_sub(replaced.retained_bytes, Ordering::Relaxed);
+        }
     }
 
     /// Recursively ensure that chunk indices are registered for a heap
@@ -282,7 +308,10 @@ impl StarlarkSerState {
     ) {
         // Let future registrations proceed before removing this still-live
         // arena's addresses, which cannot be reused until Drop completes.
-        self.registered_heaps.remove(&heap_ptr);
+        if let Some((_, removed)) = self.registered_heaps.remove(&heap_ptr) {
+            self.retained_bytes
+                .fetch_sub(removed.retained_bytes, Ordering::Relaxed);
+        }
         let mut chunks = self.chunks.0.write().expect("chunks lock poisoned");
         for base in chunk_bases {
             if chunks

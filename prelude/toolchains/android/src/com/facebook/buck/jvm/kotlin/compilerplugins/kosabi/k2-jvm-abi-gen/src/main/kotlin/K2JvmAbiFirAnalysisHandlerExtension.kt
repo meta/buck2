@@ -16,6 +16,7 @@
 
 package com.facebook
 
+import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.pluginTriggerAnnotations
 import com.facebook.kotlin.compilerplugins.kosabi.common.stub.compat.KosabiFirAnalysisHandlerExtension
 import java.io.ByteArrayOutputStream
@@ -261,6 +262,30 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
       // Decide before any FIR cleanup below rewrites declarations.
       pipeline.inlineBodies.draft = updatedConfiguration.get(K2JvmAbiConfigurationKeys.DRAFT, false)
+      if (
+          COMPOSABLE_INLINE_BODIES_SUPPORTED &&
+              updatedConfiguration.get(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES) ==
+                  true &&
+              updatedConfiguration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) ==
+                  true
+      ) {
+        pipeline.inlineBodies.composableInlineBodies =
+            ComposableInlineBodies(
+                composeExtension =
+                    registeredIrGenerationExtensionsCompat(
+                        projectEnvironment.project,
+                        updatedConfiguration,
+                    )
+                        .firstOrNull { it.javaClass.name == COMPOSE_IR_GENERATION_EXTENSION },
+                nonOwnSourcePaths =
+                    sourceFiles
+                        .filter { it.isStub() }
+                        .map { it.viewProvider.virtualFile.path }
+                        .toSet() + standIns.paths,
+                stubClasspathRoots =
+                    updatedConfiguration.jvmClasspathRoots.filter { it.isStubClasspathRoot() },
+            )
+      }
       pipeline.inlineBodies.decide(
           analysisResults,
           sourceFiles,
@@ -643,6 +668,12 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     val allIrExtensions = buildList {
       // Plugin extensions run before the emulations and the sanitizer, which read the declarations
       // they add.
+      // Lowers the kept @Composable bodies with the Compose plugin, which in the full compile runs
+      // before the plugin extensions below change superclasses, and before the emulation transforms
+      // their signatures.
+      if (pipeline.inlineBodies.composableTargets.isNotEmpty()) {
+        add(pipeline.inlineBodies.createComposableLoweringExtension(configuration.messageCollector))
+      }
       addAll(
           abiRelevantPluginIrExtensions(
               project,

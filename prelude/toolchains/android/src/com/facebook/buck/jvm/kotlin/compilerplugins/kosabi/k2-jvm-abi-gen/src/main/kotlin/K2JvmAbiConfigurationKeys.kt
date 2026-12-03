@@ -47,6 +47,11 @@ object K2JvmAbiConfigurationKeys {
   val STUB_INFERRED_TYPE_CHECK: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("implicit type inferred from a Kosabi stub check")
 
+  val COMPOSABLE_INLINE_BODIES: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create(
+          "keep inline @Composable bodies, lowered by the Compose plugin",
+      )
+
   val PRESERVE_DECLARATION_ORDER: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("keep ABI class members in the order kotlinc generates them")
 

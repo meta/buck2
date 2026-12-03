@@ -106,6 +106,7 @@ import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
+import org.jetbrains.kotlin.ir.expressions.IrBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
 import org.jetbrains.kotlin.ir.expressions.IrErrorExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
@@ -184,6 +185,21 @@ internal class InlineBodyStage : AbiGenStage {
    */
   val numberingDonorMethods = LinkedHashSet<DonorMethod>()
 
+  /**
+   * The lowering of kept inline `@Composable` bodies (the `composableInlineBodies` option); null
+   * when it is off, and such bodies are not kept.
+   */
+  var composableInlineBodies: ComposableInlineBodies? = null
+
+  /** The kept `@Composable` functions, whose bodies [composableInlineBodies] lowers. */
+  val composableTargets: MutableSet<FirFunction> = Collections.newSetFromMap(IdentityHashMap())
+
+  /**
+   * The bodies that the body-skipping conversion gave the kept `@Composable` functions, which they
+   * keep until their lowered bodies are grafted: the emulation reads them.
+   */
+  private val skippedComposableBodies: MutableMap<IrSimpleFunction, IrBody?> = IdentityHashMap()
+
   private val whenMappingsOrders = mutableListOf<WhenMappingsOrder>()
 
   /**
@@ -255,6 +271,7 @@ internal class InlineBodyStage : AbiGenStage {
           },
           optInArgumentMarkers =
               output.session.languageVersionSettings.getFlag(AnalysisFlags.optIn).toSet(),
+          composableBodies = composableInlineBodies != null,
       )
       val kept = mutableListOf<FirFunction>()
       for (firFile in output.fir) {
@@ -337,6 +354,9 @@ internal class InlineBodyStage : AbiGenStage {
       }
       numberingPlaceholders += rule.numberingPlaceholders(keptFirFunctions)
     }
+    if (composableInlineBodies != null) {
+      keptFirFunctions.filterTo(composableTargets) { InlineBodyKeepability.isComposable(it) }
+    }
   }
 
   /**
@@ -400,12 +420,100 @@ internal class InlineBodyStage : AbiGenStage {
     return "$property$accessor"
   }
 
+  /**
+   * Restores the kept `@Composable` bodies and lowers them with the Compose plugin (see
+   * [ComposableInlineBodies]). Runs before the Compose ABI emulation; [createExtension] grafts the
+   * lowered bodies into the emulated functions.
+   */
+  fun createComposableLoweringExtension(messageCollector: MessageCollector): IrGenerationExtension =
+      object : IrGenerationExtension {
+        override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          val lowering = composableInlineBodies ?: return
+          val targets = mutableListOf<IrSimpleFunction>()
+          moduleFragment.acceptChildren(
+              object : IrElementVisitorVoidCompat() {
+                override fun visitElement(element: IrElement) {
+                  element.acceptChildren(this, null)
+                }
+
+                override fun visitSimpleFunction(declaration: IrSimpleFunction) {
+                  if (firFunctionOf(declaration)?.let { it in composableTargets } != true) return
+                  val skipped = declaration.body
+                  restore(declaration, pluginContext, messageCollector, composable = true)
+                  if (declaration in restoredIrFunctions) {
+                    targets += declaration
+                    skippedComposableBodies[declaration] = skipped
+                  }
+                }
+              },
+              null,
+          )
+          val reasons =
+              try {
+                lowering.lower(moduleFragment, targets, pluginContext)
+              } catch (e: VirtualMachineError) {
+                throw e
+              } catch (e: Throwable) {
+                targets.associateWith { "lowering it failed: $e" }
+              }
+          lowering.pluginFailure?.let {
+            // The plugin may have changed external declarations before it failed: no ABI, draft
+            // or not, is written from this IR.
+            messageCollector.report(
+                CompilerMessageSeverity.ERROR,
+                "Kosabi inline bodies: lowering the kept @Composable bodies failed: $it",
+            )
+          }
+          for (target in targets) {
+            // The emulation transforms the signature; [createExtension] grafts the lowered body.
+            target.body = skippedComposableBodies[target]
+            reasons[target]?.let { dropComposableBody(target, it, messageCollector) }
+          }
+        }
+      }
+
+  private fun dropComposableBody(
+      function: IrSimpleFunction,
+      reason: String,
+      messageCollector: MessageCollector,
+  ) {
+    restoredIrFunctions -= function
+    function.body = skippedComposableBodies[function]
+    val firFunction = firFunctionOf(function) ?: return
+    skipBody(
+        messageCollector,
+        "${firFunction.symbol.callableId}",
+        "its @Composable body cannot be lowered here: $reason",
+        firFunction,
+    )
+  }
+
   fun createExtension(
       messageCollector: MessageCollector,
       inlineDisabled: Boolean = false,
   ): IrGenerationExtension =
       object : IrGenerationExtension {
         override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          composableInlineBodies?.let { lowering ->
+            for (function in restoredIrFunctions.toList()) {
+              if (!lowering.isLowered(function)) continue
+              val problem =
+                  try {
+                    lowering.graft(function)
+                  } catch (e: VirtualMachineError) {
+                    throw e
+                  } catch (e: Throwable) {
+                    "grafting the lowered body failed: $e"
+                  }
+              problem?.let { dropComposableBody(function, it, messageCollector) }
+            }
+            lowering.graftFailure?.let {
+              messageCollector.report(
+                  CompilerMessageSeverity.ERROR,
+                  "Kosabi inline bodies: grafting the kept @Composable bodies failed: $it",
+              )
+            }
+          }
           moduleFragment.acceptChildren(
               object : IrElementVisitorVoidCompat() {
                 override fun visitElement(element: IrElement) {
@@ -735,11 +843,14 @@ internal class InlineBodyStage : AbiGenStage {
       function: IrSimpleFunction,
       pluginContext: IrPluginContext,
       messageCollector: MessageCollector,
+      composable: Boolean = false,
   ) {
     val firFunction = firFunctionOf(function) ?: return
     // A numbering donor converts at its own visit, before any consumer needs its side effect.
     if (convertNumberingDonor(function, firFunction, pluginContext, messageCollector)) return
     if (firFunction !in keptFirFunctions) return
+    // Restored and lowered by createComposableLoweringExtension.
+    if (!composable && firFunction in composableTargets) return
     // A deferred consumer restores only once all of its donors converted cleanly behind kept
     // callees: every in-module symbol on every consumption path must be present for the IR-time
     // inlining to reproduce the full compilation's numbering (library reified terminals regenerate

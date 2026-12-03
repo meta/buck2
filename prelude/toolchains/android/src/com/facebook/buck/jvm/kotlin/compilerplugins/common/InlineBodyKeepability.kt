@@ -324,6 +324,10 @@ class InlineBodyKeepability(
     // Annotations that the compilation names in `-opt-in`: accepted as opt-in markers when their
     // class does not show `@RequiresOptIn`, as a Kosabi stub of a dependency's marker does not.
     private val optInArgumentMarkers: Set<String> = emptySet(),
+    // k2-jvm-abi-gen's `composableInlineBodies` option: the body of a `@Composable` function may
+    // carry `@Composable` (on the function, its types and its lambdas), since abi-gen lowers that
+    // body with the Compose compiler's own extension. Other Compose annotations stay rejected.
+    private val composableBodies: Boolean = false,
 ) {
   /** The [optInArgumentMarkers] that each function's signature or body carries. */
   val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
@@ -2139,7 +2143,12 @@ class InlineBodyKeepability(
           is FirFunction -> element === function || element.symbol.isMemberOfLocalClass()
           is FirAnnotation ->
               annotationFqn(element)?.let { isKeepableAnnotation(it, pluginTriggerAnnotations) } ==
-                  true || isOptInMarker(element) || isOptInArgumentMarker(element)
+                  true ||
+                  isOptInMarker(element) ||
+                  isOptInArgumentMarker(element) ||
+                  (composableBodies &&
+                      annotationFqn(element) == COMPOSABLE &&
+                      isComposable(function))
           is FirWhenExpression -> !isWhenOverEnum(element) || whenMappingsReject == null
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
@@ -2319,6 +2328,18 @@ class InlineBodyKeepability(
     val SYNTHETIC_PACKAGE = FqName("_synthetic")
     private val REQUIRES_OPT_IN = ClassId.topLevel(FqName("kotlin.RequiresOptIn"))
     val ENUM_ENTRIES_FUNCTION = FqName("kotlin.enums.enumEntries")
+
+    const val COMPOSABLE = "androidx.compose.runtime.Composable"
+
+    /** Whether [function] is annotated `@Composable`. */
+    fun isComposable(function: FirFunction): Boolean =
+        function.annotations.any {
+          ((it.annotationTypeRef as? FirResolvedTypeRef)?.coneType as? ConeClassLikeType)
+              ?.lookupTag
+              ?.classId
+              ?.asSingleFqName()
+              ?.asString() == COMPOSABLE
+        }
 
     // Package-level allowlist: every annotation in these packages is lint-only — no
     // code-rewriting compiler plugin reads them, so a kept body means the same in the

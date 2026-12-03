@@ -110,6 +110,15 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val COMPOSABLE_INLINE_BODIES_OPTION: CliOption = CliOption(
+        "composableInlineBodies",
+        "<boolean>",
+        "Keep the bodies of inline @Composable functions, lowered by the compilation's own " +
+            "Compose compiler extension (Kotlin 2.4.21 with Compose ABI emulation only). " +
+            "Default is false: such bodies fail the source-only ABI.",
+        false,
+    )
+
     val PRESERVE_DECLARATION_ORDER_OPTION: CliOption = CliOption(
         "preserveDeclarationOrder",
         "<boolean>",
@@ -205,6 +214,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         SKIP_NON_ABI_BODIES_OPTION,
         KEPT_BODY_STUB_CHECK_OPTION,
         STUB_INFERRED_TYPE_CHECK_OPTION,
+        COMPOSABLE_INLINE_BODIES_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
         STAND_IN_SOURCES_OPTION,
@@ -245,6 +255,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, value != "false")
       STUB_INFERRED_TYPE_CHECK_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, value == "true")
+      COMPOSABLE_INLINE_BODIES_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES, value == "true")
       PRESERVE_DECLARATION_ORDER_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.PRESERVE_DECLARATION_ORDER, value != "false")
       UNCOMPUTED_APPLIER_SEVERITY_OPTION -> {

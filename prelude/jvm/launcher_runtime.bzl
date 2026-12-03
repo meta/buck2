@@ -67,6 +67,7 @@ def _jvm_launcher_runtime_impl(ctx: AnalysisContext) -> list[Provider]:
             image.as_output(),
         ]),
         category = "jvm_launcher_runtime",
+        prefer_remote = True,
     )
     java = RunInfo(
         args = cmd_args(

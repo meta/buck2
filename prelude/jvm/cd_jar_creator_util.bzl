@@ -471,8 +471,6 @@ def prepare_cd_exe(
         # If no specific target is provided, the extra JVM arguments are added to all targets that run on worker, local machine or RE.
         jvm_args = jvm_args + extra_jvm_args
 
-    jvm_args += compiler_daemon_jdk_access_jvm_args(launcher_runtime)
-
     if target_specified_debug_port:
         debug_port = target_specified_debug_port
     elif toolchain_specified_debug_port and qualified_name == qualified_name_with_subtarget(toolchain_specified_debug_target):
@@ -484,6 +482,14 @@ def prepare_cd_exe(
         # Do not use a worker when debugging is enabled
         local_only = True
         jvm_args.extend(["-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address={}".format(debug_port)])
+
+    if local_only:
+        # One-shot local runs (debugging, per-target profiling) must not use a
+        # Linux-only launcher runtime or AOT cache on non-Linux hosts.
+        launcher_runtime = None
+        aot_cache = None
+
+    jvm_args += compiler_daemon_jdk_access_jvm_args(launcher_runtime)
 
     # `non_worker_jvm_args` apply only to the one-shot JVM below (remote execution, or no worker), never to a
     # persistent worker, whose long-lived JVM profits from the full JIT.

@@ -196,6 +196,18 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "inline function whose body cannot be kept gets a throwing body. Default is false.",
         false,
     )
+
+    val UNKNOWN_RETURN_VALUE_STATUS_OPTION: CliOption = CliOption(
+        "unknownReturnValueStatus",
+        "fail|mustUse",
+        "What to do with an override whose return-value status depends on a member that is not " +
+            "on the source-only ABI classpath, so that a class-ABI build can write another " +
+            "status. `fail` reports it as an error (a warning in `abiValidationMode=warn` and in " +
+            "drafts) instead of writing an ABI that may differ from the class ABI. `mustUse` " +
+            "writes `MustUse`, never laxer than the class ABI, and reports it only under " +
+            "`abiValidationMode`. Default is `mustUse`.",
+        false,
+    )
   }
 
   override val pluginId: String
@@ -223,6 +235,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         STAND_IN_JVM_DEFAULT_OPTION,
         STAND_IN_JVM_DEFAULT_PATHS_OPTION,
         DRAFT_OPTION,
+        UNKNOWN_RETURN_VALUE_STATUS_OPTION,
     )
 
   override fun processOption(
@@ -295,6 +308,14 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
                   },
           )
       DRAFT_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.DRAFT, value == "true")
+      UNKNOWN_RETURN_VALUE_STATUS_OPTION -> {
+        if (value != "fail" && value != "mustUse") {
+          throw CliOptionProcessingException(
+              "Unknown unknownReturnValueStatus: $value (expected fail|mustUse)",
+          )
+        }
+        configuration.put(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS, value)
+      }
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }

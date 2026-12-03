@@ -74,16 +74,20 @@ const val RETURN_VALUE_STATUS_INJECTED_FAILURES_PROPERTY =
  * writes `MustUse` too. This ABI is then never laxer than the class ABI; it is stricter where the
  * hidden member is not `MustUse`. With validation on, every changed status is recorded in
  * [AbiGenRepairLog] so [ValidationStage] can name it with the unreadable class; adding the target
- * that provides that class to this target's `source_only_abi_deps` makes the status exact.
+ * that provides that class to this target's `source_only_abi_deps` makes the status exact. Where
+ * the ABI has to equal the class ABI (`unknownReturnValueStatus=fail`), every status that depends
+ * on an unreadable member is recorded instead, changed or not: `MustUse` is then wrong where the
+ * hidden member is not `MustUse`, and so is the compiler's status where it is.
  */
 internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : AbiGenStage {
   override val name = "ReturnValueStatus"
 
   /**
    * Must run on the resolved FIR, before any stage edits supertypes. [record] keeps every changed
-   * status for [ValidationStage], which reads them only when validation is on.
+   * status for [ValidationStage], or with [dependents] every status that depends on an unreadable
+   * member.
    */
-  fun repair(analysisResults: FrontendOutputCompat, record: Boolean) {
+  fun repair(analysisResults: FrontendOutputCompat, record: Boolean, dependents: Boolean = false) {
     // The compiler has no return-value statuses before Kotlin 2.3.
     if (RETURN_VALUE_STATUS_NAMES.isEmpty()) return
     val injectedFailures =
@@ -99,7 +103,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
           if (declaration is FirRegularClass) collect(declaration, overrides, classes)
         }
       }
-      ModuleRepair(output.session, output.scopeSession, record, injectedFailures)
+      ModuleRepair(output.session, output.scopeSession, record, dependents, injectedFailures)
           .run(overrides, classes)
     }
   }
@@ -145,10 +149,18 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
       val session: FirSession,
       val scopeSession: ScopeSession,
       val record: Boolean,
+      val dependents: Boolean,
       val injectedFailures: Set<String>,
   ) {
     /** Members whose status this stage changed, in the order it changed them. */
     private val changed = LinkedHashMap<FirCallableDeclaration, Change>()
+
+    /** Members whose status depends on an unreadable member, [changed] ones included. */
+    private val dependent = LinkedHashMap<FirCallableDeclaration, Change>()
+
+    /** The members this stage reports and gives their delegated copies' status. */
+    private val tracked
+      get() = if (dependents) dependent else changed
 
     /** The first unreadable class a class is or reaches, or `null` if it reaches none. */
     private val unreadableClass = HashMap<ClassId, String?>()
@@ -173,9 +185,9 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
           }
         }
       }
-      if (changed.isNotEmpty()) repairDelegated(classes)
+      if (tracked.isNotEmpty()) repairDelegated(classes)
       if (record) {
-        for ((member, change) in changed) {
+        for ((member, change) in tracked) {
           if (change.owner.isNonApi() || member.isNonApi()) continue
           repairLog.recordUnknownReturnValueStatus(
               UnknownReturnValueStatus(
@@ -273,14 +285,22 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
         origins: List<String>,
     ) {
       val current = returnValueStatusCompat(member) ?: return
-      if (current == status) return
-      if (!replaceReturnValueStatusCompat(member, status)) {
-        repairLog.recordFailedRepair(
-            key(owner, member),
-            "could not replace the return-value status $current with $status",
-        )
+      if (current == status) {
+        dependent[member] = Change(owner, current, status, origins)
         return
       }
+      val key = key(owner, member)
+      if ("replace:$key" in injectedFailures || !replaceReturnValueStatusCompat(member, status)) {
+        repairLog.recordFailedRepair(
+            key,
+            "could not replace the return-value status $current with $status",
+        )
+        // The member keeps `current`: record what the ABI emits, so reports and delegated copies
+        // match it, and `unknownReturnValueStatus=fail` still fails it.
+        dependent[member] = Change(owner, current, current, origins)
+        return
+      }
+      dependent[member] = Change(owner, current, status, origins)
       changed[member] = Change(owner, current, status, origins)
     }
 
@@ -294,7 +314,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
      * compiles.
      */
     private fun repairDelegated(classes: List<FirRegularClass>) {
-      val names = changed.keys.mapTo(HashSet()) { it.symbol.name }
+      val names = tracked.keys.mapTo(HashSet()) { it.symbol.name }
       for (klass in classes) {
         val delegated =
             attempt(klass, "delegate", "read the members it delegates and the members they wrap") {
@@ -302,7 +322,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
             }
         if (delegated.isSuccess) {
           for ((copy, wrapped) in delegated.getOrThrow()) {
-            val change = wrapped.firstNotNullOfOrNull { changed[it] } ?: continue
+            val change = wrapped.firstNotNullOfOrNull { tracked[it] } ?: continue
             write(copy, klass, change.emitted, change.unreadableClasses)
           }
           continue

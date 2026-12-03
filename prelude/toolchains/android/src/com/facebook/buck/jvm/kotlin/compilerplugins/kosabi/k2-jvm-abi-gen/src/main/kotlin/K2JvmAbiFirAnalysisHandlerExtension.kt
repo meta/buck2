@@ -159,6 +159,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             javaReferencedStandInPaths = it
           }
 
+  /**
+   * Whether an override whose return-value status depends on an unreadable member fails the ABI
+   * (`unknownReturnValueStatus=fail`) instead of getting `MustUse`.
+   */
+  private fun unknownReturnValueStatusFails(configuration: CompilerConfiguration): Boolean =
+      configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == "fail"
+
   override fun doKosabiAnalysis(project: Project?, configuration: CompilerConfiguration): Boolean {
     val standInPaths =
         configuration
@@ -252,12 +259,15 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       }
 
       // Reads the supertypes as resolution saw them, so it runs before missing ones are stripped.
+      val unknownReturnValueStatusFails = unknownReturnValueStatusFails(configuration)
       pipeline.returnValueStatus.repair(
           analysisResults,
           record =
-              AbiRepairPolicy.parse(
-                  configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
-              ) != AbiRepairPolicy.OFF,
+              unknownReturnValueStatusFails ||
+                  AbiRepairPolicy.parse(
+                      configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
+                  ) != AbiRepairPolicy.OFF,
+          dependents = unknownReturnValueStatusFails,
       )
 
       // Decide before any FIR cleanup below rewrites declarations.
@@ -882,6 +892,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         uncomputedApplierSeverity =
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
         draft = configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
+        unknownReturnValueStatusFails = unknownReturnValueStatusFails(configuration),
     )
     if (
         configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false) &&

@@ -28,6 +28,7 @@ import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousFunction
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousInitializer
 import org.jetbrains.kotlin.fir.declarations.FirAnonymousObject
+import org.jetbrains.kotlin.fir.declarations.FirCallableDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirClass
 import org.jetbrains.kotlin.fir.declarations.FirConstructor
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
@@ -53,6 +54,7 @@ import org.jetbrains.kotlin.fir.declarations.valueClassRepresentation
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
+import org.jetbrains.kotlin.fir.expressions.FirContextArgumentListOwner
 import org.jetbrains.kotlin.fir.expressions.FirEqualityOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirErrorExpression
 import org.jetbrains.kotlin.fir.expressions.FirExpression
@@ -71,6 +73,7 @@ import org.jetbrains.kotlin.fir.expressions.FirWrappedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.FirWrappedDelegateExpression
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
 import org.jetbrains.kotlin.fir.references.FirErrorNamedReference
+import org.jetbrains.kotlin.fir.references.FirResolvedErrorReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.resolve.diagnostics.ConeVisibilityError
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
@@ -2066,7 +2069,8 @@ class InlineBodyKeepability(
                 }) &&
             (element !is FirResolvedQualifier ||
                 element.qualifierSymbol?.classId?.let(::isAllowedClass) != false) &&
-            (element !is FirResolvable || isAllowedReference(element))
+            (element !is FirResolvable ||
+                (isAllowedReference(element) && !hasUnboundContextArguments(element)))
 
     // A type annotation whose class is not visible at the use site (`@kotlin.internal.NoInfer T`
     // under `@Suppress("INVISIBLE_REFERENCE")`) resolves to that class with a visibility
@@ -2215,6 +2219,11 @@ class InlineBodyKeepability(
         element.annotationTypeRef.coneTypeOrNull?.classId?.asSingleFqName()?.asString()
 
     private fun describeReject(element: FirElement): String {
+      if (element is FirResolvable && hasUnboundContextArguments(element)) {
+        return "not keepable: inapplicable call to " +
+            "`${(element.calleeReference as FirResolvedErrorReference).name}` without its " +
+            "context arguments (a Kosabi stub may lack a supertype that the call needs)"
+      }
       if (element is FirAnnotation) {
         return "not lowerable: annotation '${annotationFqn(element) ?: "unknown"}'"
       }
@@ -2565,3 +2574,18 @@ private fun isTodoCall(element: FirElement): Boolean {
 @Suppress("DEPRECATION_ERROR")
 private val FirClass.isInlineOrValueCompat: Boolean
   get() = isInlineOrValue
+
+/**
+ * Whether [resolvable] resolved to an inapplicable candidate whose context parameters its call does
+ * not bind. A Kosabi stub declares none of the supertypes of the class it stands for, so a call on
+ * a stub value can resolve to its callee only as an inapplicable candidate (`this.impl()` on a stub
+ * `Expression` for `context(c: C) fun Element.impl()`, when the full compile's `Expression` is an
+ * `Element`). Resolution then stops before it binds the context arguments, and fir2ir converts the
+ * extension receiver into the first context parameter's slot, so code generation fails on the body.
+ */
+private fun hasUnboundContextArguments(resolvable: FirResolvable): Boolean {
+  val reference = resolvable.calleeReference as? FirResolvedErrorReference ?: return false
+  val callee = reference.resolvedSymbol.fir as? FirCallableDeclaration ?: return false
+  val bound = (resolvable as? FirContextArgumentListOwner)?.contextArguments?.size ?: 0
+  return callee.contextParameters.size > bound
+}

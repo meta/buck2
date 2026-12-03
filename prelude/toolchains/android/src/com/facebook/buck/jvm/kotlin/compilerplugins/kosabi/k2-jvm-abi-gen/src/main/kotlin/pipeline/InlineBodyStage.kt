@@ -208,6 +208,12 @@ internal class InlineBodyStage : AbiGenStage {
    */
   var draft: Boolean = false
 
+  /**
+   * Refuses a body whose calls a declaration of an unreadable dependency could shadow (the
+   * `unreadableDeclarations` option); null without the option.
+   */
+  var unreadableShadowing: UnreadableShadowing? = null
+
   /** The functions whose bodies a draft ABI replaces with a throwing body. */
   private val draftThrowingBodies: MutableSet<FirFunction> =
       Collections.newSetFromMap(IdentityHashMap())
@@ -274,12 +280,23 @@ internal class InlineBodyStage : AbiGenStage {
           composableBodies = composableInlineBodies != null,
       )
       val kept = mutableListOf<FirFunction>()
+      val files: MutableMap<FirFunction, FirFile> = IdentityHashMap()
+      if (unreadableShadowing != null) {
+        for (firFile in output.fir) forEachFunction(firFile.declarations) { files[it] = firFile }
+      }
       for (firFile in output.fir) {
         if (firFile.sourceFile?.path in stubPaths) continue
         if (firFile.sourceFile?.path in standInPaths) continue
         forEachFunction(firFile.declarations) {
+          val shadowed =
+              if (unreadableShadowing != null && rule.isCandidate(it) && rule.isKeepable(it)) {
+                shadowedCall(it, rule, standInFiles, files)
+              } else {
+                null
+              }
           when {
             !rule.isCandidate(it) -> {}
+            shadowed != null -> skipBody(messageCollector, functionDisplayName(it), shadowed, it)
             rule.isKeepable(it) -> {
               when (val scan = rule.transitiveNumberingDonors(it)) {
                 is InlineBodyKeepability.NumberingDonorScan.None -> kept += it
@@ -364,6 +381,32 @@ internal class InlineBodyStage : AbiGenStage {
    * See [decide].
    */
   val keptStandInPaths: MutableSet<String> = HashSet()
+
+  /**
+   * The first call that [unreadableShadowing] reports in [function] or in the inline bodies that
+   * the backend inlines into it with it (private and stand-in inline callees, transitively).
+   */
+  private fun shadowedCall(
+      function: FirFunction,
+      rule: InlineBodyKeepability,
+      standInFiles: Map<FirFunction, String>,
+      files: Map<FirFunction, FirFile>,
+  ): String? {
+    val shadowing = unreadableShadowing ?: return null
+    val seen: MutableSet<FirFunction> = Collections.newSetFromMap(IdentityHashMap())
+    val pending = mutableListOf(function)
+    while (pending.isNotEmpty()) {
+      val next = pending.removeAt(pending.lastIndex)
+      if (!seen.add(next)) continue
+      val file = files[next] ?: continue
+      shadowing.shadowedCall(next, file)?.let {
+        return if (next === function) it else "$it, in `${functionDisplayName(next)}`"
+      }
+      pending += rule.privateInlineCalleesOf(next)
+      pending += inlineCalleesOf(next).filter { it in standInFiles }
+    }
+    return null
+  }
 
   /** The inline functions and inline property accessors that [function] calls. */
   private fun inlineCalleesOf(function: FirFunction): List<FirFunction> {

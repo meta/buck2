@@ -215,6 +215,19 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "`resolved` writes the `mustUse` status and reports a warning. Default is `mustUse`.",
         false,
     )
+
+    val UNREADABLE_DECLARATIONS_OPTION: CliOption = CliOption(
+        "unreadableDeclarations",
+        "<path>",
+        "A file of `<package> <kind> <name>` lines (kind: fun|ext-fun|val|ext-val; package " +
+            "`<root>` for the root package) naming the top-level functions and properties of the " +
+            "module's dependencies that this compile cannot read. A kept inline body with a call " +
+            "or property read that resolves to a top-level declaration while a listed one of the " +
+            "same name and kind sits in a scope that resolution searches no later (an explicit " +
+            "import, the file's package, a star import) is not kept: the full compile may " +
+            "resolve that call to the listed declaration. Without it, nothing changes.",
+        false,
+    )
   }
 
   override val pluginId: String
@@ -243,6 +256,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         STAND_IN_JVM_DEFAULT_PATHS_OPTION,
         DRAFT_OPTION,
         UNKNOWN_RETURN_VALUE_STATUS_OPTION,
+        UNREADABLE_DECLARATIONS_OPTION,
     )
 
   override fun processOption(
@@ -323,6 +337,15 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         }
         configuration.put(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS, value)
       }
+      UNREADABLE_DECLARATIONS_OPTION ->
+          configuration.put(
+              K2JvmAbiConfigurationKeys.UNREADABLE_DECLARATIONS,
+              try {
+                UnreadableDeclarations.parse(java.io.File(value).readLines())
+              } catch (e: IllegalArgumentException) {
+                throw CliOptionProcessingException("unreadableDeclarations: ${e.message}")
+              },
+          )
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }

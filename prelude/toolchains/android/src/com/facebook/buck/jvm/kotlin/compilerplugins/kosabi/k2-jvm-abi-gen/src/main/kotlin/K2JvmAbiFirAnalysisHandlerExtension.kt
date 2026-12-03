@@ -284,6 +284,10 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
       // Decide before any FIR cleanup below rewrites declarations.
       pipeline.inlineBodies.draft = updatedConfiguration.get(K2JvmAbiConfigurationKeys.DRAFT, false)
+      pipeline.inlineBodies.unreadableShadowing =
+          updatedConfiguration
+              .get(K2JvmAbiConfigurationKeys.UNREADABLE_DECLARATIONS)
+              ?.let(::UnreadableShadowing)
       if (
           COMPOSABLE_INLINE_BODIES_SUPPORTED &&
               updatedConfiguration.get(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES) ==

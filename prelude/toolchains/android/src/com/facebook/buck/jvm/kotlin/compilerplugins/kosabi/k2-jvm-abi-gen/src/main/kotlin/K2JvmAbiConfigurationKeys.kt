@@ -87,4 +87,8 @@ object K2JvmAbiConfigurationKeys {
       CompilerConfigurationKey.create(
           "write a draft ABI instead of failing on missing dependencies",
       )
+
+  /** See [K2JvmAbiCommandLineProcessor.UNREADABLE_DECLARATIONS_OPTION]. */
+  val UNREADABLE_DECLARATIONS: CompilerConfigurationKey<UnreadableDeclarations> =
+      CompilerConfigurationKey.create("top-level declarations of unreadable dependencies")
 }

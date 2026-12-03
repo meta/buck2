@@ -1,0 +1,20 @@
+[cells]
+root = .
+prelude = prelude
+toolchains = toolchains
+none = none
+
+[cell_aliases]
+config = prelude
+ovr_config = prelude
+buck = none
+fbcode = none
+fbcode_macros = none
+fbsource = none
+
+[external_cells]
+  prelude = bundled
+
+[parser]
+target_platform_detector_spec = target:root//...->prelude//platforms:default \
+  target:toolchains//...->prelude//platforms:default

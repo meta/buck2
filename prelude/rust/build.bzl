@@ -1386,7 +1386,7 @@ def _check_restricted_rustc_flags(flags: list[str | ResolvedStringWithMacros | A
                         + "If you have a legitimate need, set `uses_restricted_rustc_flags = True` on your target.",
                     )
 
-def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact], i: int) -> str | None:
+def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact | cmd_args], i: int) -> str | None:
     flag = str(flags[i]).strip('"')
     if flag in ("-C", "--codegen"):
         return str(flags[i + 1]).strip('"') if i + 1 < len(flags) else None
@@ -1396,7 +1396,9 @@ def _codegen_option(flags: list[str | ResolvedStringWithMacros | Artifact], i: i
         return flag.removeprefix("-C")
     return None
 
-def _rustc_flags(flags: list[str | ResolvedStringWithMacros | Artifact], toolchain_info: RustToolchainInfo) -> list[str | ResolvedStringWithMacros | Artifact]:
+def _rustc_flags(
+    flags: list[str | ResolvedStringWithMacros | Artifact | cmd_args], toolchain_info: RustToolchainInfo
+) -> list[str | ResolvedStringWithMacros | Artifact | cmd_args]:
     # Rustc's "-g" flag is documented as being exactly equivalent to
     # "-Cdebuginfo=2". Rustdoc supports the latter, it just doesn't have the
     # "-g" shorthand for it.

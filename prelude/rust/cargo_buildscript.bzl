@@ -113,7 +113,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         )
 
         null_path = "nul" if ctx.attrs._exec_os_type[OsLookup].os == Os("windows") else "/dev/null"
-        dep_args = cmd_args("--sysroot=" + null_path, dep_args, relative_to = cwd)
+        dep_args = cmd_args("--sysroot=" + null_path, "-Zunstable-options", dep_args, relative_to = cwd)
         dep_file_name = "rustc_dep_file" if arch == None else "rustc_dep_file_{}".format(arch)
         dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = False)
         sysroot_args = cmd_args(
@@ -328,7 +328,7 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
     for flag in rust_toolchain_info.rustc_flags:
         if isinstance(flag, ResolvedStringWithMacros):
             flag = str(flag)[1:-1]
-        if flag.startswith("-Copt-level="):
+        if type(flag) == "string" and flag.startswith("-Copt-level="):
             value = flag.removeprefix("-Copt-level=")
             if value in _RUSTC_OPT_LEVELS:
                 opt_level = value
@@ -418,12 +418,15 @@ def _cargo_buildscript_impl(ctx: AnalysisContext) -> list[Provider]:
         rule_env["TARGET_CC"] = cc_shim
 
     # Artifact paths in `rule_env` are relative to the project root. The single-arch build script
-    # runs in `cwd`, so its RUSTC and target env need to be translated. The dual-arch trampoline
-    # makes paths absolute itself.
+    # runs in `cwd`, so its RUSTC, the rustc flags it passes back to it, and target env need to be
+    # translated. The dual-arch trampoline makes paths absolute itself.
     if arch_toolchain_info == None:
         if ctx.attrs.buildscript == None:
             fail("{} scalar build script is missing its executable".format(ctx.label))
-        cwd_env = {"RUSTC": _make_rustc_shim(ctx, cwd)} | ctx.attrs.env
+        cwd_env = {
+            "CARGO_ENCODED_RUSTFLAGS": rule_env["CARGO_ENCODED_RUSTFLAGS"],
+            "RUSTC": _make_rustc_shim(ctx, cwd),
+        } | ctx.attrs.env
         ctx.actions.run(
             cmd_args(ctx.attrs.runner[RunInfo], cmd_args("--buildscript=", ctx.attrs.buildscript[RunInfo], delimiter = ""), base_cmd),
             env = rule_env | {k: cmd_args(v, relative_to = cwd) for k, v in cwd_env.items()},

@@ -40,6 +40,9 @@ jobs:
       continue-on-error: true
       with:
         toolchain: cxx_zig_toolchain
+    - uses: ./.github/actions/build_example_toolchain
+      with:
+        toolchain: rust_rustup_toolchain
     - uses: ./.github/actions/setup_reindeer
     - uses: ./.github/actions/build_bootstrap
   linux-build-examples:
@@ -71,6 +74,9 @@ jobs:
       continue-on-error: true
       with:
         toolchain: cxx_zig_toolchain
+    - uses: ./.github/actions/build_example_toolchain
+      with:
+        toolchain: rust_rustup_toolchain
     - uses: ./.github/actions/build_example_persistent_worker
       with:
         buildbuddyApiKey: ${{ secrets.BUILDBUDDY_API_KEY }}

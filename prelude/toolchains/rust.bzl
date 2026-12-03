@@ -7,33 +7,10 @@
 # above-listed licenses.
 
 load("@prelude//rust:rust_toolchain.bzl", "PanicRuntime", "RustToolchainInfo")
+load("@prelude//toolchains/rust:rustup.bzl", _rustup_rust_toolchain = "rustup_rust_toolchain")
+load("@prelude//toolchains/rust:triple.bzl", "DEFAULT_TARGET_TRIPLE")
 
-_DEFAULT_TRIPLE = select({
-    "prelude//os:linux": select({
-        "prelude//cpu:arm64": "aarch64-unknown-linux-gnu",
-        "prelude//cpu:riscv64": "riscv64gc-unknown-linux-gnu",
-        "prelude//cpu:x86_64": "x86_64-unknown-linux-gnu",
-    }),
-    "prelude//os:macos": select({
-        "prelude//cpu:arm64": "aarch64-apple-darwin",
-        "prelude//cpu:x86_64": "x86_64-apple-darwin",
-    }),
-    "prelude//os:windows": select({
-        "prelude//cpu:arm64": select({
-            # Rustup's default ABI for the host on Windows is MSVC, not GNU.
-            # When you do `rustup install stable` that's the one you get. It
-            # makes you opt in to GNU by `rustup install stable-gnu`.
-            "DEFAULT": "aarch64-pc-windows-msvc",
-            "prelude//abi:gnu": "aarch64-pc-windows-gnu",
-            "prelude//abi:msvc": "aarch64-pc-windows-msvc",
-        }),
-        "prelude//cpu:x86_64": select({
-            "DEFAULT": "x86_64-pc-windows-msvc",
-            "prelude//abi:gnu": "x86_64-pc-windows-gnu",
-            "prelude//abi:msvc": "x86_64-pc-windows-msvc",
-        }),
-    }),
-})
+rustup_rust_toolchain = _rustup_rust_toolchain
 
 def _system_rust_toolchain_impl(ctx):
     return [
@@ -71,7 +48,7 @@ system_rust_toolchain = rule(
         "report_unused_deps": attrs.bool(default = False),
         "rustc_binary_flags": attrs.list(attrs.arg(), default = []),
         "rustc_flags": attrs.list(attrs.arg(), default = []),
-        "rustc_target_triple": attrs.string(default = _DEFAULT_TRIPLE),
+        "rustc_target_triple": attrs.string(default = DEFAULT_TARGET_TRIPLE),
         "rustc_test_flags": attrs.list(attrs.arg(), default = []),
         "rustdoc_flags": attrs.list(attrs.arg(), default = []),
         "warn_lints": attrs.list(attrs.string(), default = []),

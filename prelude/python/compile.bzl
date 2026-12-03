@@ -10,8 +10,10 @@ load(":manifest.bzl", "ManifestInfo", "new_manifest_info")
 load(":toolchain.bzl", "PythonToolchainInfo")
 
 def compile_manifests(ctx: AnalysisContext, manifests: list[ManifestInfo], mode: str = "UNCHECKED_HASH", output_suffix: str = "") -> ManifestInfo:
-    # packagers only resolve content-based paths under `bytecode_UNCHECKED_HASH`
-    has_content_based_path = mode == "UNCHECKED_HASH" and ctx.attrs._python_toolchain[PythonToolchainInfo].supports_content_based_paths == True
+    toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
+    has_content_based_path = toolchain.supports_content_based_paths == True and (
+        mode == "UNCHECKED_HASH" or (mode == "CHECKED_HASH" and toolchain.checked_hash_bytecode)
+    )
     output = ctx.actions.declare_output("bytecode_{}{}".format(output_suffix, mode), dir = True, has_content_based_path = has_content_based_path)
     bytecode_manifest = ctx.actions.declare_output("bytecode_{}{}.manifest".format(output_suffix, mode), has_content_based_path = has_content_based_path)
     cmd = [
@@ -32,7 +34,6 @@ def compile_manifests(ctx: AnalysisContext, manifests: list[ManifestInfo], mode:
     # support invalidating cached pyc compile actions by bumping the env var.
     # the value itself is meaningless, just the fact it changes is meaningful.
     # using the PYC magic number for *convenience* only
-    toolchain = ctx.attrs._python_toolchain[PythonToolchainInfo]
     python_version = toolchain.python_version
     is_python312 = python_version.version_tuple == (3, 12) if python_version else (toolchain.version and "3.12" in toolchain.version)
     if is_python312:

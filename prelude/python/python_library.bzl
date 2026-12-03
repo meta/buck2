@@ -131,6 +131,7 @@ def create_python_library_info(
     par_style: str | None = None,
     package_style: str | None = None,
     lazy_imports_cache: [Artifact, None] = None,
+    inplace_bytecode: [ManifestInfo, None] = None,
 ):
     """
     Create a `PythonLibraryInfo` for a set of sources and deps
@@ -157,6 +158,7 @@ def create_python_library_info(
         standalone_resources = standalone_resources,
         outplace_resources = outplace_resources,
         bytecode = bytecode,
+        inplace_bytecode = inplace_bytecode,
         extensions = extensions,
     )
 
@@ -372,8 +374,11 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     # Compile bytecode.
     bytecode = None
+    inplace_bytecode = None
     if src_manifest != None and python_toolchain.pyc_compilation_enabled:
         bytecode = compile_manifests(ctx, [src_manifest])
+        if python_toolchain.checked_hash_bytecode:
+            inplace_bytecode = compile_manifests(ctx, [src_manifest], mode = "CHECKED_HASH")
         sub_targets["compile"] = [DefaultInfo(default_output = bytecode.artifacts[0][0])]
         sub_targets["src-manifest"] = [DefaultInfo(default_output = src_manifest.manifest, other_outputs = [a for a, _ in src_manifest.artifacts])]
 
@@ -406,6 +411,7 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
         standalone_resources = standalone_resource_manifest,
         outplace_resources = outplace_resource_manifest,
         bytecode = bytecode,
+        inplace_bytecode = inplace_bytecode,
         deps = deps,
         shared_libraries = shared_libraries,
         native_deps = native_deps,

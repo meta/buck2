@@ -268,3 +268,12 @@ prelude.python_test(
     base_module = "",
     resources = ["run_inplace.py.in"],
 )
+
+prelude.python_test(
+    name = "make_py_package_modules_test",
+    srcs = [
+        "make_py_package_modules.py",
+        "tests/make_py_package_modules_test.py",
+    ],
+    base_module = "",
+)

@@ -648,7 +648,7 @@ def _make_py_package_impl(
     name = "{}{}".format(ctx.attrs.name, output_suffix)
     standalone = package_style == PackageStyle("standalone")
     inplace = package_style == PackageStyle("inplace")
-    include_bytecode = pex_modules.compile and not inplace
+    include_bytecode = pex_modules.compile and (not inplace or python_toolchain.checked_hash_bytecode)
 
     runtime_files = []
     sub_targets = {}
@@ -665,7 +665,10 @@ def _make_py_package_impl(
     runtime_artifacts.extend(dep_artifacts)
     runtime_artifacts.extend(pex_modules.manifests.resource_artifacts(mode = package_style.value))
     if include_bytecode:
-        runtime_artifacts.extend(pex_modules.manifests.bytecode_artifacts())
+        if inplace:
+            runtime_artifacts.extend(pex_modules.manifests.inplace_bytecode_artifacts())
+        else:
+            runtime_artifacts.extend(pex_modules.manifests.bytecode_artifacts())
     if manifest_module:
         runtime_artifacts.extend(manifest_module.artifacts)
         if include_bytecode and manifest_module.bytecode != None:
@@ -973,24 +976,28 @@ def _make_py_package_live(
         cmd.add(cmd_args(resource_manifests_path, format = "--resources={}", hidden = [resources]))
         runtime_files.extend(resource_artifacts)
 
-    if pex_modules.compile and is_outplace:
+    if pex_modules.compile and (is_outplace or python_toolchain.checked_hash_bytecode):
         # bytecode is compiled per library so the actual bytecode artifacts are directories
         # the compile command outputs json manifest in the form
         # [(src, dst, origin),]
-        bytecode_manifests = pex_modules.manifests.bytecode_manifests()
+        if is_outplace:
+            bytecode_manifests = pex_modules.manifests.bytecode_manifests()
+            bytecode_artifacts = pex_modules.manifests.bytecode_artifacts()
+        else:
+            bytecode_manifests = pex_modules.manifests.inplace_bytecode_manifests()
+            bytecode_artifacts = pex_modules.manifests.inplace_bytecode_artifacts()
+        runtime_files.extend(bytecode_artifacts)
         if manifest_bytecode != None:
             bytecode_manifests = bytecode_manifests + [manifest_bytecode.manifest]
+            runtime_files.extend([a for a, _ in manifest_bytecode.artifacts])
+            if python_toolchain.checked_hash_bytecode:
+                bytecode_artifacts = bytecode_artifacts + [a for a, _ in manifest_bytecode.artifacts]
         bytecode_manifests_path = ctx.actions.write(
             "__bytecode_manifests{}.txt".format(output_suffix),
             bytecode_manifests,
             has_content_based_path = False,
         )
         cmd.add(cmd_args(bytecode_manifests_path, format = "--bytecode={}", hidden = bytecode_manifests))
-
-        bytecode_artifacts = pex_modules.manifests.bytecode_artifacts()
-        runtime_files.extend(bytecode_artifacts)
-        if manifest_bytecode != None:
-            runtime_files.extend([a for a, _ in manifest_bytecode.artifacts])
 
         # Pass resolved bytecode artifact paths so the Rust builder can replace
         # the /output_artifacts/ placeholder with actual content hashes.
@@ -1356,9 +1363,16 @@ def _pex_modules_args(
         cmd.append(cmd_args(manifest_module.manifest, format = "--module-manifest={}"))
 
     if include_bytecode:
-        bytecode_manifests = pex_modules.manifests.bytecode_manifests()
+        if package_style == PackageStyle("inplace"):
+            bytecode_manifests = pex_modules.manifests.inplace_bytecode_manifests()
+            bytecode_artifacts = pex_modules.manifests.inplace_bytecode_artifacts()
+        else:
+            bytecode_manifests = pex_modules.manifests.bytecode_manifests()
+            bytecode_artifacts = pex_modules.manifests.bytecode_artifacts()
         if manifest_module != None and manifest_module.bytecode != None:
             bytecode_manifests = bytecode_manifests + [manifest_module.bytecode.manifest]
+            if ctx.attrs._python_toolchain[PythonToolchainInfo].checked_hash_bytecode:
+                bytecode_artifacts = bytecode_artifacts + [a for a, _ in manifest_module.bytecode.artifacts]
 
         bytecode_manifests_path = ctx.actions.write(
             "__bytecode_manifests{}.txt".format(output_suffix),
@@ -1374,8 +1388,6 @@ def _pex_modules_args(
         # To support content-based path hashing, we need to pass in the actual
         # bytecode artifacts alongside the manifest in order to replace the
         # placeholder "output_artifacts" portion of the path with the resolved hash.
-        bytecode_artifacts = pex_modules.manifests.bytecode_artifacts()
-
         bytecode_artifacts_path = ctx.actions.write(
             "__bytecode_artifacts{}.txt".format(output_suffix),
             cmd_args(bytecode_artifacts),
@@ -1695,7 +1707,7 @@ def _generate_manifest_module(
                 )
             ],
             mode = "CHECKED_HASH",
-            output_suffix = name_suffix,
+            output_suffix = "manifest{}_".format(name_suffix) if python_toolchain.checked_hash_bytecode else name_suffix,
         )
 
     return ManifestModule(manifest = src_manifest, artifacts = [json_entries_output, module], bytecode = bytecode)

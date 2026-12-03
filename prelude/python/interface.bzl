@@ -19,6 +19,10 @@ PythonLibraryManifestsInterface = record(
     # Returns the files referenced by bytecode manifests for this Python library.
     # [_arglike] of bytecode artifacts
     bytecode_artifacts = field(typing.Callable),
+    # Returns the checked bytecode manifests for an inplace package.
+    inplace_bytecode_manifests = field(typing.Callable, lambda: []),
+    # Returns the files referenced by the inplace bytecode manifests.
+    inplace_bytecode_artifacts = field(typing.Callable, lambda: []),
     # Returns the resources manifests for this Python library.
     # [_arglike] of resource manifests
     resource_manifests = field(typing.Callable),

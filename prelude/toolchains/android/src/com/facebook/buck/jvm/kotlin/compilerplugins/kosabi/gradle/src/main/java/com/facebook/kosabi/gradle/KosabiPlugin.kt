@@ -20,6 +20,11 @@ import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.api.artifacts.Configuration
+import org.gradle.api.artifacts.Dependency
+import org.gradle.api.artifacts.DependencyConstraint
+import org.gradle.api.artifacts.ExternalDependency
+import org.gradle.api.artifacts.ModuleDependency
+import org.gradle.api.artifacts.ProjectDependency
 import org.gradle.api.artifacts.component.ComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.artifacts.result.ResolvedComponentResult
@@ -85,6 +90,8 @@ abstract class KosabiPlugin : Plugin<Project> {
     const val MAX_LEVEL = 3
 
     const val ABI_SUBSTITUTIONS = "kosabi.abiClasspathSubstitutions"
+
+    const val COMPILE_SUBSTITUTIONS = "kosabi.compileClasspathSubstitutions"
 
     internal fun level(k: Int): String {
       return "kosabi-level-$k"
@@ -424,16 +431,269 @@ abstract class KosabiPlugin : Plugin<Project> {
      * build cannot be caught later: the project it meant keeps its place on the ABI classpaths and
      * the jar is added to all of them, so the build stays green and slow.
      */
-    internal fun substitutedProject(rootProject: Project, projectPath: String): Project {
+    internal fun substitutedProject(
+        rootProject: Project,
+        projectPath: String,
+        property: String = ABI_SUBSTITUTIONS,
+    ): Project {
       val found = rootProject.findProject(projectPath)
       if (found == null || found.path != projectPath) {
         throw GradleException(
-            "$ABI_SUBSTITUTIONS: '$projectPath' is no project of this build" +
+            "$property: '$projectPath' is no project of this build" +
                 if (found == null) "" else "; that project's path is '${found.path}'",
         )
       }
       return found
     }
+
+    /**
+     * `kosabi.compileClasspathSubstitutions=<shell>=<project>,...`, as a map from each shell
+     * project to the project that replaces it. Both are project paths of this build; a shell is
+     * named once, never replaces itself, and is no other entry's replacement.
+     */
+    internal fun compileSubstitutions(rootProject: Project, spec: String?): Map<String, String> {
+      if (spec == null || spec.isBlank()) return emptyMap()
+      val out = LinkedHashMap<String, String>()
+      for (entry in spec.split(',')) {
+        if (entry.isBlank()) continue
+        val parts = entry.split('=').map { it.trim() }
+        if (parts.size != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+          throw GradleException(
+              "$COMPILE_SUBSTITUTIONS takes <project path>=<project path> entries: " +
+                  "'${entry.trim()}'",
+          )
+        }
+        val (shell, target) = parts
+        substitutedProject(rootProject, shell, COMPILE_SUBSTITUTIONS)
+        substitutedProject(rootProject, target, COMPILE_SUBSTITUTIONS)
+        if (shell == target) {
+          throw GradleException("$COMPILE_SUBSTITUTIONS: '$shell' replaces itself")
+        }
+        if (out.containsKey(shell)) {
+          throw GradleException("$COMPILE_SUBSTITUTIONS names '$shell' twice")
+        }
+        out[shell] = target
+      }
+      for ((shell, target) in out) {
+        if (out.containsKey(target)) {
+          throw GradleException(
+              "$COMPILE_SUBSTITUTIONS: '$shell' is replaced by '$target', which is itself replaced; " +
+                  "name the last project",
+          )
+        }
+      }
+      return out
+    }
+
+    /**
+     * The `<shell>=<project>` entries of `kosabi.compileClasspathSubstitutions` that apply to
+     * [project]'s compile classpaths: all of them, except in the shells and their replacements
+     * themselves (a shell's own module-info compile reads the shells it requires).
+     */
+    internal fun appliedCompileSubstitutions(project: Project): Map<String, String> {
+      val subs = compileSubstitutions(
+          project.rootProject,
+          project.providers.gradleProperty(COMPILE_SUBSTITUTIONS).orNull,
+      )
+      if (subs.containsKey(project.path) || subs.containsValue(project.path)) return emptyMap()
+      return subs
+    }
+
+    /** A compile classpath: `compileClasspath` or `<sourceSet or compilation>CompileClasspath`. */
+    internal fun isCompileClasspath(name: String): Boolean =
+        name == "compileClasspath" || name.endsWith("CompileClasspath")
+
+    /**
+     * Fails unless [shellPath] holds no classes or resources and adds nothing to its consumers'
+     * compile classpaths but [subs]' replacement for it, so that replacing it hides nothing: a
+     * Kotlin JVM or Java project with no main sources or resources that re-exports its replacement,
+     * whose api dependencies are plain dependencies on its replacement or on shells with the same
+     * replacement, or api dependencies of the replacement too, and whose dependency constraints the
+     * replacement declares too. Reads the shell's declarations, so it runs after the shell is
+     * evaluated; its sources are a configuration input.
+     */
+    internal fun checkShell(rootProject: Project, shellPath: String, subs: Map<String, String>) {
+      val shell = rootProject.project(shellPath)
+      val target = subs.getValue(shellPath)
+      val prefix = "$COMPILE_SUBSTITUTIONS: $shellPath"
+      if (!shell.state.executed) {
+        throw GradleException("$prefix was not configured in this build, so it cannot be checked")
+      }
+      if (shell.extensions.findByName("kotlin") is KotlinMultiplatformExtension) {
+        throw GradleException(
+            "$prefix is a multiplatform project; only a JVM shell can be replaced",
+        )
+      }
+      val apiElements =
+          shell.configurations.findByName("apiElements")
+              ?: throw GradleException(
+                  "$prefix has no apiElements: it is no Java or Kotlin JVM project",
+              )
+      val generated = shell.files(shellSources(shell)).buildDependencies.getDependencies(null)
+      if (generated.isNotEmpty()) {
+        throw GradleException(
+            "$prefix has main sources or resources that tasks generate: " +
+                generated.joinToString { it.path },
+        )
+      }
+      val sources =
+          shell.providers
+              .of(Substitutions.SourceFiles::class.java) { s ->
+                s.parameters.sources.from(shellSources(shell))
+              }
+              .get()
+      if (sources.isNotEmpty()) {
+        throw GradleException(
+            "$prefix has main sources or resources, which its replacement $target lacks: " +
+                sources.take(5).joinToString() +
+                if (sources.size > 5) ", ..." else "",
+        )
+      }
+      // The replacement's own api dependencies reach the consumers in place of the shell's.
+      val targetApi = jvmApiElements(rootProject.project(target))
+      val targetDependencies =
+          targetApi.flatMapTo(HashSet()) { c -> c.allDependencies.map { coordinates(it) } }
+      val targetConstraints =
+          targetApi.flatMapTo(HashSet()) { c -> c.allDependencyConstraints.map { constraint(it) } }
+      for (d in apiElements.allDependencies) {
+        if (
+            d is ProjectDependency &&
+                coordinates(d) == d.path &&
+                (d.path == target || subs[d.path] == target)
+        ) {
+          continue
+        }
+        // A file dependency has no identity to compare: it is never the replacement's too.
+        if (d is ModuleDependency && coordinates(d) in targetDependencies) continue
+        throw GradleException(
+            "$prefix: its api dependency ${coordinates(d)} is neither $target, a shell that " +
+                "$target replaces, nor an api dependency of $target, so its consumers would lose it",
+        )
+      }
+      // Runtime classpaths keep the shell: without it re-exporting its replacement, consumers would
+      // compile against classes that their runtime lacks.
+      val reExports =
+          apiElements.allDependencies.any { d ->
+            d is ProjectDependency &&
+                coordinates(d) == d.path &&
+                (d.path == target || subs[d.path] == target)
+          }
+      if (!reExports) {
+        throw GradleException(
+            "$prefix has no api dependency on $target (or on a shell that $target replaces), so " +
+                "consumers would compile against classes their runtime lacks",
+        )
+      }
+      for (c in apiElements.allDependencyConstraints) {
+        if (constraint(c) in targetConstraints) continue
+        throw GradleException(
+            "$prefix: its dependency constraint ${constraint(c)} is no api constraint of " +
+                "$target, so its consumers would lose it",
+        )
+      }
+    }
+
+    /** The main source files and resources of a shell: Kotlin, Java and any other language. */
+    private fun shellSources(p: Project): List<Any> {
+      val out = ArrayList<Any>()
+      val kotlin = p.extensions.findByName("kotlin")
+      if (kotlin is KotlinJvmProjectExtension) {
+        for (s in kotlin.target.compilations.getByName("main").allKotlinSourceSets) {
+          out.add(s.kotlin)
+          out.add(s.resources)
+        }
+      }
+      val java = p.extensions.findByType(JavaPluginExtension::class.java)
+      java?.sourceSets?.findByName("main")?.let { out.add(it.allSource) }
+      return out
+    }
+
+    /**
+     * The api variants a JVM consumer can select from [p]: its JVM targets' in a multiplatform
+     * project, its `apiElements` otherwise.
+     */
+    private fun jvmApiElements(p: Project): List<Configuration> {
+      val kotlin = p.extensions.findByName("kotlin")
+      if (kotlin is KotlinMultiplatformExtension) {
+        return kotlin.targets
+            .filter { it.platformType == KotlinPlatformType.jvm }
+            .mapNotNull { p.configurations.findByName(it.apiElementsConfigurationName) }
+      }
+      return listOfNotNull(p.configurations.findByName("apiElements"))
+    }
+
+    /**
+     * A dependency with all that changes what it resolves to: its version constraint, attributes (a
+     * platform), capabilities (test fixtures), artifacts (a classifier), excludes, transitivity and
+     * target configuration. A plain project dependency is its path alone.
+     */
+    private fun coordinates(d: Dependency): String {
+      val id = if (d is ProjectDependency) d.path else "${d.group ?: ""}:${d.name}"
+      if (d !is ModuleDependency) return "$id:${d.version ?: ""}"
+      val extra = ArrayList<String>()
+      if (d is ExternalDependency) extra.add("version=${d.versionConstraint}")
+      for (k in d.attributes.keySet().sortedBy { it.name }) {
+        extra.add("${k.name}=${d.attributes.getAttribute(k)}")
+      }
+      d.capabilitySelectors.map { "capability=${it.displayName}" }.sorted().let { extra.addAll(it) }
+      d.artifacts
+          .map { "artifact=${it.name}:${it.classifier ?: ""}@${it.extension}" }
+          .sorted()
+          .let { extra.addAll(it) }
+      d.excludeRules.map { "exclude=${it.group}:${it.module}" }.sorted().let { extra.addAll(it) }
+      if (!d.isTransitive) extra.add("intransitive")
+      d.targetConfiguration?.let { extra.add("configuration=$it") }
+      return if (extra.isEmpty()) id else "$id$extra"
+    }
+
+    private fun constraint(c: DependencyConstraint): String {
+      val attributes =
+          c.attributes.keySet().map { "${it.name}=${c.attributes.getAttribute(it)}" }.sorted()
+      return "${c.group}:${c.name}:${c.versionConstraint}" +
+          if (attributes.isEmpty()) "" else "$attributes"
+    }
+
+    /**
+     * Replaces each `kosabi.compileClasspathSubstitutions` shell with its project on [project]'s
+     * compile classpaths, never on runtime or packaging ones, so its compiles wait for neither the
+     * shell's jar nor what that jar waits for. The shells are checked once per build, after every
+     * project is evaluated, and at the latest before any task runs.
+     */
+    private fun substituteCompileClasspaths(project: Project) {
+      val subs = appliedCompileSubstitutions(project)
+      if (subs.isEmpty()) return
+      val root = project.rootProject
+      val extra = root.extensions.extraProperties
+      synchronized(extra) {
+        if (!extra.has(SHELLS_CHECKED)) {
+          extra.set(SHELLS_CHECKED, false)
+          val check = {
+            val first =
+                synchronized(extra) {
+                  val todo = extra.get(SHELLS_CHECKED) != true
+                  extra.set(SHELLS_CHECKED, true)
+                  todo
+                }
+            if (first) for (s in subs.keys) checkShell(root, s, subs)
+          }
+          project.gradle.projectsEvaluated { check() }
+          project.gradle.taskGraph.whenReady { check() }
+        }
+      }
+      project.configurations
+          .matching { isCompileClasspath(it.name) }
+          .configureEach { c ->
+            c.resolutionStrategy.dependencySubstitution { s ->
+              for ((shell, target) in subs) {
+                s.substitute(s.project(shell))
+                    .using(s.project(target))
+                    .because("$COMPILE_SUBSTITUTIONS: $shell holds no classes")
+              }
+            }
+          }
+    }
+
+    private const val SHELLS_CHECKED = "kosabi.compileSubstitutionShellsChecked"
 
     /**
      * The classifiers that [projectPath]'s main sources declare and [jar] lacks, read once per
@@ -692,6 +952,7 @@ abstract class KosabiPlugin : Plugin<Project> {
       )
       ProcessorTaskGuard.guard(project, unit.compileClasspath, stock)
     }
+    substituteCompileClasspaths(project)
     val abiTask = configureUnit(project, ext, kotlin, unit, mode, emptyList()) ?: return
     registerCompare(
         project,
@@ -731,6 +992,7 @@ abstract class KosabiPlugin : Plugin<Project> {
               "need mode flat or abidep without kosabi.classAbi, not '$mode'",
       )
     }
+    substituteCompileClasspaths(project)
     val kotlin = project.extensions.getByType(KotlinMultiplatformExtension::class.java)
     for (target in kotlin.targets) {
       if (target.platformType != KotlinPlatformType.jvm) continue
@@ -1225,6 +1487,9 @@ abstract class KosabiPlugin : Plugin<Project> {
               pluginJars.map { it.file("k2-jvm-abi-gen.jar") },
           )
           t.mode.set(if (headerMode) "header" else "kosabi")
+          t.compileSubstitutions.set(
+              appliedCompileSubstitutions(project).map { (shell, target) -> "$shell=$target" },
+          )
           t.javaAbi.set(project.providers.gradleProperty("kosabi.javaAbi").orElse("javac"))
           // The `-D...` override when set, else the build-wide default (`resolved` when no
           // Kotlin compilation passes `-Xreturn-value-checker`, `mustUse` when one does). Read

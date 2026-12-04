@@ -115,6 +115,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     /** The `<project path>=<jar>` `kosabi.abiClasspathSubstitutions` entries on the classpath. */
     val substitutions: ListProperty<String>
 
+    /** See [KosabiAbiTask.compileSubstitutions]. */
+    val compileSubstitutions: ListProperty<String>
+
     /** See [KosabiAbiTask.fragmentSources]. */
     val fragmentSources: ListProperty<String>
 

@@ -138,6 +138,7 @@ compilation after the ones it is associated with. `kosabi<Target>CompareAbi` com
 | `kosabi.compilerClasspath` | KGP's version | kotlin-compiler-embeddable version for Kosabi's kotlinc runs (set it when KGP is a bootstrap or dev build); a module on its own compiler version uses that version instead |
 | `kosabi.modesFile` | `kosabi-modes.properties` | per-module modes |
 | `kosabi.abiClasspathSubstitutions` | unset | `<project path>=<jar>,...`: ABI tasks read the jar instead of that project's own output |
+| `kosabi.compileClasspathSubstitutions` | unset | `<shell project>=<project>,...`: compile classpaths read the project instead of the class-less shell (below) |
 | `kosabi.mode` | unset | one mode for every module |
 | `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |
 | `kosabi.classAbi` | `false` | compiles also write JetBrains' class ABI, and CompareABI compares against it |
@@ -316,6 +317,41 @@ line ends. A stand-in on another file system root than the build's (another Wind
 the ABI task; a module source there is left out of its module's list (an info line). Each module
 writes its list (`build/kosabi/top-levels.txt`; each ABI of a multiplatform module its own, beside
 its ABI) only when the check is on, and leaves it empty otherwise.
+
+## Compile classpath substitutions
+
+A shell project holds no classes of its own and only re-exports another project, yet its jar can
+still wait for that project's compile: Kotlin's `:kotlin-stdlib-jdk7` and `:kotlin-stdlib-jdk8`
+hold only a `module-info.class`, compiled against the real `:kotlin-stdlib` jar, so every module
+that reads them waits for the full standard library compile.
+
+```
+-Pkosabi.compileClasspathSubstitutions=:kotlin-stdlib-jdk7=:kotlin-stdlib,:kotlin-stdlib-jdk8=:kotlin-stdlib
+```
+
+In each project where the plugin is active (a Kotlin JVM module, or a multiplatform module listed in
+the modes file), Gradle then replaces each shell on every compile classpath (`compileClasspath`
+and every `<name>CompileClasspath`) with its project. Runtime classpaths and published variants keep
+the shell. The shells and their replacement projects keep their own classpaths, because a shell's
+module-info compile reads the shells it requires. The ABI tasks take the entries as an input.
+
+Both sides are project paths of this build. A shell is named once, never replaces itself, and is no
+other entry's replacement. After every project is evaluated, and at the latest before any task
+runs, each shell must be a Kotlin JVM or Java project with no main sources or resources (in any
+language) that re-exports its replacement (an api dependency on it, or on a shell with the same
+replacement), since runtime classpaths keep the shell. Its api dependencies must be plain dependencies on its replacement or on a shell with
+the same replacement (no configuration, attributes, capabilities, artifacts, excludes or
+`isTransitive = false`), or api dependencies of the replacement's JVM variants too, declared the
+same way, and its dependency constraints must be the replacement's too.
+Otherwise the build fails at configuration time, because the substitution would hide classes or
+change versions on the consumers' compile classpaths. The shells' sources are a configuration
+input: adding one fails the next build even when it reuses a configuration cache entry.
+
+A shell whose main sources or resources come from a task, or that is not configured in the build
+(configure on demand), also fails. Not checked: anything the shell's `jar` task adds beyond its
+main source set (another source set's output, such as `java9` beyond its `module-info.class`, or
+`jar { from(...) }`). A consumer that compiles its own
+`module-info.java` that requires a shell's module no longer finds that module, and javac fails.
 
 ## Results
 

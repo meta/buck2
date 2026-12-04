@@ -103,6 +103,12 @@ abstract class KosabiAbiTask : DefaultTask() {
   @get:Input abstract val completeClasspath: Property<Boolean>
 
   /**
+   * The `<shell>=<project>` `kosabi.compileClasspathSubstitutions` entries applied to this module's
+   * compile classpaths.
+   */
+  @get:Input abstract val compileSubstitutions: ListProperty<String>
+
+  /**
    * Java ABI of a mixed module: "javac" (full classes) or "stripped" (javac on body-stripped
    * copies).
    */
@@ -439,6 +445,7 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.compilerClasspath.from(compilerClasspath)
       p.depAliases.from(depAliases)
       p.substitutions.set(substitutions)
+      p.compileSubstitutions.set(compileSubstitutions)
       p.fragmentSources.set(fragmentSources)
       p.defaultFragment.set(defaultFragment)
       if (standInList.isPresent) p.standInList.set(standInList)

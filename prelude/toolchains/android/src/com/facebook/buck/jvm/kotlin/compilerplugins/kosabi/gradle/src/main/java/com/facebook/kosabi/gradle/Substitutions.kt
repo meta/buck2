@@ -239,6 +239,17 @@ internal object Substitutions {
     }
   }
 
+  /** The paths of [Params.sources]' files, sorted. */
+  abstract class SourceFiles : ValueSource<List<String>, SourceFiles.Params> {
+    interface Params : ValueSourceParameters {
+      val sources: ConfigurableFileCollection
+    }
+
+    override fun obtain(): List<String> {
+      return parameters.sources.files.map { it.path }.sorted()
+    }
+  }
+
   /** The names of [Params.missing] that one module's sources use. */
   abstract class Used : ValueSource<List<String>, Used.Params> {
     interface Params : ValueSourceParameters {

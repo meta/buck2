@@ -43,6 +43,11 @@ internal object ReuseKey {
     add(md, "kosabi-reuse-v2")
     add(md, "mode=" + p.mode.get())
     add(md, "complete=" + p.completeClasspath.get())
+    add(
+        md,
+        "compileSubstitutions=" +
+            p.compileSubstitutions.getOrElse(emptyList()).sorted().joinToString(","),
+    )
     add(md, "fragments=" + p.fragmentSources.getOrElse(emptyList()).joinToString("\u0000"))
     add(md, "defaultFragment=" + p.defaultFragment.getOrElse(""))
     add(md, "headerModeType=" + p.headerModeType.getOrElse(""))

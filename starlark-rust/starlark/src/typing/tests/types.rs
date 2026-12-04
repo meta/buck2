@@ -213,6 +213,36 @@ def test(e: MyEnum):
     );
 }
 
+/// What the type of a record type and of an enum type, the values that are types, prints as.
+#[test]
+fn test_type_of_a_record_type_and_an_enum_type() {
+    let a = Assert::new();
+    a.fail(
+        r#"
+MyRec = record(a = int)
+
+def takes(x: int):
+    pass
+
+def test():
+    takes(MyRec)
+"#,
+        "Expected type `int` but got `record[MyRec]`",
+    );
+    a.fail(
+        r#"
+MyEnum = enum("a", "b")
+
+def takes(x: int):
+    pass
+
+def test():
+    takes(MyEnum)
+"#,
+        "Expected type `int` but got `enum[MyEnum]`",
+    );
+}
+
 #[test]
 fn test_list_too_many_type_params() {
     let a = Assert::new();

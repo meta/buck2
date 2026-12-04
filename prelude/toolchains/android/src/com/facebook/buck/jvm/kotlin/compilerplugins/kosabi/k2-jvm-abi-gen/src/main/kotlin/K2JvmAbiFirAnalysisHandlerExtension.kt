@@ -167,16 +167,9 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           }
 
   /**
-   * Whether an override whose return-value status depends on an unreadable member fails the ABI
-   * (`unknownReturnValueStatus=fail`) instead of getting `MustUse`.
-   */
-  private fun unknownReturnValueStatusFails(configuration: CompilerConfiguration): Boolean =
-      configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == "fail"
-
-  /**
-   * Whether such an override keeps the status this compile resolved
-   * (`unknownReturnValueStatus=resolved`) unless the compile sees that the hidden member's module
-   * has the checker.
+   * Whether an override whose return-value status depends on an unreadable member keeps the status
+   * this compile resolved (`unknownReturnValueStatus=resolved`) unless the compile sees that the
+   * hidden member's module has the checker.
    */
   private fun unknownReturnValueStatusResolved(configuration: CompilerConfiguration): Boolean =
       configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == "resolved"
@@ -309,17 +302,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       }
 
       // Reads the supertypes as resolution saw them, so it runs before missing ones are stripped.
-      val unknownReturnValueStatusFails = unknownReturnValueStatusFails(configuration)
       val unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration)
       pipeline.returnValueStatus.repair(
           analysisResults,
           record =
-              unknownReturnValueStatusFails ||
-                  unknownReturnValueStatusResolved ||
+              unknownReturnValueStatusResolved ||
                   AbiRepairPolicy.parse(
                       configuration.get(K2JvmAbiConfigurationKeys.ABI_VALIDATION_MODE),
                   ) != AbiRepairPolicy.OFF,
-          dependents = unknownReturnValueStatusFails,
           resolved = unknownReturnValueStatusResolved,
           standInPaths = standIns.paths,
       )
@@ -969,7 +959,6 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         uncomputedApplierSeverity =
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
         draft = configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
-        unknownReturnValueStatusFails = unknownReturnValueStatusFails(configuration),
         unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration),
     )
     if (

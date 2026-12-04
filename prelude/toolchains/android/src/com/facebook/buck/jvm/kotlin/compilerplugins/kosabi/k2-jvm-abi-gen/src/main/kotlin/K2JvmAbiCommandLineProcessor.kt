@@ -199,20 +199,19 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
 
     val UNKNOWN_RETURN_VALUE_STATUS_OPTION: CliOption = CliOption(
         "unknownReturnValueStatus",
-        "fail|mustUse|resolved",
+        "mustUse|resolved",
         "What to do with an override whose return-value status depends on a member that is not " +
             "on the source-only ABI classpath, so that a class-ABI build can write another " +
-            "status. `fail` reports it as an error (a warning in `abiValidationMode=warn` and in " +
-            "drafts) instead of writing an ABI that may differ from the class ABI. `mustUse` " +
-            "writes `MustUse`, never laxer than the class ABI, and reports it only under " +
-            "`abiValidationMode`. `resolved` writes the status this compile resolved, which " +
-            "takes the hidden member to have the default status of its module: exact where the " +
-            "providing module does not enable `-Xreturn-value-checker`, possibly laxer than the " +
-            "class ABI where it does. Where this compile sees that it does (a stand-in source " +
-            "of the hidden class's package carries `@MustUseReturnValues` or " +
+            "status. `mustUse` writes `MustUse`, never laxer than the class ABI, and reports it " +
+            "only under `abiValidationMode`. `resolved` writes the status this compile resolved, " +
+            "which takes the hidden member to have the default status of its module: exact where " +
+            "the providing module does not enable `-Xreturn-value-checker`, possibly laxer than " +
+            "the class ABI where it does. Where this compile sees that it does (a stand-in " +
+            "source of the hidden class's package carries `@MustUseReturnValues` or " +
             "`@IgnorableReturnValue`, or a readable class between the override and the hidden " +
             "member has a member of its own that is `MustUse` or `ExplicitlyIgnorable`), " +
-            "`resolved` writes the `mustUse` status and reports a warning. Default is `mustUse`.",
+            "`resolved` writes the `mustUse` status and reports a warning (an error under " +
+            "`abiValidationMode=error`, unless `draft=true`). Default is `mustUse`.",
         false,
     )
 
@@ -400,9 +399,9 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           )
       DRAFT_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.DRAFT, value == "true")
       UNKNOWN_RETURN_VALUE_STATUS_OPTION -> {
-        if (value != "fail" && value != "mustUse" && value != "resolved") {
+        if (value != "mustUse" && value != "resolved") {
           throw CliOptionProcessingException(
-              "Unknown unknownReturnValueStatus: $value (expected fail|mustUse|resolved)",
+              "Unknown unknownReturnValueStatus: $value (expected mustUse|resolved)",
           )
         }
         configuration.put(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS, value)

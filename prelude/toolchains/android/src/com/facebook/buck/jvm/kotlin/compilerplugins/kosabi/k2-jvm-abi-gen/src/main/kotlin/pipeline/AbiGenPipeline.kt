@@ -1501,7 +1501,6 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       keptBodyStubCheck: Boolean = true,
       uncomputedApplierSeverity: String? = null,
       draft: Boolean = false,
-      unknownReturnValueStatusFails: Boolean = false,
       unknownReturnValueStatusResolved: Boolean = false,
   ) {
     // A draft ABI only has to serve signature resolution for consumers whose own ABI is checked
@@ -1694,39 +1693,17 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       )
     }
 
-    // Unconditional with `unknownReturnValueStatus=fail`, with the escape hatch of Assertion 2:
-    // every override whose return-value status depends on a member off the source-only ABI
-    // classpath. A class-ABI build writes the status that member gives it, which this compile
-    // cannot read, so no status written here is known to equal it.
-    if (unknownReturnValueStatusFails) {
-      val severity = missingDependency(
-          if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-          else CompilerMessageSeverity.ERROR,
-      )
-      for (status in repairLog.unknownReturnValueStatuses) {
-        messageCollector.report(
-            severity,
-            "Kosabi ABI validation: the return-value status of `${status.owner}.${status.member}` " +
-                "depends on ${status.inheritedFrom()}. A class-ABI build writes the status that " +
-                "member gives it, which this compile cannot read, so this ABI may differ from the " +
-                "class ABI (this compile resolved `${status.computed}`, the ABI would carry " +
-                "`${status.emitted}`). Add ${status.provider()} to THIS target's " +
-                "`source_only_abi_deps` (or pass its sources as stand-ins), or pass " +
-                "`unknownReturnValueStatus=mustUse` to accept a status never laxer than the " +
-                "class ABI. ${status.marker()}",
-        )
-      }
-    }
-
     // Unconditional with `unknownReturnValueStatus=resolved`: every override that kept the
-    // `mustUse`
-    // status because this compile saw that the hidden member's module has the checker.
+    // `mustUse` status because this compile saw that the hidden member's module has the checker.
     if (unknownReturnValueStatusResolved) {
+      val resolvedSeverity =
+          if (policy == AbiRepairPolicy.ERROR) missingDependency(CompilerMessageSeverity.ERROR)
+          else CompilerMessageSeverity.WARNING
       for (status in repairLog.unknownReturnValueStatuses) {
         val evidence =
             status.evidence ?: "the members its class implements by delegation could not be read"
         messageCollector.report(
-            CompilerMessageSeverity.WARNING,
+            resolvedSeverity,
             "Kosabi ABI validation: the return-value status of `${status.owner}.${status.member}` " +
                 "depends on ${status.inheritedFrom()}, and $evidence, so that member may not have " +
                 "the default status that `unknownReturnValueStatus=resolved` assumes. " +
@@ -1905,12 +1882,11 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // Assertion 7: every return-value status ReturnValueStatusStage changed. Such a member may
     // inherit its status from a member that is not on the source-only ABI classpath, so the stage
     // wrote `MustUse` over the status the compiler resolved here, never laxer than the class ABI.
-    // With `unknownReturnValueStatus=fail` or `resolved` these were reported above, before the
-    // policy check.
-    if (unknownReturnValueStatusFails || unknownReturnValueStatusResolved) return
+    // With `unknownReturnValueStatus=resolved` these were reported above, before the policy check.
+    if (unknownReturnValueStatusResolved) return
     for (status in repairLog.unknownReturnValueStatuses) {
       messageCollector.report(
-          severity,
+          missingDependency(severity),
           "Kosabi ABI validation: `${status.owner}.${status.member}` may inherit its " +
               "return-value status from ${status.inheritedFrom()}. `${status.emitted}` was " +
               "emitted where this compile resolved `${status.computed}`; a class-ABI build " +

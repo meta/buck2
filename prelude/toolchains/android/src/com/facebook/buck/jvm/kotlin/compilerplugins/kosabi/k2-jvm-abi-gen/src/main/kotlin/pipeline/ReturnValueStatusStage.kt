@@ -93,10 +93,7 @@ const val RETURN_VALUE_STATUS_INJECTED_FAILURES_PROPERTY =
  * writes `MustUse` too. This ABI is then never laxer than the class ABI; it is stricter where the
  * hidden member is not `MustUse`. With validation on, every changed status is recorded in
  * [AbiGenRepairLog] so [ValidationStage] can name it with the unreadable class; adding the target
- * that provides that class to this target's `source_only_abi_deps` makes the status exact. Where
- * the ABI has to equal the class ABI (`unknownReturnValueStatus=fail`), every status that depends
- * on an unreadable member is recorded instead, changed or not: `MustUse` is then wrong where the
- * hidden member is not `MustUse`, and so is the compiler's status where it is.
+ * that provides that class to this target's `source_only_abi_deps` makes the status exact.
  *
  * With `unknownReturnValueStatus=resolved` an override keeps the status the compiler resolved, as
  * if the hidden member had the default status of its module, which it has where that module does
@@ -114,13 +111,12 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
 
   /**
    * Must run on the resolved FIR, before any stage edits supertypes. [record] keeps every changed
-   * status for [ValidationStage], or with [dependents] every status that depends on an unreadable
-   * member.
+   * status for [ValidationStage], or with [resolved] every status that fell back to `MustUse` on
+   * checker evidence.
    */
   fun repair(
       analysisResults: FrontendOutputCompat,
       record: Boolean,
-      dependents: Boolean = false,
       resolved: Boolean = false,
       standInPaths: Set<String> = emptySet(),
   ) {
@@ -145,7 +141,6 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
           output.session,
           output.scopeSession,
           record,
-          dependents,
           resolved,
           standInEvidence,
           injectedFailures,
@@ -259,7 +254,6 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
       val session: FirSession,
       val scopeSession: ScopeSession,
       val record: Boolean,
-      val dependents: Boolean,
       val resolved: Boolean,
       val standInEvidence: Map<FqName, String>,
       val injectedFailures: Set<String>,
@@ -272,7 +266,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
 
     /** The members this stage reports and gives their delegated copies' status. */
     private val tracked
-      get() = if (dependents || resolved) dependent else changed
+      get() = if (resolved) dependent else changed
 
     /** The first unreadable class a class is or reaches, or `null` if it reaches none. */
     private val unreadableClass = HashMap<ClassId, String?>()
@@ -490,7 +484,7 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
             "could not replace the return-value status $current with $status",
         )
         // The member keeps `current`: record what the ABI emits, so reports and delegated copies
-        // match it, and `unknownReturnValueStatus=fail` still fails it.
+        // match it under `resolved`.
         dependent[member] = Change(owner, current, current, origins, evidence)
         return
       }

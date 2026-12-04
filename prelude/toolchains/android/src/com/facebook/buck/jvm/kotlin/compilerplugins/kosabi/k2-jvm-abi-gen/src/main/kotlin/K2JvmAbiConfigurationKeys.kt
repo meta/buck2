@@ -75,8 +75,7 @@ object K2JvmAbiConfigurationKeys {
       CompilerConfigurationKey.create("-jvm-default modes of stand-in sources by path prefix")
 
   /**
-   * `fail`, `mustUse` or `resolved`, see
-   * [K2JvmAbiCommandLineProcessor.UNKNOWN_RETURN_VALUE_STATUS_OPTION].
+   * `mustUse` or `resolved`, see [K2JvmAbiCommandLineProcessor.UNKNOWN_RETURN_VALUE_STATUS_OPTION].
    */
   val UNKNOWN_RETURN_VALUE_STATUS: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create(

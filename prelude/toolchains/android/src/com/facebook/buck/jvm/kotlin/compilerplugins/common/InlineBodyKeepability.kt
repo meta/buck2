@@ -46,6 +46,7 @@ import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirResolvedDeclarationStatus
 import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
+import org.jetbrains.kotlin.fir.declarations.FirValueParameter
 import org.jetbrains.kotlin.fir.declarations.utils.effectiveVisibility
 import org.jetbrains.kotlin.fir.declarations.utils.isConst
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
@@ -2072,6 +2073,9 @@ class InlineBodyKeepability(
     // First failing element, for diagnostics.
     var rejectDetail: String? = null
     private val whenMappingsReject by lazy { whenMappingsRejectReason(function) }
+    // Whether the visit is inside a value parameter: its default value converts without
+    // `foldOwnConsts`.
+    private var inValueParameter = 0
     // The class references of the annotations written on the types visited so far (`@A T`).
     private val typeAnnotationClassRefs: MutableSet<FirTypeRef> =
         Collections.newSetFromMap(IdentityHashMap())
@@ -2083,7 +2087,9 @@ class InlineBodyKeepability(
       }
       keepable = isAllowed(element) && (!lowerableOnly || isLowerable(element))
       if (!keepable && rejectDetail == null) rejectDetail = describeReject(element)
+      if (element is FirValueParameter) inValueParameter++
       element.acceptChildren(this)
+      if (element is FirValueParameter) inValueParameter--
     }
 
     private fun isAllowed(element: FirElement): Boolean =
@@ -2342,6 +2348,16 @@ class InlineBodyKeepability(
                   (status.visibility == Visibilities.Protected &&
                       (function.status as? FirResolvedDeclarationStatus)?.visibility !=
                           Visibilities.Protected))
+      // A healthy `const val` read folds to its literal in the full compile and in the restored
+      // body (k2-jvm-abi-gen's `foldOwnConsts`): it needs neither an accessor nor the property.
+      if (
+          inValueParameter == 0 &&
+              callable is FirPropertySymbol &&
+              callable.fir.isConst &&
+              isHealthyConst(callable.fir)
+      ) {
+        return true
+      }
       if (status == null || (status.effectiveVisibility.privateApi && !throughAccessor)) {
         return false
       }

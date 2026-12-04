@@ -45,6 +45,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
+use buck2_common::cas_digest::file_digest_interner;
 use buck2_common::liveliness_observer::LivelinessObserverSync;
 use buck2_common::memory;
 use buck2_common::tenant::tenant_instance_id;
@@ -452,7 +453,7 @@ async fn run_paging(
     // Drain queued state changes before returning freed memory to the OS.
     let _ = dice.metrics();
     if work.evicts(dice.eviction_policy()) && !cancelled() {
-        compact_after_eviction(dice);
+        compact_after_eviction(dice, cancelled).await;
     }
     memory::purge_jemalloc()?;
     Ok(())
@@ -1205,13 +1206,28 @@ pub(crate) async fn evict_lru_measured(
 /// Where the engine is set to compact what it retains (`hydration.compact_retained_memory`),
 /// releases what is held outside the graph for the values an eviction dropped. For after the
 /// eviction, and before the purge that follows it.
-fn compact_after_eviction(dice: &Dice) {
+async fn compact_after_eviction(dice: &Dice, cancelled: PageOutCancel) {
     if !dice.compacts_retained_memory() {
         return;
     }
     // The interner of action directories keeps the allocation of every directory that its
     // containment cache names, and its map keeps the capacity it grew to.
     buck2_execute::directory::INTERNER.shrink_to_fit();
+    // The interner of file digests keeps an entry for every digest a row on disk holds, where
+    // the computation first to construct the digest allocated it.
+    let start = Instant::now();
+    let moved = tokio::task::spawn_blocking(move || {
+        let _no_thread_cache = memory::ThreadCacheDisabled::enter();
+        file_digest_interner().reallocate_paged(cancelled)
+    })
+    .await;
+    match moved {
+        Ok(moved) => tracing::info!(
+            reallocate_us = (Instant::now() - start).as_micros() as u64,
+            "Reallocated {moved} file digest entries",
+        ),
+        Err(e) => tracing::warn!("Reallocating file digest entries did not complete: {e}"),
+    }
 }
 
 /// Runs `eviction`, which evicts dep-file entries and then backed values of the graph and
@@ -1232,7 +1248,7 @@ async fn measure_eviction(
     // there is nothing to release, and compacting would only cost the build what the
     // interners remember.
     if evicted > 0 || dep_file_entries > 0 {
-        compact_after_eviction(dice);
+        compact_after_eviction(dice, || false).await;
     }
     let eviction_us = (Instant::now() - start).as_micros() as u64;
     let purge_start = Instant::now();

@@ -23,6 +23,7 @@ use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
 use buck2_hash::BuckDashMap;
+use dashmap::mapref::entry::Entry;
 use derive_more::Display;
 use dupe::Dupe;
 use pagable::Pagable;
@@ -517,6 +518,8 @@ impl StripedCounter {
 enum Paged {
     No,
     Yes,
+    /// As `Yes`, and [`DigestInterner::reallocate_paged`] has moved the entry.
+    Reallocated,
 }
 
 /// What a stash registers to be handed its records: see [`DigestInterner::add_stash_collector`].
@@ -793,6 +796,47 @@ impl DigestInterner {
             *entry.value_mut() = Paged::Yes;
             self.paged.add(1);
         }
+    }
+
+    /// Moves to a new allocation every entry that a row on disk holds, that nothing but the
+    /// table refers to, and that has not been moved before. Such an entry stays for as long as
+    /// the daemon runs, where the computation first to construct the digest allocated it:
+    /// among the values an eviction drops, whose memory the allocator then cannot return. The
+    /// new entries are allocated together, by the calling thread.
+    ///
+    /// Walks the table once, and then takes a shard's write lock for each entry it moves.
+    /// Stops before the next entry once `cancelled`, leaving the rest for the next call.
+    /// Returns how many entries it moved.
+    pub fn reallocate_paged(&self, cancelled: impl Fn() -> bool) -> u64 {
+        // Bare `Arc`s, which never reach `dropped`.
+        let unmoved: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| *entry.value() == Paged::Yes && Arc::count(&entry.key().0) == 1)
+            .map(|entry| entry.key().0.clone())
+            .collect();
+        let mut moved = 0;
+        for old in unmoved {
+            if cancelled() {
+                break;
+            }
+            let new = Arc::new(TrackedFileDigestInner::new(old.data.dupe(), 0));
+            if let Entry::Occupied(entry) = self.entries.entry(InternedDigest(new.clone()))
+                && Arc::ptr_eq(&entry.key().0, &old)
+                // The table's reference and `old`. A handle is made of the table's reference
+                // under the shard's lock, which the entry holds, so none is made until the
+                // table refers to `new`, and what `old` records does not change meanwhile.
+                && Arc::count(&old) == 2
+            {
+                let expires = old.expires.load(Ordering::Relaxed);
+                new.expires.store(expires, Ordering::Relaxed);
+                let stash = old.stash.load(Ordering::Relaxed);
+                new.stash.store(stash, Ordering::Relaxed);
+                entry.replace_entry(Paged::Reallocated);
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Called for every handle drop. Removes the entry when this handle is the last one and
@@ -1227,6 +1271,41 @@ mod tests {
         assert_eq!(table.stats().paged, 1);
         assert_eq!(table.sweep(drop_unreferenced).0.swept, 0);
         assert!(table.get(&data).is_some());
+    }
+
+    #[test]
+    fn test_an_entry_only_a_page_refers_to_is_reallocated_once() {
+        let table = DigestInterner::new();
+        let data = digest_of(b"test_an_entry_only_a_page_refers_to_is_reallocated_once");
+        let unpaged = digest_of(b"test_an_entry_only_a_page_refers_to_is_reallocated_once 2");
+        let expiry = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(4);
+
+        let handle = table.intern(data.dupe(), expiry.as_second());
+        let original = Arc::as_ptr(&handle.inner);
+        drop(table.intern(unpaged.dupe(), expiry.as_second()));
+        assert_eq!(table.reallocate_paged(|| false), 0, "no row holds either");
+
+        table.page_out(&data);
+        assert_eq!(table.reallocate_paged(|| false), 0, "a handle refers to it");
+        assert!(std::ptr::eq(Arc::as_ptr(&handle.inner), original));
+        drop(handle);
+        assert_eq!(table.reallocate_paged(|| true), 0, "cancelled");
+
+        assert_eq!(table.reallocate_paged(|| false), 1);
+        let handle = table.get(&data).expect("the page holds it");
+        let moved = Arc::as_ptr(&handle.inner);
+        assert!(!std::ptr::eq(moved, original));
+        assert_eq!(
+            handle.inner.expires.load(Ordering::Relaxed),
+            expiry.as_second()
+        );
+        drop(handle);
+        assert_eq!(table.stats().paged, 1);
+        assert_eq!(table.stats().entries, 2);
+
+        assert_eq!(table.reallocate_paged(|| false), 0, "moved once");
+        let handle = table.get(&data).expect("the page holds it");
+        assert!(std::ptr::eq(Arc::as_ptr(&handle.inner), moved));
     }
 
     #[test]

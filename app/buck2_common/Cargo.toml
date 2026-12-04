@@ -28,6 +28,7 @@ buck2_wrapper_common.workspace = true
 bytes.workspace = true
 compact_str.workspace = true
 ctor.workspace = true
+dashmap.workspace = true
 derivative.workspace = true
 derive_more.workspace = true
 dice.workspace = true

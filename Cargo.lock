@@ -1841,6 +1841,7 @@ dependencies = [
  "bytes",
  "compact_str",
  "ctor",
+ "dashmap 6.2.1",
  "derivative",
  "derive_more 2.1.1",
  "dice",

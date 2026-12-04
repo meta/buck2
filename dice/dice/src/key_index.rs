@@ -9,7 +9,9 @@
  */
 
 use std::array;
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
+use std::ops::Deref;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
@@ -32,6 +34,21 @@ use crate::storage::DiceStorage;
 
 const KEY_BY_INDEX_BUCKETS: usize =
     lock_free_vec::buckets_for_max_capacity(DiceKeyIndex::MAX_INDEX_IN_SHARD as usize + 1);
+
+/// A key in the index, for a short look at it. It is not `Send`, so that none is held across
+/// an await: whoever needs the key for longer takes a reference of their own, with `dupe`.
+pub(crate) struct KeyRef<'a> {
+    key: &'a DiceKeyErased,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Deref for KeyRef<'_> {
+    type Target = DiceKeyErased;
+
+    fn deref(&self) -> &DiceKeyErased {
+        self.key
+    }
+}
 
 /// We bound each shard to only store up to u32 size entry. Together with `SHARDS`s shards, this
 /// is capable to ~4 billion keys. After which point, it is probably too large for DICE to
@@ -184,12 +201,16 @@ impl DiceKeyIndex {
         self.index(CowDiceKeyHashed::key(key))
     }
 
-    pub(crate) fn get(&self, key: DiceKey) -> &DiceKeyErased {
+    pub(crate) fn get(&self, key: DiceKey) -> KeyRef<'_> {
         let unpack = DiceKeyUnpacked::unpack(key);
-        self.shards[unpack.shard_index as usize]
+        let key = self.shards[unpack.shard_index as usize]
             .key_by_index
             .get(unpack.index_in_shard as usize)
-            .unwrap()
+            .unwrap();
+        KeyRef {
+            key,
+            _not_send: PhantomData,
+        }
     }
 }
 
@@ -408,6 +429,33 @@ mod tests {
     use crate::key_index::DiceKeyIndex;
     use crate::key_index::DiceKeyUnpacked;
 
+    #[derive(
+        Hash, Clone, Copy, Dupe, Eq, PartialEq, Allocative, Display, Debug, Pagable
+    )]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct TestKey(u64);
+
+    #[async_trait]
+    impl Key for TestKey {
+        type Value = ();
+
+        async fn compute(
+            &self,
+            _ctx: &mut DiceComputations,
+            _cancellations: &CancellationContext,
+        ) -> Self::Value {
+            unimplemented!("not needed")
+        }
+
+        fn equality_behavior() -> crate::EqualityBehavior<Self::Value> {
+            crate::EqualityBehavior::Compare(|_x, _y| unimplemented!("not needed"))
+        }
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+    }
+
     #[test]
     fn age_buckets_preserve_recent_order_and_cover_the_batch_range() {
         let accesses = AccessTracker::new();
@@ -459,33 +507,6 @@ mod tests {
 
     #[test]
     fn test() {
-        #[derive(
-            Hash, Clone, Copy, Dupe, Eq, PartialEq, Allocative, Display, Debug, Pagable
-        )]
-        #[pagable_typetag(DiceKeyDyn)]
-        struct TestKey(u64);
-
-        #[async_trait]
-        impl Key for TestKey {
-            type Value = ();
-
-            async fn compute(
-                &self,
-                _ctx: &mut DiceComputations,
-                _cancellations: &CancellationContext,
-            ) -> Self::Value {
-                unimplemented!("not needed")
-            }
-
-            fn equality_behavior() -> crate::EqualityBehavior<Self::Value> {
-                crate::EqualityBehavior::Compare(|_x, _y| unimplemented!("not needed"))
-            }
-
-            fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
-                NoValueSerialize::<Self::Value>::new()
-            }
-        }
-
         let key_index = DiceKeyIndex::default();
         let mut max_index = 0;
 

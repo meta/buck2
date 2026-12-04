@@ -259,7 +259,7 @@ impl DiceTaskWorker {
             match result.value.into_valid_value() {
                 Ok(value) => {
                     let v = self.eval.version_state.get_version();
-                    let key = self.eval.dice.key_index.get(self.k);
+                    let key = self.eval.dice.key_index.get(self.k).dupe();
                     if let Some(stale) = candidate.as_ref()
                         && !key.equality_is_always_unequal()
                     {
@@ -352,15 +352,15 @@ impl DiceTaskWorker {
             .pagable_storage
             .as_ref()
             .expect("paged-out lookup result requires DiceStorage to be configured");
-        let key_dyn = self.eval.dice.key_index.get(self.k);
+        let key_dyn = self.eval.dice.key_index.get(self.k).dupe();
         let hydrate_start = Instant::now();
-        let hydrated = storage.hydrate(key_dyn, data_key).await?;
+        let hydrated = storage.hydrate(&key_dyn, data_key).await?;
         let value = hydrated.value.dupe();
         // Forward the phase so consumers can place hydration relative to dependency and compute
         // work.
         if let Some(activation_tracker) = self.eval.user_data.activation_tracker.as_ref() {
             activation_tracker.key_paged_in(
-                DynKey::ref_cast(key_dyn),
+                DynKey::ref_cast(&key_dyn),
                 hydrate_start,
                 hydrate_start.elapsed(),
                 phase,
@@ -458,11 +458,15 @@ async fn check_dependency(
 ) -> CheckDependencyResult {
     // A projection task recomputes the projection from its base's value and cannot fail, so a
     // base that would have to be read is read here, where a failed read has an answer.
-    if let DiceKeyErased::Projection(proj) = eval.dice.key_index.get(edge.key) {
+    let projection_base = match &*eval.dice.key_index.get(edge.key) {
+        DiceKeyErased::Projection(proj) => Some(proj.base()),
+        DiceKeyErased::Key(_) => None,
+    };
+    if let Some(projection_base) = projection_base {
         // The checked key waits for the base here on the projection's behalf, so the wait is
         // registered as its own: it is the one stuck if the base in turn waits on it. A cycle
         // fails this wait like the one on the dep itself below.
-        let base = match eval.bring_up_to_date(proj.base(), parent_key).await {
+        let base = match eval.bring_up_to_date(projection_base, parent_key).await {
             Ok(base) => base,
             Err(CycleError { .. }) => return CheckDependencyResult::Changed,
         };
@@ -485,7 +489,7 @@ async fn check_dependency(
                 ProjectionValidation::NeedsRecompute => {
                     if !eval
                         .page_in(ValueDemand {
-                            key: proj.base(),
+                            key: projection_base,
                             parent_key,
                         })
                         .await

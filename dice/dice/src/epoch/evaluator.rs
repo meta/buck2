@@ -228,7 +228,7 @@ impl TransactionData {
 
     pub(crate) fn storage_type(&self, key: DiceKey) -> StorageType {
         let key_erased = self.dice.key_index.get(key);
-        match key_erased {
+        match &*key_erased {
             DiceKeyErased::Key(k) => k.storage_type(),
             DiceKeyErased::Projection(p) => p.proj().storage_type(),
         }
@@ -273,8 +273,8 @@ impl TransactionData {
             .as_ref()
             .expect("paged-out values require storage");
         let start = Instant::now();
-        let key_dyn = self.dice.key_index.get(key);
-        let outcome = match storage.hydrate(key_dyn, paged_out.data_key).await {
+        let key_dyn = self.dice.key_index.get(key).dupe();
+        let outcome = match storage.hydrate(&key_dyn, paged_out.data_key).await {
             Ok(hydrated) => {
                 let resident = hydrated.value.dupe();
                 self.dice
@@ -282,7 +282,7 @@ impl TransactionData {
                     .rehydrate(key, paged_out.data_key, hydrated);
                 if let Some(tracker) = self.user_data.activation_tracker.as_ref() {
                     tracker.key_paged_in(
-                        DynKey::ref_cast(key_dyn),
+                        DynKey::ref_cast(&key_dyn),
                         start,
                         start.elapsed(),
                         PageInPhase::ValueDemand,
@@ -365,7 +365,7 @@ impl TransactionData {
         state: DiceWorkerStateEvaluating,
         own_sources: InvalidationSources,
     ) -> WorkerResult<DiceWorkerStateFinishedEvaluating> {
-        let key_erased = self.dice.key_index.get(key);
+        let key_erased = self.dice.key_index.get(key).dupe();
 
         match key_erased {
             DiceKeyErased::Key(key_dyn) => {
@@ -476,7 +476,8 @@ impl TransactionData {
         base_revision: Option<Revision>,
         base_invalidation_sources: InvalidationSources,
     ) -> KeyEvaluationResult {
-        let DiceKeyErased::Projection(proj) = self.dice.key_index.get(key) else {
+        let key_erased = self.dice.key_index.get(key);
+        let DiceKeyErased::Projection(proj) = &*key_erased else {
             unreachable!("cannot evaluate async keys synchronously")
         };
         let ctx = DiceProjectionComputations {

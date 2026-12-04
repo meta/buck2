@@ -655,7 +655,7 @@ internal class InlineBodyStage : AbiGenStage {
               },
               null,
           )
-          buildLocalClassFakeOverrides(restoredIrFunctions, pluginContext)
+          buildLocalClassFakeOverrides(restoredIrFunctions, moduleFragment, pluginContext)
           resolveFakeOverrideSymbols(restoredIrFunctions)
           // Module-scope bodies can carry calls whose callee is an unbound fake override
           // (inherited member): nothing downstream can resolve the owner and the JVM
@@ -864,6 +864,7 @@ internal class InlineBodyStage : AbiGenStage {
    */
   private fun buildLocalClassFakeOverrides(
       functions: Collection<IrSimpleFunction>,
+      moduleFragment: IrModuleFragment,
       pluginContext: IrPluginContext,
   ) {
     val localClasses = mutableListOf<IrClass>()
@@ -899,12 +900,23 @@ internal class InlineBodyStage : AbiGenStage {
               null,
           )
       // JVM: generic clashes from one supertype are allowed, and published API overrides from
-      // other modules are not.
+      // other modules are not. Kotlin 2.5 adds the leaf module's descriptor, which fir2ir takes
+      // from the module fragment.
       val strategyConstructor =
           Class.forName("org.jetbrains.kotlin.fir.backend.Fir2IrFakeOverrideStrategy")
               .constructors
-              .firstOrNull { it.parameterCount == 3 } ?: return
-      val strategy = strategyConstructor.newInstance(true, true, delegatedStrategy)
+              .firstOrNull { it.parameterCount == 3 || it.parameterCount == 4 } ?: return
+      val strategy =
+          if (strategyConstructor.parameterCount == 4) {
+            strategyConstructor.newInstance(
+                true,
+                true,
+                delegatedStrategy,
+                moduleFragment.descriptor,
+            )
+          } else {
+            strategyConstructor.newInstance(true, true, delegatedStrategy)
+          }
       val typeSystem =
           Class.forName("org.jetbrains.kotlin.backend.jvm.JvmIrTypeSystemContext")
               .getConstructor(IrBuiltIns::class.java)

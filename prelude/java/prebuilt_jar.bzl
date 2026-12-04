@@ -17,6 +17,7 @@ load(
     ":java_providers.bzl",
     "ClasspathSnapshotGranularity",
     "JavaClasspathEntry",
+    "JavaPrebuiltJarInfo",
     "create_abi",
     "create_java_library_providers",
     "generate_java_classpath_snapshot",
@@ -112,6 +113,7 @@ def prebuilt_jar_impl(ctx: AnalysisContext) -> list[Provider]:
     ]
 
     return [
+        JavaPrebuiltJarInfo(binary_jar = binary_jar),
         java_library_info,
         java_packaging_info,
         global_code_info,

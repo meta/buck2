@@ -22,6 +22,7 @@ load(
     "KeystoreInfo",
 )
 load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
+load("@prelude//android:cpu_filters.bzl", "CPU_FILTER_FOR_PRIMARY_PLATFORM")
 load("@prelude//android:util.bzl", "package_validators_decorator")
 load("@prelude//java/utils:java_more_utils.bzl", "get_path_separator_for_exec_os")
 load("@prelude//target_stats:target_stats.bzl", "target_stats_aggregate_providers_and_subtargets")
@@ -119,9 +120,19 @@ def android_apk_impl(ctx: AnalysisContext) -> list[Provider]:
     )
     sub_targets.update(target_stats_subtargets)
 
+    no_dx_targets = set([target.label.raw_target() for target in ctx.attrs.no_dx])
+
     def apk_info(apk):
         return AndroidApkInfo(
             apk = apk,
+            compilation_deps = android_binary_info.deps_by_platform[android_binary_info.primary_platform],
+            native_compilation_deps = [
+                dep
+                for platform, deps in android_binary_info.deps_by_platform.items()
+                for dep in deps
+                if platform != CPU_FILTER_FOR_PRIMARY_PLATFORM or not ctx.attrs.cpu_filters or platform in ctx.attrs.cpu_filters
+            ],
+            compilation_jars = [dep.jar for dep in java_packaging_deps if dep.jar and dep.dex and dep.dex.dex.owner.raw_target() not in no_dx_targets],
             manifest = resources_info.manifest,
             materialized_artifacts = android_binary_info.materialized_artifacts,
             unstripped_shared_libraries = native_library_info.unstripped_shared_libraries,

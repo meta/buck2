@@ -168,6 +168,10 @@ JavaCompilingDepsTSet = transitive_set(
     },
 )
 
+JavaPrebuiltJarInfo = provider(
+    fields = {"binary_jar": provider_field(Artifact)},
+)
+
 JavaPackagingDep = record(
     label = Label,
     jar = Artifact | None,
@@ -248,8 +252,13 @@ JavaLibraryIntellijInfo = provider(
     fields = {
         # Directory containing external annotation jars
         "annotation_jars_dir": provider_field(typing.Any, default = None),  # ["artifact", None]
+        "compiler_deps": provider_field(JavaCompilingDepsTSet | None, default = None),
+        "compiler_deps_ordering": provider_field(str, default = "topological"),
+        "compiling_bootclasspath": provider_field(list[Artifact], default = []),
         # All the artifacts that were used in order to compile this library
         "compiling_classpath": provider_field(typing.Any, default = None),  # ["artifact"]
+        "compiling_java_version": provider_field(int | None, default = None),
+        "compiling_language": provider_field(str | None, default = None),
         "generated_sources": provider_field(typing.Any, default = None),  # ["artifact"]
         "lint_jar": provider_field(typing.Any, default = None),  # ["artifact"]
         # If this library has a jar_postprocessor, this is the jar prior to post-processing.
@@ -279,6 +288,8 @@ JavaCompileOutputs = record(
     used_jars_json = Artifact | None,
     compiler_class_to_source_map = field(Artifact | None, default = None),
     command_proto_json = field(Artifact | None, default = None),
+    compiler_deps = field(JavaCompilingDepsTSet | None, default = None),
+    compiler_deps_ordering = field(str, default = "topological"),
 )
 
 JavaProviders = record(
@@ -335,6 +346,8 @@ def make_compile_outputs(
     abi_compiler_depth: JavaCompilerDepth | None = None,
     command_proto_json: Artifact | None = None,
     class_names: Artifact | None = None,
+    compiler_deps: JavaCompilingDepsTSet | None = None,
+    compiler_deps_ordering: str = "topological",
 ) -> JavaCompileOutputs:
     expect(classpath_abi != None or classpath_abi_dir == None, "A classpath_abi_dir should only be provided if a classpath_abi is provided!")
     return JavaCompileOutputs(
@@ -358,6 +371,8 @@ def make_compile_outputs(
         used_jars_json = used_jars_json,
         compiler_class_to_source_map = compiler_class_to_source_map,
         command_proto_json = command_proto_json,
+        compiler_deps = compiler_deps,
+        compiler_deps_ordering = compiler_deps_ordering,
     )
 
 def create_abi(actions: AnalysisActions, class_abi_generator: Dependency, library: Artifact, keepSynthetic: bool = False) -> Artifact:
@@ -838,9 +853,14 @@ def create_java_library_providers(
     preprocessed_library: Artifact | None = None,
     used_jars_json: Artifact | None = None,
     dex_weight_factor: int = 1,
+    compiling_bootclasspath: list[Artifact] = [],
+    compiler_deps: JavaCompilingDepsTSet | None = None,
+    compiler_deps_ordering: str = "topological",
+    compiling_java_version: int | None = None,
+    compiling_language: str | None = None,
 ) -> (JavaLibraryInfo, JavaPackagingInfo, JavaGlobalCodeInfo, SharedLibraryInfo, ResourceInfo, LinkableGraph, TemplatePlaceholderInfo, JavaLibraryIntellijInfo):
     first_order_classpath_deps = filter(None, [x.get(JavaLibraryInfo) for x in declared_deps + exported_deps + runtime_deps])
-    first_order_classpath_libs = [dep.output_for_classpath_macro for dep in first_order_classpath_deps]
+    first_order_classpath_libs = filter(None, [dep.output_for_classpath_macro for dep in first_order_classpath_deps])
 
     compiling_deps = get_compiling_deps_tset(ctx.actions, declared_deps + exported_deps + provided_deps + exported_provided_deps)
     desugar_classpath = None
@@ -874,6 +894,11 @@ def create_java_library_providers(
 
     intellij_info = JavaLibraryIntellijInfo(
         compiling_classpath = [dep.full_library for dep in (list(compiling_deps.traverse()) if compiling_deps else [])],
+        compiling_bootclasspath = compiling_bootclasspath,
+        compiler_deps = compiler_deps,
+        compiler_deps_ordering = compiler_deps_ordering,
+        compiling_java_version = compiling_java_version,
+        compiling_language = compiling_language,
         generated_sources = generated_sources,
         annotation_jars_dir = annotation_jars_dir,
         lint_jar = lint_jar,

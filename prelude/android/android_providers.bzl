@@ -125,8 +125,11 @@ AndroidManifestInfo = provider(
 AndroidApkInfo = provider(
     fields = {
         "apk": provider_field(Artifact),
+        "compilation_deps": provider_field(list[Dependency] | None, default = None),
+        "compilation_jars": provider_field(list[Artifact] | None, default = None),
         "manifest": provider_field(Artifact),
         "materialized_artifacts": provider_field(list[Artifact]),
+        "native_compilation_deps": provider_field(list[Dependency] | None, default = None),
         "unstripped_shared_libraries": provider_field(Artifact | None, default = None),
     },
 )

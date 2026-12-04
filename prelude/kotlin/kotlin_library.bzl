@@ -504,6 +504,7 @@ def build_kotlin_library(
                 custom_jdk_info = custom_jdk_info,
                 additional_classpath_entries = all_additional_classpath_entries,
                 additional_compiled_srcs = kotlinc_classes,
+                compiling_language = "mixed",
                 generated_sources = filter(None, [kapt_generated_sources, ksp_generated_sources]),
                 extra_sub_targets = extra_sub_targets,
                 validation_deps_outputs = validation_deps_outputs,
@@ -630,6 +631,14 @@ def build_kotlin_library(
             )
             extra_sub_targets = extra_sub_targets | class_to_src_map_sub_targets
 
+            compiling_language = "kotlin"
+            for src in srcs:
+                if src.extension != ".kt":
+                    compiling_language = "mixed"
+                    break
+            if annotation_processor_properties.annotation_processors or ksp_annotation_processor_properties.annotation_processors:
+                compiling_language = "mixed"
+
             (
                 java_library_info,
                 java_packaging_info,
@@ -653,6 +662,11 @@ def build_kotlin_library(
                 sources_jar = sources_jar,
                 preprocessed_library = outputs.preprocessed_library if outputs else None,
                 used_jars_json = outputs.used_jars_json if outputs else None,
+                compiling_bootclasspath = custom_jdk_info.bootclasspath if custom_jdk_info else [],
+                compiler_deps = outputs.compiler_deps if outputs else None,
+                compiler_deps_ordering = outputs.compiler_deps_ordering if outputs else "topological",
+                compiling_java_version = target_level,
+                compiling_language = compiling_language,
             )
 
             default_info = get_default_info(

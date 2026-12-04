@@ -356,6 +356,7 @@ def create_jar_artifact_kotlincd(
             make_compile_outputs(
                 full_library = final_jar_output.final_jar,
                 preprocessed_library = final_jar_output.preprocessed_jar,
+                compiler_deps = compiling_deps_tset,
                 class_abi = class_abi,
                 source_only_abi = source_only_abi,
                 classpath_abi = classpath_abi,
@@ -381,6 +382,7 @@ def create_jar_artifact_kotlincd(
             make_compile_outputs(
                 full_library = final_jar_output.final_jar,
                 preprocessed_library = final_jar_output.preprocessed_jar,
+                compiler_deps = compiling_deps_tset,
                 required_for_source_only_abi = required_for_source_only_abi,
                 annotation_processor_output = output_paths.annotations,
                 abi_jar_snapshot = full_jar_snapshot,

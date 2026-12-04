@@ -572,15 +572,18 @@ def _create_jar_artifact(
     jar_snapshot = generate_java_classpath_snapshot(
         ctx.actions, java_toolchain.cp_snapshot_generator, ClasspathSnapshotGranularity("CLASS_MEMBER_LEVEL"), abi or final_jar, actions_identifier
     )
+    compiling_deps = get_compiling_deps_tset(ctx.actions, deps, [additional_classpath_entries] if additional_classpath_entries else [])
     # Classic javac is not counted, but preserve compiler depth through its inputs.
     compiler_depth = compiler_depth_for_action(
         label,
         "javac_and_jar",
-        get_compiling_deps_tset(ctx.actions, deps, [additional_classpath_entries] if additional_classpath_entries else []) if not skip_javac else None,
+        compiling_deps if not skip_javac else None,
     )
     return make_compile_outputs(
         full_library = final_jar,
         preprocessed_library = jar_out,
+        compiler_deps = compiling_deps,
+        compiler_deps_ordering = "preorder",
         class_abi = abi,
         required_for_source_only_abi = required_for_source_only_abi,
         annotation_processor_output = generated_sources_dir,
@@ -698,6 +701,7 @@ def build_java_library(
     extra_sub_targets: dict = {},
     validation_deps_outputs: [list[Artifact], None] = None,
     extra_arguments = [],
+    compiling_language = "java",
 ) -> JavaProviders:
     expect(
         not getattr(ctx.attrs, "_build_only_native_code", False),
@@ -839,6 +843,13 @@ def build_java_library(
         gwt_module = gwt_output,
         preprocessed_library = outputs.preprocessed_library if outputs else None,
         used_jars_json = outputs.used_jars_json if outputs else None,
+        compiling_bootclasspath = custom_jdk_info.bootclasspath if custom_jdk_info else [],
+        compiler_deps = outputs.compiler_deps
+        if outputs
+        else get_compiling_deps_tset(ctx.actions, first_order_deps, [additional_classpath_entries] if additional_classpath_entries else []),
+        compiler_deps_ordering = outputs.compiler_deps_ordering if outputs else "topological",
+        compiling_java_version = target_level,
+        compiling_language = compiling_language,
     )
 
     validation_specs = get_attrs_validation_specs(ctx)

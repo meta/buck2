@@ -13,7 +13,6 @@ package com.facebook.buck.jvm.kotlin.cd.analytics
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 internal class WorkerWarmthTest {
@@ -174,10 +173,17 @@ internal class WorkerWarmthTest {
     assertTrue(extras.getValue("heap_committed_mb_end").toLong() > 0)
     assertTrue(extras.getValue("action_thread_cpu_ms").toLong() >= 0)
     assertFalse(extras.containsKey("worker_kind"))
-    assumeTrue(System.getProperty("os.name") == "Linux")
-    assertTrue(extras.getValue("process_cpu_ms_delta").toLong() >= 0)
-    assertTrue(extras.getValue("rss_mb_end").toLong() > 0)
-    assertTrue(extras.getValue("rss_hwm_mb").toLong() >= extras.getValue("rss_mb_end").toLong())
+    if (System.getProperty("os.name") == "Linux") {
+      assertTrue(extras.getValue("process_cpu_ms_delta").toLong() >= 0)
+      assertTrue(extras.getValue("rss_mb_end").toLong() > 0)
+      assertTrue(
+          extras.getValue("rss_hwm_mb").toLong() >= extras.getValue("rss_mb_end").toLong(),
+      )
+    } else {
+      assertFalse(extras.containsKey("process_cpu_ms_delta"))
+      assertFalse(extras.containsKey("rss_mb_end"))
+      assertFalse(extras.containsKey("rss_hwm_mb"))
+    }
   }
 
   private fun assertCounts(

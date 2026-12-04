@@ -38,6 +38,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import java.io.File;
 import java.io.IOException;
@@ -51,6 +52,7 @@ import java.util.Collections;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import org.jspecify.annotations.Nullable;
@@ -110,6 +112,14 @@ public class KotlincStep implements IsolatedStep {
 
   private static final String COMPOSE_PLUGIN_PATH_FRAGMENT = "compose-compiler-plugin";
 
+  // Only the Kosabi Gradle plugin may set these k2-jvm-abi-gen options.
+  private static final ImmutableSet<String> GRADLE_ONLY_JVM_ABI_GEN_OPTIONS =
+      ImmutableSet.of("inexactTypesFile", "inexactTypesSourceRoots");
+  private static final Pattern GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION =
+      Pattern.compile(
+          Pattern.quote("plugin:com.facebook.k2.jvm.abi.gen:")
+              + "(?:inexactTypesFile|inexactTypesSourceRoots)(?:[=,]|$)");
+
   KotlincStep(
       BuildTargetValue invokingRule,
       Path outputDirectory,
@@ -139,6 +149,12 @@ public class KotlincStep implements IsolatedStep {
       String kosabiAbiValidationMode,
       ImmutableList<String> kosabiJvmAbiGenOptions,
       boolean disableKosabiKeptBodyStubCheck) {
+    rejectGradleOnlyJvmAbiGenOptions(
+        kosabiJvmAbiGenOptions,
+        ImmutableList.<String>builder()
+            .addAll(extraArguments)
+            .addAll(verboseModeOnlyExtraArguments)
+            .build());
     this.invokingRule = invokingRule;
     this.outputDirectory = outputDirectory;
     this.sourceFilePaths = sourceFilePaths;
@@ -167,6 +183,29 @@ public class KotlincStep implements IsolatedStep {
     this.kosabiAbiValidationMode = kosabiAbiValidationMode;
     this.kosabiJvmAbiGenOptions = kosabiJvmAbiGenOptions;
     this.disableKosabiKeptBodyStubCheck = disableKosabiKeptBodyStubCheck;
+  }
+
+  private static void rejectGradleOnlyJvmAbiGenOptions(
+      ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> kotlincArguments) {
+    for (String option : kosabiJvmAbiGenOptions) {
+      int valueStart = option.indexOf('=');
+      String name = valueStart < 0 ? option : option.substring(0, valueStart);
+      if (GRADLE_ONLY_JVM_ABI_GEN_OPTIONS.contains(name)) {
+        throw gradleOnlyJvmAbiGenOption(option);
+      }
+    }
+    for (String argument : kotlincArguments) {
+      if (GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION.matcher(argument).find()) {
+        throw gradleOnlyJvmAbiGenOption(argument);
+      }
+    }
+  }
+
+  private static IllegalStateException gradleOnlyJvmAbiGenOption(String option) {
+    return new IllegalStateException(
+        "inexactTypesFile/inexactTypesSourceRoots are Gradle-only Kosabi options; Buck builds"
+            + " must not set them: "
+            + option);
   }
 
   @Override

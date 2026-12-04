@@ -14,16 +14,26 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.facebook.buck.core.build.execution.context.IsolatedExecutionContext;
 import com.facebook.buck.core.filesystems.AbsPath;
 import com.facebook.buck.core.filesystems.RelPath;
+import com.facebook.buck.jvm.cd.command.kotlin.LanguageVersion;
+import com.facebook.buck.jvm.core.BuildTargetValue;
+import com.facebook.buck.jvm.java.CompilerOutputPaths;
+import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
+import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.ClasspathChanges;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlinSourceChanges;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlincMode;
 import com.facebook.buck.jvm.kotlin.kotlinc.incremental.RebuildReason;
 import com.facebook.buck.testutil.TemporaryPaths;
+import com.facebook.buck.util.Verbosity;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedSet;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -437,6 +447,101 @@ public class KotlincStepTest {
         stateDir, root, ImmutableList.of(RelPath.get("src/A.kt")), RelPath.get("buck-out/work"));
 
     assertEquals(ImmutableList.of("src/A.kt"), Files.readAllLines(list));
+  }
+
+  private static final String ABI_GEN_OPTION = "plugin:com.facebook.k2.jvm.abi.gen:";
+
+  @Test
+  public void theInexactTypesOptionsOfTheToolchainFailTheStep() {
+    assertGradleOnly(ImmutableList.of("inexactTypesFile=/tmp/inexact.txt"), ImmutableList.of());
+    assertGradleOnly(
+        ImmutableList.of("composableInlineBodies=true", "inexactTypesSourceRoots=/tmp/roots.txt"),
+        ImmutableList.of());
+  }
+
+  @Test
+  public void theInexactTypesOptionsOfTheExtraArgumentsFailTheStep() {
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_OPTION + "inexactTypesFile=/tmp/inexact.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P " + ABI_GEN_OPTION + "inexactTypesSourceRoots=/tmp/roots.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of(
+            "-P",
+            ABI_GEN_OPTION
+                + "uncomputedApplierSeverity=error,"
+                + ABI_GEN_OPTION
+                + "inexactTypesFile=/tmp/inexact.txt"));
+  }
+
+  @Test
+  public void otherKosabiOptionsStillReachTheAbiGenPlugin() {
+    ImmutableList<String> options =
+        sourceOnlyAbiOptions(
+            ImmutableList.of("composableInlineBodies=true"),
+            ImmutableList.of(
+                "-P",
+                ABI_GEN_OPTION + "uncomputedApplierSeverity=error",
+                "-P",
+                "plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt"));
+
+    assertTrue(options.contains(ABI_GEN_OPTION + "composableInlineBodies=true"));
+    assertTrue(options.contains(ABI_GEN_OPTION + "uncomputedApplierSeverity=error"));
+    assertTrue(options.contains("plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt"));
+  }
+
+  private static void assertGradleOnly(
+      ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> extraArguments) {
+    IllegalStateException error =
+        assertThrows(
+            IllegalStateException.class,
+            () -> sourceOnlyAbiOptions(kosabiJvmAbiGenOptions, extraArguments));
+    assertTrue(error.getMessage(), error.getMessage().contains("Gradle-only Kosabi options"));
+  }
+
+  /** The kotlinc options of a source-only ABI step that runs k2-jvm-abi-gen. */
+  private static ImmutableList<String> sourceOnlyAbiOptions(
+      ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> extraArguments) {
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(TEST_ROOT);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("abi"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            mock(Kotlinc.class),
+            extraArguments,
+            ImmutableList.of(),
+            mock(CompilerOutputPaths.class),
+            false,
+            RelPath.get("buck-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN, path("k2-jvm-abi-gen.jar")),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            mock(KotlinCDAnalytics.class),
+            mock(LanguageVersion.class),
+            true,
+            false,
+            "off",
+            kosabiJvmAbiGenOptions,
+            false);
+    return step.getOptions(context, ImmutableList.of());
   }
 
   private static KotlincMode.Incremental incrementalMode(

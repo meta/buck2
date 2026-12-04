@@ -38,6 +38,7 @@ use crate::typing::TyBasic;
 use crate::typing::recursive::TyRecursive;
 use crate::values::StarlarkTypeExpr;
 use crate::values::Value;
+use crate::values::ValueOfAndGet;
 
 /// A recursive type as data: what its declaration says, for the typechecker, the runtime
 /// matcher and the documentation. There is one per recursive type, and it is compared by name.
@@ -132,6 +133,21 @@ impl Ord for RecursiveTypeInfo {
 pub trait StarlarkRecursiveType: for<'v> StarlarkTypeExpr<'v> + 'static {
     /// The type as data.
     const RECURSIVE_TYPE: RecursiveType;
+
+    /// The expression that the name stands for. The type's `get` is this expression's, which
+    /// [`ValueOfAndGet::unfold`] goes by.
+    type Unfolded<'v>: StarlarkTypeExpr<'v, Get = <Self as StarlarkTypeExpr<'v>>::Get>;
+}
+
+impl<'v, T: StarlarkRecursiveType> ValueOfAndGet<'v, T> {
+    /// This value and its read as those of the expression that the type stands for: a value of a
+    /// recursive type is read as its expression reads it. For an expression that is a union,
+    /// [`split`](ValueOfAndGet::split) then gives the side that the value is.
+    #[inline(always)]
+    pub fn unfold(self) -> ValueOfAndGet<'v, T::Unfolded<'v>> {
+        // `starlark_recursive_type!` writes the type's `get` as its expression's.
+        ValueOfAndGet::new_unchecked(self.handle().to_value(), self.get())
+    }
 }
 
 /// The `Ty` of the recursive type `T`: a named type, which the typechecker unfolds to its
@@ -176,7 +192,9 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 /// expression asks the marker again for what a container holds. On a value that contains
 /// itself the check does not return and overflows the stack. The type is as
 /// [stable](crate::values::StarlarkTypeExprStable) as its expression, so one that looks into a
-/// list is not, and a `ValueOf` of it is read with `try_get`. Nothing is a member of a
+/// list is not, and a `ValueOf` of it is read with `try_get`. A conversion from the type gets
+/// to the expression's parts with
+/// [`ValueOfAndGet::unfold`](crate::values::ValueOfAndGet::unfold). Nothing is a member of a
 /// recursive type; a type whose members say so themselves is a
 /// [predicate type](crate::values::predicate).
 ///
@@ -275,6 +293,8 @@ macro_rules! starlark_recursive_type {
         }
 
         impl $crate::values::recursive_type::StarlarkRecursiveType for $marker {
+            type Unfolded<$lt> = $unfolded;
+
             const RECURSIVE_TYPE: $crate::values::recursive_type::RecursiveType = {
                 // Functions with the marker's lifetime, which the expression may name.
                 fn matches<$lt>(value: $crate::values::Value<$lt>) -> bool {

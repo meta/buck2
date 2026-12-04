@@ -46,6 +46,7 @@ use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::int::IntView;
 use crate::values::list::AllocList;
@@ -910,6 +911,21 @@ fn test_recursive_type_expression_names_its_lifetime() {
         assert!(ValueOf::<StarlarkInts>::new(nested.to_value()).is_some());
         assert!(ValueOf::<StarlarkInts>::new(heap.alloc(1i32).to_value()).is_some());
         assert!(ValueOf::<StarlarkInts>::new(heap.alloc("s").to_value()).is_none());
+    });
+}
+
+/// A value of a recursive type unfolds, with its read, to the same value as one of the type's
+/// expression.
+#[test]
+fn test_recursive_type_read_unfolds() {
+    Heap::temp(|heap| {
+        let ints = heap.alloc(AllocList([1i32, 2])).to_value();
+        let read = ValueOfAndGet::<StarlarkInts>::new(ints).unwrap();
+        let Either::Right(list) = read.unfold().split() else {
+            panic!("a list is the right side");
+        };
+        assert!(list.handle().to_value().ptr_eq(ints));
+        assert_eq!(2, list.get().len());
     });
 }
 

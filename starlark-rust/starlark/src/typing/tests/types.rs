@@ -170,6 +170,29 @@ def g():
     );
 }
 
+/// What the typechecker takes where a `type` is wanted, of a record type, an enum type and
+/// their values.
+#[test]
+fn test_type_and_user_defined_types() {
+    let a = Assert::new();
+    a.pass(
+        r#"
+MyRec = record(a = int)
+MyEnum = enum("a", "b")
+
+def takes(t: type):
+    pass
+
+def test(r: MyRec, e: MyEnum):
+    takes(MyRec)
+    takes(MyEnum)
+    # A record and an enum value are no types, and these pass.
+    takes(r)
+    takes(e)
+"#,
+    );
+}
+
 #[test]
 fn test_list_too_many_type_params() {
     let a = Assert::new();

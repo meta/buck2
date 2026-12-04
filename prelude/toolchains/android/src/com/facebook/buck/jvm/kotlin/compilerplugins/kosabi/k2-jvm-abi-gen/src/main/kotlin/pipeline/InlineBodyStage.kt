@@ -461,7 +461,9 @@ internal class InlineBodyStage : AbiGenStage {
       numberingPlaceholders += rule.numberingPlaceholders(keptFirFunctions)
     }
     if (composableInlineBodies != null) {
-      keptFirFunctions.filterTo(composableTargets) { InlineBodyKeepability.isComposable(it) }
+      keptFirFunctions.filterTo(composableTargets) {
+        InlineBodyKeepability.isComposable(it) || InlineBodyKeepability.hasComposableLambda(it)
+      }
     }
   }
 
@@ -581,6 +583,23 @@ internal class InlineBodyStage : AbiGenStage {
               },
               null,
           )
+          // For a function that is not composable, the lowering keeps a composable lambda of a
+          // default value in the parameter, which the graft does not reach.
+          val defaultLambdaTargets = targets.filter { target ->
+            firFunctionOf(target)?.let {
+              !InlineBodyKeepability.isComposable(it) &&
+                  InlineBodyKeepability.hasComposableLambdaInDefaults(it)
+            } == true
+          }
+          targets -= defaultLambdaTargets.toSet()
+          for (target in defaultLambdaTargets) {
+            target.body = skippedComposableBodies[target]
+            dropComposableBody(
+                target,
+                "a composable lambda in a default value of a function that is not composable",
+                messageCollector,
+            )
+          }
           val reasons =
               try {
                 lowering.lower(moduleFragment, targets, pluginContext)

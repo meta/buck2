@@ -341,9 +341,11 @@ class InlineBodyKeepability(
     // Annotations that the compilation names in `-opt-in`: accepted as opt-in markers when their
     // class does not show `@RequiresOptIn`, as a Kosabi stub of a dependency's marker does not.
     private val optInArgumentMarkers: Set<String> = emptySet(),
-    // k2-jvm-abi-gen's `composableInlineBodies` option: the body of a `@Composable` function may
-    // carry `@Composable` (on the function, its types and its lambdas), since abi-gen lowers that
-    // body with the Compose compiler's own extension. Other Compose annotations stay rejected.
+    // k2-jvm-abi-gen's `composableInlineBodies` option: a body that abi-gen lowers with the Compose
+    // compiler's own extension (the body of a `@Composable` function, or one that holds a
+    // composable lambda) may carry `@Composable` on the function, its types and its lambdas, and
+    // may
+    // hold composable lambdas. Other Compose annotations stay rejected.
     private val composableBodies: Boolean = false,
     // Whether the body of the `actual` function of an `expect` function of this module reaches the
     // source-only ABI: the backend calls the `actual` function instead, and inlines its body. A
@@ -2239,8 +2241,10 @@ class InlineBodyKeepability(
           is FirTypeAlias -> false
           // Lambdas generate a synthetic class in the ABI jar, which is self-contained: the
           // visitor above already checks the lambda's contents with the same rules as the body,
-          // and the backend emits the class exactly as the full compile does.
-          is FirAnonymousFunction -> true
+          // and the backend emits the class exactly as the full compile does. A composable lambda
+          // is the exception: the Compose plugin rewrites it (composer parameters, a composable
+          // lambda instance), and only a body that abi-gen lowers with that plugin gets it.
+          is FirAnonymousFunction -> composableBodies || !isComposableLambda(element)
           // Callable references are lowered like lambdas: the reference class (or adapter) is
           // named after the enclosing function and emitted from the same IR as in the full
           // compile. The referenced declaration must survive in the ABI with the same signature,
@@ -2268,7 +2272,7 @@ class InlineBodyKeepability(
                   isOptInArgumentMarker(element) ||
                   (composableBodies &&
                       annotationFqn(element) == COMPOSABLE &&
-                      isComposable(function))
+                      (isComposable(function) || hasComposableLambda(function)))
           is FirWhenExpression -> !isWhenOverEnum(element) || whenMappingsReject == null
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
@@ -2387,6 +2391,7 @@ class InlineBodyKeepability(
         return "unresolved reference"
       }
       return when (element) {
+        is FirAnonymousFunction -> "not lowerable: composable lambda"
         is FirCallableReferenceAccess -> "not lowerable: callable reference"
         is FirField -> "not lowerable: anonymous object with a delegated supertype"
         is FirRegularClass -> "not lowerable: local class"
@@ -2550,13 +2555,54 @@ class InlineBodyKeepability(
 
     /** Whether [function] is annotated `@Composable`. */
     fun isComposable(function: FirFunction): Boolean =
-        function.annotations.any {
-          ((it.annotationTypeRef as? FirResolvedTypeRef)?.coneType as? ConeClassLikeType)
-              ?.lookupTag
-              ?.classId
-              ?.asSingleFqName()
-              ?.asString() == COMPOSABLE
+        function.annotations.any(::isComposableAnnotation)
+
+    private fun isComposableAnnotation(annotation: FirAnnotation): Boolean =
+        ((annotation.annotationTypeRef as? FirResolvedTypeRef)?.coneType as? ConeClassLikeType)
+            ?.lookupTag
+            ?.classId
+            ?.asSingleFqName()
+            ?.asString() == COMPOSABLE
+
+    /**
+     * Whether [lambda] is composable: annotated `@Composable`, or typed composable, which a lambda
+     * also is by its expected type alone (`val f: @Composable () -> Unit = { ... }`).
+     */
+    fun isComposableLambda(lambda: FirAnonymousFunction): Boolean {
+      if (lambda.annotations.any(::isComposableAnnotation)) return true
+      val type = (lambda.typeRef as? FirResolvedTypeRef)?.coneType ?: return false
+      if (type.customAnnotations.any(::isComposableAnnotation)) return true
+      // The Compose plugin's own function type kinds (`ComposableFunctionN`).
+      val classId = (type as? ConeClassLikeType)?.lookupTag?.classId ?: return false
+      return classId.packageFqName.asString() == "androidx.compose.runtime.internal" &&
+          classId.shortClassName.asString().contains("ComposableFunction")
+    }
+
+    /** Whether [function], in its body or its default values, holds a composable lambda. */
+    fun hasComposableLambda(function: FirFunction): Boolean = holdsComposableLambda(function)
+
+    /** Whether a default value of [function] holds a composable lambda. */
+    fun hasComposableLambdaInDefaults(function: FirFunction): Boolean =
+        function.valueParameters.any { parameter ->
+          parameter.defaultValue?.let(::holdsComposableLambda) == true
         }
+
+    private fun holdsComposableLambda(element: FirElement): Boolean {
+      var found = false
+      element.acceptChildren(
+          object : FirVisitorVoid() {
+            override fun visitElement(element: FirElement) {
+              if (found) return
+              if (element is FirAnonymousFunction && isComposableLambda(element)) {
+                found = true
+                return
+              }
+              element.acceptChildren(this)
+            }
+          },
+      )
+      return found
+    }
 
     // Package-level allowlist: every annotation in these packages is lint-only — no
     // code-rewriting compiler plugin reads them, so a kept body means the same in the

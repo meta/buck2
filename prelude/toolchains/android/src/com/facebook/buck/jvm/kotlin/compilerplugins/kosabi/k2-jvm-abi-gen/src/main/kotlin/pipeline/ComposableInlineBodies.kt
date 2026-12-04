@@ -236,7 +236,8 @@ internal class ComposableInlineBodies(
       if (target in reasons) continue
       val scratch = scratchTargets.getValue(target)
       val problem =
-          if (scratch.parameters.none { it.name == COMPOSER_PARAMETER }) {
+          // A target that is not composable itself only holds composable lambdas.
+          if (target.isComposable() && scratch.parameters.none { it.name == COMPOSER_PARAMETER }) {
             "the Compose lowering left it unlowered"
           } else {
             generatedDeclarationProblem(scratch, toMain, scratchFiles)

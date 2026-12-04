@@ -1341,6 +1341,8 @@ class InlineBodyKeepability(
                 }
               }
             }
+            // A contract's lambda is no code of the compiled body.
+            if (element is FirContractCallBlock || element is FirContractDescription) return
             if (element is FirAnonymousFunction) lambdas += element
             element.acceptChildren(this)
           }
@@ -1372,6 +1374,7 @@ class InlineBodyKeepability(
           override fun visitElement(element: FirElement) {
             if (found) return
             when {
+              element is FirContractCallBlock || element is FirContractDescription -> return
               element is FirAnonymousFunction && element !in inlinedLambdas -> return
               element is FirAnonymousFunction && element.receiverParameter != null -> {
                 found = true
@@ -1401,6 +1404,7 @@ class InlineBodyKeepability(
         object : FirVisitorVoid() {
           override fun visitElement(element: FirElement) {
             if (found) return
+            if (element is FirContractCallBlock || element is FirContractDescription) return
             if (
                 (element is FirAnonymousFunction && element !in inlinedLambdas) ||
                     element is FirAnonymousObject ||

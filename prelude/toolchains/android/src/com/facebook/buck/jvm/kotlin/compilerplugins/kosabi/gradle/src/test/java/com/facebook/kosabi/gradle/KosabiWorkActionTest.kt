@@ -150,4 +150,22 @@ class KosabiWorkActionTest {
     assertEquals(1, warnings) // the default falls back silently
     assertThrows(GradleException::class.java) { run("yes", true) }
   }
+
+  @Test
+  fun abiValidationModeArgChecksAndFormats() {
+    assertEquals(null, KosabiWorkAction.abiValidationModeArg(""))
+    assertEquals(
+        "plugin:com.facebook.k2.jvm.abi.gen:abiValidationMode=off",
+        KosabiWorkAction.abiValidationModeArg("off"),
+    )
+    assertEquals(
+        "plugin:com.facebook.k2.jvm.abi.gen:abiValidationMode=warn",
+        KosabiWorkAction.abiValidationModeArg("warn"),
+    )
+    assertEquals(
+        "plugin:com.facebook.k2.jvm.abi.gen:abiValidationMode=error",
+        KosabiWorkAction.abiValidationModeArg("error"),
+    )
+    assertThrows(GradleException::class.java) { KosabiWorkAction.abiValidationModeArg("fail") }
+  }
 }

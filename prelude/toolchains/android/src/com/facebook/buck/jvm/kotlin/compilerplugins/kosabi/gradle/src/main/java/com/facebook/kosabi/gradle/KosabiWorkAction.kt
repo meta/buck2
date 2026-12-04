@@ -56,6 +56,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     /** abi-gen's `unknownReturnValueStatus`; empty passes the option not at all. */
     val unknownReturnValueStatus: Property<String>
 
+    /** abi-gen's `abiValidationMode`; empty passes the option not at all. */
+    val abiValidationMode: Property<String>
+
     /** Pass abi-gen's `unreadableDeclarations`, from [topLevels] minus the stand-ins. */
     val unreadableDeclarations: Property<Boolean>
 
@@ -134,6 +137,22 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         "META-INF/services/org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor"
 
     private val DECLARED = ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * Formats abi-gen's `abiValidationMode` plugin option for [value] (`off`, `warn`, or `error`),
+     * or returns null when unset.
+     */
+    internal fun abiValidationModeArg(value: String): String? =
+        when (value) {
+          "" -> null
+          "off",
+          "warn",
+          "error" -> "$ABI_GEN:abiValidationMode=$value"
+          else ->
+              throw GradleException(
+                  "${KosabiPlugin.ABI_VALIDATION_MODE} must be off, warn, or error: $value",
+              )
+        }
 
     /**
      * Whether stubgen runs inside the ABI compile, for the `kosabi.inProcessStubsgen` [value]. Only
@@ -608,12 +627,16 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     abiArgs.add("-P")
     abiArgs.add("$ABI_GEN:outputDir=$abi")
     // An override whose overridden member is unreadable -- a Kosabi stub stands in for the
-    // supertype -- has no status to inherit, so abi-gen writes `MustUse` over the resolved one.
-    // Unset, abi-gen keeps that; `fail` stops the build and names the unreadable class.
+    // supertype -- has no status to inherit, so abi-gen writes `MustUse` over the resolved one
+    // unless `resolved` is passed. Strict validation goes through `abiValidationMode`.
     val unknownStatus = p.unknownReturnValueStatus.getOrElse("")
     if (!unknownStatus.isEmpty()) {
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:unknownReturnValueStatus=$unknownStatus")
+    }
+    abiValidationModeArg(p.abiValidationMode.getOrElse(""))?.let {
+      abiArgs.add("-P")
+      abiArgs.add(it)
     }
     if (inProcess) {
       steps.append("stubsgen-in-abigen 1\n")

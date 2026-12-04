@@ -55,6 +55,7 @@ internal object ReuseKey {
     }
     add(md, "lazyStandIns=" + p.lazyStandIns.getOrElse(""))
     add(md, "unknownReturnValueStatus=" + p.unknownReturnValueStatus.getOrElse(""))
+    add(md, "abiValidationMode=" + p.abiValidationMode.getOrElse(""))
     if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
       // The entries abi-gen reads, which also depend on which files exist under the root.
       add(md, "unreadableDeclarations")

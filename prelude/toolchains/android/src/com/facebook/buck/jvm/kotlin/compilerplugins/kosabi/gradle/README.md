@@ -124,7 +124,8 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `-Dkosabi.inProcessStubsgen` | `true` when the abi-gen jar has `stubsgenDir` | in modules that run stubgen, the ABI compile runs it itself (abi-gen `stubsgenDir`) instead of a separate compile; `false`: the separate compile; an abi-gen jar without the option keeps the separate compile, and an explicit `true` then warns once per build (once per worker process under `kosabi.isolation=process`) |
 | `-Dkosabi.headerModeType` | `compilation` | kotlinc `-Xheader-mode-type` for `header` mode |
 | `kosabi.unreadableDeclarations` | `true` | flat ABIs refuse a kept inline body whose call a declaration of a stubbed sibling could shadow (below); `false` turns the check off |
-| `-Dkosabi.unknownReturnValueStatus` | `resolved` (`mustUse` when a module passes `-Xreturn-value-checker`) | `fail`: stop the build when an override's inherited return-value status is unreadable (below); `mustUse`/`resolved` pin the value |
+| `-Dkosabi.unknownReturnValueStatus` | `resolved` (`mustUse` when a module passes `-Xreturn-value-checker`) | `mustUse` or `resolved`: pin abi-gen's `unknownReturnValueStatus` (below) |
+| `-Dkosabi.abiValidationMode` | unset (`off`) | `off`, `warn`, or `error`: pass abi-gen `abiValidationMode` to report or fail ABI repairs, including unknown return-value statuses and stub-only descriptor leaks |
 | `KOSABI_REUSE` (env) | on | `false`: never reuse an ABI whose inputs' signatures did not change |
 
 ## Modules on another compiler version
@@ -207,28 +208,31 @@ difference as a soft one (`ABI_SOFT RETURN_VALUE_STATUS`), so its verdict stays 
 nothing fails. A consumer compiled with `-Xreturn-value-checker` can therefore disagree between
 this ABI and the classes.
 
-`-Dkosabi.unknownReturnValueStatus=fail` stops the build instead, naming the unreadable class.
-Unset, the plugin chooses: `resolved` when no Kotlin compilation of the build passes
-`-Xreturn-value-checker`, `mustUse` when one does, with one warning naming the modules. The
+`-Dkosabi.abiValidationMode=error` (or `warn`) enables abi-gen's validation checks instead,
+stopping the build (or warning) when abi-gen has to repair an ABI because a dependency is off the
+classpath, including upgraded return-value statuses and stub-only descriptor leaks.
+Unset, `unknownReturnValueStatus` chooses: `resolved` when no Kotlin compilation of the build
+passes `-Xreturn-value-checker`, `mustUse` when one does, with one warning naming the modules. The
 default is build-wide: one module's flag flips every module's ABI. The plugin records the flagged
 modules in `.gradle/kosabi` of the root project, or under the Gradle user home when that directory
 is not writable; with neither writable, the default is `mustUse`, with one warning.
 (`-Xreturn-value-checker=disable` passes the flag with the checker off and keeps `resolved`.)
 
-`fail` stays opt-in because it is not a narrow check. In a `flat` module every override of a
-sibling's member is such a case, whatever the member returns -- a `Unit`-returning callback
-override included, where no consumer could ever disagree -- and so is an override of a sibling
-that `flatsi` leaves out of its stand-in list. A build that is green today can therefore stop.
-Turn it on when a build's ABIs have to match the class ABI exactly, after reading how many
-members it names: internally, `kosabiCompareAbi`'s `ABI_SOFT RETURN_VALUE_STATUS` lines list
-them without failing anything; otherwise set `fail` on a throwaway build and read the errors.
+`abiValidationMode` stays off by default because it is not a narrow check. In a `flat` module every
+stubbed dependency type or override whose return-value status is upgraded to `MustUse` is reported
+-- a `Unit`-returning callback override included, where no consumer could ever disagree -- and so
+is an override of a sibling that `flatsi` leaves out of its stand-in list. A build that is green
+today can therefore stop. Turn it on when a build's ABIs have to be validated strictly, after
+reading how many findings it names: internally, `kosabiCompareAbi`'s `ABI_SOFT RETURN_VALUE_STATUS`
+lines list return-value status mismatches without failing anything; otherwise run with
+`-Dkosabi.abiValidationMode=warn` or `error` on a throwaway build and read the diagnostics.
 
-The error names the unreadable class. The fixes, cheapest first: name that project in the
+The diagnostic names the unreadable class. The fixes, cheapest first: name that project in the
 module's mode (`c=flat:b`, or `kosabi { sourceOnlyAbiDeps.add(":b") }`), add it to the module's
 stand-ins (`flatsi` with `kosabi-standins/<path with : as _>.txt`, or `standin`, which takes
 every sibling source), or give the module a mode whose classpath carries it (`chained`, `wave`).
-`header` mode runs no abi-gen, and a draft ABI reports it as a warning, so `kosabi.draft=true`
-and the `wave` levels keep building.
+`header` mode runs no abi-gen, and a draft ABI downgrades missing-dependency errors to warnings,
+so `kosabi.draft=true` and the `wave` levels keep building.
 
 Explicit values pass verbatim: on jars that predate the option they fail at the abi-gen
 step with `unsupported plugin option: com.facebook.k2.jvm.abi.gen:unknownReturnValueStatus`,

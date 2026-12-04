@@ -49,7 +49,7 @@ class KosabiReturnValueStatusTest {
 
   @Test
   fun overrideWinsOverDetection() {
-    assertEquals("fail", KosabiReturnValueStatus.effective("fail", listOf(":b")))
+    assertEquals("resolved", KosabiReturnValueStatus.effective("resolved", listOf(":b")))
     assertEquals("mustUse", KosabiReturnValueStatus.effective("mustUse", emptyList()))
     assertEquals("resolved", KosabiReturnValueStatus.effective("", emptyList()))
     assertEquals("mustUse", KosabiReturnValueStatus.effective("", listOf(":b")))

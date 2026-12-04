@@ -736,7 +736,7 @@ class KosabiPluginTest {
 
   @Test
   fun theOverrideWinsOverCheckerDetection() {
-    System.setProperty("kosabi.unknownReturnValueStatus", "fail")
+    System.setProperty("kosabi.unknownReturnValueStatus", "resolved")
     try {
       val p = compilerVersionProject(null, listOf("2.4"))
       p.extensions
@@ -746,12 +746,63 @@ class KosabiPluginTest {
           .add("-Xreturn-value-checker=full")
       val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
       assertNotNull(abi)
-      assertEquals("fail", abi!!.unknownReturnValueStatus.get())
+      assertEquals("resolved", abi!!.unknownReturnValueStatus.get())
       assertTrue(abi.unknownReturnValueStatusExplicit.get())
       // The record is neither read nor fingerprinted under an explicit value.
       assertFalse(abi.checkerModulesFile.isPresent)
     } finally {
       System.clearProperty("kosabi.unknownReturnValueStatus")
+    }
+  }
+
+  @Test
+  fun abiValidationModeReachesTasksAndRejectsUnknownValues() {
+    val plain = compilerVersionProject(null, listOf("2.4"))
+    val plainAbi = plain.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+    assertNotNull(plainAbi)
+    assertEquals("", plainAbi!!.abiValidationMode.get())
+
+    for (mode in listOf("off", "warn", "error")) {
+      System.setProperty("kosabi.abiValidationMode", mode)
+      try {
+        val p = compilerVersionProject(null, listOf("2.4"))
+        val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+        assertNotNull(abi)
+        assertEquals(mode, abi!!.abiValidationMode.get())
+      } finally {
+        System.clearProperty("kosabi.abiValidationMode")
+      }
+    }
+
+    // Header mode runs no abi-gen: the input stays fixed even when the property is set.
+    System.setProperty("kosabi.abiValidationMode", "error")
+    try {
+      val src = tmpDir.resolve("hdr-val/src/main/kotlin/foo")
+      Files.createDirectories(src)
+      Files.writeString(src.resolve("Foo.kt"), "package foo\nfun f(): Int = 1\n")
+      val p = ProjectBuilder.builder().withProjectDir(tmpDir.resolve("hdr-val").toFile()).build()
+      p.pluginManager.apply("org.jetbrains.kotlin.jvm")
+      p.pluginManager.apply(KosabiPlugin::class.java)
+      p.extensions.getByType(KosabiExtension::class.java).mode.set("header")
+      (p as org.gradle.api.internal.project.ProjectInternal).evaluate()
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      assertEquals("", abi!!.abiValidationMode.get())
+    } finally {
+      System.clearProperty("kosabi.abiValidationMode")
+    }
+
+    System.setProperty("kosabi.abiValidationMode", "fail")
+    try {
+      val p = compilerVersionProject(null, listOf("2.4"))
+      val abi = p.tasks.findByName("kosabiAbi") as KosabiAbiTask?
+      assertNotNull(abi)
+      val err = assertThrows<RuntimeException> { abi!!.abiValidationMode.get() }
+      val cause = err.cause as? GradleException
+      assertNotNull(cause, err.toString())
+      assertTrue(cause!!.message!!.contains("kosabi.abiValidationMode"), cause.message)
+    } finally {
+      System.clearProperty("kosabi.abiValidationMode")
     }
   }
 

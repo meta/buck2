@@ -265,6 +265,9 @@ abstract class KosabiPlugin : Plugin<Project> {
     /** abi-gen's handling of an override whose inherited return-value status it cannot read. */
     const val UNKNOWN_RETURN_VALUE_STATUS = "kosabi.unknownReturnValueStatus"
 
+    /** abi-gen's `abiValidationMode` (`off`, `warn`, or `error`; unset leaves it off). */
+    const val ABI_VALIDATION_MODE = "kosabi.abiValidationMode"
+
     /**
      * The Kotlin version a module's own compile runs when that is not the build's: KGP's
      * `compilerVersion`, the version its Build Tools API compilation uses, when it differs from the
@@ -869,6 +872,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           if (headerMode) {
             t.unknownReturnValueStatus.set("")
             t.unknownReturnValueStatusExplicit.set(false)
+            t.abiValidationMode.set("")
           } else {
             val statusOverride =
                 project.providers.systemProperty(UNKNOWN_RETURN_VALUE_STATUS).orElse("")
@@ -890,6 +894,19 @@ abstract class KosabiPlugin : Plugin<Project> {
                   project.provider { KosabiReturnValueStatus.defaultFromRecord(checkerRecord) },
               )
             }
+            t.abiValidationMode.set(
+                project.providers
+                    .systemProperty(ABI_VALIDATION_MODE)
+                    .map { v ->
+                      if (v.isNotEmpty() && v != "off" && v != "warn" && v != "error") {
+                        throw GradleException(
+                            "$ABI_VALIDATION_MODE must be off, warn, or error: $v",
+                        )
+                      }
+                      v
+                    }
+                    .orElse(""),
+            )
           }
           t.isolation.set(project.providers.gradleProperty("kosabi.isolation").orElse("daemon"))
           t.unreadableDeclarations.set(false)

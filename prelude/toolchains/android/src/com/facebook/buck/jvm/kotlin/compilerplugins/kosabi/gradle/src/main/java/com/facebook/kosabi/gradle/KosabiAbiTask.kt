@@ -125,6 +125,11 @@ abstract class KosabiAbiTask : DefaultTask() {
   @get:Input abstract val unknownReturnValueStatusExplicit: Property<Boolean>
 
   /**
+   * `-Dkosabi.abiValidationMode`: `off`, `warn`, or `error`; empty passes the option not at all.
+   */
+  @get:Input abstract val abiValidationMode: Property<String>
+
+  /**
    * The recorded checker modules (one project path per line): the `whenReady` recording every copy
    * registers, read as plain strings. Unset for `header`, which runs no abi-gen and must not rerun
    * when checker flags elsewhere change the record, and when no location for the record is
@@ -398,6 +403,7 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.javacArgs.set(javacArgs)
       p.javaAbi.set(javaAbi)
       p.unknownReturnValueStatus.set(passing)
+      p.abiValidationMode.set(abiValidationMode)
       p.unreadableDeclarations.set(unreadable)
       if (unreadable) p.topLevels.from(topLevels)
       p.rootDir.set(rootDir)

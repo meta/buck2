@@ -35,9 +35,13 @@ public class KotlinCDMain {
     try {
       WorkerWarmth.CURRENT.mainStarted(WorkerKind.ONESHOT);
       KotlinCDCommand.prewarmCommandParsing();
-      CompilerDaemonLoggerUtil.setDefaultLogger("kotlincd_worker", LOG_PATH);
+      ImmutableMap<String, String> env = ImmutableMap.copyOf(System.getenv());
+      // Nothing collects a log file from a Remote Execution sandbox.
+      if (!env.containsKey("INSIDE_RE_WORKER")) {
+        CompilerDaemonLoggerUtil.setDefaultLogger("kotlincd_worker", LOG_PATH);
+      }
       CompilerDaemonLoggerUtil.setConsoleHandlerLogLevelTo(Level.WARNING);
-      KotlinCDCommand command = new KotlinCDCommand(args, ImmutableMap.copyOf(System.getenv()));
+      KotlinCDCommand command = new KotlinCDCommand(args, env);
       WorkerWarmth.CURRENT.requestParsed();
       Logger logger = Logger.get(KotlinCDMain.class.getName());
       logger.info(String.format("Starting KotlinCDWorkerTool %s", command));

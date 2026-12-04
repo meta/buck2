@@ -56,6 +56,7 @@ import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
 import org.jetbrains.kotlin.fir.declarations.getSingleMatchedExpectForActualOrNull
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
@@ -73,6 +74,7 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
+import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
 import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.coneType
 import org.jetbrains.kotlin.fir.unwrapFakeOverrides
@@ -93,6 +95,7 @@ import org.jetbrains.kotlin.ir.builders.irTemporary
 import org.jetbrains.kotlin.ir.builders.irUnit
 import org.jetbrains.kotlin.ir.builders.irWhen
 import org.jetbrains.kotlin.ir.declarations.IrClass
+import org.jetbrains.kotlin.ir.declarations.IrConstructor
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
@@ -105,11 +108,14 @@ import org.jetbrains.kotlin.ir.declarations.IrFunction
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrProperty
 import org.jetbrains.kotlin.ir.declarations.IrSimpleFunction
+import org.jetbrains.kotlin.ir.declarations.IrTypeParametersContainer
 import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBlock
 import org.jetbrains.kotlin.ir.expressions.IrBlockBody
 import org.jetbrains.kotlin.ir.expressions.IrBody
 import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
+import org.jetbrains.kotlin.ir.expressions.IrDelegatingConstructorCall
 import org.jetbrains.kotlin.ir.expressions.IrErrorExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression
@@ -124,21 +130,30 @@ import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrGetEnumValueImpl
 import org.jetbrains.kotlin.ir.expressions.impl.IrThrowImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
+import org.jetbrains.kotlin.ir.symbols.IrConstructorSymbol
+import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.IrTypeProjection
 import org.jetbrains.kotlin.ir.types.classOrNull
 import org.jetbrains.kotlin.ir.types.classifierOrNull
 import org.jetbrains.kotlin.ir.types.getClass
+import org.jetbrains.kotlin.ir.types.impl.buildSimpleType
+import org.jetbrains.kotlin.ir.types.impl.makeTypeProjection
 import org.jetbrains.kotlin.ir.types.makeNullable
+import org.jetbrains.kotlin.ir.util.TypeRemapper
+import org.jetbrains.kotlin.ir.util.classId
 import org.jetbrains.kotlin.ir.util.defaultType
 import org.jetbrains.kotlin.ir.util.isEffectivelyExternal
+import org.jetbrains.kotlin.ir.util.isFakeOverride
 import org.jetbrains.kotlin.ir.util.isFunction
 import org.jetbrains.kotlin.ir.util.isNullConst
 import org.jetbrains.kotlin.ir.util.isNullable
 import org.jetbrains.kotlin.ir.util.isSuspendFunction
 import org.jetbrains.kotlin.ir.util.kotlinFqName
 import org.jetbrains.kotlin.ir.util.parentAsClass
+import org.jetbrains.kotlin.ir.util.remapTypes
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
@@ -169,8 +184,27 @@ internal class InlineBodyStage : AbiGenStage {
       MutableMap<FirNamedFunctionSymbol, Pair<FirFunction, InlineBodyKeepability>> =
       HashMap()
 
-  /** The IR function of each FIR function of the module, when the module has `actual` functions. */
+  /** The `actual` property of each `expect` property of the module, with its fragment's rule. */
+  private val actualProperties:
+      MutableMap<FirPropertySymbol, Pair<FirProperty, InlineBodyKeepability>> =
+      HashMap()
+
+  /**
+   * The class that `actual typealias Name<T, ...> = Target<T, ...>` gives each `expect` class of
+   * the module, by the class ids of the two.
+   */
+  private val aliasTargets: MutableMap<ClassId, ClassId> = HashMap()
+
+  /**
+   * Whether the module has several fragments (`commonMain`, `jvmMain`), each in its own session.
+   */
+  private var multiplatform = false
+
+  /** The IR function of each FIR function of a [multiplatform] module. */
   private var irFunctionsByFir: Map<FirFunction, IrSimpleFunction> = emptyMap()
+
+  /** The classes of a [multiplatform] module that are not `expect` classes, by class id. */
+  private var moduleClasses: Map<ClassId, IrClass> = emptyMap()
 
   /** The IR functions whose bodies were restored; the IR stripper leaves exactly these alone. */
   val restoredIrFunctions: MutableSet<IrSimpleFunction> =
@@ -257,12 +291,25 @@ internal class InlineBodyStage : AbiGenStage {
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
-    // [remapExpectCalls] retargets calls of `expect` functions only: a body that reads or assigns
-    // an `expect` property is refused.
+    multiplatform = analysisResults.outputs.size > 1
+    // A member of a class that a typealias actualizes is a member of the typealias's target, which
+    // has no body in this module to keep: [remapExpectCalls] calls the target's member.
     val isActualKept: (FirCallableSymbol<*>) -> Boolean = { expect ->
-      expect is FirNamedFunctionSymbol &&
-          actuals[expect]?.let { (actual, rule) -> !actual.isInline || rule.isKeepable(actual) } ==
-              true
+      when {
+        expect.callableId?.classId?.let { it in aliasTargets } == true -> true
+        expect is FirNamedFunctionSymbol ->
+            actuals[expect]?.let { (actual, rule) ->
+              !actual.isInline || rule.isKeepable(actual)
+            } == true
+        // A top-level `expect` property has no class that [remapExpectCalls] finds it in.
+        expect is FirPropertySymbol && expect.callableId?.classId != null ->
+            actualProperties[expect]?.let { (actual, rule) ->
+              listOfNotNull(actual.getter, actual.setter).all {
+                !it.isInline || rule.isKeepable(it)
+              }
+            } == true
+        else -> false
+      }
     }
     val rules =
         analysisResults.outputs.map { output ->
@@ -305,14 +352,7 @@ internal class InlineBodyStage : AbiGenStage {
               composableBodies = composableInlineBodies != null,
               isActualKept = isActualKept,
           )
-          for (firFile in output.fir) {
-            forEachFunction(firFile.declarations) { function ->
-              val expect =
-                  (function.symbol as? FirNamedFunctionSymbol)
-                      ?.getSingleMatchedExpectForActualOrNull()
-              if (expect is FirNamedFunctionSymbol) actuals[expect] = function to rule
-            }
-          }
+          if (multiplatform) for (firFile in output.fir) collectActuals(firFile.declarations, rule)
           Triple(output, standInFiles, rule)
         }
     for ((output, standInFiles, rule) in rules) {
@@ -580,7 +620,7 @@ internal class InlineBodyStage : AbiGenStage {
   ): IrGenerationExtension =
       object : IrGenerationExtension {
         override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
-          if (actuals.isNotEmpty()) irFunctionsByFir = irFunctionsByFir(moduleFragment)
+          if (multiplatform) indexModule(moduleFragment)
           composableInlineBodies?.let { lowering ->
             for (function in restoredIrFunctions.toList()) {
               if (!lowering.isLowered(function)) continue
@@ -1578,7 +1618,7 @@ internal class InlineBodyStage : AbiGenStage {
                   converter.invoke(storage.fir2IrVisitor, firBody, null)
                 })
                     as IrBlockBody
-            remapExpectCalls(body)
+            remapExpectCalls(body, pluginContext)
             body
           } finally {
             skipBodies.setBoolean(configuration, skipped)
@@ -1590,41 +1630,111 @@ internal class InlineBodyStage : AbiGenStage {
     }
   }
 
-  private fun irFunctionsByFir(
-      moduleFragment: IrModuleFragment,
-  ): Map<FirFunction, IrSimpleFunction> {
+  private fun collectActuals(declarations: List<FirDeclaration>, rule: InlineBodyKeepability) {
+    for (declaration in declarations) {
+      when (declaration) {
+        is FirFunction -> {
+          val expect =
+              (declaration.symbol as? FirNamedFunctionSymbol)
+                  ?.getSingleMatchedExpectForActualOrNull()
+          if (expect is FirNamedFunctionSymbol) actuals[expect] = declaration to rule
+        }
+        is FirProperty -> {
+          val expect = declaration.symbol.getSingleMatchedExpectForActualOrNull()
+          if (expect is FirPropertySymbol) actualProperties[expect] = declaration to rule
+        }
+        is FirTypeAlias -> {
+          if (!declaration.status.isActual) continue
+          // Only a target that takes the alias's type parameters in order: the remapped types keep
+          // their arguments. The alias's own type parameters are the only ones in scope, so their
+          // names identify them.
+          val target = declaration.expandedTypeRef.coneType as? ConeClassLikeType ?: continue
+          val parameters = declaration.typeParameters.map { it.symbol.name }
+          if (
+              target.typeArguments.size == parameters.size &&
+                  target.typeArguments.withIndex().all { (index, argument) ->
+                    (argument as? ConeTypeParameterType)?.lookupTag?.name == parameters[index]
+                  }
+          ) {
+            aliasTargets[declaration.symbol.classId] = target.lookupTag.classId
+          }
+        }
+        is FirRegularClass -> collectActuals(declaration.declarations, rule)
+        else -> {}
+      }
+    }
+  }
+
+  private fun indexModule(moduleFragment: IrModuleFragment) {
     val functions: MutableMap<FirFunction, IrSimpleFunction> = IdentityHashMap()
+    val classes: MutableMap<ClassId, IrClass> = HashMap()
     moduleFragment.acceptChildren(
         object : IrElementVisitorVoidCompat() {
           override fun visitElement(element: IrElement) {
+            if (element is IrClass && !element.isExpect) {
+              element.classId?.let { classes[it] = element }
+            }
+            if (element is IrSimpleFunction) {
+              firFunctionOf(element)?.let { functions[it] = element }
+            }
             element.acceptChildren(this, null)
-          }
-
-          override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-            firFunctionOf(declaration)?.let { functions[it] = declaration }
-            declaration.acceptChildren(this, null)
           }
         },
         null,
     )
-    return functions
+    irFunctionsByFir = functions
+    moduleClasses = classes
   }
 
-  // A body converted after actualization calls the `expect` function where the full compile calls
-  // its `actual` function, which can live in another class (a `jvmMain` file facade). The two
-  // share their signature, so the call only changes its callee.
-  private fun remapExpectCalls(body: IrBody) {
+  /**
+   * A body converted after actualization still names the `expect` declarations where the full
+   * compile names their `actual` declarations, which can live elsewhere: a top-level `actual`
+   * function in a `jvmMain` file facade, or the members of the Java class that an `actual
+   * typealias` names. Each `expect` class in the body's types becomes its `actual` class, and each
+   * call to, or override of, an `expect` function becomes one to the matching `actual` function. A
+   * declaration without a single match fails the body.
+   */
+  private fun remapExpectCalls(body: IrBody, pluginContext: IrPluginContext) {
+    if (!multiplatform) return
+    body.remapTypes(
+        object : TypeRemapper {
+          override fun enterScope(irTypeParametersContainer: IrTypeParametersContainer) {}
+
+          override fun remapType(type: IrType): IrType = actualType(type, pluginContext)
+
+          override fun leaveScope() {}
+        },
+    )
     body.acceptChildren(
         object : IrElementVisitorVoidCompat() {
           override fun visitElement(element: IrElement) {
-            if (element is IrCall && element.symbol.isBound && element.symbol.owner.isExpect) {
-              val expect = element.symbol.owner
-              val actual =
-                  (firFunctionOf(expect)?.symbol as? FirNamedFunctionSymbol)
-                      ?.let { actuals[it]?.first }
-                      ?.let { irFunctionsByFir[it] }
-                      ?: error("no actual function for `expect` function `${expect.name}`")
-              element.symbol = actual.symbol
+            when (element) {
+              is IrCall -> {
+                expectFunction(element.symbol)?.let {
+                  element.symbol = actualFunction(it, pluginContext).symbol
+                }
+                element.superQualifierSymbol?.let { qualifier ->
+                  if (qualifier.isBound && qualifier.owner.isExpect) {
+                    element.superQualifierSymbol =
+                        actualClass(qualifier.owner, pluginContext).symbol
+                  }
+                }
+              }
+              is IrConstructorCall ->
+                  expectConstructor(element.symbol)?.let {
+                    element.symbol = actualConstructor(it, pluginContext).symbol
+                  }
+              is IrDelegatingConstructorCall ->
+                  expectConstructor(element.symbol)?.let {
+                    element.symbol = actualConstructor(it, pluginContext).symbol
+                  }
+              is IrSimpleFunction ->
+                  element.overriddenSymbols =
+                      element.overriddenSymbols.map { overridden ->
+                        expectFunction(overridden)?.let { actualFunction(it, pluginContext).symbol }
+                            ?: overridden
+                      }
+              else -> {}
             }
             element.acceptChildren(this, null)
           }
@@ -1632,6 +1742,137 @@ internal class InlineBodyStage : AbiGenStage {
         null,
     )
   }
+
+  // A member of a class that a typealias actualizes can also come out of the conversion as a fake
+  // override in the typealias's target that overrides nothing.
+  private fun expectFunction(symbol: IrSimpleFunctionSymbol): IrSimpleFunction? =
+      symbol
+          .takeIf { it.isBound }
+          ?.owner
+          ?.takeIf {
+            it.isExpect || (it.parent as? IrClass)?.isExpect == true || isOrphanFakeOverride(it)
+          }
+
+  private fun isOrphanFakeOverride(function: IrSimpleFunction): Boolean =
+      function.isFakeOverride && function.overriddenSymbols.isEmpty()
+
+  private fun expectConstructor(symbol: IrConstructorSymbol): IrConstructor? =
+      symbol.takeIf { it.isBound }?.owner?.takeIf { it.isExpect || it.parentAsClass.isExpect }
+
+  private fun actualType(type: IrType, pluginContext: IrPluginContext): IrType {
+    if (type !is IrSimpleType) return type
+    val classifier = type.classifier
+    val actualClassifier =
+        (classifier as? IrClassSymbol)
+            ?.takeIf { it.isBound && it.owner.isExpect }
+            ?.let { actualClass(it.owner, pluginContext).symbol } ?: classifier
+    val arguments =
+        type.arguments.map {
+          if (it is IrTypeProjection)
+              makeTypeProjection(actualType(it.type, pluginContext), it.variance)
+          else it
+        }
+    if (
+        actualClassifier === classifier &&
+            arguments.indices.all { arguments[it] === type.arguments[it] }
+    ) {
+      return type
+    }
+    return type.buildSimpleType {
+      this.classifier = actualClassifier
+      this.arguments = arguments
+    }
+  }
+
+  private fun actualClass(expect: IrClass, pluginContext: IrPluginContext): IrClass {
+    if (!expect.isExpect) return expect
+    val classId = expect.classId ?: error("`expect` class `${expect.name}` has no class id")
+    return aliasTargets[classId]?.let { pluginContext.referenceClass(it)?.owner }
+        ?: moduleClasses[classId]
+        ?: error("no `actual` class for `expect` class `$classId`")
+  }
+
+  private fun actualFunction(
+      expect: IrSimpleFunction,
+      pluginContext: IrPluginContext,
+  ): IrSimpleFunction {
+    val owner = expect.parent as? IrClass
+    if (owner == null) {
+      return (firFunctionOf(expect)?.symbol as? FirNamedFunctionSymbol)
+          ?.let { actuals[it]?.first }
+          ?.let { irFunctionsByFir[it] }
+          ?: error("no `actual` function for `expect` function `${expect.name}`")
+    }
+    val actualClass = actualClass(owner, pluginContext)
+    val property = expect.correspondingPropertySymbol?.owner
+    val candidates =
+        if (property != null) {
+          actualClass.declarations
+              .filterIsInstance<IrProperty>()
+              .filter { it.name == property.name }
+              .mapNotNull { if (expect === property.getter) it.getter else it.setter }
+              .filter { it !== expect && !isOrphanFakeOverride(it) }
+        } else {
+          actualClass.declarations.filterIsInstance<IrSimpleFunction>().filter {
+            it !== expect &&
+                !isOrphanFakeOverride(it) &&
+                it.name == expect.name &&
+                hasSameParameters(expect, it, pluginContext)
+          }
+        }
+    val actual =
+        candidates.singleOrNull()
+            ?: error(
+                "${candidates.size} members of `${actualClass.classId}` match `expect` member " +
+                    "`${owner.classId}.${expect.name}`",
+            )
+    // The full compile inlines the body of an inline `actual` member of this module, which the
+    // rule checked only through its `expect` member.
+    check(!actual.isInline || firFunctionOf(actual)?.origin?.fromSource != true) {
+      "`actual` member `${actualClass.classId}.${actual.name}` is an inline function of this module"
+    }
+    return actual
+  }
+
+  private fun actualConstructor(
+      expect: IrConstructor,
+      pluginContext: IrPluginContext,
+  ): IrConstructor {
+    val actualClass = actualClass(expect.parentAsClass, pluginContext)
+    val candidates =
+        actualClass.declarations.filterIsInstance<IrConstructor>().filter {
+          hasSameParameters(expect, it, pluginContext)
+        }
+    return candidates.singleOrNull()
+        ?: error(
+            "${candidates.size} constructors of `${actualClass.classId}` match an `expect` one",
+        )
+  }
+
+  // The erasures of the parameters, with the `expect` side's classes taken as their `actual` ones.
+  @Suppress("OPT_IN_USAGE_ERROR") // compatValueParameters: see restoreDefaultValues.
+  private fun hasSameParameters(
+      expect: IrFunction,
+      candidate: IrFunction,
+      pluginContext: IrPluginContext,
+  ): Boolean {
+    val expected = expect.compatValueParameters
+    val actual = candidate.compatValueParameters
+    return expected.size == actual.size &&
+        expected.indices.all {
+          erasure(actualType(expected[it].type, pluginContext)) == erasure(actual[it].type)
+        }
+  }
+
+  private fun erasure(type: IrType): String? =
+      when (val classifier = (type as? IrSimpleType)?.classifier) {
+        is IrClassSymbol -> classifier.owner.classId?.asString()
+        is IrTypeParameterSymbol ->
+            classifier.owner.let {
+              (if (it.parent is IrClass) "class#" else "function#") + it.index
+            }
+        else -> null
+      }
 
   // A separately converted body can carry calls whose callee is an unbound fake override
   // (inherited member): module-scope fake-override binding already ran, so nothing downstream

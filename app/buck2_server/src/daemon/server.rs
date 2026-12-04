@@ -375,6 +375,11 @@ impl TenantStateInitPreferences {
                 .daemon_buck_settings()
                 .hydration
                 .projection_fingerprints(),
+            compact_retained_memory: self
+                .daemon_startup_config
+                .daemon_buck_settings()
+                .hydration
+                .compact_retained_memory(),
         })?;
         let data = configure_dice_data_for_buck(DiceRootConfiguration {
             io,

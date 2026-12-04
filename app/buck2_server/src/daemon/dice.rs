@@ -572,6 +572,7 @@ mod tests {
             defer_field_reads: false,
             key_read_ahead: false,
             projection_fingerprints: false,
+            compact_retained_memory: false,
         })
         .unwrap()
     }
@@ -679,6 +680,7 @@ mod tests {
             defer_field_reads: false,
             key_read_ahead: false,
             projection_fingerprints: false,
+            compact_retained_memory: false,
         })
         .unwrap()
     }
@@ -916,6 +918,7 @@ mod tests {
             defer_field_reads: false,
             key_read_ahead: false,
             projection_fingerprints: false,
+            compact_retained_memory: false,
         })?;
         let (manager, _) = provider.create(configuration, DiceData::new()).await?;
         assert!(path.is_dir());

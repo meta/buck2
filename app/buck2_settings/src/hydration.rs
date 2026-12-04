@@ -140,6 +140,15 @@ pub struct Hydration {
         overridable_in(CommandLine, LocalSettings)
     )]
     projection_fingerprints: Option<bool>,
+    /// Whether a page-out and an eviction also move what stays in memory out
+    /// of the way of what the eviction frees, so that the allocator can return
+    /// the freed memory.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    compact_retained_memory: Option<bool>,
 }
 
 impl Hydration {
@@ -179,6 +188,7 @@ mod tests {
         );
         assert!(hydration.key_read_ahead());
         assert!(hydration.projection_fingerprints());
+        assert!(hydration.compact_retained_memory());
         assert!(
             hydration.page_out_on_idle_applies_to_isolation_dir(
                 FileName::new(DEFAULT_ISOLATION_DIR)

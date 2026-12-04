@@ -591,6 +591,16 @@ impl Dice {
         }
     }
 
+    /// Whether the engine is set to move what stays in memory out of the way of what an
+    /// eviction frees (`hydration.compact_retained_memory`), so that the allocator can return
+    /// the freed memory. A page-out then does that for what the engine holds, and whatever
+    /// evicts the engine's values asks this before it does the same for what it holds itself.
+    pub fn compacts_retained_memory(&self) -> bool {
+        self.pagable_storage
+            .as_ref()
+            .is_some_and(DiceStorage::compacts_retained_memory)
+    }
+
     /// Page in (rehydrate) all paged-out values from the
     /// configured `DiceStorage`, used for debugging.
     ///

@@ -59,6 +59,7 @@ pub struct DiceEngineConfiguration {
     defer_field_reads: bool,
     key_read_ahead: bool,
     projection_fingerprints: bool,
+    compact_retained_memory: bool,
 }
 
 /// Inputs used to resolve the settings shared by every root in an engine.
@@ -72,6 +73,8 @@ pub struct DiceEngineConfigurationInputs<'a> {
     pub key_read_ahead: bool,
     /// `hydration.projection_fingerprints`.
     pub projection_fingerprints: bool,
+    /// `hydration.compact_retained_memory`.
+    pub compact_retained_memory: bool,
 }
 
 impl DiceEngineConfiguration {
@@ -85,6 +88,7 @@ impl DiceEngineConfiguration {
             defer_field_reads,
             key_read_ahead,
             projection_fingerprints,
+            compact_retained_memory,
         } = inputs;
         let dice_state_path = match std::env::var_os("BUCK2_DICE_DB_PATH") {
             Some(path) => Some(PathBuf::from(path)),
@@ -120,6 +124,7 @@ impl DiceEngineConfiguration {
             } else {
                 EvictionPolicy::default()
             },
+            compact_retained_memory: dice_state_path.is_some() && compact_retained_memory,
             dice_state_path,
             pagable_storage_backend,
             defer_field_reads,
@@ -154,6 +159,7 @@ impl DiceEngineConfiguration {
             })?;
             storage.set_page_out_policy(self.page_out_policy);
             storage.set_eviction_policy(self.eviction_policy);
+            storage.set_compact_retained_memory(self.compact_retained_memory);
             if self.defer_field_reads {
                 storage
                     .storage_context()
@@ -256,6 +262,7 @@ pub async fn configure_dice_for_buck(
         defer_field_reads,
         key_read_ahead,
         projection_fingerprints,
+        compact_retained_memory: buck_settings.hydration.compact_retained_memory(),
     })?;
 
     let data = configure_dice_data_for_buck(DiceRootConfiguration {
@@ -294,6 +301,7 @@ mod tests {
             defer_field_reads: false,
             key_read_ahead: false,
             projection_fingerprints: false,
+            compact_retained_memory: false,
         }
     }
 
@@ -355,6 +363,7 @@ mod tests {
                 defer_field_reads: false,
                 key_read_ahead: true,
                 projection_fingerprints: true,
+                compact_retained_memory: false,
             })
         };
         assert!(resolve(Some(Path::new("dice-state")))?.key_read_ahead);

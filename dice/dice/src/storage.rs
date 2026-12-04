@@ -385,6 +385,8 @@ pub struct DiceStorage {
     page_out_policy: PageOutPolicy,
     /// When the values a page-out writes leave memory; see [`EvictionPolicy`].
     eviction_policy: EvictionPolicy,
+    /// `hydration.compact_retained_memory`.
+    compact_retained_memory: bool,
     /// Where `storage` counts the reads of deferred fields that fail.
     #[allocative(skip)]
     deferred_read_failures: Arc<DeferredReadFailures>,
@@ -414,6 +416,7 @@ impl DiceStorage {
             cached_db_size_bytes: Arc::new(ArcSwap::new(Arc::new(Ok(0)))),
             page_out_policy: PageOutPolicy::default(),
             eviction_policy: EvictionPolicy::default(),
+            compact_retained_memory: false,
             deferred_read_failures,
         }
     }
@@ -431,6 +434,16 @@ impl DiceStorage {
 
     pub(crate) fn eviction_policy(&self) -> EvictionPolicy {
         self.eviction_policy
+    }
+
+    /// Sets whether a page-out also moves what stays in memory out of the way of what an
+    /// eviction frees; see [`Dice::compacts_retained_memory`](crate::Dice::compacts_retained_memory).
+    pub fn set_compact_retained_memory(&mut self, compact: bool) {
+        self.compact_retained_memory = compact;
+    }
+
+    pub(crate) fn compacts_retained_memory(&self) -> bool {
+        self.compact_retained_memory
     }
 
     pub(crate) fn tracks_accesses(&self) -> bool {

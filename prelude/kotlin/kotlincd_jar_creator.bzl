@@ -48,6 +48,7 @@ load(
     "prepare_final_jar",
     "setup_dep_files",
 )
+load("@prelude//kotlin:kotlin_compiler_plugin_info.bzl", "abi_affecting_plugins")
 load("@prelude//kotlin:kotlin_toolchain.bzl", "KotlinToolchainInfo")
 load("@prelude//kotlin:kotlin_utils.bzl", "get_kotlinc_compatible_target", "jvm_abi_gen_preserves_declaration_order")
 load("@prelude//utils:argfile.bzl", "at_argfile")
@@ -301,10 +302,10 @@ def create_jar_artifact_kotlincd(
 
     if not is_creating_subtarget:
         source_only_friend_abis = get_source_only_friend_path_abis(friend_paths, source_only_abi_deps)
-        kotlin_extra_params_builder = partial(
+        abi_kotlin_extra_params_builder = partial(
             _encode_kotlin_extra_params,
             kotlin_toolchain = kotlin_toolchain,
-            kotlin_compiler_plugins = kotlin_compiler_plugins,
+            kotlin_compiler_plugins = abi_affecting_plugins(kotlin_compiler_plugins),
             extra_kotlinc_arguments = extra_kotlinc_arguments,
             bootclasspath_entries = bootclasspath_entries,
             bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
@@ -338,7 +339,7 @@ def create_jar_artifact_kotlincd(
             encode_abi_command = command_builder,
             define_action = define_kotlincd_action,
             uses_content_based_paths = True,
-            kotlin_extra_params_builder = kotlin_extra_params_builder,
+            kotlin_extra_params_builder = abi_kotlin_extra_params_builder,
             source_only_abi_compiling_deps = so_abi_deps,
             compiler_category = "kotlincd_jar",
             full_library_compiler_depth = full_library_compiler_depth,

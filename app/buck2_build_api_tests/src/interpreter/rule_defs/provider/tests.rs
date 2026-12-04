@@ -226,6 +226,44 @@ fn test_type_of_a_builtin_provider_type() {
         .unwrap();
 }
 
+/// What the type that the typechecker has for a provider type prints as.
+#[test]
+fn test_what_the_type_of_a_provider_type_prints_as() {
+    let mut tester = provider_tester();
+    tester.run_starlark_bzl_test_expecting_error(
+        indoc!(
+            r#"
+            FooInfo = provider(fields = ["foo"])
+
+            def takes(x: int):
+                pass
+
+            def f():
+                takes(FooInfo)
+
+            def test():
+                pass
+            "#
+        ),
+        "Expected type `int` but got `ProviderCallable`",
+    );
+    tester.run_starlark_bzl_test_expecting_error(
+        indoc!(
+            r#"
+            def takes(x: int):
+                pass
+
+            def f():
+                takes(DefaultInfo)
+
+            def test():
+                pass
+            "#
+        ),
+        "Expected type `int` but got `ProviderCallable`",
+    );
+}
+
 /// A function may choose between two provider types and call the one it chose with what that
 /// one takes.
 #[test]

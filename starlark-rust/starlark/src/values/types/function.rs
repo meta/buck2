@@ -17,6 +17,8 @@
 
 //! Function types, including native functions and `object.member` functions.
 
+use std::hash::Hash;
+
 use allocative::Allocative;
 use derivative::Derivative;
 use derive_more::Display;
@@ -26,6 +28,7 @@ use pagable::PagableSerialize;
 use pagable::StaticStr;
 use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
+use starlark_map::StarlarkHasher;
 
 use crate as starlark;
 use crate::__derive_refs::components::NativeCallableComponents;
@@ -168,7 +171,7 @@ pub(crate) struct NativeFunction<'v> {
     /// Where the function is declared: the id of the
     /// [`GlobalsStatic`](crate::environment::GlobalsStatic) of its `#[starlark_module]`,
     /// which no other static has. With `name` it says which function this is, wherever the
-    /// value is allocated.
+    /// value is allocated, and that is what a function is equal by.
     ///
     /// `None` for a function that is set on a builder that builds no static.
     #[starlark_pagable(pagable)]
@@ -206,6 +209,18 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
 
     fn value_ty(this: &Self) -> Ty {
         this.ty.dupe()
+    }
+
+    fn equals(this: &Self, other: &Self) -> bool {
+        match (this.declared_in, other.declared_in) {
+            (Some(this_in), Some(other_in)) => this.name == other.name && this_in == other_in,
+            // A function that says no declaration is told by where it is.
+            _ => std::ptr::eq(this, other),
+        }
+    }
+
+    fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
+        this.name.hash(hasher)
     }
 }
 
@@ -323,7 +338,7 @@ mod tests {
     }
 
     /// A native function that is allocated twice, which a heap of globals that is read back
-    /// from a page would do, and what `==` says of the two.
+    /// from a page would do, is one function: the two are equal.
     #[test]
     fn test_a_native_function_that_is_allocated_twice() {
         let first = TWICE_STATICS.globals();
@@ -332,7 +347,7 @@ mod tests {
         let one_again = again.get("one").unwrap();
         assert!(!one.ptr_eq(one_again));
 
-        assert!(!one.equals(one_again).unwrap());
+        assert!(one.equals(one_again).unwrap());
         assert_eq!(one.get_hash().unwrap(), one_again.get_hash().unwrap());
 
         // Another function of the module, and a function of the same name of another module.

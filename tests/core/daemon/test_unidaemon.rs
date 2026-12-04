@@ -2238,6 +2238,33 @@ async fn test_killall_repo_reports_damaged_slot_metadata(buck: &Buck) -> anyhow:
 }
 
 #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_tenant_lifecycle_lock_wait_outlasts_a_daemon_start(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.targets(&["//:rule"]).await?;
+    let path = proxy_slot(buck).join("buckd.lifecycle");
+    let lock = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)?;
+    lock.lock()?;
+    let start = Instant::now();
+    let failure = buck
+        .targets(&["//:rule"])
+        .env("BUCKD_STARTUP_INIT_TIMEOUT", "2")
+        .await
+        .expect_failure();
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(4), "gave up after {waited:?}");
+    failure.assert_stderr_matches("Error locking buckd.lifecycle of `");
+    failure.assert_stderr_matches("holds while it starts, replaces or stops the checkout's daemon");
+    drop(lock);
+    buck.targets(&["//:rule"]).await?;
+    buck.kill().await?;
+    Ok(())
+}
+
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], share_daemon = true)]
 async fn test_killall_repo_evicts_remaining_tenants_after_a_failure(
     buck: &Buck,
 ) -> anyhow::Result<()> {

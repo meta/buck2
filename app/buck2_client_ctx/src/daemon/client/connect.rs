@@ -420,6 +420,13 @@ pub fn buckd_startup_init_timeout() -> buck2_error::Result<Duration> {
     ))
 }
 
+/// How long a command waits for the lifecycle lock of its checkout's tenant. The command that
+/// holds it may replace the tenant's daemon within one startup deadline and then start the
+/// namespace's daemon within another, so a waiter that arrives as it begins outlasts both.
+fn tenant_lifecycle_lock_timeout() -> buck2_error::Result<Duration> {
+    Ok(buckd_startup_init_timeout()? * 2)
+}
+
 const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// An explicit `BUCKD_LAUNCH_TIMEOUT` is taken literally.
@@ -917,9 +924,13 @@ impl BootstrapBuckdClient {
                 Some(
                     BuckdLifecycleLock::lock_with_timeout(
                         paths.tenant_paths().unshared_daemon_dir()?,
-                        StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?,
+                        StartupDeadline::duration_from_now(tenant_lifecycle_lock_timeout()?)?,
                     )
-                    .await?,
+                    .await
+                    .buck_error_context(
+                        "Waiting for this checkout's lifecycle lock, which a command holds while \
+                         it starts, replaces or stops the checkout's daemon",
+                    )?,
                 )
             } else {
                 None

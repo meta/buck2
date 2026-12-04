@@ -4058,9 +4058,10 @@ async fn cancelled_page_out_waits_for_blocking_bind_workers() -> anyhow::Result<
         EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
     )
     .await;
+    // Values whose arcs keep their keys: no other arc is bound.
     let tx = dice.updater(root).commit().await;
-    tx.compute(&RoundtripArcKey(1)).await?;
-    tx.compute(&RoundtripArcKey(2)).await?;
+    tx.compute(&ArcValueKey(1)).await?;
+    tx.compute(&ArcValueKey(2)).await?;
     drop(tx);
     dice.wait_for_idle().await;
     let mut task = tokio::spawn({

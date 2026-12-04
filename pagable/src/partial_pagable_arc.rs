@@ -176,6 +176,10 @@ where
         self.set_data_key(key);
     }
 
+    fn keeps_data_key(&self) -> bool {
+        true
+    }
+
     fn data_key(&self) -> Option<DataKey> {
         self.data_key()
     }

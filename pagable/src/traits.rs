@@ -37,7 +37,9 @@ use crate::storage::handle::PagableStorageHandle;
 /// State that may be owned by a [`StorageContext`].
 pub trait StorageState: Send + Sync + 'static {}
 
-/// Notified when an arc is associated with a storage key.
+/// Notified when an arc is associated with a storage key. An arc that keeps no key
+/// ([`ArcErase::keeps_data_key`](crate::arc_erase::ArcErase::keeps_data_key)) is not
+/// associated with one when it is paged out.
 ///
 /// Pagable knows only the content-addressed [`DataKey`]. A layer above it that
 /// has its own notion of identity - one that survives page-out and is what

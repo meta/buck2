@@ -993,6 +993,10 @@ impl<T: Pagable> ArcErase for PagableArc<T> {
         self.set_data_key(k);
     }
 
+    fn keeps_data_key(&self) -> bool {
+        true
+    }
+
     fn data_key(&self) -> Option<DataKey> {
         self.get_data_key()
     }

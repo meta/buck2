@@ -157,6 +157,10 @@ impl ArcErase for PausedDataKeyLookupArc {
         ArcErase::set_data_key(&self.inner.arc, key)
     }
 
+    fn keeps_data_key(&self) -> bool {
+        true
+    }
+
     fn data_key(&self) -> Option<DataKey> {
         let key = self.inner.arc.data_key();
         if self.inner.pause_next_lookup.swap(false, Ordering::SeqCst) {
@@ -2249,6 +2253,31 @@ fn shared_ser_cache_keeps_a_paged_out_arcs_address_reserved() {
 
     drop(finished);
     assert_eq!(Arc::weak_count(&second), 0);
+}
+
+/// Binding an arc to its key does nothing for an arc that keeps no key, so only an arc that
+/// keeps one waits for its row to commit to be bound.
+#[test]
+fn only_an_arc_that_keeps_its_key_is_queued_for_binding() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::new(mem.handle());
+    let finished = ArcSerCache::new();
+
+    let keeps_none = Arc::new(vec![1u8; 8]);
+    try_page_out_item_ticketed(&storage, &finished, 0, &[&keeps_none], &|| false)?;
+    assert!(
+        finished
+            .take_covered(&CommitFrontier::everything())
+            .is_empty()
+    );
+
+    let keeps_one = PartialPagableArc::new(ResidentArcValue(7));
+    try_page_out_item_ticketed(&storage, &finished, 1, &[&keeps_one], &|| false)?;
+    assert_eq!(
+        finished.take_covered(&CommitFrontier::everything()).len(),
+        1
+    );
+    Ok(())
 }
 
 /// An arc that nothing but the value being written holds has no slot in the cache: nothing

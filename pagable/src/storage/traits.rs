@@ -1089,7 +1089,11 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                     NodeKind::Arc { arc, slot, item } => {
                         if let Some((key, ticket)) = written {
                             item.arc_rows.fetch_add(1, Ordering::Relaxed);
-                            cache.unbound.lock().push((arc, key, ticket));
+                            // Binding an arc that keeps no key does nothing, and most arcs
+                            // keep none.
+                            if arc.keeps_data_key() {
+                                cache.unbound.lock().push((arc, key, ticket));
+                            }
                         }
                         complete(&slot, written, tasks);
                     }

@@ -248,11 +248,6 @@ impl Ty {
         Ty::basic(TyBasic::Function(Arc::new(f)))
     }
 
-    /// Create a function, where the first argument is the result of `.type`.
-    pub fn ctor_function(type_attr: Ty, params: ParamSpec, result: Ty) -> Self {
-        Self::ty_function(TyFunction::new_with_type_attr(params, result, type_attr))
-    }
-
     /// Function type that accepts any arguments and returns any result.
     pub(crate) fn any_callable() -> Self {
         Ty::basic(TyBasic::Callable(TyCallable::any()))

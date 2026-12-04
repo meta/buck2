@@ -179,16 +179,6 @@ impl Display for TyFunction {
 
 impl TyFunction {
     /// Constructor.
-    pub fn new_with_type_attr(params: ParamSpec, result: Ty, type_attr: Ty) -> Self {
-        // TODO(nga): validate params are in correct order.
-        TyFunction {
-            type_attr: Some(type_attr),
-            callable: TyCallable::new(params, result),
-            rule: None,
-        }
-    }
-
-    /// Constructor.
     pub fn new(params: ParamSpec, result: Ty) -> Self {
         TyFunction {
             type_attr: None,

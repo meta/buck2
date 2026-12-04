@@ -183,8 +183,8 @@ impl ArcErase for ArcStr {
         None
     }
 
-    fn is_unique(&self) -> bool {
-        self.base.is_unique()
+    fn strong_count(&self) -> Option<usize> {
+        self.base.strong_count()
     }
 
     fn serialize_inner(
@@ -251,14 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn test_is_unique() {
+    fn test_strong_count() {
         let s = ArcStr::from("hello");
-        assert!(ArcErase::is_unique(&s));
+        assert_eq!(ArcErase::strong_count(&s), Some(1));
         let s2 = s.dupe();
-        assert!(!ArcErase::is_unique(&s));
+        assert_eq!(ArcErase::strong_count(&s), Some(2));
         drop(s2);
-        assert!(ArcErase::is_unique(&s));
-        assert!(!ArcErase::is_unique(&ArcStr::from("")));
+        assert_eq!(ArcErase::strong_count(&s), Some(1));
+        assert_eq!(ArcErase::strong_count(&ArcStr::from("")), None);
     }
 
     #[test]

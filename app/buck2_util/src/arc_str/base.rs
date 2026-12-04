@@ -110,9 +110,12 @@ impl<P: ArcStrLenStrategy> ArcStrBase<P> {
         self.data.addr().get()
     }
 
-    /// Static strings keep a refcount of 0 and never report unique.
-    pub(crate) fn is_unique(&self) -> bool {
-        self.inner().refcount.load(atomic::Ordering::Acquire) == 1
+    /// `None` for a static string, which keeps a refcount of 0.
+    pub(crate) fn strong_count(&self) -> Option<usize> {
+        match self.inner().refcount.load(atomic::Ordering::Acquire) {
+            0 => None,
+            count => Some(count as usize),
+        }
     }
 
     #[inline]

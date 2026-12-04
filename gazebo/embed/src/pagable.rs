@@ -243,8 +243,8 @@ impl<T: ?Sized + ThinArcPagable> ArcErase for ThinArc<T> {
         None
     }
 
-    fn is_unique(&self) -> bool {
-        ThinArc::strong_count(self) == 1
+    fn strong_count(&self) -> Option<usize> {
+        Some(ThinArc::strong_count(self))
     }
 
     fn serialize_inner(

@@ -85,8 +85,8 @@ impl ArcErase for ThinArcStr {
         None
     }
 
-    fn is_unique(&self) -> bool {
-        self.base.is_unique()
+    fn strong_count(&self) -> Option<usize> {
+        self.base.strong_count()
     }
 
     fn serialize_inner(

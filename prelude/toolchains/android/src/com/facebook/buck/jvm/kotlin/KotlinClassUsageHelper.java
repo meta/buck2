@@ -49,32 +49,46 @@ public class KotlinClassUsageHelper {
     Path kotlinGeneralClassUsageReportPath =
         ruleCellRoot.resolve(getKotlinTempDepFilePath(reportDirPath)).getPath();
     ImmutableMap<Path, Set<Path>> classUsages =
-        readUriBasedClassUsageFile(kotlinGeneralClassUsageReportPath);
+        readUriBasedClassUsageFile(
+            kotlinGeneralClassUsageReportPath, /* keepLocalAndAnonymousClasses= */ true);
 
     // merge kapt generated class usage report file if it exist
     Path kaptClassUsageReportPath =
         ruleCellRoot.resolve(getKAPTDepFilePath(reportDirPath)).getPath();
     if (kaptClassUsageReportPath.toFile().exists()) {
-      classUsages = merge(classUsages, readUriBasedClassUsageFile(kaptClassUsageReportPath));
+      classUsages =
+          merge(
+              classUsages,
+              readUriBasedClassUsageFile(
+                  kaptClassUsageReportPath, /* keepLocalAndAnonymousClasses= */ false));
     }
 
     // merge ksp generated class usage report file if it exist
     Path kspClassUsageReportPath = ruleCellRoot.resolve(getKspDepFilePath(reportDirPath)).getPath();
     if (kspClassUsageReportPath.toFile().exists()) {
-      classUsages = merge(classUsages, readUriBasedClassUsageFile(kspClassUsageReportPath));
+      classUsages =
+          merge(
+              classUsages,
+              readUriBasedClassUsageFile(
+                  kspClassUsageReportPath, /* keepLocalAndAnonymousClasses= */ false));
     }
 
     return classUsages;
   }
 
-  /** Read a class usage report that is in the raw format one URI per line */
+  /**
+   * Read a class usage report that is in the raw format one URI per line. The Kotlin compiler
+   * plugin's report keeps local and anonymous classes: it names them only for an inline callee,
+   * whose anonymous objects the caller's bytecode copies.
+   */
   @VisibleForTesting
-  static ImmutableMap<Path, Set<Path>> readUriBasedClassUsageFile(Path path) throws IOException {
+  static ImmutableMap<Path, Set<Path>> readUriBasedClassUsageFile(
+      Path path, boolean keepLocalAndAnonymousClasses) throws IOException {
     if (!Files.exists(path)) {
       return ImmutableMap.of();
     }
 
-    final ClassUsageURIParser parser = new ClassUsageURIParser();
+    final ClassUsageURIParser parser = new ClassUsageURIParser(keepLocalAndAnonymousClasses);
     Files.readAllLines(path).forEach(line -> parser.parseAndRecordURI(URI.create(line)));
     return parser.getClassUsageMap();
   }

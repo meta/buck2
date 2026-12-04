@@ -105,6 +105,15 @@ public class ClassUsageURIParserTest {
   }
 
   @Test
+  public void testKeepLocalAndAnonymousClassURIWhenAsked() {
+    parser = new ClassUsageURIParser(/* keepLocalAndAnonymousClasses= */ true);
+    parser.parseAndRecordURI(getJarURI(TEST_JAR_URI, "Foo$3.class"));
+    parser.parseAndRecordURI(getJarURI(TEST_JAR_URI, "FooKt$inlineFun$supplier$1.class"));
+    assertClassUsagesRecordedExactly(
+        TEST_JAR_PATH, "Foo$3.class", "FooKt$inlineFun$supplier$1.class");
+  }
+
+  @Test
   public void testThrowInvalidURI() {
     // Don't have `!/`
     assertThrows(

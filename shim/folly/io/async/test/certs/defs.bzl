@@ -12,13 +12,13 @@ def alias_pem(pems: list[str]):
     for pem in pems:
         alias(
             name = pem,
-            actual = "fbsource//xplat/folly/io/async/test/certs:{pem}".format(pem = pem),
+            actual = "fbsource//xplat/folly/io/async/testing/certs:{pem}".format(pem = pem),
         )
 
 def alias_pem_for_xplat(pems: list[str]):
-    # in xplat these pem files are exported in //xplat/folly/io/async/test/certs
+    # in xplat these pem files are exported in //xplat/folly/io/async/testing/certs
     for pem in pems:
         alias(
             name = pem,
-            actual = "//xplat/folly/io/async/test/certs:{pem}".format(pem = pem),
+            actual = "//xplat/folly/io/async/testing/certs:{pem}".format(pem = pem),
         )

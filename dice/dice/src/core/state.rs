@@ -45,6 +45,7 @@ use crate::epoch::evaluator::VersionState;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
+use crate::key_index::DiceKeyIndex;
 use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
 use crate::storage::EvictionPolicy;
@@ -421,13 +422,15 @@ impl CoreStateHandle {
     }
 
     /// Moves the dep lists of the keys certified over a new one since the last call to new
-    /// allocations, on the core thread. Returns how many claims got a new certificate.
-    pub(crate) fn reallocate_dep_lists(
+    /// allocations, and then the keys `key_index` has indexed since, on the core thread.
+    pub(crate) fn reallocate(
         &self,
+        key_index: std::sync::Arc<DiceKeyIndex>,
         cancelled: PageOutCancel,
         scope: Option<ReallocationScope>,
-    ) -> impl Future<Output = u64> + use<> {
-        self.call(move |resp| StateRequest::ReallocateDepLists {
+    ) -> impl Future<Output = Reallocated> + use<> {
+        self.call(move |resp| StateRequest::Reallocate {
+            key_index,
             cancelled,
             scope,
             resp,
@@ -565,6 +568,14 @@ impl<T: Send + 'static> Responder<T> {
     }
 }
 
+/// What a [`StateRequest::Reallocate`] moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reallocated {
+    /// How many claims got a new certificate when the dep lists of their keys moved.
+    pub(crate) dep_list_claims: u64,
+    pub(crate) keys: u64,
+}
+
 /// Core state is accessed via message passing to a single threaded processor
 pub(super) enum StateRequest {
     /// Commits the changes at the branch's head. The new VersionNumber that should be used is
@@ -672,13 +683,14 @@ pub(super) enum StateRequest {
         access_cutoff: Option<AccessCutoff>,
         resp: Responder<EvictedValues>,
     },
-    /// Move the dep lists of the keys certified over a new one since the last such request
-    /// to new allocations.
-    ReallocateDepLists {
+    /// Move the dep lists of the keys certified over a new one since the last such request,
+    /// and the keys indexed since, to new allocations.
+    Reallocate {
+        key_index: std::sync::Arc<DiceKeyIndex>,
         cancelled: PageOutCancel,
-        /// Held on the core thread while it moves the lists.
+        /// Held on the core thread while it moves them.
         scope: Option<ReallocationScope>,
-        resp: Responder<u64>,
+        resp: Responder<Reallocated>,
     },
     /// Mark nodes that page-out could not serialize.
     MarkNonPageable {

@@ -30,6 +30,7 @@ use crate::api::data::DiceData;
 use crate::api::user_data::UserComputationData;
 use crate::arc::Arc;
 use crate::core::state::CoreStateHandle;
+use crate::core::state::Reallocated;
 use crate::core::state::init_state;
 use crate::introspection::graph::GraphIntrospectable;
 use crate::key::DiceKey;
@@ -62,7 +63,7 @@ pub(crate) const DEFAULT_CYCLE_CHECK_INTERVAL: Duration = Duration::from_secs(1)
 /// transaction runs on a branch its caller was handed.
 #[derive(Allocative)]
 pub struct Dice {
-    pub(crate) key_index: DiceKeyIndex,
+    pub(crate) key_index: StdArc<DiceKeyIndex>,
     pub(crate) state_handle: CoreStateHandle,
     pub(crate) global_data: StdArc<DiceData>,
     branch_data: StdArc<RwLock<HashMap<BranchId, StdArc<DiceData>>>>,
@@ -167,7 +168,7 @@ impl Dice {
         let global_data = StdArc::new(global_data);
 
         StdArc::new(Dice {
-            key_index: DiceKeyIndex::for_storage(pagable_storage.as_ref()),
+            key_index: StdArc::new(DiceKeyIndex::for_storage(pagable_storage.as_ref())),
             state_handle,
             global_data,
             branch_data: StdArc::new(RwLock::new(HashMap::default())),
@@ -537,7 +538,7 @@ impl Dice {
         // Before any value is written: the writing takes far longer and is what a command
         // cancels, and a value it wrote can be evicted whether or not it finished.
         if storage.compacts_retained_memory() && !cancelled() {
-            self.reallocate_dep_lists(cancelled, storage.reallocation_scope())
+            self.reallocate(cancelled, storage.reallocation_scope())
                 .await;
         }
         let keys = self.state_handle.keys_to_page_out().await;
@@ -599,35 +600,38 @@ impl Dice {
         }
     }
 
-    /// Moves the dependency lists of the keys computed since the last call to new allocations. A
-    /// computation allocates the list among the values it produces, so once those values are
-    /// evicted the list keeps the allocator from returning their memory; the new lists are
-    /// allocated together on the core thread, apart from any value. A page-out does this
-    /// first where the engine [compacts](Self::compacts_retained_memory), so that the lists
-    /// are out of the way of whatever evicts the values it then writes.
+    /// Moves the dependency lists of the keys computed since the last call, and the keys
+    /// indexed since, to new allocations. A computation allocates a list, and the key it
+    /// first requests, among the values it produces, so once those values are evicted the two
+    /// keep the allocator from returning their memory; the copies are allocated together on
+    /// the core thread, apart from any value. A page-out does this first where the engine
+    /// [compacts](Self::compacts_retained_memory), so that they are out of the way of whatever
+    /// evicts the values it then writes.
     ///
-    /// The core thread serves nothing else until this returns, which is at the next key once
-    /// `cancelled`; the keys not reached are left for the next call. Safe alongside
-    /// computations: one that still holds an original list writes an equal certificate. Where
-    /// that write replaces a claim, the original list is the state's again, and stays where
-    /// it is until the key is computed over other dependencies. Returns how many claims got
-    /// a new certificate.
-    pub(crate) async fn reallocate_dep_lists(
+    /// The core thread serves nothing else until this returns, which once `cancelled` is at
+    /// the next key's lists, or the next shard of keys; what was not reached is left for the
+    /// next call. Safe alongside computations: one that still holds an original list writes
+    /// an equal certificate. Where that write replaces a claim, the original list is the
+    /// state's again, and stays where it is until the key is computed over other
+    /// dependencies. A key that something else refers to, such as a value that names it,
+    /// keeps its old allocation for as long as that does.
+    pub(crate) async fn reallocate(
         &self,
         cancelled: PageOutCancel,
         scope: Option<ReallocationScope>,
-    ) -> u64 {
+    ) -> Reallocated {
         let start = Instant::now();
-        let claims = self
+        let reallocated = self
             .state_handle
-            .reallocate_dep_lists(cancelled, scope)
+            .reallocate(self.key_index.dupe(), cancelled, scope)
             .await;
         tracing::info!(
-            claims,
+            dep_list_claims = reallocated.dep_list_claims,
+            keys = reallocated.keys,
             reallocate_us = (Instant::now() - start).as_micros() as u64,
-            "Reallocated DICE dependency lists",
+            "Reallocated DICE dependency lists and keys",
         );
-        claims
+        reallocated
     }
 
     /// Whether the engine is set to move what stays in memory out of the way of what an

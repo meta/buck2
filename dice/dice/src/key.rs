@@ -158,6 +158,11 @@ impl DiceKeyErased {
         }
     }
 
+    /// An equal key in a new allocation.
+    pub(crate) fn reallocated(&self) -> Self {
+        self.as_ref().to_owned()
+    }
+
     pub(crate) fn as_ref(&self) -> DiceKeyErasedRef<'_> {
         match self {
             DiceKeyErased::Key(k) => DiceKeyErasedRef::Key(&**k),

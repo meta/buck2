@@ -1274,12 +1274,12 @@ async fn a_page_out_reallocates_dep_lists_and_keeps_results_and_invalidation() -
 
         dice.page_out().await?;
         assert_eq!(
-            dice.reallocate_dep_lists(|| true, None).await,
+            dice.reallocate(|| true, None).await.dep_list_claims,
             0,
             "cancelled before anything moves"
         );
         assert_eq!(
-            dice.reallocate_dep_lists(|| false, None).await,
+            dice.reallocate(|| false, None).await.dep_list_claims,
             if reallocate { 0 } else { 1 },
             "the claim on Sum's two-edge list, unless the page-out moved it"
         );
@@ -1299,5 +1299,76 @@ async fn a_page_out_reallocates_dep_lists_and_keeps_results_and_invalidation() -
         assert_eq!(*ctx.compute(&Sum).await?, 6);
         assert_eq!(SUM_COMPUTES.load(Ordering::SeqCst), computes + 1);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_page_out_reallocates_keys() -> anyhow::Result<()> {
+    let tmp = tempdir()?;
+    let mut storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Noop)?;
+    storage.set_compact_retained_memory(true);
+    let mut builder = Dice::builder();
+    builder.set_pagable_storage(storage);
+    let dice = builder.build(DetectCycles::Disabled);
+    let root = dice.new_root().await;
+    let mut updater = dice.updater(root);
+    updater.changed_to(vec![(Foo(0), 1)])?;
+    let ctx = updater.commit().await;
+    assert_eq!(*ctx.compute(&Foo(0)).await?, 1);
+    drop(ctx);
+    dice.wait_for_idle().await;
+
+    dice.page_out().await?;
+    assert_eq!(
+        dice.reallocate(|| false, None).await.keys,
+        0,
+        "the page-out moved the keys"
+    );
+    Ok(())
+}
+
+/// Reallocating the keys recomputes nothing, and a later change still finds and invalidates
+/// the moved keys.
+#[tokio::test]
+async fn reallocating_keys_keeps_results_and_invalidation() -> anyhow::Result<()> {
+    let computes = Arc::new(AtomicUsize::new(0));
+    let dice = Dice::testing_new(root_data(0, &computes));
+    let root = dice.new_root().await;
+    let mut updater = dice.updater(root);
+    updater.changed_to(vec![(Foo(0), 1)])?;
+    let ctx = updater.commit().await;
+    assert_eq!(*ctx.compute(&GlobalDataKey).await?, 1);
+    drop(ctx);
+
+    assert_eq!(
+        dice.reallocate(|| true, None).await.keys,
+        0,
+        "cancelled before anything moves"
+    );
+    assert_eq!(
+        dice.reallocate(|| false, None).await.keys,
+        2,
+        "Foo(0) and GlobalDataKey"
+    );
+    assert_eq!(
+        dice.reallocate(|| false, None).await.keys,
+        0,
+        "a key is moved once"
+    );
+
+    let ctx = dice.updater(root).commit().await;
+    assert_eq!(*ctx.compute(&GlobalDataKey).await?, 1);
+    assert_eq!(
+        computes.load(Ordering::SeqCst),
+        1,
+        "the moved key answers without a recompute"
+    );
+    drop(ctx);
+
+    let mut updater = dice.updater(root);
+    updater.changed_to(vec![(Foo(0), 5)])?;
+    let ctx = updater.commit().await;
+    assert_eq!(*ctx.compute(&GlobalDataKey).await?, 5);
+    assert_eq!(computes.load(Ordering::SeqCst), 2);
     Ok(())
 }

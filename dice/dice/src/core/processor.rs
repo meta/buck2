@@ -16,6 +16,7 @@ use crate::core::graph::ComputedValueUpdate;
 use crate::core::internals::ActorState;
 use crate::core::state::CoreStateHandle;
 use crate::core::state::QueueCounters;
+use crate::core::state::Reallocated;
 use crate::core::state::StateRequest;
 use crate::core::state::UnclaimedBranch;
 use crate::core::state::WeakCoreStateHandle;
@@ -216,13 +217,22 @@ impl StateProcessor {
                     replies,
                 );
             }
-            StateRequest::ReallocateDepLists {
+            StateRequest::Reallocate {
+                key_index,
                 cancelled,
                 scope,
                 resp,
             } => {
                 let _scope = scope.map(|scope| scope());
-                resp.send(self.state.reallocate_dep_lists(cancelled), replies);
+                let dep_list_claims = self.state.reallocate_dep_lists(cancelled);
+                let keys = key_index.reallocate(cancelled);
+                resp.send(
+                    Reallocated {
+                        dep_list_claims,
+                        keys,
+                    },
+                    replies,
+                );
             }
             StateRequest::MarkNonPageable { keys } => {
                 self.state.mark_non_pageable(keys);

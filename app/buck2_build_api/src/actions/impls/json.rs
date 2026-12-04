@@ -30,6 +30,7 @@ use starlark::values::StarlarkTypeExpr;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
+use starlark::values::ValueOfAndGet;
 use starlark::values::dict::StarlarkDict;
 use starlark::values::enumeration::EnumValue;
 use starlark::values::int::IntView;
@@ -191,10 +192,9 @@ impl<'v> UnpackValue<'v> for JsonCommandLineOrProvider<'v> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(
-        value: ValueOf<'v, StarlarkCmdArgsLikeOrProvider>,
-        get: Either<&'v dyn CommandLineArgLike<'v>, &'v dyn ProviderLike<'v>>,
-    ) -> Result<Self, Infallible> {
+    fn unpack(read: ValueOfAndGet<'v, StarlarkCmdArgsLikeOrProvider>) -> Result<Self, Infallible> {
+        let value = read.handle();
+        let get = read.get();
         Ok(match get {
             Either::Left(_) => {
                 JsonCommandLineOrProvider::CommandLine(ValueOf::new_unchecked(value.to_value()))

@@ -27,6 +27,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::none::NoneType;
 use crate::values::type_expr::StarlarkTypeExpr;
 
@@ -83,15 +84,10 @@ impl<'v, T: UnpackValue<'v>> UnpackValue<'v> for NoneOr<T> {
     type Error = T::Error;
 
     #[inline]
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error> {
-        match get {
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        match read.split() {
             Either::Left(_) => Ok(NoneOr::None),
-            Either::Right(get) => {
-                T::unpack(ValueOf::new_unchecked(value.to_value()), get).map(NoneOr::Other)
-            }
+            Either::Right(read) => T::unpack(read).map(NoneOr::Other),
         }
     }
 }

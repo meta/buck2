@@ -37,6 +37,7 @@ use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::layout::value::IntegerTooBigError;
 use crate::values::types::int::int_or_big::StarlarkInt;
 use crate::values::types::int::view::IntView;
@@ -368,7 +369,8 @@ impl<'v> UnpackValue<'v> for InlineInt {
     type Type = IntView<'v>;
     type Error = crate::Error;
 
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        let int = read.get();
         match int {
             IntView::Small(x) => Ok(x.as_ref().get()),
             IntView::Big(_) => Err(crate::Error::new_value(IntegerTooBigError {

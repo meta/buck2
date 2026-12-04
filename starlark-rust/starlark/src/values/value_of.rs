@@ -171,8 +171,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
         C: UnpackValue<'v, Type = T>,
         C::Error: UnpackValueErrorInfallible,
     {
-        let read = ValueOfAndGet::of_handle(self);
-        match C::unpack(read.handle(), read.get()) {
+        match C::unpack(ValueOfAndGet::of_handle(self)) {
             Ok(x) => x,
             Err(e) => UnpackValueErrorInfallible::into_infallible(e),
         }
@@ -183,8 +182,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     /// conversion fails.
     #[inline]
     pub fn convert<C: UnpackValue<'v, Type = T>>(self) -> crate::Result<C> {
-        let read = ValueOfAndGet::try_of_handle(self)?;
-        match C::unpack(read.handle(), read.get()) {
+        match C::unpack(ValueOfAndGet::try_of_handle(self)?) {
             Ok(x) => Ok(x),
             Err(e) => Err(UnpackValueError::into_error(e)),
         }
@@ -396,8 +394,8 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for ValueOf<'v, T> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(value: ValueOf<'v, T>, _get: T::Get) -> Result<Self, Infallible> {
-        Ok(value)
+    fn unpack(read: ValueOfAndGet<'v, T>) -> Result<Self, Infallible> {
+        Ok(read.handle())
     }
 }
 

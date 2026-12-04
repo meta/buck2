@@ -55,6 +55,7 @@ use crate::values::Tracer;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::layout::avalue::AValue;
 use crate::values::layout::avalue::AValueImpl;
 use crate::values::layout::heap::repr::AValueRepr;
@@ -379,8 +380,8 @@ where
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, T>, get: ValueTyped<'v, T>) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, T>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 

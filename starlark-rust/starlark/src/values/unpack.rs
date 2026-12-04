@@ -235,7 +235,7 @@ pub(crate) fn unpack_then<'v, T: UnpackValue<'v>, R>(
 ) -> R {
     match ValueOfAndGet::<T::Type>::new(value) {
         None => not_of_type(),
-        Some(read) => match T::unpack(read.handle(), read.get()) {
+        Some(read) => match T::unpack(read) {
             Ok(x) => converted(x),
             Err(e) => failed(T::Error::into_error(e)),
         },
@@ -251,8 +251,8 @@ pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
 /// [`#[starlark_module]`](macro@crate::starlark_module) function is bound.
 ///
 /// [`Type`](Self::Type) is the Starlark type converted from, which is what the typechecker and
-/// the documentation go by, and [`unpack`](Self::unpack) is handed a value already known to be
-/// of it. A conversion can fail, but it cannot accept or reject differently from its type.
+/// the documentation go by, and [`unpack`](Self::unpack) is handed a value that was read as
+/// it. A conversion can fail, but it cannot accept or reject differently from its type.
 ///
 /// Most Rust types are conversions from themselves: a [`StarlarkTypeExpr`] whose
 /// [`Get`](StarlarkTypeExpr::Get) is itself, such as a view or [`Value`], and `&T` for a
@@ -261,7 +261,7 @@ pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
 ///
 /// ```
 /// # use either::Either;
-/// # use starlark::values::{UnpackValue, ValueOf};
+/// # use starlark::values::{ValueOfAndGet, UnpackValue};
 /// # use starlark::values::int::IntView;
 ///
 /// struct BoolOrInt(i32);
@@ -270,11 +270,8 @@ pub type TypeOf<'v, C> = <C as UnpackValue<'v>>::Type;
 ///     type Type = Either<bool, IntView<'v>>;
 ///     type Error = starlark::Error;
 ///
-///     fn unpack(
-///         _value: ValueOf<'v, Self::Type>,
-///         get: Either<bool, IntView<'v>>,
-///     ) -> starlark::Result<Self> {
-///         match get {
+///     fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> starlark::Result<Self> {
+///         match read.get() {
 ///             Either::Left(b) => Ok(BoolOrInt(b as i32)),
 ///             Either::Right(int) => Ok(BoolOrInt(int.to_integer()?)),
 ///         }
@@ -297,18 +294,16 @@ pub trait UnpackValue<'v>: Sized {
     /// Typically [`starlark::Error`](crate::Error), [`anyhow::Error`], or [`Infallible`].
     type Error: UnpackValueError;
 
-    /// Converts `value`, which is of [`Type`](Self::Type), from `get`, what it was read as.
+    /// Converts a value of [`Type`](Self::Type) from `read`: its handle, and what the type
+    /// read it as.
     ///
-    /// Both are the same value. `get` is the reading that found the value to be of the type,
-    /// handed on because a `ValueOf` of a type that is not
+    /// [`read.get()`](ValueOfAndGet::get) is the reading that found the value to be of the type. It
+    /// is handed on because a `ValueOf` of a type that is not
     /// [`StarlarkTypeExprStable`](crate::values::StarlarkTypeExprStable) cannot be read again
     /// without the reading possibly failing; with it, a conversion from such a type, and the
-    /// `Either`, `NoneOr` and tuple combinators, stay total. `value` is for a conversion that
-    /// keeps the value or reads it as something else.
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error>;
+    /// `Either`, `NoneOr` and tuple combinators, stay total.
+    /// [`read.handle()`](ValueOfAndGet::handle) is for a conversion that keeps the value.
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error>;
 
     /// `value` converted, if it is of [`Type`](Self::Type): `None` if it is not, an error if it
     /// is but does not convert.
@@ -323,8 +318,7 @@ pub trait UnpackValue<'v>: Sized {
     where
         Self::Error: UnpackValueErrorInfallible,
     {
-        let read = ValueOfAndGet::<Self::Type>::new(value)?;
-        match Self::unpack(read.handle(), read.get()) {
+        match Self::unpack(ValueOfAndGet::new(value)?) {
             Ok(x) => Some(x),
             Err(e) => Self::Error::into_infallible(e),
         }
@@ -413,8 +407,8 @@ impl<'v> UnpackValue<'v> for Value<'v> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(value: ValueOf<'v, Value<'v>>, _get: Value<'v>) -> Result<Self, Infallible> {
-        Ok(value.to_value())
+    fn unpack(read: ValueOfAndGet<'v, Value<'v>>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 
@@ -430,8 +424,8 @@ where
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, T>, get: ValueTyped<'v, T>) -> Result<Self, Infallible> {
-        Ok(get.as_ref())
+    fn unpack(read: ValueOfAndGet<'v, T>) -> Result<Self, Infallible> {
+        Ok(read.get().as_ref())
     }
 }
 
@@ -442,18 +436,26 @@ impl<'v, TLeft: UnpackValue<'v>, TRight: UnpackValue<'v>> UnpackValue<'v>
     type Error = Either<TLeft::Error, TRight::Error>;
 
     #[inline]
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error> {
-        let value = value.to_value();
-        match get {
-            Either::Left(left) => TLeft::unpack(ValueOf::new_unchecked(value), left)
-                .map(Either::Left)
-                .map_err(Either::Left),
-            Either::Right(right) => TRight::unpack(ValueOf::new_unchecked(value), right)
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        match read.split() {
+            Either::Left(left) => TLeft::unpack(left).map(Either::Left).map_err(Either::Left),
+            Either::Right(right) => TRight::unpack(right)
                 .map(Either::Right)
                 .map_err(Either::Right),
+        }
+    }
+}
+
+impl<'v, A: StarlarkTypeExpr<'v>, B: StarlarkTypeExpr<'v>> ValueOfAndGet<'v, Either<A, B>> {
+    /// The side of the union that the value was read as: the value as a value of that side, with
+    /// that side's read of it.
+    #[inline(always)]
+    pub fn split(self) -> Either<ValueOfAndGet<'v, A>, ValueOfAndGet<'v, B>> {
+        let value = self.handle().to_value();
+        // A union's `get` gives a side's read of the value it was asked about.
+        match self.get() {
+            Either::Left(left) => Either::Left(ValueOfAndGet::new_unchecked(value, left)),
+            Either::Right(right) => Either::Right(ValueOfAndGet::new_unchecked(value, right)),
         }
     }
 }

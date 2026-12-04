@@ -33,11 +33,16 @@ use crate::values::type_expr::StarlarkTypeExprStable;
 /// [`Get`](StarlarkTypeExpr::Get) that [`T::get`](StarlarkTypeExpr::get) gave for that same
 /// value.
 ///
+/// It is what a conversion converts from:
+/// [`UnpackValue::unpack`](crate::values::UnpackValue::unpack).
+///
 /// The two are of one value, whoever made the `ValueOfAndGet`. One is made by testing a value
 /// ([`new`](Self::new)), by reading a handle again ([`of_handle`](Self::of_handle),
-/// [`try_of_handle`](Self::try_of_handle)), or from a typed representation
-/// ([`from_representation`](Self::from_representation)). Nothing takes a handle and a read
-/// from two places.
+/// [`try_of_handle`](Self::try_of_handle)), from a typed representation
+/// ([`from_representation`](Self::from_representation)), or out of another: the side of a union
+/// ([`split`](ValueOfAndGet::split)) and the items of a Rust tuple
+/// ([`items`](ValueOfAndGet::items)) are `ValueOfAndGet`s of their types. Nothing takes a handle
+/// and a read from two places.
 pub struct ValueOfAndGet<'v, T: StarlarkTypeExpr<'v>> {
     handle: ValueOf<'v, T>,
     get: T::Get,
@@ -144,5 +149,39 @@ impl<'v, T: StarlarkTypeExpr<'v>> Debug for ValueOfAndGet<'v, T> {
         f.debug_tuple("ValueOfAndGet")
             .field(&self.handle.to_value())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use either::Either;
+
+    use crate::values::Heap;
+    use crate::values::ValueOfAndGet;
+    use crate::values::int::IntView;
+    use crate::values::string::StarlarkStr;
+
+    /// The side of a union and the items of a tuple are those values, each with its read.
+    #[test]
+    fn test_parts() {
+        Heap::temp(|heap| {
+            let one = heap.alloc(1i32).to_value();
+            let x = heap.alloc("x").to_value();
+            let tuple = heap.alloc((one, x)).to_value();
+
+            let read =
+                ValueOfAndGet::<(Either<StarlarkStr, IntView>, StarlarkStr)>::new(tuple).unwrap();
+            assert!(read.handle().to_value().ptr_eq(tuple));
+            let (first, second) = read.items();
+            assert!(second.handle().to_value().ptr_eq(x));
+            assert_eq!("x", second.get().as_str());
+            let Either::Right(int) = first.split() else {
+                panic!("an int is the right side");
+            };
+            assert!(int.handle().to_value().ptr_eq(one));
+            assert_eq!(1, int.get().to_integer::<i32>().unwrap());
+
+            assert!(ValueOfAndGet::<(StarlarkStr, StarlarkStr)>::new(tuple).is_none());
+        });
     }
 }

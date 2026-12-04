@@ -21,7 +21,7 @@ use crate::typing::Ty;
 use crate::typing::TyStarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
-use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 use crate::values::typing::ty::AbstractType;
@@ -49,8 +49,8 @@ impl<'v> UnpackValue<'v> for TypeType {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 

@@ -25,6 +25,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::types::int::int_or_big::StarlarkInt;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
 use crate::values::types::int::view::IntView;
@@ -141,8 +142,8 @@ impl<'v> UnpackValue<'v> for u32 {
     type Error = crate::Error;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
-        int.to_integer()
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        read.get().to_integer()
     }
 }
 
@@ -151,8 +152,8 @@ impl<'v> UnpackValue<'v> for u64 {
     type Error = crate::Error;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
-        int.to_integer()
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        read.get().to_integer()
     }
 }
 
@@ -161,8 +162,8 @@ impl<'v> UnpackValue<'v> for i64 {
     type Error = crate::Error;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
-        int.to_integer()
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        read.get().to_integer()
     }
 }
 
@@ -171,8 +172,8 @@ impl<'v> UnpackValue<'v> for usize {
     type Error = crate::Error;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
-        int.to_integer()
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        read.get().to_integer()
     }
 }
 
@@ -181,8 +182,8 @@ impl<'v> UnpackValue<'v> for isize {
     type Error = crate::Error;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
-        int.to_integer()
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        read.get().to_integer()
     }
 }
 
@@ -190,8 +191,8 @@ impl<'v> UnpackValue<'v> for BigInt {
     type Type = IntView<'v>;
     type Error = Infallible;
 
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> Result<Self, Infallible> {
-        Ok(match int.as_int_ref() {
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> Result<Self, Infallible> {
+        Ok(match read.get().as_int_ref() {
             StarlarkIntRef::Small(x) => BigInt::from(x.to_i32()),
             StarlarkIntRef::Big(x) => x.get().to_owned(),
         })

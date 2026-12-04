@@ -175,7 +175,7 @@ mod tests {
     use crate::values::UnpackValue;
     use crate::values::Value;
     use crate::values::ValueOf;
-    use crate::values::ValueTyped;
+    use crate::values::ValueOfAndGet;
     use crate::values::none::NoneType;
 
     #[test]
@@ -232,11 +232,8 @@ mod tests {
             type Type = Self;
             type Error = Infallible;
 
-            fn unpack(
-                _value: ValueOf<'v, Self>,
-                get: ValueTyped<'v, Self>,
-            ) -> Result<Self, Infallible> {
-                Ok(*get.as_ref())
+            fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+                Ok(*read.get().as_ref())
             }
         }
 

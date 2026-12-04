@@ -41,6 +41,7 @@ use crate::values::StarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 
 /// Define the None type, use [`NoneType`] in Rust.
@@ -145,10 +146,7 @@ impl<'v> UnpackValue<'v> for NoneType {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(
-        _value: ValueOf<'v, NoneType>,
-        _get: ValueTyped<'v, NoneType>,
-    ) -> Result<Self, Infallible> {
+    fn unpack(_read: ValueOfAndGet<'v, NoneType>) -> Result<Self, Infallible> {
         Ok(NoneType)
     }
 }

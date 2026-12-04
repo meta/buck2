@@ -137,8 +137,8 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkSet<'v, T> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: Self) -> Result<Self, Infallible> {
-        Ok(get)
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(read.get())
     }
 }
 

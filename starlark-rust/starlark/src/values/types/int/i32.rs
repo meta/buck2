@@ -21,6 +21,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::types::int::int_or_big::StarlarkInt;
 use crate::values::types::int::view::IntView;
 
@@ -46,7 +47,7 @@ impl<'v> UnpackValue<'v> for i32 {
     type Error = crate::Error;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> crate::Result<Self> {
-        int.to_integer()
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> crate::Result<Self> {
+        read.get().to_integer()
     }
 }

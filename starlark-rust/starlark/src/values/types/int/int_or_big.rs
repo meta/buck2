@@ -43,6 +43,7 @@ use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::types::bigint::StarlarkBigInt;
 use crate::values::types::int::inline_int::InlineInt;
 use crate::values::types::int::view::IntView;
@@ -417,8 +418,8 @@ impl<'v> UnpackValue<'v> for StarlarkIntRef<'v> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, IntView<'v>>, int: IntView<'v>) -> Result<Self, Infallible> {
-        Ok(int.as_int_ref())
+    fn unpack(read: ValueOfAndGet<'v, IntView<'v>>) -> Result<Self, Infallible> {
+        Ok(read.get().as_int_ref())
     }
 }
 

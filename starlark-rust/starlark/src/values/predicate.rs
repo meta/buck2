@@ -477,10 +477,9 @@ macro_rules! starlark_predicate_type {
 
             #[inline]
             fn unpack(
-                _value: $crate::values::ValueOf<$lt, $marker>,
-                get: $handle,
+                read: $crate::values::ValueOfAndGet<$lt, $marker>,
             ) -> ::std::result::Result<Self, ::std::convert::Infallible> {
-                ::std::result::Result::Ok(get)
+                ::std::result::Result::Ok(read.get())
             }
         }
 

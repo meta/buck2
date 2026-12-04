@@ -33,7 +33,7 @@ use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::ValueOf;
-use crate::values::ValueTyped;
+use crate::values::ValueOfAndGet;
 use crate::values::types::float::StarlarkFloat;
 use crate::values::types::int::int_or_big::StarlarkInt;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
@@ -66,11 +66,8 @@ impl<'v> UnpackValue<'v> for NumRef<'v> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(
-        _value: ValueOf<'v, Self::Type>,
-        get: Either<IntView<'v>, ValueTyped<'v, StarlarkFloat>>,
-    ) -> Result<Self, Infallible> {
-        Ok(match get {
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Infallible> {
+        Ok(match read.get() {
             Either::Left(int) => NumRef::Int(int.as_int_ref()),
             Either::Right(float) => NumRef::Float(*float.as_ref()),
         })

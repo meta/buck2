@@ -109,11 +109,11 @@ fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2:
         })
         .collect();
     let body = if n == 0 {
-        quote::quote! { let _ = value; match get {} }
+        quote::quote! { match read.get() {} }
     } else {
         let conversion = nest(&conversions, syn::parse_quote! { std::convert::Infallible });
         quote::quote! {
-            match <#conversion as starlark::values::UnpackValue<'v>>::unpack(value, get) {
+            match <#conversion as starlark::values::UnpackValue<'v>>::unpack(read) {
                 #(#arms)*
                 std::result::Result::Err(e) => std::result::Result::Err(e),
             }
@@ -146,8 +146,7 @@ fn derive_unpack_value_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2:
             #[allow(unreachable_code)]
             #[inline(always)]
             fn unpack(
-                value: starlark::values::ValueOf<'v, Self::Type>,
-                get: <Self::Type as starlark::values::StarlarkTypeExpr<'v>>::Get,
+                read: starlark::values::ValueOfAndGet<'v, Self::Type>,
             ) -> std::result::Result<Self, Self::Error> {
                 #body
             }

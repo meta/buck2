@@ -53,6 +53,7 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::dict::StarlarkDict;
 use crate::values::layout::heap::name::StarlarkTestHeapName;
@@ -61,7 +62,6 @@ use crate::values::list_or_tuple::StarlarkListOrTuple;
 use crate::values::none::NoneType;
 use crate::values::string::StarlarkStr;
 use crate::values::tuple::StarlarkTuple;
-use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::types::int::view::IntView;
 
 #[test]
@@ -318,11 +318,8 @@ fn test_radd() {
         type Type = Either<Select, StarlarkListOrTuple<'v, IntView<'v>>>;
         type Error = crate::Error;
 
-        fn unpack(
-            _value: ValueOf<'v, Self::Type>,
-            get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-        ) -> crate::Result<Self> {
-            match get {
+        fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> crate::Result<Self> {
+            match read.get() {
                 Either::Left(x) => Ok(x.as_ref().clone()),
                 Either::Right(items) => Ok(Select(
                     items

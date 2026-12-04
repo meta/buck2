@@ -34,7 +34,7 @@ use starlark::values::StringValue;
 use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueOf;
-use starlark::values::ValueTyped;
+use starlark::values::ValueOfAndGet;
 use starlark::values::list::AllocList;
 use starlark::values::none::NoneOr;
 use starlark::values::starlark_value;
@@ -106,8 +106,8 @@ impl<'v> UnpackValue<'v> for StarlarkAction {
     type Type = Self;
     type Error = Infallible;
 
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(Self(get.as_ref().0.dupe()))
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(Self(read.get().as_ref().0.dupe()))
     }
 }
 
@@ -181,8 +181,8 @@ impl<'v> UnpackValue<'v> for StarlarkActionQueryNode {
     type Type = Self;
     type Error = Infallible;
 
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(Self(get.as_ref().0.dupe()))
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(Self(read.get().as_ref().0.dupe()))
     }
 }
 

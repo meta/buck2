@@ -206,10 +206,9 @@ fn derive_record_impl(input: syn::DeriveInput) -> syn::Result<proc_macro2::Token
 
                 #[inline]
                 fn unpack(
-                    _value: starlark::values::ValueOf<'v, Self>,
-                    get: Self,
+                    read: starlark::values::ValueOfAndGet<'v, Self>,
                 ) -> std::result::Result<Self, std::convert::Infallible> {
-                    std::result::Result::Ok(get)
+                    std::result::Result::Ok(read.get())
                 }
             }
 

@@ -32,7 +32,7 @@ use crate::eval::Evaluator;
 use crate::values::StarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
-use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 
 #[derive(
@@ -104,7 +104,8 @@ impl<'v> UnpackValue<'v> for NotNegative<'v> {
     type Type = Counter;
     type Error = crate::Error;
 
-    fn unpack(_value: ValueOf<'v, Counter>, get: ValueTyped<'v, Counter>) -> crate::Result<Self> {
+    fn unpack(read: ValueOfAndGet<'v, Counter>) -> crate::Result<Self> {
+        let get = read.get();
         if get.as_ref().count < 0 {
             return Err(crate::Error::new_other(anyhow::anyhow!(
                 "the counter is negative"

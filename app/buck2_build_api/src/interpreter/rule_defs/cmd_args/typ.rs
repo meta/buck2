@@ -57,6 +57,7 @@ use starlark::values::UnpackValue;
 use starlark::values::Value;
 use starlark::values::ValueError;
 use starlark::values::ValueOf;
+use starlark::values::ValueOfAndGet;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
 use starlark::values::list::StarlarkList;
@@ -1214,10 +1215,9 @@ impl<'v> UnpackValue<'v> for StarlarkCommandLineValueUnpack<'v> {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(
-        value: ValueOf<'v, StarlarkCmdArgsInput>,
-        get: Either<StarlarkList<'v, StarlarkCmdArgsInput>, &'v dyn CommandLineArgLike<'v>>,
-    ) -> Result<Self, Infallible> {
+    fn unpack(read: ValueOfAndGet<'v, StarlarkCmdArgsInput>) -> Result<Self, Infallible> {
+        let value = read.handle();
+        let get = read.get();
         Ok(match get {
             Either::Left(list) => StarlarkCommandLineValueUnpack::List(list.handle()),
             // The value was just read as a `StarlarkCmdArgsLike`.
@@ -1263,10 +1263,9 @@ impl<'v> UnpackValue<'v> for CmdArgsPositional<'v> {
 
     #[inline]
     fn unpack(
-        value: ValueOf<'v, StarlarkTuple<'v, StarlarkCmdArgsInput>>,
-        _get: StarlarkTuple<'v, StarlarkCmdArgsInput>,
+        read: ValueOfAndGet<'v, StarlarkTuple<'v, StarlarkCmdArgsInput>>,
     ) -> Result<Self, Infallible> {
-        Ok(CmdArgsPositional(value))
+        Ok(CmdArgsPositional(read.handle()))
     }
 
     /// The provided function but for the error, as for one argument.
@@ -1348,10 +1347,9 @@ impl<'v> UnpackValue<'v> for StarlarkCommandLineMut<'v> {
     type Type = StarlarkCmdArgsView<'v>;
     type Error = starlark::Error;
 
-    fn unpack(
-        value: ValueOf<'v, StarlarkCmdArgsView<'v>>,
-        get: StarlarkCmdArgsView<'v>,
-    ) -> Result<Self, Self::Error> {
+    fn unpack(read: ValueOfAndGet<'v, StarlarkCmdArgsView<'v>>) -> Result<Self, Self::Error> {
+        let value = read.handle();
+        let get = read.get();
         match get {
             StarlarkCmdArgsView::Unfrozen(v) => Ok(Self {
                 value,

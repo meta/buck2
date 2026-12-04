@@ -156,10 +156,9 @@ fn derive_starlark_representations_impl(
 
             #[inline]
             fn unpack(
-                _value: starlark::values::ValueOf<#lt, Self>,
-                get: Self,
+                read: starlark::values::ValueOfAndGet<#lt, Self>,
             ) -> std::result::Result<Self, Self::Error> {
-                std::result::Result::Ok(get)
+                std::result::Result::Ok(read.get())
             }
         }
     })

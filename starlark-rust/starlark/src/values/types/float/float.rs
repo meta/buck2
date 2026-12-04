@@ -45,7 +45,7 @@ use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
-use crate::values::ValueTyped;
+use crate::values::ValueOfAndGet;
 use crate::values::string::repr::string_repr;
 use crate::values::types::num::typecheck::NumTy;
 use crate::values::types::num::typecheck::num_bin_op_signatures;
@@ -264,8 +264,8 @@ impl<'v> UnpackValue<'v> for StarlarkFloat {
     type Error = Infallible;
 
     #[inline]
-    fn unpack(_value: ValueOf<'v, Self>, get: ValueTyped<'v, Self>) -> Result<Self, Infallible> {
-        Ok(*get.as_ref())
+    fn unpack(read: ValueOfAndGet<'v, Self>) -> Result<Self, Infallible> {
+        Ok(*read.get().as_ref())
     }
 }
 

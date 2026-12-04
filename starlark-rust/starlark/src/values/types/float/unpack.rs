@@ -18,8 +18,7 @@
 use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::values::UnpackValue;
-use crate::values::ValueOf;
-use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::ValueOfAndGet;
 use crate::values::types::num::value::NumRef;
 
 /// Unpack `int` or `float` into `f64`.
@@ -30,11 +29,8 @@ impl<'v> UnpackValue<'v> for UnpackFloat {
     type Type = <NumRef<'v> as UnpackValue<'v>>::Type;
     type Error = <NumRef<'v> as UnpackValue<'v>>::Error;
 
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        get: <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error> {
-        Ok(UnpackFloat(NumRef::unpack(value, get)?.as_float()))
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        Ok(UnpackFloat(NumRef::unpack(read)?.as_float()))
     }
 }
 

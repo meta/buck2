@@ -27,6 +27,7 @@ use crate::values::Heap;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprHashable;
 use crate::values::type_expr::StarlarkTypeExprStable;
@@ -212,18 +213,53 @@ fn items<'v, const N: usize>(value: Value<'v>) -> [Value<'v>; N] {
         .expect("a value's type and a tuple's length do not change")
 }
 
+impl<'v, T1: StarlarkTypeExpr<'v>, T2: StarlarkTypeExpr<'v>> ValueOfAndGet<'v, (T1, T2)> {
+    /// The items of the tuple, each with what its type read it as.
+    #[inline]
+    pub fn items(self) -> (ValueOfAndGet<'v, T1>, ValueOfAndGet<'v, T2>) {
+        let [va, vb] = items(self.handle().to_value());
+        let (a, b) = self.get();
+        // The tuple's `get` gives its items' reads, in order, and a tuple's items do not
+        // change.
+        (
+            ValueOfAndGet::new_unchecked(va, a),
+            ValueOfAndGet::new_unchecked(vb, b),
+        )
+    }
+}
+
+impl<'v, T1: StarlarkTypeExpr<'v>, T2: StarlarkTypeExpr<'v>, T3: StarlarkTypeExpr<'v>>
+    ValueOfAndGet<'v, (T1, T2, T3)>
+{
+    /// The items of the tuple, each with what its type read it as.
+    #[inline]
+    pub fn items(
+        self,
+    ) -> (
+        ValueOfAndGet<'v, T1>,
+        ValueOfAndGet<'v, T2>,
+        ValueOfAndGet<'v, T3>,
+    ) {
+        let [va, vb, vc] = items(self.handle().to_value());
+        let (a, b, c) = self.get();
+        // As for a pair.
+        (
+            ValueOfAndGet::new_unchecked(va, a),
+            ValueOfAndGet::new_unchecked(vb, b),
+            ValueOfAndGet::new_unchecked(vc, c),
+        )
+    }
+}
+
 impl<'v, T1: UnpackValue<'v>, T2: UnpackValue<'v>> UnpackValue<'v> for (T1, T2) {
     type Type = (T1::Type, T2::Type);
     type Error = Either<T1::Error, T2::Error>;
 
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        (a, b): <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error> {
-        let [va, vb] = items(value.to_value());
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        let (a, b) = read.items();
         Ok((
-            T1::unpack(ValueOf::new_unchecked(va), a).map_err(Either::Left)?,
-            T2::unpack(ValueOf::new_unchecked(vb), b).map_err(Either::Right)?,
+            T1::unpack(a).map_err(Either::Left)?,
+            T2::unpack(b).map_err(Either::Right)?,
         ))
     }
 }
@@ -234,17 +270,12 @@ impl<'v, T1: UnpackValue<'v>, T2: UnpackValue<'v>, T3: UnpackValue<'v>> UnpackVa
     type Type = (T1::Type, T2::Type, T3::Type);
     type Error = Either<T1::Error, Either<T2::Error, T3::Error>>;
 
-    fn unpack(
-        value: ValueOf<'v, Self::Type>,
-        (a, b, c): <Self::Type as StarlarkTypeExpr<'v>>::Get,
-    ) -> Result<Self, Self::Error> {
-        let [va, vb, vc] = items(value.to_value());
+    fn unpack(read: ValueOfAndGet<'v, Self::Type>) -> Result<Self, Self::Error> {
+        let (a, b, c) = read.items();
         Ok((
-            T1::unpack(ValueOf::new_unchecked(va), a).map_err(Either::Left)?,
-            T2::unpack(ValueOf::new_unchecked(vb), b)
-                .map_err(Either::Left)
-                .map_err(Either::Right)?,
-            T3::unpack(ValueOf::new_unchecked(vc), c)
+            T1::unpack(a).map_err(Either::Left)?,
+            T2::unpack(b).map_err(Either::Left).map_err(Either::Right)?,
+            T3::unpack(c)
                 .map_err(Either::Right)
                 .map_err(Either::Right)?,
         ))

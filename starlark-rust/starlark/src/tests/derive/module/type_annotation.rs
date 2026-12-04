@@ -25,7 +25,7 @@ use crate as starlark;
 use crate::assert::Assert;
 use crate::environment::GlobalsBuilder;
 use crate::values::StarlarkValue;
-use crate::values::types::type_object::TypeObject;
+use crate::values::types::type_object::CallableTypeObject;
 
 #[derive(
     Debug,
@@ -63,7 +63,7 @@ fn test_every_type_object_has_a_typecheckable_type_attr() {
     let globals = GlobalsBuilder::extended().build();
     let mut checked = Vec::new();
     for (name, value) in globals.iter() {
-        if value.value().downcast_ref::<TypeObject>().is_none() {
+        if value.value().downcast_ref::<CallableTypeObject>().is_none() {
             continue;
         }
         // `.type` works at runtime for this global, so it must typecheck too.

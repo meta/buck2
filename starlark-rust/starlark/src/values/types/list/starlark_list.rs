@@ -177,7 +177,7 @@ impl<'v> From<ValueTyped<'v, ListGen<ListData<'v>>>> for StarlarkList<'v> {
 
 /// Written by hand, as the type expression is: the symbol names a representation.
 impl HasTypeSymbol for StarlarkList<'static> {
-    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::constructor(TyStarlarkValue::new::<FrozenList>());
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<FrozenList>());
 }
 
 impl<'v> StarlarkList<'v> {

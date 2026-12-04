@@ -168,7 +168,7 @@ impl<'v> From<ValueTyped<'v, SetGen<RefCell<SetData<'v>>>>> for StarlarkSet<'v> 
 
 /// Written by hand, as the type expression is: the symbol names a representation.
 impl HasTypeSymbol for StarlarkSet<'static> {
-    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::constructor(TyStarlarkValue::new::<FrozenSet>());
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<FrozenSet>());
 }
 
 impl<'v> StarlarkSet<'v> {

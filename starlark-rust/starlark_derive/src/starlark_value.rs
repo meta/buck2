@@ -495,10 +495,13 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// What goes before the block to declare the type's symbol, and the type's `CONSTRUCTOR`
-    /// if the block has a `constructor`. Without one the symbol is an object that is only the
-    /// type. A block that is generic over a type declares none, because a symbol is
-    /// registered for one type.
+    /// What goes before the block for the type's symbol and constructor, and the type's
+    /// `CONSTRUCTOR` if the block has a `constructor`.
+    ///
+    /// The symbol is the type's descriptor, which is made from a representation. A
+    /// representation has one by being a representation, so there is something to write
+    /// only for a type whose representations are other types: the canonical one of its
+    /// derived view. A type that writes its own `get` has no derived view to say one.
     fn type_symbol(
         &self,
         constructor: Option<&syn::ImplItemFn>,
@@ -514,45 +517,24 @@ impl ImplStarlarkValue {
         }
         let lt = &self.lifetime_param;
         let ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
-        // A representation names its type already.
-        let names_itself = (self.impl_of == ImplOf::Type).then(|| {
-            quote! {
-                impl starlark::values::starlark_value_as_type::NamesStarlarkType for #ty {
-                    type Type = Self;
-                }
-            }
-        });
-        let Some(constructor) = constructor else {
-            return Ok((
-                quote! {
-                    #names_itself
-
-                    starlark::type_symbol!(#ty);
-                },
-                None,
-            ));
-        };
-        let (function, function_name) = constructor_function(constructor, &self.input.self_ty, lt)?;
-        // The symbol holds the type's descriptor, which is made from a representation. A type
-        // that says `type_expr = by_hand` has no derived view to say one, and writes the
-        // symbol itself.
-        let has_symbol = match self.impl_of {
-            _ if self.attrs.type_expr_by_hand => None,
-            ImplOf::Value => Some(quote! { #ty }),
-            ImplOf::Type => Some(quote! {
-                <#ty as starlark::__derive_refs::ViewOfRepresentations<'static>>::Canonical
-            }),
-        }
-        .map(|representation| {
+        let has_derived_view =
+            self.impl_of == ImplOf::Type && !self.attrs.type_expr_by_hand && !self.writes_get();
+        let has_symbol = has_derived_view.then(|| {
             quote! {
                 impl starlark::environment::HasTypeSymbol for #ty {
                     const TYPE_SYMBOL: starlark::environment::TypeSymbol =
-                        starlark::environment::TypeSymbol::constructor(
-                            starlark::typing::TyStarlarkValue::new::<#representation>(),
+                        starlark::environment::TypeSymbol::nominal(
+                            starlark::typing::TyStarlarkValue::new::<
+                                <#ty as starlark::__derive_refs::ViewOfRepresentations<'static>>::Canonical,
+                            >(),
                         );
                 }
             }
         });
+        let Some(constructor) = constructor else {
+            return Ok((quote! { #has_symbol }, None));
+        };
+        let (function, function_name) = constructor_function(constructor, &self.input.self_ty, lt)?;
         let constructor_const = syn::parse_quote! {
             const CONSTRUCTOR: std::option::Option<starlark::__derive_refs::NativeConstructor> =
                 std::option::Option::Some(starlark::__derive_refs::NativeConstructor::new(
@@ -560,8 +542,6 @@ impl ImplStarlarkValue {
                 ));
         };
         let symbol = quote! {
-            #names_itself
-
             #function
 
             #has_symbol

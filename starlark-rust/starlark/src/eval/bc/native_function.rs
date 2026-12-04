@@ -29,7 +29,7 @@ use crate::pagable::starlark_deserialize_context::deserialize_for_inspection;
 use crate::values::Value;
 use crate::values::function::NativeFunc;
 use crate::values::function::NativeFunction;
-use crate::values::types::type_object::TypeObject;
+use crate::values::types::type_object::CallableTypeObject;
 
 /// What a call of a constant runs, if that is native code: a native function, or a type object
 /// that is called as its type's constructor. Optimized for bytecode execution, and at the brand
@@ -70,7 +70,7 @@ impl<'v> BcNativeFunction<'v> {
     pub(crate) fn new(fun: Value<'v>) -> Option<BcNativeFunction<'v>> {
         let imp = if let Some(function) = fun.downcast_ref::<NativeFunction>() {
             &function.function
-        } else if let Some(object) = fun.downcast_ref::<TypeObject>() {
+        } else if let Some(object) = fun.downcast_ref::<CallableTypeObject>() {
             object.constructor()
         } else {
             return None;

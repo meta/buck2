@@ -201,7 +201,7 @@ impl<'v> From<ValueTyped<'v, MutableDict<'v>>> for StarlarkDict<'v> {
 
 /// Written by hand, as the type expression is: the symbol names a representation.
 impl HasTypeSymbol for StarlarkDict<'static> {
-    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::constructor(TyStarlarkValue::new::<FrozenDict>());
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<FrozenDict>());
 }
 
 impl<'v> StarlarkDict<'v> {

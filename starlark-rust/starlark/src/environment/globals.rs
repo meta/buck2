@@ -36,6 +36,7 @@ use crate::docs::DocItem;
 use crate::docs::DocModule;
 use crate::docs::DocString;
 use crate::docs::DocStringKind;
+use crate::docs::DocType;
 use crate::eval::ParametersSpec;
 use crate::pagable::StarlarkDeserialize;
 use crate::pagable::StarlarkSerialize;
@@ -54,7 +55,7 @@ use crate::values::OwnedFrozenHeap;
 use crate::values::OwnedFrozenRef;
 use crate::values::ProvidesStaticType;
 use crate::values::StarlarkPagable;
-use crate::values::StarlarkType;
+use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::function::NativeFunc;
@@ -62,7 +63,6 @@ use crate::values::function::NativeFuncFn;
 use crate::values::layout::heap::name::FrozenHeapName;
 use crate::values::namespace::Namespace;
 use crate::values::namespace::value::MaybeDocHiddenValue;
-use crate::values::starlark_value_as_type::NamesStarlarkType;
 use crate::values::types::function::NativeFunction;
 use crate::values::types::type_object::TypeObject;
 
@@ -561,37 +561,17 @@ impl GlobalsBuilder {
     /// the object runs it; otherwise the object is only the type.
     ///
     /// The global of a type with a constructor is called what the function is called. That
-    /// of a type without one is called what its `TYPE` says, without the namespaces in
+    /// of a type without one is called what the type is called, without the namespaces in
     /// front: `Foo` for `bxl.Foo`.
     ///
-    /// `T` is the type or any of its representations.
-    pub fn type_symbol<T: NamesStarlarkType>(&mut self)
-    where
-        T::Type: HasTypeSymbol,
-    {
-        match T::Type::TYPE_SYMBOL.0 {
-            TypeSymbolSet::Object { name, set } => set(self, name),
-            TypeSymbolSet::Constructor(ty) => self.set_type_object(ty, None),
-        }
+    /// `T` is a nominal type or any of its representations.
+    pub fn type_symbol<T: HasTypeSymbol>(&mut self) {
+        self.set(T::TYPE_SYMBOL.name(), TypeObject::<T>::new())
     }
 
     /// Sets what [`type_symbol`](Self::type_symbol) sets, called `name`.
-    pub fn type_symbol_as<T: NamesStarlarkType>(&mut self, name: &str)
-    where
-        T::Type: HasTypeSymbol,
-    {
-        match T::Type::TYPE_SYMBOL.0 {
-            TypeSymbolSet::Object { set, .. } => set(self, name),
-            TypeSymbolSet::Constructor(ty) => self.set_type_object(ty, Some(name)),
-        }
-    }
-
-    /// Sets the type object of `ty`, which has a constructor, called `name` or else what
-    /// the constructor is called.
-    fn set_type_object(&mut self, ty: TyStarlarkValue, name: Option<&str>) {
-        let object =
-            TypeObject::new(ty).expect("a type whose symbol is called as its constructor has one");
-        self.set(name.unwrap_or(object.name()), object);
+    pub fn type_symbol_as<T: HasTypeSymbol>(&mut self, name: &str) {
+        self.set(name, TypeObject::<T>::new())
     }
 
     /// Allocate on the heap where globals are allocated.
@@ -610,108 +590,71 @@ impl GlobalsBuilder {
 
 /// A type that has a symbol, the global that names it: see [`GlobalsBuilder::type_symbol`].
 ///
-/// `#[starlark_value]` implements this for the type of its block: the symbol is the type's
-/// type object, which is called as the function marked `#[starlark(constructor)]`, if the
-/// block has one, and otherwise is only the type. A block that is generic over a type
-/// cannot, because a symbol is registered for one type; [`type_symbol!`] declares the symbol
-/// of one instantiation of such a type.
-///
-/// [`type_symbol!`]: crate::type_symbol
+/// Every representation of a nominal type has one, and so has a type whose view of its
+/// representations is derived, which `#[starlark_value]` implements this for.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no symbol",
-    note = "`#[starlark_value]` declares the symbol of the type of its block, unless the block is generic over a type; `starlark::type_symbol!(..)` declares the symbol of one instantiation of such a type"
+    note = "every representation of a type has a symbol: name one, as in `type_symbol::<FrozenFoo>()`"
 )]
-pub trait HasTypeSymbol: StarlarkType<'static> {
+pub trait HasTypeSymbol {
     /// The symbol.
     #[doc(hidden)]
     const TYPE_SYMBOL: TypeSymbol;
 }
 
-/// The global that names a type: see [`GlobalsBuilder::type_symbol`].
-#[derive(Clone, Copy)]
-pub struct TypeSymbol(TypeSymbolSet);
-
-#[derive(Clone, Copy)]
-enum TypeSymbolSet {
-    /// An object that is only the type, which `set` sets under a name: `name`, unless
-    /// another is asked for.
-    Object {
-        name: &'static str,
-        set: fn(&mut GlobalsBuilder, &str),
-    },
-    /// The type, which has a constructor: the symbol is its type object, called what the
-    /// constructor is called unless another name is asked for.
-    Constructor(TyStarlarkValue),
+impl<T: StarlarkValue<'static>> HasTypeSymbol for T {
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<T>());
 }
+
+/// A type that has a name of its own, which is what a type object is of: see
+/// [`GlobalsBuilder::type_symbol`].
+#[derive(
+    Clone,
+    Copy,
+    Dupe,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Allocative,
+    pagable::Pagable
+)]
+pub struct TypeSymbol(TyStarlarkValue);
 
 impl TypeSymbol {
-    /// The symbol of a type without a constructor: an object that is only the type, which
-    /// `set` sets under a name. It is called what `ty`, the type's `TYPE`, says after its
-    /// last `.`.
+    /// The nominal type `ty`, which is made from a representation of the type.
     #[doc(hidden)]
-    pub const fn type_object(ty: &'static str, set: fn(&mut GlobalsBuilder, &str)) -> TypeSymbol {
-        let bytes = ty.as_bytes();
-        let mut start = bytes.len();
-        while start > 0 && bytes[start - 1] != b'.' {
-            start -= 1;
+    pub const fn nominal(ty: TyStarlarkValue) -> TypeSymbol {
+        TypeSymbol(ty)
+    }
+
+    pub(crate) fn as_nominal(self) -> Option<TyStarlarkValue> {
+        Some(self.0)
+    }
+
+    /// The type.
+    pub(crate) fn ty(self) -> Ty {
+        self.0.type_repr()
+    }
+
+    /// The documentation of the type.
+    pub(crate) fn documentation(self) -> DocType {
+        self.0.documentation()
+    }
+
+    /// What the global that names the type is called, unless another name is asked for:
+    /// what the type's constructor is called, and for a type without one what the type is
+    /// called, without the namespaces in front.
+    fn name(self) -> &'static str {
+        match self.0.constructor() {
+            Some(constructor) => constructor.parts().name,
+            None => {
+                let name = self.0.as_name();
+                name.rsplit_once('.')
+                    .map_or(name, |(_namespaces, name)| name)
+            }
         }
-        let (_, name) = bytes.split_at(start);
-        TypeSymbol(TypeSymbolSet::Object {
-            // The split is after an ASCII character.
-            name: match std::str::from_utf8(name) {
-                Ok(name) => name,
-                Err(_) => panic!("split at a character boundary"),
-            },
-            set,
-        })
     }
-
-    /// The symbol of the type `ty`, which has a constructor. `ty` is made from a
-    /// representation of the type.
-    #[doc(hidden)]
-    pub const fn constructor(ty: TyStarlarkValue) -> TypeSymbol {
-        TypeSymbol(TypeSymbolSet::Constructor(ty))
-    }
-}
-
-/// Declares the symbol of the type `$T`, an object that is only the type, which
-/// [`GlobalsBuilder::type_symbol`] sets.
-///
-/// `#[starlark_value]` does this for the type of its block. This is for one instantiation of
-/// a type whose block is generic over a type, in the crate that declares the type:
-///
-/// ```ignore
-/// starlark::type_symbol!(StarlarkTargetSet<ConfiguredTargetNode>);
-/// ```
-#[macro_export]
-macro_rules! type_symbol {
-    ($T:ty) => {
-        const _: () = {
-            // SAFETY: Registered just below.
-            unsafe impl $crate::values::starlark_value_as_type::TypeSymbolRegistered for $T {}
-
-            // One static: the object that is registered has to be the one that is set, and
-            // two uses of a constant can be two objects.
-            static OBJECT: $crate::values::starlark_value_as_type::StarlarkValueAsType<$T> =
-                $crate::values::starlark_value_as_type::StarlarkValueAsType::of_type();
-
-            $crate::__derive_refs::inventory::submit! {
-                $crate::__derive_refs::StaticValueEntry::new(
-                    concat!(file!(), "::type symbol of ", stringify!($T)),
-                    line!(),
-                    || OBJECT.to_value(),
-                )
-            }
-
-            impl $crate::environment::HasTypeSymbol for $T {
-                const TYPE_SYMBOL: $crate::environment::TypeSymbol =
-                    $crate::environment::TypeSymbol::type_object(
-                        <$T as $crate::values::StarlarkType<'static>>::TYPE,
-                        |globals, name| globals.set(name, OBJECT),
-                    );
-            }
-        };
-    };
 }
 
 /// Lazy, named cache for a [`Globals`] value. Created via the

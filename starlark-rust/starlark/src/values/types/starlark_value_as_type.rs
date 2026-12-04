@@ -41,7 +41,6 @@ use crate::values::AllocStaticSimple;
 use crate::values::AllocValue;
 use crate::values::FrozenHeap;
 use crate::values::Heap;
-use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::StaticValueRegistered;
 use crate::values::Value;
@@ -69,28 +68,6 @@ pub unsafe trait AsTypeStaticRegistered {}
 /// explicit `AsTypeStaticRegistered` impls from downstream consumers.
 #[cfg(not(feature = "pagable"))]
 unsafe impl<T> AsTypeStaticRegistered for T {}
-
-/// A Rust type that names a Starlark type: the type itself, or one of its representations.
-///
-/// Implemented for every representation, and by `#[starlark_value]` for a type whose
-/// representations are other types.
-pub trait NamesStarlarkType {
-    /// The type that is named.
-    type Type: StarlarkType<'static>;
-}
-
-impl<T: StarlarkValue<'static>> NamesStarlarkType for T {
-    type Type = T::Type;
-}
-
-/// Says that the type object [`StarlarkValueAsType::of_type`] makes for the type is registered
-/// as a static value.
-///
-/// # Safety
-///
-/// Only `#[starlark_value]` implements this, for the type of its block, next to the
-/// registration.
-pub unsafe trait TypeSymbolRegistered {}
 
 #[derive(
     Debug,
@@ -220,26 +197,6 @@ impl<T> StarlarkValueAsType<T> {
                 AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
                     <T::Type as StarlarkTypeExpr>::starlark_type_repr,
                     || DocItem::Type(DocType::from_starlark_value::<T>()),
-                ))
-            },
-            PhantomData,
-        )
-    }
-
-    /// Constructor.
-    /// The type object of the type `T`, documented from it. It is what
-    /// [`GlobalsBuilder::type_symbol`](crate::environment::GlobalsBuilder::type_symbol) sets
-    /// for a type that has no constructor.
-    #[doc(hidden)]
-    pub const fn of_type() -> Self
-    where
-        T: StarlarkType<'static> + TypeSymbolRegistered,
-    {
-        StarlarkValueAsType(
-            &const {
-                AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
-                    T::starlark_type_repr,
-                    || DocItem::Type(DocType::from_starlark_type::<T>()),
                 ))
             },
             PhantomData,
@@ -387,9 +344,13 @@ mod tests {
     use crate::values::Freeze;
     use crate::values::FreezeResult;
     use crate::values::Freezer;
+    use crate::values::Heap;
     use crate::values::StarlarkValue;
     use crate::values::Value;
+    use crate::values::ValueOf;
     use crate::values::types::starlark_value_as_type::tests;
+    use crate::values::typing::TypeObject;
+    use crate::values::typing::TypeType;
 
     #[derive(
         derive_more::Display,
@@ -490,6 +451,39 @@ assert_true(isinstance(Point(1), point))
         );
     }
 
+    #[starlark_module]
+    fn point_type(globals: &mut GlobalsBuilder) {
+        fn point_type<'v>(heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, TypeType>> {
+            Ok(heap.alloc(TypeObject::<StarlarkPoint>::new()))
+        }
+    }
+
+    /// Code that makes a type object as it runs allocates it in the heap of the evaluation,
+    /// which is not frozen. It is called as the constructor there, and after it is frozen.
+    #[test]
+    fn test_a_type_object_with_a_constructor_in_an_unfrozen_heap() {
+        let mut a = Assert::new();
+        a.globals_add(|globals| {
+            globals.type_symbol::<StarlarkPoint>();
+            point_type(globals);
+        });
+        a.module(
+            "made",
+            r#"
+made = point_type()
+assert_eq(str(made(4)), "point(4)")
+assert_eq(made, point)
+assert_true(isinstance(made(4), made))
+        "#,
+        );
+        a.pass(
+            r#"
+load("made", "made")
+assert_eq(str(made(5)), "point(5)")
+        "#,
+        );
+    }
+
     #[derive(
         derive_more::Display,
         Debug,
@@ -543,7 +537,7 @@ assert_true(isinstance(held(1), held))
     }
 
     #[test]
-    fn test_the_symbol_of_a_type_is_declared_by_its_block() {
+    fn test_the_symbol_of_a_type_without_a_constructor() {
         let mut a = Assert::new();
         a.globals_add(|globals| {
             compiler_args_globals(globals);
@@ -555,8 +549,14 @@ def f(x: Args, y: Flags): pass
 
 f(compiler_args("hello"), flags)
 assert_eq(str(Flags), "tools.Flags")
+assert_eq(type(Flags), "type")
 assert_true(isinstance(compiler_args("hello"), Args))
 assert_true(not isinstance(flags, Args))
+
+# Under another name it is the same type object.
+assert_eq(Args, CompilerArgs)
+assert_true(Args != Flags)
+assert_eq({Args: 1}[CompilerArgs], 1)
         "#,
         );
         a.fail(

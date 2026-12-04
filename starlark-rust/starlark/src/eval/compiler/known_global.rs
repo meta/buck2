@@ -24,7 +24,7 @@ use crate::environment::Globals;
 use crate::typing::TyStarlarkValue;
 use crate::values::Value;
 use crate::values::function::NativeFunction;
-use crate::values::types::type_object::TypeObject;
+use crate::values::types::type_object::CallableTypeObject;
 use crate::values::typing::callable::TypingCallable;
 use crate::values::typing::ty::AbstractType;
 
@@ -50,7 +50,7 @@ impl KnownGlobal {
     pub(crate) fn of(value: Value) -> Option<KnownGlobal> {
         if let Some(function) = value.downcast_ref::<NativeFunction>() {
             KnownFunctions::get().of(function)
-        } else if let Some(object) = value.downcast_ref::<TypeObject>() {
+        } else if let Some(object) = value.downcast_ref::<CallableTypeObject>() {
             let ty = object.ty();
             if ty == TyStarlarkValue::new::<AbstractType>() {
                 Some(KnownGlobal::Type)

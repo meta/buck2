@@ -2270,23 +2270,6 @@ fn test_value_of_an_enum_type_in_a_static_heap_round_trip() -> crate::Result<()>
     Ok(())
 }
 
-/// The object that `type_symbol` sets for a type is the one that the type's block registered
-/// as a static value.
-#[test]
-fn test_type_symbol_round_trip() -> crate::Result<()> {
-    let globals = GlobalsBuilder::new()
-        .with(|globals| globals.type_symbol_as::<SimpleData>("SimpleData"))
-        .build();
-    let symbol = erase(
-        globals
-            .get_ref("SimpleData")
-            .expect("the symbol should be set")
-            .value(),
-    );
-    assert_static_value_round_trip(symbol, 10)?;
-    Ok(())
-}
-
 fn colliding_static_heap_a() -> OwnedFrozenRef<'static, ()> {
     starlark::globals_static!(
         COLLIDING_STATIC_GLOBALS = |globals| {
@@ -6601,42 +6584,71 @@ def many_locals():
 
 pagable::static_str!(TEST_TYPE_OBJECT_HEAP_NAME = "test_type_object");
 
-/// A type object is paged as its type: the one that is read back is the type and is called
-/// as its constructor.
-#[test]
-fn test_type_object_round_trip() -> crate::Result<()> {
-    use crate::environment::Globals;
+/// Pages out the heap of a `Globals` that `set` sets a type's symbol in, drops it, and reads
+/// the type object called `name` back. It is a type object that is equal to the one of other
+/// globals and is not that object.
+fn round_trip_type_object<R>(
+    set: fn(&mut GlobalsBuilder),
+    name: &str,
+    then: impl for<'v> FnOnce(Value<'v>, &mut crate::eval::Evaluator<'v, '_, '_>) -> crate::Result<R>,
+) -> crate::Result<R> {
     use crate::environment::Module;
     use crate::eval::Evaluator;
 
-    // `list` is set on the builder itself, so each `Globals` has its own.
-    let globals = GlobalsBuilder::standard().build_named(GlobalFrozenHeapName {
-        name: TEST_TYPE_OBJECT_HEAP_NAME,
-    });
-    let list = globals.get_owned("list").unwrap();
+    let globals = GlobalsBuilder::new()
+        .with(set)
+        .build_named(GlobalFrozenHeapName {
+            name: TEST_TYPE_OBJECT_HEAP_NAME,
+        });
+    let object = globals.get_owned(name).unwrap();
     drop(globals);
-    let restored = round_trip_owned_pagable_ser_de_impl(list)?;
-    let other = Globals::standard().get_owned("list").unwrap();
+    let restored = round_trip_owned_pagable_ser_de_impl(object)?;
+    let other = GlobalsBuilder::new()
+        .with(set)
+        .build()
+        .get_owned(name)
+        .unwrap();
 
-    Module::with_temp_heap(|module| -> crate::Result<()> {
+    Module::with_temp_heap(|module| -> crate::Result<R> {
         let mut eval = Evaluator::new(&module);
         let heap = eval.heap();
         let restored = restored.as_ref().add_to_heap(heap);
         let other = other.as_ref().add_to_heap(heap);
 
         assert_eq!(restored.get_type(), "type");
-        assert_eq!(restored.to_string(), "list");
         assert!(!restored.ptr_eq(other));
         assert!(restored.equals(other)?);
         assert_eq!(restored.get_hash()?, other.get_hash()?);
+        then(restored, &mut eval)
+    })
+}
 
-        let items = heap.alloc((1, 2)).to_value();
+/// The type object of a type with a constructor is paged as its type: the one that is read
+/// back is the type and is called as its constructor.
+#[test]
+fn test_type_object_round_trip() -> crate::Result<()> {
+    round_trip_type_object(register_list, "list", |list, eval| {
+        assert_eq!(list.to_string(), "list");
+        let items = eval.heap().alloc((1, 2)).to_value();
         assert_eq!(
-            eval.eval_function(restored, &[items], &[])?.to_string(),
+            eval.eval_function(list, &[items], &[])?.to_string(),
             "[1, 2]"
         );
         Ok(())
     })
+}
+
+/// The type object of a type without a constructor is paged as its type.
+#[test]
+fn test_type_object_without_constructor_round_trip() -> crate::Result<()> {
+    round_trip_type_object(
+        |globals| globals.type_symbol_as::<SimpleData>("Simple"),
+        "Simple",
+        |simple, _eval| {
+            assert_eq!(simple.to_string(), "SimpleData");
+            Ok(())
+        },
+    )
 }
 
 pagable::static_str!(TEST_BOUND_METHOD_HEAP_NAME = "test_bound_method");

@@ -101,7 +101,7 @@ use crate::values::types::list::value::FrozenListData;
 use crate::values::types::list::value::ListGen;
 use crate::values::types::num::value::NumRef;
 use crate::values::types::tuple::value::Tuple;
-use crate::values::types::type_object::TypeObject;
+use crate::values::types::type_object::CallableTypeObject;
 
 // We already import another `ValueError`, hence the odd name.
 #[derive(Debug, thiserror::Error)]
@@ -636,7 +636,7 @@ impl<'v> Value<'v> {
             || self.downcast_ref::<Range>().is_some()
             || self.downcast_ref::<Def<'v>>().is_some()
             || self.downcast_ref::<NativeFunction<'v>>().is_some()
-            || self.downcast_ref::<TypeObject>().is_some()
+            || self.downcast_ref::<CallableTypeObject>().is_some()
             || self.downcast_ref::<Struct<'v>>().is_some()
     }
 
@@ -645,7 +645,7 @@ impl<'v> Value<'v> {
     pub(crate) fn speculative_exec_safe(self) -> bool {
         if let Some(v) = self.downcast_ref::<NativeFunction>() {
             v.speculative_exec_safe
-        } else if let Some(v) = self.downcast_ref::<TypeObject>() {
+        } else if let Some(v) = self.downcast_ref::<CallableTypeObject>() {
             v.speculative_exec_safe()
         } else if let Some(v) = self.downcast_ref::<BoundMethod>() {
             v.method.speculative_exec_safe
@@ -692,7 +692,7 @@ impl<'v> Value<'v> {
             Some(def.def_info.value.name.as_str())
         } else if let Some(native) = self.downcast_ref::<NativeFunction>() {
             Some(&native.name)
-        } else if let Some(object) = self.downcast_ref::<TypeObject>() {
+        } else if let Some(object) = self.downcast_ref::<CallableTypeObject>() {
             Some(object.name())
         } else {
             None
@@ -1040,7 +1040,7 @@ impl<'v> Value<'v> {
     /// move on to `StarlarkValue` and include data from members.
     pub fn describe(self, name: &str) -> String {
         // A type object that is called is described as a function is.
-        if self.get_type() == FUNCTION_TYPE || self.downcast_ref::<TypeObject>().is_some() {
+        if self.get_type() == FUNCTION_TYPE || self.downcast_ref::<CallableTypeObject>().is_some() {
             format!("def {}: pass", self.to_repr().replace(" = ...", " = None"))
         } else {
             format!("# {} = {}", name, self.to_repr())

@@ -155,8 +155,7 @@ impl<'v> From<ValueTyped<'v, Tuple<'v>>> for StarlarkTuple<'v> {
 
 /// Written by hand, as the type expression is: the symbol names a representation.
 impl HasTypeSymbol for StarlarkTuple<'static> {
-    const TYPE_SYMBOL: TypeSymbol =
-        TypeSymbol::constructor(TyStarlarkValue::new::<Tuple<'static>>());
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<Tuple<'static>>());
 }
 
 impl<'v> StarlarkTuple<'v> {

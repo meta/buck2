@@ -24,6 +24,7 @@ use starlark_derive::starlark_value;
 use crate as starlark;
 use crate::assert::Assert;
 use crate::environment::GlobalsBuilder;
+use crate::typing::Ty;
 use crate::values::StarlarkValue;
 use crate::values::types::type_object::CallableTypeObject;
 
@@ -76,6 +77,43 @@ fn test_every_type_object_has_a_typecheckable_type_attr() {
     assert!(
         checked.len() >= 4,
         "expected to find several type objects, found {checked:?}"
+    );
+}
+
+/// What the type of a function prints as, for the four functions whose call is checked by a
+/// rule of their own and for one checked by its signature, and where each is among the
+/// alternatives of a union.
+#[test]
+fn test_function_types_print_and_their_place_in_a_union() {
+    let globals = GlobalsBuilder::extended().build();
+    let ty = |name: &str| {
+        let (_name, value) = globals
+            .iter()
+            .find(|(global, _value)| *global == name)
+            .unwrap();
+        Ty::of_value(value.value())
+    };
+    let functions = ["zip", "list", "struct", "namespace", "len"].map(ty);
+    let printed: Vec<String> = functions.iter().map(Ty::to_string).collect();
+    assert_eq!(
+        vec![
+            "def(*args: typing.Iterable) -> list",
+            "def(_: typing.Iterable = ..., /) -> list",
+            "def(**kwargs: typing.Any) -> struct(..)",
+            "def(**kwargs: typing.Any) -> namespace(..)",
+            "def(_: typing.Any, /) -> int",
+        ],
+        printed
+    );
+    let [zip, list, struct_, namespace, len] = functions;
+    let union = Ty::unions(vec![struct_, namespace, list, len, zip]);
+    assert_eq!(
+        "def(*args: typing.Iterable) -> list \
+         | def(_: typing.Any, /) -> int \
+         | def(_: typing.Iterable = ..., /) -> list \
+         | def(**kwargs: typing.Any) -> namespace(..) \
+         | def(**kwargs: typing.Any) -> struct(..)",
+        union.to_string()
     );
 }
 

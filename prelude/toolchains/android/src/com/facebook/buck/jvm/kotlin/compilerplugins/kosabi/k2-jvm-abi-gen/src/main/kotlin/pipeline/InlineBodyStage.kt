@@ -133,7 +133,9 @@ import org.jetbrains.kotlin.ir.expressions.impl.IrThrowImpl
 import org.jetbrains.kotlin.ir.symbols.IrClassSymbol
 import org.jetbrains.kotlin.ir.symbols.IrConstructorSymbol
 import org.jetbrains.kotlin.ir.symbols.IrSimpleFunctionSymbol
+import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.symbols.IrTypeParameterSymbol
+import org.jetbrains.kotlin.ir.symbols.impl.IrFakeOverrideSymbolBase
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeProjection
@@ -1774,6 +1776,10 @@ internal class InlineBodyStage : AbiGenStage {
           override fun visitElement(element: IrElement) {
             when (element) {
               is IrCall -> {
+                inheritedByExpectClass(element.symbol)?.let { (receiverClass, member) ->
+                  inheritedMember(actualClass(receiverClass, pluginContext), member, pluginContext)
+                      ?.let { element.symbol = it.symbol }
+                }
                 expectFunction(element.symbol)?.let {
                   element.symbol = actualFunction(it, pluginContext).symbol
                 }
@@ -1816,6 +1822,66 @@ internal class InlineBodyStage : AbiGenStage {
           ?.takeIf {
             it.isExpect || (it.parent as? IrClass)?.isExpect == true || isOrphanFakeOverride(it)
           }
+
+  // A call to a member that a class inherits from an `expect` class (`get` of `MutableMap` from
+  // `Map`, `name` of `KProperty` from `KCallable`) comes out of the conversion as an unbound fake
+  // override: of the receiver's class, which the conversion already names by its `actual` class,
+  // overriding the `expect` member. No fake-override resolver binds it, since the `actual` class's
+  // fake overrides override the `actual` members. Returns the receiver's class and the inherited
+  // member, for [inheritedMember] to find in the `actual` class.
+  private fun inheritedByExpectClass(
+      symbol: IrSimpleFunctionSymbol,
+  ): Pair<IrClass, IrSimpleFunction>? {
+    if (symbol.isBound || symbol !is IrFakeOverrideSymbolBase<*, *, *>) return null
+    val receiverClass = symbol.containingClassSymbol.takeIf { it.isBound }?.owner ?: return null
+    var original: IrSymbol = symbol
+    val seen = HashSet<IrSymbol>()
+    while (original is IrFakeOverrideSymbolBase<*, *, *> && seen.add(original)) {
+      original = original.originalSymbol
+    }
+    val member = (original as? IrSimpleFunctionSymbol)?.takeIf { it.isBound }?.owner ?: return null
+    if (!receiverClass.isExpect && expectFunction(member.symbol) == null) return null
+    return receiverClass to member
+  }
+
+  // The member of [actualClass] that overrides [inherited], or the `actual` member of an `expect`
+  // [inherited]. Matched by overrides, not by parameter erasures: the supertype's type arguments
+  // substitute the inherited parameters (`find(key: K)` of `Table<K, V>` takes a `String` in
+  // `Names : Table<String, Int>`). Without a single match the call stays unbound, and
+  // [dropBodiesWithUnboundCallees] gives the body up.
+  private fun inheritedMember(
+      actualClass: IrClass,
+      inherited: IrSimpleFunction,
+      pluginContext: IrPluginContext,
+  ): IrSimpleFunction? {
+    val targets: Set<IrSimpleFunction> =
+        Collections.newSetFromMap<IrSimpleFunction>(IdentityHashMap()).apply {
+          add(inherited)
+          expectFunction(inherited.symbol)?.let { add(actualFunction(it, pluginContext)) }
+        }
+    return actualClass.declarations
+        .flatMap {
+          when (it) {
+            is IrSimpleFunction -> listOf(it)
+            is IrProperty -> listOfNotNull(it.getter, it.setter)
+            else -> emptyList()
+          }
+        }
+        .filter { it.name == inherited.name && overridesAny(it, targets) }
+        .singleOrNull()
+  }
+
+  private fun overridesAny(function: IrSimpleFunction, targets: Set<IrSimpleFunction>): Boolean {
+    val seen = Collections.newSetFromMap<IrSimpleFunction>(IdentityHashMap())
+    val pending = ArrayDeque(listOf(function))
+    while (pending.isNotEmpty()) {
+      val next = pending.removeLast()
+      if (!seen.add(next)) continue
+      if (next in targets) return true
+      next.overriddenSymbols.forEach { if (it.isBound) pending += it.owner }
+    }
+    return false
+  }
 
   private fun isOrphanFakeOverride(function: IrSimpleFunction): Boolean =
       function.isFakeOverride && function.overriddenSymbols.isEmpty()
@@ -1867,7 +1933,16 @@ internal class InlineBodyStage : AbiGenStage {
           ?.let { irFunctionsByFir[it] }
           ?: error("no `actual` function for `expect` function `${expect.name}`")
     }
-    val actualClass = actualClass(owner, pluginContext)
+    return actualMember(actualClass(owner, pluginContext), expect, pluginContext)
+  }
+
+  // The member of [actualClass] that matches [expect] by name and parameter erasures.
+  private fun actualMember(
+      actualClass: IrClass,
+      expect: IrSimpleFunction,
+      pluginContext: IrPluginContext,
+  ): IrSimpleFunction {
+    val owner = expect.parent as? IrClass
     val property = expect.correspondingPropertySymbol?.owner
     val candidates =
         if (property != null) {
@@ -1888,7 +1963,7 @@ internal class InlineBodyStage : AbiGenStage {
         candidates.singleOrNull()
             ?: error(
                 "${candidates.size} members of `${actualClass.classId}` match `expect` member " +
-                    "`${owner.classId}.${expect.name}`",
+                    "`${owner?.classId}.${expect.name}`",
             )
     // The full compile inlines the body of an inline `actual` member of this module, which the
     // rule checked only through its `expect` member.

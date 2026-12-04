@@ -17,6 +17,7 @@
 package com.facebook
 
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.jar.JarFile
 import kotlin.metadata.jvm.KotlinClassMetadata
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
@@ -2908,8 +2909,11 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
 // check: as a suffix it would also swallow `core-lambda-stubs.jar` and treat the Android lambda
 // stubs as fabricated classes.
 internal fun File.isStubClasspathRoot(): Boolean =
-    (isDirectory && name.endsWith("stubgen_stubs")) ||
+    (isDirectory && (name.endsWith("stubgen_stubs") || absoluteFile in inProcessStubClassDirs)) ||
         (isFile && (name.endsWith("stubgen_stubs.jar") || name == "stubs.jar"))
+
+/** The stub class directories of in-process stubgen ([InProcessStubsgen]), of any compile. */
+internal val inProcessStubClassDirs: MutableSet<File> = ConcurrentHashMap.newKeySet()
 
 /**
  * Pipeline runner that orchestrates the ABI generation stages in the correct order.

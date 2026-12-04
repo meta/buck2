@@ -268,6 +268,30 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
             "to when no directory source root contains the file.",
         false,
     )
+
+    val STUBSGEN_DIR_OPTION: CliOption = CliOption(
+        "stubsgenDir",
+        "<path>",
+        "Experimental. Run Kosabi stubgen in this compile, on the sources it parses anyway, and " +
+            "write the stub sources to this directory (stubgen's `stubsgen-dir`). The ABI reads " +
+            "them after the module's sources, and the stub classes (`stubsClassDir`) after the " +
+            "classpath, as when stubgen runs as its own compile. Default: off.",
+        false,
+    )
+
+    val STUBS_CLASS_DIR_OPTION: CliOption = CliOption(
+        "stubsClassDir",
+        "<path>",
+        "With `stubsgenDir`: the directory of the stub classes (stubgen's `stubs-class-dir`).",
+        false,
+    )
+
+    val STUBSGEN_SKIP_JAVA_IMPORTS_OPTION: CliOption = CliOption(
+        "stubsgenSkipJavaImports",
+        "true|false",
+        "With `stubsgenDir`: stubgen's `skip-java-imports`. Default: false.",
+        false,
+    )
   }
 
   override val pluginId: String
@@ -300,6 +324,9 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         UNKNOWN_RETURN_VALUE_STATUS_OPTION,
         UNREADABLE_DECLARATIONS_OPTION,
         INEXACT_TYPES_SOURCE_ROOTS_OPTION,
+        STUBSGEN_DIR_OPTION,
+        STUBS_CLASS_DIR_OPTION,
+        STUBSGEN_SKIP_JAVA_IMPORTS_OPTION,
     )
 
   override fun processOption(
@@ -410,6 +437,10 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
                 )
               },
           )
+      STUBSGEN_DIR_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.STUBSGEN_DIR, value)
+      STUBS_CLASS_DIR_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.STUBS_CLASS_DIR, value)
+      STUBSGEN_SKIP_JAVA_IMPORTS_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STUBSGEN_SKIP_JAVA_IMPORTS, value == "true")
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }

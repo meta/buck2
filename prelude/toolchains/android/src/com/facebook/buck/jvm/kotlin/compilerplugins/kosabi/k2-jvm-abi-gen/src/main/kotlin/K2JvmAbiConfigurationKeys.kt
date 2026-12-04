@@ -88,6 +88,22 @@ object K2JvmAbiConfigurationKeys {
           "write a draft ABI instead of failing on missing dependencies",
       )
 
+  /** See [K2JvmAbiCommandLineProcessor.STUBSGEN_DIR_OPTION]. */
+  val STUBSGEN_DIR: CompilerConfigurationKey<String> =
+      CompilerConfigurationKey.create(
+          "directory of the stub sources that the ABI compile generates",
+      )
+
+  /** See [K2JvmAbiCommandLineProcessor.STUBS_CLASS_DIR_OPTION]. */
+  val STUBS_CLASS_DIR: CompilerConfigurationKey<String> =
+      CompilerConfigurationKey.create(
+          "directory of the stub classes that the ABI compile generates",
+      )
+
+  /** See [K2JvmAbiCommandLineProcessor.STUBSGEN_SKIP_JAVA_IMPORTS_OPTION]. */
+  val STUBSGEN_SKIP_JAVA_IMPORTS: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create("in-process stubgen reads Java declarations only")
+
   /** See [K2JvmAbiCommandLineProcessor.UNREADABLE_DECLARATIONS_OPTION]. */
   val UNREADABLE_DECLARATIONS: CompilerConfigurationKey<UnreadableDeclarations> =
       CompilerConfigurationKey.create("top-level declarations of unreadable dependencies")

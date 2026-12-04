@@ -32,6 +32,7 @@ import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCoreEnvironment
 import org.jetbrains.kotlin.cli.jvm.compiler.VfsBasedProjectEnvironment
 import org.jetbrains.kotlin.cli.jvm.config.addJavaSourceRoot
+import org.jetbrains.kotlin.cli.jvm.config.addJvmClasspathRoot
 import org.jetbrains.kotlin.cli.jvm.config.javaSourceRoots
 import org.jetbrains.kotlin.cli.jvm.config.jvmClasspathRoots
 import org.jetbrains.kotlin.com.intellij.openapi.diagnostic.Logger
@@ -195,6 +196,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     javaReferencedStandInPaths = null
     deferredStandIns = null
     configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE)?.let(::deleteInexactTypesReport)
+    val inProcessStubsgen = InProcessStubsgen.of(configuration)
     val updatedConfiguration =
         configuration.copy().apply {
           retainOutputInMemoryCompat()
@@ -203,6 +205,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           put(JVMConfigurationKeys.SKIP_BODIES, true)
           // The Kotlin compiler resolves Java sources and never emits them.
           for (path in standInJavaPaths) addJavaSourceRoot(File(path))
+          // Empty until stubgen writes it, before anything reads the classpath.
+          inProcessStubsgen?.let { addJvmClasspathRoot(it.classesDir) }
         }
     // the disposable is responsible to dispose the project after the analysis is done
     val disposable = Disposer.newDisposable("K2KosabiSession.project")
@@ -229,14 +233,28 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           projectEnvironment.project,
           configuration.kotlinSourceRoots,
       )
-      val standIns = StandInSources(
-          createSourceFilesFromSourceRoots(
-              updatedConfiguration,
-              projectEnvironment.project,
-              standInKotlinPaths.map { KotlinSourceRoot(it, false, null) },
-          ),
-          ownFiles = ownSourceFiles,
+      val standInFiles = createSourceFilesFromSourceRoots(
+          updatedConfiguration,
+          projectEnvironment.project,
+          standInKotlinPaths.map { KotlinSourceRoot(it, false, null) },
       )
+      if (inProcessStubsgen != null) {
+        val stubSources =
+            inProcessStubsgen.generate(
+                ownSourceFiles + standInFiles,
+                configuration.javaSourceRoots + standInJavaPaths,
+                configuration.jvmClasspathRoots,
+                configuration,
+                projectEnvironment.project,
+            )
+        ownSourceFiles +=
+            createSourceFilesFromSourceRoots(
+                updatedConfiguration,
+                projectEnvironment.project,
+                stubSources.map { KotlinSourceRoot(it.path, false, null) },
+            )
+      }
+      val standIns = StandInSources(standInFiles, ownFiles = ownSourceFiles)
       this.standIns = standIns
       val sourceFiles = ownSourceFiles + standIns.files
 

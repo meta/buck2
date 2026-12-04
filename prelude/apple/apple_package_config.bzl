@@ -17,3 +17,8 @@ def apple_package_config() -> dict[str, typing.Any]:
     return {
         "_ipa_compression_level": read_root_config("apple", "ipa_compression_level", IpaCompressionLevel("default").value),
     }
+
+def apple_package_parallel_config() -> dict[str, typing.Any]:
+    return {
+        "_parallel_ipa_packaging": read_root_config("apple", "parallel_ipa_packaging", "false").lower() == "true",
+    }

@@ -871,6 +871,15 @@ apple_package = prelude_rule(
             "package_name": attrs.option(attrs.string(), default = None),
             "packager": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),
             "packager_args": attrs.list(attrs.arg(), default = []),
+            "parallel_ipa_packaging": attrs.option(
+                attrs.bool(),
+                default = None,
+                doc = """
+                When true, passes `--parallel` to the default `ipa_package_maker` tool to
+                parallelize compression and stream entries without a staging copy. When unset,
+                falls back to the `apple.parallel_ipa_packaging` buckconfig (default false).
+                """,
+            ),
             "prepackaged_validators": attrs.list(
                 attrs.one_of(
                     attrs.exec_dep(providers = [RunInfo]),
@@ -880,6 +889,7 @@ apple_package = prelude_rule(
             ),
             "_ipa_compression_level": attrs.enum(IpaCompressionLevel.values()),
             "_ipa_package": attrs.dep(),
+            "_parallel_ipa_packaging": attrs.bool(default = False),
         }
         | apple_common.apple_tools_arg()
     ),

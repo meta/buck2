@@ -158,6 +158,9 @@ python_library(
         "xcframework_maker.py",
     ],
     typing = True,
+    deps = [
+        "prelude//apple/tools/re_compatibility_utils:re_compatibility_utils",
+    ],
 )
 
 python_test(
@@ -167,4 +170,16 @@ python_test(
         "make_swift_interface_test.py",
     ],
     base_module = "",
+)
+
+python_test(
+    name = "ipa_package_maker_test",
+    srcs = [
+        "ipa_package_maker.py",
+        "ipa_package_maker_test.py",
+    ],
+    base_module = "",
+    deps = [
+        "prelude//apple/tools/re_compatibility_utils:re_compatibility_utils",
+    ],
 )

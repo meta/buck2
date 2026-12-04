@@ -69,6 +69,7 @@ use crate::values::any::StarlarkAnyBound;
 use crate::values::any_complex::StarlarkAnyComplex;
 use crate::values::dict::globals::register_dict;
 use crate::values::layout::avalue::AValueSimpleBound;
+use crate::values::layout::heap::sealed::FrozenHeapPtr;
 use crate::values::layout::heap::sealed::HeapAllocationOrigin;
 use crate::values::layout::typed::AtomicFrozenValueTypedOption;
 use crate::values::list::AllocList;
@@ -1087,6 +1088,56 @@ fn test_heap_registration_supports_different_ser_states() {
     second_state
         .ensure_chunk_index_registered(heap_ref.heap_arc())
         .expect("register heap in a different state");
+}
+
+/// The chunk index is in shards by 1 MiB address range. A chunk is found from every range it
+/// overlaps, whether that is one, a few, or more than there are shards, and from none of them
+/// once it is removed.
+#[test]
+fn test_chunk_index_finds_a_chunk_from_every_range_it_overlaps() {
+    const MIB: usize = 1 << 20;
+    let state = StarlarkSerState::new();
+    let heap_id = HeapRefId::from_heap_name(&TestHeapName::heap_name("chunk_index_ranges"));
+    let heap_ptr = FrozenHeapPtr::testing_new(1);
+    let chunks: [(usize, usize); 3] = [
+        (16 * MIB + 4096, 8192),
+        (32 * MIB + MIB / 2, 2 * MIB),
+        (1024 * MIB + 7, 300 * MIB),
+    ];
+    // Every MiB of a chunk, and its last byte.
+    let offsets = |size: usize| (0..size).step_by(MIB).chain([size - 1]);
+
+    for (base, size) in chunks {
+        state.index_chunk_for_test(heap_id, heap_ptr, base, size as u32);
+    }
+    for (base, size) in chunks {
+        let entry = state.chunk_entry_identity_for_ptr(base);
+        assert!(entry.is_some(), "the chunk at {base:#x} is not found");
+        for offset in offsets(size) {
+            assert_eq!(
+                state.chunk_entry_identity_for_ptr(base + offset),
+                entry,
+                "byte {offset:#x} of the chunk at {base:#x} is not found in it"
+            );
+        }
+        assert_eq!(state.chunk_entry_identity_for_ptr(base - 1), None);
+        assert_eq!(state.chunk_entry_identity_for_ptr(base + size), None);
+    }
+
+    for (base, size) in chunks {
+        // Another heap's chunk is not at this address.
+        state.unindex_chunk_for_test(base, FrozenHeapPtr::testing_new(2));
+        assert!(state.chunk_entry_identity_for_ptr(base).is_some());
+
+        state.unindex_chunk_for_test(base, heap_ptr);
+        for offset in offsets(size) {
+            assert_eq!(
+                state.chunk_entry_identity_for_ptr(base + offset),
+                None,
+                "byte {offset:#x} of the removed chunk at {base:#x} is still found"
+            );
+        }
+    }
 }
 
 #[test]

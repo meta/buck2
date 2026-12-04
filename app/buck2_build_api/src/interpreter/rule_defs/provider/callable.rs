@@ -389,7 +389,7 @@ impl<'v> UserProviderCallableView<'v> {
     }
 }
 
-#[starlark_value(type = "ProviderCallable")]
+#[starlark_value(type = "type")]
 impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
     fn export_as(
         this: Self,

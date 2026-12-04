@@ -530,7 +530,7 @@ impl ProviderCodegen {
                 starlark::globals_static!(#callable_globals_static_name = #create_func);
             },
             syn::parse_quote_spanned! {self.span=>
-                #[starlark::values::starlark_value(type = "ProviderCallable")]
+                #[starlark::values::starlark_value(type = "type")]
                 impl<'v> starlark::values::StarlarkValue<'v> for #callable_name
                 {
                     fn invoke(

@@ -219,7 +219,7 @@ fn test_type_of_a_builtin_provider_type() {
             FooInfo = provider(fields = ["foo"])
 
             def test():
-                assert_eq(type(FooInfo), "ProviderCallable")
+                assert_eq(type(FooInfo), "type")
                 assert_eq(type(DefaultInfo), type(FooInfo))
             "#
         ))

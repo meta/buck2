@@ -45,7 +45,7 @@
 //!
 //! See the `internal_provider` attribute for the shape the struct must have.
 //!
-//! This will generate a "ProviderCallable" starlark type named (in starlark) `MyProvider` that acts like
+//! This will generate a provider type named (in starlark) `MyProvider` that acts like
 //! the instance returned by a `provider()` call in starlark (so can be used to construct instances of the
 //! provider or used in places like `attrs.dep(required_providers=[MyProvider]))`.
 //!

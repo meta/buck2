@@ -187,7 +187,7 @@ fn sqlite_read_error(
 }
 
 const DEFAULT_WRITE_BUFFER_ROWS: usize = 1 << 20;
-const DEFAULT_WRITE_BUFFER_BYTES: usize = 128 << 20;
+const DEFAULT_WRITE_BUFFER_BYTES: usize = 64 << 20;
 /// Buffers usually rotate on bytes well before the row cap, so preallocate
 /// modestly and let the vec grow.
 const WRITE_BUFFER_PREALLOC_ROWS: usize = 32768;

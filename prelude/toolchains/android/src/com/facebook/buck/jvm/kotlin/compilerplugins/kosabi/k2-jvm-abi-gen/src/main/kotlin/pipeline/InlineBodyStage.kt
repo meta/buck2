@@ -206,6 +206,8 @@ internal class InlineBodyStage : AbiGenStage {
   /** The IR function of each FIR function of a [multiplatform] module. */
   private var irFunctionsByFir: Map<FirFunction, IrSimpleFunction> = emptyMap()
 
+  private var irPropertiesByFir: Map<FirProperty, IrProperty> = emptyMap()
+
   /** The classes of a [multiplatform] module that are not `expect` classes, by class id. */
   private var moduleClasses: Map<ClassId, IrClass> = emptyMap()
 
@@ -304,8 +306,7 @@ internal class InlineBodyStage : AbiGenStage {
             actuals[expect]?.let { (actual, rule) ->
               !actual.isInline || rule.isWithoutBytecode(actual) || rule.isKeepable(actual)
             } == true
-        // A top-level `expect` property has no class that [remapExpectCalls] finds it in.
-        expect is FirPropertySymbol && expect.callableId?.classId != null ->
+        expect is FirPropertySymbol ->
             actualProperties[expect]?.let { (actual, rule) ->
               listOfNotNull(actual.getter, actual.setter).all {
                 !it.isInline || rule.isKeepable(it)
@@ -1733,6 +1734,7 @@ internal class InlineBodyStage : AbiGenStage {
 
   private fun indexModule(moduleFragment: IrModuleFragment) {
     val functions: MutableMap<FirFunction, IrSimpleFunction> = IdentityHashMap()
+    val properties: MutableMap<FirProperty, IrProperty> = IdentityHashMap()
     val classes: MutableMap<ClassId, IrClass> = HashMap()
     moduleFragment.acceptChildren(
         object : IrElementVisitorVoidCompat() {
@@ -1743,12 +1745,18 @@ internal class InlineBodyStage : AbiGenStage {
             if (element is IrSimpleFunction) {
               firFunctionOf(element)?.let { functions[it] = element }
             }
+            if (element is IrProperty) {
+              (element.metadata as? FirMetadataSource.Property)?.fir?.let {
+                properties[it] = element
+              }
+            }
             element.acceptChildren(this, null)
           }
         },
         null,
     )
     irFunctionsByFir = functions
+    irPropertiesByFir = properties
     moduleClasses = classes
   }
 
@@ -1820,7 +1828,10 @@ internal class InlineBodyStage : AbiGenStage {
           .takeIf { it.isBound }
           ?.owner
           ?.takeIf {
-            it.isExpect || (it.parent as? IrClass)?.isExpect == true || isOrphanFakeOverride(it)
+            it.isExpect ||
+                (it.parent as? IrClass)?.isExpect == true ||
+                it.correspondingPropertySymbol?.owner?.isExpect == true ||
+                isOrphanFakeOverride(it)
           }
 
   // A call to a member that a class inherits from an `expect` class (`get` of `MutableMap` from
@@ -1927,6 +1938,18 @@ internal class InlineBodyStage : AbiGenStage {
       pluginContext: IrPluginContext,
   ): IrSimpleFunction {
     val owner = expect.parent as? IrClass
+    val expectProperty = expect.correspondingPropertySymbol?.owner
+    if (owner == null && expectProperty != null) {
+      // A top-level `expect` property: the accessor of its `actual` property.
+      val actual =
+          (expectProperty.metadata as? FirMetadataSource.Property)
+              ?.fir
+              ?.let { actualProperties[it.symbol]?.first }
+              ?.let { irPropertiesByFir[it] }
+              ?: error("no `actual` property for `expect` property `${expectProperty.name}`")
+      return (if (expect === expectProperty.getter) actual.getter else actual.setter)
+          ?: error("`actual` property `${actual.name}` has no accessor for `${expect.name}`")
+    }
     if (owner == null) {
       return (firFunctionOf(expect)?.symbol as? FirNamedFunctionSymbol)
           ?.let { actuals[it]?.first }

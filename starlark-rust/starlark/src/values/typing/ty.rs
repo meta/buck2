@@ -164,6 +164,26 @@ mod tests {
         );
     }
 
+    /// Two record types that are made at one call site are one type under two names: a record
+    /// type is told by its id, which is the call site's.
+    #[test]
+    fn test_record_types_made_at_one_call_site() {
+        assert::pass(
+            r#"
+def make():
+    return record(a = int)
+
+A = make()
+B = make()
+assert_eq("A", repr(eval_type(A)))
+assert_eq("B", repr(eval_type(B)))
+assert_eq(eval_type(A), eval_type(B))
+# The two are equal and do not hash alike.
+assert_false(eval_type(B) in {eval_type(A): 1})
+"#,
+        );
+    }
+
     /// What a type object answers to `[]`.
     #[test]
     fn test_type_parameters() {

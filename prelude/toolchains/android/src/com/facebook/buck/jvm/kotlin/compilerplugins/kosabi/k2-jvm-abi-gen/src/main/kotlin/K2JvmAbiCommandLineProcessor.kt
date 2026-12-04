@@ -128,6 +128,16 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val SERIALIZATION_LOWERING_OPTION: CliOption = CliOption(
+        "serializationLowering",
+        "<boolean>",
+        "Run the kotlinx.serialization plugin's IR lowering, which adds the synthetic " +
+            "deserialization constructor, `write\$Self` and cached serializers that a " +
+            "`@Serializable` subclass in another module calls. Default is false: the ABI has " +
+            "only the declarations of the plugin's frontend.",
+        false,
+    )
+
     val PRESERVE_DECLARATION_ORDER_OPTION: CliOption = CliOption(
         "preserveDeclarationOrder",
         "<boolean>",
@@ -321,6 +331,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         KEPT_BODY_STUB_CHECK_OPTION,
         STUB_INFERRED_TYPE_CHECK_OPTION,
         COMPOSABLE_INLINE_BODIES_OPTION,
+        SERIALIZATION_LOWERING_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
         STAND_IN_SOURCES_OPTION,
@@ -369,6 +380,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, value == "true")
       COMPOSABLE_INLINE_BODIES_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES, value == "true")
+      SERIALIZATION_LOWERING_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.SERIALIZATION_LOWERING, value == "true")
       PRESERVE_DECLARATION_ORDER_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.PRESERVE_DECLARATION_ORDER, value != "false")
       UNCOMPUTED_APPLIER_SEVERITY_OPTION -> {

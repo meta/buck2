@@ -52,6 +52,9 @@ object K2JvmAbiConfigurationKeys {
           "keep inline @Composable bodies, lowered by the Compose plugin",
       )
 
+  val SERIALIZATION_LOWERING: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create("run the kotlinx.serialization IR lowering")
+
   val PRESERVE_DECLARATION_ORDER: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("keep ABI class members in the order kotlinc generates them")
 

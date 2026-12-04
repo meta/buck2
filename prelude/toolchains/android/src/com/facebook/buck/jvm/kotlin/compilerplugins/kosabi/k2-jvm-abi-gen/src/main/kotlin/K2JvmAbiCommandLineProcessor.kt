@@ -22,9 +22,18 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
   companion object {
     const val COMPILER_PLUGIN_ID: String = "com.facebook.k2.jvm.abi.gen"
 
+    /**
+     * The version of the multiplatform and stdlib ABI fixes, which the `outputDir` option's value
+     * description carries for plugins to probe: a jar without it writes ABIs of multiplatform
+     * modules and the stdlib that differ from the full compile's. v1: the W4 series (multiplatform
+     * fragments, `expect`/`actual` in kept inline bodies, `@JvmPackageName` donors, the compiler's
+     * file order, the compiler's `.kotlin_module` package parts).
+     */
+    const val KOSABI_KMP_ABI_VERSION = "kosabi-kmp-abi-v1"
+
     val OUTPUT_PATH_OPTION: CliOption = CliOption(
         "outputDir",
-        "<path>",
+        "<path> ($KOSABI_KMP_ABI_VERSION)",
         "Output path for generated files. This can be either a directory or a jar file.",
         true,
     )

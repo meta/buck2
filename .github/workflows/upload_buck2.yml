@@ -36,12 +36,32 @@ jobs:
     needs:
       - build
     runs-on: ubuntu-latest
+    # The files of a release are replaced one by one: two of these jobs at once fail each
+    # other and leave the release with files of both commits. With `queue: max` every job
+    # waits its turn; by default a job that starts to wait cancels the one that waits
+    # already, which can be the one of the later push.
+    concurrency:
+      group: release-latest
+      queue: max
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      # The builds of two pushes can end in either order.
+      - name: Check that `latest` is not at a later commit already
+        id: order
+        run: |
+          git fetch --quiet origin "+refs/tags/latest:refs/tags/latest" || true
+          released=$(git rev-parse --quiet --verify "refs/tags/latest^{commit}" || true)
+          if [ -n "$released" ] && [ "$released" != "$GITHUB_SHA" ] \
+              && git merge-base --is-ancestor "$GITHUB_SHA" "$released"; then
+            echo "::notice::\`latest\` is at $released, a later commit than this one. Not releasing."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
       # Publish a new tag and upload all aritfacts from `build` and `get_prelude_hash`
       - uses: ./.github/actions/publish_tag
+        if: steps.order.outputs.release == 'true'
         with:
           tag: "latest"
           github_token: ${{ secrets.GITHUB_TOKEN }}

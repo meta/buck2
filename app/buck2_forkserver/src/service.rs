@@ -411,7 +411,7 @@ impl Forkserver for UnixForkserverService {
 /// Spawning through a deleted miniperf fails with ENOENT, which would otherwise be reported as the
 /// user's executable failing to spawn.
 #[derive(buck2_error::Error, Debug)]
-#[buck2(environment, tag = Tier0)]
+#[buck2(tag = ForkserverStateDeleted)]
 #[error("Forkserver state was deleted while the daemon was running: `{0}` is missing")]
 struct ForkserverStateMissing(String);
 

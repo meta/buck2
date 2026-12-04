@@ -240,6 +240,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::IoStaleNfsHandle => rank!(environment),
         ErrorTag::InvalidBuckOut => rank!(environment),
         ErrorTag::BuckdExeDeleted => rank!(environment),
+        ErrorTag::ForkserverStateDeleted => rank!(environment),
         ErrorTag::MissingProjectRoot => rank!(environment),
         ErrorTag::MissingHomeDir => rank!(environment),
         // Typically a checkout replaced the directory the daemon was started in.

@@ -235,6 +235,7 @@ async fn test_forkserver_state_deleted(buck: &mut Buck) -> anyhow::Result<()> {
     let record = res.invocation_record()?;
     let error = record.single_error();
     assert_eq!(error["category"], "ENVIRONMENT");
+    assert_eq!(error["category_key"], "FORKSERVER_STATE_DELETED");
     Ok(())
 }
 

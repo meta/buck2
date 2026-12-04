@@ -93,6 +93,8 @@ enum ErrorTag {
   DAEMON_REDIRECT = 505;
   // The buck2 daemon's executable has been deleted from disk.
   BUCKD_EXE_DELETED = 506;
+  // The forkserver's state directory was deleted while the daemon was running.
+  FORKSERVER_STATE_DELETED = 524;
   DAEMON_STARTUP_FAILED = 507;
   EXIT_STATUS = 517;
   EXIT_STATUS_UNKNOWN = 519;

@@ -108,6 +108,7 @@ use buck2_file_watcher::dep_files::create_dep_file_cache;
 use buck2_file_watcher::file_watcher::FileWatcher;
 use buck2_file_watcher::ignores::FileWatcherIgnores;
 use buck2_fs::cwd::WorkingDirectory;
+use buck2_fs::cwd::WorkingDirectoryState;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
@@ -2785,18 +2786,24 @@ impl DaemonState {
     }
 
     pub fn validate_cwd(&self) -> buck2_error::Result<()> {
-        let res = self.working_directory.is_stale().and_then(|stale| {
-            if stale {
-                Err(buck2_error!(
+        let res = self
+            .working_directory
+            .state()
+            .and_then(|state| match state {
+                WorkingDirectoryState::Current => Ok(()),
+                WorkingDirectoryState::Replaced => Err(buck2_error!(
                     buck2_error::ErrorTag::DaemonStaleWorkingDir,
                     "Buck appears to be running in a stale working directory. \
                      This will likely lead to failed or slow builds. \
                      To remediate, restart Buck2."
-                ))
-            } else {
-                Ok(())
-            }
-        });
+                )),
+                WorkingDirectoryState::Deleted => Err(buck2_error!(
+                    buck2_error::ErrorTag::IsolationDirDeleted,
+                    "Buck's working directory `{}` was deleted while the daemon was running. \
+                     To remediate, restart Buck2.",
+                    self.working_directory.path()
+                )),
+            });
 
         tag_result!(
             "stale_cwd",

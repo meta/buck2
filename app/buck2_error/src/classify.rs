@@ -277,6 +277,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::BuckdInfoParseError => rank!(tier0),
         ErrorTag::MissingCommandResult => rank!(tier0),
         ErrorTag::DaemonWontDieFromKill => rank!(tier0),
+        ErrorTag::IsolationDirDeleted => rank!(tier0),
         ErrorTag::GrpcResponseMessageTooLarge => rank!(tier0),
         ErrorTag::ReClientCrash => rank!(tier0),
         ErrorTag::ReUnknownTcode => rank!(tier0),

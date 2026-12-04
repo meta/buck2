@@ -117,6 +117,9 @@ enum ErrorTag {
   // The daemon's working directory was replaced underneath it, so the daemon
   // needs restarting
   DAEMON_STALE_WORKING_DIR = 521;
+  // The daemon's working directory, its isolation dir unless the daemon is
+  // shared, was deleted underneath it, so the daemon needs restarting
+  ISOLATION_DIR_DELETED = 525;
   // Too large gRPC message.
   GRPC_RESPONSE_MESSAGE_TOO_LARGE = 6;
   // `visibility`, `within_view`.

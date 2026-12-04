@@ -534,11 +534,10 @@ async fn test_isolation_dir_deleted_under_daemon(buck: &Buck) -> anyhow::Result<
     std::fs::remove_dir_all(buck.cwd().join("buck-out").join("v2"))?;
 
     let res = buck.targets(&[":"]).await.expect_failure();
-    res.assert_stderr_matches("Error validating working directory");
+    res.assert_stderr_matches("was deleted while the daemon was running");
     let record = res.invocation_record()?;
     let error = record.single_error();
-    // FIXME: The category names the `stat` failure, not what happened.
-    assert_eq!(error["category_key"], "NIX:ENOENT");
+    assert_eq!(error["category_key"], "ISOLATION_DIR_DELETED");
     assert_eq!(error["category"], "INFRA");
     Ok(())
 }

@@ -21,6 +21,17 @@ use crate::paths::abs_norm_path::AbsNormPath;
 use crate::paths::abs_norm_path::AbsNormPathBuf;
 use crate::paths::abs_path::AbsPathBuf;
 
+/// What is at the path a working directory was opened on.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WorkingDirectoryState {
+    /// The directory that was opened.
+    Current,
+    /// Something else.
+    Replaced,
+    /// Nothing.
+    Deleted,
+}
+
 #[derive(Allocative)]
 pub struct WorkingDirectoryGen<T: WorkingDirectoryImpl> {
     path: AbsNormPathBuf,
@@ -41,8 +52,12 @@ impl<T: WorkingDirectoryImpl> WorkingDirectoryGen<T> {
         Ok(())
     }
 
-    pub fn is_stale(&self) -> buck2_error::Result<bool> {
-        self.imp.is_stale(&self.path)
+    pub fn path(&self) -> &AbsNormPath {
+        &self.path
+    }
+
+    pub fn state(&self) -> buck2_error::Result<WorkingDirectoryState> {
+        self.imp.state(&self.path)
     }
 }
 
@@ -50,7 +65,7 @@ impl<T: WorkingDirectoryImpl> WorkingDirectoryGen<T> {
 pub trait WorkingDirectoryImpl: Sized {
     fn open(path: &AbsNormPath) -> buck2_error::Result<Self>;
     fn chdir(&self, _path: &AbsNormPath) -> buck2_error::Result<()>;
-    fn is_stale(&self, path: &AbsNormPath) -> buck2_error::Result<bool>;
+    fn state(&self, path: &AbsNormPath) -> buck2_error::Result<WorkingDirectoryState>;
 }
 
 #[cfg(unix)]
@@ -60,10 +75,12 @@ mod unix_impl {
 
     use allocative::Allocative;
     use buck2_error::BuckErrorContext;
+    use nix::errno::Errno;
     use nix::fcntl::OFlag;
     use nix::sys::stat::Mode;
 
     use super::WorkingDirectoryImpl;
+    use super::WorkingDirectoryState;
     use crate::paths::abs_norm_path::AbsNormPath;
 
     #[derive(Allocative)]
@@ -89,11 +106,20 @@ mod unix_impl {
             Ok(())
         }
 
-        fn is_stale(&self, path: &AbsNormPath) -> buck2_error::Result<bool> {
+        fn state(&self, path: &AbsNormPath) -> buck2_error::Result<WorkingDirectoryState> {
             let cwd = nix::sys::stat::fstat(&self.fd).buck_error_context("Failed to stat cwd")?;
-            let path = nix::sys::stat::stat(path.as_path())
-                .with_buck_error_context(|| format!("Failed to stat `{path}`"))?;
-            Ok(cwd.st_dev != path.st_dev || cwd.st_ino != path.st_ino)
+            let at_path = match nix::sys::stat::stat(path.as_path()) {
+                Ok(at_path) => at_path,
+                Err(Errno::ENOENT) => return Ok(WorkingDirectoryState::Deleted),
+                Err(e) => {
+                    return Err(e).with_buck_error_context(|| format!("Failed to stat `{path}`"));
+                }
+            };
+            if cwd.st_dev == at_path.st_dev && cwd.st_ino == at_path.st_ino {
+                Ok(WorkingDirectoryState::Current)
+            } else {
+                Ok(WorkingDirectoryState::Replaced)
+            }
         }
     }
 }
@@ -112,8 +138,8 @@ impl WorkingDirectoryImpl for PortableWorkingDirectoryImpl {
     }
 
     /// Not supported for PortableWorkingDirectoryImpl
-    fn is_stale(&self, _path: &AbsNormPath) -> buck2_error::Result<bool> {
-        Ok(false)
+    fn state(&self, _path: &AbsNormPath) -> buck2_error::Result<WorkingDirectoryState> {
+        Ok(WorkingDirectoryState::Current)
     }
 }
 
@@ -186,6 +212,23 @@ mod tests {
         } else {
             AbsPathBuf::new("/foo/bar").unwrap()
         }
+    }
+
+    // Miri's isolation has no real filesystem.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn test_working_directory_state() {
+        let parent = tempfile::tempdir().unwrap();
+        let path = AbsNormPathBuf::new(parent.path().canonicalize().unwrap().join("dir")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let dir = WorkingDirectory::open(path.clone()).unwrap();
+        assert_eq!(dir.state().unwrap(), WorkingDirectoryState::Current);
+
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(dir.state().unwrap(), WorkingDirectoryState::Deleted);
+
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(dir.state().unwrap(), WorkingDirectoryState::Replaced);
     }
 
     #[test]

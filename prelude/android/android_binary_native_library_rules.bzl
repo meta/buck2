@@ -14,7 +14,11 @@ load(
     "ExopackageNativeInfo",
     "PrebuiltNativeLibraryDir",  # @unused Used as a type
 )
-load("@prelude//android:android_toolchain.bzl", "AndroidToolchainInfo")
+load(
+    "@prelude//android:android_toolchain.bzl",
+    "AndroidToolchainInfo",
+    "NativeLibraryLinkExtras",  # @unused Used as a type
+)
 load("@prelude//android:cpu_filters.bzl", "CPU_FILTER_FOR_PRIMARY_PLATFORM", "CPU_FILTER_TO_ABI_DIRECTORY")
 load(
     "@prelude//android:native_build_commands.bzl",
@@ -430,14 +434,20 @@ def get_android_binary_native_library_info(
     # links its native libraries itself only when it merges them, so without
     # merging it relinks the libraries that need the extras, alone, and those
     # that depend on them, and packages the others as they are.
+    merges_native_libraries = bool(native_library_merge_sequence or native_library_merge_map)
     native_library_link_extras_func = ctx.attrs._android_toolchain[AndroidToolchainInfo].native_library_link_extras
     precomputed_nodes_by_platform = {}
     native_library_link_extras = {}
-    if native_library_link_extras_func != None:
+    if native_library_link_extras_func != None and (included_shared_lib_targets or merges_native_libraries):
         precomputed_nodes_by_platform = _linkable_nodes_by_platform(ctx, deps_by_platform)
         native_library_link_extras = native_library_link_extras_func(ctx, java_packaging_deps, deps_by_platform, precomputed_nodes_by_platform)
+        if not merges_native_libraries and (shared_libraries_to_exclude or apk_under_test_shared_libraries):
+            native_library_link_extras = _filter_link_extras_for_included_shared_libs(
+                native_library_link_extras,
+                original_shared_libs_by_platform,
+                precomputed_nodes_by_platform,
+            )
     uses_link_extras = len(native_library_link_extras) > 0
-    merges_native_libraries = bool(native_library_merge_sequence or native_library_merge_map)
     if uses_link_extras and not native_library_merge_sequence and not native_library_merge_map:
         native_library_merge_map = {}
 
@@ -2425,6 +2435,39 @@ def _linkable_nodes_by_platform(ctx: AnalysisContext, deps_by_platform: dict[str
             continue
         nodes_by_platform[platform] = get_linkable_graph_node_map_func(create_linkable_graph(ctx, deps = deps))()
     return nodes_by_platform
+
+def _filter_link_extras_for_included_shared_libs(
+    native_library_link_extras: dict[str, NativeLibraryLinkExtras],
+    original_shared_libs_by_platform: dict[str, dict[str, SharedLibrary]],
+    nodes_by_platform: dict[str, dict[Label, LinkableNode]],
+) -> dict[str, NativeLibraryLinkExtras]:
+    filtered = {}
+    for platform, link_extras in native_library_link_extras.items():
+        if not link_extras.libraries:
+            continue
+        nodes = nodes_by_platform.get(platform, {})
+        frontier = [lib.label for lib in original_shared_libs_by_platform.get(platform, {}).values() if lib.label in nodes]
+        visited = {label: None for label in frontier}
+        matched = False
+        for _ in range(len(nodes)):
+            if not frontier:
+                break
+            next_frontier = []
+            for label in frontier:
+                if label in link_extras.libraries:
+                    matched = True
+                    break
+                node = nodes[label]
+                for dep in node.deps + node.exported_deps:
+                    if dep not in visited and dep in nodes:
+                        visited[dep] = None
+                        next_frontier.append(dep)
+            if matched:
+                break
+            frontier = next_frontier
+        if matched:
+            filtered[platform] = link_extras
+    return filtered
 
 def _merge_map_from_regexes(native_library_merge_map: dict, linkable_nodes_by_platform: dict[str, dict[Label, LinkableNode]]) -> dict[str, dict[str, str]]:
     # Each target whose raw label one of a library's patterns matches merges

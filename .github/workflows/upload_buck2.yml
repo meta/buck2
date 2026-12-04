@@ -143,18 +143,36 @@ jobs:
       - build
       - check_for_bi_monthly_release
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-bi-monthly
+      queue: max
     # Only perform this action if check_for_bi_monthly_release set a tag output
     if: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+      # Two pushes can both find no release for this half of the month.
+      - name: Check that another commit is not released with this tag already
+        id: once
+        env:
+          TAG: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
+        run: |
+          git fetch --quiet origin "+refs/tags/$TAG:refs/tags/$TAG" || true
+          released=$(git rev-parse --quiet --verify "refs/tags/$TAG^{commit}" || true)
+          if [ -n "$released" ] && [ "$released" != "$GITHUB_SHA" ]; then
+            echo "::notice::\`$TAG\` is the release of $released already. Not releasing."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
       # Publish a new tag and upload all aritfacts from `build` and `get_prelude_hash`
       - uses: ./.github/actions/publish_tag
+        if: steps.once.outputs.release == 'true'
         with:
           tag: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - uses: facebook/dotslash-publish-release@v1
+        if: steps.once.outputs.release == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

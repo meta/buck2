@@ -542,6 +542,7 @@ def apple_library_rule_constructor_params_and_swift_providers(
         exported_modulemap_pre,
         framework_search_paths_flags,
         params.extra_swift_compiler_flags,
+        is_test_target = is_test_target,
     )
     swift_compile = swift_compile_result.swift_compilation
     objc_swift_interface = swift_compile_result.objc_swift_interface

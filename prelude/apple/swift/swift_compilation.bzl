@@ -60,6 +60,7 @@ load(
     "@prelude//cxx:preprocessor.bzl",
     "CPreprocessor",
     "CPreprocessorArgs",
+    "CPreprocessorForTestsInfo",
     "CPreprocessorInfo",  # @unused Used as a type
     "cxx_inherited_preprocessor_infos",
     "cxx_merge_cpreprocessors",
@@ -394,6 +395,7 @@ def _get_internal_bridging_header_flags(
     deps_providers: list,
     swift_cxx_flags: list[str],
     framework_search_paths: cmd_args,
+    is_test_target: bool,
 ) -> cmd_args:
     header = getattr(ctx.attrs, "internal_bridging_header", None)
     if header == None:
@@ -404,10 +406,21 @@ def _get_internal_bridging_header_flags(
     private_headers = cxx_attr_headers(ctx, get_apple_cxx_headers_layout(ctx))
     private_header_args = cmd_args()
     if private_headers or private_deps:
+        private_preprocessor_infos = cxx_inherited_preprocessor_infos(private_deps)
+        if is_test_target:
+            test_preprocessors = []
+            for dep in private_deps:
+                info = dep.get(CPreprocessorForTestsInfo)
+                if info and ctx.label.name in info.test_names:
+                    test_preprocessors.append(info.own_non_exported_preprocessor)
+            if test_preprocessors:
+                private_preprocessor_infos = [
+                    cxx_merge_cpreprocessors(ctx.actions, test_preprocessors, private_preprocessor_infos),
+                ]
         private_preprocessor_info = _get_pcm_preprocessor_info(
             ctx,
             private_headers,
-            cxx_inherited_preprocessor_infos(private_deps),
+            private_preprocessor_infos,
             "swift-internal-bridging-header-headers",
         )
         private_header_args.add(cmd_args(private_preprocessor_info.set.project_as_args("args"), prepend = "-Xcc"))
@@ -489,6 +502,7 @@ def compile_swift(
     compile_category = SWIFT_COMPILE_CATEGORY,
     compile_swiftmodule_category = SWIFTMODULE_COMPILE_CATEGORY,
     is_macro = False,
+    is_test_target: bool = False,
 ) -> SwiftCompileResult:
     # If this target imports XCTest we need to pass the search path to its swiftmodule.
     framework_search_paths = cmd_args()
@@ -547,6 +561,7 @@ def compile_swift(
             deps_providers,
             swift_cxx_flags,
             framework_search_paths,
+            is_test_target,
         )
     shared_flags, swift_module_map_artifact = _get_shared_flags(
         ctx = ctx,

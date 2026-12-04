@@ -29,11 +29,60 @@ import org.jetbrains.org.objectweb.asm.Opcodes
  * same-FQN phantom stubs), and Kotlin typealiases, which have no class file at all (e.g.
  * `kotlinx.coroutines.Runnable` -> `java.lang.Runnable`; a phantom class stub carries a descriptor
  * no consumer can link against). Both checks read from the jars directly and cache per instance;
- * jars are never modified.
+ * jars are never modified. Opening a jar reads its whole central directory, so a jar stays open
+ * across reads until it is not among the [maxOpenJars] most recently read jars, or until [close].
+ * [openJarFile] opens a jar.
  */
-class KotlinClasspathDeclarations(private val classpath: List<File>) {
+class KotlinClasspathDeclarations(
+    private val classpath: List<File>,
+    private val maxOpenJars: Int = DEFAULT_MAX_OPEN_JARS,
+    private val openJarFile: (File) -> JarFile = ::JarFile,
+) : AutoCloseable {
+  init {
+    require(maxOpenJars >= 1) { "maxOpenJars must be at least 1: $maxOpenJars" }
+  }
+
   private val jarEntriesCache = mutableMapOf<String, Set<String>>()
   private val facadeNamesCache = mutableMapOf<String, Set<String>>()
+
+  /** The open jars by path, least recently read first. */
+  private val openJars = LinkedHashMap<String, JarFile>(16, 0.75f, true)
+  private var closed = false
+
+  /**
+   * [read] applied to [jar]. A failed open is not remembered, so a later read opens the jar again;
+   * after [close], each read opens and closes the jar itself.
+   */
+  private fun <T> readJar(jar: File, read: (JarFile) -> T): T {
+    if (closed) return openJarFile(jar).use(read)
+    val jarFile =
+        openJars[jar.path]
+            ?: run {
+              if (openJars.size >= maxOpenJars) {
+                val eldest = openJars.entries.iterator()
+                runCatching { eldest.next().value.close() }
+                eldest.remove()
+              }
+              openJarFile(jar).also { openJars[jar.path] = it }
+            }
+    return read(jarFile)
+  }
+
+  /** Closes every open jar; when closing one throws, the others are still closed. */
+  override fun close() {
+    closed = true
+    val jars = openJars.values.toList()
+    openJars.clear()
+    var failure: Exception? = null
+    for (jarFile in jars) {
+      try {
+        jarFile.close()
+      } catch (e: Exception) {
+        failure?.addSuppressed(e) ?: run { failure = e }
+      }
+    }
+    failure?.let { throw it }
+  }
 
   /**
    * True when `pkgSegments.Name` is provided by the classpath: either `pkg/Name.class` exists in
@@ -158,7 +207,9 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     val entry = "$binaryName.class"
     val jar = classpath.firstOrNull { entriesOf(it).contains(entry) } ?: return null
     return try {
-      JarFile(jar).use { jarFile -> jarFile.getInputStream(jarFile.getJarEntry(entry)).readBytes() }
+      readJar(jar) { jarFile ->
+        jarFile.getInputStream(jarFile.getJarEntry(entry)).use { it.readBytes() }
+      }
     } catch (e: Exception) {
       null
     }
@@ -168,7 +219,7 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     val key = jar.path
     return jarEntriesCache.getOrPut(key) {
       try {
-        JarFile(jar).use { jarFile -> jarFile.entries().asSequence().map { it.name }.toSet() }
+        readJar(jar) { jarFile -> jarFile.entries().asSequence().map { it.name }.toSet() }
       } catch (e: Exception) {
         emptySet()
       }
@@ -216,10 +267,11 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
     val key = "${jar.path}!$entry"
     return facadeNamesCache.getOrPut(key) {
       try {
-        JarFile(jar).use { jarFile ->
-          val bytes = jarFile.getInputStream(jarFile.getEntry(entry)).readBytes()
-          readMetadataD2(bytes)
-        }
+        readMetadataD2(
+            readJar(jar) { jarFile ->
+              jarFile.getInputStream(jarFile.getEntry(entry)).use { it.readBytes() }
+            },
+        )
       } catch (e: Exception) {
         emptySet()
       }
@@ -359,5 +411,10 @@ class KotlinClasspathDeclarations(private val classpath: List<File>) {
         ""
       }
     }
+  }
+
+  companion object {
+    /** Well below common per-process file descriptor limits. */
+    const val DEFAULT_MAX_OPEN_JARS = 64
   }
 }

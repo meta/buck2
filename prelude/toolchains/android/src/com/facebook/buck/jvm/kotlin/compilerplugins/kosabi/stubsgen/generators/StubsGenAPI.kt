@@ -62,7 +62,9 @@ open class StubsGenAPI(
     Logger.log("[Source files] ${knownSources.joinToString(", ") { it.name }}")
     val additionalSrcStubsContext = GenerationContext(knownSources, classPaths, lightweight = true)
     val additionalSrcStubs =
-        generateStubs(configureAdditionalSourcesGenerators(), additionalSrcStubsContext)
+        additionalSrcStubsContext.kotlinClasspathDeclarations.use {
+          generateStubs(configureAdditionalSourcesGenerators(), additionalSrcStubsContext)
+        }
     val additionalRenderedSrcStubs: List<RenderedKStub> = additionalSrcStubs.map {
       RenderedKStub(it, it.render())
     }
@@ -93,14 +95,17 @@ open class StubsGenAPI(
     // class in the ABI compilation with a guessed shape (a class for an interface). Not with
     // `-no-jdk`, where nothing else provides the class.
     val hasJdk = !configuration.getBoolean(JVMConfigurationKeys.NO_JDK)
-    val stubs = StubShadowGuard(
-        context.kotlinClasspathDeclarations,
-        (additionalSrcs + knownSources).map { file ->
-          file.packageFqName.pathSegments().map { it.asString() }
-        } + javaSources.map { it.packageSegments },
-    )
-        .filter(generateStubs(stubsGenerators + configureExtraGenerators(), context))
-        .filterNot { stub -> hasJdk && isJdkStub(stub) }
+    val stubs =
+        context.kotlinClasspathDeclarations.use { declarations ->
+          StubShadowGuard(
+              declarations,
+              (additionalSrcs + knownSources).map { file ->
+                file.packageFqName.pathSegments().map { it.asString() }
+              } + javaSources.map { it.packageSegments },
+          )
+              .filter(generateStubs(stubsGenerators + configureExtraGenerators(), context))
+              .filterNot { stub -> hasJdk && isJdkStub(stub) }
+        }
     val enableBytecodeStub = stubsClassOutputDir != null
     val renderedStubs: List<RenderedKStub> =
         stubs

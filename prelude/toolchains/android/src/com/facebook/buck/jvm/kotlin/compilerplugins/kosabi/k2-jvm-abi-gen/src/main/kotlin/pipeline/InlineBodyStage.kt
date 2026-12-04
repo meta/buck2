@@ -300,7 +300,7 @@ internal class InlineBodyStage : AbiGenStage {
         expect.callableId?.classId?.let { it in aliasTargets } == true -> true
         expect is FirNamedFunctionSymbol ->
             actuals[expect]?.let { (actual, rule) ->
-              !actual.isInline || rule.isKeepable(actual)
+              !actual.isInline || rule.isWithoutBytecode(actual) || rule.isKeepable(actual)
             } == true
         // A top-level `expect` property has no class that [remapExpectCalls] finds it in.
         expect is FirPropertySymbol && expect.callableId?.classId != null ->

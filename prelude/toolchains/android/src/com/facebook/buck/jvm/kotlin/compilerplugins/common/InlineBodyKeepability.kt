@@ -298,6 +298,9 @@ private fun comparesWithNonLiteral(condition: FirExpression): Boolean {
  * counters that a kept body continues: [localClasses] numbers of the `Outer$name$N` local classes,
  * and [liftedFunctions] numbers of the `name$lambda$N` methods the backend lifts into the class.
  */
+private val SUPPRESS_BYTECODE_GENERATION =
+    ClassId(FqName("kotlin.internal"), Name.identifier("SuppressBytecodeGeneration"))
+
 private val ASSERT_CALLABLE_ID = CallableId(FqName("kotlin"), Name.identifier("assert"))
 
 class NumberingReplay(val localClasses: Int, val liftedFunctions: Int) {
@@ -362,6 +365,7 @@ class InlineBodyKeepability(
   fun isCandidate(function: FirFunction): Boolean {
     // An `expect` declaration has no body and no code: its `actual` declaration is the candidate.
     if (function.status.isExpect) return false
+    if (isWithoutBytecode(function)) return false
     if (function.symbol is FirNamedFunctionSymbol) {
       return function.isInline && !function.effectiveVisibility.privateApi
     }
@@ -371,6 +375,30 @@ class InlineBodyKeepability(
       return function.isInline && !function.effectiveVisibility.privateApi
     }
     return false
+  }
+
+  /**
+   * Whether [function] is declared in a `@kotlin.internal.SuppressBytecodeGeneration` file (the
+   * stdlib's `jvm/builtins`, whose `arrayOf` and `enumValues` have no body): the backend generates
+   * no code for it and lowers each call to it as an intrinsic. There is no body to keep, and a body
+   * that calls it inlines nothing from it.
+   */
+  fun isWithoutBytecode(function: FirFunction): Boolean {
+    if (function.origin != FirDeclarationOrigin.Source) return false
+    val symbol = function.symbol
+    val file =
+        runCatching {
+          val classId = symbol.callableId?.classId
+          if (classId != null) {
+            firProviderOf(symbol).getFirClassifierContainerFileIfAny(classId.outermostClassId)
+          } else {
+            firProviderOf(symbol).getFirCallableContainerFile(symbol)
+          }
+        }
+            .getOrNull() ?: return false
+    return file.annotations.any {
+      it.annotationTypeRef.coneTypeOrNull?.classId == SUPPRESS_BYTECODE_GENERATION
+    }
   }
 
   fun isKeepable(function: FirFunction): Boolean {
@@ -2421,7 +2449,7 @@ class InlineBodyKeepability(
             if (callable.fir.status.isExpect) {
               isActualKept(callable)
             } else {
-              !callable.fir.isInline || isKeepable(callable.fir)
+              !callable.fir.isInline || isWithoutBytecode(callable.fir) || isKeepable(callable.fir)
             }
         else -> true
       }

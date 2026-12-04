@@ -127,6 +127,22 @@ associated with (Kotlin's `associateWith`) as friends, and the target's variants
 them. Further compilations take mode `flat` or `abidep` only, and not `kosabi.classAbi`; list a
 compilation after the ones it is associated with. `kosabi<Target>CompareAbi` compares their merged ABI with the target's jar.
 
+### Compile-only declaration compilations
+
+A module can compile some declarations only to compile against them, as `:kotlin-stdlib` compiles
+`compileOnlyDeclarations` (`java.lang.AutoCloseable` and others that its `-Xjdk-release=6` JDK
+lacks) and reads its output as `compileOnly`. Its ABI then waits for that compile.
+`-Pkosabi.declarationCompilations=:kotlin-stdlib:compileOnlyDeclarations` makes the ABI task of each
+compilation that reads those classes compile their sources itself, a plain kotlinc run with that
+compilation's own options, classpath and JDK, and leaves the classes and the wait off its classpath.
+The entries are `<project path>:<compilation>`, at most one per project, for a multiplatform JVM
+target or a Kotlin JVM module whose ABI this plugin builds; an entry for another project does
+nothing. A compilation that does not exist, has its own ABI, has Java sources, or whose classes no
+ABI reads fails the configuration (a reused configuration cache entry skips these checks). The run
+leaves out the compilation's compiler plugins, so name only declarations that need none. Each ABI
+that reads the classes compiles them again on each run: name only a few small files. Draft ABIs
+(`wave`) still read the classes.
+
 ## Properties
 
 | property | default | effect |
@@ -138,6 +154,7 @@ compilation after the ones it is associated with. `kosabi<Target>CompareAbi` com
 | `kosabi.compilerClasspath` | KGP's version | kotlin-compiler-embeddable version for Kosabi's kotlinc runs (set it when KGP is a bootstrap or dev build); a module on its own compiler version uses that version instead |
 | `kosabi.modesFile` | `kosabi-modes.properties` | per-module modes |
 | `kosabi.abiClasspathSubstitutions` | unset | `<project path>=<jar>,...`: ABI tasks read the jar instead of that project's own output |
+| `kosabi.declarationCompilations` | unset | `<project path>:<compilation>,...`: ABIs compile these compile-only compilations' sources instead of waiting for their compiles (above) |
 | `kosabi.compileClasspathSubstitutions` | unset | `<shell project>=<project>,...`: compile classpaths read the project instead of the class-less shell (below) |
 | `kosabi.mode` | unset | one mode for every module |
 | `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |

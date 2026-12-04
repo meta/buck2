@@ -123,6 +123,17 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
 
     val defaultFragment: Property<String>
 
+    /** See [KosabiAbiTask.declarationSources]. */
+    val declarationSources: ConfigurableFileCollection
+
+    val declarationArgs: ListProperty<String>
+
+    val declarationClasspath: ConfigurableFileCollection
+
+    val declarationJdkHome: Property<String>
+
+    val declarationJdkVersion: Property<String>
+
     val abiJar: RegularFileProperty
 
     val abiDir: DirectoryProperty
@@ -522,6 +533,10 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val abi = work.resolve("abi")
     val stubsJar = work.resolve("stubs.jar")
     mkdirs(stubs, stubClasses, abi, work.resolve("tmp"))
+    val classpathFiles = ArrayList(p.classpath.files)
+    val declarations = compileDeclarations(p, work)
+    if (declarations != null) classpathFiles.add(declarations.toFile())
+    lap("declarations")
 
     // Flat: sibling classes reached through star imports get explicit imports (StarImports); the
     // rewritten copies stand in for the sources in both Kosabi passes.
@@ -532,7 +547,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
           StarImports.rewrite(
               p.sources.files,
               p.depAliases.files,
-              p.classpath.files,
+              classpathFiles,
               work.resolve("star-imports"),
           )
         }
@@ -541,7 +556,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     sources.addAll(
         DepAliases.write(p.sources.files, p.depAliases.files, work.resolve("aliases")),
     )
-    val classpath = KosabiPlugin.path(p.classpath.files)
+    val classpath = KosabiPlugin.path(classpathFiles)
     // Stand-in mode (flat only): every sibling's sources stand in for its ABI; no stubs.
     var standIns = p.standIns.get() && !p.completeClasspath.get()
     // flatsi: stubs as in flat mode, plus a selected list of sibling sources as stand-ins.
@@ -913,6 +928,34 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         p.compilerClasspath.files.any { f -> f.absolutePath == jar.absolutePath }
     if (!onCompilerClasspath) return jar.absolutePath
     return servicesJar(jar.toPath(), work.resolve("$step-services.jar")).toString()
+  }
+
+  /**
+   * Compiles the `kosabi.declarationCompilations` sources with their own compile's arguments, as a
+   * plain kotlinc run, and returns the classes directory; null when there are none.
+   */
+  private fun compileDeclarations(p: Params, work: Path): Path? {
+    val sources = p.declarationSources.files.map { it.absolutePath }.sorted()
+    if (sources.isEmpty()) return null
+    val out = work.resolve("declarations")
+    mkdirs(out)
+    val args = arrayListOf("-no-stdlib", "-no-reflect", "-Xsuppress-version-warnings")
+    args.addAll(p.declarationArgs.get())
+    val jdkHome = p.declarationJdkHome.getOrElse("")
+    if (!jdkHome.isEmpty()) {
+      args.add("-jdk-home")
+      args.add(jdkHome)
+    }
+    val classpath = KosabiPlugin.path(p.declarationClasspath.files)
+    if (!classpath.isEmpty()) {
+      args.add("-cp")
+      args.add(classpath)
+    }
+    args.add("-d")
+    args.add(out.toString())
+    args.addAll(sources)
+    compile("declarations", args, "\u0000never", work)
+    return out
   }
 
   private fun common(p: Params, classpath: String): MutableList<String> {

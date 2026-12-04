@@ -238,6 +238,25 @@ abstract class KosabiAbiTask : DefaultTask() {
   /** The fragment of the Kotlin sources [fragmentSources] does not name (generated ones). */
   @get:Input abstract val defaultFragment: Property<String>
 
+  /**
+   * `kosabi.declarationCompilations`: the Kotlin sources of a compilation whose classes this ABI
+   * compiles itself instead of reading them from the classpath. Empty for none.
+   */
+  @get:InputFiles
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val declarationSources: ConfigurableFileCollection
+
+  /** The kotlinc arguments of that compilation's compile, as for [compilerArgs]. */
+  @get:Input abstract val declarationArgs: ListProperty<String>
+
+  @get:Classpath abstract val declarationClasspath: ConfigurableFileCollection
+
+  /** As [jdkHome], for that compilation's compile. */
+  @get:Internal abstract val declarationJdkHome: Property<String>
+
+  @get:Input abstract val declarationJdkVersion: Property<String>
+
   /** "process" (default): reused worker JVMs. "classloader": inside the Gradle daemon. */
   @get:Internal abstract val isolation: Property<String>
 
@@ -449,6 +468,11 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.fragmentSources.set(fragmentSources)
       p.defaultFragment.set(defaultFragment)
       if (standInList.isPresent) p.standInList.set(standInList)
+      p.declarationSources.from(declarationSources)
+      p.declarationArgs.set(declarationArgs)
+      p.declarationClasspath.from(declarationClasspath)
+      p.declarationJdkHome.set(declarationJdkHome)
+      p.declarationJdkVersion.set(declarationJdkVersion)
       p.abiJar.set(abiJar)
       p.abiDir.set(abiDir)
       p.workDir.set(workDir)

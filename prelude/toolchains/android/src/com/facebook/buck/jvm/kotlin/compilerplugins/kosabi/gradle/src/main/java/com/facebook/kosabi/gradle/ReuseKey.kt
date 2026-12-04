@@ -85,6 +85,11 @@ internal object ReuseKey {
     }
     add(md, "java")
     for (f in sorted(p.javaSources.files)) hashed(md, f, CONTENT) { path -> content(path) }
+    add(md, "declarations=" + p.declarationArgs.getOrElse(emptyList()).joinToString("\u0000"))
+    add(md, "declarationJdkHome=" + p.declarationJdkHome.getOrElse(""))
+    add(md, "declarationJdkVersion=" + p.declarationJdkVersion.getOrElse(""))
+    for (f in sorted(p.declarationSources.files)) hashed(md, f, CONTENT) { path -> content(path) }
+    for (f in p.declarationClasspath.files) hashed(md, f, CONTENT) { path -> content(path) }
     return HexFormat.of().formatHex(md.digest())
   }
 

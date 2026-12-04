@@ -451,6 +451,9 @@ async fn run_paging(
 
     // Drain queued state changes before returning freed memory to the OS.
     let _ = dice.metrics();
+    if work.evicts(dice.eviction_policy()) && !cancelled() {
+        compact_after_eviction(dice);
+    }
     memory::purge_jemalloc()?;
     Ok(())
 }
@@ -1199,6 +1202,18 @@ pub(crate) async fn evict_lru_measured(
     .await)
 }
 
+/// Where the engine is set to compact what it retains (`hydration.compact_retained_memory`),
+/// releases what is held outside the graph for the values an eviction dropped. For after the
+/// eviction, and before the purge that follows it.
+fn compact_after_eviction(dice: &Dice) {
+    if !dice.compacts_retained_memory() {
+        return;
+    }
+    // The interner of action directories keeps the allocation of every directory that its
+    // containment cache names, and its map keeps the capacity it grew to.
+    buck2_execute::directory::INTERNER.shrink_to_fit();
+}
+
 /// Runs `eviction`, which evicts dep-file entries and then backed values of the graph and
 /// returns how many values and how many entries, and then returns the memory both freed to
 /// the OS. Logs the process's memory before all of it and after, and adds the change to
@@ -1213,6 +1228,12 @@ async fn measure_eviction(
     let (resident_before, allocated_before, _) = page_out_memory_snapshot(dice);
     let start = Instant::now();
     let (evicted, dep_file_entries) = eviction.await;
+    // Not where nothing was dropped, as at an onset of memory pressure before any page-out:
+    // there is nothing to release, and compacting would only cost the build what the
+    // interners remember.
+    if evicted > 0 || dep_file_entries > 0 {
+        compact_after_eviction(dice);
+    }
     let eviction_us = (Instant::now() - start).as_micros() as u64;
     let purge_start = Instant::now();
     if let Err(e) = memory::purge_jemalloc() {

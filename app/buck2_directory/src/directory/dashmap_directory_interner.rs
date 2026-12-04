@@ -9,10 +9,13 @@
  */
 
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::Weak;
 
 use allocative::Allocative;
+use allocative::Visitor;
+use arc_swap::ArcSwapOption;
 use buck2_core::directory_digest::DirectoryDigest;
 use buck2_hash::BuckDashMap;
 use dashmap::mapref::entry::Entry;
@@ -41,8 +44,27 @@ where
 {
     inner: Arc<BuckDashMap<H, Weak<SharedDirectoryInner<L, H>>>>,
     /// Which of this interner's directories are known to contain which, see
-    /// `SharedDirectory::known_to_contain`. Created on first use.
-    containment: Arc<OnceLock<ContainmentCache<SharedDirectoryInner<L, H>>>>,
+    /// `SharedDirectory::known_to_contain`. Behind the one pointer: every directory holds an
+    /// interner, and a field more here moves action directories to the next size class.
+    #[allocative(visit = visit_containment)]
+    containment: Arc<Containment<SharedDirectoryInner<L, H>>>,
+}
+
+struct Containment<T> {
+    /// Created on first use, and dropped by [`DashMapDirectoryInterner::shrink_to_fit`].
+    cache: ArcSwapOption<ContainmentCache<T>>,
+    /// Held to create the cache, so that the threads that find none at once create one between
+    /// them.
+    creation: Mutex<()>,
+}
+
+fn visit_containment<'a, 'b: 'a, T>(
+    containment: &Arc<Containment<T>>,
+    visitor: &'a mut Visitor<'b>,
+) {
+    if let Some(cache) = &*containment.cache.load() {
+        cache.visit(visitor);
+    }
 }
 
 /// The size of an interner's containment cache: 2^21 slots of three words, 48 MB.
@@ -70,7 +92,10 @@ where
     pub fn new() -> Self {
         Self {
             inner: Arc::new(BuckDashMap::default()),
-            containment: Arc::new(OnceLock::new()),
+            containment: Arc::new(Containment {
+                cache: ArcSwapOption::empty(),
+                creation: Mutex::new(()),
+            }),
         }
     }
 
@@ -80,7 +105,11 @@ where
         container: &Arc<SharedDirectoryInner<L, H>>,
         contained: &Arc<SharedDirectoryInner<L, H>>,
     ) -> bool {
-        self.containment().contains(container, contained)
+        self.containment
+            .cache
+            .load()
+            .as_ref()
+            .is_some_and(|cache| cache.contains(container, contained))
     }
 
     pub(crate) fn record_contains(
@@ -88,12 +117,27 @@ where
         container: &Arc<SharedDirectoryInner<L, H>>,
         contained: &Arc<SharedDirectoryInner<L, H>>,
     ) {
-        self.containment().insert(container, contained)
+        let Containment { cache, creation } = &*self.containment;
+        if let Some(cache) = &*cache.load() {
+            cache.insert(container, contained);
+            return;
+        }
+        let _creation = creation.lock().unwrap_or_else(PoisonError::into_inner);
+        let cache = cache.load_full().unwrap_or_else(|| {
+            let created = Arc::new(ContainmentCache::new(CONTAINMENT_CACHE_SLOTS_LOG2));
+            cache.store(Some(created.dupe()));
+            created
+        });
+        cache.insert(container, contained);
     }
 
-    fn containment(&self) -> &ContainmentCache<SharedDirectoryInner<L, H>> {
-        self.containment
-            .get_or_init(|| ContainmentCache::new(CONTAINMENT_CACHE_SLOTS_LOG2))
+    /// Releases what the interner holds beyond the directories that are alive: the cache of
+    /// which directories contain which, and the capacity its map grew to. An entry of that
+    /// cache keeps the allocation of each directory it names, so directories that are gone
+    /// keep their memory until this.
+    pub fn shrink_to_fit(&self) {
+        self.containment.cache.store(None);
+        self.inner.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {
@@ -184,6 +228,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::mem;
+    use std::sync::Arc;
+    use std::sync::Barrier;
+    use std::thread;
+
     use buck2_fs::paths::file_name::FileNameBuf;
 
     use crate::directory::dashmap_directory_interner::DashMapDirectoryInterner;
@@ -224,6 +273,78 @@ mod tests {
         drop(d2);
         assert_eq!(interner.len(), 0);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_an_interner_is_two_pointers() {
+        assert_eq!(
+            mem::size_of::<DashMapDirectoryInterner<NopEntry, TestDigest>>(),
+            2 * mem::size_of::<usize>(),
+            "every directory holds an interner: a third pointer moves action directories \
+             from the 64-byte size class to the 80-byte one"
+        );
+    }
+
+    /// Not under Miri, whose table is small enough for these pairs to replace each other.
+    #[cfg(not(miri))]
+    #[test]
+    fn test_threads_recording_the_first_pairs_at_once_share_one_cache() -> buck2_error::Result<()> {
+        const THREADS: usize = 4;
+        let interner = DashMapDirectoryInterner::new();
+        let dir = |name: String| -> buck2_error::Result<_> {
+            let mut b = TestDirectoryBuilder::empty_non_exhaustive();
+            b.insert(path(&name), DirectoryEntry::Leaf(NopEntry))?;
+            Ok(b.fingerprint(&TestHasher).shared(&interner))
+        };
+        let pairs = (0..THREADS)
+            .map(|i| Ok((dir(format!("a/{i}"))?, dir(format!("b/{i}"))?)))
+            .collect::<buck2_error::Result<Vec<_>>>()?;
+
+        let start = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            for (container, contained) in &pairs {
+                scope.spawn(|| {
+                    start.wait();
+                    container.record_contains(contained);
+                });
+            }
+        });
+        for (container, contained) in &pairs {
+            assert!(
+                container.known_to_contain(contained),
+                "a thread that found no cache recorded its pair in one that was dropped"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_shrink_to_fit_forgets_containment_and_releases_its_directories()
+    -> buck2_error::Result<()> {
+        let interner = DashMapDirectoryInterner::new();
+        let dir = |name: &str| -> buck2_error::Result<_> {
+            let mut b = TestDirectoryBuilder::empty_non_exhaustive();
+            b.insert(path(name), DirectoryEntry::Leaf(NopEntry))?;
+            Ok(b.fingerprint(&TestHasher).shared(&interner))
+        };
+        let (container, contained) = (dir("a/b")?, dir("c/d")?);
+        assert!(!container.known_to_contain(&contained));
+        // The map's reference.
+        assert_eq!(Arc::weak_count(&container.inner), 1);
+
+        container.record_contains(&contained);
+        assert!(container.known_to_contain(&contained));
+        assert_eq!(Arc::weak_count(&container.inner), 2);
+
+        interner.shrink_to_fit();
+        assert!(!container.known_to_contain(&contained));
+        assert_eq!(Arc::weak_count(&container.inner), 1);
+        assert_eq!(Arc::weak_count(&contained.inner), 1);
+        // The directories are still interned, and containment is recorded as before.
+        assert!(dir("a/b")?.ptr_eq(&container));
+        container.record_contains(&contained);
+        assert!(container.known_to_contain(&contained));
         Ok(())
     }
 

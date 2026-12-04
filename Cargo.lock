@@ -2082,6 +2082,7 @@ name = "buck2_directory"
 version = "0.1.0"
 dependencies = [
  "allocative",
+ "arc-swap",
  "assert_matches",
  "buck2_core",
  "buck2_error",

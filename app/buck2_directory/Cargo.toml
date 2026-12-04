@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 allocative.workspace = true
+arc-swap.workspace = true
 buck2_core.workspace = true
 buck2_error.workspace = true
 buck2_fs.workspace = true

@@ -47,7 +47,8 @@ class UnreadableDeclarations(private val entries: Map<FqName, Map<Name, List<Ent
 
   /**
    * One declaration. A function takes from [minArguments] to [maxArguments] value arguments
-   * ([Int.MAX_VALUE] for a vararg or an unknown shape); [contextParameters] is recorded only.
+   * ([Int.MAX_VALUE] for a vararg or an unknown shape) and [contextParameters] context parameters
+   * (null when the line does not say).
    */
   class Entry(
       val kind: Kind,
@@ -56,9 +57,14 @@ class UnreadableDeclarations(private val entries: Map<FqName, Map<Name, List<Ent
       val contextParameters: Int? = null,
       private val shape: String? = null,
   ) {
-    /** Whether this entry may be a declaration of [kind] that takes [min] to [max] arguments. */
-    fun describes(kind: Kind, min: Int, max: Int): Boolean =
-        this.kind == kind && (shape == null || (minArguments == min && maxArguments == max))
+    /**
+     * Whether this entry may be a declaration of [kind] that takes [min] to [max] arguments and
+     * [context] context parameters.
+     */
+    fun describes(kind: Kind, min: Int, max: Int, context: Int): Boolean =
+        this.kind == kind &&
+            (shape == null || (minArguments == min && maxArguments == max)) &&
+            (contextParameters == null || contextParameters == context)
 
     override fun toString(): String = kind.token + (shape?.let { " ($it arguments)" } ?: "")
   }
@@ -217,8 +223,9 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
               candidateName == callableId.callableName
       ) {
         val (kind, min, max) = resolved
+        val context = symbol.fir.contextParameters.size
         fitting
-            .indexOfFirst { it.describes(kind, min, max) }
+            .indexOfFirst { it.describes(kind, min, max, context) }
             .takeIf { it >= 0 }
             ?.let(fitting::removeAt)
       }

@@ -12,8 +12,8 @@
 
 use starlark::environment::GlobalsBuilder;
 
-use crate::interpreter::rule_defs::artifact::starlark_artifact::StarlarkArtifact;
+use crate::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 
 pub(crate) fn register_artifact(globals: &mut GlobalsBuilder) {
-    globals.type_symbol_as::<StarlarkArtifact>("Artifact");
+    globals.type_symbol_as::<StarlarkArtifactView>("Artifact");
 }

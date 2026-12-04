@@ -35,7 +35,6 @@ use crate::dynamic_actions_callable::DynamicActionsCallableView;
 use crate::dynamic_actions_callable::DynamicActionsCallbackParam;
 use crate::dynamic_actions_callable::DynamicActionsCallbackParamSpec;
 use crate::dynamic_actions_callable::DynamicActionsCallbackReturnType;
-use crate::dynamic_actions_callable::FrozenStarlarkDynamicActionsCallable;
 use crate::dynamic_actions_callable::P_ACTIONS;
 
 pub fn new_dynamic_actions_callable<'v>(
@@ -122,5 +121,5 @@ pub fn register_dynamic_actions(globals: &mut GlobalsBuilder) {
     }
 
     globals.type_symbol_as::<StarlarkDynamicActions>("DynamicActions");
-    globals.type_symbol_as::<FrozenStarlarkDynamicActionsCallable>("DynamicActionsCallable");
+    globals.type_symbol_as::<DynamicActionsCallableView>("DynamicActionsCallable");
 }

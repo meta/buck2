@@ -278,7 +278,7 @@ fn register_plugins_methods(r: &mut GlobalsBuilder) {
     /// `pulls_plugins` either.
     const All: AllPlugins = AllPlugins;
 
-    r.type_symbol_as::<StarlarkPluginKind>("PluginKind");
+    r.type_symbol_as::<StarlarkPluginKindView>("PluginKind");
 }
 
 pub(crate) fn register_plugins(globals: &mut GlobalsBuilder) {

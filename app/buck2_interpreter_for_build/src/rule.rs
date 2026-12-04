@@ -1139,5 +1139,5 @@ pub fn register_rule_function(builder: &mut GlobalsBuilder) {
         Ok(eval.heap().alloc(rule))
     }
 
-    builder.type_symbol_as::<StarlarkRuleCallable>("Rule");
+    builder.type_symbol_as::<StarlarkRuleCallableView>("Rule");
 }

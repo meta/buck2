@@ -64,7 +64,7 @@ fn register_execution_group_globals(r: &mut GlobalsBuilder) {
     /// toolchain deps and args that refer to tools.
     const DefaultExecGroup: FrozenStarlarkExecutionGroup = FrozenStarlarkExecutionGroup::DEFAULT;
 
-    r.type_symbol::<StarlarkExecutionGroup>();
+    r.type_symbol::<StarlarkExecutionGroupView>();
 }
 
 pub(crate) fn register_execution_group(globals: &mut GlobalsBuilder) {

@@ -959,19 +959,6 @@ async fn test_init_data_timeout(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(skip_for_os = ["darwin", "windows"], write_invocation_record = true)]
-async fn test_nix_errno(buck: &Buck) -> anyhow::Result<()> {
-    buck.build(&[":run_action", "--show-output"]).await?;
-    fs::remove_dir_all(buck.cwd().join("buck-out/v2"))?;
-
-    let res = buck.targets(&[":"]).await.expect_failure();
-    res.assert_stderr_matches("Failed to stat.*ENOENT: No such file or directory");
-    let record = res.invocation_record()?;
-    let error = record.single_error();
-    assert_eq!(error["category_key"], "NIX:ENOENT");
-    Ok(())
-}
-
 #[buck_test(skip_for_os = ["darwin", "windows"], write_invocation_record = true, meta_only = "remote execution")]
 async fn test_re_logs_permission_denied(buck: &Buck) -> anyhow::Result<()> {
     // Start daemon to create buck-out/v2 with correct permissions

@@ -27,3 +27,23 @@ impl From<nix::errno::Errno> for crate::Error {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use nix::errno::Errno;
+
+    use crate::Error;
+    use crate::ErrorTag;
+
+    #[test]
+    fn test_errno_is_in_the_category_key() {
+        assert_eq!(Error::from(Errno::ENOENT).category_key(), "NIX:ENOENT");
+    }
+
+    #[test]
+    fn test_errno_with_its_own_tag() {
+        let error = Error::from(Errno::EPERM);
+        assert!(error.has_tag(ErrorTag::Nix));
+        assert!(error.has_tag(ErrorTag::EPerm));
+    }
+}

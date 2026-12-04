@@ -168,12 +168,16 @@ impl Ord for TyFunction {
 
 impl Display for TyFunction {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "def({}) -> {}",
-            self.callable.params(),
-            self.callable.result()
-        )
+        match &self.type_attr {
+            // The type of the type object of a type: what it is and not how it is called.
+            Some(ty) => write!(f, "type[{ty}]"),
+            None => write!(
+                f,
+                "def({}) -> {}",
+                self.callable.params(),
+                self.callable.result()
+            ),
+        }
     }
 }
 

@@ -75,9 +75,9 @@ fn test_every_type_object_has_a_typecheckable_type_attr() {
     );
 }
 
-/// What the type of a function prints as, for the four functions whose call is checked by a
-/// rule of their own and for one checked by its signature, and where each is among the
-/// alternatives of a union.
+/// What the type of a function prints as, for the four values whose call is checked by a
+/// rule of their own (three of them are type objects) and for one checked by its signature,
+/// and where each is among the alternatives of a union.
 #[test]
 fn test_function_types_print_and_their_place_in_a_union() {
     let globals = GlobalsBuilder::extended().build();
@@ -93,9 +93,9 @@ fn test_function_types_print_and_their_place_in_a_union() {
     assert_eq!(
         vec![
             "def(*args: typing.Iterable) -> list",
-            "def(_: typing.Iterable = ..., /) -> list",
-            "def(**kwargs: typing.Any) -> struct(..)",
-            "def(**kwargs: typing.Any) -> namespace(..)",
+            "type[list]",
+            "type[struct(..)]",
+            "type[namespace(..)]",
             "def(_: typing.Any, /) -> int",
         ],
         printed
@@ -105,9 +105,9 @@ fn test_function_types_print_and_their_place_in_a_union() {
     assert_eq!(
         "def(*args: typing.Iterable) -> list \
          | def(_: typing.Any, /) -> int \
-         | def(_: typing.Iterable = ..., /) -> list \
-         | def(**kwargs: typing.Any) -> namespace(..) \
-         | def(**kwargs: typing.Any) -> struct(..)",
+         | type[list] \
+         | type[namespace(..)] \
+         | type[struct(..)]",
         union.to_string()
     );
 }

@@ -501,15 +501,15 @@ assert_true(isinstance(Point(1), point))
         );
     }
 
-    /// What the typechecker's type of a type object with a constructor prints as, and that a
-    /// call of the type object is checked against the constructor.
+    /// The typechecker's type of a type object with a constructor prints as the type of the
+    /// type it is, and a call of the type object is checked against the constructor.
     #[test]
     fn test_the_type_of_a_type_object_with_a_constructor() {
         let a = Assert::new();
         for (global, printed) in [
-            ("str", "def(_: typing.Any, /) -> str"),
-            ("list", "def(_: typing.Iterable = ..., /) -> list"),
-            ("struct", "def(**kwargs: typing.Any) -> struct(..)"),
+            ("str", "type[str]"),
+            ("list", "type[list]"),
+            ("struct", "type[struct(..)]"),
         ] {
             a.fail(
                 &format!("def takes(x: int): pass\n\ndef test():\n    takes({global})\n"),

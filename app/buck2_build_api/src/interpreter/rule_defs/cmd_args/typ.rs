@@ -1216,14 +1216,9 @@ impl<'v> UnpackValue<'v> for StarlarkCommandLineValueUnpack<'v> {
 
     #[inline]
     fn unpack(read: ValueOfAndGet<'v, StarlarkCmdArgsInput>) -> Result<Self, Infallible> {
-        let value = read.handle();
-        let get = read.get();
-        Ok(match get {
+        Ok(match read.unfold().split() {
             Either::Left(list) => StarlarkCommandLineValueUnpack::List(list.handle()),
-            // The value was just read as a `StarlarkCmdArgsLike`.
-            Either::Right(_) => StarlarkCommandLineValueUnpack::CommandLineArg(
-                ValueOf::new_unchecked(value.to_value()),
-            ),
+            Either::Right(arg) => StarlarkCommandLineValueUnpack::CommandLineArg(arg.handle()),
         })
     }
 

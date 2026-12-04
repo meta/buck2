@@ -173,7 +173,9 @@ pub enum JsonCommandLineOrProvider<'v> {
 pub struct StarlarkCmdArgsLikeOrProvider;
 
 impl<'v> StarlarkTypeExpr<'v> for StarlarkCmdArgsLikeOrProvider {
-    type Get = <Either<StarlarkCmdArgsLike, StarlarkProvider> as StarlarkTypeExpr<'v>>::Get;
+    /// The union's read of the value with the value, so that what reads this type has the
+    /// side that the value is with the handle of that side.
+    type Get = ValueOfAndGet<'v, Either<StarlarkCmdArgsLike, StarlarkProvider>>;
 
     fn starlark_type_repr() -> Ty {
         Either::<StarlarkCmdArgsLike, StarlarkProvider>::starlark_type_repr()
@@ -181,7 +183,7 @@ impl<'v> StarlarkTypeExpr<'v> for StarlarkCmdArgsLikeOrProvider {
 
     #[inline]
     fn get(value: Value<'v>) -> Option<Self::Get> {
-        Either::<StarlarkCmdArgsLike, StarlarkProvider>::get(value)
+        ValueOfAndGet::new(value)
     }
 }
 
@@ -193,13 +195,9 @@ impl<'v> UnpackValue<'v> for JsonCommandLineOrProvider<'v> {
 
     #[inline]
     fn unpack(read: ValueOfAndGet<'v, StarlarkCmdArgsLikeOrProvider>) -> Result<Self, Infallible> {
-        let value = read.handle();
-        let get = read.get();
-        Ok(match get {
-            Either::Left(_) => {
-                JsonCommandLineOrProvider::CommandLine(ValueOf::new_unchecked(value.to_value()))
-            }
-            Either::Right(provider) => JsonCommandLineOrProvider::Provider(provider),
+        Ok(match read.get().split() {
+            Either::Left(arg) => JsonCommandLineOrProvider::CommandLine(arg.handle()),
+            Either::Right(provider) => JsonCommandLineOrProvider::Provider(provider.get()),
         })
     }
 }

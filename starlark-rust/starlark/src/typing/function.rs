@@ -24,7 +24,6 @@ use allocative::Allocative;
 use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 
 use crate::codemap::Span;
 use crate::codemap::Spanned;
@@ -35,15 +34,13 @@ use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
+use crate::typing::error::InternalError;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::structural::TyStructural;
 use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 
 /// How a call of a function is checked, for a function whose result type its signature does
 /// not say: the type of the result depends on the types of the arguments.
@@ -136,7 +133,6 @@ impl TyCallRule {
 
 /// A function.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Allocative, Pagable)]
-#[pagable_typetag(TyCustomDyn)]
 pub struct TyFunction {
     /// The type the function constructs, if it is the constructor of a type: the type of the
     /// type object that is called as the function.
@@ -213,12 +209,8 @@ impl TyFunction {
     }
 }
 
-impl TyCustomImpl for TyFunction {
-    fn as_name(&self) -> Option<&str> {
-        Some("function")
-    }
-
-    fn validate_call(
+impl TyFunction {
+    pub(crate) fn validate_call(
         &self,
         span: Span,
         args: &TyCallArgs,
@@ -230,20 +222,8 @@ impl TyCustomImpl for TyFunction {
         }
     }
 
-    fn as_callable(&self) -> Option<TyCallable> {
-        Some(self.callable.dupe())
-    }
-
-    fn as_function(&self) -> Option<&TyFunction> {
-        Some(self)
-    }
-
-    fn bin_op(
-        &self,
-        bin_op: TypingBinOp,
-        _rhs: &TyBasic,
-        _ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
+    /// The type of `self op rhs`.
+    pub(crate) fn bin_op(&self, bin_op: TypingBinOp) -> Result<Ty, TypingNoContextOrInternalError> {
         match bin_op {
             // `str | list`.
             TypingBinOp::BitOr if self.is_type() => Ok(Ty::basic(TyBasic::Type)),
@@ -251,17 +231,7 @@ impl TyCustomImpl for TyFunction {
         }
     }
 
-    fn index(
-        &self,
-        _item: &TyBasic,
-        _ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        // TODO(nga): this is hack for `enum` (type) which pretends to be a function.
-        //   Should be a custom type.
-        Ok(Ty::any())
-    }
-
-    fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
+    pub(crate) fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
         // The type object of a type with a constructor has a legacy `.type` attribute
         // holding the name of the type. See `CallableTypeObject::get_attr`.
         if attr == "type" && self.is_type() {
@@ -270,13 +240,19 @@ impl TyCustomImpl for TyFunction {
         Err(TypingNoContextError)
     }
 
-    fn intersects(&self, other: &Self) -> bool {
-        // Not by the signatures: any two functions without a rule are taken to share a value,
-        // and so are two with the same rule.
-        self.rule == other.rule
-    }
-
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        factory.callable()
+    /// Whether a value of this type may be of `other`, as far as this type knows. Not asked
+    /// of a type and itself.
+    pub(crate) fn intersects_one_side(
+        &self,
+        other: &TyBasic,
+        ctx: TypingOracleCtx,
+    ) -> Result<bool, InternalError> {
+        match other {
+            // Not by the signatures: any two functions without a rule are taken to share a
+            // value, and so are two with the same rule.
+            TyBasic::Function(other) => Ok(self.rule == other.rule),
+            TyBasic::Callable(other) => ctx.callables_intersect(&self.callable, other),
+            _ => Ok(false),
+        }
     }
 }

@@ -10289,7 +10289,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "bumpalo",
- "cmp_any",
  "dashmap 6.2.1",
  "debugserver-types",
  "derivative",

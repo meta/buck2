@@ -17,7 +17,6 @@
 
 use crate::pagable::static_value::static_type_compiled;
 use crate::typing::Ty;
-use crate::typing::custom::TyCustom;
 use crate::values::Heap;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
@@ -45,10 +44,6 @@ impl<'a, 'v> TypeMatcherAlloc for TypeCompiledFactory<'a, 'v> {
 
     fn alloc<T: TypeMatcher>(self, matcher: T) -> Self::Result {
         TypeCompiled::alloc(matcher, self.ty.clone(), self.heap)
-    }
-
-    fn custom(self, custom: &TyCustom) -> Self::Result {
-        custom.matcher_with_type_compiled_factory(self)
     }
 
     fn any(self) -> TypeCompiled<'v> {

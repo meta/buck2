@@ -28,7 +28,6 @@ use crate::typing::Ty;
 use crate::typing::TyFunction;
 use crate::typing::arc_ty::ArcTy;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustom;
 use crate::typing::nominal::TyNominal;
 use crate::typing::predicate::TyPredicate;
 use crate::typing::recursive::TyRecursive;
@@ -63,8 +62,8 @@ pub enum TyBasic {
     Tuple(TyTuple),
     /// A dictionary, with key and value types
     Dict(ArcTy, ArcTy),
-    /// Custom type.
-    Custom(TyCustom),
+    /// The type of a function.
+    Function(Arc<TyFunction>),
     /// A predicate type.
     Predicate(TyPredicate),
     /// A recursive type.
@@ -95,7 +94,7 @@ impl Ord for TyBasic {
             List(&'a ArcTy),
             Tuple(&'a TyTuple),
             Dict(&'a ArcTy, &'a ArcTy),
-            Custom(&'a TyCustom),
+            Function(&'a TyFunction),
             Predicate(&'a TyPredicate),
             Recursive(&'a TyRecursive),
             Struct(&'a TyStructural),
@@ -117,7 +116,7 @@ impl Ord for TyBasic {
                 TyBasic::List(x) => Key::List(x),
                 TyBasic::Tuple(x) => Key::Tuple(x),
                 TyBasic::Dict(k, v) => Key::Dict(k, v),
-                TyBasic::Custom(x) => Key::Custom(x),
+                TyBasic::Function(x) => Key::Function(x),
                 TyBasic::Predicate(x) => Key::Predicate(x),
                 TyBasic::Recursive(x) => Key::Recursive(x),
                 TyBasic::Structural(x) => match x.kind {
@@ -197,7 +196,7 @@ impl TyBasic {
             TyBasic::Tuple(_) => Some("tuple"),
             TyBasic::Dict(..) => Some("dict"),
             TyBasic::Type => Some("type"),
-            TyBasic::Custom(c) => c.as_name(),
+            TyBasic::Function(_) => Some("function"),
             TyBasic::Predicate(x) => Some(x.name()),
             TyBasic::Recursive(x) => Some(x.name()),
             TyBasic::Structural(x) => Some(x.as_name()),
@@ -217,7 +216,7 @@ impl TyBasic {
     /// If this type is function, return the function type.
     pub(crate) fn as_function(&self) -> Option<&TyFunction> {
         match self {
-            TyBasic::Custom(c) => c.0.as_function_dyn(),
+            TyBasic::Function(x) => Some(x),
             _ => None,
         }
     }
@@ -272,9 +271,9 @@ impl TyBasic {
                 }
             }
             TyBasic::Type => write!(f, "type"),
-            TyBasic::Custom(c) => match config.link(self) {
+            TyBasic::Function(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),
-                None => Display::fmt(c, f),
+                None => Display::fmt(x, f),
             },
             TyBasic::Predicate(x) => match config.link(self) {
                 Some(link) => f.write_str(&link),

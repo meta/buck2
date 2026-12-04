@@ -19,7 +19,6 @@ use starlark_syntax::slice_vec_ext::SliceExt;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
-use crate::typing::custom::TyCustom;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::typing::type_compiled::matcher::TypeMatcher;
 use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
@@ -50,16 +49,7 @@ pub trait TypeMatcherAlloc: Sized {
     /// Allocate a type matcher.
     fn alloc<T: TypeMatcher>(self, matcher: T) -> Self::Result;
 
-    /// Allocate a matcher for a custom type.
-    fn custom(self, custom: &TyCustom) -> Self::Result;
-
     // Now the utilities.
-
-    /// Panics; this type cannot appear in type expressions.
-    fn unreachable_cannot_appear_in_type_expr(self) -> ! {
-        // TODO(nga): replace panic with error.
-        unreachable!("type cannot appear in type expressions")
-    }
 
     /// `typing.Any`.
     fn any(self) -> Self::Result {
@@ -148,7 +138,7 @@ pub trait TypeMatcherAlloc: Sized {
             TyBasic::Iter(_item) => self.alloc(IsIterable),
             TyBasic::Callable(_c) => self.alloc(IsCallable),
             TyBasic::Type => self.alloc(IsType),
-            TyBasic::Custom(custom) => self.custom(custom),
+            TyBasic::Function(_) => self.callable(),
             TyBasic::Predicate(x) => x.matcher(self),
             TyBasic::Recursive(x) => x.matcher(self),
             TyBasic::Structural(x) => x.matcher(self),

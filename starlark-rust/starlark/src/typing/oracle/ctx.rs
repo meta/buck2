@@ -329,7 +329,7 @@ impl<'a> TypingOracleCtx<'a> {
                 Ok(Ty::any())
             }
             TyBasic::Callable(c) => c.validate_call(span, args, *self),
-            TyBasic::Custom(t) => t.0.validate_call_dyn(span, args, *self),
+            TyBasic::Function(t) => t.validate_call(span, args, *self),
             TyBasic::Structural(t) => {
                 Err(self.msg_error(span, format!("Value of type `{t}` is not callable")))
             }
@@ -383,7 +383,7 @@ impl<'a> TypingOracleCtx<'a> {
             TyBasic::Type => Ok(Ty::any()),
             TyBasic::Predicate(_) | TyBasic::Recursive(_) => Ok(Ty::any()),
             TyBasic::Iter(ty) => Ok(ty.to_ty()),
-            TyBasic::Custom(_) | TyBasic::Structural(_) => Err(TypingNoContextError),
+            TyBasic::Function(_) | TyBasic::Structural(_) => Err(TypingNoContextError),
             TyBasic::Set(item) => Ok((**item).dupe()),
         }
     }
@@ -435,7 +435,8 @@ impl<'a> TypingOracleCtx<'a> {
             // A set has no `[]`.
             TyBasic::Set(_) => Err(TypingNoContextOrInternalError::Typing),
             TyBasic::Nominal(array) => array.index(index.node, self),
-            TyBasic::Custom(c) => Ok(c.0.index_dyn(index.node, self)?),
+            // TODO(nga): this is hack for `enum` (type) which pretends to be a function.
+            TyBasic::Function(_) => Ok(Ty::any()),
             TyBasic::Structural(_) => Err(TypingNoContextOrInternalError::Typing),
         }
     }
@@ -564,7 +565,7 @@ impl<'a> TypingOracleCtx<'a> {
                     attr => TyStarlarkValue::new::<MutableDict>().attr(attr),
                 }
             }
-            TyBasic::Custom(custom) => custom.0.attribute_dyn(attr),
+            TyBasic::Function(x) => x.attribute(attr),
             TyBasic::Structural(x) => x.attribute(attr),
             //TODO(romanp) add match on attr similar to Dict
             TyBasic::Set(_) => TyStarlarkValue::new::<MutableSet>().attr(attr),
@@ -703,7 +704,7 @@ impl<'a> TypingOracleCtx<'a> {
                 }
                 bin_op => TyStarlarkValue::new::<MutableDict>().bin_op(bin_op, rhs.node, self),
             },
-            TyBasic::Custom(lhs) => Ok(lhs.0.bin_op_dyn(bin_op, rhs.node, self)?),
+            TyBasic::Function(lhs) => lhs.bin_op(bin_op),
             lhs @ TyBasic::Structural(x) => x.bin_op(lhs, bin_op, rhs.node, self),
             TyBasic::Set(elem) => match bin_op {
                 TypingBinOp::In => {
@@ -1051,12 +1052,12 @@ impl<'a> TypingOracleCtx<'a> {
                 Err(TypingNoContextError) => Ok(false),
             },
             (TyBasic::Callable(x), TyBasic::Callable(y)) => self.callables_intersect(x, y),
-            (TyBasic::Callable(_), TyBasic::Custom(_)) => {
-                // Handled when custom is lhs
+            (TyBasic::Callable(_), TyBasic::Function(_)) => {
+                // Handled when the function is lhs
                 Ok(false)
             }
             (TyBasic::Callable(_), _) => Ok(false),
-            (TyBasic::Custom(x), y) => x.intersects_with(y, *self),
+            (TyBasic::Function(x), y) => x.intersects_one_side(y, *self),
             (TyBasic::Predicate(x), y) => Ok(x.intersects_one_side(y)),
             (TyBasic::Recursive(x), y) => x.intersects_one_side(y, *self),
             (TyBasic::Structural(x), y) => Ok(x.intersects_one_side(y)),

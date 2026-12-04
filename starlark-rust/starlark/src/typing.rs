@@ -30,7 +30,6 @@ pub(crate) mod call_args;
 pub(crate) mod callable;
 pub(crate) mod callable_param;
 pub(crate) mod ctx;
-pub(crate) mod custom;
 pub(crate) mod error;
 pub(crate) mod fill_types_for_lint;
 pub(crate) mod function;

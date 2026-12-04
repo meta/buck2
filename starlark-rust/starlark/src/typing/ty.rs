@@ -37,8 +37,6 @@ use crate::typing::arc_ty::ArcTy;
 use crate::typing::basic::TyBasic;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustom;
-use crate::typing::custom::TyCustomImpl;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::function::TyFunction;
 use crate::typing::nominal::TyNominal;
@@ -247,7 +245,7 @@ impl Ty {
 
     /// Create a function type.
     pub fn ty_function(f: TyFunction) -> Self {
-        Self::custom(f)
+        Ty::basic(TyBasic::Function(Arc::new(f)))
     }
 
     /// Create a function, where the first argument is the result of `.type`.
@@ -412,12 +410,6 @@ impl Ty {
     /// A user-defined type.
     pub fn user(t: TyUser) -> Self {
         Ty::basic(TyBasic::Nominal(TyNominal::user(t)))
-    }
-
-    /// Create a custom type.
-    /// This is called from generated code.
-    pub fn custom(t: impl TyCustomImpl) -> Self {
-        Ty::basic(TyBasic::Custom(TyCustom(Arc::new(t))))
     }
 
     /// The type of `value`: the type of every value of its Rust type, or what the value says
@@ -620,13 +612,12 @@ mod tests {
     }
 
     #[test]
-    fn test_ty_custom_arc_dedup_roundtrip() {
-        // Two `Ty` values that share the same `Arc<dyn TyCustomDyn>` should
-        // serialize the body exactly once (Arc identity dedup via
-        // `pagable::typetag::TaggedArc`). After deserialize, the restored Arcs
-        // should be pointer-equal.
+    fn test_ty_function_arc_dedup_roundtrip() {
+        // Two `Ty` values that share the same `Arc<TyFunction>` should serialize the body
+        // exactly once (Arc identity dedup). After deserialize, the restored Arcs should be
+        // pointer-equal.
         let ty1 = Ty::ty_function(TyFunction::new(ParamSpec::empty(), Ty::string()));
-        // Dupe pulls the same Arc<dyn TyCustomDyn> out of ty1.
+        // Dupe pulls the same `Arc<TyFunction>` out of ty1.
         let ty2 = ty1.dupe();
 
         let mut ser = TestingSerializer::new();
@@ -659,13 +650,13 @@ mod tests {
             &restored1.alternatives.as_slice()[0],
             &restored2.alternatives.as_slice()[0],
         ) {
-            (TyBasic::Custom(a), TyBasic::Custom(b)) => {
+            (TyBasic::Function(a), TyBasic::Function(b)) => {
                 assert!(
-                    std::sync::Arc::ptr_eq(&a.0, &b.0),
+                    std::sync::Arc::ptr_eq(a, b),
                     "deduped Arcs should round-trip to the same allocation",
                 );
             }
-            _ => panic!("expected TyBasic::Custom"),
+            _ => panic!("expected TyBasic::Function"),
         }
     }
 

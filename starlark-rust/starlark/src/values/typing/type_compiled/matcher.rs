@@ -22,7 +22,6 @@ use pagable::Pagable;
 use pagable::pagable_typetag;
 use pagable::typetag::PagableTagged;
 
-use crate::typing::custom::TyCustom;
 use crate::values::Value;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 
@@ -118,10 +117,6 @@ impl TypeMatcherAlloc for TypeMatcherBoxAlloc {
 
     fn alloc<T: TypeMatcher>(self, matcher: T) -> Self::Result {
         TypeMatcherBox::new(matcher)
-    }
-
-    fn custom(self, custom: &TyCustom) -> Self::Result {
-        custom.matcher_with_box()
     }
 }
 

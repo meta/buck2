@@ -56,6 +56,7 @@ import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.getSingleMatchedExpectForActualOrNull
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirBlock
@@ -66,6 +67,7 @@ import org.jetbrains.kotlin.fir.expressions.FirQualifiedAccessExpression
 import org.jetbrains.kotlin.fir.languageVersionSettings
 import org.jetbrains.kotlin.fir.references.FirNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
+import org.jetbrains.kotlin.fir.symbols.impl.FirCallableSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
@@ -158,6 +160,18 @@ internal class InlineBodyStage : AbiGenStage {
 
   val keptFirFunctions: MutableSet<FirFunction> = Collections.newSetFromMap(IdentityHashMap())
 
+  /**
+   * The `actual` function of each `expect` function of the module, with the rule of its fragment's
+   * session. A body converted after actualization still calls the `expect` function; see
+   * [remapExpectCalls].
+   */
+  private val actuals:
+      MutableMap<FirNamedFunctionSymbol, Pair<FirFunction, InlineBodyKeepability>> =
+      HashMap()
+
+  /** The IR function of each FIR function of the module, when the module has `actual` functions. */
+  private var irFunctionsByFir: Map<FirFunction, IrSimpleFunction> = emptyMap()
+
   /** The IR functions whose bodies were restored; the IR stripper leaves exactly these alone. */
   val restoredIrFunctions: MutableSet<IrSimpleFunction> =
       Collections.newSetFromMap(IdentityHashMap())
@@ -243,42 +257,65 @@ internal class InlineBodyStage : AbiGenStage {
   ) {
     val stubPaths =
         sourceFiles.filter { it.isStub() }.map { it.viewProvider.virtualFile.path }.toSet()
-    for (output in analysisResults.outputs) {
-      // The functions of the stand-in files, and the file of each. A stand-in body is kept only
-      // when a kept body inlines it (transitively), for that body to inline it; the dependency's
-      // own build checks the others.
-      val standInFiles: MutableMap<FirFunction, String> = IdentityHashMap()
-      for (firFile in output.fir) {
-        val path = firFile.sourceFile?.path ?: continue
-        if (path in standInPaths) forEachFunction(firFile.declarations) { standInFiles[it] = path }
-      }
-      // Stub declarations stand in for dependencies with guessed signatures, so they never count.
-      val rule = InlineBodyKeepability(
-          output.session,
-          lowerableOnly = true,
-          isStubFile = { it.sourceFile?.path in stubPaths },
-          isLibraryDeclarationAllowed = { _, _ -> true },
-          pluginTriggerAnnotations = pluginTriggerAnnotations,
-          // As `JvmBackendConfig.lambdasScheme` decides it.
-          lambdasAreIndy =
-              (lambdasScheme
-                  ?: if (
-                      output.session.languageVersionSettings.supportsFeature(
-                          LanguageFeature.LightweightLambdas,
-                      )
-                  ) {
-                    JvmClosureGenerationScheme.INDY
-                  } else {
-                    JvmClosureGenerationScheme.CLASS
-                  }) == JvmClosureGenerationScheme.INDY,
-          prepare = { function ->
-            standInFiles[function]?.let(resolveStandIn)
-            resolveImplicitTypesReadBy(function)
-          },
-          optInArgumentMarkers =
-              output.session.languageVersionSettings.getFlag(AnalysisFlags.optIn).toSet(),
-          composableBodies = composableInlineBodies != null,
-      )
+    // [remapExpectCalls] retargets calls of `expect` functions only: a body that reads or assigns
+    // an `expect` property is refused.
+    val isActualKept: (FirCallableSymbol<*>) -> Boolean = { expect ->
+      expect is FirNamedFunctionSymbol &&
+          actuals[expect]?.let { (actual, rule) -> !actual.isInline || rule.isKeepable(actual) } ==
+              true
+    }
+    val rules =
+        analysisResults.outputs.map { output ->
+          // The functions of the stand-in files, and the file of each. A stand-in body is kept
+          // only when a kept body inlines it (transitively), for that body to inline it; the
+          // dependency's own build checks the others.
+          val standInFiles: MutableMap<FirFunction, String> = IdentityHashMap()
+          for (firFile in output.fir) {
+            val path = firFile.sourceFile?.path ?: continue
+            if (path in standInPaths)
+                forEachFunction(firFile.declarations) { standInFiles[it] = path }
+          }
+          // Stub declarations stand in for dependencies with guessed signatures, so they never
+          // count. The rules of all fragments exist before any decides: a body of one fragment
+          // can call an `expect` function whose `actual` function another fragment's rule checks.
+          val rule = InlineBodyKeepability(
+              output.session,
+              lowerableOnly = true,
+              isStubFile = { it.sourceFile?.path in stubPaths },
+              isLibraryDeclarationAllowed = { _, _ -> true },
+              pluginTriggerAnnotations = pluginTriggerAnnotations,
+              // As `JvmBackendConfig.lambdasScheme` decides it.
+              lambdasAreIndy =
+                  (lambdasScheme
+                      ?: if (
+                          output.session.languageVersionSettings.supportsFeature(
+                              LanguageFeature.LightweightLambdas,
+                          )
+                      ) {
+                        JvmClosureGenerationScheme.INDY
+                      } else {
+                        JvmClosureGenerationScheme.CLASS
+                      }) == JvmClosureGenerationScheme.INDY,
+              prepare = { function ->
+                standInFiles[function]?.let(resolveStandIn)
+                resolveImplicitTypesReadBy(function)
+              },
+              optInArgumentMarkers =
+                  output.session.languageVersionSettings.getFlag(AnalysisFlags.optIn).toSet(),
+              composableBodies = composableInlineBodies != null,
+              isActualKept = isActualKept,
+          )
+          for (firFile in output.fir) {
+            forEachFunction(firFile.declarations) { function ->
+              val expect =
+                  (function.symbol as? FirNamedFunctionSymbol)
+                      ?.getSingleMatchedExpectForActualOrNull()
+              if (expect is FirNamedFunctionSymbol) actuals[expect] = function to rule
+            }
+          }
+          Triple(output, standInFiles, rule)
+        }
+    for ((output, standInFiles, rule) in rules) {
       val kept = mutableListOf<FirFunction>()
       val files: MutableMap<FirFunction, FirFile> = IdentityHashMap()
       val ownDeclarations: MutableSet<FirDeclaration> = Collections.newSetFromMap(IdentityHashMap())
@@ -543,6 +580,7 @@ internal class InlineBodyStage : AbiGenStage {
   ): IrGenerationExtension =
       object : IrGenerationExtension {
         override fun generate(moduleFragment: IrModuleFragment, pluginContext: IrPluginContext) {
+          if (actuals.isNotEmpty()) irFunctionsByFir = irFunctionsByFir(moduleFragment)
           composableInlineBodies?.let { lowering ->
             for (function in restoredIrFunctions.toList()) {
               if (!lowering.isLowered(function)) continue
@@ -1540,6 +1578,7 @@ internal class InlineBodyStage : AbiGenStage {
                   converter.invoke(storage.fir2IrVisitor, firBody, null)
                 })
                     as IrBlockBody
+            remapExpectCalls(body)
             body
           } finally {
             skipBodies.setBoolean(configuration, skipped)
@@ -1549,6 +1588,49 @@ internal class InlineBodyStage : AbiGenStage {
         }
       }
     }
+  }
+
+  private fun irFunctionsByFir(
+      moduleFragment: IrModuleFragment,
+  ): Map<FirFunction, IrSimpleFunction> {
+    val functions: MutableMap<FirFunction, IrSimpleFunction> = IdentityHashMap()
+    moduleFragment.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            element.acceptChildren(this, null)
+          }
+
+          override fun visitSimpleFunction(declaration: IrSimpleFunction) {
+            firFunctionOf(declaration)?.let { functions[it] = declaration }
+            declaration.acceptChildren(this, null)
+          }
+        },
+        null,
+    )
+    return functions
+  }
+
+  // A body converted after actualization calls the `expect` function where the full compile calls
+  // its `actual` function, which can live in another class (a `jvmMain` file facade). The two
+  // share their signature, so the call only changes its callee.
+  private fun remapExpectCalls(body: IrBody) {
+    body.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            if (element is IrCall && element.symbol.isBound && element.symbol.owner.isExpect) {
+              val expect = element.symbol.owner
+              val actual =
+                  (firFunctionOf(expect)?.symbol as? FirNamedFunctionSymbol)
+                      ?.let { actuals[it]?.first }
+                      ?.let { irFunctionsByFir[it] }
+                      ?: error("no actual function for `expect` function `${expect.name}`")
+              element.symbol = actual.symbol
+            }
+            element.acceptChildren(this, null)
+          }
+        },
+        null,
+    )
   }
 
   // A separately converted body can carry calls whose callee is an unbound fake override

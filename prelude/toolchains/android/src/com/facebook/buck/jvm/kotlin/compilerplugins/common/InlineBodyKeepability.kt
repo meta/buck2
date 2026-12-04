@@ -337,6 +337,10 @@ class InlineBodyKeepability(
     // carry `@Composable` (on the function, its types and its lambdas), since abi-gen lowers that
     // body with the Compose compiler's own extension. Other Compose annotations stay rejected.
     private val composableBodies: Boolean = false,
+    // Whether the body of the `actual` function of an `expect` function of this module reaches the
+    // source-only ABI: the backend calls the `actual` function instead, and inlines its body. A
+    // multiplatform compilation analyzes the `actual` declaration in another fragment's session.
+    private val isActualKept: (FirCallableSymbol<*>) -> Boolean = { false },
 ) {
   /** The [optInArgumentMarkers] that each function's signature or body carries. */
   val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
@@ -348,6 +352,8 @@ class InlineBodyKeepability(
 
   /** The functions the applicability check reports as inline functions. */
   fun isCandidate(function: FirFunction): Boolean {
+    // An `expect` declaration has no body and no code: its `actual` declaration is the candidate.
+    if (function.status.isExpect) return false
     if (function.symbol is FirNamedFunctionSymbol) {
       return function.isInline && !function.effectiveVisibility.privateApi
     }
@@ -2156,10 +2162,12 @@ class InlineBodyKeepability(
           // named after the enclosing function and emitted from the same IR as in the full
           // compile. The referenced declaration must survive in the ABI with the same signature,
           // and must not be composable: the Compose plugin rewrites composable signatures, which
-          // the reference class lowered in the ABI action would not match.
+          // the reference class lowered in the ABI action would not match. A reference to an
+          // `expect` function would name it instead of its `actual` function.
           is FirCallableReferenceAccess ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
                 it is FirCallableSymbol<*> &&
+                    !it.unwrapFakeOverrides().fir.status.isExpect &&
                     isLowerableCallee(it.unwrapFakeOverrides(), throughAccessorAllowed = false) &&
                     !hasComposeSignature(it.unwrapFakeOverrides())
               }
@@ -2320,13 +2328,21 @@ class InlineBodyKeepability(
       if (throughAccessor && (!throughAccessorAllowed || !isAccessorReproducible(callable))) {
         return false
       }
+      if (callable is FirPropertySymbol && callable.fir.status.isExpect) {
+        return isActualKept(callable)
+      }
       return when (callable) {
         // An own inline property, like an own inline function, is inlined from its kept accessor.
         is FirPropertySymbol ->
             (!callable.fir.isConst || isHealthyConst(callable.fir)) &&
                 callable.fir.getter.let { it == null || !it.isInline || isKeepable(it) } &&
                 callable.fir.setter.let { it == null || !it.isInline || isKeepable(it) }
-        is FirNamedFunctionSymbol -> !callable.fir.isInline || isKeepable(callable.fir)
+        is FirNamedFunctionSymbol ->
+            if (callable.fir.status.isExpect) {
+              isActualKept(callable)
+            } else {
+              !callable.fir.isInline || isKeepable(callable.fir)
+            }
         else -> true
       }
     }

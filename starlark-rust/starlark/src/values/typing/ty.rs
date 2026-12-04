@@ -178,8 +178,7 @@ B = make()
 assert_eq("A", repr(eval_type(A)))
 assert_eq("B", repr(eval_type(B)))
 assert_eq(eval_type(A), eval_type(B))
-# The two are equal and do not hash alike.
-assert_false(eval_type(B) in {eval_type(A): 1})
+assert_true(eval_type(B) in {eval_type(A): 1})
 "#,
         );
     }

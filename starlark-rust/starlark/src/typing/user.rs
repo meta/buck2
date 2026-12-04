@@ -162,6 +162,9 @@ impl PartialOrd for TyUser {
     }
 }
 
+/// The order user-defined types are printed in: by name first.
+// TODO: two record types that are made at one call site are one type under two names. The
+// two are equal, and are not `Equal` here.
 impl Ord for TyUser {
     fn cmp(&self, other: &Self) -> Ordering {
         (&self.name, &self.fields, self.id).cmp(&(&other.name, &other.fields, other.id))
@@ -170,8 +173,9 @@ impl Ord for TyUser {
 
 impl Hash for TyUser {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
-        self.fields.hash(state);
+        // By what two are equal by. Not by the name: two record types that are made at one
+        // call site have one id and a name each.
+        self.id.hash(state);
     }
 }
 

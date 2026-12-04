@@ -19,12 +19,15 @@ import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
+import org.gradle.api.artifacts.Configuration
 import org.gradle.api.artifacts.component.ComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.artifacts.result.ResolvedComponentResult
 import org.gradle.api.artifacts.result.ResolvedDependencyResult
 import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.file.Directory
+import org.gradle.api.file.FileCollection
+import org.gradle.api.file.RegularFile
 import org.gradle.api.model.ObjectFactory
 import org.gradle.api.plugins.JavaPluginExtension
 import org.gradle.api.provider.Provider
@@ -32,12 +35,18 @@ import org.gradle.api.specs.Spec
 import org.gradle.api.tasks.SourceSetContainer
 import org.gradle.api.tasks.TaskProvider
 import org.gradle.api.tasks.compile.JavaCompile
+import org.gradle.internal.component.local.model.OpaqueComponentArtifactIdentifier
 import org.gradle.jvm.tasks.Jar
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmCompilerOptions
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.jetbrains.kotlin.gradle.dsl.KotlinProjectExtension
+import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.jetbrains.kotlin.gradle.plugin.getKotlinPluginVersion
+import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinJvmCompilation
+import org.jetbrains.kotlin.gradle.tasks.K2MultiplatformStructure
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 
 /**
@@ -134,8 +143,29 @@ abstract class KosabiPlugin : Plugin<Project> {
      */
     internal fun hasKosabiAbi(modes: java.util.Properties?, projectPath: String): Boolean {
       if (modes == null) return false
-      val m = modes.getProperty(projectPath.substring(1))
-      return m != null && m.trim() != "class"
+      val m = modes.getProperty(projectPath.substring(1))?.trim() ?: return false
+      return m != "class" && !isAbiDep(m)
+    }
+
+    /**
+     * Mode "abidep[:<deps>][+<compilations>]": the module's own ABI is built as in "flat", and
+     * every consumer reads that ABI whole, as a `source_only_abi_deps` entry, instead of stubbing
+     * it.
+     */
+    internal fun isAbiDep(mode: String): Boolean {
+      return mode == "abidep" || mode.startsWith("abidep:") || mode.startsWith("abidep+")
+    }
+
+    /**
+     * Splits "<mode>+<compilation>,..." into the mode and the further compilations of a
+     * multiplatform JVM target whose classes its jar also holds (each gets its own ABI, published
+     * beside the main compilation's).
+     */
+    internal fun splitCompilations(spec: String): Pair<String, List<String>> {
+      val plus = spec.indexOf('+')
+      if (plus < 0) return Pair(spec, emptyList())
+      val names = spec.substring(plus + 1).split(',').map { it.trim() }.filter { it.isNotEmpty() }
+      return Pair(spec.substring(0, plus), names)
     }
 
     private fun collectProjects(
@@ -344,7 +374,7 @@ abstract class KosabiPlugin : Plugin<Project> {
         org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class,
         org.jetbrains.kotlin.buildtools.api.ExperimentalBuildToolsApi::class,
     )
-    private fun moduleCompilerVersion(kotlin: KotlinJvmProjectExtension): String? {
+    private fun moduleCompilerVersion(kotlin: KotlinProjectExtension): String? {
       return kotlin.compilerVersion.orNull
     }
 
@@ -463,6 +493,73 @@ abstract class KosabiPlugin : Plugin<Project> {
       return out
     }
 
+    /**
+     * The multiplatform structure a K2 compile of a multiplatform compilation passes besides its
+     * options, as the Kotlin Gradle plugin writes it: its fragments and their refines edges. The
+     * sources of each fragment travel separately ([fragmentSources]), because the ABI passes read
+     * them under other paths.
+     */
+    @OptIn(org.jetbrains.kotlin.gradle.InternalKotlinGradlePluginApi::class)
+    internal fun multiplatformArgs(task: KotlinJvmCompile): List<String> {
+      val structure = structure(task)
+      val args = arrayListOf("-Xmulti-platform")
+      val fragments = structure.fragments.get()
+      if (fragments.isNotEmpty()) {
+        args.add("-Xfragments=" + fragments.joinToString(",") { it.fragmentName })
+      }
+      val refines = structure.refinesEdges.get()
+      if (refines.isNotEmpty()) {
+        args.add(
+            "-Xfragment-refines=" +
+                refines.joinToString(",") { it.fromFragmentName + ":" + it.toFragmentName },
+        )
+      }
+      return args
+    }
+
+    /** `<fragment>:<absolute path>` per Kotlin source of each fragment of [task]'s compile. */
+    @OptIn(org.jetbrains.kotlin.gradle.InternalKotlinGradlePluginApi::class)
+    internal fun fragmentSources(task: KotlinJvmCompile): List<String> {
+      val out = ArrayList<String>()
+      for (f in structure(task).fragments.get()) {
+        for (file in f.sources.files) {
+          if (file.name.endsWith(".kt")) out.add(f.fragmentName + ":" + file.absolutePath)
+        }
+      }
+      return out
+    }
+
+    /** The fragment that the compile assigns the sources no fragment names to. */
+    @OptIn(org.jetbrains.kotlin.gradle.InternalKotlinGradlePluginApi::class)
+    internal fun defaultFragment(task: KotlinJvmCompile): String {
+      return structure(task).defaultFragmentName.get()
+    }
+
+    /**
+     * The Kotlin Gradle plugin's own record of [task]'s multiplatform structure, from which its
+     * compile writes `-Xfragments`, `-Xfragment-refines` and `-Xfragment-sources`. Read rather than
+     * rebuilt from the source sets, so the ABI compile cannot disagree with the real one.
+     */
+    @OptIn(org.jetbrains.kotlin.gradle.InternalKotlinGradlePluginApi::class)
+    private fun structure(task: KotlinJvmCompile): K2MultiplatformStructure {
+      if (task !is KotlinCompile) {
+        throw GradleException(
+            "kosabi: ${task.path} is a ${task.javaClass.name}, not the Kotlin Gradle plugin's " +
+                "KotlinCompile: its multiplatform structure cannot be read",
+        )
+      }
+      return task.multiplatformStructure
+    }
+
+    /** `-Xfriend-paths` naming the ABI jars a further compilation reads in place of its friends. */
+    internal fun friendPaths(associated: List<TaskProvider<KosabiAbiTask>>): List<String> {
+      if (associated.isEmpty()) return emptyList()
+      return listOf(
+          "-Xfriend-paths=" +
+              associated.joinToString(",") { it.get().abiJar.get().asFile.absolutePath },
+      )
+    }
+
     internal fun path(files: Iterable<File>): String {
       val sb = StringBuilder()
       for (f in files) {
@@ -504,22 +601,49 @@ abstract class KosabiPlugin : Plugin<Project> {
     project.pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
       project.afterEvaluate { pr -> configure(pr, ext) }
     }
+    project.pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") {
+      project.afterEvaluate { pr -> configureMultiplatform(pr, ext) }
+    }
   }
 
-  private fun configure(project: Project, ext: KosabiExtension) {
-    if (!ext.enabled.get()) {
-      return
-    }
-    val main = project.extensions.getByType(SourceSetContainer::class.java).getByName("main")
-    val hasJava = !main.java.matching { f -> f.include("**/*.java") }.isEmpty
-    val kotlin = project.extensions.getByType(KotlinJvmProjectExtension::class.java)
-    val kotlinSources =
-        kotlin.sourceSets.getByName("main").kotlin.matching { f -> f.include("**/*.kt") }
+  /**
+   * One Kotlin JVM compilation that gets a Kosabi ABI: a Kotlin JVM module's main compilation, or a
+   * compilation of a multiplatform module's JVM target.
+   */
+  private class AbiUnit(
+      /**
+       * Task name prefix: `kosabi`, or `kosabi<Target>[<Compilation>]` in a multiplatform module.
+       */
+      val tasks: String,
+      /** The build directory subdirectory of the ABI's files. */
+      val dir: String,
+      val kotlinSources: FileCollection,
+      val javaSources: FileCollection,
+      val javaCompile: TaskProvider<out JavaCompile>?,
+      val compileKotlin: TaskProvider<out KotlinJvmCompile>,
+      val compileClasspath: Configuration,
+      /** The configuration whose secondary variants publish the ABI. */
+      val apiElements: Configuration,
+      val multiplatform: Boolean,
+      /**
+       * The compilations whose ABIs this one reads in place of their classes, which the Kotlin
+       * plugin adds to its compile classpath as file dependencies.
+       */
+      val friends: List<KotlinCompilation<*>>,
+  )
 
-    // Consumers: compile against Kosabi ABIs of sibling modules (falls back to classes/jar).
+  /**
+   * Consumers compile against Kosabi ABIs of sibling modules (falling back to classes/jar).
+   * [guards]: makes the tasks that must read the real classes read [compileClasspath] as the given
+   * stock library elements.
+   */
+  private fun consume(
+      ext: KosabiExtension,
+      compileClasspath: Configuration,
+      guards: (LibraryElements) -> Unit = {},
+  ) {
     // With kosabi.consume=false the ABI tasks stay registered and publishing, but consumers
     // keep the real classes; the ABI tasks then run only when the graph requests them.
-    val compileClasspath = project.configurations.getByName("compileClasspath")
     if (ext.consume.get()) {
       val stock =
           compileClasspath.attributes.getAttribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE)
@@ -528,25 +652,259 @@ abstract class KosabiPlugin : Plugin<Project> {
           LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
           getObjects().named(LibraryElements::class.java, KOSABI_ABI),
       )
+      guards(stock)
+    }
+  }
+
+  private fun configure(project: Project, ext: KosabiExtension) {
+    if (!ext.enabled.get()) {
+      return
+    }
+    val main = project.extensions.getByType(SourceSetContainer::class.java).getByName("main")
+    val kotlin = project.extensions.getByType(KotlinJvmProjectExtension::class.java)
+    val mode = if (ext.mode.isPresent) ext.mode.get() else moduleMode(project)
+    if (splitCompilations(mode).second.isNotEmpty()) {
+      throw GradleException(
+          "kosabi: ${project.path}: '$mode': only a multiplatform JVM target has further " +
+              "compilations to add to its ABI",
+      )
+    }
+    val unit = AbiUnit(
+        tasks = "kosabi",
+        dir = "kosabi",
+        kotlinSources =
+            kotlin.sourceSets.getByName("main").kotlin.matching { f -> f.include("**/*.kt") },
+        javaSources = main.java.matching { f -> f.include("**/*.java") },
+        javaCompile = project.tasks.named("compileJava", JavaCompile::class.java),
+        compileKotlin = project.tasks.named("compileKotlin", KotlinJvmCompile::class.java),
+        compileClasspath = project.configurations.getByName("compileClasspath"),
+        apiElements = project.configurations.getByName("apiElements"),
+        multiplatform = false,
+        friends = emptyList(),
+    )
+    consume(ext, unit.compileClasspath) { stock ->
       JavaCompileGuard.guard(
           project,
           project.tasks.named("compileJava", JavaCompile::class.java),
-          compileClasspath,
+          unit.compileClasspath,
           stock,
           main.java,
       )
-      ProcessorTaskGuard.guard(project, compileClasspath, stock)
+      ProcessorTaskGuard.guard(project, unit.compileClasspath, stock)
     }
+    val abiTask = configureUnit(project, ext, kotlin, unit, mode, emptyList()) ?: return
+    registerCompare(
+        project,
+        ext,
+        unit,
+        abiTask.flatMap { it.abiJar },
+        project.tasks.named("jar", Jar::class.java).flatMap { it.archiveFile },
+    )
+  }
+
+  /**
+   * A multiplatform module's JVM targets. Opt-in: only a module with its own modes-file entry gets
+   * Kosabi, so a build that applies this plugin to its multiplatform modules changes nothing until
+   * it lists one. Mode "class" makes the target's compilations consume sibling ABIs without
+   * publishing one.
+   */
+  private fun configureMultiplatform(project: Project, ext: KosabiExtension) {
+    if (!ext.enabled.get()) {
+      return
+    }
+    val listed = modesFile(project)?.getProperty(project.path.substring(1))?.trim() ?: return
+    val (mode, extraNames) = splitCompilations(if (ext.mode.isPresent) ext.mode.get() else listed)
+    val classAbi =
+        project.providers.gradleProperty("kosabi.classAbi").getOrElse("false").toBoolean()
+    val flat = mode == "flat" || mode.startsWith("flat:") || isAbiDep(mode)
+    // Stand-ins, stubs and typealias summaries would join the platform fragment, out of sight of
+    // common code; the work action fails a flat ABI whose siblings are stubbed for the same reason.
+    if (!flat && mode != "chained" && mode != "class") {
+      throw GradleException(
+          "kosabi: ${project.path}: a multiplatform module takes mode flat, abidep, chained or " +
+              "class, not '$mode'",
+      )
+    }
+    if (extraNames.isNotEmpty() && (!flat || classAbi)) {
+      throw GradleException(
+          "kosabi: ${project.path}: further compilations ('+${extraNames.joinToString(",")}') " +
+              "need mode flat or abidep without kosabi.classAbi, not '$mode'",
+      )
+    }
+    val kotlin = project.extensions.getByType(KotlinMultiplatformExtension::class.java)
+    for (target in kotlin.targets) {
+      if (target.platformType != KotlinPlatformType.jvm) continue
+      val targetName = target.name.replaceFirstChar { it.uppercaseChar() }
+      val main = target.compilations.getByName("main")
+      val extras = extraNames.map { n ->
+        val c = target.compilations.findByName(n)
+        if (c == null || n == "main") {
+          throw GradleException(
+              "kosabi: ${project.path}: target ${target.name} has no further compilation '$n'",
+          )
+        }
+        c
+      }
+      for ((i, e) in extras.withIndex()) {
+        val later = extras.drop(i + 1).filter { e.allAssociatedCompilations.contains(it) }
+        if (later.isNotEmpty()) {
+          throw GradleException(
+              "kosabi: ${project.path}: list '${later.joinToString { it.name }}' before " +
+                  "'${e.name}', which reads its ABI",
+          )
+        }
+      }
+      val apiElements = project.configurations.getByName(target.apiElementsConfigurationName)
+      val abis = ArrayList<Pair<KotlinCompilation<*>, TaskProvider<KosabiAbiTask>>>()
+      var mainUnit: AbiUnit? = null
+      for (c in listOf(main) + extras) {
+        val compileClasspath =
+            project.configurations.getByName(c.compileDependencyConfigurationName)
+        consume(ext, compileClasspath) { stock ->
+          // The target's Java compile does not read this classpath: it keeps the real classes.
+          ProcessorTaskGuard.guard(
+              project,
+              compileClasspath,
+              stock,
+              ProcessorTaskGuard.multiplatformTasks(target.name, c.name),
+          )
+        }
+        // Without the main compilation's ABI, the others would compile against nothing.
+        if (c !== main && abis.isEmpty()) continue
+        // A further compilation reads the ABIs of the compilations it is associated with (Kotlin's
+        // associateWith) where its compile reads their classes, as friends.
+        val friends = abis.filter { c.allAssociatedCompilations.contains(it.first) }
+        val javaCompile = (c as? KotlinJvmCompilation)?.compileJavaTaskProvider
+        val suffix = if (c === main) "" else c.name.replaceFirstChar { it.uppercaseChar() }
+        val unit = AbiUnit(
+            tasks = "kosabi$targetName$suffix",
+            dir = "kosabi/${target.name}" + if (c === main) "" else "-${c.name}",
+            // Read late: the Kotlin plugin completes the source set hierarchy (commonMain)
+            // after this plugin's afterEvaluate action runs.
+            kotlinSources =
+                project.files(project.provider { c.allKotlinSourceSets.map { it.kotlin } }).filter {
+                  it.name.endsWith(".kt")
+                },
+            javaSources =
+                if (javaCompile == null) {
+                  project.files()
+                } else {
+                  project
+                      .files(project.provider { javaCompile.get().source })
+                      .asFileTree
+                      .matching { f -> f.include("**/*.java") }
+                },
+            javaCompile = javaCompile,
+            compileKotlin =
+                project.tasks.named(c.compileKotlinTaskName, KotlinJvmCompile::class.java),
+            compileClasspath = compileClasspath,
+            friends = friends.map { it.first },
+            apiElements = apiElements,
+            multiplatform = true,
+        )
+        val associated = friends.map { it.second }
+        val abiTask = configureUnit(project, ext, kotlin, unit, mode, associated) ?: continue
+        if (c === main) mainUnit = unit
+        abis.add(Pair(c, abiTask))
+      }
+      val unit = mainUnit ?: continue
+      warnUnlistedCompilations(project, target, listOf(main) + extras)
+      val jar =
+          project.tasks.named(target.artifactsTaskName, Jar::class.java).flatMap { it.archiveFile }
+      val first = abis[0].second
+      if (abis.size == 1) {
+        registerCompare(project, ext, unit, first.flatMap { it.abiJar }, jar)
+        continue
+      }
+      // CompareABI reads one jar: the target's ABIs merged, as its jar merges their classes.
+      val jars = abis.map { p -> p.second.flatMap { it.abiJar } }
+      val merged =
+          project.tasks.register("kosabi${targetName}AbiMerged", Jar::class.java) { j ->
+            j.group = "kosabi"
+            j.dependsOn(abis.map { it.second })
+            j.from(project.provider { jars.map { project.zipTree(it.get()) } }) { cs ->
+              cs.exclude("META-INF/MANIFEST.MF")
+            }
+            j.duplicatesStrategy = org.gradle.api.file.DuplicatesStrategy.FAIL
+            j.destinationDirectory.set(project.layout.buildDirectory.dir("kosabi/${target.name}"))
+            j.archiveFileName.set("abi-merged.jar")
+          }
+      registerCompare(project, ext, unit, merged.flatMap { it.archiveFile }, jar)
+    }
+  }
+
+  /**
+   * [classpath] without the wait for [friends]' compiles. The Kotlin plugin puts their classes on
+   * the classpath as file dependencies, whose tasks a filtered artifact view still depends on even
+   * when it leaves the classes out.
+   */
+  private fun withoutFriendCompiles(
+      project: Project,
+      classpath: FileCollection,
+      friends: List<KotlinCompilation<*>>,
+  ): FileCollection {
+    if (friends.isEmpty()) return classpath
+    return project
+        .files(project.provider { classpath.files })
+        .builtBy(
+            project.provider {
+              val compiles =
+                  friends.flatMapTo(HashSet()) {
+                    it.output.allOutputs.buildDependencies.getDependencies(null)
+                  }
+              classpath.buildDependencies.getDependencies(null) - compiles
+            },
+        )
+  }
+
+  /**
+   * Warns when [target]'s jar also packs compilations outside [listed]: its ABI then lacks their
+   * declarations, which consumers could otherwise resolve to.
+   */
+  private fun warnUnlistedCompilations(
+      project: Project,
+      target: org.jetbrains.kotlin.gradle.plugin.KotlinTarget,
+      listed: List<KotlinCompilation<*>>,
+  ) {
+    val jar = project.tasks.getByName(target.artifactsTaskName)
+    val deps = jar.taskDependencies.getDependencies(jar).map { it.name }.toSet()
+    for (c in target.compilations) {
+      if (c in listed || !deps.contains(c.compileKotlinTaskName)) continue
+      project.logger.warn(
+          "kosabi: {}: {} packs compilation '{}' too, which its ABI leaves out; list it after '+'",
+          project.path,
+          jar.name,
+          c.name,
+      )
+    }
+  }
+
+  /**
+   * Registers [unit]'s ABI tasks and publishes the ABI as secondary variants of its `apiElements`.
+   * [associated]: the ABIs of the same target's compilations this one reads as friends. Returns the
+   * ABI task, or null when the unit keeps the class ABI.
+   */
+  private fun configureUnit(
+      project: Project,
+      ext: KosabiExtension,
+      kotlin: KotlinProjectExtension,
+      unit: AbiUnit,
+      moduleMode: String,
+      associated: List<TaskProvider<KosabiAbiTask>>,
+  ): TaskProvider<KosabiAbiTask>? {
+    val kotlinSources = unit.kotlinSources
+    val hasJava = !unit.javaSources.isEmpty
+    val compileClasspath = unit.compileClasspath
 
     // Every Kotlin module publishes its public typealiases for flat consumers.
     val aliases =
-        project.tasks.register("kosabiAliases", KosabiAliasesTask::class.java) { t ->
+        project.tasks.register(unit.tasks + "Aliases", KosabiAliasesTask::class.java) { t ->
           t.sources.from(kotlinSources)
           if (hasJava) {
-            t.javaSources.from(main.java.matching { f -> f.include("**/*.java") })
+            t.javaSources.from(unit.javaSources)
           }
-          t.outputDir.set(project.layout.buildDirectory.dir("kosabi/aliases"))
-          t.topLevels.set(project.layout.buildDirectory.file("kosabi/top-levels.txt"))
+          t.outputDir.set(project.layout.buildDirectory.dir(unit.dir + "/aliases"))
+          t.topLevels.set(project.layout.buildDirectory.file(unit.dir + "/top-levels.txt"))
           t.rootDir.set(project.rootDir)
           t.listTopLevels.set(
               project.providers
@@ -555,15 +913,14 @@ abstract class KosabiPlugin : Plugin<Project> {
                   .orElse(true),
           )
         }
-    project.configurations.getByName("apiElements").outgoing.variants.create("kosabiAliases") { v ->
+    unit.apiElements.outgoing.variants.maybeCreate("kosabiAliases").let { v ->
       v.attributes.attribute(
           LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
           getObjects().named(LibraryElements::class.java, KOSABI_ALIASES),
       )
       v.artifact(aliases.flatMap { it.outputDir }) { a -> a.type = "directory" }
     }
-    project.configurations.getByName("apiElements").outgoing.variants.create("kosabiTopLevels") { v
-      ->
+    unit.apiElements.outgoing.variants.maybeCreate("kosabiTopLevels").let { v ->
       v.attributes.attribute(
           LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
           getObjects().named(LibraryElements::class.java, KOSABI_TOP_LEVELS),
@@ -575,7 +932,9 @@ abstract class KosabiPlugin : Plugin<Project> {
     // header: kotlinc -Xheader-mode against the siblings' ABIs (a chain of cheap steps).
     // class: no ABI task; consumers wait for the full compile (Buck: abi_generation_mode =
     // "class").
-    var mode = if (ext.mode.isPresent) ext.mode.get() else moduleMode(project)
+    var mode = moduleMode
+    // abidep: the module's own ABI is flat; only its consumers treat it differently.
+    if (isAbiDep(mode)) mode = "flat" + mode.substring("abidep".length)
     // standin: flat, with the siblings' sources standing in for their ABIs (Kosabi standInSources).
     val standInMode = mode == "standin"
     if (standInMode) mode = "flat"
@@ -602,9 +961,10 @@ abstract class KosabiPlugin : Plugin<Project> {
     // A module without Kotlin sources has nothing for Kosabi to generate: kosabiAbi would be
     // skipped as NO-SOURCE and its variant would publish an empty ABI, hiding the module's Java
     // classes from every consumer. Its consumers read the class ABI instead.
-    if (mode == "class" || kotlinSources.isEmpty) {
+    // A multiplatform compilation's sources are complete only later.
+    if (mode == "class" || (!unit.multiplatform && kotlinSources.isEmpty)) {
       project.logger.info("kosabi: {} keeps the class ABI", project.path)
-      return
+      return null
     }
 
     // A module that compiles on another Kotlin version (KGP's compilerVersion, which its Build
@@ -642,7 +1002,7 @@ abstract class KosabiPlugin : Plugin<Project> {
               dir.asFile,
           )
         }
-        return
+        return null
       }
       pluginJars = project.provider { dir }
     }
@@ -678,7 +1038,7 @@ abstract class KosabiPlugin : Plugin<Project> {
         abiSubstitutionJars.mapValues { (projectPath, jar) ->
           substitutionMissing(project, projectPath, jar)
         }
-    val ownSources = project.files(kotlinSources, main.java)
+    val ownSources = project.files(kotlinSources, unit.javaSources)
     // Per substituted project, the missing classifiers this module's sources use; read only for the
     // projects on this module's classpath.
     val usedMissing: Map<String, Lazy<List<String>>> =
@@ -773,6 +1133,7 @@ abstract class KosabiPlugin : Plugin<Project> {
               }
               .files
         }
+    val friendOutputs by lazy { unit.friends.flatMapTo(HashSet()) { it.output.allOutputs.files } }
     val reducedClasspath =
         compileClasspath.incoming
             .artifactView { v ->
@@ -787,6 +1148,10 @@ abstract class KosabiPlugin : Plugin<Project> {
                 )
               }
               v.componentFilter { id ->
+                if (id is OpaqueComponentArtifactIdentifier) {
+                  // Leaving out a friend's classes also drops the wait for its compile.
+                  return@componentFilter id.file !in friendOutputs
+                }
                 id !is ProjectComponentIdentifier ||
                     (!substituted(id.projectPath) &&
                         (fullClasspath ||
@@ -822,7 +1187,7 @@ abstract class KosabiPlugin : Plugin<Project> {
             ),
         )
 
-    val compileKotlin = project.tasks.named("compileKotlin", KotlinJvmCompile::class.java)
+    val compileKotlin = unit.compileKotlin
     // Resolved now, in `afterEvaluate`, not in the task's configuration action: realization at
     // execution must not reach into the root project.
     val checkerRecord = KosabiReturnValueStatus.checkerRecordFile(project.rootProject)
@@ -840,12 +1205,13 @@ abstract class KosabiPlugin : Plugin<Project> {
           t.group = "kosabi"
           t.sources.from(kotlinSources)
           if (hasJava) {
-            t.javaSources.from(main.java.matching { f -> f.include("**/*.java") })
+            t.javaSources.from(unit.javaSources)
           }
           t.javacArgs.set(
               project.provider {
-                if (hasJava) {
-                  javacArgs(project.tasks.named("compileJava", JavaCompile::class.java).get())
+                val javaCompile = unit.javaCompile
+                if (hasJava && javaCompile != null) {
+                  javacArgs(javaCompile.get())
                 } else {
                   emptyList()
                 }
@@ -916,7 +1282,25 @@ abstract class KosabiPlugin : Plugin<Project> {
           t.abiGenPlugin.set(pluginJars.map { it.file("k2-jvm-abi-gen.jar") })
           // project.provider, not compileKotlin.map: a value mapped from the task would
           // make kosabiAbi depend on compileKotlin and serialize the graph again.
-          t.compilerArgs.set(project.provider { compilerArgs(compileKotlin.get().compilerOptions) })
+          t.compilerArgs.set(
+              project.provider {
+                val task = compileKotlin.get()
+                compilerArgs(task.compilerOptions) +
+                    (if (unit.multiplatform) multiplatformArgs(task) else emptyList()) +
+                    friendPaths(associated)
+              },
+          )
+          if (unit.multiplatform) {
+            t.fragmentSources.set(project.provider { fragmentSources(compileKotlin.get()) })
+            t.defaultFragment.set(
+                project.provider {
+                  defaultFragment(compileKotlin.get())
+                },
+            )
+          } else {
+            t.fragmentSources.set(emptyList())
+            t.defaultFragment.set("")
+          }
           t.jdkHome.set(project.provider { jdkHome(compileKotlin.get()) })
           t.jdkVersion.set(
               project.provider {
@@ -970,7 +1354,7 @@ abstract class KosabiPlugin : Plugin<Project> {
     val drafts = ArrayList<TaskProvider<KosabiAbiTask>>()
     if (waveMode) {
       drafts.add(
-          project.tasks.register("kosabiDraft1", KosabiAbiTask::class.java) { t ->
+          project.tasks.register(unit.tasks + "Draft1", KosabiAbiTask::class.java) { t ->
             base.execute(t)
             t.description = "Wave 1: this module's draft ABI, flat and tolerant."
             t.classpath.from(
@@ -1005,9 +1389,9 @@ abstract class KosabiPlugin : Plugin<Project> {
             t.completeClasspath.set(false)
             t.standIns.set(false)
             t.draft.set(true)
-            t.abiJar.set(project.layout.buildDirectory.file("kosabi/draft.jar"))
-            t.abiDir.set(project.layout.buildDirectory.dir("kosabi/draft-classes"))
-            t.workDir.set(project.layout.buildDirectory.dir("kosabi/draft-work"))
+            t.abiJar.set(project.layout.buildDirectory.file(unit.dir + "/draft.jar"))
+            t.abiDir.set(project.layout.buildDirectory.dir(unit.dir + "/draft-classes"))
+            t.workDir.set(project.layout.buildDirectory.dir(unit.dir + "/draft-work"))
           },
       )
     }
@@ -1028,7 +1412,7 @@ abstract class KosabiPlugin : Plugin<Project> {
               .files
               .plus(substitutionJars)
       drafts.add(
-          project.tasks.register("kosabiDraft$k", KosabiAbiTask::class.java) { t ->
+          project.tasks.register(unit.tasks + "Draft$k", KosabiAbiTask::class.java) { t ->
             base.execute(t)
             t.description = "Level $k: draft ABI against the siblings' level ${k - 1}."
             t.classpath.from(prev)
@@ -1043,19 +1427,20 @@ abstract class KosabiPlugin : Plugin<Project> {
             t.standIns.set(false)
             t.draft.set(true)
             t.fallbackJar.set(drafts[k - 2].flatMap { it.abiJar })
-            t.abiJar.set(project.layout.buildDirectory.file("kosabi/draft$k.jar"))
-            t.abiDir.set(project.layout.buildDirectory.dir("kosabi/draft$k-classes"))
-            t.workDir.set(project.layout.buildDirectory.dir("kosabi/draft$k-work"))
+            t.abiJar.set(project.layout.buildDirectory.file(unit.dir + "/draft$k.jar"))
+            t.abiDir.set(project.layout.buildDirectory.dir(unit.dir + "/draft$k-classes"))
+            t.workDir.set(project.layout.buildDirectory.dir(unit.dir + "/draft$k-work"))
           },
       )
     }
 
     val abiTask =
-        project.tasks.register("kosabiAbi", KosabiAbiTask::class.java) { t ->
+        project.tasks.register(unit.tasks + "Abi", KosabiAbiTask::class.java) { t ->
           base.execute(t)
           t.description = "Builds this module's Kotlin source-only ABI jar with Kosabi."
-          t.classpath.from(reducedClasspath)
-          t.depAliases.from(depAliases)
+          t.classpath.from(withoutFriendCompiles(project, reducedClasspath, unit.friends))
+          for (a in associated) t.classpath.from(a.flatMap { it.abiJar })
+          t.depAliases.from(withoutFriendCompiles(project, depAliases, unit.friends))
           t.substitutionFallbacks.set(
               project.provider {
                 siblings
@@ -1074,7 +1459,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           )
           t.unreadableDeclarations.set(unreadableDeclarations)
           t.unreadableDeclarationsExplicit.set(unreadableSetting != null)
-          t.topLevels.from(topLevels)
+          t.topLevels.from(withoutFriendCompiles(project, topLevels, unit.friends))
           if (selectedStandIns != null) {
             t.standInList.set(selectedStandIns)
             t.standInFiles.from(project.provider { lines(selectedStandIns) })
@@ -1102,14 +1487,13 @@ abstract class KosabiPlugin : Plugin<Project> {
           t.draft.set(
               project.providers.gradleProperty("kosabi.draft").map { it.toBoolean() }.orElse(false),
           )
-          t.abiJar.set(project.layout.buildDirectory.file("kosabi/abi.jar"))
-          t.abiDir.set(project.layout.buildDirectory.dir("kosabi/abi-classes"))
-          t.workDir.set(project.layout.buildDirectory.dir("kosabi/work"))
+          t.abiJar.set(project.layout.buildDirectory.file(unit.dir + "/abi.jar"))
+          t.abiDir.set(project.layout.buildDirectory.dir(unit.dir + "/abi-classes"))
+          t.workDir.set(project.layout.buildDirectory.dir(unit.dir + "/work"))
         }
     for (k in 1..MAX_LEVEL) {
       val source = if (k < levels) drafts[k - 1] else abiTask
-      project.configurations.getByName("apiElements").outgoing.variants.create("kosabiLevel$k") { v
-        ->
+      unit.apiElements.outgoing.variants.maybeCreate("kosabiLevel$k").let { v ->
         v.attributes.attribute(
             LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
             getObjects().named(LibraryElements::class.java, level(k)),
@@ -1118,7 +1502,7 @@ abstract class KosabiPlugin : Plugin<Project> {
       }
     }
 
-    project.configurations.getByName("apiElements").outgoing.variants.create("kosabiAbi") { v ->
+    unit.apiElements.outgoing.variants.maybeCreate("kosabiAbi").let { v ->
       v.attributes.attribute(
           LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
           getObjects().named(LibraryElements::class.java, KOSABI_ABI),
@@ -1131,7 +1515,7 @@ abstract class KosabiPlugin : Plugin<Project> {
         v.artifact(abiTask.flatMap { it.abiDir }) { a -> a.type = "directory" }
       }
     }
-    project.configurations.getByName("apiElements").outgoing.variants.create("kosabiAbiJar") { v ->
+    unit.apiElements.outgoing.variants.maybeCreate("kosabiAbiJar").let { v ->
       v.attributes.attribute(
           LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
           getObjects().named(LibraryElements::class.java, KOSABI_ABI_JAR),
@@ -1144,7 +1528,7 @@ abstract class KosabiPlugin : Plugin<Project> {
     // compares against that instead of the whole class jar.
     val classAbi =
         project.providers.gradleProperty("kosabi.classAbi").getOrElse("false").toBoolean()
-    val classAbiDir = project.layout.buildDirectory.dir("kosabi/class-abi")
+    val classAbiDir = project.layout.buildDirectory.dir(unit.dir + "/class-abi")
     if (classAbi) {
       val abiGen = pluginJars.get().file("jvm-abi-gen.jar").asFile
       if (!abiGen.isFile) {
@@ -1169,21 +1553,34 @@ abstract class KosabiPlugin : Plugin<Project> {
       }
     }
 
-    val jar = project.tasks.named("jar", Jar::class.java)
+    return abiTask
+  }
+
+  /** `kosabiCompareAbi` (run by `check`): CompareABI of [sourceOnlyAbi] against [classJar]. */
+  private fun registerCompare(
+      project: Project,
+      ext: KosabiExtension,
+      unit: AbiUnit,
+      sourceOnlyAbi: Provider<RegularFile>,
+      classJar: Provider<RegularFile>,
+  ) {
+    val classAbi =
+        project.providers.gradleProperty("kosabi.classAbi").getOrElse("false").toBoolean()
     val compare =
-        project.tasks.register("kosabiCompareAbi", KosabiCompareAbiTask::class.java) { t ->
+        project.tasks.register(unit.tasks + "CompareAbi", KosabiCompareAbiTask::class.java) { t ->
           t.group = "kosabi"
           t.description = "Compares the Kosabi ABI with the ABI of the real classes."
-          t.sourceOnlyAbi.set(abiTask.flatMap { it.abiJar })
-          t.classJar.set(jar.flatMap { it.archiveFile })
+          t.sourceOnlyAbi.set(sourceOnlyAbi)
+          t.classJar.set(classJar)
+          val javaCompile = unit.javaCompile
           if (classAbi) {
-            t.classAbiDir.set(classAbiDir)
-            if (hasJava) {
-              t.javaClassesDir.set(project.layout.buildDirectory.dir("classes/java/main"))
+            t.classAbiDir.set(project.layout.buildDirectory.dir(unit.dir + "/class-abi"))
+            if (javaCompile != null && !unit.javaSources.isEmpty) {
+              t.javaClassesDir.set(javaCompile.flatMap { it.destinationDirectory })
             }
           }
           t.compareAbiJar.set(ext.pluginDir.file("compareAbi.jar"))
-          t.report.set(project.layout.buildDirectory.file("kosabi/compare.txt"))
+          t.report.set(project.layout.buildDirectory.file(unit.dir + "/compare.txt"))
           t.onlyIf { t.sourceOnlyAbi.get().asFile.isFile }
         }
     project.tasks.named("check").configure { c -> c.dependsOn(compare) }

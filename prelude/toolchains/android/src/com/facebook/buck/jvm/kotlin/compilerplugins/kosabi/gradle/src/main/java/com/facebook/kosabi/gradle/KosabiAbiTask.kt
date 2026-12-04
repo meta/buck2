@@ -223,6 +223,15 @@ abstract class KosabiAbiTask : DefaultTask() {
   /** The `<project path>=<jar>` substitutions this ABI reads. */
   @get:Internal abstract val substitutions: ListProperty<String>
 
+  /**
+   * A multiplatform compilation's `<fragment>:<absolute path>` Kotlin sources, as its compile
+   * passes them in `-Xfragment-sources`; empty for a Kotlin JVM module.
+   */
+  @get:Input abstract val fragmentSources: ListProperty<String>
+
+  /** The fragment of the Kotlin sources [fragmentSources] does not name (generated ones). */
+  @get:Input abstract val defaultFragment: Property<String>
+
   /** "process" (default): reused worker JVMs. "classloader": inside the Gradle daemon. */
   @get:Internal abstract val isolation: Property<String>
 
@@ -430,6 +439,8 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.compilerClasspath.from(compilerClasspath)
       p.depAliases.from(depAliases)
       p.substitutions.set(substitutions)
+      p.fragmentSources.set(fragmentSources)
+      p.defaultFragment.set(defaultFragment)
       if (standInList.isPresent) p.standInList.set(standInList)
       p.abiJar.set(abiJar)
       p.abiDir.set(abiDir)

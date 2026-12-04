@@ -115,6 +115,11 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     /** The `<project path>=<jar>` `kosabi.abiClasspathSubstitutions` entries on the classpath. */
     val substitutions: ListProperty<String>
 
+    /** See [KosabiAbiTask.fragmentSources]. */
+    val fragmentSources: ListProperty<String>
+
+    val defaultFragment: Property<String>
+
     val abiJar: RegularFileProperty
 
     val abiDir: DirectoryProperty
@@ -529,6 +534,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
           )
         }
     lap("starimports")
+    val fragments = Fragments.of(p, p.sources.files, sources)
     sources.addAll(
         DepAliases.write(p.sources.files, p.depAliases.files, work.resolve("aliases")),
     )
@@ -564,6 +570,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       )
       headerArgs.add("-d")
       headerArgs.add(abi.toString())
+      headerArgs.addAll(fragments.args(sources))
       headerArgs.addAll(sources)
       compile("header", headerArgs, "\u0000never", work)
       jar(abi, p.abiJar.get().asFile.toPath())
@@ -586,6 +593,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     stubArgs.addAll(javaSources)
     // Stubsgen sees the selected stand-ins as sources: it stubs only what neither declares.
     stubArgs.addAll(standInKotlin)
+    stubArgs.addAll(fragments.args(sources + standInKotlin))
     stubArgs.addAll(standInJava)
     // In-process: the ABI compile runs stubgen itself, on the sources it parses anyway, and reads
     // the stubs as the separate run's output would be read.
@@ -687,6 +695,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     abiArgs.add(abi.toString())
     abiArgs.addAll(sources)
     abiArgs.addAll(javaSources)
+    val abiKotlin = ArrayList(sources)
     if (!inProcess) {
       try {
         Files.walk(stubs).use { s ->
@@ -694,12 +703,14 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
               .sorted()
               .forEach { f ->
                 abiArgs.add(f.toString())
+                abiKotlin.add(f.toString())
               }
         }
       } catch (e: IOException) {
         throw UncheckedIOException(e)
       }
     }
+    abiArgs.addAll(fragments.args(abiKotlin))
     lap("abiargs")
     compile("abigen", abiArgs, "We're done with ABI", work)
     lap("abigen")

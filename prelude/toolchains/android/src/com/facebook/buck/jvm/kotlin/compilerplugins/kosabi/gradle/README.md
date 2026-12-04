@@ -6,7 +6,8 @@ for sibling declarations) as a secondary variant of `apiElements`, and consumers
 those ABIs. A consumer's `compileKotlin` then waits for its dependencies' cheap ABI tasks instead of
 their full compiles, so the build graph flattens.
 
-- `com.facebook.kosabi`: the module plugin (`KosabiPlugin`). Applied with the Kotlin JVM plugin.
+- `com.facebook.kosabi`: the module plugin (`KosabiPlugin`). Applied with the Kotlin JVM plugin, or
+  with the Kotlin Multiplatform plugin for the module's JVM targets (opt-in, see below).
 - `com.facebook.kosabi.settings`: a settings plugin that requests the largest Kotlin compiles first
   (`kosabi.firstCompiles`, default 3).
 
@@ -45,8 +46,10 @@ A consumer's `compileJava` reads the ABIs too, unless javac runs annotation proc
 compiles a module (`module-info.java`, `--module-path`): an annotation processor sees what an ABI
 leaves out, such as private members, and would generate different code. Such a compile reads the
 real classes, and the build logs one line naming it. The processors that kapt and KSP run read the
-real classes too (their main tasks, `kaptKotlin` and `kspKotlin`), with one log line per task;
-`compileKotlin` and kapt's stub generation keep reading ABIs.
+real classes too (their main tasks, `kaptKotlin` and `kspKotlin`; in a multiplatform module, the
+tasks of each compilation with an ABI, such as `kaptKotlinJvm` and `kspKotlinJvm`), with one log
+line per task; `compileKotlin` and kapt's stub generation keep reading ABIs. A multiplatform JVM
+target's Java compile always reads the real classes.
 
 ### Keep the plugin off the root project's buildscript classpath
 
@@ -66,8 +69,10 @@ def jars = (gradle.startParameter.projectProperties["kosabi.pluginJars"] ?: "").
 gradle.allprojects { p ->
   if (p == p.rootProject || jars.isEmpty()) return
   p.buildscript.dependencies.add("classpath", p.files(jars))
-  p.pluginManager.withPlugin("org.jetbrains.kotlin.jvm") {
-    p.pluginManager.apply(p.buildscript.classLoader.loadClass("com.facebook.kosabi.gradle.KosabiPlugin"))
+  for (id in ["org.jetbrains.kotlin.jvm", "org.jetbrains.kotlin.multiplatform"]) {
+    p.pluginManager.withPlugin(id) {
+      p.pluginManager.apply(p.buildscript.classLoader.loadClass("com.facebook.kosabi.gradle.KosabiPlugin"))
+    }
   }
 }
 ```
@@ -94,10 +99,33 @@ and list modules without Kotlin sources (or with Kosabi disabled) as `class`.
 | `flat:<p1>,<p2>` | + the listed siblings' ABIs (Buck's `source_only_abi_deps`) | those ABIs |
 | `flatsi` | flat, plus the sibling source files in `kosabi-standins/<path with : as _>.txt` as stand-ins (Kosabi `standInSources`) | nothing |
 | `standin` | flat, every sibling source as a stand-in | nothing |
+| `abidep`, `abidep:<deps>` | as `flat`, `flat:<deps>`; consumers read this module's ABI whole, as they read a `source_only_abi_deps` entry, and never stub it | as `flat` |
 | `chained` | every sibling ABI | all sibling ABIs |
 | `wave`, `wave3`, `wave4` | levels of tolerant draft ABIs (Kosabi `draft=true`); the real ABI compiles against the siblings' last draft level | drafts |
 | `header` | upstream `kotlinc -Xheader-mode` against sibling ABIs (comparison only) | all sibling ABIs |
 | `class` | no Kosabi ABI: consumers read the class jar (Buck's `abi_generation_mode = "class"`) | the compile |
+
+`abidep` suits a module that most modules depend on and that depends on few itself, such as the
+standard library of a build that compiles its own: stubbing it in every consumer would be costly
+and error-prone, and its consumers then wait for its cheap ABI, not its compile.
+
+## Multiplatform modules
+
+The plugin gives a Kotlin Multiplatform module's JVM targets Kosabi ABIs only when the modes file
+lists the module; an unlisted multiplatform module builds as it does without the plugin. A listed
+module's mode applies to each of its JVM targets: its `main` compilation (common and JVM source
+sets, with the fragments, refines edges and options its compile uses) gets the ABI task
+`kosabi<Target>Abi` (`build/kosabi/<target>/abi.jar`), published as secondary variants of
+`<target>ApiElements`, and the compile classpaths of the compilations it lists consume sibling ABIs.
+Mode `class` only consumes. A multiplatform module takes modes `flat`, `abidep`, `chained` and
+`class` only, and its ABI fails rather than stub a sibling: list such siblings as `abidep`.
+
+A target whose jar also holds the classes of further compilations lists them after a `+`:
+`kotlin-stdlib=abidep+mainJdk7,mainJdk8`. Each gets its own ABI task
+(`kosabi<Target><Compilation>Abi`), which reads the ABIs of the listed compilations it is
+associated with (Kotlin's `associateWith`) as friends, and the target's variants publish all of
+them. Further compilations take mode `flat` or `abidep` only, and not `kosabi.classAbi`; list a
+compilation after the ones it is associated with. `kosabi<Target>CompareAbi` compares their merged ABI with the target's jar.
 
 ## Properties
 
@@ -159,6 +187,8 @@ An ABI waits for every project on its classpath that has no Kosabi ABI of its ow
 reads that project's class jar. A module every ABI depends on -- the Kotlin standard library of a
 build that compiles its own -- therefore serializes the whole build behind one compile.
 
+Mode `abidep` on that project (above) removes the wait for every compile, real ones included,
+when the project has a Kosabi ABI. Otherwise,
 `kosabi.abiClasspathSubstitutions=:kotlin-stdlib=/path/to/kotlin-stdlib.jar,...` points the ABI
 tasks at a jar of that project instead: a bootstrap or released jar whose declarations the module
 sources already compile against. The ABIs then depend on neither that project's compile nor its
@@ -284,8 +314,8 @@ declaration and its modifiers, modifiers before a multi-line annotation on the s
 `@DeprecatedSinceKotlin(hiddenSince = ...)`, and files with a `#!` line or lone carriage-return
 line ends. A stand-in on another file system root than the build's (another Windows drive) fails
 the ABI task; a module source there is left out of its module's list (an info line). Each module
-writes its list (`build/kosabi/top-levels.txt`) only when the check is on, and leaves it empty
-otherwise.
+writes its list (`build/kosabi/top-levels.txt`; each ABI of a multiplatform module its own, beside
+its ABI) only when the check is on, and leaves it empty otherwise.
 
 ## Results
 

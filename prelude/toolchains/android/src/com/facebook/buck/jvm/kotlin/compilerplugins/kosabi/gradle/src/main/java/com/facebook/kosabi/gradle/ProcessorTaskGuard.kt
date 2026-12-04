@@ -23,16 +23,32 @@ import org.jetbrains.kotlin.gradle.tasks.BaseKapt
  * main tasks read the siblings' real classes.
  */
 internal object ProcessorTaskGuard {
-  private val reasons = mapOf(
-      "kaptKotlin" to "it runs annotation processors",
-      "kspKotlin" to "it runs symbol processors",
-  )
+  /** The kapt and KSP task names of a Kotlin JVM module's main compilation, with their reasons. */
+  val mainTasks = tasks("kaptKotlin", "kspKotlin")
 
   /**
-   * Makes the main kapt and KSP tasks read [compileClasspath], which requests Kosabi ABIs, as
-   * [stock] library elements, with one log line per task.
+   * The kapt and KSP task names of [compilation] of the multiplatform JVM target [target], with
+   * their reasons: `kaptKotlinJvm` and `kspKotlinJvm` for `main` of `jvm`.
    */
-  fun guard(project: Project, compileClasspath: Configuration, stock: LibraryElements) {
+  fun multiplatformTasks(target: String, compilation: String): Map<String, String> {
+    val t = target.replaceFirstChar { it.uppercaseChar() }
+    val c = if (compilation == "main") "" else compilation.replaceFirstChar { it.uppercaseChar() }
+    return tasks("kapt${c}Kotlin$t", "ksp${c}Kotlin$t")
+  }
+
+  private fun tasks(kapt: String, ksp: String) =
+      mapOf(kapt to "it runs annotation processors", ksp to "it runs symbol processors")
+
+  /**
+   * Makes the kapt and KSP tasks named in [reasons] read [compileClasspath], which requests Kosabi
+   * ABIs, as [stock] library elements, with one log line per task.
+   */
+  fun guard(
+      project: Project,
+      compileClasspath: Configuration,
+      stock: LibraryElements,
+      reasons: Map<String, String> = mainTasks,
+  ) {
     val logger = project.logger
     val real =
         compileClasspath.incoming

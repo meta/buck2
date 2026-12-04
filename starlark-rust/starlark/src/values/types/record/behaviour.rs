@@ -47,7 +47,7 @@ assert_eq(r == Rec(host = "a", port = 81), False)
 assert_eq({r: 1}[Rec(host = "a")], 1)
 
 # The type.
-assert_eq(type(Rec), "function")
+assert_eq(type(Rec), "type")
 assert_eq(repr(Rec), "record(host=field(str), port=field(int, 80))")
 assert_eq(Rec.type, "Rec")
 assert_eq(dir(Rec), ["type"])
@@ -110,7 +110,7 @@ const FAILS: &[(&str, &str)] = &[
     ("list(Rec(host = 'a'))", "typing.Iterable"),
     (
         "json.encode(Rec)",
-        "Operation `serde::serialize` not supported on type `function`",
+        "Operation `serde::serialize` not supported on type `type`",
     ),
     (
         "Other = record(host = str, port = field(int, 80))\ndef takes(x: Rec): pass\ntakes(Other(host = 'a'))",

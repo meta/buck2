@@ -65,7 +65,6 @@ use crate::values::Trace;
 use crate::values::Value;
 use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
-use crate::values::function::FUNCTION_TYPE;
 use crate::values::record::Record;
 use crate::values::record::field::Field;
 use crate::values::record::ty_record_type::TyRecordData;
@@ -351,7 +350,7 @@ impl<'v> RecordTypeView<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE)]
+#[starlark_value(type = "type")]
 impl<'v> StarlarkType<'v> for RecordTypeView<'v> {
     fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
         // Record types compare by identity, so the identity is enough, and unlike the fields it

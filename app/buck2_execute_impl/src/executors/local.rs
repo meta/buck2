@@ -870,6 +870,11 @@ impl LocalExecutor {
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
                             memory_peak: None,
+                            execution_isa: s
+                                .execution_isa
+                                .as_deref()
+                                .and_then(buck2_data::ExecutionIsa::from_arch)
+                                .map(|isa| isa as i32),
                         });
 
                     if let Some(memory_peak) =

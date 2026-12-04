@@ -580,6 +580,7 @@ mod tests {
                     time_running: 100,
                 }),
                 memory_peak: None,
+                execution_isa: None,
             }),
             input_materialization_duration: Duration::from_secs(6),
             hashing_duration: Duration::from_secs(7),
@@ -640,6 +641,7 @@ mod tests {
                 time_running: 100,
             }),
             memory_peak: None,
+            execution_isa: None,
         };
         let command_execution_metadata = buck2_data::CommandExecutionMetadata {
             wall_time: Some(prost_types::Duration {

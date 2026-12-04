@@ -56,6 +56,7 @@ where
                             cpu_instructions_kernel: s.cpu_instructions_kernel,
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
+                            execution_isa: s.execution_isa,
                         }
                     }),
                 }),
@@ -127,6 +128,7 @@ where
                             cpu_instructions_kernel: s.cpu_instructions_kernel,
                             userspace_events: s.userspace_events,
                             kernel_events: s.kernel_events,
+                            execution_isa: s.execution_isa,
                         }
                     }),
                 },

@@ -251,6 +251,7 @@ fn collect_output<R: Read>(
         counters: counters
             .and_then(|c| c.collect())
             .map_err(|e| e.to_string()),
+        execution_isa: env::consts::ARCH.to_owned(),
     }
 }
 
@@ -278,7 +279,7 @@ pub fn main() -> anyhow::Result<()> {
     let output = collect_output(status, counters);
 
     // Stack allocate in the happy path.
-    let mut buff = SmallVec::<[u8; MiniperfOutput::EXPECTED_SIZE]>::new();
+    let mut buff = SmallVec::<[u8; MiniperfOutput::EXPECTED_CAPACITY]>::new();
 
     bincode::serde::encode_into_std_write(&output, &mut buff, bincode::config::legacy())
         .with_context(|| format!("Failed to write to `{out:?}`"))?;

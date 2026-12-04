@@ -87,6 +87,26 @@ impl FogVolumeType {
     }
 }
 
+impl ExecutionIsa {
+    /// The execution ISA for an RE worker `arch` property value.
+    pub fn from_arch(arch: &str) -> Option<Self> {
+        match arch {
+            "x86_64" => Some(Self::X8664),
+            "aarch64" => Some(Self::Aarch64),
+            _ => None,
+        }
+    }
+
+    /// The RE worker `arch` property value for this execution ISA.
+    pub fn as_arch(self) -> Option<&'static str> {
+        match self {
+            Self::X8664 => Some("x86_64"),
+            Self::Aarch64 => Some("aarch64"),
+            Self::Unknown => None,
+        }
+    }
+}
+
 impl CallerKind {
     /// Stable lowercase label for caller telemetry.
     pub fn as_str(self) -> &'static str {
@@ -237,6 +257,19 @@ impl fmt::Display for DaemonShutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_execution_isa_arch_mapping() {
+        assert_eq!(ExecutionIsa::from_arch("x86_64"), Some(ExecutionIsa::X8664));
+        assert_eq!(
+            ExecutionIsa::from_arch("aarch64"),
+            Some(ExecutionIsa::Aarch64)
+        );
+        assert_eq!(ExecutionIsa::from_arch("riscv64"), None);
+        assert_eq!(ExecutionIsa::X8664.as_arch(), Some("x86_64"));
+        assert_eq!(ExecutionIsa::Aarch64.as_arch(), Some("aarch64"));
+        assert_eq!(ExecutionIsa::Unknown.as_arch(), None);
+    }
 
     #[test]
     fn test_cpu_counter_from_miniperf_counter() {

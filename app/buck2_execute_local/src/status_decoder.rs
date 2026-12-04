@@ -119,20 +119,33 @@ impl StatusDecoder for MiniperfStatusDecoder {
             format!("Invalid miniperf output at `{}`", self.out_path.display())
         })?;
 
-        match status.raw_exit_code {
+        #[cfg_attr(
+            not(unix),
+            expect(
+                unused_variables,
+                reason = "only the Unix body reads counters and execution_isa"
+            )
+        )]
+        let MiniperfOutput {
+            raw_exit_code,
+            counters,
+            execution_isa,
+        } = status;
+        match raw_exit_code {
             #[allow(unused_variables)]
             Ok(v) => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::ExitStatusExt;
                     let exit_code = default_decode_exit_code(ExitStatus::from_raw(v));
-                    let execution_stats = status.counters.map(|counters| CollectedExecutionStats {
+                    let execution_stats = counters.map(|counters| CollectedExecutionStats {
                         cpu_instructions_user: Some(counters.user_instructions.adjusted_count()),
                         cpu_instructions_kernel: Some(
                             counters.kernel_instructions.adjusted_count(),
                         ),
                         userspace_events: Some(counters.user_instructions.into()),
                         kernel_events: Some(counters.kernel_instructions.into()),
+                        execution_isa: Some(execution_isa),
                     });
 
                     if let Err(e) = execution_stats.as_ref() {

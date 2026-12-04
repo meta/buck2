@@ -4688,6 +4688,12 @@ message CpuCounter {
   uint64 time_running = 3;
 }
 
+enum ExecutionIsa {
+  EXECUTION_ISA_UNKNOWN = 0;
+  EXECUTION_ISA_X86_64 = 1;
+  EXECUTION_ISA_AARCH64 = 2;
+}
+
 message CommandExecutionStats {
   optional uint64 cpu_instructions_user = 1;
   optional uint64 cpu_instructions_kernel = 2;
@@ -4696,6 +4702,10 @@ message CommandExecutionStats {
   /// Peak memory of the execution. On cache hits this describes the original
   /// execution, not this build, so filter on cache status before using it.
   optional uint64 memory_peak = 5;
+  /// ISA of the process that produced these counters. On cache hits and
+  /// deduplicated work this describes the original execution. Unset when the
+  /// execution environment did not report one.
+  optional ExecutionIsa execution_isa = 6;
 }
 
 enum NetworkKind {

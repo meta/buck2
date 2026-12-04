@@ -66,6 +66,7 @@ pub struct CollectedExecutionStats {
     pub cpu_instructions_kernel: Option<u64>,
     pub userspace_events: Option<buck2_data::CpuCounter>,
     pub kernel_events: Option<buck2_data::CpuCounter>,
+    pub execution_isa: Option<String>,
 }
 
 #[derive(Debug)]

@@ -302,6 +302,29 @@ impl DurationSinceIfSet for TTimestamp {
     }
 }
 
+fn execution_isa(meta: &TExecutedActionMetadata) -> Option<i32> {
+    #[cfg(fbcode_build)]
+    {
+        let mut architectures = meta
+            .worker_platform
+            .properties
+            .iter()
+            .filter(|property| property.name == "arch")
+            .map(|property| property.value.as_str());
+        let architecture = architectures.next()?;
+        if architectures.next().is_some() {
+            return None;
+        }
+        buck2_data::ExecutionIsa::from_arch(architecture).map(|isa| isa as i32)
+    }
+    #[cfg(not(fbcode_build))]
+    {
+        let _ = meta;
+        // OSS REAPI metadata does not carry Meta's `worker_platform`; treat ISA as unknown.
+        None
+    }
+}
+
 fn convert_perf_counts(
     meta: &TExecutedActionMetadata,
 ) -> buck2_error::Result<buck2_data::CommandExecutionStats> {
@@ -314,6 +337,7 @@ fn convert_perf_counts(
             userspace_events: userspace_counter.map(Into::into),
             kernel_events: kernel_counter.map(Into::into),
             memory_peak: Some(meta.max_used_mem as u64),
+            execution_isa: execution_isa(meta),
         }
     })
 }
@@ -344,6 +368,10 @@ fn convert_perf_count(
 #[cfg(test)]
 mod tests {
     use remote_execution::TActionResult2;
+    #[cfg(fbcode_build)]
+    use remote_execution::TPlatform;
+    #[cfg(fbcode_build)]
+    use remote_execution::TProperty;
 
     use super::*;
 
@@ -356,7 +384,11 @@ mod tests {
     }
 
     fn executed_metadata() -> TExecutedActionMetadata {
-        TExecutedActionMetadata {
+        #[cfg_attr(
+            not(fbcode_build),
+            expect(unused_mut, reason = "only fbcode_build sets worker_platform")
+        )]
+        let mut meta = TExecutedActionMetadata {
             execution_start_timestamp: ts(110),
             execution_completed_timestamp: ts(140),
             worker_start_timestamp: ts(100),
@@ -369,7 +401,19 @@ mod tests {
             execution_attempts: 2,
             last_queued_timestamp: ts(95),
             ..Default::default()
+        };
+        #[cfg(fbcode_build)]
+        {
+            meta.worker_platform = TPlatform {
+                properties: vec![TProperty {
+                    name: "arch".to_owned(),
+                    value: "x86_64".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
         }
+        meta
     }
 
     #[test]
@@ -390,6 +434,41 @@ mod tests {
             (details.cpu_time_user_us, details.cpu_time_system_us),
             (Some(400), Some(100))
         );
+    }
+
+    #[test]
+    fn test_instruction_counts_keep_actual_worker_isa() {
+        let stats = timing_from_re_metadata(&executed_metadata())
+            .execution_stats
+            .expect("execution metadata should produce stats");
+        #[cfg(fbcode_build)]
+        assert_eq!(
+            stats.execution_isa,
+            Some(buck2_data::ExecutionIsa::X8664 as i32)
+        );
+        #[cfg(not(fbcode_build))]
+        assert_eq!(
+            stats.execution_isa, None,
+            "OSS REAPI metadata carries no worker ISA"
+        );
+
+        #[cfg(fbcode_build)]
+        {
+            let mut ambiguous = executed_metadata();
+            ambiguous.worker_platform.properties.push(TProperty {
+                name: "arch".to_owned(),
+                value: "aarch64".to_owned(),
+                ..Default::default()
+            });
+            assert_eq!(
+                timing_from_re_metadata(&ambiguous)
+                    .execution_stats
+                    .expect("execution metadata should produce stats")
+                    .execution_isa,
+                None,
+                "multiple architecture properties are not an authoritative ISA"
+            );
+        }
     }
 
     #[test]
@@ -442,6 +521,26 @@ mod tests {
             response.re_worker(),
             None,
             "the metadata describes the original execution"
+        );
+        #[cfg(fbcode_build)]
+        assert_eq!(
+            response
+                .timing()
+                .execution_stats
+                .expect("reused result keeps original execution stats")
+                .execution_isa,
+            Some(buck2_data::ExecutionIsa::X8664 as i32),
+            "reused counters keep the original worker ISA"
+        );
+        #[cfg(not(fbcode_build))]
+        assert_eq!(
+            response
+                .timing()
+                .execution_stats
+                .expect("reused result keeps original execution stats")
+                .execution_isa,
+            None,
+            "OSS REAPI metadata carries no worker ISA"
         );
     }
 

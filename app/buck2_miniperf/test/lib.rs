@@ -35,6 +35,7 @@ fn test_miniperf() -> anyhow::Result<()> {
     let (out, _) =
         bincode::serde::decode_from_slice::<MiniperfOutput, _>(&out, bincode::config::legacy())
             .context("Failed to deserialize")?;
+    assert_eq!(out.execution_isa, std::env::consts::ARCH);
 
     // Check that we're within 5%
     assert!(

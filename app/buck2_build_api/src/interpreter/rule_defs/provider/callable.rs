@@ -422,6 +422,7 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
                 ty_provider.clone(),
             )?;
             let ty_callable = ty_provider_callable::<FrozenUserProviderCallable>(
+                &provider_id.name,
                 TypeInstanceId::from_identity(
                     Buck2TypeIdDomain::UserProvider,
                     &(&*provider_id, "callable"),

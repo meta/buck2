@@ -111,6 +111,7 @@ fn builtin_provider_callable_ty<
         .callable()
         .dupe();
     ty_provider_callable::<C>(
+        P::TYPE,
         TypeInstanceId::from_identity(Buck2TypeIdDomain::BuiltinProvider, &(P::TYPE, "callable")),
         ty_callable,
     )

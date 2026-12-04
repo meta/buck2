@@ -17,14 +17,15 @@ use starlark::typing::TyUserParams;
 use starlark::values::StarlarkValue;
 use starlark::values::typing::TypeInstanceId;
 
-/// Type of a provider type, builtin or user. The typechecker tells it from the type of another
-/// provider type by `type_instance_id`.
+/// Type of the provider type that is called `name`, builtin or user. The typechecker tells it
+/// from the type of another provider type by `type_instance_id`.
 pub(crate) fn ty_provider_callable<'v, C: StarlarkValue<'v> + ProviderCallableLike>(
+    name: &str,
     type_instance_id: TypeInstanceId,
     creator_func: TyCallable,
 ) -> buck2_error::Result<Ty> {
     Ok(Ty::user(TyUser::new(
-        C::TYPE.to_owned(),
+        format!("type[{name}]"),
         TyStarlarkValue::new::<C::Type>(),
         type_instance_id,
         TyUserParams {

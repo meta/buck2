@@ -226,7 +226,7 @@ fn test_type_of_a_builtin_provider_type() {
         .unwrap();
 }
 
-/// What the type that the typechecker has for a provider type prints as.
+/// The type that the typechecker has for a provider type prints as the type of the type it is.
 #[test]
 fn test_what_the_type_of_a_provider_type_prints_as() {
     let mut tester = provider_tester();
@@ -245,7 +245,7 @@ fn test_what_the_type_of_a_provider_type_prints_as() {
                 pass
             "#
         ),
-        "Expected type `int` but got `ProviderCallable`",
+        "Expected type `int` but got `type[FooInfo]`",
     );
     tester.run_starlark_bzl_test_expecting_error(
         indoc!(
@@ -260,7 +260,7 @@ fn test_what_the_type_of_a_provider_type_prints_as() {
                 pass
             "#
         ),
-        "Expected type `int` but got `ProviderCallable`",
+        "Expected type `int` but got `type[DefaultInfo]`",
     );
 }
 

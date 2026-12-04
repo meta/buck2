@@ -141,10 +141,17 @@ def _elp_config(ctx):
         raw = tgt.label.raw_target()
         included_labels[_resolve_target_label(raw, alias_map)] = True
 
+    # A target can appear in the dep graph once per configuration: e.g. a
+    # genrule runs an escript as a tool in another configuration, and the
+    # escript's Erlang deps come along in that configuration too. Take
+    # included targets from `included_configured` (the configuration they
+    # were requested in) rather than whichever copy the graph walk hits first.
     all = {}
+    for tgt in ctx.cquery().kind("^(erlang_app|erlang_test)$", included_configured):
+        all[tgt.label.raw_target()] = ("app", tgt.attrs_lazy())
     for tgt in ctx.cquery().kind("^(erlang_app|erlang_test)$", all_targets):
         raw = tgt.label.raw_target()
-        if raw in included_labels:
+        if raw in included_labels and raw not in all:
             all[raw] = ("app", tgt.attrs_lazy())
     for tgt in ctx.cquery().kind("^erlang_app$", all_targets):
         raw = tgt.label.raw_target()

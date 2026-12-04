@@ -121,10 +121,12 @@ import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrFieldAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrFunctionReference
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrRichFunctionReference
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
@@ -1798,6 +1800,20 @@ internal class InlineBodyStage : AbiGenStage {
                   }
                 }
               }
+              is IrFunctionReference -> {
+                (element.symbol as? IrSimpleFunctionSymbol)?.let(::expectFunction)?.let {
+                  element.symbol = actualFunction(it, pluginContext).symbol
+                }
+                (element.reflectionTarget as? IrSimpleFunctionSymbol)?.let(::expectFunction)?.let {
+                  element.reflectionTarget = actualFunction(it, pluginContext).symbol
+                }
+              }
+              is IrRichFunctionReference ->
+                  (element.reflectionTargetSymbol as? IrSimpleFunctionSymbol)
+                      ?.let(::expectFunction)
+                      ?.let {
+                        element.reflectionTargetSymbol = actualFunction(it, pluginContext).symbol
+                      }
               is IrConstructorCall ->
                   expectConstructor(element.symbol)?.let {
                     element.symbol = actualConstructor(it, pluginContext).symbol

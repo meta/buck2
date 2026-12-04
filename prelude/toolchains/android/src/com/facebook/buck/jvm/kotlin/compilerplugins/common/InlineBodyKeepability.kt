@@ -2246,11 +2246,11 @@ class InlineBodyKeepability(
           // compile. The referenced declaration must survive in the ABI with the same signature,
           // and must not be composable: the Compose plugin rewrites composable signatures, which
           // the reference class lowered in the ABI action would not match. A reference to an
-          // `expect` function would name it instead of its `actual` function.
+          // `expect` function is kept as a call to it is (see [isActualKept]): k2-jvm-abi-gen
+          // remaps it to the `actual` function.
           is FirCallableReferenceAccess ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
                 it is FirCallableSymbol<*> &&
-                    !it.unwrapFakeOverrides().fir.status.isExpect &&
                     isLowerableCallee(it.unwrapFakeOverrides(), throughAccessorAllowed = false) &&
                     !hasComposeSignature(it.unwrapFakeOverrides())
               }

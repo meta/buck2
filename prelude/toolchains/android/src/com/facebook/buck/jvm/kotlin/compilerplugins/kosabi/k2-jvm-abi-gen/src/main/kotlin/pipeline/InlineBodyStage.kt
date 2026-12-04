@@ -1461,8 +1461,11 @@ internal class InlineBodyStage : AbiGenStage {
                 ok = false
                 break
               }
+              // A default value names `expect` declarations as a body does.
               irParameter.defaultValue =
-                  pluginContext.irFactory.createExpressionBody(-1, -1, converted)
+                  pluginContext.irFactory.createExpressionBody(-1, -1, converted).also {
+                    remapExpectCalls(it, pluginContext)
+                  }
             }
             ok
           } finally {
@@ -1681,9 +1684,12 @@ internal class InlineBodyStage : AbiGenStage {
     }
   }
 
+  @Suppress("OPT_IN_USAGE_ERROR") // compatValueParameters: see restoreDefaultValues.
   private fun unboundCallee(function: IrSimpleFunction): String? {
     var found: String? = null
-    function.body?.acceptChildren(
+    val roots =
+        listOfNotNull(function.body) + function.compatValueParameters.mapNotNull { it.defaultValue }
+    for (root in roots) root.acceptChildren(
         object : IrElementVisitorVoidCompat() {
           override fun visitElement(element: IrElement) {
             if (found != null) return

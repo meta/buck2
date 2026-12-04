@@ -32,8 +32,10 @@ import org.jetbrains.kotlin.psi.KtDelegatedSuperTypeEntry
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
+import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtNullableType
 import org.jetbrains.kotlin.psi.KtParameterList
+import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.psi.KtSecondaryConstructor
 import org.jetbrains.kotlin.psi.KtSuperTypeCallEntry
 import org.jetbrains.kotlin.psi.KtSuperTypeEntry
@@ -406,10 +408,31 @@ class GenerationContext {
       // in type position is really a class: promote those imports, module-wide and per file, so
       // every consumer resolves the owner. A member never used as a type stays out (top-level
       // consts and funs).
-      this.importedTypes = rawImportedTypes + promoteProvenClassImports(importedDeclarations)
+      // A capitalized name the module declares as a top-level function or property parses as a
+      // class, but it names that declaration: a stub class beside it would make a call of it
+      // ambiguous with the stub's constructor. A name some file uses as a type keeps its stub.
+      val ownCallables =
+          projectFiles.flatMapTo(HashSet()) { file ->
+            val pkg = file.packageFqName.pathSegments().map { it.asString() }
+            file.declarations.mapNotNull { declaration ->
+              declaration
+                  .takeIf { it is KtNamedFunction || it is KtProperty }
+                  ?.name
+                  ?.let { pkg + it }
+            }
+          }
+      fun namesOwnCallable(imp: FullTypeQualifier): Boolean =
+          imp.member == null &&
+              imp.names.size == 1 &&
+              imp.names.first() !in usedUserTypeNames &&
+              imp.pkg + imp.names in ownCallables
+      this.importedTypes =
+          rawImportedTypes.filterNotTo(LinkedHashSet(), ::namesOwnCallable) +
+              promoteProvenClassImports(importedDeclarations)
       this.importedTypesByFile = importsByFile.mapValues { (_, imports) ->
         val quals = imports.mapNotNull { it.toImportedClass() }
-        quals.filterNot { it.isTopLevelDeclaration() }.toSet() + promoteProvenClassImports(quals)
+        quals.filterNot { it.isTopLevelDeclaration() || namesOwnCallable(it) }.toSet() +
+            promoteProvenClassImports(quals)
       }
       this.companionCallableImports =
           importedTypesByFile.values.flatMapTo(mutableSetOf()) { imports ->

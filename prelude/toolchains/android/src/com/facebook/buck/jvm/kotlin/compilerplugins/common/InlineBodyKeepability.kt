@@ -93,6 +93,7 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirClassLikeSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirConstructorSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirRegularClassSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirTypeAliasSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirTypeParameterSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirValueParameterSymbol
@@ -358,6 +359,10 @@ class InlineBodyKeepability(
     // The applicability check's view of a body that only passes a value parameter on (see
     // [passThroughUses]): the class of that parameter's type need not be on the reduced classpath.
     private val passThroughParameters: Boolean = false,
+    // Whether the backend finds the class that actualizes the `expect` class with this class id,
+    // for a kept body that names it. A multiplatform compilation converts a kept body after
+    // actualization, so the body still names the `expect` class. Null: no body names one.
+    private val isExpectClassActualized: ((ClassId) -> Boolean)? = null,
 ) {
   /** The [optInArgumentMarkers] that each function's signature or body carries. */
   val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
@@ -483,6 +488,10 @@ class InlineBodyKeepability(
         rejectDetails[function] = it
         return false
       }
+    }
+    unactualizedExpectClassRejectReason(function)?.let {
+      rejectDetails[function] = it
+      return false
     }
     val visitor = Visitor(function)
     function.accept(visitor)
@@ -1806,6 +1815,72 @@ class InlineBodyKeepability(
 
   /** Why [isKeepable] last failed for [function], if it recorded one. */
   fun keepRejectReason(function: FirFunction): String? = rejectDetails[function]
+
+  /**
+   * The first `expect` class that [function]'s signature or body names (in a type, a cast, a
+   * constructor call) and that [isExpectClassActualized] refuses.
+   */
+  private fun unactualizedExpectClassRejectReason(function: FirFunction): String? {
+    val isActualized = isExpectClassActualized ?: return null
+    var expectClass: ClassId? = null
+    function.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            if (expectClass != null) return
+            expectClass =
+                listOfNotNull(
+                    element.coneTypeOrNull,
+                    (element as? FirExpression)?.let {
+                      runCatching { it.resolvedType }.getOrNull()
+                    },
+                )
+                    .firstNotNullOfOrNull { unactualizedExpectClass(it, isActualized) }
+            element.acceptChildren(this)
+          }
+        },
+    )
+    return expectClass?.let {
+      "not keepable: `expect` class `${it.asString()}` has no `actual` class to name"
+    }
+  }
+
+  private fun unactualizedExpectClass(
+      type: ConeKotlinType,
+      isActualized: (ClassId) -> Boolean,
+      visited: MutableSet<ConeCapturedType> = Collections.newSetFromMap(IdentityHashMap()),
+  ): ClassId? =
+      when (type) {
+        is ConeClassLikeType ->
+            type.lookupTag.classId.takeIf { classId ->
+              !classId.isLocal &&
+                  (session.symbolProvider.getClassLikeSymbolByClassId(classId)
+                          as? FirRegularClassSymbol)
+                      ?.rawStatus
+                      ?.isExpect == true &&
+                  !isActualized(classId)
+            }
+                ?: type.typeArguments.firstNotNullOfOrNull {
+                  (it as? ConeKotlinTypeProjection)?.type?.let { argument ->
+                    unactualizedExpectClass(argument, isActualized, visited)
+                  }
+                }
+        is ConeFlexibleType ->
+            unactualizedExpectClass(type.lowerBound, isActualized, visited)
+                ?: unactualizedExpectClass(type.upperBound, isActualized, visited)
+        is ConeDefinitelyNotNullType ->
+            unactualizedExpectClass(type.original, isActualized, visited)
+        is ConeIntersectionType ->
+            type.intersectedTypes.firstNotNullOfOrNull {
+              unactualizedExpectClass(it, isActualized, visited)
+            }
+        is ConeCapturedType ->
+            if (!visited.add(type)) null
+            else
+                (type.constructor.projection as? ConeKotlinTypeProjection)?.type?.let {
+                  unactualizedExpectClass(it, isActualized, visited)
+                }
+        else -> null
+      }
 
   /**
    * Shapes that the ABI cannot carry as one plain method body: members of interfaces, annotation

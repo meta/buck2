@@ -200,6 +200,9 @@ internal class InlineBodyStage : AbiGenStage {
    */
   private val aliasTargets: MutableMap<ClassId, ClassId> = HashMap()
 
+  /** The `actual` classes of a [multiplatform] module, by class id. */
+  private val actualClasses: MutableSet<ClassId> = HashSet()
+
   /**
    * Whether the module has several fragments (`commonMain`, `jvmMain`), each in its own session.
    */
@@ -358,6 +361,14 @@ internal class InlineBodyStage : AbiGenStage {
               composableBodies = composableInlineBodies != null,
               isActualKept = isActualKept,
               isPlatformFragment = output === analysisResults.outputs.last(),
+              // [remapExpectCalls] names the target of an `actual typealias` it records, or the
+              // module's `actual` class.
+              isExpectClassActualized =
+                  if (multiplatform) {
+                    { it in aliasTargets || it in actualClasses }
+                  } else {
+                    null
+                  },
           )
           if (multiplatform) for (firFile in output.fir) collectActuals(firFile.declarations, rule)
           Triple(output, standInFiles, rule)
@@ -1753,7 +1764,10 @@ internal class InlineBodyStage : AbiGenStage {
             aliasTargets[declaration.symbol.classId] = target.lookupTag.classId
           }
         }
-        is FirRegularClass -> collectActuals(declaration.declarations, rule)
+        is FirRegularClass -> {
+          if (declaration.status.isActual) actualClasses += declaration.symbol.classId
+          collectActuals(declaration.declarations, rule)
+        }
         else -> {}
       }
     }

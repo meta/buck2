@@ -1194,7 +1194,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         }
       }
     }
-    return result
+    return sortedAsTheCompilerReads(
+        result,
+        configuration.getBoolean(CommonConfigurationKeys.DONT_SORT_SOURCE_FILES),
+    ) {
+      it.virtualFile.path
+    }
+        .toMutableList()
   }
 
   /**
@@ -2226,6 +2232,19 @@ enum class ConstTypeHint(
     fun bySimpleName(name: String): ConstTypeHint? = entries.firstOrNull { it.typeName == name }
   }
 }
+
+/**
+ * [items] in the order the compiler analyzes its source files: sorted by path, whatever order the
+ * arguments list them in, unless [dontSortSourceFiles] (`-Xdont-sort-source-files`). Resolution can
+ * depend on that order: the status of an `actual` built-in class of the stdlib (`jvm/builtins`)
+ * must be resolved before a class inheriting it through a Java class is (`ListBuilder` through
+ * `java.util.AbstractList`).
+ */
+internal fun <T> sortedAsTheCompilerReads(
+    items: List<T>,
+    dontSortSourceFiles: Boolean,
+    path: (T) -> String,
+): List<T> = if (dontSortSourceFiles) items else items.sortedBy(path)
 
 internal fun constHintKey(classId: ClassId, constantName: String): String =
     "${classId.asString()}.$constantName"

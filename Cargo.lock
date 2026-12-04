@@ -865,7 +865,7 @@ dependencies = [
  "fbinit",
  "libc",
  "mimalloc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "superconsole",
  "tikv-jemallocator",
  "tokio",
@@ -1445,7 +1445,7 @@ dependencies = [
  "libc",
  "lsp-server",
  "memmap2",
- "nix 0.31.3",
+ "nix 0.32.0",
  "object 0.41.0",
  "pretty_assertions",
  "prost",
@@ -1858,7 +1858,7 @@ dependencies = [
  "indoc",
  "itertools 0.15.0",
  "jiff",
- "nix 0.31.3",
+ "nix 0.32.0",
  "num_enum",
  "pagable",
  "parking_lot 0.13.0",
@@ -2047,7 +2047,7 @@ dependencies = [
  "fbinit",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rand 0.10.3",
  "serde_json",
  "tokio",
@@ -2181,7 +2181,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pagable",
  "prost",
  "prost-types",
@@ -2250,7 +2250,7 @@ dependencies = [
  "buck2_wrapper_common",
  "dupe",
  "futures 0.3.34",
- "nix 0.31.3",
+ "nix 0.32.0",
  "parking_lot 0.13.0",
  "prost",
  "serde_json",
@@ -2505,7 +2505,7 @@ dependencies = [
  "dupe",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pin-project",
  "sysinfo",
  "take_mut",
@@ -2601,7 +2601,7 @@ dependencies = [
  "dupe",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rand 0.10.3",
  "tempfile",
  "tokio",
@@ -2643,7 +2643,7 @@ dependencies = [
  "lock_free_hashtable",
  "memchr",
  "mini_vec",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pagable",
  "ref-cast",
  "serde",
@@ -3141,7 +3141,7 @@ dependencies = [
  "derive_more 2.1.1",
  "dupe",
  "futures 0.3.34",
- "nix 0.31.3",
+ "nix 0.32.0",
  "ref-cast",
  "tokio",
  "tokio-util 0.7.20",
@@ -3399,7 +3399,7 @@ dependencies = [
  "buck2_wrapper_common",
  "futures 0.3.34",
  "libc",
- "nix 0.31.3",
+ "nix 0.32.0",
  "rand 0.10.3",
  "serde_json",
  "tokio",
@@ -3614,7 +3614,7 @@ dependencies = [
  "dirs",
  "dupe",
  "futures 0.3.34",
- "nix 0.31.3",
+ "nix 0.32.0",
  "serde",
  "serde_json",
  "sysinfo",
@@ -7367,6 +7367,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10555,7 +10568,7 @@ dependencies = [
  "crossterm",
  "futures 0.3.34",
  "itertools 0.15.0",
- "nix 0.31.3",
+ "nix 0.32.0",
  "pin-project",
  "take_mut",
  "thiserror 2.0.21",

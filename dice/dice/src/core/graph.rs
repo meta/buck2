@@ -252,10 +252,14 @@ struct Contribution {
     backed_bytes: u64,
 }
 
-/// The page-out candidate and backed-value indexes and the resident / paged-out tallies, kept
-/// in step with the values by [`VersionedGraph::with_values`] so that no operation needs a scan.
+/// What the graph keeps for paging its values out and evicting them: the policy, the page-out
+/// candidate and backed-value indexes and the resident / paged-out tallies, kept in step with
+/// the values by [`VersionedGraph::with_values`] so that no operation needs a scan, and which
+/// keys have had a value evicted.
 #[derive(Default)]
 struct PagableIndex {
+    /// Which values a page-out writes; see [`PageOutPolicy`].
+    page_out_policy: PageOutPolicy,
     /// Keys with at least one page-out candidate, by `DiceKey::index`.
     candidates: BitSet,
     candidate_count: usize,
@@ -265,6 +269,8 @@ struct PagableIndex {
     backed_bytes: u64,
     resident_count: usize,
     paged_out_count: usize,
+    /// Keys that have had a backed value evicted, by `DiceKey::index`.
+    evicted_keys: BitSet,
 }
 
 impl PagableIndex {
@@ -313,11 +319,6 @@ pub(crate) struct VersionedGraph {
     values: KeyVec<KeyValues>,
     #[allocative(skip)]
     index: PagableIndex,
-    /// Keys that have had a backed value evicted, by `DiceKey::index`.
-    #[allocative(skip)]
-    evicted_keys: BitSet,
-    /// Which values a page-out writes; see [`PageOutPolicy`].
-    page_out_policy: PageOutPolicy,
 }
 
 impl VersionedGraph {
@@ -326,8 +327,6 @@ impl VersionedGraph {
             core: CoreState::new(),
             values: KeyVec::default(),
             index: PagableIndex::default(),
-            evicted_keys: BitSet::default(),
-            page_out_policy: PageOutPolicy::default(),
         }
     }
 
@@ -335,7 +334,7 @@ impl VersionedGraph {
     /// candidate index follows values as they arrive and is not rebuilt.
     pub(crate) fn set_page_out_policy(&mut self, policy: PageOutPolicy) {
         debug_assert_eq!(self.index.resident_count + self.index.paged_out_count, 0);
-        self.page_out_policy = policy;
+        self.index.page_out_policy = policy;
     }
 
     pub(crate) fn core(&self) -> &CoreState<DiceEnv> {
@@ -364,22 +363,16 @@ impl VersionedGraph {
 
     /// The one path through which a key's values change, so that the paging index follows.
     fn with_values<R>(&mut self, key: DiceKey, f: impl FnOnce(&mut KeyValues) -> R) -> R {
-        Self::with_values_of(
-            &mut self.values,
-            &mut self.index,
-            self.page_out_policy,
-            key,
-            f,
-        )
+        Self::with_values_of(&mut self.values, &mut self.index, key, f)
     }
 
     fn with_values_of<R>(
         values: &mut KeyVec<KeyValues>,
         index: &mut PagableIndex,
-        policy: PageOutPolicy,
         key: DiceKey,
         f: impl FnOnce(&mut KeyValues) -> R,
     ) -> R {
+        let policy = index.page_out_policy;
         let key_values = values.get_or_insert_with(key, KeyValues::default);
         let before = key_values.contribution(policy);
         let result = f(key_values);
@@ -436,9 +429,8 @@ impl VersionedGraph {
     fn release_unreferenced(&mut self, keys: impl IntoIterator<Item = DiceKey>) {
         let core = &self.core;
         let mut dropped = Vec::new();
-        let policy = self.page_out_policy;
         for key in keys {
-            Self::with_values_of(&mut self.values, &mut self.index, policy, key, |kv| {
+            Self::with_values_of(&mut self.values, &mut self.index, key, |kv| {
                 let (kept, unreferenced): (SmallVec<_>, SmallVec<_>) =
                     std::mem::take(&mut kv.entries)
                         .into_iter()
@@ -553,7 +545,7 @@ impl VersionedGraph {
             .cloned();
         let (cert, value) = match identical {
             Some(cert) => {
-                let policy = self.page_out_policy;
+                let policy = self.index.page_out_policy;
                 let stored = self.with_values(key, |kv| kv.adopt(cert.revision, value, policy));
                 (cert, stored)
             }
@@ -584,7 +576,7 @@ impl VersionedGraph {
                 revision,
             );
         }
-        let policy = self.page_out_policy;
+        let policy = self.index.page_out_policy;
         let value = self.with_values(at.k, |kv| kv.restore(revision, candidate.entry, policy));
         let sources = self.finish_update(at, candidate.cert, invalidation_sources);
         MaybeResidentComputedValue::new(value.into_payload(), sources, revision)
@@ -607,8 +599,7 @@ impl VersionedGraph {
         );
         self.core.write(cert);
         let core = &self.core;
-        let policy = self.page_out_policy;
-        Self::with_values_of(&mut self.values, &mut self.index, policy, key, |kv| {
+        Self::with_values_of(&mut self.values, &mut self.index, key, |kv| {
             kv.entries.retain(|(r, _)| core.is_referenced(key, *r));
         });
         match self.core.lookup(key, at.v) {
@@ -631,7 +622,7 @@ impl VersionedGraph {
             };
             if let Some(kv) = self.values.get(&key) {
                 for value in kv.values() {
-                    if value.is_page_out_candidate(self.page_out_policy) {
+                    if value.is_page_out_candidate(self.index.page_out_policy) {
                         out.push((
                             key,
                             value.as_hydrated().expect("a candidate is resident").dupe(),
@@ -773,7 +764,7 @@ impl VersionedGraph {
                 continue;
             }
             evicted.values += values;
-            if self.evicted_keys.insert(key.index as usize) {
+            if self.index.evicted_keys.insert(key.index as usize) {
                 evicted.first_time += values;
             }
         }
@@ -806,7 +797,7 @@ impl VersionedGraph {
         value: DiceValidValue,
         serialized_bytes: u64,
     ) {
-        let policy = self.page_out_policy;
+        let policy = self.index.page_out_policy;
         self.with_values(key, |kv| {
             if let Some((_, stored)) = kv
                 .entries
@@ -829,7 +820,7 @@ impl VersionedGraph {
         let mut candidates = Vec::new();
         let mut backed = Vec::new();
         for (key, kv) in self.values.iter() {
-            let c = kv.contribution(self.page_out_policy);
+            let c = kv.contribution(self.index.page_out_policy);
             total.resident += c.resident;
             total.paged_out += c.paged_out;
             total.candidates += c.candidates;

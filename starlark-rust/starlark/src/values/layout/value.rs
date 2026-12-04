@@ -67,8 +67,6 @@ use crate::values::ValueError;
 use crate::values::ValueIdentity;
 use crate::values::ValueTyped;
 use crate::values::bool::value::VALUE_FALSE_TRUE;
-use crate::values::dict::Dict;
-use crate::values::dict::value::DictGen;
 use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
 use crate::values::function::BoundMethod;
 use crate::values::function::FUNCTION_TYPE;
@@ -86,19 +84,15 @@ use crate::values::layout::vtable::AValueDynFull;
 use crate::values::layout::vtable::AValueVTable;
 use crate::values::list::value::VALUE_EMPTY_FROZEN_LIST;
 use crate::values::none::none_type::VALUE_NONE;
-use crate::values::range::Range;
 use crate::values::recursive_repr_or_json_guard::JsonStackError;
 use crate::values::recursive_repr_or_json_guard::json_stack_push;
 use crate::values::recursive_repr_or_json_guard::repr_stack_push;
 use crate::values::stack_guard;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::string::str_type::StarlarkStr;
-use crate::values::structs::value::Struct;
 use crate::values::tuple::value::VALUE_EMPTY_TUPLE;
 use crate::values::types::int::inline_int::InlineInt;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
-use crate::values::types::list::value::FrozenListData;
-use crate::values::types::list::value::ListGen;
 use crate::values::types::num::value::NumRef;
 use crate::values::types::tuple::value::Tuple;
 use crate::values::types::type_object::CallableTypeObject;
@@ -619,25 +613,6 @@ impl<'v> Value<'v> {
     /// `x >> other`.
     pub fn right_shift(self, other: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         self.get_ref().right_shift(other, heap)
-    }
-
-    /// Is this type builtin? We perform certain optimizations only on builtin types
-    /// because we know they have well defined semantics.
-    pub(crate) fn is_builtin(self) -> bool {
-        // The list is not comprehensive, this is fine.
-        // If some type is not listed here, some optimizations won't work for this type.
-        self.is_none()
-            || self.is_str()
-            || self.unpack_bool().is_some()
-            || NumRef::unpack_value(self).is_ok_and(|n| n.is_some())
-            || self.downcast_ref::<ListGen<FrozenListData<'v>>>().is_some()
-            || self.downcast_ref::<DictGen<Dict<'v>>>().is_some()
-            || self.downcast_ref::<Tuple<'v>>().is_some()
-            || self.downcast_ref::<Range>().is_some()
-            || self.downcast_ref::<Def<'v>>().is_some()
-            || self.downcast_ref::<NativeFunction<'v>>().is_some()
-            || self.downcast_ref::<CallableTypeObject>().is_some()
-            || self.downcast_ref::<Struct<'v>>().is_some()
     }
 
     /// Can `invoke` be called on this object speculatively?

@@ -15,6 +15,7 @@ use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
@@ -109,19 +110,37 @@ pub struct ArcSerCache {
     /// Arcs written during this page-out, waiting to be bound to their key
     /// until the rows the key depends on have committed. Bound earlier, a later
     /// page-out would reference a row that a discarded queue never wrote.
-    /// Workers push here; `bind_covered` moves entries to `waiting` before it
-    /// scans them, so a scan of everything waiting never holds up a worker.
-    unbound: Mutex<Vec<UnboundArc>>,
+    ///
+    /// A worker pushes an arc before the arc's slot has its result, so that the arc is
+    /// here by the time anything that points to it is handed back. Each worker pushes to
+    /// one of these lists, and a worker that shared a list with another would contend
+    /// with it on every arc. `take_covered` moves entries to `waiting` before it scans
+    /// them, so a scan of everything waiting never holds up a worker.
+    unbound: Box<[IsolatedCacheLine<Mutex<Vec<UnboundArc>>>]>,
+    /// The list of `unbound` that the next worker pushes to.
+    next_unbound: AtomicUsize,
     waiting: Mutex<Vec<UnboundArc>>,
 }
 
 type UnboundArc = (Box<dyn ArcEraseDyn>, DataKey, WriteTicket);
 
+/// How many lists [`ArcSerCache::unbound`] has.
+const UNBOUND_LISTS: usize = 512;
+
+/// Puts `T` on its own 128-byte block, so that a write to it does not invalidate the cache
+/// line that holds its neighbor. 128 bytes covers a 64-byte line and the line that is
+/// prefetched with it.
+#[repr(align(128))]
+struct IsolatedCacheLine<T>(T);
+
 impl ArcSerCache {
     pub fn new() -> Self {
         Self {
             by_type: TypeIdDashMap::default(),
-            unbound: Mutex::new(Vec::new()),
+            unbound: (0..UNBOUND_LISTS)
+                .map(|_| IsolatedCacheLine(Mutex::new(Vec::new())))
+                .collect(),
+            next_unbound: AtomicUsize::new(0),
             waiting: Mutex::new(Vec::new()),
         }
     }
@@ -130,7 +149,9 @@ impl ArcSerCache {
     /// the caller to bind with [`PagableStorage::associate_arc_with_data_key`].
     pub fn take_covered(&self, frontier: &CommitFrontier) -> Vec<(Box<dyn ArcEraseDyn>, DataKey)> {
         let mut waiting = self.waiting.lock();
-        waiting.append(&mut self.unbound.lock());
+        for unbound in &self.unbound {
+            waiting.append(&mut unbound.0.lock());
+        }
         waiting
             .extract_if(.., |(_, _, ticket)| frontier.covers(ticket))
             .map(|(arc, key, _)| (arc, key))
@@ -147,7 +168,9 @@ impl ArcSerCache {
     /// Forgets the arcs still waiting to be bound, for a page-out whose queued
     /// rows are being discarded.
     pub fn discard_unbound(&self) {
-        self.unbound.lock().clear();
+        for unbound in &self.unbound {
+            unbound.0.lock().clear();
+        }
         self.waiting.lock().clear();
     }
 
@@ -205,6 +228,8 @@ pub trait PageOutRoot: Send {
 struct ArcSerCacheLocal<'a> {
     shared: &'a ArcSerCache,
     by_type: HashMap<TypeId, Arc<IdentityDashMap>, BuildHasherDefault<TypeIdHasher>>,
+    /// The list of [`ArcSerCache::unbound`] that this worker pushes to.
+    unbound: &'a Mutex<Vec<UnboundArc>>,
 }
 
 impl<'a> ArcSerCacheLocal<'a> {
@@ -212,12 +237,17 @@ impl<'a> ArcSerCacheLocal<'a> {
         Self {
             shared,
             by_type: HashMap::default(),
+            unbound: &shared.unbound
+                [shared.next_unbound.fetch_add(1, Ordering::Relaxed) % UNBOUND_LISTS]
+                .0,
         }
     }
 
     fn get_or_insert(&mut self, arc: &dyn ArcEraseDyn) -> Arc<ArcSerSlot> {
         let type_id = arc.as_arc_any().type_id();
-        let Self { shared, by_type } = self;
+        let Self {
+            shared, by_type, ..
+        } = self;
         let by_identity = by_type
             .entry(type_id)
             .or_insert_with(|| shared.by_identity(type_id));
@@ -676,13 +706,6 @@ pub trait PagableStorage: Send + Sync + 'static {
             .map(|arc| cache.get_or_insert(&**arc))
             .collect();
 
-        // Holds every arc this item's row references, written here or by
-        // another item still in progress, so that once this item is handed
-        // back and its value evicted, nothing its row references is unbound.
-        let mut written = WrittenArcs {
-            finished,
-            arcs: Vec::new(),
-        };
         let mut arc_rows = 0;
         let mut tasks: Vec<Task> = item_arcs
             .iter()
@@ -705,10 +728,9 @@ pub trait PagableStorage: Send + Sync + 'static {
             match task {
                 Task::Start { arc, slot } => {
                     let Some(slot) = slot.try_claim() else {
-                        let Some((key, ticket)) = slot.wait() else {
+                        if slot.wait().is_none() {
                             return Err(not_written_elsewhere(cancelled));
-                        };
-                        written.arcs.push((arc, key, ticket));
+                        }
                         continue;
                     };
 
@@ -757,34 +779,14 @@ pub trait PagableStorage: Send + Sync + 'static {
                 } => {
                     let (key, ticket) = resolve_and_store(self, data, &child_slots, cancelled)?;
                     arc_rows += 1;
+                    cache.unbound.lock().push((arc, key, ticket));
                     slot.set_success(key, ticket);
-                    written.arcs.push((arc, key, ticket));
                 }
             }
         }
 
         let (key, ticket) = resolve_and_store(self, item_data, &item_slots, cancelled)?;
         Ok((key, ticket, arc_rows + 1))
-    }
-}
-
-/// The arcs an item has written, or has waited for another item to write. They go to
-/// the cache's list of arcs to bind when this is dropped.
-///
-/// Once per item, because a page-out writes about twenty arc rows per value, and a push
-/// per arc from every worker contends on one lock. However the item ends, because the
-/// row of an item that is handed back can reference an arc written by an item that
-/// then fails or is cancelled.
-struct WrittenArcs<'a> {
-    finished: &'a ArcSerCache,
-    arcs: Vec<UnboundArc>,
-}
-
-impl Drop for WrittenArcs<'_> {
-    fn drop(&mut self) {
-        if !self.arcs.is_empty() {
-            self.finished.unbound.lock().append(&mut self.arcs);
-        }
     }
 }
 

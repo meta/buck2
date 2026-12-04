@@ -241,7 +241,7 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
         ),
         "dex_compression": attrs.option(attrs.enum(DexStore), default = None, doc = ""),
         "disable_pre_dex": attrs.bool(default = False, doc = ""),
-        "duplicate_class_checker_enabled": attrs.bool(default = False, doc = ""),
+        "duplicate_class_checker_enabled": attrs.bool(default = True, doc = ""),
         "duplicate_resource_behavior": attrs.enum(
             DuplicateResourceBehaviour,
             default = "allow_by_default",

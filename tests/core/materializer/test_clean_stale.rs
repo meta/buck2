@@ -11,6 +11,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -88,6 +89,44 @@ fn golden_audit_entries(entries: &[String], rel_path: &str) {
         .replace_all(&output, "retrieved <AGE> ago with ttl = <TTL>")
         .into_owned();
     golden(&sanitize_hashes(&output), rel_path);
+}
+
+/// How long a scheduled clean gets. One under the adaptive low-disk policy syncs the filesystem
+/// that holds buck-out, however busy that filesystem is.
+const SCHEDULED_CLEAN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Waits for a scheduled clean to delete `path`.
+async fn wait_for_scheduled_clean_of(path: &Path) -> anyhow::Result<()> {
+    let start = Instant::now();
+    while tokio::fs::try_exists(path).await? {
+        anyhow::ensure!(
+            Instant::now() - start < SCHEDULED_CLEAN_TIMEOUT,
+            "No scheduled clean deleted `{}` within {} seconds",
+            path.display(),
+            SCHEDULED_CLEAN_TIMEOUT.as_secs()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Waits until a scheduled clean that scanned buck-out after this call has finished.
+///
+/// A clean deletes what it finds in buck-out that the materializer does not track. Cleans run
+/// one at a time, and each scans before it deletes: the clean that deletes the second file
+/// scanned after this call, and it has finished once another has deleted the third.
+async fn wait_for_scheduled_clean(buck: &Buck) -> anyhow::Result<()> {
+    let untracked = buck
+        .cwd()
+        .join("buck-out")
+        .join("v2")
+        .join("art")
+        .join("untracked");
+    for _ in 0..3 {
+        tokio::fs::write(&untracked, "").await?;
+        wait_for_scheduled_clean_of(&untracked).await?;
+    }
+    Ok(())
 }
 
 fn unix_time(time: SystemTime) -> anyhow::Result<u64> {
@@ -401,11 +440,8 @@ clean_stale_period_hours = 0.0001
     buck.kill().await?;
     // Create a new daemon and build something else (could be any command that starts a daemon).
     buck.build(&["//declared:declared"]).await?;
-    // Wait for at least one clean to run (but should have finished multiple cleans).
-    tokio::time::sleep(Duration::from_secs(3)).await;
     // Original output should be cleaned.
-    assert!(!output.exists());
-    Ok(())
+    wait_for_scheduled_clean_of(&output).await
 }
 
 #[buck_test]
@@ -456,11 +492,8 @@ clean_stale_low_disk_artifact_ttl_hours = 0.0
     buck.kill().await?;
     // Create a new daemon and build something else (could be any command that starts a daemon).
     buck.build(&["//declared:declared"]).await?;
-    // Wait for at least one clean to run (but should have finished multiple cleans).
-    tokio::time::sleep(Duration::from_secs(3)).await;
     // Original output should be cleaned.
-    assert!(!output.exists());
-    Ok(())
+    wait_for_scheduled_clean_of(&output).await
 }
 
 #[buck_test]
@@ -488,9 +521,7 @@ clean_stale_low_disk_adaptive_min_ttl_hours = 0
     assert!(output.exists());
     buck.kill().await?;
     buck.build(&["//declared:declared"]).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(!output.exists());
-    Ok(())
+    wait_for_scheduled_clean_of(&output).await
 }
 
 #[buck_test]
@@ -519,7 +550,7 @@ clean_stale_low_disk_adaptive_min_ttl_hours = 0
     assert!(output.exists());
     buck.kill().await?;
     buck.build(&["//declared:declared"]).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_for_scheduled_clean(buck).await?;
     assert!(output.exists());
     Ok(())
 }
@@ -551,7 +582,7 @@ clean_stale_low_disk_adaptive_min_ttl_hours = 24
     assert!(output.exists());
     buck.kill().await?;
     buck.build(&["//declared:declared"]).await?;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    wait_for_scheduled_clean(buck).await?;
     assert!(output.exists());
     Ok(())
 }

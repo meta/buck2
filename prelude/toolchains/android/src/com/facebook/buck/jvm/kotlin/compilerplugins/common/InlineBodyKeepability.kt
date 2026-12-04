@@ -50,6 +50,7 @@ import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
 import org.jetbrains.kotlin.fir.declarations.FirValueParameter
 import org.jetbrains.kotlin.fir.declarations.utils.effectiveVisibility
 import org.jetbrains.kotlin.fir.declarations.utils.isConst
+import org.jetbrains.kotlin.fir.declarations.utils.isExpect
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.declarations.utils.isInlineOrValue
 import org.jetbrains.kotlin.fir.declarations.utils.isSuspend
@@ -354,6 +355,9 @@ class InlineBodyKeepability(
     // Whether the session analyzes the platform fragment (`jvmMain`) or a single-fragment module,
     // rather than a fragment that the platform one refines (`commonMain`).
     private val isPlatformFragment: Boolean = true,
+    // The applicability check's view of a body that only passes a value parameter on (see
+    // [passThroughUses]): the class of that parameter's type need not be on the reduced classpath.
+    private val passThroughParameters: Boolean = false,
 ) {
   /** The [optInArgumentMarkers] that each function's signature or body carries. */
   val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
@@ -1424,6 +1428,130 @@ class InlineBodyKeepability(
     return found
   }
 
+  /** The value parameters of a function that its body only passes on, with their uses. */
+  private class PassThroughUses(val typeRefs: Set<FirTypeRef>, val accesses: Set<FirExpression>) {
+    companion object {
+      val NONE = PassThroughUses(emptySet(), emptySet())
+    }
+  }
+
+  /**
+   * The value parameters of [function] whose type is a library class that [isAllowedClass] rejects
+   * but that [function]'s body only passes on, unchanged, as an argument of a call to a function
+   * that is not inline: the parameter's declared type and its reads.
+   *
+   * Such a class reaches the compiled body only in the descriptors of [function] and of the callee,
+   * which are signatures of their own, never as a class constant (a cast, an `is` check, a class
+   * literal, a member access or an array of it), so the source-only ABI compiles the body the full
+   * compile compiles when a Kosabi stub of the class has the class's JVM name. The class must
+   * therefore be a top-level class or interface that is not a value class, written without a
+   * typealias, outside `kotlin` and the Kotlin types mapped to Java ones; its type arguments must
+   * pass [isAllowedType]. The parameter qualifies only when every read of it is such an argument: a
+   * vararg or spread argument, a read in a lambda that is not inlined or in an anonymous object, a
+   * receiver, a smart cast and any other use leave it to the usual rules.
+   */
+  private fun passThroughUses(function: FirFunction): PassThroughUses {
+    val candidates =
+        function.valueParameters.filter { isPassThroughType(it.returnTypeRef) }.map { it.symbol }
+    if (candidates.isEmpty()) return PassThroughUses.NONE
+    val reads = IdentityHashMap<FirValueParameterSymbol, MutableList<FirExpression>>()
+    // Read in a lambda that is not inlined, or in an anonymous object.
+    val readNested: MutableSet<FirValueParameterSymbol> =
+        Collections.newSetFromMap(IdentityHashMap())
+    val passed: MutableSet<FirExpression> = Collections.newSetFromMap(IdentityHashMap())
+    val inlinedLambdas: MutableSet<FirAnonymousFunction> =
+        Collections.newSetFromMap(IdentityHashMap())
+    function.acceptChildren(
+        object : FirVisitorVoid() {
+          var nested = 0
+
+          override fun visitElement(element: FirElement) {
+            if (element is FirFunctionCall) {
+              collectInlinedLambdas(element, inlinedLambdas)
+              if (nested == 0) collectPassedParameterReads(element, passed)
+            }
+            if (element is FirQualifiedAccessExpression) {
+              val symbol = (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+              if (symbol is FirValueParameterSymbol && symbol in candidates) {
+                reads.getOrPut(symbol) { mutableListOf() } += element
+                if (nested > 0) readNested += symbol
+              }
+            }
+            val opens =
+                element is FirAnonymousObject ||
+                    (element is FirAnonymousFunction && element !in inlinedLambdas)
+            if (opens) nested++
+            element.acceptChildren(this)
+            if (opens) nested--
+          }
+        },
+    )
+    val typeRefs: MutableSet<FirTypeRef> = Collections.newSetFromMap(IdentityHashMap())
+    val accesses: MutableSet<FirExpression> = Collections.newSetFromMap(IdentityHashMap())
+    for (parameter in candidates) {
+      val uses = reads[parameter].orEmpty()
+      if (parameter in readNested || uses.any { it !in passed }) continue
+      typeRefs += parameter.fir.returnTypeRef
+      accesses += uses
+    }
+    return PassThroughUses(typeRefs, accesses)
+  }
+
+  /**
+   * The plain reads of a value parameter that [call] passes as an argument (see [passThroughUses]).
+   */
+  private fun collectPassedParameterReads(call: FirFunctionCall, into: MutableSet<FirExpression>) {
+    val callee = (call.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol ?: return
+    val notInline =
+        callee is FirConstructorSymbol || (callee is FirNamedFunctionSymbol && !callee.isInline)
+    if (!notInline) return
+    for ((argument, parameter) in call.resolvedArgumentMapping ?: return) {
+      if (parameter.isVararg) continue
+      val expression =
+          if (argument is FirWrappedArgumentExpression) {
+            if (argument.isSpread) continue
+            argument.expression
+          } else {
+            argument
+          }
+      if (
+          expression is FirQualifiedAccessExpression &&
+              expression.explicitReceiver == null &&
+              expression.dispatchReceiver == null &&
+              expression.extensionReceiver == null &&
+              (expression.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol is
+                  FirValueParameterSymbol
+      ) {
+        into += expression
+      }
+    }
+  }
+
+  private fun isPassThroughType(typeRef: FirTypeRef): Boolean {
+    if (typeRef !is FirResolvedTypeRef) return false
+    val type = typeRef.coneType as? ConeClassLikeType ?: return false
+    if (type is ConeErrorType || type.attributes[AbbreviatedTypeAttribute::class] != null) {
+      return false
+    }
+    val classId = type.lookupTag.classId
+    if (classId.isLocal || classId.outerClassId != null) return false
+    val fqName = classId.asSingleFqName()
+    if (
+        fqName.startsWith(Name.identifier("kotlin")) ||
+            JavaToKotlinClassMap.mapKotlinToJava(fqName.toUnsafe()) != null
+    ) {
+      return false
+    }
+    val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId) ?: return false
+    if (symbol.origin.fromSource || isOwnDeclaration(symbol, session)) return false
+    val klass = symbol.fir as? FirRegularClass ?: return false
+    if (klass.classKind != ClassKind.CLASS && klass.classKind != ClassKind.INTERFACE) return false
+    if (klass.isInlineOrValueCompat || klass.isExpect) return false
+    return type.typeArguments.all {
+      it is ConeStarProjection || (it is ConeKotlinTypeProjection && isAllowedType(it.type))
+    }
+  }
+
   private fun collectInlinedLambdas(call: FirFunctionCall, into: MutableSet<FirAnonymousFunction>) {
     val callee = (call.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol ?: return
     val isInline =
@@ -2155,6 +2283,8 @@ class InlineBodyKeepability(
     // Whether the visit is inside a value parameter: its default value converts without
     // `foldOwnConsts`.
     private var inValueParameter = 0
+    private val passThrough: PassThroughUses =
+        if (passThroughParameters) passThroughUses(function) else PassThroughUses.NONE
     // The class references of the annotations written on the types visited so far (`@A T`).
     private val typeAnnotationClassRefs: MutableSet<FirTypeRef> =
         Collections.newSetFromMap(IdentityHashMap())
@@ -2175,9 +2305,11 @@ class InlineBodyKeepability(
         element !is FirErrorExpression &&
             (element !is FirErrorTypeRef || isInvisibleTypeAnnotationClass(element)) &&
             (element !is FirResolvedTypeRef ||
+                element in passThrough.typeRefs ||
                 (isAllowedType(element.coneType) && isAllowedWrittenAliases(element))) &&
             (element !is FirFunctionCall || isAllowedConstructorAlias(element)) &&
             (element !is FirExpression ||
+                element in passThrough.accesses ||
                 runCatching { element.resolvedType }.getOrNull()?.let(::isAllowedType) == true) &&
             (element !is FirQualifiedAccessExpression ||
                 listOfNotNull(element.dispatchReceiver, element.extensionReceiver).all {

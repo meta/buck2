@@ -140,6 +140,30 @@ mod tests {
         );
     }
 
+    /// A record type and an enum type that have no name: they were never assigned to a
+    /// global.
+    #[test]
+    fn test_record_and_enum_types_without_a_name() {
+        assert::is_true("isinstance([record(a = int)][0], type)");
+        assert::is_true("isinstance([enum('a', 'b')][0], type)");
+        assert::fail(
+            "eval_type([record(a = int)][0])",
+            "Type `record(a=field(int))` is not a valid type annotation",
+        );
+        assert::fail(
+            "eval_type([enum('a', 'b')][0])",
+            "Type `enum(\"a\", \"b\")` is not a valid type annotation",
+        );
+        assert::fail(
+            "isinstance(1, [record(a = int)][0])",
+            "Type `record(a=field(int))` is not a valid type annotation",
+        );
+        assert::fail(
+            "list[[enum('a', 'b')][0]]",
+            "Type `enum(\"a\", \"b\")` is not a valid type annotation",
+        );
+    }
+
     /// What a type object answers to `[]`.
     #[test]
     fn test_type_parameters() {

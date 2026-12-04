@@ -16,12 +16,14 @@
 //! page-out scheduling — lives in [`crate::paging`].
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use buck2_cli_proto::HydrationSubcommand;
 use buck2_core::logging::log_file::TracingLogFile;
 use buck2_error::ErrorTag;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_events::dispatch::span_async;
+use buck2_execute::blob_store::BlobStore;
 use buck2_execute::materialize::materializer::HasMaterializer;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_server_ctx::commands::command_end;
@@ -143,12 +145,20 @@ impl HydrationServerCommand {
                 Ok(buck2_cli_proto::HydrationResponse::default())
             }
             HydrationSubcommand::Evict | HydrationSubcommand::EvictLru => {
-                let (evicted, dep_file_entries) =
-                    if self.subcommand == HydrationSubcommand::EvictLru {
-                        evict_lru_measured(&self.dice, &self.eviction_gate).await?
-                    } else {
-                        evict_backed_measured(&self.dice, &self.eviction_gate).await
-                    };
+                let (evicted, dep_file_entries) = if self.subcommand == HydrationSubcommand::Evict {
+                    let start = Instant::now();
+                    let spill = BlobStore::global().evict_deferred_writes().await;
+                    let spill_ms = (Instant::now() - start).as_millis();
+                    // Purge what both stores freed, even when a pack write failed.
+                    let evicted = evict_backed_measured(&self.dice, &self.eviction_gate).await;
+                    let (blobs, bytes) = spill?;
+                    server_ctx.events().console_message(format!(
+                        "spilled {blobs} deferred writes ({bytes} compressed bytes) in {spill_ms} ms"
+                    ));
+                    evicted
+                } else {
+                    evict_lru_measured(&self.dice, &self.eviction_gate).await?
+                };
                 Ok(buck2_cli_proto::HydrationResponse {
                     summary: Some(format!(
                         "evicted {evicted} backed DICE values and {dep_file_entries} dep-file entries\n"

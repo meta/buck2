@@ -56,6 +56,8 @@ use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::with_dispatcher_async;
 use buck2_events::metadata;
+use buck2_execute::blob_store::BlobStore;
+use buck2_execute::blob_store::PackReadStats;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_hash::IntentionallyStdHashMap;
 use buck2_util::process_stats::process_stats;
@@ -96,6 +98,7 @@ pub(crate) struct PagingManager {
     page_in_baseline: IntentionallyStdHashMap<String, buck2_data::DicePageInKeyTypeStats>,
     /// `None` when pagable storage is not configured.
     data_key_io_baseline: Option<StorageIoSnapshot>,
+    pack_read_baseline: PackReadStats,
     /// `None` when pagable storage is not configured.
     eviction_baseline: Option<EvictionSnapshot>,
     _eviction_gate: EvictionGateCommand,
@@ -110,6 +113,7 @@ impl PagingManager {
         let page_in_baseline = page_in_proto_map(&tenant);
         let dice = tenant.dice_manager.unsafe_dice();
         let data_key_io_baseline = dice.storage_io_metrics();
+        let pack_read_baseline = BlobStore::global().pack_read_stats();
         let eviction_baseline = dice.eviction_metrics();
         let _eviction_gate = tenant.eviction_gate.command_started();
         PagingManager {
@@ -118,6 +122,7 @@ impl PagingManager {
             total_disk_space_bytes,
             page_in_baseline,
             data_key_io_baseline,
+            pack_read_baseline,
             eviction_baseline,
             _eviction_gate,
         }
@@ -139,6 +144,9 @@ impl PagingManager {
         let memory = dice.paging_memory_metrics();
         let delta = cumulative.map(|c| c.since(self.data_key_io_baseline.unwrap_or(c)));
         let evictions = self.command_evictions();
+        let pack_reads = BlobStore::global()
+            .pack_read_stats()
+            .since(self.pack_read_baseline);
         buck2_data::PagingSummary {
             dice_page_in_by_key_type,
             paging_db_size_bytes: measured_db_size_bytes(dice.paging_db_size_bytes()),
@@ -164,6 +172,9 @@ impl PagingManager {
             paging_evicted_count: evictions.map(|e| e.values_evicted),
             paging_evicted_bytes: evictions.and_then(|e| e.bytes_evicted),
             paging_evictable_bytes: Some(counts.backed_bytes),
+            blob_store_packed_served_files: Some(pack_reads.served_files),
+            blob_store_packed_read_bytes: Some(pack_reads.compressed_bytes),
+            blob_store_packed_materialize_us: Some(pack_reads.materialize_us),
         }
     }
 
@@ -369,8 +380,9 @@ impl PagingWork {
     }
 
     /// Whether this work evicts backed values of the graph under `policy`. What a dep-file
-    /// cache can get back from disk is evicted with them: all of it, also where the graph
-    /// keeps its recently used values, since the cache does not record when an entry was used.
+    /// cache can get back from disk is evicted with them, as are the deferred writes in packs:
+    /// all of it, also where the graph keeps its recently used values, since neither records
+    /// when it was last used.
     fn evicts(self, policy: Option<EvictionPolicy>) -> bool {
         match policy {
             // Values leave memory as the rows a page-out writes commit.
@@ -405,6 +417,20 @@ async fn run_paging(
         dice.page_out_cancellable(cancelled, dep_file_entries)
             .await
             .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))?;
+        // Deferred writes need their own disk backing before eviction. Packing them here
+        // shares the page-out's disk-space check with DICE values.
+        if !cancelled() {
+            // A failed pack retains its resident blobs. Other stores can still reclaim their
+            // backed entries, and a later page-out can retry the pack.
+            match BlobStore::global().page_out_deferred_writes().await {
+                Ok((blobs, bytes)) => {
+                    tracing::info!(
+                        "Put {blobs} deferred writes ({bytes} compressed bytes) in packs"
+                    );
+                }
+                Err(e) => tracing::warn!("Failed to page out deferred writes: {e:#}"),
+            }
+        }
     }
     let reclaimed = if matches!(work, PagingWork::Reclaim | PagingWork::PageOutAndReclaim) {
         dice.reclaim(ReclaimOptions::default(), cancelled).await
@@ -412,14 +438,14 @@ async fn run_paging(
         0
     };
     // Not after a cancelled page-out: a command is running by then.
-    let dep_file_entries = if work.evicts(dice.eviction_policy()) && !cancelled() {
-        let evicted = gate.evict_dep_files();
-        tracing::info!("Evicted {evicted} dep-file entries");
+    let off_graph = if work.evicts(dice.eviction_policy()) && !cancelled() {
+        let evicted = gate.evict_off_graph();
+        tracing::info!("Evicted {} dep-file entries", evicted.dep_file_entries);
         evicted
     } else {
-        0
+        OffGraphEvictions::default()
     };
-    if work == PagingWork::Reclaim && reclaimed == 0 && dep_file_entries == 0 {
+    if work == PagingWork::Reclaim && reclaimed == 0 && off_graph == OffGraphEvictions::default() {
         return Ok(());
     }
 
@@ -1038,11 +1064,21 @@ impl EvictionGate {
         state.dep_files.iter().filter_map(Weak::upgrade).collect()
     }
 
-    /// Evicts from every tenant's dep-file cache what it can get back from disk (see
-    /// [`DepFileCache::evict`]). Returns how many entries that touched.
-    fn evict_dep_files(&self) -> u64 {
+    /// Evicts what can be got back from disk besides the graph's values: what every tenant's
+    /// dep-file cache can (see [`DepFileCache::evict`]), and the bytes of the deferred writes a
+    /// page-out has put in packs (see [`BlobStore::evict_backed_deferred_writes`]). Those are the
+    /// process's, so any engine's eviction drops all of them.
+    fn evict_off_graph(&self) -> OffGraphEvictions {
         // Not under the lock, which a starting command takes: an eviction goes over a whole cache.
-        self.dep_files().iter().map(|cache| cache.evict()).sum()
+        let dep_file_entries = self.dep_files().iter().map(|cache| cache.evict()).sum();
+        let (deferred_writes, bytes) = BlobStore::global().evict_backed_deferred_writes();
+        if deferred_writes > 0 {
+            tracing::info!("Evicted {deferred_writes} deferred writes ({bytes} compressed bytes)");
+        }
+        OffGraphEvictions {
+            dep_file_entries,
+            deferred_writes,
+        }
     }
 
     /// What every tenant's dep-file cache has for a page-out to `storage` to write (see
@@ -1057,6 +1093,13 @@ impl EvictionGate {
             .flat_map(|cache| cache.entries_to_page_out(storage));
         roots.collect()
     }
+}
+
+/// What [`EvictionGate::evict_off_graph`] took out of memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OffGraphEvictions {
+    dep_file_entries: u64,
+    deferred_writes: u64,
 }
 
 /// A running command, registered with an [`EvictionGate`].
@@ -1093,20 +1136,20 @@ pub(crate) fn spawn_evict_on_memory_pressure(
 /// have had their eviction.
 ///
 /// Where the policy has the onset evict backed values of the graph, it also evicts what the
-/// dep-file caches of the engine's tenants can get back from disk: all of it, also under the
-/// `lru` strategy, which keeps the graph's recently used values. Not under a policy that evicts
-/// at idle.
+/// dep-file caches of the engine's tenants can get back from disk, and the deferred writes in
+/// packs: all of it, also under the `lru` strategy, which keeps the graph's recently used values.
+/// Not under a policy that evicts at idle.
 pub(crate) async fn evict_at_memory_pressure_onset(dice: &Arc<Dice>, gate: &EvictionGate) {
     if !gate.try_evict() {
         tracing::debug!("Skipping eviction: this command has already evicted once");
         return;
     }
-    let evicts_dep_files = dice
+    let evicts_off_graph = dice
         .eviction_policy()
         .is_some_and(EvictionPolicy::evicts_on_memory_pressure);
     measure_eviction(dice, gate, async {
-        let dep_file_entries = if evicts_dep_files {
-            gate.evict_dep_files()
+        let dep_file_entries = if evicts_off_graph {
+            gate.evict_off_graph().dep_file_entries
         } else {
             0
         };
@@ -1118,12 +1161,13 @@ pub(crate) async fn evict_at_memory_pressure_onset(dice: &Arc<Dice>, gate: &Evic
     .await;
 }
 
-/// Evicts an engine's backed values, and what the dep-file caches of its tenants can get back
-/// from disk, and returns the freed memory to the OS, logging what it moved. `gate` is the
-/// engine's. Returns how many values were evicted, and how many dep-file entries.
+/// Evicts an engine's backed values, what the dep-file caches of its tenants can get back from
+/// disk and the deferred writes in packs, and returns the freed memory to the OS, logging what it
+/// moved. `gate` is the engine's. Returns how many values were evicted, and how many dep-file
+/// entries.
 pub(crate) async fn evict_backed_measured(dice: &Arc<Dice>, gate: &EvictionGate) -> (u64, u64) {
     measure_eviction(dice, gate, async {
-        let dep_file_entries = gate.evict_dep_files();
+        let dep_file_entries = gate.evict_off_graph().dep_file_entries;
         (dice.evict_backed().await, dep_file_entries)
     })
     .await
@@ -1146,7 +1190,7 @@ pub(crate) async fn evict_lru_measured(
         ));
     }
     Ok(measure_eviction(dice, gate, async {
-        let dep_file_entries = gate.evict_dep_files();
+        let dep_file_entries = gate.evict_off_graph().dep_file_entries;
         (
             dice.reclaim(ReclaimOptions::default(), || false).await,
             dep_file_entries,

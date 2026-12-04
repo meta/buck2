@@ -19,22 +19,30 @@
 //! CAS is not known to hold, and start empty with every daemon. The stash takes content that is
 //! on disk already, an action's output, by the cheapest link the filesystem has; the memory takes
 //! content an action made and nothing has asked for on disk, a deferred write. Either insertion
-//! puts the content under a nonce of its own and commits by recording it on the digest's entry in
-//! one atomic step; a second insertion of the same digest finds the record and removes its own.
+//! uses a nonce of its own and commits by recording it on the digest's entry in one atomic step.
+//! Only the winning insertion keeps its content.
 //! The record leaves the entry when the entry leaves the table, at the last handle's drop or at a
 //! walk, or when a CAS expiration is recorded for the blob, and the interner hands it to the
 //! collector of whichever place made it, by the id in its nonce: the stash's unlinks the file,
 //! the memory's drops the bytes. Nothing coordinates beyond that, and nothing reads the
 //! directory: what the table does not record is in neither.
+//!
+//! A page-out can also put a deferred write in a range of an anonymous file in the stash, and keep
+//! its bytes until an eviction drops them, after which it is read from the range. Its nonce stays
+//! the same, so concurrent readers and the collector use the same record on either side of each
+//! transition.
 
 use std::collections::hash_map::RandomState;
 use std::fs::File;
 use std::hash::BuildHasher;
+use std::io::Write;
+use std::mem;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use buck2_common::cas_digest::CasDigestConfig;
@@ -125,6 +133,26 @@ pub struct BlobStoreStats {
     pub memory_served: u64,
 }
 
+/// Successful reads from local packs, measured after the output has been written.
+#[derive(Clone, Copy, Default)]
+pub struct PackReadStats {
+    pub served_files: u64,
+    pub compressed_bytes: u64,
+    pub materialize_us: u64,
+}
+
+impl PackReadStats {
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            served_files: self.served_files.saturating_sub(earlier.served_files),
+            compressed_bytes: self
+                .compressed_bytes
+                .saturating_sub(earlier.compressed_bytes),
+            materialize_us: self.materialize_us.saturating_sub(earlier.materialize_us),
+        }
+    }
+}
+
 #[derive(buck2_error::Error, Debug)]
 enum BlobStoreError {
     /// A source file whose content is not what the build was told: the user's doing.
@@ -177,6 +205,9 @@ struct Counters {
     memory_entries: AtomicU64,
     memory_bytes: AtomicU64,
     memory_served: AtomicU64,
+    packed_served: AtomicU64,
+    packed_read_bytes: AtomicU64,
+    packed_materialize_us: AtomicU64,
 }
 
 impl Counters {
@@ -228,8 +259,10 @@ impl BlobStore {
         interner.add_stash_collector(memory.nonces.id, {
             let (memory, counters) = (memory.dupe(), counters.dupe());
             Box::new(move |_digest, record| {
-                if let Some(blob) = memory.remove(record) {
-                    counters.memory_forgotten(blob.len() as u64);
+                if let Some(blob) = memory.remove(record)
+                    && let Some(bytes) = blob.in_memory()
+                {
+                    counters.memory_forgotten(bytes.len() as u64);
                 }
             })
         });
@@ -314,6 +347,14 @@ impl BlobStore {
             memory_entries: self.counters.memory_entries.load(Ordering::Relaxed),
             memory_bytes: self.counters.memory_bytes.load(Ordering::Relaxed),
             memory_served: self.counters.memory_served.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn pack_read_stats(&self) -> PackReadStats {
+        PackReadStats {
+            served_files: self.counters.packed_served.load(Ordering::Relaxed),
+            compressed_bytes: self.counters.packed_read_bytes.load(Ordering::Relaxed),
+            materialize_us: self.counters.packed_materialize_us.load(Ordering::Relaxed),
         }
     }
 
@@ -467,13 +508,8 @@ impl BlobStore {
             }
             .into());
         }
-        let (record, compressed_bytes) = self.memory.insert(content, executable)?;
-        if digest.register_stash(record) {
-            self.counters.memory_recorded(compressed_bytes);
-        } else {
-            self.memory.remove(record);
-        }
-        Ok(())
+        self.memory
+            .insert(digest, content, executable, &self.counters)
     }
 
     /// The whole of an insertion into the stash: the file under a name of its own, then the
@@ -502,6 +538,79 @@ impl BlobStore {
         Ok(())
     }
 
+    /// Packs resident deferred writes and keeps their bytes until
+    /// [`Self::evict_backed_deferred_writes`]. A CAS confirmation racing an insertion can cause
+    /// us to pack a blob already in CAS. [`Self::walk`] collects that redundant local record.
+    /// Returns the packed count and compressed size.
+    pub async fn page_out_deferred_writes(&self) -> buck2_error::Result<(u64, u64)> {
+        let Some(attached) = self.stash.get() else {
+            return Ok((0, 0));
+        };
+        if self.counters.memory_entries.load(Ordering::Relaxed) == 0 {
+            return Ok((0, 0));
+        }
+        attached
+            .blocking
+            .execute_io_inline(|| {
+                // Drop the iterator's shard locks before a batch flush writes the pack and
+                // takes write locks on the same map to publish its ranges.
+                let nonces: Vec<_> = self
+                    .memory
+                    .blobs
+                    .iter()
+                    .filter(|blob| matches!(blob.value(), DeferredBlob::Resident(_)))
+                    .map(|blob| *blob.key())
+                    .collect();
+                let mut batch = PackBatch::default();
+                let mut packed = (0, 0);
+                for nonce in nonces {
+                    if let Some(blob) = self.memory.blobs.get(&nonce)
+                        && let DeferredBlob::Resident(bytes) = blob.value()
+                    {
+                        batch.push(nonce, bytes);
+                    }
+                    // Bound duplicate bytes and disk retained by a single surviving range. An
+                    // individual frame can exceed the target and is always kept intact.
+                    if batch.bytes.len() >= 16 * 1024 * 1024 {
+                        batch.flush(&attached.stash.root, &self.memory, &mut packed)?;
+                    }
+                }
+                batch.flush(&attached.stash.root, &self.memory, &mut packed)?;
+                Ok(packed)
+            })
+            .await
+    }
+
+    /// Drops the bytes of the deferred writes a page-out has put in packs, which are read from
+    /// there from then on: the eviction half of a spill, without IO. Returns how many blobs left
+    /// memory and their compressed size.
+    pub fn evict_backed_deferred_writes(&self) -> (u64, u64) {
+        if self.counters.memory_entries.load(Ordering::Relaxed) == 0 {
+            return (0, 0);
+        }
+        let mut evicted = (0, 0);
+        for mut blob in self.memory.blobs.iter_mut() {
+            let DeferredBlob::Backed { bytes, pack } = &*blob else {
+                continue;
+            };
+            let len = bytes.len() as u64;
+            let packed = DeferredBlob::Packed(pack.clone());
+            *blob = packed;
+            self.counters.memory_forgotten(len);
+            evicted.0 += 1;
+            evicted.1 += len;
+        }
+        evicted
+    }
+
+    /// [`Self::page_out_deferred_writes`], then [`Self::evict_backed_deferred_writes`]: a whole
+    /// spill, for an eviction asked for by hand. Returns what the eviction dropped from memory,
+    /// also of what an earlier page-out put in packs.
+    pub async fn evict_deferred_writes(&self) -> buck2_error::Result<(u64, u64)> {
+        self.page_out_deferred_writes().await?;
+        Ok(self.evict_backed_deferred_writes())
+    }
+
     /// Puts each digest's blob at its destination, with the executable bit as asked: out of the
     /// stash, a clone of its file where the filesystem has them, else a hardlink when the mode
     /// agrees, else a copy; out of memory, written. One answer per file, `false` where the store
@@ -523,15 +632,13 @@ impl BlobStore {
                         };
                         let digest = file.digest.data();
                         let put = if record.stash_id() == memory.nonces.id {
-                            memory.write(digest, record, file.executable, &file.dest)
+                            memory.write(digest, record, file.executable, &file.dest, counters)
                         } else {
                             stash.link(digest, record, file.executable, &file.dest)
                         };
                         match put {
                             Ok(true) => {
-                                if record.stash_id() == memory.nonces.id {
-                                    counters.memory_served.fetch_add(1, Ordering::Relaxed);
-                                } else {
+                                if record.stash_id() != memory.nonces.id {
                                     counters.served.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Ok(true)
@@ -894,16 +1001,119 @@ impl Stash {
     }
 }
 
-/// The bytes: content compressed with zstd, by nonce. A deferred write's, which nothing has asked
-/// for on disk and most never will: a cold build's writes are hundreds of thousands of small
-/// files, nearly all of them inputs of actions that run remotely or hit the cache, and they are
-/// a small fraction of the daemon's memory compressed where on disk they are gigabytes and the IO
-/// to put them there. Nothing is modified once inserted, and a record names its bytes exactly
-/// until the collector takes them.
+#[derive(Clone, Allocative)]
+enum DeferredBlob {
+    /// Only in memory.
+    Resident(Box<[u8]>),
+    /// In memory and in a pack, as a page-out leaves it: an eviction can drop the bytes.
+    Backed { bytes: Box<[u8]>, pack: PackRange },
+    /// Only in a pack.
+    Packed(PackRange),
+}
+
+impl DeferredBlob {
+    /// The compressed bytes, where memory holds them.
+    fn in_memory(&self) -> Option<&[u8]> {
+        match self {
+            Self::Resident(bytes) | Self::Backed { bytes, .. } => Some(bytes),
+            Self::Packed(_) => None,
+        }
+    }
+}
+
+/// A blob's compressed bytes in a pack file.
+#[derive(Clone, Allocative)]
+struct PackRange {
+    #[allocative(skip)]
+    file: Arc<File>,
+    offset: u64,
+    len: usize,
+}
+
+/// Each pack owns its temporary file until its last range or in-flight reader goes away.
+/// The map is accessed only to copy bytes or publish a range, never while doing file IO.
+#[derive(Default)]
+struct PackBatch {
+    bytes: Vec<u8>,
+    ranges: Vec<(u64, std::ops::Range<usize>)>,
+}
+
+impl PackBatch {
+    fn push(&mut self, nonce: u64, bytes: &[u8]) {
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(bytes);
+        self.ranges.push((nonce, start..self.bytes.len()));
+    }
+
+    /// Writes the batch to a pack of its own, and publishes each blob's range once the pack is
+    /// synced. Until then, and if the IO fails, the blobs stay as they were.
+    fn flush(
+        &mut self,
+        root: &AbsNormPath,
+        memory: &Memory,
+        packed: &mut (u64, u64),
+    ) -> buck2_error::Result<()> {
+        if self.ranges.is_empty() {
+            return Ok(());
+        }
+        fs_util::create_dir_all(root)?;
+        let mut file = tempfile::tempfile_in(root)
+            .with_buck_error_context(|| format!("Creating a deferred-write pack under {root}"))?;
+        file.write_all(&self.bytes)
+            .and_then(|()| file.sync_data())
+            .with_buck_error_context(|| format!("Writing a deferred-write pack under {root}"))?;
+        let file = Arc::new(file);
+        for (nonce, range) in self.ranges.drain(..) {
+            // A CAS confirmation, collection, or another page-out may have won during IO.
+            if let Some(mut blob) = memory.blobs.get_mut(&nonce)
+                && let DeferredBlob::Resident(bytes) = &mut *blob
+            {
+                let len = range.len();
+                let backed = DeferredBlob::Backed {
+                    bytes: mem::take(bytes),
+                    pack: PackRange {
+                        file: file.dupe(),
+                        offset: range.start as u64,
+                        len,
+                    },
+                };
+                *blob = backed;
+                packed.0 += 1;
+                packed.1 += len as u64;
+            }
+        }
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+/// Reads have independent cursors even when many outputs share the pack.
+fn read_packed(file: &File, offset: u64, len: usize) -> buck2_error::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut bytes, offset)
+        .buck_error_context("Reading a deferred-write pack range")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut read = 0;
+        while read < len {
+            let n = file
+                .seek_read(&mut bytes[read..], offset + read as u64)
+                .buck_error_context("Reading a deferred-write pack range")?;
+            if n == 0 {
+                return Err(internal_error!("Unexpected end of deferred-write pack"));
+            }
+            read += n;
+        }
+    }
+    Ok(bytes)
+}
+
 #[derive(Allocative)]
 struct Memory {
     nonces: Nonces,
-    blobs: BuckDashMap<u64, Box<[u8]>>,
+    blobs: BuckDashMap<u64, DeferredBlob>,
 }
 
 impl Memory {
@@ -914,25 +1124,34 @@ impl Memory {
         }
     }
 
-    /// Puts `content` in under a nonce of its own: the record for it, and how many bytes it
-    /// takes compressed.
-    fn insert(&self, content: &[u8], executable: bool) -> buck2_error::Result<(StashRecord, u64)> {
+    fn insert(
+        &self,
+        digest: &TrackedFileDigest,
+        content: &[u8],
+        executable: bool,
+        counters: &Counters,
+    ) -> buck2_error::Result<()> {
         // The zstd crate does not release the spare capacity of its encoding buffer, so the
         // compressed `Vec` is as large as the input until it is shrunk here.
         let compressed = zstd::bulk::compress(content, 0)
             .with_buck_error_context(|| format!("Compressing {} bytes", content.len()))?
             .into_boxed_slice();
-        let compressed_bytes = compressed.len() as u64;
         let record = StashRecord {
             nonce: self.nonces.next(),
             executable,
         };
-        self.blobs.insert(record.nonce, compressed);
-        Ok((record, compressed_bytes))
+        // Hold the shard across registration so a reader or collector that sees the nonce
+        // finds its bytes, and page-out can only see a registered, counted blob.
+        let slot = self.blobs.entry(record.nonce);
+        if digest.register_stash(record) {
+            counters.memory_recorded(compressed.len() as u64);
+            slot.insert(DeferredBlob::Resident(compressed));
+        }
+        Ok(())
     }
 
     /// Takes the recorded bytes out, if they are there.
-    fn remove(&self, record: StashRecord) -> Option<Box<[u8]>> {
+    fn remove(&self, record: StashRecord) -> Option<DeferredBlob> {
         self.blobs.remove(&record.nonce).map(|(_, blob)| blob)
     }
 
@@ -944,12 +1163,23 @@ impl Memory {
         record: StashRecord,
         executable: bool,
         dest: &AbsNormPath,
+        counters: &Counters,
     ) -> buck2_error::Result<bool> {
         // The compressed bytes are copied out from under the shard's lock, which an insertion
         // into the shard would otherwise wait on for the length of the decompression and the
         // write.
-        let Some(compressed) = self.blobs.get(&record.nonce).map(|blob| blob.clone()) else {
+        let Some(blob) = self.blobs.get(&record.nonce).map(|blob| blob.clone()) else {
             return Ok(false);
+        };
+        let (compressed, read) = match blob {
+            DeferredBlob::Resident(bytes) | DeferredBlob::Backed { bytes, .. } => (bytes, None),
+            DeferredBlob::Packed(PackRange { file, offset, len }) => {
+                let start = Instant::now();
+                (
+                    read_packed(&file, offset, len)?.into_boxed_slice(),
+                    Some((start, len)),
+                )
+            }
         };
         let content = zstd::bulk::decompress(&compressed, digest.size() as usize)
             .with_buck_error_context(|| format!("Decompressing {digest}"))?;
@@ -958,6 +1188,18 @@ impl Memory {
         }
         fs_util::write(dest, content)?;
         fs_util::set_executable(dest, executable)?;
+        if let Some((start, len)) = read {
+            counters
+                .packed_read_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
+            counters.packed_materialize_us.fetch_add(
+                (Instant::now() - start).as_micros() as u64,
+                Ordering::Relaxed,
+            );
+            counters.packed_served.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.memory_served.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(true)
     }
 }
@@ -1429,6 +1671,175 @@ mod tests {
         let other = table.intern(self::digest(b"other"), 0);
         assert!(store.insert_in_memory(&content, &other, false).is_err());
         assert_eq!(other.stash(), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_packed_reads_use_only_the_requested_frame() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let make = |content: &[u8]| -> buck2_error::Result<_> {
+            let handle = table.intern(digest(content), 0);
+            store.insert_in_memory(content, &handle, false)?;
+            Ok(handle)
+        };
+        let a = make(b"first frame")?;
+        let b = make(b"second frame")?;
+        let bytes = store.stats().memory_bytes;
+        assert_eq!(store.evict_deferred_writes().await?, (2, bytes));
+        assert_eq!(store.evict_deferred_writes().await?, (0, 0));
+        assert_eq!(store.stats().memory_bytes, 0);
+
+        let range = |d: &TrackedFileDigest| {
+            let blob = store.memory.blobs.get(&d.stash().unwrap().nonce).unwrap();
+            let DeferredBlob::Packed(PackRange { file, offset, len }) = blob.value() else {
+                panic!("expected a packed range");
+            };
+            (file.dupe(), *offset, *len)
+        };
+        let (af, ax, al) = range(&a);
+        let (bf, bx, bl) = range(&b);
+        assert!(Arc::ptr_eq(&af, &bf));
+        assert!(ax + al as u64 == bx || bx + bl as u64 == ax);
+        // Truncate the last frame. Reading the first must still succeed without touching it.
+        let (first, expected, offset, len) = if ax == 0 {
+            (&a, "first frame", bx, al)
+        } else {
+            (&b, "second frame", ax, bl)
+        };
+        af.set_len(offset)
+            .buck_error_context("Truncating the second frame")?;
+        let dest = scratch(temp.path(), "exec");
+        assert!(materialize_one(&store, first, true, &dest).await?);
+        assert_eq!(fs_util::read_to_string(&dest)?, expected);
+        assert!(is_executable(&dest));
+        assert_eq!(store.pack_read_stats().compressed_bytes, len as u64);
+        assert_eq!(store.pack_read_stats().served_files, 1);
+        assert_eq!(store.stats().memory_served, 0);
+        Ok(())
+    }
+
+    /// A page-out puts deferred writes in packs and leaves their bytes in memory; an eviction then
+    /// drops the bytes without IO, and the writes are read from the packs.
+    #[tokio::test]
+    async fn test_a_page_out_keeps_the_bytes_until_an_eviction() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (mut store, table) = store(temp.path());
+        let kept = table.intern(digest(b"kept"), 0);
+        store.insert_in_memory(b"kept", &kept, false)?;
+        let dropped = table.intern(digest(b"dropped"), 0);
+        store.insert_in_memory(b"dropped", &dropped, false)?;
+        let bytes = store.stats().memory_bytes;
+        let state = |d: &TrackedFileDigest| match store
+            .memory
+            .blobs
+            .get(&d.stash().unwrap().nonce)
+            .unwrap()
+            .value()
+        {
+            DeferredBlob::Resident(_) => "resident",
+            DeferredBlob::Backed { .. } => "backed",
+            DeferredBlob::Packed(_) => "packed",
+        };
+
+        assert_eq!(store.page_out_deferred_writes().await?, (2, bytes));
+        assert_eq!(
+            store.page_out_deferred_writes().await?,
+            (0, 0),
+            "a blob in a pack is not written again"
+        );
+        assert_eq!((state(&kept), state(&dropped)), ("backed", "backed"));
+        assert_eq!(
+            store.stats().memory_bytes,
+            bytes,
+            "a page-out frees no memory"
+        );
+        let dest = scratch(temp.path(), "from-memory");
+        assert!(materialize_one(&store, &kept, false, &dest).await?);
+        assert_eq!(fs_util::read_to_string(&dest)?, "kept");
+        assert_eq!(
+            (
+                store.stats().memory_served,
+                store.pack_read_stats().served_files
+            ),
+            (1, 0),
+            "a backed blob is read from memory"
+        );
+
+        // The collector forgets a backed blob's bytes, as when the CAS is found to hold it.
+        let before = store.stats().memory_bytes;
+        table.evict_stash(&dropped);
+        assert_eq!(store.stats().memory_entries, 1);
+        assert!(store.stats().memory_bytes < before);
+
+        // An eviction does no IO: it succeeds where a pack could no longer be made.
+        // The live pack must remain in its original directory on Windows.
+        let root = scratch(temp.path(), "blocked-stash");
+        fs_util::write(&root, b"block pack creation")?;
+        let attached = store.attached()?;
+        store.stash = OnceLock::from(Arc::new(AttachedStash {
+            stash: Stash::new(root, config()),
+            blocking: attached.blocking.dupe(),
+            collector: attached.collector.clone(),
+        }));
+        let (evicted, evicted_bytes) = store.evict_backed_deferred_writes();
+        assert_eq!(evicted, 1);
+        assert_eq!(store.stats().memory_bytes, 0);
+        assert!(evicted_bytes > 0 && evicted_bytes < bytes);
+        assert_eq!(state(&kept), "packed");
+        assert_eq!(store.evict_backed_deferred_writes(), (0, 0));
+        let dest = scratch(temp.path(), "from-pack");
+        assert!(materialize_one(&store, &kept, false, &dest).await?);
+        assert_eq!(fs_util::read_to_string(&dest)?, "kept");
+        assert_eq!(store.pack_read_stats().served_files, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_pack_is_retryable_and_keeps_memory() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let handle = table.intern(digest(b"only copy"), 0);
+        store.insert_in_memory(b"only copy", &handle, false)?;
+        let bytes = store.stats().memory_bytes;
+        let root = &store.attached()?.stash.root;
+        fs_util::write(root, b"block pack creation")?;
+        assert!(store.evict_deferred_writes().await.is_err());
+        assert_eq!(store.stats().memory_bytes, bytes);
+        let dest = scratch(temp.path(), "still-readable");
+        assert!(materialize_one(&store, &handle, false, &dest).await?);
+        assert_eq!(fs_util::read_to_string(&dest)?, "only copy");
+        fs_util::remove_file(root)?;
+        assert_eq!(store.evict_deferred_writes().await?, (1, bytes));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_walk_collects_a_packed_blob_confirmed_during_insert() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let (store, table) = store(temp.path());
+        let content = b"confirmed during insert";
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
+        let known = table.intern(digest(content), future.as_second());
+        // Model an insertion that checked CAS before the local confirmation arrived.
+        store
+            .memory
+            .insert(&known, content, false, &store.counters)?;
+        // A competing insertion of the same digest already passed the same check.
+        store
+            .memory
+            .insert(&known, content, false, &store.counters)?;
+        assert_eq!(store.stats().memory_entries, 1);
+        let expired = table.intern(digest(b"expired"), Timestamp::now().as_second() - 1);
+        store.insert_in_memory(b"expired", &expired, false)?;
+        assert_eq!(store.page_out_deferred_writes().await?.0, 2);
+        store.walk().await?;
+        assert!(known.stash().is_none());
+        assert_eq!(store.evict_backed_deferred_writes().0, 1);
+        assert_eq!(store.stats().memory_entries, 0);
+        let dest = scratch(temp.path(), "from-expired");
+        assert!(materialize_one(&store, &expired, false, &dest).await?);
+        assert_eq!(fs_util::read_to_string(&dest)?, "expired");
         Ok(())
     }
 

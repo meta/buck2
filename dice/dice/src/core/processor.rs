@@ -216,6 +216,14 @@ impl StateProcessor {
                     replies,
                 );
             }
+            StateRequest::ReallocateDepLists {
+                cancelled,
+                scope,
+                resp,
+            } => {
+                let _scope = scope.map(|scope| scope());
+                resp.send(self.state.reallocate_dep_lists(cancelled), replies);
+            }
             StateRequest::MarkNonPageable { keys } => {
                 self.state.mark_non_pageable(keys);
             }

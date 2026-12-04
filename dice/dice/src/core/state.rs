@@ -40,6 +40,7 @@ use crate::core::versions::IdleStatus;
 use crate::core::versions::introspection::VersionIntrospectable;
 use crate::deps::graph::SeriesParallelDeps;
 use crate::dice::PagableNodeCounts;
+use crate::dice::PageOutCancel;
 use crate::epoch::evaluator::VersionState;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
@@ -48,6 +49,7 @@ use crate::metrics::EvictedValues;
 use crate::metrics::Metrics;
 use crate::storage::EvictionPolicy;
 use crate::storage::PagingSetup;
+use crate::storage::ReallocationScope;
 use crate::updater::ActiveTransactionGuard;
 use crate::updater::ChangeType;
 use crate::value::DiceValidValue;
@@ -418,6 +420,20 @@ impl CoreStateHandle {
         })
     }
 
+    /// Moves the dep lists of the keys certified over a new one since the last call to new
+    /// allocations, on the core thread. Returns how many claims got a new certificate.
+    pub(crate) fn reallocate_dep_lists(
+        &self,
+        cancelled: PageOutCancel,
+        scope: Option<ReallocationScope>,
+    ) -> impl Future<Output = u64> + use<> {
+        self.call(move |resp| StateRequest::ReallocateDepLists {
+            cancelled,
+            scope,
+            resp,
+        })
+    }
+
     /// Mark nodes that page-out could not serialize so they are not offered as
     /// candidates again. Fire-and-forget (FIFO, as with `commit_page_out`).
     pub(crate) fn mark_non_pageable(&self, keys: Vec<(DiceKey, DiceValidValue)>) {
@@ -655,6 +671,14 @@ pub(super) enum StateRequest {
         residency_cutoff: u64,
         access_cutoff: Option<AccessCutoff>,
         resp: Responder<EvictedValues>,
+    },
+    /// Move the dep lists of the keys certified over a new one since the last such request
+    /// to new allocations.
+    ReallocateDepLists {
+        cancelled: PageOutCancel,
+        /// Held on the core thread while it moves the lists.
+        scope: Option<ReallocationScope>,
+        resp: Responder<u64>,
     },
     /// Mark nodes that page-out could not serialize.
     MarkNonPageable {

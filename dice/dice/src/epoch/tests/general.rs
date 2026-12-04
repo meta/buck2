@@ -27,12 +27,15 @@ use futures::FutureExt;
 use pagable::Pagable;
 use pagable::PagablePanic;
 use pagable::pagable_typetag;
+use tempfile::tempdir;
 use tokio::sync::oneshot;
 
 use crate::Dice;
 use crate::DiceData;
 use crate::DiceKeyDyn;
+use crate::DiceStorage;
 use crate::EqualityBehavior;
+use crate::PagableStorageBackend;
 use crate::api::computations::DiceComputations;
 use crate::api::cycles::DetectCycles;
 use crate::api::injected::InjectedKey;
@@ -1217,4 +1220,84 @@ async fn a_dropped_transaction_still_serves_its_computes() {
     let ctx = dice.updater(root).commit().await;
     assert_eq!(*ctx.compute(&Inner).await.unwrap(), 42);
     assert_eq!(INNER_COMPUTES.load(Ordering::SeqCst), 1);
+}
+
+/// A page-out moves the dependency lists where its storage is set to. That recomputes nothing,
+/// and a later change still invalidates through the copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_out_reallocates_dep_lists_and_keeps_results_and_invalidation() -> anyhow::Result<()>
+{
+    #[derive(Clone, Dupe, Debug, Display, Eq, Hash, PartialEq, Allocative, Pagable)]
+    #[display("{:?}", self)]
+    #[pagable_typetag(DiceKeyDyn)]
+    struct Sum;
+
+    static SUM_COMPUTES: AtomicUsize = AtomicUsize::new(0);
+
+    #[async_trait]
+    impl Key for Sum {
+        type Value = i32;
+
+        async fn compute(
+            &self,
+            ctx: &mut DiceComputations,
+            _cancellations: &CancellationContext,
+        ) -> Self::Value {
+            SUM_COMPUTES.fetch_add(1, Ordering::SeqCst);
+            *ctx.compute(&Foo(0)).await.unwrap() + *ctx.compute(&Foo(1)).await.unwrap()
+        }
+
+        fn equality_behavior() -> EqualityBehavior<Self::Value> {
+            EqualityBehavior::Compare(|x, y| x == y)
+        }
+
+        fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
+            NoValueSerialize::<Self::Value>::new()
+        }
+    }
+
+    for reallocate in [false, true] {
+        let tmp = tempdir()?;
+        let mut storage = DiceStorage::open(tmp.path(), PagableStorageBackend::Noop)?;
+        storage.set_compact_retained_memory(reallocate);
+        let mut builder = Dice::builder();
+        builder.set_pagable_storage(storage);
+        let dice = builder.build(DetectCycles::Disabled);
+        let root = dice.new_root().await;
+        let mut updater = dice.updater(root);
+        updater.changed_to(vec![(Foo(0), 1), (Foo(1), 2)])?;
+        let ctx = updater.commit().await;
+        assert_eq!(*ctx.compute(&Sum).await?, 3);
+        drop(ctx);
+        dice.wait_for_idle().await;
+        let computes = SUM_COMPUTES.load(Ordering::SeqCst);
+
+        dice.page_out().await?;
+        assert_eq!(
+            dice.reallocate_dep_lists(|| true, None).await,
+            0,
+            "cancelled before anything moves"
+        );
+        assert_eq!(
+            dice.reallocate_dep_lists(|| false, None).await,
+            if reallocate { 0 } else { 1 },
+            "the claim on Sum's two-edge list, unless the page-out moved it"
+        );
+
+        let ctx = dice.updater(root).commit().await;
+        assert_eq!(*ctx.compute(&Sum).await?, 3);
+        assert_eq!(
+            SUM_COMPUTES.load(Ordering::SeqCst),
+            computes,
+            "the copy answers without a recompute"
+        );
+        drop(ctx);
+
+        let mut updater = dice.updater(root);
+        updater.changed_to(vec![(Foo(1), 5)])?;
+        let ctx = updater.commit().await;
+        assert_eq!(*ctx.compute(&Sum).await?, 6);
+        assert_eq!(SUM_COMPUTES.load(Ordering::SeqCst), computes + 1);
+    }
+    Ok(())
 }

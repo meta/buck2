@@ -20,6 +20,7 @@ use buck2_common::io::IoProvider;
 use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::dice::SetLegacyConfigs;
 use buck2_common::legacy_configs::key::BuckconfigKeyRef;
+use buck2_common::memory::ThreadCacheDisabled;
 use buck2_common::tenting::SetTentingAclProvider;
 use buck2_common::tenting::TentingAclProvider;
 use buck2_core::rollout_percentage::RolloutPercentage;
@@ -160,6 +161,7 @@ impl DiceEngineConfiguration {
             storage.set_page_out_policy(self.page_out_policy);
             storage.set_eviction_policy(self.eviction_policy);
             storage.set_compact_retained_memory(self.compact_retained_memory);
+            storage.set_reallocation_scope(|| Box::new(ThreadCacheDisabled::enter()));
             if self.defer_field_reads {
                 storage
                     .storage_context()

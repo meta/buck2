@@ -324,6 +324,29 @@ impl SeriesParallelDeps<Option<Revision>> {
     }
 }
 
+impl SeriesParallelDeps {
+    /// Whether the list holds its edges in an allocation of its own.
+    pub(crate) fn is_allocated(&self) -> bool {
+        matches!(self, SeriesParallelDeps::Many(..))
+    }
+
+    /// An equal list. One that [`Self::is_allocated`] gets a new allocation.
+    pub(crate) fn reallocated(&self) -> Self {
+        match self {
+            SeriesParallelDeps::None => SeriesParallelDeps::None,
+            SeriesParallelDeps::One(edge) => SeriesParallelDeps::One(*edge),
+            SeriesParallelDeps::Many(many) => SeriesParallelDeps::Many(
+                SPDepsManyDataBuilder {
+                    trailing_deps_start: many.trailing_deps_start,
+                    deps: many.deps(),
+                    spec: many.spec(),
+                }
+                .into_thin_box(),
+            ),
+        }
+    }
+}
+
 /// Two dep lists are equal when they are traces of the same computational circumstances:
 /// [`SeriesParallelDeps::equal_ignoring_revisions`] and every edge records the same revision on
 /// both sides. Two empty lists are equal: a value with no tracked deps is a function of its

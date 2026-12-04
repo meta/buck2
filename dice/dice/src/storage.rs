@@ -17,6 +17,7 @@
 //!
 //! See `Dice::page_out` for the user-facing entry point.
 
+use std::any::Any;
 use std::fmt;
 use std::fmt::Display;
 use std::path::Path;
@@ -387,10 +388,19 @@ pub struct DiceStorage {
     eviction_policy: EvictionPolicy,
     /// `hydration.compact_retained_memory`.
     compact_retained_memory: bool,
+    #[allocative(skip)]
+    reallocation_scope: Option<ReallocationScope>,
     /// Where `storage` counts the reads of deferred fields that fail.
     #[allocative(skip)]
     deferred_read_failures: Arc<DeferredReadFailures>,
 }
+
+/// Called on a thread that is about to move allocations by copying each and freeing the
+/// original, for what the thread holds meanwhile. An allocator that keeps freed memory in a
+/// cache of the freeing thread makes moving pointless: an original that stays in the cache is
+/// still allocated as far as the rest of the allocator knows. So this is for whatever takes the
+/// thread off that cache.
+pub type ReallocationScope = fn() -> Box<dyn Any>;
 
 /// What the core state is given about paging: where to record what paging moves, and which
 /// values a page-out writes. A `Dice` without storage never pages and has none.
@@ -417,6 +427,7 @@ impl DiceStorage {
             page_out_policy: PageOutPolicy::default(),
             eviction_policy: EvictionPolicy::default(),
             compact_retained_memory: false,
+            reallocation_scope: None,
             deferred_read_failures,
         }
     }
@@ -444,6 +455,16 @@ impl DiceStorage {
 
     pub(crate) fn compacts_retained_memory(&self) -> bool {
         self.compact_retained_memory
+    }
+
+    /// Sets what a thread holds while it moves allocations for the engine; see
+    /// [`ReallocationScope`].
+    pub fn set_reallocation_scope(&mut self, scope: ReallocationScope) {
+        self.reallocation_scope = Some(scope);
+    }
+
+    pub(crate) fn reallocation_scope(&self) -> Option<ReallocationScope> {
+        self.reallocation_scope
     }
 
     pub(crate) fn tracks_accesses(&self) -> bool {

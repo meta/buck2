@@ -26,6 +26,7 @@ use crate::core::versions::IdleStatus;
 use crate::core::versions::VersionTracker;
 use crate::core::versions::introspection::VersionIntrospectable;
 use crate::dice::PagableNodeCounts;
+use crate::dice::PageOutCancel;
 use crate::epoch::cache::SharedCache;
 use crate::epoch::task::dice::DiceTask;
 use crate::key::DiceKey;
@@ -194,6 +195,10 @@ impl ActorState {
 
     pub(super) fn backed_snapshot(&self) -> BackedSnapshot {
         self.graph.backed_snapshot()
+    }
+
+    pub(super) fn reallocate_dep_lists(&mut self, cancelled: PageOutCancel) -> u64 {
+        self.graph.reallocate_dep_lists(cancelled)
     }
 
     pub(super) fn evict_backed(

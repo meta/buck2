@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::sync::Arc as StdArc;
 use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use dice_core::BranchId;
@@ -39,6 +40,7 @@ use crate::metrics::PageInKeyTypeMetrics;
 use crate::metrics::PagingMemorySnapshot;
 use crate::storage::DiceStorage;
 use crate::storage::EvictionPolicy;
+use crate::storage::ReallocationScope;
 use crate::storage::ReclaimOptions;
 use crate::updater::TransactionUpdater;
 
@@ -532,6 +534,12 @@ impl Dice {
         let Some(storage) = self.pagable_storage.as_ref() else {
             return Ok(());
         };
+        // Before any value is written: the writing takes far longer and is what a command
+        // cancels, and a value it wrote can be evicted whether or not it finished.
+        if storage.compacts_retained_memory() && !cancelled() {
+            self.reallocate_dep_lists(cancelled, storage.reallocation_scope())
+                .await;
+        }
         let keys = self.state_handle.keys_to_page_out().await;
         storage
             .page_out(keys, &self.key_index, &self.state_handle, cancelled, roots)
@@ -589,6 +597,37 @@ impl Dice {
             }
             None => 0,
         }
+    }
+
+    /// Moves the dependency lists of the keys computed since the last call to new allocations. A
+    /// computation allocates the list among the values it produces, so once those values are
+    /// evicted the list keeps the allocator from returning their memory; the new lists are
+    /// allocated together on the core thread, apart from any value. A page-out does this
+    /// first where the engine [compacts](Self::compacts_retained_memory), so that the lists
+    /// are out of the way of whatever evicts the values it then writes.
+    ///
+    /// The core thread serves nothing else until this returns, which is at the next key once
+    /// `cancelled`; the keys not reached are left for the next call. Safe alongside
+    /// computations: one that still holds an original list writes an equal certificate. Where
+    /// that write replaces a claim, the original list is the state's again, and stays where
+    /// it is until the key is computed over other dependencies. Returns how many claims got
+    /// a new certificate.
+    pub(crate) async fn reallocate_dep_lists(
+        &self,
+        cancelled: PageOutCancel,
+        scope: Option<ReallocationScope>,
+    ) -> u64 {
+        let start = Instant::now();
+        let claims = self
+            .state_handle
+            .reallocate_dep_lists(cancelled, scope)
+            .await;
+        tracing::info!(
+            claims,
+            reallocate_us = (Instant::now() - start).as_micros() as u64,
+            "Reallocated DICE dependency lists",
+        );
+        claims
     }
 
     /// Whether the engine is set to move what stays in memory out of the way of what an

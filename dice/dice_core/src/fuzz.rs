@@ -224,6 +224,15 @@ impl Run {
         self.model.record_write(cert);
     }
 
+    /// Moves the premises of every certificate the state retains to another allocation. The
+    /// oracle is told nothing: no fact changes.
+    fn reallocate_premises(&mut self) {
+        for key in (0..KEYS).map(any_key) {
+            self.state.reallocate_premises(key, Clone::clone);
+        }
+        self.state.check_invariants();
+    }
+
     /// Soundness of one lookup against the judgment.
     fn check_lookup(&self, key: Key, v: Version) {
         if let Some(revision) = self.state.lookup(key, v).valid_revision() {
@@ -292,6 +301,7 @@ enum Op {
         branch: usize,
     },
     NewRoot,
+    ReallocatePremises,
 }
 
 fn gen_ops(rng: &mut Rng, count: usize) -> Vec<Op> {
@@ -327,11 +337,12 @@ fn gen_ops(rng: &mut Rng, count: usize) -> Vec<Op> {
                     .collect(),
                 epsilon: rng.below(4),
             },
-            72..=95 => Op::Lookup {
+            72..=93 => Op::Lookup {
                 key: rng.below(KEYS),
                 branch: rng.below(MAX_BRANCHES),
                 seq: rng.below(16),
             },
+            94..=95 => Op::ReallocatePremises,
             _ => Op::Delete {
                 branch: rng.below(MAX_BRANCHES),
             },
@@ -405,6 +416,7 @@ fn run_ops(_seed: u64, ops: &[Op]) {
                     run.new_root();
                 }
             }
+            Op::ReallocatePremises => run.reallocate_premises(),
         }
         if i % check_every() == check_every() - 1 {
             run.check_everything();

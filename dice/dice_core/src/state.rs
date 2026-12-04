@@ -202,6 +202,49 @@ impl<E: Env> CoreState<E> {
             .map(|claim| &claim.cert)
     }
 
+    /// Replaces every certificate the state retains for `key` by the same trace over what
+    /// `reallocate` returns for its premises, on every claim that holds it: for an environment
+    /// that moves its payloads in memory. Nothing the state answers changes. Returns how many
+    /// claims hold a replaced certificate.
+    ///
+    /// Panics if `reallocate` returns premises that differ from the ones it was given.
+    pub fn reallocate_premises(
+        &mut self,
+        key: Key,
+        mut reallocate: impl FnMut(&E::Premises) -> E::Premises,
+    ) -> usize {
+        let Some(slots) = self.slots.get_mut(&key) else {
+            return 0;
+        };
+        let mut replaced = 0;
+        // The certificates made here, which claims after the first holder already have.
+        let mut made: SmallVec<[Arc<Cert<E::Premises>>; 1]> = SmallVec::new();
+        for first in 0..slots.len() {
+            let Some(old) = slots[first].claim.as_ref().map(|claim| claim.cert.clone()) else {
+                continue;
+            };
+            if made.iter().any(|new| Arc::ptr_eq(new, &old)) {
+                continue;
+            }
+            let premises = reallocate(&old.deps);
+            assert!(
+                premises == old.deps,
+                "{key:?} has its premises reallocated to different ones"
+            );
+            let new = Arc::new(Cert::new(old.key, old.revision, premises, old.epsilon));
+            for claim in slots[first..]
+                .iter_mut()
+                .filter_map(|slot| slot.claim.as_mut())
+                .filter(|claim| Arc::ptr_eq(&claim.cert, &old))
+            {
+                claim.cert = new.clone();
+                replaced += 1;
+            }
+            made.push(new);
+        }
+        replaced
+    }
+
     /// Whether some claim of `key`, or some entry of its assertion histories, names `revision`.
     /// An environment retaining values by revision can release any that is not.
     pub fn is_referenced(&self, key: Key, revision: Revision) -> bool {

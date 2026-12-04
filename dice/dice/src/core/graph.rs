@@ -11,6 +11,8 @@
 //! The value layer of the core state (`docs/incrementality.md` Appendix A) over `dice_core`:
 //! the values behind revisions, their interning, retention and page-out lifecycle.
 
+use std::mem;
+
 use allocative::Allocative;
 use bit_set::BitSet;
 use dice_core::BranchId;
@@ -38,6 +40,7 @@ use crate::core::graph::types::VersionedGraphKey;
 use crate::core::graph::types::VersionedGraphResult;
 use crate::deps::graph::SeriesParallelDeps;
 use crate::dice::PagableNodeCounts;
+use crate::dice::PageOutCancel;
 use crate::key::DiceKey;
 use crate::key_index::AccessCutoff;
 use crate::metrics::EvictedValues;
@@ -254,8 +257,8 @@ struct Contribution {
 
 /// What the graph keeps for paging its values out and evicting them: the policy, the page-out
 /// candidate and backed-value indexes and the resident / paged-out tallies, kept in step with
-/// the values by [`VersionedGraph::with_values`] so that no operation needs a scan, and which
-/// keys have had a value evicted.
+/// the values by [`VersionedGraph::with_values`] so that no operation needs a scan, which keys
+/// have had a value evicted, and which have a dependency list a page-out is yet to move.
 #[derive(Default)]
 struct PagableIndex {
     /// Which values a page-out writes; see [`PageOutPolicy`].
@@ -271,6 +274,9 @@ struct PagableIndex {
     paged_out_count: usize,
     /// Keys that have had a backed value evicted, by `DiceKey::index`.
     evicted_keys: BitSet,
+    /// Keys certified over a dep list in an allocation of its own since the last
+    /// [`VersionedGraph::reallocate_dep_lists`], by `DiceKey::index`.
+    unmoved_dep_lists: BitSet,
 }
 
 impl PagableIndex {
@@ -551,6 +557,9 @@ impl VersionedGraph {
             }
             None => {
                 let (revision, stored) = self.with_values(key, |kv| kv.intern_computed(value));
+                if deps.is_allocated() {
+                    self.index.unmoved_dep_lists.insert(key.index as usize);
+                }
                 (Arc::new(Cert::new(key, revision, deps, epsilon)), stored)
             }
         };
@@ -611,6 +620,33 @@ impl VersionedGraph {
     /// The number of keys the state holds anything for.
     pub(crate) fn key_count(&self) -> usize {
         self.core.key_count()
+    }
+
+    /// Moves the dep lists of every key that was certified over one in an allocation of its
+    /// own since the last call. All of such a key's lists move, on every branch with a claim
+    /// on it, so a list that an earlier call moved is moved again once the key gets a new one
+    /// on another branch. Stops before the next key once `cancelled`, leaving the rest for the
+    /// next call. Returns how many claims got a new certificate, which a claim on such a key
+    /// does whether or not its own list is in an allocation.
+    pub(crate) fn reallocate_dep_lists(&mut self, cancelled: PageOutCancel) -> u64 {
+        let unmoved = mem::take(&mut self.index.unmoved_dep_lists);
+        let mut keys = unmoved.iter();
+        let mut claims = 0;
+        for index in keys.by_ref() {
+            if cancelled() {
+                self.index.unmoved_dep_lists.insert(index);
+                break;
+            }
+            let key = DiceKey {
+                index: index as u32,
+            };
+            claims += self
+                .core
+                .reallocate_premises(key, SeriesParallelDeps::reallocated)
+                as u64;
+        }
+        self.index.unmoved_dep_lists.extend(keys);
+        claims
     }
 
     /// Every resident value the next page-out serializes, with its key.

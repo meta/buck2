@@ -565,6 +565,7 @@ mod tests {
     use crate::values::StarlarkTypeExpr;
     use crate::values::UnpackValue;
     use crate::values::ValueOf;
+    use crate::values::ValueOfAndGet;
     use crate::values::dict::AllocDict;
     use crate::values::dict::StarlarkDict;
     use crate::values::int::IntView;
@@ -574,8 +575,8 @@ mod tests {
     fn test_reading() {
         Heap::temp(|heap| {
             let dict = heap.alloc(AllocDict([("a", 1), ("b", 2)])).to_value();
-            let (handle, reading) =
-                ValueOf::<StarlarkDict<StarlarkStr, IntView>>::new_with_get(dict).unwrap();
+            let read = ValueOfAndGet::<StarlarkDict<StarlarkStr, IntView>>::new(dict).unwrap();
+            let (handle, reading) = (read.handle(), read.get());
             assert!(reading.to_value().ptr_eq(dict));
             assert!(reading.handle().to_value().ptr_eq(dict));
             assert_eq!(2, reading.len());

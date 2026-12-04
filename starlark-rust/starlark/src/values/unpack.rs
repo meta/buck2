@@ -27,6 +27,7 @@ use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 
@@ -219,7 +220,7 @@ impl<A: UnpackValueErrorInfallible, B: UnpackValueErrorInfallible> UnpackValueEr
 ///
 /// Every step between a caller and the test of the value's type is `#[inline(always)]`: this
 /// function, [`unpack_value`](UnpackValue::unpack_value) and its relatives, [`ValueOf::new`]
-/// and [`ValueOf::new_with_get`], a type's `get` and [`ValueTyped::new`]. None of them does
+/// and [`ValueOfAndGet::new`], a type's `get` and [`ValueTyped::new`]. None of them does
 /// anything of its own, and with only the `#[inline]` hint, which of them ends up a call
 /// depends on how the crate is split into codegen units. A step that returns a `Result` is
 /// an expensive place for the call: with it at `unpack_value`, `xs[i]` measured ten
@@ -232,9 +233,9 @@ pub(crate) fn unpack_then<'v, T: UnpackValue<'v>, R>(
     not_of_type: impl FnOnce() -> R,
     failed: impl FnOnce(crate::Error) -> R,
 ) -> R {
-    match ValueOf::<T::Type>::new_with_get(value) {
+    match ValueOfAndGet::<T::Type>::new(value) {
         None => not_of_type(),
-        Some((value, get)) => match T::unpack(value, get) {
+        Some(read) => match T::unpack(read.handle(), read.get()) {
             Ok(x) => converted(x),
             Err(e) => failed(T::Error::into_error(e)),
         },
@@ -322,8 +323,8 @@ pub trait UnpackValue<'v>: Sized {
     where
         Self::Error: UnpackValueErrorInfallible,
     {
-        let (value, get) = ValueOf::<Self::Type>::new_with_get(value)?;
-        match Self::unpack(value, get) {
+        let read = ValueOfAndGet::<Self::Type>::new(value)?;
+        match Self::unpack(read.handle(), read.get()) {
             Ok(x) => Some(x),
             Err(e) => Self::Error::into_infallible(e),
         }

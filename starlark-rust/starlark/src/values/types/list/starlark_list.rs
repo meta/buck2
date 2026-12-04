@@ -470,6 +470,7 @@ mod tests {
     use crate::values::UnpackValue;
     use crate::values::Value;
     use crate::values::ValueOf;
+    use crate::values::ValueOfAndGet;
     use crate::values::int::IntView;
     use crate::values::list::AllocList;
     use crate::values::list::StarlarkList;
@@ -479,7 +480,8 @@ mod tests {
     fn test_reading() {
         Heap::temp(|heap| {
             let list = heap.alloc(AllocList([1, 2, 3])).to_value();
-            let (handle, reading) = ValueOf::<StarlarkList<IntView>>::new_with_get(list).unwrap();
+            let read = ValueOfAndGet::<StarlarkList<IntView>>::new(list).unwrap();
+            let (handle, reading) = (read.handle(), read.get());
             assert!(reading.to_value().ptr_eq(list));
             assert!(reading.handle().to_value().ptr_eq(list));
             assert_eq!(3, reading.len());

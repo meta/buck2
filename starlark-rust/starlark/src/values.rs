@@ -157,6 +157,7 @@ pub(crate) use crate::values::unpack::expected_type_error;
 pub(crate) use crate::values::unpack::unpack_then;
 pub use crate::values::value_of::DerefHandle;
 pub use crate::values::value_of::ValueOf;
+pub use crate::values::value_of_and_get::ValueOfAndGet;
 
 mod alloc_value;
 mod comparison;
@@ -182,3 +183,4 @@ pub(crate) mod types;
 pub mod typing;
 mod unpack;
 pub(crate) mod value_of;
+mod value_of_and_get;

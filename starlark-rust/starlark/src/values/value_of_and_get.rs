@@ -1,0 +1,108 @@
+/*
+ * Copyright 2018 The Starlark in Rust Authors.
+ * Copyright (c) Facebook, Inc. and its affiliates.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! `ValueOfAndGet`: a handle together with what its type read the value as.
+
+use std::fmt;
+use std::fmt::Debug;
+use std::fmt::Formatter;
+
+use crate::values::Value;
+use crate::values::ValueOf;
+use crate::values::type_expr::StarlarkTypeExpr;
+use crate::values::type_expr::StarlarkTypeExprStable;
+
+/// A value of the type `T` together with what `T` read it as: the handle to the value, and the
+/// [`Get`](StarlarkTypeExpr::Get) that [`T::get`](StarlarkTypeExpr::get) gave for that same
+/// value.
+///
+/// The two are of one value, whoever made the `ValueOfAndGet`. One is made by testing a value
+/// ([`new`](Self::new)) or by reading a handle again ([`of_handle`](Self::of_handle),
+/// [`try_of_handle`](Self::try_of_handle)). Nothing takes a handle and a read from two
+/// places.
+pub struct ValueOfAndGet<'v, T: StarlarkTypeExpr<'v>> {
+    handle: ValueOf<'v, T>,
+    get: T::Get,
+}
+
+impl<'v, T: StarlarkTypeExpr<'v>> ValueOfAndGet<'v, T> {
+    /// `value` read as a `T`, if it is one.
+    #[inline(always)] // A step of a conversion: see `unpack_then`.
+    pub fn new(value: Value<'v>) -> Option<Self> {
+        let get = T::get(value);
+        #[cfg(debug_assertions)]
+        crate::values::unpack::check_matches_agreement::<T>(value, get.is_some());
+        get.map(|get| ValueOfAndGet {
+            handle: ValueOf::new_unchecked(value),
+            get,
+        })
+    }
+
+    /// The value of `handle` read again, for a `T` whose check cannot be invalidated
+    /// ([`StarlarkTypeExprStable`]).
+    #[inline]
+    pub fn of_handle(handle: ValueOf<'v, T>) -> Self
+    where
+        T: StarlarkTypeExprStable<'v>,
+    {
+        ValueOfAndGet {
+            handle,
+            get: handle.get(),
+        }
+    }
+
+    /// The value of `handle` read again, which fails as [`ValueOf::try_get`] does.
+    #[inline]
+    pub fn try_of_handle(handle: ValueOf<'v, T>) -> crate::Result<Self> {
+        Ok(ValueOfAndGet {
+            handle,
+            get: handle.try_get()?,
+        })
+    }
+
+    /// The handle to the value.
+    #[inline(always)]
+    pub fn handle(&self) -> ValueOf<'v, T> {
+        self.handle
+    }
+
+    /// What `T` read the value as.
+    #[inline(always)]
+    pub fn get(self) -> T::Get {
+        self.get
+    }
+}
+
+impl<'v, T: StarlarkTypeExpr<'v, Get: Clone>> Clone for ValueOfAndGet<'v, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        ValueOfAndGet {
+            handle: self.handle,
+            get: self.get.clone(),
+        }
+    }
+}
+
+impl<'v, T: StarlarkTypeExpr<'v, Get: Copy>> Copy for ValueOfAndGet<'v, T> {}
+
+impl<'v, T: StarlarkTypeExpr<'v>> Debug for ValueOfAndGet<'v, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ValueOfAndGet")
+            .field(&self.handle.to_value())
+            .finish()
+    }
+}

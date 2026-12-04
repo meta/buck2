@@ -54,6 +54,7 @@ use crate::values::UnpackValue;
 use crate::values::UnpackValueError;
 use crate::values::UnpackValueErrorInfallible;
 use crate::values::Value;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprHashable;
@@ -87,17 +88,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     /// `value` if it is a `T`.
     #[inline(always)] // A step of a conversion: see `unpack_then`.
     pub fn new(value: Value<'v>) -> Option<Self> {
-        Self::new_with_get(value).map(|(value, _get)| value)
-    }
-
-    /// `value` and what it is read as, if it is a `T`: [`new`](Self::new) and
-    /// [`get`](Self::get) in one read.
-    #[inline(always)] // A step of a conversion: see `unpack_then`.
-    pub fn new_with_get(value: Value<'v>) -> Option<(Self, T::Get)> {
-        let get = T::get(value);
-        #[cfg(debug_assertions)]
-        crate::values::unpack::check_matches_agreement::<T>(value, get.is_some());
-        get.map(|get| (Self::new_unchecked(value), get))
+        ValueOfAndGet::new(value).map(|read| read.handle())
     }
 
     /// `value` if it is a `T`, otherwise an error saying what it is instead.
@@ -180,7 +171,8 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
         C: UnpackValue<'v, Type = T>,
         C::Error: UnpackValueErrorInfallible,
     {
-        match C::unpack(self, self.get()) {
+        let read = ValueOfAndGet::of_handle(self);
+        match C::unpack(read.handle(), read.get()) {
             Ok(x) => x,
             Err(e) => UnpackValueErrorInfallible::into_infallible(e),
         }
@@ -191,7 +183,8 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     /// conversion fails.
     #[inline]
     pub fn convert<C: UnpackValue<'v, Type = T>>(self) -> crate::Result<C> {
-        match C::unpack(self, self.try_get()?) {
+        let read = ValueOfAndGet::try_of_handle(self)?;
+        match C::unpack(read.handle(), read.get()) {
             Ok(x) => Ok(x),
             Err(e) => Err(UnpackValueError::into_error(e)),
         }

@@ -404,6 +404,7 @@ mod tests {
     use crate::values::StarlarkTypeExpr;
     use crate::values::UnpackValue;
     use crate::values::ValueOf;
+    use crate::values::ValueOfAndGet;
     use crate::values::int::IntView;
     use crate::values::set::StarlarkSet;
     use crate::values::set::value::SetData;
@@ -413,7 +414,8 @@ mod tests {
     fn test_reading() {
         let set = assert::pass("set([1, 2, 3])");
         let set = set.as_ref().value();
-        let (handle, reading) = ValueOf::<StarlarkSet<IntView>>::new_with_get(set).unwrap();
+        let read = ValueOfAndGet::<StarlarkSet<IntView>>::new(set).unwrap();
+        let (handle, reading) = (read.handle(), read.get());
         assert!(reading.to_value().ptr_eq(set));
         assert!(reading.handle().to_value().ptr_eq(set));
         assert_eq!(3, reading.len());

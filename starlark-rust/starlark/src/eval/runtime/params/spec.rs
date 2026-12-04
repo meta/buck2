@@ -56,8 +56,10 @@ use crate::values::Freezer;
 use crate::values::Heap;
 use crate::values::StringValue;
 use crate::values::Value;
+use crate::values::ValueOfAndGet;
 use crate::values::dict::Dict;
 use crate::values::dict::DictRef;
+use crate::values::string::StarlarkStr;
 
 /// Describe parameter for [`ParametersSpec`].
 #[derive(
@@ -863,9 +865,10 @@ impl<'v> ParametersSpec<Value<'v>> {
             match DictRef::from_value(param_kwargs) {
                 Some(y) => {
                     for (k, v) in y.iter_hashed() {
-                        match StringValue::new_with_get(*k.key()) {
+                        match ValueOfAndGet::<StarlarkStr>::new(*k.key()) {
                             None => return Err(FunctionError::KwargsKeyIsNotString.into()),
-                            Some((s, str)) => {
+                            Some(read) => {
+                                let (s, str) = (read.handle(), read.get());
                                 let repeat = match self.prototype.names.get_hashed_starlark_str(
                                     Hashed::new_unchecked(k.hash(), str.as_ref()),
                                 ) {

@@ -352,6 +352,7 @@ mod tests {
     use crate::values::StarlarkTypeExpr;
     use crate::values::UnpackValue;
     use crate::values::ValueOf;
+    use crate::values::ValueOfAndGet;
     use crate::values::int::IntView;
     use crate::values::string::StarlarkStr;
     use crate::values::tuple::AllocTuple;
@@ -361,7 +362,8 @@ mod tests {
     fn test_reading() {
         Heap::temp(|heap| {
             let tuple = heap.alloc(AllocTuple([1, 2, 3])).to_value();
-            let (handle, reading) = ValueOf::<StarlarkTuple<IntView>>::new_with_get(tuple).unwrap();
+            let read = ValueOfAndGet::<StarlarkTuple<IntView>>::new(tuple).unwrap();
+            let (handle, reading) = (read.handle(), read.get());
             assert!(reading.to_value().ptr_eq(tuple));
             assert!(reading.handle().to_value().ptr_eq(tuple));
             assert_eq!(3, reading.len());

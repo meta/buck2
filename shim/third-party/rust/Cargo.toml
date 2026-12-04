@@ -148,7 +148,7 @@ num-bigint = { version = "0.5.1", features = ["rand_0_10", "serde"] }
 num-traits = { version = "0.2.19", default-features = false }
 num_cpus = "1.16"
 num_enum = "0.7.6"
-object = { version = "0.40.0", features = ["read", "write"] }
+object = { version = "0.41.0", features = ["read", "write"] }
 oid-registry = "0.8.1"
 once_cell = "1.21.4"
 os_str_bytes = { version = "7.2.1", features = ["conversions"] }

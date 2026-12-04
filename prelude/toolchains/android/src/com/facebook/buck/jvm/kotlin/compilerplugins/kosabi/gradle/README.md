@@ -22,6 +22,13 @@ plugin directory (`kosabi.pluginDir`):
 | `jvm-abi-gen.jar` | JetBrains' `org.jetbrains.kotlin:jvm-abi-gen` from Maven Central (only for `kosabi.classAbi=true`) |
 | `compareAbi.jar` | only for `kosabiCompareAbi`; the CompareABI tool is not open source yet |
 
+Each [buck2 release](https://github.com/meta/buck2/releases) (`latest` and the dated tags) also carries
+these jars prebuilt: `kosabi-stubsgen-k2-<kotlin>.jar` and `kosabi-k2-jvm-abi-gen-<kotlin>.jar` for
+Kotlin `2.4.20` and `2.5.20-dev-6103`, `kosabi-gradle-plugin.jar`, `kosabi-gradle-settings-plugin.jar`
+and their checksums in `kosabi-SHA256SUMS`. Rename the compiler plugin jars to the names above in the
+plugin directory. The plugin jar does not bundle its runtime dependencies:
+add `org.jetbrains.kotlin:kotlin-metadata-jvm:2.4.20` and `org.ow2.asm:asm:9.7` from Maven Central.
+
 Build the Gradle plugins with Gradle 9 and JDK 17 or later: `gradle build` in this directory.
 The plugin is written in Kotlin, compiled with Kotlin 2.4.21 against `apiVersion` and
 `languageVersion` 2.3 (the Kotlin that Gradle 9.4.1 embeds); `kotlin-stdlib` is `compileOnly`

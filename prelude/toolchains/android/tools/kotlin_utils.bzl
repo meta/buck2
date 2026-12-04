@@ -85,6 +85,68 @@ _KOTLIN_JARS = {
             size_bytes = 99749,
         ),
     },
+    "2.4.20": {
+        "jvm-abi-gen": _KotlinJar(
+            sha1 = "16ae665b1ce1092164326af7dc59245457d8c358",
+            sha256 = "cf4a7ab4b94d1e508bfa1ab6f6dd66dbde4b35f608c3ab658f9ba338d518dbe1",
+            size_bytes = 977993,
+        ),
+        "kotlin-annotation-processing-embeddable": _KotlinJar(
+            sha1 = "775105b3504ee820f9f2d4db140a4641b1c2610e",
+            sha256 = "b1462810aa9b3b2f2a93339f1d0729fd8081690d3d5aae194aff3fb5b026a79e",
+            size_bytes = 446217,
+        ),
+        "kotlin-build-tools-api": _KotlinJar(
+            sha1 = "846d16ddb9652941ac68fe45dad92524358f0b89",
+            sha256 = "47a622dce7231b1916334b69a00bc1094adf6577e6492f9f06b3d9c2450fe459",
+            size_bytes = 468126,
+        ),
+        "kotlin-build-tools-impl": _KotlinJar(
+            sha1 = "c1db40b59e7aa400e7c6591b1c1287a3a0f6758e",
+            sha256 = "68fb6f266a66463a1ba3ddb99b96e5eb202ab19a5ca4e3b56dad5eec62641c7d",
+            size_bytes = 3455815,
+        ),
+        "kotlin-compiler-embeddable": _KotlinJar(
+            sha1 = "23b042894dcabe39edd0f8bd30b7be0f25fe9933",
+            sha256 = "cf97161430683fb9af96dc6a7017ffae1fe8737b80d12eee11f2fe3e76f8ded8",
+            size_bytes = 58593245,
+        ),
+        "kotlin-compose-compiler-plugin-embeddable": _KotlinJar(
+            sha1 = "5c08de3ae7176d3da7959cbff9dcfd0e196c39b2",
+            sha256 = "e6fc101fd0b8592911de57f96a75b09e0b6158eaccbc71ddd6ca82e05e0386a2",
+            size_bytes = 865081,
+        ),
+        "kotlin-daemon-client": _KotlinJar(
+            sha1 = "ff8a2f364913825a2e630ad9114dc5a6ec9a67f9",
+            sha256 = "89532756fc258fbde177cf1654383f15127c048d17525141c922e9aa0969d997",
+            size_bytes = 265892,
+        ),
+        "kotlin-metadata-jvm": _KotlinJar(
+            sha1 = "779f05a8ace2ec0612af15f12ccc4820284d28e2",
+            sha256 = "98d9b1847908adfde7a8b2d4cc35708d7ddccae0698cec56bcb506bcf9392595",
+            size_bytes = 911359,
+        ),
+        "kotlin-reflect": _KotlinJar(
+            sha1 = "a550e029f875982678926dc574e7b4c15ac71d8b",
+            sha256 = "b4aac2a4686ffdc110602ce153e4a90ffd7f37fa86fcca9d3b3aa39c08f8c2fc",
+            size_bytes = 3808533,
+        ),
+        "kotlin-script-runtime": _KotlinJar(
+            sha1 = "c5d2fe2964e557067ce970573bbc7ffa74f57cf4",
+            sha256 = "fc5a19df78be445d84e8352e0d01098a6a8181324aa50c6f7bf850338e81e1b4",
+            size_bytes = 46531,
+        ),
+        "kotlin-stdlib": _KotlinJar(
+            sha1 = "94c1451890d164aed65d43b3db0b7ecef7c183e7",
+            sha256 = "2226de463d309d4a5500a481320b3dea515a6981dcae1def531fbc158884e25f",
+            size_bytes = 1853314,
+        ),
+        "kotlin-tooling-core": _KotlinJar(
+            sha1 = "a92e365882e147d1054b6245d2aa822cbaa77ad6",
+            sha256 = "5fc5db083803232857408ed5c25bcc307c703b04bdef6cb2c34ebf4db611a622",
+            size_bytes = 89152,
+        ),
+    },
     "2.4.21": {
         "jvm-abi-gen": _KotlinJar(
             sha1 = "27d6c080368728b7e55dfa9ecdadb5b41be8d86e",
@@ -147,6 +209,74 @@ _KOTLIN_JARS = {
             size_bytes = 89152,
         ),
     },
+    "2.5.20-dev-6103": {
+        "jvm-abi-gen": _KotlinJar(
+            sha1 = "6c6f0b4565edaad8be76642d6c90d9fcc1383775",
+            sha256 = "dc9ad04ccc7d8469ede2199bcd5ee88e4229bce0b529d42a17b6baee0239105b",
+            size_bytes = 989142,
+        ),
+        "kotlin-annotation-processing-embeddable": _KotlinJar(
+            sha1 = "515052e30a23e8de78c15de62c4a9112ee225b28",
+            sha256 = "24095d9bc8f9f856b05cec55ac0d57ca8144f2c497b6a3930653d761f04d4cec",
+            size_bytes = 545569,
+        ),
+        "kotlin-build-tools-api": _KotlinJar(
+            sha1 = "197eb3a3cf8d8007c4dcb16d5baf2d3a3d78d4ac",
+            sha256 = "ca0e3b6b79796ccb986b39c09f92675f1405c7f35f79175a88469c02a0c74f8a",
+            size_bytes = 655310,
+        ),
+        "kotlin-build-tools-impl": _KotlinJar(
+            sha1 = "4689eeceea972ed2c3aea879e37f3ad2122393fd",
+            sha256 = "b15aaa755b8903e2350a27c0f69900c53413f6db540a2a5a794ed1ec345d15c3",
+            size_bytes = 7383927,
+        ),
+        "kotlin-compiler-embeddable": _KotlinJar(
+            sha1 = "64280b982edc6311a03b300408c9332ff05f980a",
+            sha256 = "b26421a114fc0af732b7df1ba03fe83accc1c9c857deeb3a92dbec4e2719e0f7",
+            size_bytes = 52646269,
+        ),
+        "kotlin-compose-compiler-plugin-embeddable": _KotlinJar(
+            sha1 = "d585b71a18cb7d53013b5b6c5b3a2732119476b4",
+            sha256 = "6c6d3425278f4a3e3d2e7f7e709b7ae14768070b166e2fee3a5e683a9bb33d27",
+            size_bytes = 876485,
+        ),
+        "kotlin-daemon-client": _KotlinJar(
+            sha1 = "b81b6a0eb407cd2b56ca55fd41251c0029639daa",
+            sha256 = "1181c31676b8970d6773c1ae514eeba020746771bfdd7703a93f187a40a73518",
+            size_bytes = 263328,
+        ),
+        "kotlin-metadata-jvm": _KotlinJar(
+            sha1 = "da8ba6dba8fbc1fdc25555e44244266340c70074",
+            sha256 = "a47d8c4315da95d7eba4f611fff21a762e458a62499201d16e4cf09a284f3f97",
+            size_bytes = 922624,
+        ),
+        "kotlin-reflect": _KotlinJar(
+            sha1 = "db991ec73284dcf8a7c4a228233d235290ef34ef",
+            sha256 = "9ab0be4d7af5c741dd2c7c7d0a8580104a764c6ffcac8984f17605a9ac16ef6e",
+            size_bytes = 3924197,
+        ),
+        "kotlin-script-runtime": _KotlinJar(
+            sha1 = "7eb84f4f1b00e8ad6fc02a8eb44dc664abddf255",
+            sha256 = "94769de529f481df6502d16eb615d0b0a390a8d1a41260d2e93ae4e5134423ae",
+            size_bytes = 49345,
+        ),
+        "kotlin-stdlib": _KotlinJar(
+            sha1 = "801a111c115d7763873acbbed2ed8de9bd56cdcb",
+            sha256 = "29589325c28c6d8157b62549d9e4ea3465d69fb2ee6a69ac45ed09d267022cf3",
+            size_bytes = 1911375,
+        ),
+        "kotlin-tooling-core": _KotlinJar(
+            sha1 = "5028a3cd40ccc1f450cb3fbde6d6c83d2015c955",
+            sha256 = "4dc5ec54a924c0d66d6f918e67aa28a569275a64cdfdaab11061c9eb9bb16b67",
+            size_bytes = 89529,
+        ),
+    },
+}
+
+# The Maven repository of the jars in `_KOTLIN_JARS` for Kotlin versions not on Maven Central.
+_KOTLIN_REPOSITORIES = {
+    # JetBrains' bootstrap compiler for its master branch.
+    "2.5.20-dev-6103": "https://packages.jetbrains.team/maven/p/kt/bootstrap",
 }
 
 def kotlin_version() -> str:
@@ -155,7 +285,11 @@ def kotlin_version() -> str:
 
 def kotlin_jar_url(artifact: str) -> str:
     """The Maven URL of `org.jetbrains.kotlin:<artifact>` at `kotlin_version()`."""
-    return "mvn:org.jetbrains.kotlin:{}:jar:{}".format(artifact, kotlin_version())
+    version = kotlin_version()
+    repository = _KOTLIN_REPOSITORIES.get(version)
+    if repository:
+        return "{}/org/jetbrains/kotlin/{}/{}/{}-{}.jar".format(repository, artifact, version, artifact, version)
+    return "mvn:org.jetbrains.kotlin:{}:jar:{}".format(artifact, version)
 
 def _kotlin_jar(artifact: str) -> _KotlinJar | None:
     jar = _KOTLIN_JARS.get(kotlin_version(), {}).get(artifact)

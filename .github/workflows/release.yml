@@ -38,6 +38,10 @@ jobs:
       buck2_version: ${{ needs.set_version_info.outputs.buck2_version }}
       release_timestamp: ${{ needs.set_version_info.outputs.release_timestamp }}
 
+  build_kosabi:
+    name: Build the Kosabi jars
+    uses: ./.github/workflows/build_kosabi.yml
+
   release:
     name: Release the new tag
     needs:
@@ -59,3 +63,22 @@ jobs:
         with:
           config: .github/dotslash-config.json
           tag: ${{ needs.set_version_info.outputs.tag }}
+
+  # Kosabi assets go up after the `buck2` release, so a failed Kosabi build never holds `buck2` back.
+  release_kosabi:
+    name: Upload the Kosabi jars to the new tag
+    needs:
+      - set_version_info
+      - build_kosabi
+      - release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: kosabi
+          path: kosabi
+      - name: Upload the Kosabi jars
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.set_version_info.outputs.tag }}
+        run: gh release upload "$TAG" kosabi/* --clobber --repo "$GITHUB_REPOSITORY"

@@ -46,6 +46,29 @@ jobs:
           tag: "latest"
           github_token: ${{ secrets.GITHUB_TOKEN }}
 
+  build_kosabi:
+    name: Build the Kosabi jars
+    uses: ./.github/workflows/build_kosabi.yml
+
+  # Kosabi assets go up after the `buck2` release, so a failed Kosabi build never holds `buck2` back.
+  release_kosabi_latest:
+    name: Upload the Kosabi jars to the `latest` tag
+    needs:
+      - build_kosabi
+      - release_latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: kosabi
+          path: kosabi
+      - name: Upload the Kosabi jars
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload latest kosabi/* --clobber --repo "$GITHUB_REPOSITORY"
+
   check_for_bi_monthly_release:
     name: Check if there's a release for this half of the month already
     runs-on: ubuntu-latest
@@ -117,6 +140,26 @@ jobs:
         with:
           config: .github/dotslash-config.json
           tag: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
+
+  release_kosabi_bi_monthly:
+    name: Upload the Kosabi jars to the bi-monthly tag
+    needs:
+      - build_kosabi
+      - check_for_bi_monthly_release
+      - release_bi_monthly
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: kosabi
+          path: kosabi
+      - name: Upload the Kosabi jars
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check_for_bi_monthly_release.outputs.tag }}
+        run: gh release upload "$TAG" kosabi/* --clobber --repo "$GITHUB_REPOSITORY"
 
   build_docs_job:
     name: Publish buck2.build

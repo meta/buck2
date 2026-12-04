@@ -33,7 +33,7 @@ load(
     "make_compile_importcfg",
     "merge_pkgs",
 )
-load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars")
+load(":toolchain.bzl", "GoToolchainInfo", "get_toolchain_env_vars", "go_version_at_least")
 
 GoBuildConfig = record(
     compiler_flags = field(list[str], []),
@@ -482,7 +482,7 @@ def _compile(
     asmhdr = actions.declare_output("__asmhdr__{}/go_asm.h".format(build_variant_id), has_content_based_path = True) if gen_asmhdr else None
 
     trimpath = cmd_args("%cwd%", delimiter = ";")
-    if go_toolchain.version and go_toolchain.version.minor < 27:
+    if go_toolchain.version and not go_version_at_least(go_toolchain.version, 27):
         # Before Go 1.27, the compiler resolves //line paths against cwd.
         trimpath.add([cmd_args(cmd_args(src, relative_to = cgo_gen_dir), src, delimiter = "=>") for src in cgo_srcs])
 
@@ -673,5 +673,5 @@ def _asm_args(go_toolchain: GoToolchainInfo, pkg_import_path: str, main: bool, s
         ["-D", "GOOS_" + go_toolchain.env_go_os] if go_toolchain.env_go_os else [],
         ["-D", "GOARCH_" + go_toolchain.env_go_arch] if go_toolchain.env_go_arch else [],
         ["-shared"] if shared else [],
-        ["-std"] if go_toolchain.version and go_toolchain.version.minor >= 27 else [],  # todo: safe to remove once go1.28 is released
+        ["-std"] if go_version_at_least(go_toolchain.version, 27) else [],  # todo: safe to remove once go1.28 is released
     ]

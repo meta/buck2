@@ -24,6 +24,10 @@ _FALLBACK_GIT_PATHS = [
     "/usr/local/bin/git",
 ]
 
+# Don't apply the user's git template (init.templateDir). It can install hooks,
+# which would run during the fetch and leave user-specific files in the output.
+_GIT_ENV = {**os.environ, "GIT_TEMPLATE_DIR": ""}
+
 
 def _find_git(explicit: Optional[str] = None) -> str:
     if explicit:
@@ -42,6 +46,7 @@ def run(cmd: List[str], check: bool, retries: int = MAX_RETRIES) -> str:
     try:
         proc = subprocess.run(
             cmd,
+            env=_GIT_ENV,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",

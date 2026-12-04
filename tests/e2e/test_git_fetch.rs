@@ -116,3 +116,15 @@ async fn test_git_dir_sub_target_is_a_repository(buck: &Buck) -> anyhow::Result<
     );
     Ok(())
 }
+
+#[buck_test(inplace = false)]
+async fn test_git_dir_has_no_template_files(buck: &Buck) -> anyhow::Result<()> {
+    init_repo(buck.cwd())?;
+
+    let git_dir = fetched(buck, "root//:fetch.git[.git]").await?;
+
+    // git's own template installs sample hooks, and a user's can install real ones, which
+    // would then run during the fetch.
+    assert!(!git_dir.join("hooks").exists());
+    Ok(())
+}

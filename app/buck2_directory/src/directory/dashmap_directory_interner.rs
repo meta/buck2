@@ -74,7 +74,24 @@ where
         }
     }
 
-    pub(crate) fn containment(&self) -> &ContainmentCache<SharedDirectoryInner<L, H>> {
+    /// Whether [`Self::record_contains`] remembers the pair.
+    pub(crate) fn known_to_contain(
+        &self,
+        container: &Arc<SharedDirectoryInner<L, H>>,
+        contained: &Arc<SharedDirectoryInner<L, H>>,
+    ) -> bool {
+        self.containment().contains(container, contained)
+    }
+
+    pub(crate) fn record_contains(
+        &self,
+        container: &Arc<SharedDirectoryInner<L, H>>,
+        contained: &Arc<SharedDirectoryInner<L, H>>,
+    ) {
+        self.containment().insert(container, contained)
+    }
+
+    fn containment(&self) -> &ContainmentCache<SharedDirectoryInner<L, H>> {
         self.containment
             .get_or_init(|| ContainmentCache::new(CONTAINMENT_CACHE_SLOTS_LOG2))
     }

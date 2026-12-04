@@ -227,8 +227,7 @@ where
     pub(super) fn known_to_contain(&self, other: &SharedDirectory<L, H>) -> bool {
         self.inner
             .interner
-            .containment()
-            .contains(&self.inner, &other.inner)
+            .known_to_contain(&self.inner, &other.inner)
     }
 
     /// Records that merging `other` into this directory, assuming compatible leaves, yielded
@@ -236,8 +235,7 @@ where
     pub(super) fn record_contains(&self, other: &SharedDirectory<L, H>) {
         self.inner
             .interner
-            .containment()
-            .insert(&self.inner, &other.inner)
+            .record_contains(&self.inner, &other.inner)
     }
 }
 

@@ -94,15 +94,6 @@ fn creator_documentation(creator: for<'a> fn(&'a mut GlobalsBuilder)) -> DocFunc
     let docs = GlobalsBuilder::new().with(creator).build().documentation();
     match docs.members.into_iter().exactly_one() {
         Ok((_, DocItem::Member(DocMember::Function(function)))) => function,
-        // A function that says `as_type` documents itself as a type that it is the constructor
-        // of.
-        Ok((
-            _,
-            DocItem::Type(DocType {
-                constructor: Some(function),
-                ..
-            }),
-        )) => function,
         _ => panic!("a provider's creator sets one function"),
     }
 }

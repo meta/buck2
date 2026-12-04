@@ -29,3 +29,11 @@ async fn test_name_with_v2_suffix_is_not_a_build_file(buck: &Buck) {
         .expect_failure()
         .assert_stderr_matches("missing `TARGETS.fixture` file");
 }
+
+#[buck_test]
+async fn test_name_v2_is_deprecated(buck: &Buck) {
+    buck.targets(&["-c", "buildfile.name_v2=OTHER.fixture", "//second:"])
+        .await
+        .expect_failure()
+        .assert_stderr_matches("Buckconfig `buildfile.name_v2` is deprecated");
+}

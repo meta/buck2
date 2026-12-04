@@ -12,6 +12,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use buck2_core::cells::name::CellName;
+use buck2_core::deprecation;
 use buck2_fs::paths::file_name::FileNameBuf;
 use dice::CancellationContext;
 use dice::DiceComputations;
@@ -29,6 +30,15 @@ use crate::legacy_configs::view::LegacyBuckConfigView;
 
 const DEFAULT_BUILDFILES: &[&str] = &["BUCK.v2", "BUCK"];
 
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = Input)]
+enum BuildfileNameError {
+    #[error(
+        "Buckconfig `buildfile.name_v2` is deprecated, set `buildfile.name` to the same value instead"
+    )]
+    NameV2Deprecated,
+}
+
 /// The names a build file of the cell may have, most preferred first: `buildfile.name_v2` if it
 /// is set, else `buildfile.name`, else the default.
 pub fn parse_buildfile_name(
@@ -38,7 +48,15 @@ pub fn parse_buildfile_name(
         section: "buildfile",
         property: "name_v2",
     })? {
-        Some(names) => Some(names),
+        Some(names) => {
+            deprecation!(
+                "buildfile_name_v_two",
+                BuildfileNameError::NameV2Deprecated.into(),
+                owner: "drollman",
+                started: "2026-11-23",
+            );
+            Some(names)
+        }
         None => config.parse_list::<String>(BuckconfigKeyRef {
             section: "buildfile",
             property: "name",

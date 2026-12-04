@@ -31,17 +31,19 @@ use sysinfo::System;
 use sysinfo::UpdateKind;
 
 use crate::agent_invocation_info::AgentCallInference;
+use crate::client_metadata::ClientMetadata;
 
 // Bound work even for corrupt snapshots or unexpectedly deep shell nesting.
 const MAX_PROCESS_DEPTH: usize = 64;
 
 const AGENT_EXE_NAMES: &[&str] = &["codex", "claude", "muse", "metacode", "pi"];
+const AGENTCLOUD_NODE_EXE_NAMES: &[&str] = &["agentcloud-node-bin", "agentcloud_node"];
 const UNIX_SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "fish", "csh", "tcsh", "ksh"];
 const POWERSHELLS: &[&str] = &["powershell", "pwsh", "powershell_ise"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Caller {
-    /// Executable name matches `AGENT_EXE_NAMES`, e.g. `codex`; infer a direct call.
+    /// An agent CLI or an Agentcloud node running a command with its client ID.
     Agent,
     /// Shell running a command, e.g. `bash -c 'buck2 ...'`; check its parent.
     CommandShell,
@@ -162,6 +164,17 @@ fn walk_ancestors(
     }
 }
 
+// Sessionless manual commands use the same node, so its name alone is ambiguous.
+fn classify_agentcloud_node() -> Caller {
+    let Ok(metadata) = ClientMetadata::from_env() else {
+        return Caller::Other;
+    };
+    match metadata.iter().rfind(|entry| entry.key == "id") {
+        Some(entry) if entry.value == "agentcloud" => Caller::Agent,
+        _ => Caller::Other,
+    }
+}
+
 fn classify(exe: Option<&Path>, cmd: &[OsString]) -> Caller {
     let Some(name) = exe.and_then(Path::file_name).and_then(|s| s.to_str()) else {
         return Caller::Unknown;
@@ -172,6 +185,9 @@ fn classify(exe: Option<&Path>, cmd: &[OsString]) -> Caller {
     // arbitrary arguments: tool commands and prompts can contain agent names.
     if AGENT_EXE_NAMES.contains(&name) {
         return Caller::Agent;
+    }
+    if AGENTCLOUD_NODE_EXE_NAMES.contains(&name) {
+        return classify_agentcloud_node();
     }
     // timeout leaves the child's output for its own caller to consume. Keep
     // walking: a tool or script on either side of it still establishes a boundary.

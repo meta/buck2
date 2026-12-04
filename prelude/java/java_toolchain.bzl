@@ -58,17 +58,13 @@ JavaToolchainInfo = provider(
         "javac": provider_field(typing.Any, default = None),
         "javac_protocol": provider_field(typing.Any, default = None),
         "javacd": provider_field(typing.Any, default = None),
-        # Java AOT cache for one-shot javacd JVMs, trained with `javacd_launcher_runtime`.
-        "javacd_aot_cache": provider_field(typing.Any, default = None),
-        # Percent of targets whose javacd actions get `javacd_aot_cache`, split by target label hash. None: all.
-        "javacd_aot_cache_target_percent": provider_field(int | None, default = None),
-        "javacd_aot_mode": provider_field(str, default = "on"),
+        # A `JvmAotConfig`: one-shot javacd JVMs start from its launcher runtime instead of `java -jar
+        # <bootstrapper>`, with its Java AOT cache. None: classpath launch.
+        "javacd_aot": provider_field(typing.Any, default = None),
         "javacd_debug_port": provider_field(typing.Any, default = None),
         "javacd_debug_target": provider_field(typing.Any, default = None),
         "javacd_jvm_args": provider_field(typing.Any, default = None),
         "javacd_jvm_args_target": provider_field(typing.Any, default = None),
-        # A `JvmLauncherRuntimeInfo` to start one-shot javacd JVMs from instead of `java -jar <bootstrapper>`.
-        "javacd_launcher_runtime": provider_field(typing.Any, default = None),
         "javacd_main_class": provider_field(typing.Any, default = None),
         "javacd_remote_worker": provider_field(typing.Any, default = None),
         "javacd_worker": provider_field(typing.Any, default = None),

@@ -28,6 +28,7 @@ load(
 load("@prelude//java/utils:java_utils.bzl", "declare_prefixed_name")
 load(
     "@prelude//jvm:launcher_runtime.bzl",
+    "JvmAotConfig",  # @unused Used as type
     "JvmLauncherRuntimeInfo",  # @unused Used as type
     "aot_jvm_args",
     "in_aot_cache_arm",
@@ -434,16 +435,17 @@ def prepare_cd_exe(
     extra_jvm_args_target: list[Label],
     java_runtime_version: [int, None],
     non_worker_jvm_args: list[str] = [],
-    launcher_runtime: JvmLauncherRuntimeInfo | None = None,
-    aot_cache: Artifact | None = None,
-    aot_mode: str = "on",
-    aot_cache_target_percent: int | None = None,
+    aot: JvmAotConfig | None = None,
 ) -> tuple:
-    if aot_cache and not in_aot_cache_arm(qualified_name, aot_cache_target_percent):
+    training = aot != None and aot.training != None and qualified_name == qualified_name_with_subtarget(aot.training.target)
+    if aot and aot.training and not training:
+        # In a training build, other actions map no cache: the configured one may not match the runtime any more.
+        aot = None
+    elif aot and aot.cache and not in_aot_cache_arm(qualified_name, aot.target_percent):
         # The control arm of an A/B split keeps the classpath launch, so its actions are those of a build without
         # the cache.
-        launcher_runtime = None
-        aot_cache = None
+        aot = None
+    aot_args = aot_jvm_args(aot.cache, aot.mode, aot.training.output if training else None) if aot else None
 
     local_only = False
     jvm_args = compiler_daemon_base_jvm_args(java_runtime_version)
@@ -486,23 +488,21 @@ def prepare_cd_exe(
     if local_only:
         # One-shot local runs (debugging, per-target profiling) must not use a
         # Linux-only launcher runtime or AOT cache on non-Linux hosts.
-        launcher_runtime = None
-        aot_cache = None
+        aot = None
 
-    jvm_args += compiler_daemon_jdk_access_jvm_args(launcher_runtime)
+    jvm_args += compiler_daemon_jdk_access_jvm_args(aot.launcher_runtime if aot else None)
 
     # `non_worker_jvm_args` apply only to the one-shot JVM below (remote execution, or no worker), never to a
     # persistent worker, whose long-lived JVM profits from the full JIT.
-    if launcher_runtime:
+    if aot:
         # The compiler is loaded from `BUCK_CLASSPATH` by the bootstrapper, so the application classpath stays
         # empty and an AOT cache trained by one action can be mapped by another on any host.
-        non_worker_args = cmd_args(
-            [launcher_runtime.java, jvm_args, non_worker_jvm_args, aot_jvm_args(aot_cache, aot_mode), "-m", launcher_runtime.main_module, main_class]
-        )
+        non_worker_args = cmd_args([aot.launcher_runtime.java, jvm_args, non_worker_jvm_args, aot_args, "-m", aot.launcher_runtime.main_module, main_class])
     else:
-        expect(aot_cache == None, "An AOT cache needs a launcher runtime: a classpath launch cannot map it on another host.")
         non_worker_args = cmd_args([java, jvm_args, non_worker_jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
 
+    # The training action runs locally, outside workers, to write the cache where the training build expects it.
+    local_only = local_only or training
     if local_only or not worker:
         # buck doesn't support the case where remote_worker is provided but worker is not.
         if not worker:

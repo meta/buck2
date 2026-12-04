@@ -46,17 +46,13 @@ KotlinToolchainInfo = provider(
         "kotlinc": provider_field(typing.Any, default = None),
         "kotlinc_protocol": provider_field(typing.Any, default = None),
         "kotlincd": provider_field(typing.Any, default = None),
-        # Java AOT cache for one-shot kotlincd JVMs, trained with `kotlincd_launcher_runtime`.
-        "kotlincd_aot_cache": provider_field(typing.Any, default = None),
-        # Percent of targets whose kotlincd actions get `kotlincd_aot_cache`, split by target label hash. None: all.
-        "kotlincd_aot_cache_target_percent": provider_field(int | None, default = None),
-        "kotlincd_aot_mode": provider_field(str, default = "on"),
+        # A `JvmAotConfig`: one-shot kotlincd JVMs start from its launcher runtime, with its Java AOT cache.
+        # None: classpath launch.
+        "kotlincd_aot": provider_field(typing.Any, default = None),
         "kotlincd_debug_port": provider_field(typing.Any, default = None),
         "kotlincd_debug_target": provider_field(typing.Any, default = None),
         "kotlincd_jvm_args": provider_field(typing.Any, default = None),
         "kotlincd_jvm_args_target": provider_field(typing.Any, default = None),
-        # JvmLauncherRuntimeInfo dep: one-shot kotlincd JVMs start from it with `-m` and an empty classpath.
-        "kotlincd_launcher_runtime": provider_field(typing.Any, default = None),
         "kotlincd_main_class": provider_field(typing.Any, default = None),
         "kotlincd_remote_worker": provider_field(typing.Any, default = None),
         # JVM arguments for kotlincd runs outside persistent workers (remote execution) of compiles with at most

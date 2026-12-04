@@ -13,7 +13,12 @@ load(
     "compiler_daemon_base_jvm_args",
     "compiler_daemon_jdk_access_jvm_args",
 )
-load("@prelude//jvm:launcher_runtime.bzl", "JvmLauncherRuntimeInfo", "aot_jvm_args")
+load(
+    "@prelude//jvm:launcher_runtime.bzl",
+    "JvmAotCacheInfo",
+    "JvmLauncherRuntimeInfo",
+    "aot_jvm_args",
+)
 
 # Fails unless the runtime image's `lib/modules` has the sha256 the cache was trained against, then copies the
 # cache to the output.
@@ -48,7 +53,7 @@ def _jvm_aot_cache_impl(ctx: AnalysisContext) -> list[Provider]:
         ),
         category = "verify_jvm_aot_cache",
     )
-    return [DefaultInfo(default_output = out)]
+    return [DefaultInfo(default_output = out), JvmAotCacheInfo(cache = out, training_data = ctx.attrs.training_data)]
 
 jvm_aot_cache = rule(
     doc = """
@@ -64,6 +69,14 @@ jvm_aot_cache = rule(
         "launcher_runtime": attrs.dep(providers = [JvmLauncherRuntimeInfo]),
         "launcher_runtime_modules_sha256": attrs.string(doc = "sha256 of the runtime image's `lib/modules` at training time."),
         "retrain_hint": attrs.string(default = "", doc = "Appended to the error when the runtime changed, e.g. how to retrain."),
+        "training_data": attrs.bool(
+            default = True,
+            doc = """
+                Whether the cache holds training data (method profiles and compilation records). Training builds
+                record the cache with or without it, and JVMs map it with the arguments that go with it, both from
+                `aot_jvm_args`.
+            """,
+        ),
     },
 )
 
@@ -78,7 +91,7 @@ def _jvm_aot_cache_test_impl(ctx: AnalysisContext) -> list[Provider]:
         launcher_runtime.java,
         compiler_daemon_base_jvm_args(java_toolchain.java_runtime_version),
         compiler_daemon_jdk_access_jvm_args(launcher_runtime),
-        aot_jvm_args(ctx.attrs.cache, "on"),
+        aot_jvm_args(ctx.attrs.cache[JvmAotCacheInfo], "on"),
         "--dry-run",
         "-m",
         launcher_runtime.main_module,
@@ -103,7 +116,7 @@ jvm_aot_cache_test = rule(
     """,
     impl = _jvm_aot_cache_test_impl,
     attrs = {
-        "cache": attrs.source(),
+        "cache": attrs.dep(providers = [JvmAotCacheInfo]),
         "contacts": attrs.list(attrs.string(), default = []),
         "labels": attrs.list(attrs.string(), default = []),
         "launcher_runtime": attrs.dep(providers = [JvmLauncherRuntimeInfo]),

@@ -351,6 +351,7 @@ internal class InlineBodyStage : AbiGenStage {
                   output.session.languageVersionSettings.getFlag(AnalysisFlags.optIn).toSet(),
               composableBodies = composableInlineBodies != null,
               isActualKept = isActualKept,
+              isPlatformFragment = output === analysisResults.outputs.last(),
           )
           if (multiplatform) for (firFile in output.fir) collectActuals(firFile.declarations, rule)
           Triple(output, standInFiles, rule)

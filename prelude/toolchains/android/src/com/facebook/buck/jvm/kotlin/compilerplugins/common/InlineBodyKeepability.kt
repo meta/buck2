@@ -18,6 +18,7 @@ import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
 import org.jetbrains.kotlin.builtins.StandardNames
+import org.jetbrains.kotlin.builtins.jvm.JavaToKotlinClassMap
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.InlineClassRepresentation
 import org.jetbrains.kotlin.descriptors.Visibilities
@@ -119,10 +120,13 @@ import org.jetbrains.kotlin.fir.types.isSuspendOrKSuspendFunctionType
 import org.jetbrains.kotlin.fir.types.resolvedType
 import org.jetbrains.kotlin.fir.unwrapFakeOverrides
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
+import org.jetbrains.kotlin.load.java.BuiltinSpecialProperties
+import org.jetbrains.kotlin.load.java.SpecialGenericSignatures
 import org.jetbrains.kotlin.name.CallableId
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.name.StandardClassIds
 
 private object EmptiedBodyHadLocalClassesKey : FirDeclarationDataKey()
 
@@ -342,6 +346,9 @@ class InlineBodyKeepability(
     // source-only ABI: the backend calls the `actual` function instead, and inlines its body. A
     // multiplatform compilation analyzes the `actual` declaration in another fragment's session.
     private val isActualKept: (FirCallableSymbol<*>) -> Boolean = { false },
+    // Whether the session analyzes the platform fragment (`jvmMain`) or a single-fragment module,
+    // rather than a fragment that the platform one refines (`commonMain`).
+    private val isPlatformFragment: Boolean = true,
 ) {
   /** The [optInArgumentMarkers] that each function's signature or body carries. */
   val optInArgumentMarkersOf: MutableMap<FirFunction, MutableSet<String>> = HashMap()
@@ -2257,6 +2264,35 @@ class InlineBodyKeepability(
     private fun annotationFqn(element: FirAnnotation): String? =
         element.annotationTypeRef.coneTypeOrNull?.classId?.asSingleFqName()?.asString()
 
+    // A `commonMain` body sees the built-in classes without their JVM mapping, which the converted
+    // body never gets: a member that the JVM names differently (`CharSequence.length` is
+    // `length()`, `Collection.size` is `size()`, `Number.toInt` is `intValue()`) keeps its Kotlin
+    // name there (`getLength()`), unlike in the full compile.
+    private fun isJvmRenamedBuiltinInCommon(callable: FirCallableSymbol<*>): Boolean {
+      if (isPlatformFragment || callable.origin.fromSource) return false
+      val callableId = callable.callableId ?: return false
+      val owner = callableId.classId ?: return false
+      // A primitive's `Number` members (`Int.toLong`) compile to conversion instructions.
+      if (owner in StandardClassIds.primitiveTypes) return false
+      val declaringClasses = JVM_RENAMED_BUILTIN_MEMBERS[callableId.callableName] ?: return false
+      return superclassIds(owner).any { it in declaringClasses }
+    }
+
+    // [classId] and the class ids of all its supertypes, as this session resolves them.
+    private fun superclassIds(classId: ClassId): Set<ClassId> {
+      val seen = HashSet<ClassId>()
+      val pending = ArrayDeque(listOf(classId))
+      while (pending.isNotEmpty()) {
+        val next = pending.removeLast()
+        if (!seen.add(next)) continue
+        val klass = session.symbolProvider.getClassLikeSymbolByClassId(next)?.fir as? FirClass
+        klass?.superTypeRefs?.forEach { ref ->
+          (ref.coneTypeOrNull as? ConeClassLikeType)?.lookupTag?.classId?.let(pending::add)
+        }
+      }
+      return seen
+    }
+
     private fun describeReject(element: FirElement): String {
       if (element is FirResolvable && hasUnboundContextArguments(element)) {
         return "not keepable: inapplicable call to " +
@@ -2265,6 +2301,13 @@ class InlineBodyKeepability(
       }
       if (element is FirAnnotation) {
         return "not lowerable: annotation '${annotationFqn(element) ?: "unknown"}'"
+      }
+      val callee =
+          ((element as? FirResolvable)?.calleeReference as? FirResolvedNamedReference)
+              ?.resolvedSymbol as? FirCallableSymbol<*>
+      if (callee != null && isJvmRenamedBuiltinInCommon(callee.unwrapFakeOverrides())) {
+        return "not lowerable: a body of a fragment that the platform one refines reads " +
+            "`${callee.callableId}`, which the JVM names differently"
       }
       if (
           element is FirErrorExpression ||
@@ -2324,6 +2367,7 @@ class InlineBodyKeepability(
         return true
       }
       if (!callable.origin.fromSource) {
+        if (isJvmRenamedBuiltinInCommon(callable)) return false
         // `entries` of a library enum reads an `$EntriesMappings` class generated next to the
         // caller. A property of that name in a class that resolves and is not an enum class
         // (`Map.entries`) reads no such class.
@@ -2414,6 +2458,23 @@ class InlineBodyKeepability(
     val SYNTHETIC_PACKAGE = FqName("_synthetic")
     private val REQUIRES_OPT_IN = ClassId.topLevel(FqName("kotlin.RequiresOptIn"))
     val ENUM_ENTRIES_FUNCTION = FqName("kotlin.enums.enumEntries")
+
+    // The built-in members that the JVM backend maps to differently named Java members, by name,
+    // with the classes that declare them, from the compiler's own tables: the properties
+    // (`CharSequence.length`, `Collection.size`, `Map.keys`) and the functions (`Number.toInt`,
+    // `CharSequence.get`, `MutableList.removeAt`, keyed by the Java signature of their class).
+    private val JVM_RENAMED_BUILTIN_MEMBERS: Map<Name, Set<ClassId>> =
+        buildMap<Name, MutableSet<ClassId>> {
+          for (property in BuiltinSpecialProperties.SPECIAL_FQ_NAMES) {
+            getOrPut(property.shortName()) { HashSet() } += ClassId.topLevel(property.parent())
+          }
+          for (signature in SpecialGenericSignatures.SIGNATURE_TO_JVM_REPRESENTATION_NAME.keys) {
+            val javaClass = FqName(signature.substringBefore('.').replace('/', '.'))
+            val name = Name.identifier(signature.substringAfter('.').substringBefore('('))
+            getOrPut(name) { HashSet() } +=
+                (JavaToKotlinClassMap.mapJavaToKotlin(javaClass) ?: ClassId.topLevel(javaClass))
+          }
+        }
 
     const val COMPOSABLE = "androidx.compose.runtime.Composable"
 

@@ -55,7 +55,6 @@ use crate::typing::TyUserParams;
 use crate::values::StarlarkValue;
 use crate::values::ValueOf;
 use crate::values::list::StarlarkList;
-use crate::values::starlark_value_as_type::StarlarkValueAsType;
 use crate::values::string::StarlarkStr;
 use crate::values::types::type_instance_id::TypeInstanceId;
 
@@ -199,9 +198,9 @@ impl<'v> StarlarkValue<'v> for Cloud {}
 
 #[starlark_module]
 fn scale(builder: &mut GlobalsBuilder) {
-    const Weighable: StarlarkValueAsType<StarlarkWeighable> = StarlarkWeighable::global();
+    builder.type_symbol::<StarlarkWeighable>();
 
-    const Load: StarlarkValueAsType<StarlarkLoad> = StarlarkLoad::global();
+    builder.type_symbol::<StarlarkLoad>();
 
     /// The weight of one thing.
     fn weigh<'v>(thing: ValueOf<'v, StarlarkWeighable>) -> starlark::Result<i32> {

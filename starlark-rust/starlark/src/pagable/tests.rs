@@ -6651,6 +6651,44 @@ fn test_type_object_without_constructor_round_trip() -> crate::Result<()> {
     )
 }
 
+/// What a value of the predicate type of the paging tests is used through.
+trait PagableTestMarkedLike<'v> {}
+
+crate::starlark_predicate_type! {
+    /// A predicate type for the paging tests.
+    PagableTestMarked<'v>;
+    name "PagableTestMarked";
+    get &'v dyn PagableTestMarkedLike<'v>;
+}
+
+crate::starlark_recursive_type! {
+    /// A recursive type for the paging tests.
+    PagableTestNested<'v>;
+    name "PagableTestNested";
+    is either::Either<bool, crate::values::list::StarlarkList<'v, PagableTestNested>>;
+}
+
+/// The type object of a predicate type and of a recursive type is paged as the type.
+#[test]
+fn test_type_object_of_a_declared_type_round_trip() -> crate::Result<()> {
+    round_trip_type_object(
+        |globals| globals.type_symbol::<PagableTestMarked>(),
+        "PagableTestMarked",
+        |marked, _eval| {
+            assert_eq!(marked.to_string(), "PagableTestMarked");
+            Ok(())
+        },
+    )?;
+    round_trip_type_object(
+        |globals| globals.type_symbol::<PagableTestNested>(),
+        "PagableTestNested",
+        |nested, _eval| {
+            assert_eq!(nested.to_string(), "PagableTestNested");
+            Ok(())
+        },
+    )
+}
+
 pagable::static_str!(TEST_BOUND_METHOD_HEAP_NAME = "test_bound_method");
 
 /// Bound methods in the globals of a module are paged out and back, and called.

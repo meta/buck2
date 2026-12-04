@@ -51,7 +51,6 @@ use crate::values::int::IntView;
 use crate::values::list::AllocList;
 use crate::values::list::StarlarkList;
 use crate::values::predicate::StarlarkPredicate;
-use crate::values::starlark_value_as_type::StarlarkValueAsType;
 use crate::values::string::StarlarkStr;
 use crate::values::tuple::StarlarkTuple;
 use crate::values::types::list::value::ListData;
@@ -306,15 +305,15 @@ impl<'v> StarlarkValue<'v> for Blot {}
 
 #[starlark_module]
 fn shape_globals(globals: &mut GlobalsBuilder) {
-    const Shape: StarlarkValueAsType<StarlarkShape> = StarlarkShape::global();
+    globals.type_symbol::<StarlarkShape>();
 
     fn sides<'v>(shape: ValueOf<'v, StarlarkShape>) -> starlark::Result<i32> {
         Ok(shape.sides() as i32)
     }
 
-    const Shapes: StarlarkValueAsType<StarlarkShapes> = StarlarkShapes::global();
+    globals.type_symbol::<StarlarkShapes>();
 
-    const Flags: StarlarkValueAsType<StarlarkFlags> = StarlarkFlags::global();
+    globals.type_symbol::<StarlarkFlags>();
 
     fn count_shapes<'v>(shapes: ValueOf<'v, StarlarkShapes>) -> starlark::Result<i32> {
         fn count<'v>(

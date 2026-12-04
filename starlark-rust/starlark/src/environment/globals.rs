@@ -45,7 +45,10 @@ use crate::pagable::starlark_deserialize_context::StarlarkDeserializerImpl;
 use crate::stdlib;
 pub use crate::stdlib::LibraryExtension;
 use crate::typing::Ty;
+use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
+use crate::typing::predicate::TyPredicate;
+use crate::typing::recursive::TyRecursive;
 use crate::util::leak_check::OwnedByAStatic;
 use crate::values::AllocFrozenValue;
 use crate::values::FrozenHeap;
@@ -63,6 +66,8 @@ use crate::values::function::NativeFuncFn;
 use crate::values::layout::heap::name::FrozenHeapName;
 use crate::values::namespace::Namespace;
 use crate::values::namespace::value::MaybeDocHiddenValue;
+use crate::values::predicate::Predicate;
+use crate::values::recursive_type::RecursiveType;
 use crate::values::types::function::NativeFunction;
 use crate::values::types::type_object::TypeObject;
 
@@ -564,7 +569,9 @@ impl GlobalsBuilder {
     /// of a type without one is called what the type is called, without the namespaces in
     /// front: `Foo` for `bxl.Foo`.
     ///
-    /// `T` is a nominal type or any of its representations.
+    /// `T` is a nominal type or any of its representations, a declared
+    /// [predicate type](crate::starlark_predicate_type) or a declared
+    /// [recursive type](crate::starlark_recursive_type).
     pub fn type_symbol<T: HasTypeSymbol>(&mut self) {
         self.set(T::TYPE_SYMBOL.name(), TypeObject::<T>::new())
     }
@@ -592,6 +599,9 @@ impl GlobalsBuilder {
 ///
 /// Every representation of a nominal type has one, and so has a type whose view of its
 /// representations is derived, which `#[starlark_value]` implements this for.
+/// [`starlark_predicate_type!`](crate::starlark_predicate_type) and
+/// [`starlark_recursive_type!`](crate::starlark_recursive_type) implement it for the type
+/// they declare.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no symbol",
     note = "every representation of a type has a symbol: name one, as in `type_symbol::<FrozenFoo>()`"
@@ -619,41 +629,88 @@ impl<T: StarlarkValue<'static>> HasTypeSymbol for T {
     Allocative,
     pagable::Pagable
 )]
-pub struct TypeSymbol(TyStarlarkValue);
+pub struct TypeSymbol(TypeSymbolOf);
+
+#[derive(
+    Clone,
+    Copy,
+    Dupe,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Allocative,
+    pagable::Pagable
+)]
+enum TypeSymbolOf {
+    Nominal(TyStarlarkValue),
+    Predicate(Predicate),
+    Recursive(RecursiveType),
+}
 
 impl TypeSymbol {
     /// The nominal type `ty`, which is made from a representation of the type.
     #[doc(hidden)]
     pub const fn nominal(ty: TyStarlarkValue) -> TypeSymbol {
-        TypeSymbol(ty)
+        TypeSymbol(TypeSymbolOf::Nominal(ty))
+    }
+
+    /// The predicate type.
+    #[doc(hidden)]
+    pub const fn predicate(predicate: Predicate) -> TypeSymbol {
+        TypeSymbol(TypeSymbolOf::Predicate(predicate))
+    }
+
+    /// The recursive type.
+    #[doc(hidden)]
+    pub const fn recursive(recursive: RecursiveType) -> TypeSymbol {
+        TypeSymbol(TypeSymbolOf::Recursive(recursive))
     }
 
     pub(crate) fn as_nominal(self) -> Option<TyStarlarkValue> {
-        Some(self.0)
+        match self.0 {
+            TypeSymbolOf::Nominal(ty) => Some(ty),
+            TypeSymbolOf::Predicate(_) | TypeSymbolOf::Recursive(_) => None,
+        }
     }
 
     /// The type.
     pub(crate) fn ty(self) -> Ty {
-        self.0.type_repr()
+        match self.0 {
+            TypeSymbolOf::Nominal(ty) => ty.type_repr(),
+            TypeSymbolOf::Predicate(predicate) => {
+                Ty::basic(TyBasic::Predicate(TyPredicate::new(predicate)))
+            }
+            TypeSymbolOf::Recursive(recursive) => {
+                Ty::basic(TyBasic::Recursive(TyRecursive::new(recursive)))
+            }
+        }
     }
 
     /// The documentation of the type.
     pub(crate) fn documentation(self) -> DocType {
-        self.0.documentation()
+        let docstring = match self.0 {
+            TypeSymbolOf::Nominal(ty) => return ty.documentation(),
+            TypeSymbolOf::Predicate(predicate) => predicate.docs(),
+            TypeSymbolOf::Recursive(recursive) => recursive.docs(),
+        };
+        DocType::of_members(Some(docstring), [], self.ty())
     }
 
     /// What the global that names the type is called, unless another name is asked for:
     /// what the type's constructor is called, and for a type without one what the type is
     /// called, without the namespaces in front.
     fn name(self) -> &'static str {
-        match self.0.constructor() {
-            Some(constructor) => constructor.parts().name,
-            None => {
-                let name = self.0.as_name();
-                name.rsplit_once('.')
-                    .map_or(name, |(_namespaces, name)| name)
-            }
-        }
+        let name = match self.0 {
+            TypeSymbolOf::Nominal(ty) => match ty.constructor() {
+                Some(constructor) => return constructor.parts().name,
+                None => ty.as_name(),
+            },
+            TypeSymbolOf::Predicate(predicate) => predicate.name(),
+            TypeSymbolOf::Recursive(recursive) => recursive.name(),
+        };
+        name.rsplit_once('.')
+            .map_or(name, |(_namespaces, name)| name)
     }
 }
 

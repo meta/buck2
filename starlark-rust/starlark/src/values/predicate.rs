@@ -488,6 +488,13 @@ macro_rules! starlark_predicate_type {
             }
         }
 
+        impl $crate::environment::HasTypeSymbol for $marker {
+            const TYPE_SYMBOL: $crate::environment::TypeSymbol =
+                $crate::environment::TypeSymbol::predicate(
+                    <$marker as $crate::values::predicate::StarlarkPredicate>::PREDICATE,
+                );
+        }
+
         const _: () = {
             $crate::declare_starlark_value_as_type!(TYPE, $marker, new_predicate);
 

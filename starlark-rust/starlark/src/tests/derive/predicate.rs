@@ -638,8 +638,12 @@ def test(shape: Shape):
     );
 }
 
-/// What the typechecker says to an operation on a value of a type that values of any nominal
-/// type may be of: a predicate type, a recursive type, a callable, an iterable, `type`.
+/// A value of a type that values of any nominal type may be of (a predicate type, a recursive
+/// type, a callable, an iterable, `type`) may have any member and any operator, since nothing
+/// is known of the type of the value: the typechecker passes every operation on one.
+///
+/// What it does not pass is an operator that the other side decides alone: only `+` and `*`
+/// have a reflected method, so the value on the right of another operator has no say.
 #[test]
 fn test_operations_on_open_types() {
     let mut a = Assert::new();
@@ -656,16 +660,17 @@ fn test_operations_on_open_types() {
         a.pass(&test("x[0]"));
         a.pass(&test("x + 1"));
         a.pass(&test("1 in x"));
-        a.fail(&test("-x"), "Unary operator `-` is not available");
-        a.fail(&test("x[1:]"), "does not have [::] operator");
-        a.fail(&test("1 + x"), "Binary operator `+` is not available");
-        a.fail(&test("1 * x"), "Binary operator `*` is not available");
+        a.pass(&test("-x"));
+        a.pass(&test("x[1:]"));
+        a.pass(&test("1 + x"));
+        a.pass(&test("1 * x"));
         a.fail(&test("1 - x"), "Binary operator `-` is not available");
     }
     // `typing.Any` on the right of an operator that the left side does not have.
+    a.pass("def test(x):\n    None + x\n");
     a.fail(
-        "def test(x):\n    None + x\n",
-        "Binary operator `+` is not available",
+        "def test(x):\n    None - x\n",
+        "Binary operator `-` is not available",
     );
 }
 

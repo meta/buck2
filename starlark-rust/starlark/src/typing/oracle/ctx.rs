@@ -492,12 +492,18 @@ impl<'a> TypingOracleCtx<'a> {
     }
 
     fn expr_slice_basic(&self, array: &TyBasic) -> Result<Ty, TypingNoContextError> {
-        if let TyBasic::Nominal(v) = array {
-            v.slice()
-        } else if array.is_tuple() || array.is_list() {
-            Ok(Ty::basic(array.dupe()))
-        } else {
-            Err(TypingNoContextError)
+        match array {
+            TyBasic::Any
+            | TyBasic::Callable(_)
+            | TyBasic::Iter(_)
+            | TyBasic::Type
+            | TyBasic::Predicate(_)
+            | TyBasic::Recursive(_) => Ok(Ty::any()),
+            TyBasic::Nominal(v) => v.slice(),
+            TyBasic::List(_) | TyBasic::Tuple(_) => Ok(Ty::basic(array.dupe())),
+            TyBasic::Dict(..) | TyBasic::Set(_) | TyBasic::Function(_) | TyBasic::Structural(_) => {
+                Err(TypingNoContextError)
+            }
         }
     }
 
@@ -591,8 +597,19 @@ impl<'a> TypingOracleCtx<'a> {
         un_op: TypingUnOp,
     ) -> Result<Ty, TypingNoContextError> {
         match ty {
+            TyBasic::Any
+            | TyBasic::Callable(_)
+            | TyBasic::Iter(_)
+            | TyBasic::Type
+            | TyBasic::Predicate(_)
+            | TyBasic::Recursive(_) => Ok(Ty::any()),
             TyBasic::Nominal(ty) => ty.un_op(un_op),
-            _ => Err(TypingNoContextError),
+            TyBasic::List(_)
+            | TyBasic::Tuple(_)
+            | TyBasic::Dict(..)
+            | TyBasic::Set(_)
+            | TyBasic::Function(_)
+            | TyBasic::Structural(_) => Err(TypingNoContextError),
         }
     }
 
@@ -739,6 +756,19 @@ impl<'a> TypingOracleCtx<'a> {
         rhs: &TyBasic,
     ) -> Result<Ty, TypingNoContextOrInternalError> {
         match rhs {
+            // A value of an open type may be of a type that has the reflected method.
+            TyBasic::Any
+            | TyBasic::Callable(_)
+            | TyBasic::Iter(_)
+            | TyBasic::Type
+            | TyBasic::Predicate(_)
+            | TyBasic::Recursive(_) => {
+                if bin_op.has_reflected() {
+                    Ok(Ty::any())
+                } else {
+                    Err(TypingNoContextOrInternalError::Typing)
+                }
+            }
             TyBasic::Nominal(rhs) => rhs.rbin_op(bin_op, lhs, self),
             rhs @ TyBasic::List(_) => match bin_op {
                 TypingBinOp::Mul => {
@@ -760,7 +790,9 @@ impl<'a> TypingOracleCtx<'a> {
                 }
                 _ => TyStarlarkValue::tuple().rbin_op(bin_op, lhs, self),
             },
-            _ => Err(TypingNoContextOrInternalError::Typing),
+            TyBasic::Dict(..) | TyBasic::Set(_) | TyBasic::Function(_) | TyBasic::Structural(_) => {
+                Err(TypingNoContextOrInternalError::Typing)
+            }
         }
     }
 

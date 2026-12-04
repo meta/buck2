@@ -528,6 +528,21 @@ async fn test_status_fields(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(write_invocation_record = true, skip_for_os = ["windows"])]
+async fn test_isolation_dir_deleted_under_daemon(buck: &Buck) -> anyhow::Result<()> {
+    buck.targets(&[":"]).await?; // Start the daemon
+    std::fs::remove_dir_all(buck.cwd().join("buck-out").join("v2"))?;
+
+    let res = buck.targets(&[":"]).await.expect_failure();
+    res.assert_stderr_matches("Error validating working directory");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+    // FIXME: The category names the `stat` failure, not what happened.
+    assert_eq!(error["category_key"], "NIX:ENOENT");
+    assert_eq!(error["category"], "INFRA");
+    Ok(())
+}
+
 fn active_commands(status: &Value) -> anyhow::Result<&Vec<Value>> {
     status
         .get("active_commands")

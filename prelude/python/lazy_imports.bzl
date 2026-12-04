@@ -56,6 +56,7 @@ def run_lazy_imports_analyzer(ctx: AnalysisContext, resources, output: Artifact,
     cmd.add(output.as_output())  # Second arg: <OUTPUT_PATH>
     cmd.add("--buck_mode")
     cmd.add("buck-build")
+    cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 
     main_module = _get_main_module(ctx)
@@ -106,6 +107,7 @@ def run_lazy_imports_cached_analysis(ctx: AnalysisContext, analyzer: RunInfo, ou
         cache_args.add(cache)
     cmd.add("--cache-manifest")
     cmd.add(argfile(actions = ctx.actions, name = "safer_lazy_imports/cache-manifest.txt", args = cache_args, allow_args = True))
+    cmd.add("--sorted-output")
     _add_python_version_arg(ctx, cmd)
 
     main_module = _get_main_module(ctx)

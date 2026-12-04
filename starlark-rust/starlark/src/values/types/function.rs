@@ -297,8 +297,51 @@ impl<'v> StarlarkValue<'v> for BoundMethod<'v> {
 mod tests {
     use std::collections::HashSet;
 
+    use starlark_derive::starlark_module;
+
+    use crate as starlark;
+    use crate::environment::GlobalsBuilder;
     use crate::pagable::static_value::StaticHeapEntry;
     use crate::values::function::NativeFunction;
+
+    #[starlark_module]
+    fn twice(globals: &mut GlobalsBuilder) {
+        fn one() -> anyhow::Result<i32> {
+            Ok(1)
+        }
+
+        fn two() -> anyhow::Result<i32> {
+            Ok(2)
+        }
+    }
+
+    #[starlark_module]
+    fn elsewhere(globals: &mut GlobalsBuilder) {
+        fn one() -> anyhow::Result<i32> {
+            Ok(3)
+        }
+    }
+
+    /// A native function that is allocated twice, which a heap of globals that is read back
+    /// from a page would do, and what `==` says of the two.
+    #[test]
+    fn test_a_native_function_that_is_allocated_twice() {
+        let first = TWICE_STATICS.globals();
+        let again = TWICE_STATICS.build_again();
+        let one = first.get("one").unwrap();
+        let one_again = again.get("one").unwrap();
+        assert!(!one.ptr_eq(one_again));
+
+        assert!(!one.equals(one_again).unwrap());
+        assert_eq!(one.get_hash().unwrap(), one_again.get_hash().unwrap());
+
+        // Another function of the module, and a function of the same name of another module.
+        assert!(!one.equals(first.get("two").unwrap()).unwrap());
+        assert!(
+            !one.equals(ELSEWHERE_STATICS.globals().get("one").unwrap())
+                .unwrap()
+        );
+    }
 
     /// Where a function is declared and what it is called tell it from every other function
     /// of the binary. The name of a `#[starlark_module]`'s static would not: modules of the

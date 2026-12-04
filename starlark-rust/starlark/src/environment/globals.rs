@@ -755,6 +755,15 @@ impl GlobalsStatic {
         })
     }
 
+    /// The globals built once more, in a heap of their own: the same functions at other
+    /// addresses, as a heap of globals that is read back from a page would hold them.
+    #[cfg(test)]
+    pub(crate) fn build_again(&'static self) -> Globals {
+        let mut builder = GlobalsBuilder::new();
+        builder.declared_in = Some(self.id);
+        builder.with(self.init).build()
+    }
+
     /// Get a function out of the object. Requires that the initializer set
     /// exactly one value. If populated via a `#[starlark_module]`, that means
     /// a single function in it.

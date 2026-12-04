@@ -2413,10 +2413,32 @@ class InlineBodyKeepability(
           is FirWhenExpression -> !isWhenOverEnum(element) || whenMappingsReject == null
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
-                it !is FirCallableSymbol<*> || isLowerableCallee(it.unwrapFakeOverrides())
+                it !is FirCallableSymbol<*> ||
+                    isLowerableCallee(it.unwrapFakeOverrides()) ||
+                    isReifiedEnumEntries(element, it)
               }
           else -> true
         }
+
+    // `enumEntries<T>()` of a reified type parameter reads no `$EntriesMappings` class: the
+    // backend writes a reified-operation marker that each call site's inliner replaces for its
+    // own enum, from the same instructions in the full compile and in the kept body.
+    private fun isReifiedEnumEntries(element: FirElement, callee: FirCallableSymbol<*>): Boolean {
+      if (element !is FirFunctionCall) return false
+      if (callee.callableId?.asSingleFqName() != ENUM_ENTRIES_FUNCTION) return false
+      val type = runCatching { element.resolvedType }.getOrNull() as? ConeClassLikeType
+      val argument =
+          (type?.typeArguments?.singleOrNull() as? ConeKotlinTypeProjection)?.type
+              as? ConeTypeParameterType ?: return false
+      // Only an inline function or accessor declares a reified type parameter, and a local one
+      // cannot be inline, so it is a type parameter of the kept function or of its property.
+      val typeParameters =
+          function.typeParameters +
+              (function as? FirPropertyAccessor)?.propertySymbol?.fir?.typeParameters.orEmpty()
+      return typeParameters.any {
+        it.symbol.name == argument.lookupTag.name && it.symbol.fir.isReified
+      }
+    }
 
     // Only anonymous objects of the body reach here as local classes: local classes and local
     // functions are rejected where they are declared, and a local type cannot leave its body.

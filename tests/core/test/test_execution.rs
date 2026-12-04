@@ -38,9 +38,7 @@ fn find_files(dir: &Path, name: &str, found: &mut Vec<PathBuf>) -> std::io::Resu
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "remote execution")]
+#[buck_test(meta_only = "remote execution")]
 async fn test_stable_action_digest_with_deterministic_paths(buck: &Buck) -> anyhow::Result<()> {
     let args = [
         "-c",
@@ -84,9 +82,7 @@ async fn test_stable_action_digest_with_deterministic_paths(buck: &Buck) -> anyh
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "tpx")]
+#[buck_test(meta_only = "tpx")]
 async fn test_stress_runs_have_different_action_digests(buck: &Buck) -> anyhow::Result<()> {
     buck.test(&[
         "-c",
@@ -150,9 +146,7 @@ async fn test_remote_test_execution_cached(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "tpx")]
+#[buck_test(meta_only = "tpx")]
 async fn test_remote_test_execution_not_cached_for_stress_runs(buck: &Buck) -> anyhow::Result<()> {
     let args = [
         "-c",
@@ -218,9 +212,7 @@ async fn test_local_test_execution_not_cached(buck: &Buck) -> anyhow::Result<()>
     Ok(())
 }
 
-// Running a test more than once reuses its key in the critical path graph, which is the
-// `critical_path_duplicate_key` soft error.
-#[buck_test(allow_soft_errors = true, meta_only = "remote execution")]
+#[buck_test(meta_only = "remote execution")]
 async fn test_remote_test_execution_not_cached_with_no_remote_cache(
     buck: &Buck,
 ) -> anyhow::Result<()> {

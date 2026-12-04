@@ -933,6 +933,7 @@ struct BuildSignalReceiver<T> {
     // TODO(rajneeshl): When Test listing and execution are on DICE, we can remove this and use
     // DICE keys instead.
     test_listing_keys: BuckMutMap<String, NodeKey>,
+    test_execution_runs: BuckMutMap<TestExecutionBuildSignalKey, usize>,
 }
 
 impl<T> BuildSignalReceiver<T>
@@ -950,6 +951,7 @@ where
             split_analysis_finish_keys: BuckMutMap::default(),
             pending_page_ins: BuckMutMap::default(),
             test_listing_keys: BuckMutMap::default(),
+            test_execution_runs: BuckMutMap::default(),
         }
     }
 
@@ -1297,12 +1299,16 @@ where
     }
 
     fn process_test_execution(&mut self, signal: TestExecutionSignal) {
-        let key = TestExecutionBuildSignalKey {
+        let mut key = TestExecutionBuildSignalKey {
             target: signal.target.dupe(),
             suite: Arc::new(signal.suite.to_owned()),
             testcases: Arc::new(signal.testcases),
             variant: signal.variant.map(Arc::new),
+            run: 0,
         };
+        let runs = self.test_execution_runs.entry(key.dupe()).or_insert(0);
+        key.run = *runs;
+        *runs += 1;
 
         let deps = signal
             .deps

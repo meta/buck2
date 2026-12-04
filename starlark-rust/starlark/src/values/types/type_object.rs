@@ -68,11 +68,10 @@ use crate::values::typing::type_compiled::compiled::TypeCompiled;
 /// The type object of the type `T`: the value that is the type where a type is written, and
 /// that is called as the type's constructor if the type has one.
 ///
-/// `T` is a nominal type or any of its representations, a declared
-/// [predicate type](crate::starlark_predicate_type) or a declared
-/// [recursive type](crate::starlark_recursive_type): the types that have a name of their
-/// own and a page in the documentation. A type expression that is none of those, such as a
-/// union, has no type object; a Starlark program writes the expression.
+/// `T` is a nominal type, a declared [predicate type](crate::starlark_predicate_type) or a
+/// declared [recursive type](crate::starlark_recursive_type): the types that have a name of
+/// their own and a page in the documentation. A type expression that is none of those, such
+/// as a union, has no type object; a Starlark program writes the expression.
 ///
 /// The global that names a type is set with
 /// [`GlobalsBuilder::type_symbol`](crate::environment::GlobalsBuilder::type_symbol). This is

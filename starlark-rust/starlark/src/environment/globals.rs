@@ -59,7 +59,7 @@ use crate::values::OwnedFrozenHeap;
 use crate::values::OwnedFrozenRef;
 use crate::values::ProvidesStaticType;
 use crate::values::StarlarkPagable;
-use crate::values::StarlarkValue;
+use crate::values::StarlarkType;
 use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::function::NativeFunc;
@@ -570,9 +570,8 @@ impl GlobalsBuilder {
     /// of a type without one is called what the type is called, without the namespaces in
     /// front: `Foo` for `bxl.Foo`.
     ///
-    /// `T` is a nominal type or any of its representations, a declared
-    /// [predicate type](crate::starlark_predicate_type) or a declared
-    /// [recursive type](crate::starlark_recursive_type).
+    /// `T` is a nominal type, a declared [predicate type](crate::starlark_predicate_type) or
+    /// a declared [recursive type](crate::starlark_recursive_type).
     pub fn type_symbol<T: HasTypeSymbol>(&mut self) {
         self.set(T::TYPE_SYMBOL.name(), TypeObject::<T>::new())
     }
@@ -598,14 +597,13 @@ impl GlobalsBuilder {
 
 /// A type that has a symbol, the global that names it: see [`GlobalsBuilder::type_symbol`].
 ///
-/// Every representation of a nominal type has one, and so has the type, which
-/// `#[starlark_value]` implements this for.
+/// These are the types that have a name of their own: every nominal type, which is a
+/// [`StarlarkType`], and the types that
 /// [`starlark_predicate_type!`](crate::starlark_predicate_type) and
-/// [`starlark_recursive_type!`](crate::starlark_recursive_type) implement it for the type
-/// they declare.
+/// [`starlark_recursive_type!`](crate::starlark_recursive_type) declare.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` has no symbol",
-    note = "every representation of a type has a symbol: name one, as in `type_symbol::<FrozenFoo>()`"
+    note = "a type has a symbol, and a representation of it has none: name the type, the `Type` of the representation's `StarlarkValue` impl"
 )]
 pub trait HasTypeSymbol {
     /// The symbol.
@@ -613,8 +611,8 @@ pub trait HasTypeSymbol {
     const TYPE_SYMBOL: TypeSymbol;
 }
 
-impl<T: StarlarkValue<'static>> HasTypeSymbol for T {
-    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<T::Type>());
+impl<T: StarlarkType<'static>> HasTypeSymbol for T {
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<T>());
 }
 
 /// A type that has a name of its own, which is what a type object is of: see
@@ -650,7 +648,7 @@ enum TypeSymbolOf {
 }
 
 impl TypeSymbol {
-    /// The nominal type `ty`, which is made from a representation of the type.
+    /// The nominal type `ty`.
     #[doc(hidden)]
     pub const fn nominal(ty: TyStarlarkValue) -> TypeSymbol {
         TypeSymbol(TypeSymbolOf::Nominal(ty))

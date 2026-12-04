@@ -496,39 +496,22 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// What goes before the block for the type's symbol and constructor, and the type's
-    /// `CONSTRUCTOR` if the block has a `constructor`.
-    ///
-    /// A representation has a symbol by being a representation, so there is something to
-    /// write only for a type whose representations are other types.
-    fn type_symbol(
+    /// What goes before the block for the type's constructor, and the type's `CONSTRUCTOR`,
+    /// if the block has a `constructor`.
+    fn constructor(
         &self,
         constructor: Option<&syn::ImplItemFn>,
     ) -> syn::Result<(proc_macro2::TokenStream, Option<syn::ImplItem>)> {
-        if self.generics_shape() == GenericsShape::Other {
-            if let Some(constructor) = constructor {
-                return Err(syn::Error::new_spanned(
-                    &constructor.sig.ident,
-                    "a block that is generic over a type cannot have a constructor",
-                ));
-            }
+        let Some(constructor) = constructor else {
             return Ok((proc_macro2::TokenStream::new(), None));
+        };
+        if self.generics_shape() == GenericsShape::Other {
+            return Err(syn::Error::new_spanned(
+                &constructor.sig.ident,
+                "a block that is generic over a type cannot have a constructor",
+            ));
         }
         let lt = &self.lifetime_param;
-        let ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
-        let has_symbol = (self.impl_of == ImplOf::Type).then(|| {
-            quote! {
-                impl starlark::environment::HasTypeSymbol for #ty {
-                    const TYPE_SYMBOL: starlark::environment::TypeSymbol =
-                        starlark::environment::TypeSymbol::nominal(
-                            starlark::typing::TyStarlarkValue::new::<#ty>(),
-                        );
-                }
-            }
-        });
-        let Some(constructor) = constructor else {
-            return Ok((quote! { #has_symbol }, None));
-        };
         let (function, function_name) = constructor_function(constructor, &self.input.self_ty, lt)?;
         let constructor_const = syn::parse_quote! {
             const CONSTRUCTOR: std::option::Option<starlark::__derive_refs::NativeConstructor> =
@@ -536,12 +519,7 @@ impl ImplStarlarkValue {
                     #function_name,
                 ));
         };
-        let symbol = quote! {
-            #function
-
-            #has_symbol
-        };
-        Ok((symbol, Some(constructor_const)))
+        Ok((function, Some(constructor_const)))
     }
 
     fn get_type_value_static(&self) -> syn::Result<syn::ImplItem> {
@@ -958,7 +936,8 @@ impl ImplStarlarkValue {
             items.into_iter().partition(is_type_expr_item);
         let type_expr_impl = self.type_expr_impl(type_expr_items)?;
         let constructor = take_constructor(&mut items)?;
-        let (symbol, constructor_const) = self.type_symbol(constructor.as_ref())?;
+        let (constructor_declaration, constructor_const) =
+            self.constructor(constructor.as_ref())?;
         let members = take_members(&mut items);
         let memberships = take_memberships(&mut items)?;
         let (own_table, own) = if members.is_empty() {
@@ -1062,7 +1041,7 @@ impl ImplStarlarkValue {
 
             #before
 
-            #symbol
+            #constructor_declaration
 
             #type_impl
 

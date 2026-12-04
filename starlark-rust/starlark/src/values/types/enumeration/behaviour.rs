@@ -44,7 +44,7 @@ assert_eq(c == "red", False)
 assert_eq({c: 1}[Color("red")], 1)
 
 # The type.
-assert_eq(type(Color), "function")
+assert_eq(type(Color), "type")
 assert_eq(repr(Color), 'enum("red", "green")')
 assert_eq(Color.type, "Color")
 assert_eq(dir(Color), ["green", "red", "type", "values"])
@@ -92,7 +92,7 @@ const FAILS: &[(&str, &str)] = &[
     ),
     (
         "Color.blue",
-        "Object of type `function` has no attribute `blue`",
+        "Object of type `type` has no attribute `blue`",
     ),
     ("Color[2]", "Index `2` is out of bound"),
     (
@@ -105,7 +105,7 @@ const FAILS: &[(&str, &str)] = &[
     ),
     (
         "json.encode(Color)",
-        "Operation `serde::serialize` not supported on type `function`",
+        "Operation `serde::serialize` not supported on type `type`",
     ),
     (
         "Other = enum('red', 'green')\ndef takes(x: Color): pass\ntakes(Other('red'))",

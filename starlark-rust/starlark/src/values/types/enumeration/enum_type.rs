@@ -19,6 +19,7 @@ use std::cell::UnsafeCell;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Display;
+use std::hash::Hash;
 use std::sync::Arc;
 
 use allocative::Allocative;
@@ -31,6 +32,7 @@ use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkRepresentations;
 use starlark_derive::Trace;
 use starlark_derive::starlark_value;
+use starlark_map::StarlarkHasher;
 use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
@@ -72,7 +74,6 @@ use crate::values::ValueTyped;
 use crate::values::dict::value::ValueStr;
 use crate::values::enumeration::ty_enum_type::TyEnumData;
 use crate::values::enumeration::value::EnumValue;
-use crate::values::function::FUNCTION_TYPE;
 use crate::values::index::convert_index;
 use crate::values::list::AllocList;
 use crate::values::types::type_instance_id::StarlarkTypeIdDomain;
@@ -400,8 +401,13 @@ impl<'v> EnumTypeView<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE)]
+#[starlark_value(type = "type")]
 impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
+    fn write_hash(this: Self, hasher: &mut StarlarkHasher) {
+        // Enum types compare by identity, so the identity is enough.
+        this.as_dyn().id.hash(hasher);
+    }
+
     // TODO(nga): replace `Color("RED")` with `Color.RED`.
     //   https://www.internalfb.com/tasks/?t=183515013
     fn invoke(
@@ -776,7 +782,7 @@ def test():
 
 test()
 "#,
-            "Object of type `function` has no attribute `PURPLE`",
+            "Object of type `type` has no attribute `PURPLE`",
         );
     }
 

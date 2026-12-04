@@ -138,6 +138,14 @@ tset_write = rule(
 # --- Anon target rules for critical path testing ---
 
 # Inner (leaf) anon target: just writes a file, no anon target deps.
+def _projections(ctx: AnalysisContext) -> list[Provider]:
+    a = ctx.actions.write("a.txt", "a")
+    b = ctx.actions.write("b.txt", "b")
+    out = ctx.actions.copied_dir("out", {"a": a, "b": b})
+    return [DefaultInfo(default_outputs = [out.project("a"), out.project("b")])]
+
+projections = rule(impl = _projections, attrs = {})
+
 def _anon_inner_impl(ctx: AnalysisContext) -> list[Provider]:
     out = ctx.actions.write("inner_out", "inner_content", has_content_based_path = False)
     return [DefaultInfo(default_output = out)]

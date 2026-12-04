@@ -169,6 +169,7 @@ async fn materialize_artifact_group(
 
                         data.try_materialize_requested_artifact(
                             &artifact,
+                            &projected_path,
                             waiting_data,
                             force,
                             artifacts,

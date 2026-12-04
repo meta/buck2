@@ -54,6 +54,8 @@ use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::instant_event;
 use buck2_events::dispatch::with_dispatcher_async;
 use buck2_events::span::SpanId;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckDashMap;
 use buck2_hash::BuckDashSet;
 use buck2_hash::BuckMutMap;
@@ -104,7 +106,7 @@ enum NodeKey {
     PackageListingKey(PackageListingKey),
 
     // This one is not a DICE key.
-    FinalMaterialization(BuildArtifact),
+    FinalMaterialization(Arc<FinalMaterializationKey>),
 
     // Keys for test not on DICE.
     TestExecution(TestExecutionBuildSignalKey),
@@ -219,11 +221,16 @@ impl NodeKey {
             .into(),
 
             NodeKey::FinalMaterialization(key) => {
-                let owner = key.key().owner().to_proto().into();
+                let owner = key.artifact.key().owner().to_proto().into();
 
                 buck2_data::critical_path_entry2::FinalMaterialization {
                     owner: Some(owner),
-                    path: key.get_path().path().to_string(),
+                    path: key
+                        .artifact
+                        .get_path()
+                        .path()
+                        .join(&key.projected_path)
+                        .to_string(),
                 }
                 .into()
             }
@@ -337,8 +344,25 @@ struct TopLevelTargetSignal {
     pub(crate) artifacts: Vec<ResolvedArtifactGroupBuildSignalsKey>,
 }
 
+#[derive(Hash, Eq, PartialEq, Debug)]
+struct FinalMaterializationKey {
+    artifact: BuildArtifact,
+    projected_path: ForwardRelativePathBuf,
+}
+
+impl fmt::Display for FinalMaterializationKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.artifact)?;
+        if !self.projected_path.is_empty() {
+            write!(f, ", projection: `{}`", self.projected_path)?;
+        }
+        Ok(())
+    }
+}
+
 struct FinalMaterializationSignal {
     pub(crate) artifact: BuildArtifact,
+    pub(crate) projected_path: ForwardRelativePathBuf,
     pub(crate) from_group: ArtifactGroup,
     pub(crate) duration: NodeDuration,
     pub(crate) span_id: Option<SpanId>,
@@ -542,6 +566,7 @@ impl BuildSignals for BuildSignalSender {
     fn final_materialization(
         &self,
         artifact: BuildArtifact,
+        projected_path: &ForwardRelativePath,
         from_group: ArtifactGroup,
         duration: NodeDuration,
         span_id: Option<SpanId>,
@@ -550,6 +575,7 @@ impl BuildSignals for BuildSignalSender {
         let _ignored = self.sender.send(BuildSignal::FinalMaterialization(
             FinalMaterializationSignal {
                 artifact,
+                projected_path: projected_path.to_buf(),
                 from_group,
                 duration,
                 span_id,
@@ -1258,7 +1284,10 @@ where
         };
 
         self.backend.process_node(
-            NodeKey::FinalMaterialization(materialization.artifact),
+            NodeKey::FinalMaterialization(Arc::new(FinalMaterializationKey {
+                artifact: materialization.artifact,
+                projected_path: materialization.projected_path,
+            })),
             NodeExtraData::None,
             materialization.duration,
             std::iter::once(dep),

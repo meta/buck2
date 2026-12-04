@@ -23,6 +23,7 @@ use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::materialize::materializer::HasMaterializer;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
 use buck2_execute::materialize::materializer::MaterializeRequest;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_util::time_span::TimeSpan;
 use dice::DiceComputations;
 use dice::DiceComputationsData;
@@ -43,6 +44,7 @@ pub trait ArtifactMaterializer {
     async fn try_materialize_requested_artifact(
         &self,
         artifact: &BuildArtifact,
+        projected_path: &ForwardRelativePath,
         waiting_data: WaitingData,
         required: bool,
         artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
@@ -56,6 +58,7 @@ impl ArtifactMaterializer for DiceComputationsData {
     async fn try_materialize_requested_artifact(
         &self,
         artifact: &BuildArtifact,
+        projected_path: &ForwardRelativePath,
         waiting_data: WaitingData,
         required: bool,
         artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
@@ -96,6 +99,7 @@ impl ArtifactMaterializer for DiceComputationsData {
 
                     signals.final_materialization(
                         artifact.dupe(),
+                        projected_path,
                         requested_group.dupe(),
                         NodeDuration {
                             user: duration,
@@ -122,6 +126,7 @@ impl ArtifactMaterializer for DiceComputations<'_> {
     async fn try_materialize_requested_artifact(
         &self,
         artifact: &BuildArtifact,
+        projected_path: &ForwardRelativePath,
         waiting_data: WaitingData,
         required: bool,
         artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
@@ -131,6 +136,7 @@ impl ArtifactMaterializer for DiceComputations<'_> {
         self.data()
             .try_materialize_requested_artifact(
                 artifact,
+                projected_path,
                 waiting_data,
                 required,
                 artifacts,

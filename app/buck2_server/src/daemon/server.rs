@@ -2977,6 +2977,9 @@ async fn inactivity_timeout(
 }
 
 // Unix only: Windows refuses to delete an executable that is running.
+//
+// FIXME(jtbraun): Delete once every installed DotSlash keeps artifacts that a live process is
+// running (D121566551).
 #[cfg(unix)]
 mod executable_cache {
     use std::env;

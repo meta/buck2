@@ -440,7 +440,7 @@ pub struct DigestInterner {
     /// The value is whether a row on disk holds the digest; see [`page_out`](Self::page_out).
     /// It lives here rather than in the entry so that it is read and written under the same
     /// shard lock that decides removal.
-    entries: BuckDashMap<InternedDigest, bool>,
+    entries: BuckDashMap<InternedDigest, Paged>,
     /// Entries whose expiration is set; maintained at the transition, since counting them by
     /// walking the table would make snapshots proportional to the table.
     pinned: StripedCounter,
@@ -510,6 +510,13 @@ impl StripedCounter {
             .sum();
         sum.max(0) as u64
     }
+}
+
+/// Whether a row on disk holds an entry's digest; see [`DigestInterner::page_out`].
+#[derive(Allocative, Clone, Copy, Debug, PartialEq, Eq)]
+enum Paged {
+    No,
+    Yes,
 }
 
 /// What a stash registers to be handed its records: see [`DigestInterner::add_stash_collector`].
@@ -589,12 +596,12 @@ pub struct DigestEntry {
 }
 
 impl DigestEntry {
-    fn of(inner: &Arc<TrackedFileDigestInner>, paged: bool) -> Self {
+    fn of(inner: &Arc<TrackedFileDigestInner>, paged: Paged) -> Self {
         Self {
             data: inner.data.dupe(),
             expires_secs: inner.expires.load(Ordering::Relaxed),
             stash: StashRecord::unpack(inner.stash.load(Ordering::Relaxed)),
-            referenced: Arc::count(inner) > 1 || paged,
+            referenced: Arc::count(inner) > 1 || paged != Paged::No,
         }
     }
 }
@@ -743,7 +750,7 @@ impl DigestInterner {
                 let entry = self
                     .entries
                     .entry(InternedDigest(candidate.clone()))
-                    .or_insert(false);
+                    .or_insert(Paged::No);
                 let inner = entry.key().0.clone();
                 drop(entry);
                 if Arc::ptr_eq(&inner, &candidate) {
@@ -781,8 +788,9 @@ impl DigestInterner {
     fn page_out(&self, data: &FileDigest) {
         // The entry is there: the caller holds a handle to it.
         if let Some(mut entry) = self.entries.get_mut(data)
-            && !std::mem::replace(entry.value_mut(), true)
+            && *entry.value() == Paged::No
         {
+            *entry.value_mut() = Paged::Yes;
             self.paged.add(1);
         }
     }
@@ -815,7 +823,7 @@ impl DigestInterner {
             Arc::ptr_eq(&entry.0, inner)
                 && Arc::count(&entry.0) == 2
                 && !entry.0.is_pinned()
-                && !*paged
+                && *paged == Paged::No
         });
         if let Some((entry, _)) = removed
             && let Some(record) = entry.0.take_stash()

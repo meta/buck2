@@ -35,6 +35,7 @@ use buck2_error::buck2_error;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_server::daemon::daemon_tcp::create_listener;
 use buck2_server::daemon::proxies::proxy_close_liveness_gate;
+use buck2_server::daemon::proxies::proxy_exit_at_startup_gate;
 use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::kill;
 
@@ -85,6 +86,13 @@ const SLOT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
     let spec: TenantProxySpec = serde_json::from_reader(File::open(path)?)?;
+    if proxy_exit_at_startup_gate()? == Some(spec.tenant.isolation.as_str()) {
+        return Err(buck2_error!(
+            ErrorTag::Input,
+            "Exiting at startup, as `BUCK2_TEST_PROXY_EXIT_AT_STARTUP` names `{}`",
+            spec.tenant.isolation
+        ));
+    }
     let descriptor = descriptor
         .ok_or_else(|| buck2_error!(ErrorTag::Input, "Missing proxy liveness descriptor"))?;
     // SAFETY: `descriptor` is the proxy's end of the `AF_UNIX` stream socketpair the launcher

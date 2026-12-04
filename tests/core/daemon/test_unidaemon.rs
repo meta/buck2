@@ -1233,6 +1233,42 @@ async fn test_unidaemon_failed_proxy_publication_releases_generation(
     killed
 }
 
+/// A proxy that exits before it publishes is reported by its exit status and what it wrote to
+/// its stderr, which the daemon's launcher would otherwise see only as a lost liveness link.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_proxy_exit_at_startup_is_reported(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    buck.set_env("BUCK2_TEST_PROXY_EXIT_AT_STARTUP", "exiting");
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let victim = isolated_buck(&tenants[0], "exiting");
+    let result = async {
+        tenants[1].build(&["//:tenant_value"]).await?;
+        let daemon = daemon_pid(&tenants[1]).await?;
+        let failure = victim.build(&["//:tenant_value"]).await.expect_failure();
+        failure
+            .assert_stderr_matches(
+                r"Launching tenant proxy: Tenant proxy exited during startup \(exit status: [1-9]\d*\)",
+            )
+            .assert_stderr_matches("BUCK2_TEST_PROXY_EXIT_AT_STARTUP. names .exiting");
+        // The slot's log keeps the first proxy's output; the next failure quotes only its own.
+        let quoted = |stderr: &str| stderr.matches("names `exiting`").count();
+        assert!(quoted(&failure.stderr) >= 1);
+        let again = victim.build(&["//:tenant_value"]).await.expect_failure();
+        assert_eq!(quoted(&again.stderr), quoted(&failure.stderr), "{}", again.stderr);
+        assert!(!proxy_slot(&victim).join("buckd.info").exists());
+        let entries = debug_tenants(&tenants[1]).await?;
+        assert!(!isolations(&entries)?.contains(&"exiting"));
+        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
 #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
 async fn test_unidaemon_repo_killall_preserves_other_checkout(
     buck: &Buck,

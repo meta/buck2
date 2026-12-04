@@ -11,8 +11,10 @@
 //! Launching the proxy of a tenant generation from the shared daemon.
 
 use std::fs::File;
+use std::fs::OpenOptions;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::process::ExitStatus;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -64,6 +66,8 @@ pub fn launch(
 struct ProxyStartup {
     child: Arc<Mutex<ProxyChild>>,
     committed: bool,
+    /// Where the slot's log ended when the proxy was spawned: what follows is this proxy's.
+    stderr_start: u64,
 }
 
 impl Drop for ProxyStartup {
@@ -104,7 +108,13 @@ pub(crate) fn launch_sync(
         &mut reservation,
         supervisor,
     );
-    if launched.is_err() {
+    if let Err(error) = &launched {
+        tracing::warn!(
+            project_root = %spec.tenant.project_root,
+            isolation = %spec.tenant.isolation,
+            generation = spec.reference.generation,
+            "Tenant proxy did not start: {error:#}"
+        );
         remove_spec_if_own(&spec_path, &spec);
     }
     launched
@@ -134,15 +144,18 @@ fn launch_spawned(
 ) -> buck2_error::Result<DaemonProcessInfo> {
     let (socket, child_socket) = UnixStream::pair()?;
     let retire = socket.try_clone()?;
+    let stderr_start = std::fs::metadata(directory.buckd_stderr()).map_or(0, |log| log.len());
     let child = Arc::new(Mutex::new(ProxyChild(spawn(
         spec,
         spec_path,
+        directory,
         &child_socket,
     )?)));
     drop(child_socket);
     let mut guard = ProxyStartup {
         child: child.clone(),
         committed: false,
+        stderr_start,
     };
     let pid = child
         .lock()
@@ -212,10 +225,13 @@ fn write_spec(
     Ok(spec_path)
 }
 
-/// Starts the proxy process with its end of the liveness socket inherited.
+/// Starts the proxy process with its end of the liveness socket inherited. Its stderr is the
+/// slot's log from the start, so that what it says before it redirects its output there itself
+/// is kept for a report of its failure to start.
 fn spawn(
     spec: &TenantProxySpec,
     spec_path: &AbsNormPathBuf,
+    directory: &DaemonDir,
     child_socket: &UnixStream,
 ) -> buck2_error::Result<std::process::Child> {
     let startup = spec
@@ -244,7 +260,13 @@ fn spawn(
         .arg(startup)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(directory.buckd_stderr())
+                .map_or_else(|_| Stdio::null(), Stdio::from),
+        );
     {
         use std::os::unix::process::CommandExt;
         command.arg0(TENANT_PROXY_ARG0);
@@ -264,6 +286,13 @@ fn spawn(
     Ok(command.spawn()?)
 }
 
+/// How long the launcher allows a proxy whose liveness link has closed to become collectable:
+/// the link closes as the proxy exits, a moment before its exit can be collected.
+const EXIT_AFTER_LOSS: Duration = Duration::from_millis(250);
+
+/// How much of the proxy's stderr an error about its startup carries.
+const STARTUP_STDERR_LINES: usize = 40;
+
 /// Waits until the proxy has published a connection record naming itself, or has failed.
 fn wait_for_publication(
     directory: &DaemonDir,
@@ -273,10 +302,17 @@ fn wait_for_publication(
 ) -> buck2_error::Result<DaemonProcessInfo> {
     let deadline = Instant::now() + PROXY_STARTUP_TIMEOUT;
     loop {
+        if let Some(status) = exit_status(startup)? {
+            return Err(startup_failure(directory, startup, status));
+        }
         if lost.load(Ordering::Acquire) {
+            if let Some(status) = exit_within(startup, EXIT_AFTER_LOSS)? {
+                return Err(startup_failure(directory, startup, status));
+            }
             return Err(buck2_error!(
                 ErrorTag::Input,
-                "Proxy liveness was lost during startup"
+                "Proxy liveness was lost during startup{}",
+                startup_stderr(directory, startup)
             ));
         }
         if let Ok(file) = File::open(directory.buckd_info()) {
@@ -286,25 +322,65 @@ fn wait_for_publication(
                 }
             }
         }
-        if let Some(status) = startup
-            .child
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .0
-            .try_wait()?
-        {
-            return Err(buck2_error!(
-                ErrorTag::Input,
-                "Tenant proxy startup failed ({status}): {}",
-                std::fs::read_to_string(directory.buckd_stderr()).unwrap_or_default()
-            ));
-        }
         if Instant::now() >= deadline {
             return Err(buck2_error!(
                 ErrorTag::Input,
-                "Timed out starting tenant proxy"
+                "Timed out starting tenant proxy{}",
+                startup_stderr(directory, startup)
             ));
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn exit_status(startup: &ProxyStartup) -> buck2_error::Result<Option<ExitStatus>> {
+    Ok(startup
+        .child
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .0
+        .try_wait()?)
+}
+
+/// The proxy's exit status if it exits within `wait`.
+fn exit_within(startup: &ProxyStartup, wait: Duration) -> buck2_error::Result<Option<ExitStatus>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(status) = exit_status(startup)? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn startup_failure(
+    directory: &DaemonDir,
+    startup: &ProxyStartup,
+    status: ExitStatus,
+) -> buck2_error::Error {
+    buck2_error!(
+        ErrorTag::Input,
+        "Tenant proxy exited during startup ({status}){}",
+        startup_stderr(directory, startup)
+    )
+}
+
+/// The end of what the proxy wrote to its stderr, as a suffix for an error about its startup;
+/// empty when it wrote nothing. The slot's log is appended to by every proxy the slot has had,
+/// so only what follows the proxy's start is read.
+fn startup_stderr(directory: &DaemonDir, startup: &ProxyStartup) -> String {
+    let log = std::fs::read(directory.buckd_stderr()).unwrap_or_default();
+    let start = usize::try_from(startup.stderr_start).unwrap_or(usize::MAX);
+    let stderr = String::from_utf8_lossy(log.get(start..).unwrap_or_default());
+    let mut lines: Vec<&str> = stderr.lines().rev().take(STARTUP_STDERR_LINES).collect();
+    lines.reverse();
+    let tail = lines.join("\n");
+    if tail.trim().is_empty() {
+        String::new()
+    } else {
+        format!("; the proxy's stderr ends with:\n{tail}")
     }
 }

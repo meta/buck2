@@ -37,6 +37,13 @@ pub fn proxy_close_liveness_gate() -> buck2_error::Result<Option<&'static str>> 
     buck2_env!("BUCK2_TEST_PROXY_CLOSE_LIVENESS", applicability = testing)
 }
 
+/// Test gate of a tenant proxy, `<isolation>`: that tenant's proxy exits with an error before it
+/// identifies itself to the daemon. Declared here for the same reason as
+/// [`proxy_before_evict_gate`].
+pub fn proxy_exit_at_startup_gate() -> buck2_error::Result<Option<&'static str>> {
+    buck2_env!("BUCK2_TEST_PROXY_EXIT_AT_STARTUP", applicability = testing)
+}
+
 /// The budget of an eviction the daemon starts on its own, when a proxy's liveness is lost. A
 /// released client hard-kills a proxy `GRACEFUL_SHUTDOWN_TIMEOUT` (four seconds, in
 /// `buck2_client_ctx::daemon::client::kill`) after sending Kill and then starts a daemon of its

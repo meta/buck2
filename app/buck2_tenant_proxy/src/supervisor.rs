@@ -69,20 +69,28 @@ fn supervise(socket: UnixStream, watched: Watched) {
     forget_retire(&watched.key);
     watched.exit.signal();
     let killed = !graceful && proxy_was_killed(&watched.child);
-    record_proxy_event(
-        &watched.spec,
-        watched.pid,
-        "proxy-liveness-lost",
-        if graceful {
-            "shutdown-intent"
-        } else if killed {
-            "killed"
-        } else if liveness.is_err() {
-            "monitor-error"
-        } else {
-            "unexpected-eof"
-        },
+    let reason = if graceful {
+        "shutdown-intent"
+    } else if killed {
+        "killed"
+    } else if liveness.is_err() {
+        "monitor-error"
+    } else {
+        "unexpected-eof"
+    };
+    tracing::warn!(
+        proxy_pid = watched.pid,
+        project_root = %watched.spec.tenant.project_root,
+        isolation = %watched.spec.tenant.isolation,
+        generation = watched.spec.reference.generation,
+        reason,
+        "Tenant proxy liveness was lost{}",
+        liveness
+            .as_ref()
+            .err()
+            .map_or_else(String::new, |error| format!(": {error:#}"))
     );
+    record_proxy_event(&watched.spec, watched.pid, "proxy-liveness-lost", reason);
     let _runtime = watched.supervisor.runtime.enter();
     // A proxy that `buck2 killall` or a user stopped with a signal stays stopped: its tenant
     // retires and is not registered again until a client asks for it.

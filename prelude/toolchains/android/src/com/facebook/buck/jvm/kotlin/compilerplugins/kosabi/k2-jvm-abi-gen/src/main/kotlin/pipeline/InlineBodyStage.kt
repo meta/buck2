@@ -1139,8 +1139,6 @@ internal class InlineBodyStage : AbiGenStage {
       val pkgPrefix = if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/"
       return pkgPrefix + classId.relativeClassName.asString().replace('.', '$')
     }
-    val pkg = firFile.packageDirective.packageFqName.asString()
-    val pkgPrefix = if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/"
     return fileFacadeInternalName(firFile)
   }
 
@@ -1190,9 +1188,12 @@ internal class InlineBodyStage : AbiGenStage {
   // own package), or the capitalized file stem with `Kt` (non-identifier ASCII characters become
   // `_`, as the backend sanitizes them; anything exotic fails closed below). A
   // `@JvmMultifileClass` part is named `<facade>__<File>Kt`; without `@JvmName` there is no exact
-  // part name.
+  // part name. A `@JvmPackageName` (the stdlib's `kotlin.collections.unsigned`) replaces the
+  // package of the facade and its parts.
   private fun fileFacadeInternalName(firFile: FirFile): String? {
-    val pkg = firFile.packageDirective.packageFqName.asString()
+    val pkg =
+        jvmAnnotationStringValue(firFile.annotations, "JvmPackageName")
+            ?: firFile.packageDirective.packageFqName.asString()
     val pkgPrefix = if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/"
     // Backend identifier sanitization, ASCII-only and provably exact: anything else fails
     // closed. A leading digit or a `$` has no proven mapping either.
@@ -1218,14 +1219,17 @@ internal class InlineBodyStage : AbiGenStage {
     return pkgPrefix + stem + "Kt"
   }
 
-  private fun jvmNameAnnotationValue(annotations: List<FirAnnotation>): String? {
+  private fun jvmNameAnnotationValue(annotations: List<FirAnnotation>): String? =
+      jvmAnnotationStringValue(annotations, "JvmName")
+
+  private fun jvmAnnotationStringValue(annotations: List<FirAnnotation>, short: String): String? {
     for (annotation in annotations) {
       val classId =
           (annotation.annotationTypeRef.coneTypeOrNull as? ConeClassLikeType)?.lookupTag?.classId
               ?: continue
       if (
           classId.packageFqName.asString() == "kotlin.jvm" &&
-              classId.shortClassName.asString() == "JvmName"
+              classId.shortClassName.asString() == short
       ) {
         val name =
             (annotation.argumentMapping.mapping.values.firstOrNull() as? FirLiteralExpression)

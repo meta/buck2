@@ -121,7 +121,7 @@ const DOES_NOT_TYPECHECK: &[(&str, &str)] = &[
     ),
     (
         "def f():\n    return Color.blue",
-        "The attribute `blue` is not available on the type `enum[Color]`",
+        "The attribute `blue` is not available on the type `type[Color]`",
     ),
     (
         "Other = enum('red', 'green')\ndef takes(x: Color): pass\ndef f():\n    takes(Other('red'))",

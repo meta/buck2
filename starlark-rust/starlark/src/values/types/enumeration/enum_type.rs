@@ -350,7 +350,7 @@ fn named_type_data<'a>(
         .collect();
 
     let ty_enum_type = Ty::user(TyUser::new(
-        format!("enum[{name}]"),
+        format!("type[{name}]"),
         TyStarlarkValue::new::<EnumTypeView>(),
         TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &id),
         TyUserParams {

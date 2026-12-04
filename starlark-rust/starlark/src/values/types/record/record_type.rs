@@ -252,7 +252,7 @@ impl<'v, V: RecordVariant> RecordTypeGen<'v, V> {
         )?);
 
         let ty_record_type = Ty::user(TyUser::new(
-            format!("record[{name}]"),
+            format!("type[{name}]"),
             TyStarlarkValue::new::<RecordTypeView>(),
             TypeInstanceId::from_identity(StarlarkTypeIdDomain::RecordTypeOfType, &id),
             TyUserParams {

@@ -14,6 +14,8 @@ application classpath, so a Java AOT cache trained with it does not depend on
 the path or mtime of any file outside the image.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import shutil
@@ -25,13 +27,38 @@ import zipfile
 # (JEP 493), and jdk.jpackage requires it.
 _EXCLUDED_JDK_MODULES = {"jdk.jlink", "jdk.jpackage"}
 
+# A CDS archive's contents depend on the heap size, the collector and the locale's
+# encoding of the JVM that dumps it, which default to the host's memory, CPU count
+# and environment. The heap is the size the JDK's own build dumps its archive with.
+_CDS_DUMP_ENV = {
+    # Only the `java` launcher reads this, so the flags reach the JVM that jlink
+    # starts to dump the archive and not jlink's own.
+    "JDK_JAVA_OPTIONS": "-XX:+UseG1GC -Xms128M -Xmx128M",
+    "LC_ALL": "C.UTF-8",
+}
 
-def _run(cmd: list[str]) -> str:
+# Variables the JDK's tools take flags or a class path from.
+_AMBIENT_JDK_VARS = (
+    "CLASSPATH",
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVAC_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+)
+
+
+def _run(cmd: list[str], env: dict[str, str] | None = None) -> str:
+    clean_env = {k: v for k, v in os.environ.items() if k not in _AMBIENT_JDK_VARS}
+
     # Both streams are captured and shown only on failure: jlink warns on every
     # successful link ("Using incubator modules: jdk.incubator.vector") and prints
     # its errors to stdout.
     result = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**clean_env, **(env or {})},
     )
     if result.returncode != 0:
         raise RuntimeError(
@@ -136,7 +163,9 @@ def main() -> None:
                 "--generate-cds-archive",
                 "--output",
                 args.output,
-            ]
+            ],
+            # jlink dumps the archive with `<image>/bin/java -Xshare:dump`.
+            env=_CDS_DUMP_ENV,
         )
 
 

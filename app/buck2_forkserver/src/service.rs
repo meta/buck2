@@ -47,7 +47,7 @@ use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
-use buck2_grpc::to_tonic;
+use buck2_grpc::status_from_error;
 use buck2_resource_control::ActionFreezeEvent;
 use buck2_resource_control::ActionFreezeEventReceiver;
 use buck2_resource_control::path::CgroupPathBuf;
@@ -331,7 +331,7 @@ impl Forkserver for UnixForkserverService {
         &self,
         req: Request<Streaming<RequestEvent>>,
     ) -> Result<Response<Self::RunStream>, Status> {
-        to_tonic(async move {
+        let stream: buck2_error::Result<Self::RunStream> = async move {
             let mut stream = req.into_inner();
 
             let cmd_request = Self::parse_command_request(&mut stream).await?;
@@ -389,8 +389,10 @@ impl Forkserver for UnixForkserverService {
             .await?;
 
             Ok(stream)
-        })
-        .await
+        }
+        .await;
+
+        stream.map(Response::new).map_err(|e| status_from_error(&e))
     }
 
     async fn set_log_filter(

@@ -196,6 +196,48 @@ async fn test_action_error(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(
+    write_invocation_record = true,
+    skip_for_os = ["windows", "darwin"],
+    meta_only = "miniperf, the forkserver state that local actions run through, is only in Meta's Linux build"
+)]
+async fn test_forkserver_state_deleted(buck: &mut Buck) -> anyhow::Result<()> {
+    // An unshared daemon keeps its forkserver state in its buck-out.
+    buck.set_daemon_routing(false)?;
+    buck.targets(&["//:action_fail"]).await?;
+    let miniperf = buck
+        .cwd()
+        .join("buck-out")
+        .join("v2")
+        .join("forkserver")
+        .join("miniperf");
+    // The forkserver writes its state when it starts, which a command does not wait for.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !miniperf.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("The forkserver did not write miniperf")?;
+    fs::remove_file(&miniperf)?;
+
+    let res = buck
+        .build(&[
+            "//:action_fail",
+            "--local-only",
+            "--no-remote-cache",
+            "--setting",
+            "execution.miniperf=true",
+        ])
+        .await
+        .expect_failure();
+    res.assert_stderr_matches("Forkserver state was deleted while the daemon was running");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+    assert_eq!(error["category"], "ENVIRONMENT");
+    Ok(())
+}
+
 #[buck_test(write_invocation_record = true)]
 async fn test_missing_outputs(buck: &Buck) -> anyhow::Result<()> {
     // FIXME(JakobDegen): This doesn't work with non-local-only actions

@@ -537,7 +537,7 @@ impl Serialize for TargetLabel {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 

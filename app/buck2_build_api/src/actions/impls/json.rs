@@ -245,13 +245,13 @@ impl<'a, 'v> Serialize for SerializeValue<'a, 'v> {
             JsonUnpack::TargetLabel(x) => {
                 // Users could do this with `str(ctx.label.raw_target())`, but in some benchmarks that causes
                 // a lot of additional memory to be retained for all those strings
-                x.serialize(serializer)
+                (**x).serialize(serializer)
             }
             JsonUnpack::ConfiguredProvidersLabel(x) => {
                 // Users could do this with `str(ctx.label)`, but a bit wasteful
-                x.serialize(serializer)
+                (**x).serialize(serializer)
             }
-            JsonUnpack::CellPath(x) => x.serialize(serializer),
+            JsonUnpack::CellPath(x) => (**x).serialize(serializer),
             JsonUnpack::Artifact(x) => {
                 match self.fs {
                     None => {
@@ -447,4 +447,54 @@ pub fn visit_json_artifacts<'v>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_core::cells::cell_path::CellPath;
+    use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::provider::label::ProvidersLabel;
+    use buck2_core::provider::label::testing::ProvidersLabelTestExt;
+    use buck2_core::target::label::label::TargetLabel;
+    use buck2_hash::BuckMutMap;
+    use buck2_interpreter::types::cell_path::StarlarkCellPath;
+    use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
+    use buck2_interpreter::types::target_label::StarlarkTargetLabel;
+    use buck2_util::threads::ignore_stack_overflow_checks_for_current_thread;
+    use starlark::values::Heap;
+    use starlark::values::UnpackValue;
+    use starlark::values::list::AllocList;
+
+    use crate::actions::impls::json::JsonUnpack;
+    use crate::actions::impls::json::write_json;
+
+    #[test]
+    fn test_labels_and_cell_paths_are_written_as_displayed() {
+        let _guard = ignore_stack_overflow_checks_for_current_thread();
+        Heap::temp(|heap| {
+            let target = TargetLabel::testing_parse("foo//pkg:name");
+            let providers = ProvidersLabel::testing_new("foo", "pkg", "name", Some(&["sub"]))
+                .configure(ConfigurationData::testing_new());
+            let path = CellPath::testing_new("foo//pkg/file.txt");
+            let expected = format!(r#"["{target}","{providers}","{path}"]"#);
+
+            let content = heap.alloc(AllocList([
+                heap.alloc(StarlarkTargetLabel::new(target)).to_value(),
+                heap.alloc(StarlarkConfiguredProvidersLabel::new(providers))
+                    .to_value(),
+                heap.alloc(StarlarkCellPath(path)).to_value(),
+            ]));
+            let mut written = Vec::new();
+            write_json(
+                JsonUnpack::unpack_value_err(content.to_value()).unwrap(),
+                None,
+                &mut written,
+                false,
+                false,
+                &BuckMutMap::default(),
+            )
+            .unwrap();
+            assert_eq!(String::from_utf8(written).unwrap(), expected);
+        });
+    }
 }

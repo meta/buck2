@@ -266,7 +266,7 @@ impl Serialize for ProvidersLabel {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 
@@ -331,7 +331,7 @@ impl Serialize for ConfiguredProvidersLabel {
     where
         S: Serializer,
     {
-        serializer.serialize_str(&self.to_string())
+        serializer.collect_str(self)
     }
 }
 
@@ -398,7 +398,12 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::fmt::Display;
+    use std::io;
+
     use dupe::Dupe;
+    use serde::Serialize;
 
     use crate::configuration::data::ConfigurationData;
     use crate::configuration::data::ConfigurationDataData;
@@ -451,5 +456,61 @@ mod tests {
             serde_json::to_string(&plain).unwrap(),
             serde_json::to_string(&with_exec).unwrap()
         );
+    }
+
+    /// The writes `value` reaches a JSON writer in.
+    fn json_writes(value: &impl Serialize) -> Vec<String> {
+        struct Writes(Vec<String>);
+
+        impl io::Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.push(String::from_utf8(buf.to_vec()).unwrap());
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writes = Writes(Vec::new());
+        serde_json::to_writer(&mut writes, value).unwrap();
+        writes.0
+    }
+
+    fn assert_serializes_as_displayed(label: &(impl Serialize + Display + Ord), expected: &str) {
+        assert_eq!(label.to_string(), expected);
+        let json = format!("\"{expected}\"");
+        assert_eq!(serde_json::to_string(label).unwrap(), json);
+        assert_eq!(serde_json::to_value(label).unwrap(), expected);
+        assert_eq!(
+            serde_json::to_string(&BTreeMap::from([(label, 1)])).unwrap(),
+            format!("{{{json}:1}}"),
+            "As the key of an object"
+        );
+
+        let writes = json_writes(label);
+        assert_eq!(writes.concat(), json);
+        assert!(
+            writes.len() > 3,
+            "The label should be formatted into the writer, not into a `String` first: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn labels_serialize_as_displayed() {
+        let label = ProvidersLabel::testing_new("root", "pkg/sub", "tc", Some(&["a", "b"]));
+        assert_serializes_as_displayed(label.target(), "root//pkg/sub:tc");
+        assert_serializes_as_displayed(&label, "root//pkg/sub:tc[a][b]");
+
+        let (plain, with_exec) = plain_and_with_exec();
+        let cfg = plain.cfg().to_string();
+        assert_serializes_as_displayed(&plain, &format!("root//pkg:tc[sub] ({cfg})"));
+        let exec = with_exec.to_string();
+        assert!(
+            exec.starts_with(&format!("root//pkg:tc[sub] ({cfg}) (<exec>#")),
+            "{exec}"
+        );
+        assert_serializes_as_displayed(&with_exec, &exec);
     }
 }

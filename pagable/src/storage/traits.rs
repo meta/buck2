@@ -218,9 +218,15 @@ impl<'a> ArcSerCacheLocal<'a> {
     fn get_or_insert(&mut self, arc: &dyn ArcEraseDyn) -> Arc<ArcSerSlot> {
         let type_id = arc.as_arc_any().type_id();
         let Self { shared, by_type } = self;
-        by_type
+        let by_identity = by_type
             .entry(type_id)
-            .or_insert_with(|| shared.by_identity(type_id))
+            .or_insert_with(|| shared.by_identity(type_id));
+        // Everything that points to an arc looks up the arc's slot, and `entry` locks out
+        // every other lookup in the slot's part of the map, even of a slot that exists.
+        if let Some(slot) = by_identity.get(&arc.identity()) {
+            return slot.dupe();
+        }
+        by_identity
             .entry(arc.identity())
             .or_insert_with(|| Arc::new(ArcSerSlot::new(arc)))
             .dupe()

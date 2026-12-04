@@ -49,6 +49,9 @@ import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
+import com.google.protobuf.Descriptors.Descriptor;
+import com.google.protobuf.Descriptors.FieldDescriptor;
+import com.google.protobuf.Message;
 import com.google.protobuf.util.JsonFormat;
 import java.io.Closeable;
 import java.io.File;
@@ -60,6 +63,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
@@ -120,6 +124,58 @@ public class KotlinCDCommand implements JvmCDCommand {
   private final SkippedCompilationTracker jvmAbiTracker;
   private final KotlinCDAnalytics kotlinCDAnalytics;
 
+  @Nullable private static volatile Thread commandParsingPrewarm;
+
+  /**
+   * Starts loading the protobuf and {@link JsonFormat} classes that the constructor needs to parse
+   * the command file, on a daemon thread. A one-shot entry point calls this first in {@code main},
+   * so that the work overlaps with logger setup and argument parsing. The constructor waits for the
+   * thread before it parses the command file.
+   */
+  public static void prewarmCommandParsing() {
+    Thread thread = new Thread(KotlinCDCommand::initCommandParsing, "kotlincd-prewarm");
+    thread.setDaemon(true);
+    thread.start();
+    commandParsingPrewarm = thread;
+  }
+
+  private static void initCommandParsing() {
+    try {
+      com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.Builder builder =
+          com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.newBuilder();
+      JsonFormat.parser().ignoringUnknownFields().merge("{}", builder);
+      initFieldAccessors(builder, new HashSet<>());
+    } catch (IOException | RuntimeException e) {
+      // The constructor parses the command file without this warm-up.
+    }
+  }
+
+  /** Initializes the reflective field accessors of each message type reachable from the builder. */
+  private static void initFieldAccessors(Message.Builder builder, Set<Descriptor> seen) {
+    Descriptor descriptor = Preconditions.checkNotNull(builder.getDescriptorForType());
+    if (!seen.add(descriptor)) {
+      return;
+    }
+    builder.getAllFields();
+    for (FieldDescriptor field : Preconditions.checkNotNull(descriptor.getFields())) {
+      if (field.getJavaType() == FieldDescriptor.JavaType.MESSAGE && !field.isMapField()) {
+        initFieldAccessors(Preconditions.checkNotNull(builder.newBuilderForField(field)), seen);
+      }
+    }
+  }
+
+  private static void awaitCommandParsingPrewarm() {
+    Thread thread = commandParsingPrewarm;
+    if (thread == null) {
+      return;
+    }
+    try {
+      thread.join();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   public KotlinCDCommand(String[] args, ImmutableMap<String, String> env)
       throws CmdLineException, IOException {
     logger = Logger.get(KotlinCDCommand.class.getName());
@@ -132,6 +188,7 @@ public class KotlinCDCommand implements JvmCDCommand {
       throw e;
     }
     actionMetadataPath = initCurrentActionMetadataPath(env);
+    awaitCommandParsingPrewarm();
     com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.Builder builder =
         com.facebook.buck.cd.model.kotlin.BuildKotlinCommand.newBuilder();
     try (Reader reader = new FileReader(commandFile.toFile())) {

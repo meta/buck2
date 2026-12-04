@@ -34,6 +34,7 @@ public class KotlinCDMain {
   public static void main(String[] args) throws IOException {
     try {
       WorkerWarmth.CURRENT.mainStarted(WorkerKind.ONESHOT);
+      KotlinCDCommand.prewarmCommandParsing();
       CompilerDaemonLoggerUtil.setDefaultLogger("kotlincd_worker", LOG_PATH);
       CompilerDaemonLoggerUtil.setConsoleHandlerLogLevelTo(Level.WARNING);
       KotlinCDCommand command = new KotlinCDCommand(args, ImmutableMap.copyOf(System.getenv()));

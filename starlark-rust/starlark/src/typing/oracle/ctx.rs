@@ -43,10 +43,10 @@ use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::tuple::TyTuple;
-use crate::values::dict::value::MutableDict;
-use crate::values::list::value::List;
-use crate::values::set::value::MutableSet;
-use crate::values::tuple::value::Tuple;
+use crate::values::dict::StarlarkDict;
+use crate::values::list::StarlarkList;
+use crate::values::set::StarlarkSet;
+use crate::values::tuple::StarlarkTuple;
 
 #[derive(Debug, thiserror::Error)]
 enum TypingOracleCtxError {
@@ -534,7 +534,7 @@ impl<'a> TypingOracleCtx<'a> {
                     ParamSpec::pos_only([(**elem).dupe()], []),
                     Ty::none(),
                 )),
-                attr => TyStarlarkValue::new::<List>().attr(attr),
+                attr => TyStarlarkValue::new::<StarlarkList>().attr(attr),
             },
             TyBasic::Dict(tk, tv) => {
                 match attr {
@@ -562,13 +562,13 @@ impl<'a> TypingOracleCtx<'a> {
                         ParamSpec::empty(),
                         Ty::tuple(vec![tk.to_ty(), tv.to_ty()]),
                     )),
-                    attr => TyStarlarkValue::new::<MutableDict>().attr(attr),
+                    attr => TyStarlarkValue::new::<StarlarkDict>().attr(attr),
                 }
             }
             TyBasic::Function(x) => x.attribute(attr),
             TyBasic::Structural(x) => x.attribute(attr),
             //TODO(romanp) add match on attr similar to Dict
-            TyBasic::Set(_) => TyStarlarkValue::new::<MutableSet>().attr(attr),
+            TyBasic::Set(_) => TyStarlarkValue::new::<StarlarkSet>().attr(attr),
         }
     }
 
@@ -678,11 +678,11 @@ impl<'a> TypingOracleCtx<'a> {
                         Err(TypingNoContextOrInternalError::Typing)
                     }
                 }
-                _ => TyStarlarkValue::new::<List>().bin_op(bin_op, rhs.node, self),
+                _ => TyStarlarkValue::new::<StarlarkList>().bin_op(bin_op, rhs.node, self),
             },
             TyBasic::Tuple(_) => {
                 // TODO(nga): can do better types.
-                TyStarlarkValue::new::<Tuple>().bin_op(bin_op, rhs.node, self)
+                TyStarlarkValue::new::<StarlarkTuple>().bin_op(bin_op, rhs.node, self)
             }
             TyBasic::Dict(k, v) => match bin_op {
                 TypingBinOp::BitOr => {
@@ -702,7 +702,7 @@ impl<'a> TypingOracleCtx<'a> {
                         Err(TypingNoContextOrInternalError::Typing)
                     }
                 }
-                bin_op => TyStarlarkValue::new::<MutableDict>().bin_op(bin_op, rhs.node, self),
+                bin_op => TyStarlarkValue::new::<StarlarkDict>().bin_op(bin_op, rhs.node, self),
             },
             TyBasic::Function(lhs) => lhs.bin_op(bin_op),
             lhs @ TyBasic::Structural(x) => x.bin_op(lhs, bin_op, rhs.node, self),
@@ -727,7 +727,7 @@ impl<'a> TypingOracleCtx<'a> {
                         Err(TypingNoContextOrInternalError::Typing)
                     }
                 }
-                bin_op => TyStarlarkValue::new::<MutableSet>().bin_op(bin_op, rhs.node, self),
+                bin_op => TyStarlarkValue::new::<StarlarkSet>().bin_op(bin_op, rhs.node, self),
             },
         }
     }
@@ -748,7 +748,7 @@ impl<'a> TypingOracleCtx<'a> {
                         Err(TypingNoContextOrInternalError::Typing)
                     }
                 }
-                _ => TyStarlarkValue::new::<List>().rbin_op(bin_op, lhs, self),
+                _ => TyStarlarkValue::new::<StarlarkList>().rbin_op(bin_op, lhs, self),
             },
             TyBasic::Tuple(_) => match bin_op {
                 TypingBinOp::Mul => {

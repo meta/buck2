@@ -77,7 +77,7 @@ impl<'v, P: StarlarkValue<'v> + ProviderLike<'v>, C: StarlarkValue<'v> + Provide
                         Buck2TypeIdDomain::BuiltinProvider,
                         &(P::TYPE, "instance"),
                     ),
-                    TyStarlarkValue::new::<P>(),
+                    TyStarlarkValue::new::<P::Type>(),
                     (self.fields)(),
                 )
                 .unwrap()

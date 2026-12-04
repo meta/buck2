@@ -421,8 +421,6 @@ impl<'v> StarlarkType<'v> for UserProviderCallableView<'v> {
                 &this.fields,
                 ty_provider.clone(),
             )?;
-            // The frozen representation is the one with a registered typing vtable; both
-            // representations' vtables are the type's.
             let ty_callable = ty_provider_callable::<FrozenUserProviderCallable>(
                 TypeInstanceId::from_identity(
                     Buck2TypeIdDomain::UserProvider,

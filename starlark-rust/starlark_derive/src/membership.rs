@@ -115,6 +115,19 @@ pub(crate) fn take_memberships(items: &mut Vec<syn::ImplItem>) -> syn::Result<Ve
     }
 }
 
+/// The type's `PREDICATES`, if the block has memberships: the predicate types of them.
+pub(crate) fn predicates_const(memberships: &[Membership]) -> Option<syn::ImplItem> {
+    if memberships.is_empty() {
+        return None;
+    }
+    let predicates = memberships.iter().map(|m| &m.predicate);
+    Some(syn::parse_quote! {
+        const PREDICATES: &'static [starlark::values::predicate::Predicate] = &[
+            #( <#predicates as starlark::values::predicate::StarlarkPredicate>::PREDICATE ),*
+        ];
+    })
+}
+
 /// The `Memberships` impl of the type of a block: one `Membership` for each of the block's
 /// memberships, made for the representation the impl is generic over. A type without
 /// memberships has the impl as well, with the trait's empty list.

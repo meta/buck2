@@ -25,7 +25,7 @@ pub(crate) fn ty_provider_callable<'v, C: StarlarkValue<'v> + ProviderCallableLi
 ) -> buck2_error::Result<Ty> {
     Ok(Ty::user(TyUser::new(
         C::TYPE.to_owned(),
-        TyStarlarkValue::new::<C>(),
+        TyStarlarkValue::new::<C::Type>(),
         type_instance_id,
         TyUserParams {
             callable: Some(creator_func),

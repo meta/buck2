@@ -96,8 +96,6 @@ impl<'v> Debug for FrozenListData<'v> {
 /// Runtime type of frozen list. Alias is used in `StarlarkDocs` derive.
 pub(crate) type FrozenList = ListGen<FrozenListData<'static>>;
 
-pub(crate) type List<'v> = ListGen<ListData<'v>>;
-
 static_starlark_value!(pub(crate) VALUE_EMPTY_FROZEN_LIST: FrozenList = unsafe { ListGen(FrozenListData::new(0)) });
 
 impl<'v> ListGen<FrozenListData<'v>> {

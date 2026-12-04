@@ -492,15 +492,10 @@ fn test_implemented_predicates() {
         vec![StarlarkShape::PREDICATE],
         TyStarlarkValue::new::<Square>().implemented_predicates()
     );
-    for polygon in [
-        TyStarlarkValue::new::<Triangle>(),
-        TyStarlarkValue::new::<ManySided>(),
-    ] {
-        assert_eq!(
-            vec![StarlarkShape::PREDICATE, StarlarkPainted::PREDICATE],
-            polygon.implemented_predicates()
-        );
-    }
+    assert_eq!(
+        vec![StarlarkShape::PREDICATE, StarlarkPainted::PREDICATE],
+        TyStarlarkValue::new::<PolygonView>().implemented_predicates()
+    );
     assert!(
         TyStarlarkValue::new::<Blot>()
             .implemented_predicates()

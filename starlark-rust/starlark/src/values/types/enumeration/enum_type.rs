@@ -351,7 +351,7 @@ fn named_type_data<'a>(
 
     let ty_enum_type = Ty::user(TyUser::new(
         format!("enum[{name}]"),
-        TyStarlarkValue::new::<EnumType>(),
+        TyStarlarkValue::new::<EnumTypeView>(),
         TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &id),
         TyUserParams {
             fields: fields_map,

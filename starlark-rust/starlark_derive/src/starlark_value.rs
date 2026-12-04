@@ -28,6 +28,7 @@ use crate::members::is_declared_in_block;
 use crate::members::members_table;
 use crate::members::take_members;
 use crate::membership::memberships_impl;
+use crate::membership::predicates_const;
 use crate::membership::take_memberships;
 use crate::typed_behaviour::Typing;
 use crate::typed_behaviour::always_hashes_impl;
@@ -498,10 +499,8 @@ impl ImplStarlarkValue {
     /// What goes before the block for the type's symbol and constructor, and the type's
     /// `CONSTRUCTOR` if the block has a `constructor`.
     ///
-    /// The symbol is the type's descriptor, which is made from a representation. A
-    /// representation has one by being a representation, so there is something to write
-    /// only for a type whose representations are other types: the canonical one of its
-    /// derived view. A type that writes its own `get` has no derived view to say one.
+    /// A representation has a symbol by being a representation, so there is something to
+    /// write only for a type whose representations are other types.
     fn type_symbol(
         &self,
         constructor: Option<&syn::ImplItemFn>,
@@ -517,16 +516,12 @@ impl ImplStarlarkValue {
         }
         let lt = &self.lifetime_param;
         let ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
-        let has_derived_view =
-            self.impl_of == ImplOf::Type && !self.attrs.type_expr_by_hand && !self.writes_get();
-        let has_symbol = has_derived_view.then(|| {
+        let has_symbol = (self.impl_of == ImplOf::Type).then(|| {
             quote! {
                 impl starlark::environment::HasTypeSymbol for #ty {
                     const TYPE_SYMBOL: starlark::environment::TypeSymbol =
                         starlark::environment::TypeSymbol::nominal(
-                            starlark::typing::TyStarlarkValue::new::<
-                                <#ty as starlark::__derive_refs::ViewOfRepresentations<'static>>::Canonical,
-                            >(),
+                            starlark::typing::TyStarlarkValue::new::<#ty>(),
                         );
                 }
             }
@@ -1037,6 +1032,7 @@ impl ImplStarlarkValue {
                 .into_iter()
                 .chain(self.const_docs()?)
                 .chain(constructor_const)
+                .chain(predicates_const(&memberships))
                 .chain(members_const)
                 .chain(self.attr_ty()?)
                 .chain(self.bit_or()?)

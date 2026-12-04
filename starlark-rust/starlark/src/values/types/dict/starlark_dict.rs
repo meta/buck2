@@ -30,10 +30,7 @@ use crate::any::IsStaticType;
 use crate::any::ProvidesStaticType;
 use crate::collections::Hashed;
 use crate::collections::SmallMap;
-use crate::environment::HasTypeSymbol;
-use crate::environment::TypeSymbol;
 use crate::typing::Ty;
-use crate::typing::TyStarlarkValue;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
@@ -43,7 +40,6 @@ use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
 use crate::values::dict::value::DictGen;
 use crate::values::dict::value::DictRepr;
-use crate::values::dict::value::FrozenDict;
 use crate::values::dict::value::MutableDict;
 use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
 use crate::values::type_expr::Accepts;
@@ -197,11 +193,6 @@ impl<'v> From<ValueTyped<'v, MutableDict<'v>>> for StarlarkDict<'v> {
     fn from(dict: ValueTyped<'v, MutableDict<'v>>) -> Self {
         StarlarkDict::of_repr(DictRepr::Unfrozen(dict))
     }
-}
-
-/// Written by hand, as the type expression is: the symbol names a representation.
-impl HasTypeSymbol for StarlarkDict<'static> {
-    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<FrozenDict>());
 }
 
 impl<'v> StarlarkDict<'v> {

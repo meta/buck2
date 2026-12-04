@@ -598,8 +598,8 @@ impl GlobalsBuilder {
 
 /// A type that has a symbol, the global that names it: see [`GlobalsBuilder::type_symbol`].
 ///
-/// Every representation of a nominal type has one, and so has a type whose view of its
-/// representations is derived, which `#[starlark_value]` implements this for.
+/// Every representation of a nominal type has one, and so has the type, which
+/// `#[starlark_value]` implements this for.
 /// [`starlark_predicate_type!`](crate::starlark_predicate_type) and
 /// [`starlark_recursive_type!`](crate::starlark_recursive_type) implement it for the type
 /// they declare.
@@ -614,7 +614,7 @@ pub trait HasTypeSymbol {
 }
 
 impl<T: StarlarkValue<'static>> HasTypeSymbol for T {
-    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<T>());
+    const TYPE_SYMBOL: TypeSymbol = TypeSymbol::nominal(TyStarlarkValue::new::<T::Type>());
 }
 
 /// A type that has a name of its own, which is what a type object is of: see

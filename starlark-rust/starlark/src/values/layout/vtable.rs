@@ -210,7 +210,7 @@ struct GetTyping<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
 
 #[cfg(feature = "pagable")]
 impl<'v, T: StarlarkValue<'v>> GetTyping<'v, T> {
-    const TYPING: Option<TyStarlarkValue> = Some(TyStarlarkValue::new::<T>());
+    const TYPING: Option<TyStarlarkValue> = Some(TyStarlarkValue::new::<T::Type>());
 }
 
 /// Marker type for uninitialized deserialized values.

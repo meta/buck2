@@ -271,11 +271,6 @@ impl<R: ?Sized + 'static> Membership<R> {
         }
     }
 
-    /// The predicate type this is a membership in.
-    pub(crate) fn predicate(&self) -> Predicate {
-        self.predicate
-    }
-
     /// The memberships of a representation, as its vtable holds them.
     pub(crate) const fn in_vtable(
         memberships: &'static [Membership<R>],

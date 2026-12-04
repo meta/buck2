@@ -137,7 +137,7 @@ impl TyBasic {
     }
 
     pub(crate) const fn starlark_value<'v, T: StarlarkValue<'v>>() -> TyBasic {
-        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::new::<T>()))
+        TyBasic::Nominal(TyNominal::new(TyStarlarkValue::new::<T::Type>()))
     }
 
     pub(crate) const fn string() -> Self {

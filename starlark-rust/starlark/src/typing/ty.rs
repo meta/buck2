@@ -557,6 +557,7 @@ mod tests {
     use crate::typing::ParamSpec;
     use crate::typing::function::TyFunction;
     use crate::typing::user::TyUserParams;
+    use crate::values::dict::StarlarkDict;
     use crate::values::dict::value::FrozenDict;
     use crate::values::typing::TypeInstanceId;
 
@@ -662,7 +663,7 @@ mod tests {
         let ty1 = Ty::user(
             TyUser::new(
                 "Rec".to_owned(),
-                TyStarlarkValue::new::<FrozenDict>(),
+                TyStarlarkValue::new::<StarlarkDict>(),
                 TypeInstanceId::for_test(&"rec"),
                 TyUserParams::default(),
             )

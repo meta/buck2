@@ -78,6 +78,7 @@ use crate::values::layout::vtable::StarlarkValueRawPtr;
 use crate::values::predicate::AnyRepresentation;
 use crate::values::predicate::Membership;
 use crate::values::predicate::Memberships;
+use crate::values::predicate::Predicate;
 use crate::values::typing::TypeInstanceId;
 use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
@@ -347,6 +348,12 @@ pub trait StarlarkType<'v>:
     /// sets it.
     #[doc(hidden)]
     const CONSTRUCTOR: Option<crate::values::function::NativeConstructor> = None;
+
+    /// The predicate types the type is a member of, in the order of the functions of the
+    /// block that are marked `#[starlark(implements = ..)]`.
+    /// [`#[starlark_value]`](crate::values::starlark_value) sets it.
+    #[doc(hidden)]
+    const PREDICATES: &'static [Predicate] = &[];
 
     /// The type's documentation. [`#[starlark_value]`](crate::values::starlark_value) sets it
     /// from the doc comment of the block:

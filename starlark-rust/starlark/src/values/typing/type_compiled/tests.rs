@@ -133,7 +133,7 @@ isinstance([1,2,"test"], list)
     );
 
     // Checking types fails for invalid types
-    a.fail("isinstance(None, isinstance)", "not a valid type");
+    a.fail("isinstance(None, isinstance)", "expected `type`");
     a.fail("isinstance(None, [])", "expected `type`");
     a.fail("isinstance(None, [None, int])", "expected `type`");
     a.fail("isinstance(None, {'1': '', '2': ''})", "expected `type`");
@@ -215,7 +215,7 @@ fn test_eval_type_eval_type() {
 #[test]
 fn test_a_value_that_is_not_a_type() {
     assert::fail(
-        "eval_type(len)",
+        "def f(x: len): pass",
         "Type `len` is not a valid type annotation",
     );
     // A record type that was never named has a `type` attribute, the string `"record"`.

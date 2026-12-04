@@ -116,7 +116,6 @@ pub(crate) struct SpecialParam {
 #[derive(Debug)]
 pub(crate) struct StarFun {
     pub name: Ident,
-    pub as_type: Option<syn::Path>,
     pub attrs: Vec<Attribute>,
     pub this: Option<ThisParam>,
     pub args: RegularParams,
@@ -127,7 +126,6 @@ pub(crate) struct StarFun {
     /// `anyhow::Result<T>`.
     pub return_type: Type,
     pub starlark_ty_custom_function: Option<Expr>,
-    pub special_builtin_function: Option<Expr>,
     pub speculative_exec_safe: bool,
     pub body: Block,
     pub source: StarFunSource,

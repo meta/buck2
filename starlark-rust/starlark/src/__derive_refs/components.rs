@@ -26,7 +26,6 @@ use crate::docs::DocMember;
 use crate::docs::DocParam;
 use crate::docs::DocParams;
 use crate::docs::DocStringKind;
-use crate::docs::DocType;
 use crate::eval::runtime::params::display::PARAM_FMT_OPTIONAL;
 use crate::typing::Ty;
 
@@ -107,23 +106,18 @@ impl NativeCallableComponents {
         )
     }
 
-    pub(crate) fn into_docs(self, as_type: Option<(Ty, DocType)>) -> DocItem {
-        let func_docs = self.into_function_docs();
-        match as_type {
-            Some((_, ty_docs)) => DocItem::Type(DocType {
-                constructor: Some(func_docs),
-                ..ty_docs
-            }),
-            None => DocItem::Member(DocMember::Function(func_docs)),
-        }
+    pub(crate) fn into_docs(self) -> DocItem {
+        DocItem::Member(DocMember::Function(self.into_function_docs()))
     }
 
-    pub(crate) fn make_type(&self, as_type: Option<Ty>) -> Ty {
+    /// The type of the callable. With `constructs`, it is the type of the type object that
+    /// is called as this constructor of the type `constructs`.
+    pub(crate) fn make_type(&self, constructs: Option<Ty>) -> Ty {
         let result = self.return_type.clone();
 
         let params = self.param_spec.param_spec();
 
-        match as_type {
+        match constructs {
             None => Ty::function(params, result),
             Some(type_attr) => Ty::ctor_function(type_attr, params, result),
         }

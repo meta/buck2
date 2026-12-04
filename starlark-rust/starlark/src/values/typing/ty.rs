@@ -111,7 +111,7 @@ mod tests {
     /// A function is not a type anywhere a type is written.
     #[test]
     fn test_function_is_not_a_type() {
-        assert::is_true("isinstance(len, type)");
+        assert::is_false("isinstance(len, type)");
         assert::is_false("hasattr(len, 'type')");
         assert::eq("[]", "dir(len)");
         assert::fail(
@@ -120,12 +120,15 @@ mod tests {
         );
         assert::fail(
             "eval_type(len)",
-            "Type `len` is not a valid type annotation",
+            "expected `type`, actual `function (repr: len)`",
         );
-        assert::fail("len | int", "LHS is not a type");
+        assert::fail(
+            "len | int",
+            "Operation `|` not supported for types `function` and `type`",
+        );
         assert::fail(
             "len[int]",
-            "Operation `[]` not supported on type `function`",
+            "Operation `[]` not supported for types `function` and `type`",
         );
         assert::fail(
             "def f(x: len): pass",
@@ -133,7 +136,7 @@ mod tests {
         );
         assert::fail(
             "isinstance(1, len)",
-            "Type `len` is not a valid type annotation",
+            "expected `type`, actual `function (repr: len)`",
         );
     }
 

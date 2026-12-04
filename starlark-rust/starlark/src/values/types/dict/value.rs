@@ -71,7 +71,6 @@ use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
 use crate::values::dict::StarlarkDict;
 use crate::values::error::ValueError;
-use crate::values::function::SpecialBuiltinFunction;
 use crate::values::list::AllocList;
 use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
@@ -681,11 +680,7 @@ impl<'v> StarlarkType<'v> for StarlarkDict<'v> {
     /// x == {'a': 1} and y == {'x': 2, 'a': 1}
     /// # "#);
     /// ```
-    #[starlark(
-        constructor,
-        speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::Dict,
-    )]
+    #[starlark(constructor, speculative_exec_safe)]
     fn dict(args: &Arguments<'v, '_>, heap: Heap<'v>) -> starlark::Result<Dict<'v>> {
         // Dict is super hot, and has a slightly odd signature, so we can do a bunch of special cases on it.
         // In particular, we don't generate the kwargs if there are no positional arguments.

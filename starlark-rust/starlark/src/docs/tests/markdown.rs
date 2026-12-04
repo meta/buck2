@@ -120,7 +120,32 @@ struct Magic;
 starlark_simple_value!(Magic);
 
 #[starlark_value(type = "magic")]
-impl<'v> StarlarkValue<'v> for Magic {}
+impl<'v> StarlarkValue<'v> for Magic {
+    /// A function with only positional arguments.
+    ///
+    /// And a slightly longer description. With some example code:
+    ///
+    /// ```python
+    /// Magic(1)
+    /// ```
+    ///
+    /// And some assertions:
+    ///
+    /// ```rust
+    /// # starlark::assert::all_true(r#"
+    /// 1 == 1
+    /// # "#);
+    /// ```
+    #[starlark(constructor)]
+    fn Magic(
+        #[starlark(require = pos)] a1: i32,
+        #[starlark(require = pos, default = Absent)] a2: Option<i32>,
+        #[starlark(require = pos, default = 1)] step: i32,
+    ) -> anyhow::Result<String> {
+        let _ = (a1, a2, step);
+        Ok("func3".to_owned())
+    }
+}
 
 /// These are where the module docs go
 #[starlark_module]
@@ -141,31 +166,6 @@ fn module(builder: &mut GlobalsBuilder) {
 
     fn func2() -> anyhow::Result<String> {
         Ok("func2".to_owned())
-    }
-
-    /// A function with only positional arguments.
-    ///
-    /// And a slightly longer description. With some example code:
-    ///
-    /// ```python
-    /// Magic(1)
-    /// ```
-    ///
-    /// And some assertions:
-    ///
-    /// ```rust
-    /// # starlark::assert::all_true(r#"
-    /// 1 == 1
-    /// # "#);
-    /// ```
-    #[starlark(as_type = Magic)]
-    fn Magic(
-        #[starlark(require = pos)] a1: i32,
-        #[starlark(require = pos, default = Absent)] a2: Option<i32>,
-        #[starlark(require = pos, default = 1)] step: i32,
-    ) -> anyhow::Result<String> {
-        let _ = (a1, a2, step);
-        Ok("func3".to_owned())
     }
 
     fn with_defaults<'v>(
@@ -193,6 +193,7 @@ fn module(builder: &mut GlobalsBuilder) {
         Ok(ValueOf::alloc(heap, Magic))
     }
 
+    builder.type_symbol::<Magic>();
     builder.type_symbol_as::<Obj>("Obj");
 }
 

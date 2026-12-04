@@ -55,7 +55,6 @@ use crate::values::array::Array;
 use crate::values::comparison::compare_slice;
 use crate::values::comparison::equals_slice;
 use crate::values::error::ValueError;
-use crate::values::function::SpecialBuiltinFunction;
 use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
 use crate::values::list::AllocList;
@@ -473,7 +472,6 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     #[starlark(
         constructor,
         speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::List,
         ty_custom_function = ListFunctionTy,
     )]
     fn list(

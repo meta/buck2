@@ -52,7 +52,6 @@ use crate::values::ValueError;
 use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::comparison::equals_small_set;
-use crate::values::function::SpecialBuiltinFunction;
 use crate::values::none::NoneType;
 use crate::values::set::StarlarkSet;
 use crate::values::starlark_value;
@@ -394,11 +393,7 @@ fn extend_content<'v>(
 
 #[starlark_value(type = "set", type_expr = by_hand)]
 impl<'v> StarlarkType<'v> for StarlarkSet<'v> {
-    #[starlark(
-        constructor,
-        speculative_exec_safe,
-        special_builtin_function = SpecialBuiltinFunction::Set,
-    )]
+    #[starlark(constructor, speculative_exec_safe)]
     fn set(
         #[starlark(require = pos, default = EmptyList)] arg: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,

@@ -56,9 +56,7 @@ struct FnAttrs {
     /// Marked `#[starlark(method)]`, as a method of a table of members is.
     is_method: bool,
     is_attribute: bool,
-    as_type: Option<syn::Path>,
     starlark_ty_custom_function: Option<Expr>,
-    special_builtin_function: Option<Expr>,
     speculative_exec_safe: bool,
     docstring: Option<String>,
     /// Rest attributes
@@ -209,9 +207,13 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
 
             let ident = parser.parse::<Ident>()?;
             if ident == "as_type" {
-                parser.parse::<Token![=]>()?;
-                attrs.as_type = Some(parser.parse::<syn::Path>()?);
-                continue;
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "a function is not a type: the function that makes a value of a type is \
+                     the `#[starlark(constructor)]` of the type's `#[starlark_value]` block, \
+                     and `GlobalsBuilder::type_symbol` sets the global that is the type and \
+                     is called as it",
+                ));
             } else if ident == "attribute" {
                 attrs.is_attribute = true;
                 continue;
@@ -225,15 +227,10 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
                 parser.parse::<Token![=]>()?;
                 attrs.starlark_ty_custom_function = Some(parser.parse::<Expr>()?);
                 continue;
-            } else if ident == "special_builtin_function" {
-                parser.parse::<Token![=]>()?;
-                attrs.special_builtin_function = Some(parser.parse::<Expr>()?);
-                continue;
             }
             return Err(syn::Error::new(
                 ident.span(),
                 "Expecting \
-                    `#[starlark(as_type = ImplStarlarkValue)]`, \
                     `#[starlark(ty_custom_function = MyTy)]`, \
                     `#[starlark(attribute)]`, \
                     `#[starlark(speculative_exec_safe)]` attribute",
@@ -246,7 +243,7 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
 }
 
 /// Parse `#[starlark(...)]` attribute.
-fn parse_fn_attrs(span: Span, xs: Vec<Attribute>) -> syn::Result<FnAttrs> {
+fn parse_fn_attrs(xs: Vec<Attribute>) -> syn::Result<FnAttrs> {
     let mut res = FnAttrs::default();
     for x in xs {
         if x.path().is_ident("starlark") {
@@ -265,9 +262,6 @@ fn parse_fn_attrs(span: Span, xs: Vec<Attribute>) -> syn::Result<FnAttrs> {
         } else {
             res.attrs.push(x);
         }
-    }
-    if res.is_attribute && res.as_type.is_some() {
-        return Err(syn::Error::new(span, "Can't be an attribute with a .type"));
     }
     Ok(res)
 }
@@ -327,13 +321,11 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
     let FnAttrs {
         is_method,
         is_attribute,
-        as_type,
         speculative_exec_safe,
         docstring,
         starlark_ty_custom_function,
-        special_builtin_function,
         attrs,
-    } = parse_fn_attrs(func.span(), func.attrs)?;
+    } = parse_fn_attrs(func.attrs)?;
 
     match table_type {
         None => {
@@ -489,7 +481,6 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
 
         let fun = StarFun {
             name: func.sig.ident,
-            as_type,
             attrs,
             this,
             args,
@@ -497,7 +488,6 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
             eval,
             return_type,
             starlark_ty_custom_function,
-            special_builtin_function,
             speculative_exec_safe,
             body: *func.block,
             source,

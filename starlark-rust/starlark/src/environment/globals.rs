@@ -36,7 +36,6 @@ use crate::docs::DocItem;
 use crate::docs::DocModule;
 use crate::docs::DocString;
 use crate::docs::DocStringKind;
-use crate::docs::DocType;
 use crate::eval::ParametersSpec;
 use crate::pagable::StarlarkDeserialize;
 use crate::pagable::StarlarkSerialize;
@@ -60,7 +59,6 @@ use crate::values::StringValue;
 use crate::values::Value;
 use crate::values::function::NativeFunc;
 use crate::values::function::NativeFuncFn;
-use crate::values::function::SpecialBuiltinFunction;
 use crate::values::layout::heap::name::FrozenHeapName;
 use crate::values::namespace::Namespace;
 use crate::values::namespace::value::MaybeDocHiddenValue;
@@ -532,27 +530,22 @@ impl GlobalsBuilder {
         name: &str,
         components: NativeCallableComponents,
         sig: fn() -> ParametersSpec<Value<'static>>,
-        as_type: Option<(Ty, DocType)>,
         ty: Option<Ty>,
-        special_builtin_function: Option<SpecialBuiltinFunction>,
         f: NativeFuncFn,
     ) {
         let speculative_exec_safe = components.speculative_exec_safe;
-        let as_type_ty = as_type.as_ref().map(|x| x.0.dupe());
-        let ty = ty.unwrap_or_else(|| components.make_type(as_type_ty.dupe()));
+        let ty = ty.unwrap_or_else(|| components.make_type(None));
         let declared_in = self.declared_in;
         let value = self.heap.with(|heap| {
-            let docs = components.into_docs(as_type);
+            let docs = components.into_docs();
             let function = heap
                 .alloc(NativeFunction {
                     function: NativeFunc::new(f, sig),
                     name: name.to_owned(),
                     declared_in,
                     speculative_exec_safe,
-                    as_type: as_type_ty,
                     ty,
                     docs,
-                    special_builtin_function,
                 })
                 .to_value();
             // SAFETY: Allocated in `self.heap` just here.

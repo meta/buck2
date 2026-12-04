@@ -52,30 +52,6 @@ impl StarFun {
         }
     }
 
-    fn special_builtin_function_expr(&self) -> syn::Expr {
-        match &self.special_builtin_function {
-            Some(x) => syn::parse_quote! {
-                std::option::Option::Some(#x)
-            },
-            None => {
-                syn::parse_quote! {
-                    std::option::Option::None
-                }
-            }
-        }
-    }
-
-    fn as_type_expr(&self) -> syn::Expr {
-        match &self.as_type {
-            Some(x) => syn::parse_quote! {
-                    std::option::Option::Some(starlark::__derive_refs::as_type::<#x>())
-            },
-            None => syn::parse_quote! {
-                std::option::Option::None
-            },
-        }
-    }
-
     /// Evaluator function parameter and call argument.
     fn eval_param_arg(&self) -> (Option<SimpleParam>, Option<syn::Expr>) {
         if let Some(SpecialParam { param }) = &self.eval {
@@ -150,15 +126,7 @@ impl StarFun {
         let components = render_native_callable_components(self)?;
         let param_spec = render_signature(self)?;
 
-        let special_builtin_function = self.special_builtin_function_expr();
-
         if self.is_method() {
-            if self.as_type.is_some() {
-                return Err(syn::Error::new(
-                    self.span(),
-                    "methods cannot have an `as_type` attribute",
-                ));
-            }
             if self.starlark_ty_custom_function.is_some() {
                 return Err(syn::Error::new(
                     self.span(),
@@ -181,7 +149,6 @@ impl StarFun {
                 )
             })
         } else {
-            let as_type = self.as_type_expr();
             let ty_custom = self.ty_custom_expr();
             Ok(quote! {
                 #[allow(clippy::redundant_closure)]
@@ -189,9 +156,7 @@ impl StarFun {
                     #name_str,
                     #components,
                     || #param_spec,
-                    #as_type,
                     #ty_custom,
-                    #special_builtin_function,
                     __starlark_invoke_outer,
                 );
             })

@@ -19,14 +19,12 @@ use allocative::Allocative;
 use starlark_derive::NoSerialize;
 use starlark_derive::ProvidesStaticType;
 use starlark_derive::StarlarkPagable;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 
 use crate as starlark;
 use crate::assert::Assert;
 use crate::environment::GlobalsBuilder;
 use crate::values::StarlarkValue;
-use crate::values::function::NativeFunction;
 use crate::values::types::type_object::TypeObject;
 
 #[derive(
@@ -41,34 +39,31 @@ use crate::values::types::type_object::TypeObject;
 struct Foo;
 
 #[starlark_value(type = "Foo")]
-impl<'v> StarlarkValue<'v> for Foo {}
-
-#[starlark_module]
-fn type_annotation_functions(globals: &mut GlobalsBuilder) {
-    #[starlark(as_type = Foo)]
-    fn foo(x: i32) -> anyhow::Result<i32> {
-        Ok(x)
+impl<'v> StarlarkValue<'v> for Foo {
+    #[starlark(constructor)]
+    fn foo() -> anyhow::Result<Self> {
+        Ok(Foo)
     }
+}
+
+fn type_annotation_functions(globals: &mut GlobalsBuilder) {
+    globals.type_symbol::<Foo>();
 }
 
 /// Guard against a future type constructor silently regressing.
 ///
-/// A global is a type constructor when it is a type's `#[starlark(constructor)]` or is
-/// declared `#[starlark(as_type = ...)]`, which is what gives it a runtime `.type` attribute. Nothing in the type system
-/// enforces that such a global's `TyCustomFunctionImpl` also reports `is_type()`, and
-/// getting that wrong is invisible until someone writes `X.type` inside a `def`. This
-/// walks every global and checks the two agree, so adding a fifth type constructor
-/// without overriding `is_type()` fails here rather than in a user's build file.
+/// The type object of a type with a constructor has a runtime `.type` attribute. Nothing in
+/// the type system enforces that a constructor's `TyCustomFunctionImpl` also reports
+/// `is_type()`, and getting that wrong is invisible until someone writes `X.type` inside a
+/// `def`. This walks every global and checks the two agree, so adding a constructor with a
+/// `ty_custom_function` that does not override `is_type()` fails here rather than in a
+/// user's build file.
 #[test]
-fn test_every_as_type_global_has_a_typecheckable_type_attr() {
+fn test_every_type_object_has_a_typecheckable_type_attr() {
     let globals = GlobalsBuilder::extended().build();
     let mut checked = Vec::new();
     for (name, value) in globals.iter() {
-        let value = value.value();
-        let as_type = value
-            .downcast_ref::<NativeFunction>()
-            .is_some_and(|func| func.as_type.is_some());
-        if !as_type && value.downcast_ref::<TypeObject>().is_none() {
+        if value.value().downcast_ref::<TypeObject>().is_none() {
             continue;
         }
         // `.type` works at runtime for this global, so it must typecheck too.
@@ -76,11 +71,11 @@ fn test_every_as_type_global_has_a_typecheckable_type_attr() {
         a.pass(&format!("def _f():\n    return {name}.type\n"));
         checked.push(name.to_owned());
     }
-    // If this trips, the walk stopped finding type constructors and is no longer
-    // guarding anything.
+    // If this trips, the walk stopped finding type objects and is no longer guarding
+    // anything.
     assert!(
         checked.len() >= 4,
-        "expected to find several `as_type` globals, found {checked:?}"
+        "expected to find several type objects, found {checked:?}"
     );
 }
 

@@ -448,7 +448,7 @@ def _compute_pex_providers(
             debuginfo_files.append((name + ".debuginfo", debuginfo))
         extensions = stripped_extensions
 
-    if late_build_info_patch != None:
+    if late_build_info_patch != None and ctx.attrs._restamp_exe_with_full_build_info:
         late_build_info_patch = _restamp_packaged_executable(ctx, shared_libs, late_build_info_patch)
 
     # Combine sources and extensions into a map of all modules.

@@ -350,6 +350,7 @@ def python_executable_attrs() -> dict[str, Attr]:
             "_late_build_info_stamping": attrs.any(default = None),
             "_python_internal_tools": python_common.internal_tools_arg(),
             "_python_toolchain": toolchains_common.python(),
+            "_restamp_exe_with_full_build_info": attrs.bool(default = False),
             "_target_os_type": buck.target_os_type_arg(),
         }
     )

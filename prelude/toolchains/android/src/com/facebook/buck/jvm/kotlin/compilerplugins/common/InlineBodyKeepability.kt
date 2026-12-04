@@ -2274,9 +2274,29 @@ class InlineBodyKeepability(
         is FirWhenExpression ->
             (if (isWhenOverEnum(element)) whenMappingsReject else null)
                 ?: "not keepable: FirWhenExpression"
-        else -> "not keepable: ${element::class.simpleName}"
+        else ->
+            "not keepable: ${element::class.simpleName}" +
+                (rejectedReference(element)?.let { " (`$it`)" } ?: "")
       }
     }
+
+    // What a rejected element names, for the diagnostic: the callee of a call or an access, or the
+    // class of a type.
+    private fun rejectedReference(element: FirElement): String? =
+        when (element) {
+          is FirResolvable ->
+              when (
+                  val symbol =
+                      (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol
+              ) {
+                is FirCallableSymbol<*> -> symbol.callableId?.toString()
+                is FirClassLikeSymbol<*> -> symbol.classId.toString()
+                else -> null
+              }
+          is FirResolvedTypeRef ->
+              element.coneType.classId?.toString() ?: element.coneType.toString()
+          else -> null
+        }
 
     // Codegen reads a `$WhenMappings` table that it generates next to the enclosing class.
     private fun isWhenOverEnum(expression: FirWhenExpression): Boolean {

@@ -138,9 +138,26 @@ fn strong_hash_bytes<T: StrongHash>(value: &T) -> Vec<u8> {
     hasher.finalize().as_bytes().to_vec()
 }
 
-/// Stable, forward-only key for a logical action, used as the persisted database key.
-fn encode_logical_key(logical: &LogicalActionKey) -> Vec<u8> {
-    strong_hash_bytes(logical)
+/// What the cache and the persisted database know a logical action by: the blake3 `StrongHash`
+/// of its [`LogicalActionKey`], stable across daemon restarts and collision-resistant.
+///
+/// The cache holds this and not the key: the key refers to the action's identifier, and for
+/// an anon-target or BXL action to its owner, which the graph allocated. An entry outlives an
+/// eviction of the graph's values, and a key held for it would keep that memory.
+#[derive(Clone, Copy, Dupe, PartialEq, Eq, Hash, Allocative)]
+struct LogicalKeyHash([u8; 32]);
+
+impl LogicalKeyHash {
+    fn of(logical: &LogicalActionKey) -> Self {
+        let mut hasher = Blake3StrongHasher::new();
+        logical.strong_hash(&mut hasher);
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// The persisted database key. Never decoded.
+    fn to_store_key(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
 }
 
 /// Stable, forward-only key for a configuration, used as the persisted database `config_key` (which
@@ -292,7 +309,7 @@ impl ConfigActionSlot {
 /// an eviction then drops them from memory (`evict`), and a lookup reads an entry back (`get`).
 #[derive(Default, Allocative)]
 struct ShardedDepFiles {
-    map: BuckDashMap<LogicalActionKey, ConfigActionSlot>,
+    map: BuckDashMap<LogicalKeyHash, ConfigActionSlot>,
 }
 
 impl ShardedDepFiles {
@@ -300,14 +317,14 @@ impl ShardedDepFiles {
     /// is not in memory.
     async fn get(
         &self,
-        logical: &LogicalActionKey,
+        logical: LogicalKeyHash,
         cfg: Option<Configuration>,
     ) -> buck2_error::Result<Option<Arc<DepFileState>>> {
         // No shard guard is held across the read: the entry, or its row, is copied out, and
         // what is read goes back in under a new guard.
         let entry = self
             .map
-            .get(logical)
+            .get(&logical)
             .and_then(|slot| Some(slot.get(cfg)?.get()));
         let row = match entry {
             None => return Ok(None),
@@ -315,7 +332,7 @@ impl ShardedDepFiles {
             Some(Err(row)) => row,
         };
         match read_back(&row).await {
-            Ok(state) => Ok(Some(match self.map.get_mut(logical) {
+            Ok(state) => Ok(Some(match self.map.get_mut(&logical) {
                 // The entry the cache has by now: this one, unless another lookup read it
                 // back first, or the action ran again.
                 Some(mut slot) => match slot.get_mut(cfg) {
@@ -327,7 +344,7 @@ impl ShardedDepFiles {
             Err(e) => {
                 // The cache only saves work. An entry that cannot be read back cannot answer
                 // this lookup or any later one, so it is dropped, and the action runs.
-                self.map.remove_if_mut(logical, |_, slot| {
+                self.map.remove_if_mut(&logical, |_, slot| {
                     let unread = slot
                         .get(cfg)
                         .is_some_and(|entry| entry.is_paged_out_to(&row));
@@ -342,7 +359,7 @@ impl ShardedDepFiles {
     /// Insert or replace the entry for `(logical, cfg)`.
     fn insert(
         &self,
-        logical: LogicalActionKey,
+        logical: LogicalKeyHash,
         cfg: Option<Configuration>,
         state: Arc<DepFileState>,
     ) {
@@ -359,9 +376,9 @@ impl ShardedDepFiles {
     }
 
     /// Remove the entry for `(logical, cfg)`, if present.
-    fn remove(&self, logical: &LogicalActionKey, cfg: Option<Configuration>) {
+    fn remove(&self, logical: LogicalKeyHash, cfg: Option<Configuration>) {
         // Remove the entry and, if that empties the slot, drop the slot -- both under one guard.
-        self.map.remove_if_mut(logical, |_, slot| slot.remove(cfg));
+        self.map.remove_if_mut(&logical, |_, slot| slot.remove(cfg));
     }
 
     /// The configurations other than `cfg` that `logical` has an entry for -- the
@@ -370,10 +387,10 @@ impl ShardedDepFiles {
     /// are loaded on demand from the persisted store (see `match_if_identical_action`).
     fn other_configurations(
         &self,
-        logical: &LogicalActionKey,
+        logical: LogicalKeyHash,
         cfg: Option<Configuration>,
     ) -> Vec<Option<Configuration>> {
-        match self.map.get(logical) {
+        match self.map.get(&logical) {
             Some(slot) => slot.other_configurations(cfg).collect(),
             None => Vec::new(),
         }
@@ -513,7 +530,7 @@ pub(crate) async fn get_dep_files(
     key: &RunActionKey,
 ) -> buck2_error::Result<Option<Arc<DepFileState>>> {
     dep_files(cache)
-        .get(&key.to_logical(), key.configuration())
+        .get(LogicalKeyHash::of(&key.to_logical()), key.configuration())
         .await
 }
 
@@ -523,11 +540,11 @@ fn remove_dep_file_entry(
     key: &RunActionKey,
     store: Option<&dyn DepFileStore>,
 ) {
-    let logical = key.to_logical();
-    dep_files(cache).remove(&logical, key.configuration());
+    let logical = LogicalKeyHash::of(&key.to_logical());
+    dep_files(cache).remove(logical, key.configuration());
     if let Some(store) = store {
         store.delete(
-            encode_logical_key(&logical),
+            logical.to_store_key(),
             encode_config_key(key.configuration()),
         );
     }
@@ -1530,10 +1547,10 @@ pub(crate) async fn match_if_identical_action(
     // would not help). A miss leaves this configuration's own entry, if any, to the
     // dep-file-filtered check. The candidates are looked up one at a time, and only until one
     // decides, with no shard guard held across the async work.
-    let logical = key.to_logical();
+    let logical = LogicalKeyHash::of(&key.to_logical());
     let cache = dep_files(ctx.dep_file_cache());
-    for other in cache.other_configurations(&logical, key.configuration()) {
-        let Some(candidate) = cache.get(&logical, other).await? else {
+    for other in cache.other_configurations(logical, key.configuration()) {
+        let Some(candidate) = cache.get(logical, other).await? else {
             continue;
         };
         match probe_cross_config_candidate(
@@ -1572,7 +1589,7 @@ pub(crate) async fn match_if_identical_action(
     // last *executed*, not when it was last served. An action that keeps hitting this path without
     // re-executing is therefore pruned once it passes `sqlite_dep_file_state_ttl_days`.
     if let Some(store) = ctx.dep_file_store() {
-        let logical_key = encode_logical_key(&logical);
+        let logical_key = logical.to_store_key();
         // Two phases: reject on the scalar row alone, and only fetch a candidate's outputs and
         // declared dep files once its digests match. `probe_cross_config_candidate` honors nothing
         // but `Hit`, whose digest half is exactly `matches_all`, so a candidate rejected here could
@@ -1646,7 +1663,7 @@ pub(crate) async fn match_if_identical_action(
                 CrossConfigProbe::Hit(outputs) => {
                     promote_reloaded_entry(
                         ctx.dep_file_cache(),
-                        &logical,
+                        logical,
                         key.configuration(),
                         loaded,
                         outputs.dupe(),
@@ -1718,7 +1735,7 @@ async fn probe_cross_config_candidate(
 /// instead of clearing it, so the action just re-executes and re-populates a live entry.
 fn promote_reloaded_entry(
     cache: &dyn DepFileCache,
-    logical: &LogicalActionKey,
+    logical: LogicalKeyHash,
     cfg: Option<Configuration>,
     loaded: LoadedEntry,
     outputs: ActionOutputs,
@@ -1734,7 +1751,7 @@ fn promote_reloaded_entry(
     // The insert is unconditional: DICE evaluates an action key once and shares the result, so no
     // concurrent execution of this `(logical, cfg)` can have filled the slot with a `Live` entry
     // whose signature machinery this would discard.
-    dep_files(cache).insert(logical.dupe(), cfg, Arc::new(promoted));
+    dep_files(cache).insert(logical, cfg, Arc::new(promoted));
 }
 
 /// Reuse a cached entry's outputs for `declared_outputs` if they are still present in the
@@ -2440,7 +2457,7 @@ pub(crate) async fn populate_dep_files(
     // disk), and it keeps the on-disk cache consistent with `DepFileCache::clear_non_local`, which
     // evicts non-local entries from memory. `to_stored` returns `None` for an entry that is not safe
     // to persist (an output's symlink destinations are *not* covered by "already on disk").
-    let logical = dep_files_key.to_logical();
+    let logical = LogicalKeyHash::of(&dep_files_key.to_logical());
     let cfg = dep_files_key.configuration();
     let mut queued_write = false;
     if was_produced_locally && let Some(store) = ctx.dep_file_store() {
@@ -2449,7 +2466,7 @@ pub(crate) async fn populate_dep_files(
         match state.to_stored() {
             Ok(Some(stored)) => {
                 store.insert(
-                    encode_logical_key(&logical),
+                    logical.to_store_key(),
                     encode_config_key(cfg.dupe()),
                     stored,
                 );
@@ -2466,7 +2483,7 @@ pub(crate) async fn populate_dep_files(
     // action's digests and the materializer before serving it. Rows this version writes are
     // deps-free, but nothing in the schema enforces that, so the re-validation is what makes
     // leaving the row safe.
-    dep_files(ctx.dep_file_cache()).insert(logical.dupe(), cfg, Arc::new(state));
+    dep_files(ctx.dep_file_cache()).insert(logical, cfg, Arc::new(state));
     Ok(queued_write)
 }
 
@@ -3132,22 +3149,47 @@ mod tests {
     async fn dep_file_caches_are_independent() -> buck2_error::Result<()> {
         let first = new_dep_file_cache();
         let second = new_dep_file_cache();
-        let target =
-            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
-        let key = LogicalActionKey::Configured {
-            target: target.unconfigured().dupe(),
-            category: Category::new("test".to_owned()).expect("test category should be valid"),
-            identifier: None,
-        };
+        let key = test_logical_key("foo");
         let state = Arc::new(dep_file_state_with(
             ActionOutputs::new(BuckMutInsertionMap::new()),
             DigestConfig::testing_default(),
         ));
 
-        dep_files(first.as_ref()).insert(key.dupe(), None, state);
+        dep_files(first.as_ref()).insert(key, None, state);
 
-        assert!(dep_files(first.as_ref()).get(&key, None).await?.is_some());
-        assert!(dep_files(second.as_ref()).get(&key, None).await?.is_none());
+        assert!(dep_files(first.as_ref()).get(key, None).await?.is_some());
+        assert!(dep_files(second.as_ref()).get(key, None).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_the_cache_does_not_keep_what_an_action_s_key_refers_to() -> buck2_error::Result<()>
+    {
+        let target =
+            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
+        let key = |identifier: &Arc<str>| LogicalActionKey::Configured {
+            target: target.unconfigured().dupe(),
+            category: Category::new("test".to_owned()).expect("test category should be valid"),
+            identifier: Some(identifier.dupe()),
+        };
+        let identifier: Arc<str> = Arc::from("src/lib.rs");
+        let cache = ShardedDepFiles::default();
+        let state = Arc::new(dep_file_state_with(
+            ActionOutputs::new(BuckMutInsertionMap::new()),
+            DigestConfig::testing_default(),
+        ));
+        cache.insert(LogicalKeyHash::of(&key(&identifier)), None, state);
+        assert_eq!(
+            Arc::strong_count(&identifier),
+            1,
+            "the entry holds no reference to the identifier"
+        );
+
+        // An equal key finds the entry, whatever allocation holds its identifier.
+        let equal = LogicalKeyHash::of(&key(&Arc::from("src/lib.rs")));
+        assert!(cache.get(equal, None).await?.is_some());
+        let other = LogicalKeyHash::of(&key(&Arc::from("src/main.rs")));
+        assert!(cache.get(other, None).await?.is_none());
         Ok(())
     }
 
@@ -3474,22 +3516,22 @@ mod tests {
         Ok(())
     }
 
-    fn test_logical_key(name: &str) -> LogicalActionKey {
+    fn test_logical_key(name: &str) -> LogicalKeyHash {
         let target = ConfiguredTargetLabel::testing_parse(
             &format!("cell//pkg:{name}"),
             ConfigurationData::testing_new(),
         );
-        LogicalActionKey::Configured {
+        LogicalKeyHash::of(&LogicalActionKey::Configured {
             target: target.unconfigured().dupe(),
             category: Category::new("test".to_owned()).expect("test category should be valid"),
             identifier: None,
-        }
+        })
     }
 
     /// The entry the cache has for `name`, read back from its row if it is not in memory.
     async fn cached(cache: &ShardedDepFiles, name: &str) -> buck2_error::Result<Arc<DepFileState>> {
         Ok(cache
-            .get(&test_logical_key(name), None)
+            .get(test_logical_key(name), None)
             .await?
             .unwrap_or_else(|| panic!("the cache should have an entry for {name}")))
     }
@@ -3647,12 +3689,7 @@ mod tests {
 
         DepFileCache::clear_non_local(&cache);
 
-        assert!(
-            cache
-                .get(&test_logical_key("remote"), None)
-                .await?
-                .is_none()
-        );
+        assert!(cache.get(test_logical_key("remote"), None).await?.is_none());
         assert!(cached(&cache, "local").await?.was_produced_locally);
         Ok(())
     }

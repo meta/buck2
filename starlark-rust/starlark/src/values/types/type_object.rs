@@ -501,6 +501,40 @@ assert_true(isinstance(Point(1), point))
         );
     }
 
+    /// What the typechecker's type of a type object with a constructor prints as, and that a
+    /// call of the type object is checked against the constructor.
+    #[test]
+    fn test_the_type_of_a_type_object_with_a_constructor() {
+        let a = Assert::new();
+        for (global, printed) in [
+            ("str", "def(_: typing.Any, /) -> str"),
+            ("list", "def(_: typing.Iterable = ..., /) -> list"),
+            ("struct", "def(**kwargs: typing.Any) -> struct(..)"),
+        ] {
+            a.fail(
+                &format!("def takes(x: int): pass\n\ndef test():\n    takes({global})\n"),
+                &format!("Expected type `int` but got `{printed}`"),
+            );
+        }
+        // The constructor's parameters.
+        a.fail(
+            "def test():\n    str(1, 2)\n",
+            "Too many positional arguments",
+        );
+        // The rule of `list`: the result is a list of the argument's items.
+        a.fail(
+            "def takes(x: str): pass\n\ndef test():\n    takes(list([1])[0])\n",
+            "Expected type `str` but got `int`",
+        );
+        // The type object of a type without a constructor.
+        let mut a = Assert::new();
+        a.globals_add(symbols);
+        a.fail(
+            "def takes(x: int): pass\n\ndef test():\n    takes(Flags)\n",
+            "Expected type `int` but got `type`",
+        );
+    }
+
     #[starlark_module]
     fn point_type(globals: &mut GlobalsBuilder) {
         fn point_type<'v>(heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, TypeType>> {

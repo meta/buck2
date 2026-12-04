@@ -88,6 +88,11 @@ internal fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
  * bodies the source-only ABI does not keep, with the local functions the backend lifted out of it.
  * The full compile has neither.
  */
+// The backend lifts a placeholder's local functions into methods named `<name>$<local name>` with
+// the `$` of the local name replaced (`render$_kosabi_numbering1`).
+private val LIFTED_NUMBERING_PLACEHOLDER_MARKER =
+    "$" + NUMBERING_PLACEHOLDER_MARKER.replace('$', '_')
+
 class NumberingPlaceholderRemover : BytecodeTransformer {
   private val marker = NUMBERING_PLACEHOLDER_MARKER.toByteArray(Charsets.UTF_8)
 
@@ -101,6 +106,7 @@ class NumberingPlaceholderRemover : BytecodeTransformer {
         node.methods.removeIf {
           it.access and Opcodes.ACC_PRIVATE != 0 &&
               (it.name.contains(NUMBERING_PLACEHOLDER_MARKER) ||
+                  it.name.contains(LIFTED_NUMBERING_PLACEHOLDER_MARKER) ||
                   (NUMBERING_PLACEHOLDER_DESCRIPTOR.matches(it.desc) &&
                       it.localVariables.orEmpty().any { variable ->
                         variable.name == NUMBERING_PLACEHOLDER_MARKER

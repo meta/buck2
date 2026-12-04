@@ -51,14 +51,9 @@ fn type_annotation_functions(globals: &mut GlobalsBuilder) {
     globals.type_symbol::<Foo>();
 }
 
-/// Guard against a future type constructor silently regressing.
-///
-/// The type object of a type with a constructor has a runtime `.type` attribute. Nothing in
-/// the type system enforces that a constructor's `TyCustomFunctionImpl` also reports
-/// `is_type()`, and getting that wrong is invisible until someone writes `X.type` inside a
-/// `def`. This walks every global and checks the two agree, so adding a constructor with a
-/// `ty_custom_function` that does not override `is_type()` fails here rather than in a
-/// user's build file.
+/// The type object of a type with a constructor has a runtime `.type` attribute, and the
+/// typechecker knows it: this walks every such global and checks that `X.type` typechecks
+/// inside a `def`.
 #[test]
 fn test_every_type_object_has_a_typecheckable_type_attr() {
     let globals = GlobalsBuilder::extended().build();
@@ -126,11 +121,10 @@ fn test_type_annotation() {
     a.eq("'Foo'", "def f():\n    return foo.type\nf()");
 }
 
-/// `.type` must resolve for every global that is a type constructor, not just
-/// those backed by `TyFunction`. `struct` and `namespace` have hand-written
-/// `TyCustomFunctionImpl`s, so they need `is_type()` overridden to match.
+/// `.type` resolves for the constructors whose call is checked by a rule of their own, as
+/// for the others.
 #[test]
-fn test_type_attr_on_hand_written_type_constructors() {
+fn test_type_attr_on_constructors_with_a_call_rule() {
     let a = Assert::new();
     a.eq("'struct'", "def f():\n    return struct.type\nf()");
     a.eq("'namespace'", "def f():\n    return namespace.type\nf()");

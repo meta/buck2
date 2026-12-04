@@ -17,7 +17,6 @@
 
 //! Provides the `namespace` type and global
 
-mod typing;
 pub(crate) mod value;
 
 pub use value::Namespace;

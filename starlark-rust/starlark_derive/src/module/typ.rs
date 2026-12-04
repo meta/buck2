@@ -125,7 +125,7 @@ pub(crate) struct StarFun {
     pub eval: Option<SpecialParam>,
     /// `anyhow::Result<T>`.
     pub return_type: Type,
-    pub starlark_ty_custom_function: Option<Expr>,
+    pub starlark_call_rule: Option<Expr>,
     pub speculative_exec_safe: bool,
     pub body: Block,
     pub source: StarFunSource,

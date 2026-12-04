@@ -217,14 +217,14 @@ impl CallableTypeObject {
             name,
             components,
             signature,
-            ty: value_ty,
+            rule,
             function,
         } = ty.constructor()?.parts();
         Some(CallableTypeObject {
             ty,
             constructor: NativeFunc(function, signature()),
             name,
-            value_ty: value_ty.unwrap_or_else(|| components.make_type(Some(ty.type_repr()))),
+            value_ty: components.make_type(Some(ty.type_repr()), rule),
             speculative_exec_safe: components.speculative_exec_safe,
         })
     }

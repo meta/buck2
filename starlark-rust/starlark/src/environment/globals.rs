@@ -47,6 +47,7 @@ pub use crate::stdlib::LibraryExtension;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
+use crate::typing::function::TyCallRule;
 use crate::typing::predicate::TyPredicate;
 use crate::typing::recursive::TyRecursive;
 use crate::util::leak_check::OwnedByAStatic;
@@ -529,17 +530,17 @@ impl GlobalsBuilder {
     /// `sig` builds the signature. It holds no value of a heap, since the default of a
     /// parameter is bound by the function's own code, so it is built without one. `sig` is a
     /// function pointer and not a closure type, so that this is one function and not one per
-    /// native function.
+    /// native function. `rule` is the function's `#[starlark(call_rule = ..)]`.
     pub fn set_function(
         &mut self,
         name: &str,
         components: NativeCallableComponents,
         sig: fn() -> ParametersSpec<Value<'static>>,
-        ty: Option<Ty>,
+        rule: Option<TyCallRule>,
         f: NativeFuncFn,
     ) {
+        let ty = components.make_type(None, rule);
         let speculative_exec_safe = components.speculative_exec_safe;
-        let ty = ty.unwrap_or_else(|| components.make_type(None));
         let declared_in = self.declared_in;
         let value = self.heap.with(|heap| {
             let docs = components.into_docs();

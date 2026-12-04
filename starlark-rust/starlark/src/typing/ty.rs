@@ -40,8 +40,6 @@ use crate::typing::callable::TyCallable;
 use crate::typing::custom::TyCustom;
 use crate::typing::custom::TyCustomImpl;
 use crate::typing::error::TypingNoContextError;
-use crate::typing::function::TyCustomFunction;
-use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::function::TyFunction;
 use crate::typing::nominal::TyNominal;
 use crate::typing::small_arc_vec::SmallArcVec1;
@@ -249,14 +247,12 @@ impl Ty {
 
     /// Create a function type.
     pub fn ty_function(f: TyFunction) -> Self {
-        Self::custom(TyCustomFunction(f))
+        Self::custom(f)
     }
 
     /// Create a function, where the first argument is the result of `.type`.
     pub fn ctor_function(type_attr: Ty, params: ParamSpec, result: Ty) -> Self {
-        Self::custom(TyCustomFunction(TyFunction::new_with_type_attr(
-            params, result, type_attr,
-        )))
+        Self::ty_function(TyFunction::new_with_type_attr(params, result, type_attr))
     }
 
     /// Function type that accepts any arguments and returns any result.
@@ -422,14 +418,6 @@ impl Ty {
     /// This is called from generated code.
     pub fn custom(t: impl TyCustomImpl) -> Self {
         Ty::basic(TyBasic::Custom(TyCustom(Arc::new(t))))
-    }
-
-    /// Create a custom function type.
-    pub fn custom_function<F>(f: F) -> Self
-    where
-        F: TyCustomFunctionImpl,
-    {
-        Ty::custom(TyCustomFunction(f))
     }
 
     /// The type of `value`: the type of every value of its Rust type, or what the value says

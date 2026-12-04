@@ -95,6 +95,8 @@ pub trait TyCustomImpl:
     }
     /// Type of `self.attr`.
     fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError>;
+    /// Whether a value of this type may be of `other`.
+    fn intersects(&self, other: &Self) -> bool;
     /// Create runtime type matcher for values.
     fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result;
 }
@@ -129,8 +131,6 @@ pub(crate) trait TyCustomDyn:
         rhs: &TyBasic,
         ctx: &TypingOracleCtx,
     ) -> Result<Ty, TypingNoContextOrInternalError>;
-    /// Whether `other` is of the same Rust type: two custom types of one Rust type are taken
-    /// to share a value.
     fn intersects_dyn(&self, other: &dyn TyCustomDyn) -> bool;
 
     fn matcher_with_type_compiled_factory_dyn<'v>(
@@ -203,7 +203,10 @@ impl<T: TyCustomImpl> TyCustomDyn for T {
     }
 
     fn intersects_dyn(&self, other: &dyn TyCustomDyn) -> bool {
-        other.as_any().is::<Self>()
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.intersects(other))
     }
 
     fn matcher_with_type_compiled_factory_dyn<'v>(

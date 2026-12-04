@@ -56,7 +56,7 @@ struct FnAttrs {
     /// Marked `#[starlark(method)]`, as a method of a table of members is.
     is_method: bool,
     is_attribute: bool,
-    starlark_ty_custom_function: Option<Expr>,
+    starlark_call_rule: Option<Expr>,
     speculative_exec_safe: bool,
     docstring: Option<String>,
     /// Rest attributes
@@ -223,15 +223,15 @@ fn parse_starlark_fn_attr(tokens: &Attribute, attrs: &mut FnAttrs) -> syn::Resul
             } else if ident == "speculative_exec_safe" {
                 attrs.speculative_exec_safe = true;
                 continue;
-            } else if ident == "ty_custom_function" {
+            } else if ident == "call_rule" {
                 parser.parse::<Token![=]>()?;
-                attrs.starlark_ty_custom_function = Some(parser.parse::<Expr>()?);
+                attrs.starlark_call_rule = Some(parser.parse::<Expr>()?);
                 continue;
             }
             return Err(syn::Error::new(
                 ident.span(),
                 "Expecting \
-                    `#[starlark(ty_custom_function = MyTy)]`, \
+                    `#[starlark(call_rule = ..)]`, \
                     `#[starlark(attribute)]`, \
                     `#[starlark(speculative_exec_safe)]` attribute",
             ));
@@ -323,7 +323,7 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
         is_attribute,
         speculative_exec_safe,
         docstring,
-        starlark_ty_custom_function,
+        starlark_call_rule,
         attrs,
     } = parse_fn_attrs(func.attrs)?;
 
@@ -435,10 +435,10 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
                 "Attribute function must have `this` as the only parameter",
             ));
         };
-        if starlark_ty_custom_function.is_some() {
+        if starlark_call_rule.is_some() {
             return Err(syn::Error::new(
                 sig_span,
-                "Attribute function cannot types are not implemented",
+                "An attribute cannot have a `call_rule`",
             ));
         }
         if speculative_exec_safe {
@@ -466,10 +466,10 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
             ));
         }
 
-        if is_method && starlark_ty_custom_function.is_some() {
+        if is_method && starlark_call_rule.is_some() {
             return Err(syn::Error::new(
                 sig_span,
-                "Custom types are not implemented for methods",
+                "A method cannot have a `call_rule`",
             ));
         }
 
@@ -487,7 +487,7 @@ fn parse_fun_of(func: ItemFn, table_type: Option<&Type>) -> syn::Result<StarStmt
             heap,
             eval,
             return_type,
-            starlark_ty_custom_function,
+            starlark_call_rule,
             speculative_exec_safe,
             body: *func.block,
             source,

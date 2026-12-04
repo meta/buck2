@@ -41,6 +41,7 @@ use crate::hint::likely;
 use crate::hint::unlikely;
 use crate::private::Private;
 use crate::static_starlark_value;
+use crate::typing::function::TyCallRule;
 use crate::values::Absent;
 use crate::values::EmptyList;
 use crate::values::Heap;
@@ -59,7 +60,6 @@ use crate::values::index::apply_slice;
 use crate::values::index::convert_index;
 use crate::values::list::AllocList;
 use crate::values::list::StarlarkList;
-use crate::values::list::globals::ListFunctionTy;
 use crate::values::none::NoneOr;
 use crate::values::none::NoneType;
 use crate::values::typing::StarlarkIter;
@@ -472,7 +472,7 @@ impl<'v> StarlarkType<'v> for StarlarkList<'v> {
     #[starlark(
         constructor,
         speculative_exec_safe,
-        ty_custom_function = ListFunctionTy,
+        call_rule = TyCallRule::List,
     )]
     fn list(
         #[starlark(require = pos, default = EmptyList)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,

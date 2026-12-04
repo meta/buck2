@@ -28,6 +28,9 @@ use crate::docs::DocParams;
 use crate::docs::DocStringKind;
 use crate::eval::runtime::params::display::PARAM_FMT_OPTIONAL;
 use crate::typing::Ty;
+use crate::typing::TyCallable;
+use crate::typing::TyFunction;
+use crate::typing::function::TyCallRule;
 
 /// A wrapper for the parameters to `GlobalsBuilder::set_function` and `MethodBuilder::set_method`
 pub struct NativeCallableComponents {
@@ -111,15 +114,16 @@ impl NativeCallableComponents {
     }
 
     /// The type of the callable. With `constructs`, it is the type of the type object that
-    /// is called as this constructor of the type `constructs`.
-    pub(crate) fn make_type(&self, constructs: Option<Ty>) -> Ty {
-        let result = self.return_type.clone();
-
-        let params = self.param_spec.param_spec();
-
-        match constructs {
-            None => Ty::function(params, result),
-            Some(type_attr) => Ty::ctor_function(type_attr, params, result),
-        }
+    /// is called as this constructor of the type `constructs`. With `rule`, a call is checked
+    /// by it.
+    pub(crate) fn make_type(&self, constructs: Option<Ty>, rule: Option<TyCallRule>) -> Ty {
+        let params = rule
+            .and_then(TyCallRule::params)
+            .unwrap_or_else(|| self.param_spec.param_spec());
+        Ty::ty_function(TyFunction {
+            type_attr: constructs,
+            callable: TyCallable::new(params, self.return_type.clone()),
+            rule,
+        })
     }
 }

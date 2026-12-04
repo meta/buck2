@@ -41,6 +41,7 @@ use crate::pagable::StarlarkSerialize;
 use crate::pagable::StarlarkSerializeContext;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
+use crate::typing::function::TyCallRule;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::Freeze;
 use crate::values::HeapEdge;
@@ -116,8 +117,8 @@ pub(crate) struct NativeConstructorParts {
     pub(crate) name: &'static str,
     pub(crate) components: NativeCallableComponents,
     pub(crate) signature: fn() -> ParametersSpec<Value<'static>>,
-    /// The type of the function, where it is not what `components` say.
-    pub(crate) ty: Option<Ty>,
+    /// The function's `#[starlark(call_rule = ..)]`.
+    pub(crate) rule: Option<TyCallRule>,
     pub(crate) function: NativeFuncFn,
 }
 
@@ -133,7 +134,7 @@ impl NativeConstructorSink {
         name: &'static str,
         components: NativeCallableComponents,
         signature: fn() -> ParametersSpec<Value<'static>>,
-        ty: Option<Ty>,
+        rule: Option<TyCallRule>,
         function: NativeFuncFn,
     ) {
         assert!(self.0.is_none(), "a constructor declares one function");
@@ -141,7 +142,7 @@ impl NativeConstructorSink {
             name,
             components,
             signature,
-            ty,
+            rule,
             function,
         });
     }

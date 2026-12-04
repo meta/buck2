@@ -39,10 +39,10 @@ use crate::module::typ::StarFunSource;
 use crate::module::util::ident_string;
 
 impl StarFun {
-    fn ty_custom_expr(&self) -> syn::Expr {
-        match &self.starlark_ty_custom_function {
+    fn call_rule_expr(&self) -> syn::Expr {
+        match &self.starlark_call_rule {
             Some(x) => syn::parse_quote! {
-                std::option::Option::Some(starlark::typing::Ty::custom_function(#x))
+                std::option::Option::Some(#x)
             },
             None => {
                 syn::parse_quote! {
@@ -127,10 +127,10 @@ impl StarFun {
         let param_spec = render_signature(self)?;
 
         if self.is_method() {
-            if self.starlark_ty_custom_function.is_some() {
+            if self.starlark_call_rule.is_some() {
                 return Err(syn::Error::new(
                     self.span(),
-                    "methods cannot have a `ty_custom_function` attribute",
+                    "methods cannot have a `call_rule` attribute",
                 ));
             }
             let speculative_exec_safe = self.speculative_exec_safe;
@@ -149,14 +149,14 @@ impl StarFun {
                 )
             })
         } else {
-            let ty_custom = self.ty_custom_expr();
+            let call_rule = self.call_rule_expr();
             Ok(quote! {
                 #[allow(clippy::redundant_closure)]
                 globals_builder.set_function(
                     #name_str,
                     #components,
                     || #param_spec,
-                    #ty_custom,
+                    #call_rule,
                     __starlark_invoke_outer,
                 );
             })

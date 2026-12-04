@@ -91,7 +91,8 @@ impl NativeMethod {
 
     /// The type of the method as a callable.
     fn ty(&self) -> &Ty {
-        self.ty.get_or_init(|| (self.components)().make_type(None))
+        self.ty
+            .get_or_init(|| (self.components)().make_type(None, None))
     }
 
     pub(crate) fn documentation(&self) -> DocMember {

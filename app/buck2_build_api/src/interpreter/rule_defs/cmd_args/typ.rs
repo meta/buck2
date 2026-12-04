@@ -63,7 +63,6 @@ use starlark::values::list::StarlarkList;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
-use starlark::values::starlark_value_as_type::StarlarkValueAsType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::tuple::StarlarkTuple;
 
@@ -1379,9 +1378,8 @@ impl<'v> AllocValue<'v> for StarlarkCommandLineMut<'v> {
 //   rather than modify this. https://fburl.com/workplace/ihkplvbn
 #[starlark_module]
 pub fn register_cmd_args(builder: &mut GlobalsBuilder) {
-    const CmdArgsLike: StarlarkValueAsType<StarlarkCmdArgsLike> = StarlarkCmdArgsLike::global();
-    const CmdArgsInput: StarlarkValueAsType<StarlarkCmdArgsInput> = StarlarkCmdArgsInput::global();
-
+    builder.type_symbol::<StarlarkCmdArgsLike>();
+    builder.type_symbol::<StarlarkCmdArgsInput>();
     builder.type_symbol::<StarlarkCmdArgsView>();
 }
 

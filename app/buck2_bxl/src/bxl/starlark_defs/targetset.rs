@@ -47,6 +47,7 @@ use starlark::values::Value;
 use starlark::values::ValueError;
 use starlark::values::starlark_value;
 use starlark::values::typing::TypeInstanceId;
+use starlark::values::typing::TypeObject;
 
 use crate::bxl::starlark_defs::alloc_node::AllocNode;
 
@@ -258,12 +259,6 @@ impl<Node: QueryTarget> Deref for StarlarkTargetSet<Node> {
     }
 }
 
-// Values of `bxl.TargetSet[...]` and the `bxl.*TargetSet` globals. Frozen modules can hold these,
-// and pagable serialization can only refer to statics registered by this macro.
-starlark::declare_starlark_value_as_type!(pub(crate) UNCONFIGURED_TARGET_SET_TYPE, StarlarkTargetSet<TargetNode>);
-starlark::declare_starlark_value_as_type!(pub(crate) CONFIGURED_TARGET_SET_TYPE, StarlarkTargetSet<ConfiguredTargetNode>);
-starlark::declare_starlark_value_as_type!(pub(crate) ACTION_QUERY_TARGET_SET_TYPE, StarlarkTargetSet<ActionQueryNode>);
-
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
 enum TargetSetTypeError {
@@ -308,11 +303,17 @@ impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
     fn at(_this: &Self, index: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         let node_ty = &Ty::denoted_by(index)?;
         if *node_ty == TargetNode::starlark_ty() {
-            Ok(heap.alloc(UNCONFIGURED_TARGET_SET_TYPE).to_value())
+            Ok(heap
+                .alloc(TypeObject::<StarlarkTargetSet<TargetNode>>::new())
+                .to_value())
         } else if *node_ty == ConfiguredTargetNode::starlark_ty() {
-            Ok(heap.alloc(CONFIGURED_TARGET_SET_TYPE).to_value())
+            Ok(heap
+                .alloc(TypeObject::<StarlarkTargetSet<ConfiguredTargetNode>>::new())
+                .to_value())
         } else if *node_ty == ActionQueryNode::starlark_ty() {
-            Ok(heap.alloc(ACTION_QUERY_TARGET_SET_TYPE).to_value())
+            Ok(heap
+                .alloc(TypeObject::<StarlarkTargetSet<ActionQueryNode>>::new())
+                .to_value())
         } else {
             Err(
                 buck2_error::Error::from(TargetSetTypeError::UnsupportedNodeType(node_ty.dupe()))

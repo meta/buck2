@@ -64,7 +64,6 @@ use starlark::values::dict::StarlarkDict;
 use starlark::values::list::StarlarkList;
 use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::starlark_value;
-use starlark::values::starlark_value_as_type::StarlarkValueAsType;
 use starlark::values::string::StarlarkStr;
 use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
@@ -571,7 +570,7 @@ fn provider_field_parse_type<'v>(
 
 #[starlark_module]
 pub fn register_provider(builder: &mut GlobalsBuilder) {
-    const Provider: StarlarkValueAsType<StarlarkProvider> = StarlarkProvider::global();
+    builder.type_symbol::<StarlarkProvider>();
 
     /// Create a field definition object which can be passed to `provider` type constructor.
     fn provider_field<'v>(

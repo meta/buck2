@@ -8,27 +8,36 @@
  * above-listed licenses.
  */
 
-//! Housekeeping of the unidaemon namespace directories: a shared daemon that has exited leaves
-//! its namespace directory behind, and clients remove such directories when they are safely
-//! judged dead.
+//! Housekeeping after shared daemons that have exited: their namespace directories under the
+//! user's daemon directory, and the state they kept under the checkout that started them when
+//! they did not exit normally. Clients remove the first wherever they find it and the second
+//! under their own checkout, once the namespace is safely judged dead.
 
 use std::time::Duration;
 
 use buck2_common::daemon_compatibility::DaemonCompatibilityKey;
 use buck2_common::daemon_dir::DaemonDir;
 use buck2_common::invocation_paths::InvocationPaths;
+use buck2_common::invocation_paths::UNIDAEMON_LIFETIME_LOCK_SUFFIX;
 use buck2_common::invocation_paths::UNIDAEMON_NAMESPACES_DIR;
 use buck2_common::invocation_paths::UnidaemonLifetimeLock;
 use buck2_error::BuckErrorOptionContext;
+use buck2_fs::error::IoResultExt;
+use buck2_fs::fs_util;
+use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
 
 use crate::daemon::client::BuckdLifecycleLock;
 use crate::daemon::client::connect::BuckdProcessInfo;
 use crate::startup_deadline::StartupDeadline;
 
-/// Removes the namespace directories of shared daemons that have exited, except `keep`.
-/// Housekeeping: nothing the caller depends on is in them, so a namespace it cannot judge or
-/// remove is left in place.
+/// How long a command waits on the removal of exited namespaces' state before going on without
+/// it. A stash may be large; what is left is removed by the next command here.
+const EXITED_STATE_REMOVAL_BUDGET: Duration = Duration::from_secs(1);
+
+/// Removes the namespace directories of shared daemons that have exited, except `keep`, and the
+/// state daemons of those namespaces kept under this checkout. Housekeeping: nothing the caller
+/// depends on is in them, so a namespace it cannot judge or remove is left in place.
 pub async fn prune_exited_unidaemon_namespaces(
     paths: &InvocationPaths,
     keep: Option<&DaemonCompatibilityKey>,
@@ -40,24 +49,105 @@ pub async fn prune_exited_unidaemon_namespaces(
     else {
         return;
     };
-    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let Some(key) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<DaemonCompatibilityKey>().ok())
-        else {
+    // The namespaces with a directory, and those whose lifetime lock file stays under this home
+    // after their directory went: another checkout's client may have removed it, leaving state
+    // under this checkout that is this checkout's to clean up. State of a namespace this home
+    // has no record of is another home's, and left alone.
+    let mut keys: Vec<(DaemonCompatibilityKey, bool)> = Vec::new();
+    let mut roots = vec![(root, "", true)];
+    if let Ok(locks) = paths.unidaemon_lifetime_locks_dir() {
+        roots.push((locks, UNIDAEMON_LIFETIME_LOCK_SUFFIX, false));
+    }
+    for (root, suffix, has_dir) in roots {
+        let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
             continue;
         };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if let Some(key) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(suffix))
+                .and_then(|name| name.parse::<DaemonCompatibilityKey>().ok())
+                && !keys.iter().any(|(known, _)| *known == key)
+            {
+                keys.push((key, has_dir));
+            }
+        }
+    }
+    for (key, has_dir) in keys {
         if keep == Some(&key) {
+            continue;
+        }
+        // Lock files stay for good, so a namespace known only by its lock file is visited by
+        // every command here: one with no state at the paths this client knows is skipped before
+        // anything is locked or created. A client that knows fewer kinds of state than the
+        // daemon kept leaves the kinds it does not know, as it would in any case.
+        if !has_dir
+            && !paths
+                .unidaemon_namespace_state_dirs(&key)
+                .iter()
+                .any(|dir| fs_util::try_exists(dir).unwrap_or(false))
+        {
             continue;
         }
         if let Err(error) = prune_exited_unidaemon_namespace(paths, &key).await {
             tracing::debug!("Left unidaemon namespace `{key}` in place: {error:#}");
         }
     }
+    remove_exited_namespace_state(paths).await;
+}
+
+/// Removes, within its budget, what `set_aside_namespace_state` left: this command's and earlier
+/// ones'.
+async fn remove_exited_namespace_state(paths: &InvocationPaths) {
+    let exited = paths.unidaemon_exited_state_dir();
+    if !fs_util::try_exists(&exited).unwrap_or(false) {
+        return;
+    }
+    let removal =
+        tokio::task::spawn_blocking(move || fs_util::remove_all(&exited).categorize_internal());
+    match tokio::time::timeout(EXITED_STATE_REMOVAL_BUDGET, removal).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(error))) => {
+            tracing::debug!("Left exited namespaces' state in place: {error:#}");
+        }
+        Ok(Err(error)) => tracing::debug!("Removing exited namespaces' state: {error:#}"),
+        Err(_) => tracing::debug!("Left the rest of exited namespaces' state to the next command"),
+    }
+}
+
+/// Sets the state of the exited namespace `key` aside, out of the paths a daemon of the
+/// namespace would find it at. Called under the namespace's lifecycle lock, so that no daemon
+/// of the namespace starts meanwhile; the removal comes after, where it holds nothing up.
+fn set_aside_namespace_state(
+    paths: &InvocationPaths,
+    key: &DaemonCompatibilityKey,
+) -> buck2_error::Result<()> {
+    let state: Vec<_> = paths
+        .unidaemon_namespace_state_dirs(key)
+        .into_iter()
+        .filter(|dir| fs_util::try_exists(dir).unwrap_or(false))
+        .collect();
+    if state.is_empty() {
+        return Ok(());
+    }
+    let exited = paths.unidaemon_exited_state_dir();
+    fs_util::create_dir_all(&exited)?;
+    let aside = AbsNormPathBuf::new(
+        tempfile::Builder::new()
+            .prefix(&format!("{}.", key.file_name()))
+            .tempdir_in(&exited)?
+            .keep(),
+    )?;
+    for dir in state {
+        let kind = dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|kind| kind.to_str())
+            .internal_error("Namespace state has a kind")?;
+        fs_util::rename(&dir, aside.join(FileName::new(kind)?)).categorize_internal()?;
+    }
+    Ok(())
 }
 
 async fn prune_exited_unidaemon_namespace(
@@ -80,6 +170,7 @@ async fn prune_exited_unidaemon_namespace(
     if unidaemon_namespace_may_be_live(paths, key, &dir).await? {
         return Ok(());
     }
+    set_aside_namespace_state(paths, key)?;
     remove_unidaemon_namespace_dir(&lifecycle).await
 }
 

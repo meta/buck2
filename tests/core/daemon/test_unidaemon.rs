@@ -2145,6 +2145,88 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
     Ok(())
 }
 
+/// The state a shared daemon kept under its checkout, which it removes only when it exits
+/// normally, is removed by a client of that checkout that finds the namespace exited, as the
+/// namespace directory is: set aside under the namespace's lock, then removed. A namespace
+/// whose directory is already gone, removed by a client of another checkout, is found by the
+/// lifetime lock file it leaves under the home.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_exited_namespace_state_is_pruned(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let tenant = unidaemon_checkouts(buck, tmp_path, false)?.swap_remove(0);
+    let sibling = tmp_path
+        .join("home")
+        .join(".buck")
+        .join("buckd")
+        .join(".unidaemons")
+        .join("0".repeat(64))
+        .join("v2");
+    std::fs::create_dir_all(&sibling)?;
+    std::fs::write(
+        sibling.join("buckd.info"),
+        namespace_record(exited_process_pid().await?, 1),
+    )?;
+    // What daemons of that namespace, and of one whose directory is already gone, left behind.
+    let locks = tmp_path
+        .join("home")
+        .join(".buck")
+        .join("buckd")
+        .join(".unidaemon_locks");
+    std::fs::create_dir_all(&locks)?;
+    std::fs::write(locks.join(format!("{}.alive", "1".repeat(64))), "")?;
+    // A lock file whose namespace left no state here: not worth a namespace directory.
+    std::fs::write(locks.join(format!("{}.alive", "2".repeat(64))), "")?;
+    let state_root = tenant.cwd().join("buck-out").join("._buck2");
+    let left: Vec<PathBuf> = ["0".repeat(64), "1".repeat(64)]
+        .iter()
+        .flat_map(|key| {
+            let state_root = &state_root;
+            ["forkserver", "stash", "re_logs"]
+                .iter()
+                .map(move |kind| state_root.join(kind).join(key))
+        })
+        .collect();
+    for dir in &left {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join("leftover"), "an exited daemon's")?;
+    }
+    let result = async {
+        tenant.build(&["//:tenant_value"]).await?;
+        tenant.build(&["//:tenant_value"]).await?;
+        assert!(!sibling.exists(), "the exited sibling namespace was pruned");
+        for dir in &left {
+            assert!(!dir.exists(), "{} was set aside", dir.display());
+        }
+        // Removed within the command's budget, which a few files do not exhaust.
+        assert!(
+            !state_root.join("exited").exists(),
+            "the state set aside was removed"
+        );
+        let own = state_root
+            .join("forkserver")
+            .join(namespace_name(tmp_path)?);
+        assert!(own.is_dir(), "the live namespace's state was left alone");
+        assert!(
+            !sibling
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("2".repeat(64))
+                .exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = tenant.kill().await;
+    result?;
+    killed?;
+    Ok(())
+}
+
 #[buck_test(
     data_dir = "test_daemon_data",
     skip_for_os = ["windows", "darwin"],

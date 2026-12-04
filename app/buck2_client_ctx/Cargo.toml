@@ -60,6 +60,7 @@ strum.workspace = true
 superconsole.workspace = true
 sysinfo.workspace = true
 take_mut.workspace = true
+tempfile.workspace = true
 termwiz.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
@@ -74,7 +75,6 @@ assert_matches.workspace = true
 indoc.workspace = true
 lsp-server.workspace = true
 pretty_assertions.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 termios.workspace = true

@@ -769,15 +769,9 @@ impl DaemonCommand {
             fs_util::create_dir_all(&daemon_dir.path)?;
         }
 
-        let namespace_state = unidaemon
-            .then(|| -> buck2_error::Result<_> {
-                Ok(vec![
-                    paths.forkserver_state_dir()?,
-                    paths.shared_stash_state_dir()?,
-                    paths.re_logs_dir()?,
-                ])
-            })
-            .transpose()?;
+        let namespace_state = key
+            .as_ref()
+            .map(|key| paths.unidaemon_namespace_state_dirs(key));
         let res = (move || {
             if let Some(key) = &key {
                 // Released by the kernel when the process exits, and only then; see

@@ -17,6 +17,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::thread;
+use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -120,6 +122,14 @@ pub struct ArcSerCache {
     /// The list of `unbound` that the next worker pushes to.
     next_unbound: AtomicUsize,
     waiting: Mutex<Vec<UnboundArc>>,
+    /// The tasks that workers have handed over, and the workers that wait for one.
+    shared: Mutex<SharedTasks>,
+    /// How many workers `shared` has idle. A worker hands tasks over only while some are,
+    /// and reads this before each task, so it is not behind the lock.
+    idle: AtomicUsize,
+    /// How many tasks `shared` has. A worker reads this as it finishes each item, to take
+    /// the lock only if there is a task.
+    handed_over: AtomicUsize,
 }
 
 type UnboundArc = (Box<dyn ArcEraseDyn>, DataKey, WriteTicket);
@@ -133,6 +143,15 @@ const UNBOUND_LISTS: usize = 512;
 #[repr(align(128))]
 struct IsolatedCacheLine<T>(T);
 
+#[derive(Default)]
+struct SharedTasks {
+    /// Tasks for any worker to take.
+    tasks: Vec<Task>,
+    /// The workers that found no task and wait, parked, for their item to be written or
+    /// for a task.
+    idle: Vec<Thread>,
+}
+
 impl ArcSerCache {
     pub fn new() -> Self {
         Self {
@@ -142,6 +161,9 @@ impl ArcSerCache {
                 .collect(),
             next_unbound: AtomicUsize::new(0),
             waiting: Mutex::new(Vec::new()),
+            shared: Mutex::new(SharedTasks::default()),
+            idle: AtomicUsize::new(0),
+            handed_over: AtomicUsize::new(0),
         }
     }
 
@@ -156,6 +178,62 @@ impl ArcSerCache {
             .extract_if(.., |(_, _, ticket)| frontier.covers(ticket))
             .map(|(arc, key, _)| (arc, key))
             .collect()
+    }
+
+    /// Hands `tasks` over to the idle workers.
+    fn share(&self, tasks: impl Iterator<Item = Task>) {
+        let woken: Vec<Thread> = {
+            let mut shared = self.shared.lock();
+            let before = shared.tasks.len();
+            shared.tasks.extend(tasks);
+            self.handed_over.store(shared.tasks.len(), Ordering::SeqCst);
+            let wake = (shared.tasks.len() - before).min(shared.idle.len());
+            let at = shared.idle.len() - wake;
+            let woken = shared.idle.split_off(at);
+            self.idle.store(shared.idle.len(), Ordering::Relaxed);
+            woken
+        };
+        for thread in woken {
+            thread.unpark();
+        }
+    }
+
+    /// A task that was handed over. With none and `or_idle`, the caller is idle until it
+    /// calls [`leave_idle`](Self::leave_idle): `share` and `abandon` unpark it.
+    fn take_shared(&self, or_idle: bool) -> Option<Task> {
+        if !or_idle && self.handed_over.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut shared = self.shared.lock();
+        let task = shared.tasks.pop();
+        self.handed_over.store(shared.tasks.len(), Ordering::SeqCst);
+        if task.is_none() && or_idle {
+            shared.idle.push(thread::current());
+            self.idle.store(shared.idle.len(), Ordering::Relaxed);
+        }
+        task
+    }
+
+    fn leave_idle(&self) {
+        let mut shared = self.shared.lock();
+        let me = thread::current().id();
+        shared.idle.retain(|thread| thread.id() != me);
+        self.idle.store(shared.idle.len(), Ordering::Relaxed);
+    }
+
+    /// A worker gives up with `tasks` left. The others take them over, and the idle ones
+    /// are unparked to look again at whether they are cancelled.
+    fn abandon(&self, tasks: Vec<Task>) {
+        let woken = {
+            let mut shared = self.shared.lock();
+            shared.tasks.extend(tasks);
+            self.handed_over.store(shared.tasks.len(), Ordering::SeqCst);
+            self.idle.store(0, Ordering::Relaxed);
+            std::mem::take(&mut shared.idle)
+        };
+        for thread in woken {
+            thread.unpark();
+        }
     }
 
     /// Binds every written arc whose rows `frontier` covers to its key.
@@ -645,9 +723,10 @@ pub trait PagableStorage: Send + Sync + 'static {
     /// `finished` is a cache of arc serialization identity → `ArcSerSlot` shared
     /// across workers to prevent duplicate serialization.
     ///
-    /// Returns `Err(PageOutError::Failed(e))` when this worker
-    /// hit the original error, or `Err(PageOutError::AlreadyFailed)`
-    /// when a nested arc failed in another worker. Nothing cancels it.
+    /// Returns `Err(PageOutError::Failed(e))` when the item's own row, or
+    /// that of an arc claimed for it, hit the original error, or
+    /// `Err(PageOutError::AlreadyFailed)` when an arc that another item
+    /// claimed failed. Nothing cancels it.
     fn page_out_item(
         &self,
         item_data: Vec<u8>,
@@ -665,17 +744,24 @@ pub trait PagableStorage: Send + Sync + 'static {
 
     /// [`page_out_item`](Self::page_out_item), also returning a ticket that
     /// covers the item's row and every arc row it references, including those
-    /// another worker wrote during this page-out, and how many rows the call
-    /// stored: the item's, and one for each arc that no other item had
-    /// claimed. The arcs it writes, also when it returns an error, are left in
-    /// `finished` until the caller binds them with [`ArcSerCache::bind_covered`]
-    /// once their rows have committed.
+    /// another worker wrote during this page-out, and how many rows were
+    /// stored for the item: its own, and one for each arc that no other item
+    /// had claimed. The arcs written, also when it returns an error, are left
+    /// in `finished` until the caller binds them with
+    /// [`ArcSerCache::bind_covered`] once their rows have committed.
+    ///
+    /// Calls that share `finished` share the work. A call does not wait for an
+    /// arc that another has claimed while it has something else to write, and
+    /// what points to that arc is stored by the call that writes the arc. A
+    /// call whose item waits for arcs of other calls writes, meanwhile, what
+    /// those calls hand over: the rows it stores for another item count for
+    /// that item.
     ///
     /// `cancelled` is asked before each row is written. Once it returns true the
     /// item's row is not written and this returns [`PageOutError::Cancelled`].
     /// From then on it has to return true to every item that shares `finished`:
-    /// the arcs the cancelled item claimed stay unwritten, and an item that
-    /// waited for one of them asks `cancelled` why.
+    /// what the cancelled call had claimed may stay unwritten, and an item that
+    /// waited for it asks `cancelled` why.
     fn page_out_item_ticketed(
         &self,
         item_data: Vec<u8>,
@@ -684,109 +770,329 @@ pub trait PagableStorage: Send + Sync + 'static {
         storage_context: &StorageContext,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(DataKey, WriteTicket, usize), PageOutError> {
-        enum Task {
-            Start {
-                arc: Box<dyn ArcEraseDyn>,
-                slot: Arc<ArcSerSlot>,
-            },
-            Finish {
-                arc: Box<dyn ArcEraseDyn>,
-                slot: ClaimedSlot,
-                data: Vec<u8>,
-                child_slots: Vec<Arc<ArcSerSlot>>,
-            },
-        }
-
-        // Slots resolve once per graph edge — here and where child arcs are
-        // extracted below — and then travel with their task, keeping the
-        // claim, finish, and resolve stages free of concurrent map probes.
         let mut cache = ArcSerCacheLocal::new(finished);
         let item_slots: Vec<Arc<ArcSerSlot>> = item_arcs
             .iter()
             .map(|arc| cache.get_or_insert(&**arc))
             .collect();
+        let item = Arc::new(ItemResult {
+            written: OnceCell::new(),
+            failure: Mutex::new(None),
+            arc_rows: AtomicUsize::new(0),
+            worker: thread::current(),
+        });
+        let mut tasks = Vec::new();
+        let starts = start_unwritten(item_arcs, &item_slots, &item);
+        await_arcs(
+            NodeKind::Item(item.dupe()),
+            item_data,
+            &item_slots,
+            &mut tasks,
+        );
+        tasks.extend(starts);
 
-        let mut arc_rows = 0;
-        let mut tasks: Vec<Task> = item_arcs
-            .iter()
-            .zip(&item_slots)
-            .map(|(arc, slot)| Task::Start {
-                arc: arc.clone_dyn(),
-                slot: slot.dupe(),
-            })
-            .collect();
-
-        loop {
-            // One item reaches every arc below it, which can be most of what a page-out
-            // writes, so a check between items alone would not stop it.
-            if cancelled() {
-                return Err(PageOutError::Cancelled);
+        // No worker waits while it has a task. A node that points to an arc another worker
+        // claimed is finished by the worker that writes the last arc it waits for, so this
+        // worker can run out of tasks before its item is written. It then takes tasks that
+        // others hand over, or parks until there is one or the item is written.
+        let written = loop {
+            let ran = run_tasks(self, &mut tasks, &mut cache, storage_context, cancelled);
+            let written = item.written.get();
+            if ran == Ran::Cancelled {
+                // The idle workers are unparked whether or not this one leaves tasks: after
+                // a cancellation they wait for tasks that no worker is going to run.
+                finished.abandon(tasks);
+                return match written {
+                    // An item that was written is handed back, also by a call that is
+                    // cancelled.
+                    Some(Some((key, ticket))) => Ok((*key, *ticket, item.rows())),
+                    _ => Err(PageOutError::Cancelled),
+                };
             }
-            let Some(task) = tasks.pop() else {
-                break;
-            };
-            match task {
-                Task::Start { arc, slot } => {
-                    let Some(slot) = slot.try_claim() else {
-                        if slot.wait().is_none() {
-                            return Err(not_written_elsewhere(cancelled));
-                        }
-                        continue;
-                    };
+            // A task that was handed over unparked one idle worker to take it, which may be
+            // this one, so a worker whose item is written still looks for a task before it
+            // leaves: the workers that wait for the task may all be parked.
+            match (finished.take_shared(written.is_none()), written) {
+                (Some(task), _) => tasks.push(task),
+                (None, Some(written)) => break *written,
+                (None, None) => {
+                    // Whatever makes one of these true unparks this thread afterwards. If
+                    // something were not to, the worker would still find out that it is
+                    // cancelled, and the page-out would end.
+                    if item.written.get().is_none() && !cancelled() {
+                        thread::park_timeout(PARKED_CANCEL_CHECK);
+                    }
+                    finished.leave_idle();
+                }
+            }
+        };
+        // A task of another item that fails does not fail this call: the error is that
+        // item's, and comes back from the call it was given to.
+        let Some((key, ticket)) = written else {
+            return Err(match item.failure.lock().take() {
+                Some(e) => PageOutError::Failed(e),
+                None => not_written_elsewhere(cancelled),
+            });
+        };
+        Ok((key, ticket, item.rows()))
+    }
+}
 
-                    if let Some(key) = arc.data_key() {
-                        self.associate_arc_with_data_key(&*arc, key);
-                        slot.set_success(key, WriteTicket::DURABLE);
+/// How often a parked worker asks whether the page-out is cancelled.
+const PARKED_CANCEL_CHECK: Duration = Duration::from_millis(100);
+
+/// A step in writing what an item reaches. Any worker can take any step.
+enum Task {
+    /// Claim the arc and serialize it, unless it is claimed.
+    Start {
+        arc: Box<dyn ArcEraseDyn>,
+        slot: Arc<ArcSerSlot>,
+        /// The item that reached the arc, for which its row counts if this claims it.
+        item: Arc<ItemResult>,
+    },
+    /// Store the row of a node, every arc of which has a result.
+    Finish(Arc<Waiting>),
+}
+
+/// Something serialized, to be stored as a row once the arcs it points to have their keys.
+struct Node {
+    kind: NodeKind,
+    data: Vec<u8>,
+    /// The key of each arc it points to, once the arc is written. An arc that was not
+    /// written leaves `None`, and then the node is not stored.
+    arcs: Vec<Option<DataKey>>,
+    /// Covers the rows of the arcs written so far.
+    ticket: WriteTicket,
+}
+
+enum NodeKind {
+    Arc {
+        arc: Box<dyn ArcEraseDyn>,
+        slot: Arc<ArcSerSlot>,
+        /// The item whose task claimed the arc.
+        item: Arc<ItemResult>,
+    },
+    Item(Arc<ItemResult>),
+}
+
+/// The row of an item, for the worker that the item was given to.
+struct ItemResult {
+    /// `None` if an arc the item reaches was not written.
+    written: OnceCell<Option<(DataKey, WriteTicket)>>,
+    /// The error that kept the item from being written, if it was one in storing the item's
+    /// row or in writing an arc that a task of the item claimed: the first, if several.
+    /// Set, by the worker that ran the task, before `written` is.
+    failure: Mutex<Option<anyhow::Error>>,
+    /// How many arc rows are stored for the item: one for each arc that a task of the item
+    /// claimed, whichever worker ran the task. They are all stored before the item is
+    /// written.
+    arc_rows: AtomicUsize,
+    /// Unparked when `written` is set.
+    worker: Thread,
+}
+
+impl ItemResult {
+    fn fail(&self, error: anyhow::Error) {
+        self.failure.lock().get_or_insert(error);
+    }
+
+    /// The rows stored for the item, its own included.
+    fn rows(&self) -> usize {
+        self.arc_rows.load(Ordering::Relaxed) + 1
+    }
+}
+
+/// A node that waits for arcs it points to.
+struct Waiting {
+    /// How many of the arcs have no result yet, and one more while the node is still being
+    /// registered with them. Whoever takes it to zero finishes the node.
+    remaining: AtomicUsize,
+    node: Mutex<Option<Node>>,
+}
+
+impl Waiting {
+    /// Takes the result of the node's arc number `arc`.
+    fn deliver(&self, arc: usize, result: Option<(DataKey, WriteTicket)>) {
+        let mut node = self.node.lock();
+        let node = node
+            .as_mut()
+            .expect("finished only once every arc has a result");
+        if let Some((key, ticket)) = result {
+            node.arcs[arc] = Some(key);
+            node.ticket = node.ticket.join(ticket);
+        }
+    }
+}
+
+/// The tasks that start the arcs, of `arcs`, that have no result.
+fn start_unwritten(
+    arcs: Vec<Box<dyn ArcEraseDyn>>,
+    slots: &[Arc<ArcSerSlot>],
+    item: &Arc<ItemResult>,
+) -> Vec<Task> {
+    arcs.into_iter()
+        .zip(slots)
+        .filter(|(_, slot)| slot.result.get().is_none())
+        .map(|(arc, slot)| Task::Start {
+            arc,
+            slot: slot.dupe(),
+            item: item.dupe(),
+        })
+        .collect()
+}
+
+/// Makes a node of what `kind` serialized to, to be finished once every arc it points to
+/// has a result: by a task pushed to `tasks` if they all have one, and otherwise by the
+/// worker that gives the last its result.
+fn await_arcs(kind: NodeKind, data: Vec<u8>, slots: &[Arc<ArcSerSlot>], tasks: &mut Vec<Task>) {
+    let waiting = Arc::new(Waiting {
+        remaining: AtomicUsize::new(1),
+        node: Mutex::new(Some(Node {
+            kind,
+            data,
+            arcs: vec![None; slots.len()],
+            ticket: WriteTicket::DURABLE,
+        })),
+    });
+    for (arc, slot) in slots.iter().enumerate() {
+        let result = match slot.result.get() {
+            Some(result) => *result,
+            None => {
+                let mut waiters = slot.waiters.lock();
+                match slot.result.get() {
+                    Some(result) => *result,
+                    None => {
+                        waiting.remaining.fetch_add(1, Ordering::Relaxed);
+                        waiters.get_or_insert_default().push((waiting.dupe(), arc));
                         continue;
                     }
-
-                    let mut serializer = SerializerForPaging::new(storage_context);
-                    let (data, arcs) = match arc.serialize(&mut serializer) {
-                        Ok(ArcSerializeOutcome::Serialized) => serializer.finish(),
-                        Ok(ArcSerializeOutcome::ReuseDataKey(key)) => {
-                            self.associate_arc_with_data_key(&*arc, key);
-                            slot.set_success(key, WriteTicket::DURABLE);
-                            continue;
-                        }
-                        Err(e) => return Err(PageOutError::Failed(e)),
-                    };
-
-                    let child_slots: Vec<Arc<ArcSerSlot>> =
-                        arcs.iter().map(|arc| cache.get_or_insert(&**arc)).collect();
-                    let subtasks: Vec<_> = arcs
-                        .iter()
-                        .zip(&child_slots)
-                        .filter(|(_, s)| s.result.get().copied().flatten().is_none())
-                        .map(|(arc, s)| Task::Start {
-                            arc: arc.clone_dyn(),
-                            slot: s.dupe(),
-                        })
-                        .collect();
-
-                    tasks.push(Task::Finish {
-                        arc,
-                        slot,
-                        data,
-                        child_slots,
-                    });
-                    tasks.extend(subtasks);
                 }
-                Task::Finish {
-                    arc,
-                    slot,
+            }
+        };
+        waiting.deliver(arc, result);
+    }
+    if waiting.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        tasks.push(Task::Finish(waiting));
+    }
+}
+
+/// Gives the arc of `slot` its result, hands the result to the nodes that wait for it, and
+/// pushes to `tasks` those that waited for nothing else.
+fn complete(slot: &ArcSerSlot, result: Option<(DataKey, WriteTicket)>, tasks: &mut Vec<Task>) {
+    let waiters = {
+        let mut waiters = slot.waiters.lock();
+        let _ = slot.result.set(result);
+        waiters.take()
+    };
+    for (waiting, arc) in waiters.into_iter().flat_map(|waiters| *waiters) {
+        waiting.deliver(arc, result);
+        if waiting.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            tasks.push(Task::Finish(waiting));
+        }
+    }
+}
+
+/// How [`run_tasks`] stopped.
+#[derive(PartialEq, Eq)]
+enum Ran {
+    /// No task is left.
+    All,
+    /// The page-out is cancelled. The tasks not yet run are left.
+    Cancelled,
+}
+
+/// Runs `tasks`, and the tasks they lead to, until none are left. A task that fails is
+/// its item's failure, and the rest are still run.
+fn run_tasks<S: PagableStorage + ?Sized>(
+    storage: &S,
+    tasks: &mut Vec<Task>,
+    cache: &mut ArcSerCacheLocal<'_>,
+    storage_context: &StorageContext,
+    cancelled: &dyn Fn() -> bool,
+) -> Ran {
+    let finished = cache.shared;
+    loop {
+        // One item reaches every arc below it, which can be most of what a page-out
+        // writes, so a check between items alone would not stop it.
+        if cancelled() {
+            return Ran::Cancelled;
+        }
+        // The oldest are the ones this worker would reach last.
+        if tasks.len() > 1 && finished.idle.load(Ordering::Relaxed) > 0 {
+            finished.share(tasks.drain(..tasks.len() / 2));
+        }
+        let Some(task) = tasks.pop() else {
+            return Ran::All;
+        };
+        match task {
+            Task::Start { arc, slot, item } => {
+                if !slot.try_claim() {
+                    continue;
+                }
+
+                if let Some(key) = arc.data_key() {
+                    storage.associate_arc_with_data_key(&*arc, key);
+                    complete(&slot, Some((key, WriteTicket::DURABLE)), tasks);
+                    continue;
+                }
+
+                let mut serializer = SerializerForPaging::new(storage_context);
+                let (data, arcs) = match arc.serialize(&mut serializer) {
+                    Ok(ArcSerializeOutcome::Serialized) => serializer.finish(),
+                    Ok(ArcSerializeOutcome::ReuseDataKey(key)) => {
+                        storage.associate_arc_with_data_key(&*arc, key);
+                        complete(&slot, Some((key, WriteTicket::DURABLE)), tasks);
+                        continue;
+                    }
+                    Err(e) => {
+                        item.fail(e);
+                        complete(&slot, None, tasks);
+                        continue;
+                    }
+                };
+
+                let child_slots: Vec<Arc<ArcSerSlot>> =
+                    arcs.iter().map(|arc| cache.get_or_insert(&**arc)).collect();
+                let starts = start_unwritten(arcs, &child_slots, &item);
+                let node = NodeKind::Arc { arc, slot, item };
+                await_arcs(node, data, &child_slots, tasks);
+                tasks.extend(starts);
+            }
+            Task::Finish(waiting) => {
+                let Node {
+                    kind,
                     data,
-                    child_slots,
-                } => {
-                    let (key, ticket) = resolve_and_store(self, data, &child_slots, cancelled)?;
-                    arc_rows += 1;
-                    cache.unbound.lock().push((arc, key, ticket));
-                    slot.set_success(key, ticket);
+                    arcs,
+                    ticket,
+                } = waiting.node.lock().take().expect("finished once");
+                let item = match &kind {
+                    NodeKind::Arc { item, .. } | NodeKind::Item(item) => item,
+                };
+                let arcs: Option<Vec<DataKey>> = arcs.into_iter().collect();
+                let written = arcs.and_then(|arcs| {
+                    match storage.store_data_ticketed(PagableData { data, arcs }) {
+                        Ok((key, own)) => Some((key, ticket.join(own))),
+                        Err(e) => {
+                            item.fail(e);
+                            None
+                        }
+                    }
+                });
+                match kind {
+                    NodeKind::Arc { arc, slot, item } => {
+                        if let Some((key, ticket)) = written {
+                            item.arc_rows.fetch_add(1, Ordering::Relaxed);
+                            cache.unbound.lock().push((arc, key, ticket));
+                        }
+                        complete(&slot, written, tasks);
+                    }
+                    NodeKind::Item(item) => {
+                        let _ = item.written.set(written);
+                        item.worker.unpark();
+                    }
                 }
             }
         }
-
-        let (key, ticket) = resolve_and_store(self, item_data, &item_slots, cancelled)?;
-        Ok((key, ticket, arc_rows + 1))
     }
 }
 
@@ -799,33 +1105,12 @@ fn not_written_elsewhere(cancelled: &dyn Fn() -> bool) -> PageOutError {
     }
 }
 
-fn resolve_and_store(
-    storage: &(impl PagableStorage + ?Sized),
-    data: Vec<u8>,
-    child_slots: &[Arc<ArcSerSlot>],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(DataKey, WriteTicket), PageOutError> {
-    let mut keys = Vec::with_capacity(child_slots.len());
-    let mut ticket = WriteTicket::DURABLE;
-    for slot in child_slots {
-        let Some((key, child_ticket)) = slot.wait() else {
-            return Err(not_written_elsewhere(cancelled));
-        };
-        keys.push(key);
-        ticket = ticket.join(child_ticket);
-    }
-    let (key, own) = storage
-        .store_data_ticketed(PagableData { data, arcs: keys })
-        .map_err(PageOutError::Failed)?;
-    Ok((key, ticket.join(own)))
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PageOutError {
-    /// Item being paged out hit an error (serialization or storage).
+    /// The item, or an arc claimed for it, hit an error (serialization or storage).
     #[error("page-out failed: {0}")]
     Failed(anyhow::Error),
-    /// Arc failed to serialize on another worker, error already propagated.
+    /// An arc that another item claimed failed, error already propagated.
     #[error("page-out already failed on another worker")]
     AlreadyFailed,
     /// The page-out was cancelled before the item was written.
@@ -835,11 +1120,15 @@ pub enum PageOutError {
 
 /// Slot for tracking an in-progress or completed arc serialization.
 pub struct ArcSerSlot {
-    /// Set to `true` by the first thread to claim this arc.
+    /// Set to `true` by the first worker to claim this arc.
     claimed: AtomicBool,
     /// The key and the ticket covering the arc's row and its children on
-    /// success, `None` on failure.
+    /// success, `None` on failure. Set with `waiters` locked.
     result: OnceCell<Option<(DataKey, WriteTicket)>>,
+    /// The nodes that point to the arc and wait for its result, each with which of its
+    /// arcs this is. Boxed: a page-out has tens of millions of slots, and few have a node
+    /// waiting at a time.
+    waiters: Mutex<Option<Box<Vec<(Arc<Waiting>, usize)>>>>,
     /// Keeps the allocation, and so the identity this slot is keyed by, from being reused by
     /// another arc while the cache lives.
     _keep: Box<dyn WeakEraseDyn>,
@@ -850,36 +1139,14 @@ impl ArcSerSlot {
         Self {
             claimed: AtomicBool::new(false),
             result: OnceCell::new(),
+            waiters: Mutex::new(None),
             _keep: arc.downgrade(),
         }
     }
 
     /// Claims this slot for the caller, unless it is claimed already.
-    fn try_claim(self: &Arc<Self>) -> Option<ClaimedSlot> {
-        (!self.claimed.swap(true, Ordering::AcqRel)).then(|| ClaimedSlot(self.dupe()))
-    }
-
-    /// Block until the result is available.
-    /// Returns the key and ticket on success, `None` if serialization failed.
-    fn wait(&self) -> Option<(DataKey, WriteTicket)> {
-        *self.result.wait()
-    }
-}
-
-/// A slot that an item has claimed, and so has to give a result. Dropped without one, the
-/// arc was not written: an item that returns early cannot leave another waiting for it.
-struct ClaimedSlot(Arc<ArcSerSlot>);
-
-impl ClaimedSlot {
-    fn set_success(self, key: DataKey, ticket: WriteTicket) {
-        let _ = self.0.result.set(Some((key, ticket)));
-    }
-}
-
-impl Drop for ClaimedSlot {
-    fn drop(&mut self) {
-        // Keeps the result of a slot that has one.
-        let _ = self.0.result.set(None);
+    fn try_claim(&self) -> bool {
+        !self.claimed.swap(true, Ordering::AcqRel)
     }
 }
 

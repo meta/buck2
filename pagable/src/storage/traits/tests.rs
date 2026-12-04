@@ -384,6 +384,19 @@ fn try_page_out_item_ticketed(
     arcs: &[&dyn PagableSerialize],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DataKey, PageOutError> {
+    let (key, _rows) = try_page_out_item_with_rows(storage, finished, tag, arcs, cancelled)?;
+    Ok(key)
+}
+
+/// Pages out an item that references `arcs`, and returns its key and how many rows were
+/// stored for it.
+fn try_page_out_item_with_rows(
+    storage: &CountingStorage,
+    finished: &ArcSerCache,
+    tag: u8,
+    arcs: &[&dyn PagableSerialize],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(DataKey, usize), PageOutError> {
     let storage_context = storage.storage_context();
     let mut serializer = SerializerForPaging::new(storage_context);
     tag.pagable_serialize(&mut serializer)
@@ -393,9 +406,9 @@ fn try_page_out_item_ticketed(
             .map_err(PageOutError::Failed)?;
     }
     let (data, arcs) = serializer.finish();
-    let (key, _ticket, _rows) =
+    let (key, _ticket, rows) =
         storage.page_out_item_ticketed(data, arcs, finished, storage_context, cancelled)?;
-    Ok(key)
+    Ok((key, rows))
 }
 
 fn page_out_item_ticketed(
@@ -601,6 +614,188 @@ fn item_waiting_for_an_arc_of_a_cancelled_item_is_cancelled() {
         0,
         "no row is written after the cancellation"
     );
+}
+
+/// A parked item finds out that the page-out is cancelled without another item unparking
+/// it. Here the only other item is serializing the arc that the parked one waits for, and
+/// has yet to ask whether it is cancelled.
+#[test]
+fn parked_item_finds_out_that_it_is_cancelled() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let is_cancelled = {
+        let cancelled = cancelled.dupe();
+        move || cancelled.load(Ordering::SeqCst)
+    };
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled.clone());
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled);
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the waiting item never parked");
+        std::thread::yield_now();
+    }
+
+    cancelled.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(
+            waiter.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::Cancelled))
+        ),
+        "the item that waited is still parked"
+    );
+    gated.release.wait();
+    assert!(matches!(
+        claimer.recv_timeout(ITEM_TIMEOUT),
+        Ok(Err(PageOutError::Cancelled))
+    ));
+}
+
+/// The rows of an item are its own and those of the arcs it claimed, whichever worker
+/// stored them. Here the first item claims `holder` and waits in the arc that `holder`
+/// holds, with `extra` still to write. The second item waits for `holder`, so it is idle
+/// and may be handed `extra` to write: that row is still the first item's.
+#[test]
+fn rows_are_counted_for_the_item_that_claimed_their_arcs() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let extra = Arc::new(vec![9u8; 8]);
+
+    // Arcs are written from the last serialized.
+    let first = std::thread::spawn({
+        let (storage, finished, holder) = (storage.dupe(), finished.dupe(), holder.dupe());
+        move || try_page_out_item_with_rows(&storage, &finished, 0, &[&extra, &holder], &|| false)
+    });
+    gated.started.wait();
+    let second = std::thread::spawn({
+        let (storage, finished, holder) = (storage.dupe(), finished.dupe(), holder.dupe());
+        move || try_page_out_item_with_rows(&storage, &finished, 1, &[&holder], &|| false)
+    });
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the second item never parked");
+        std::thread::yield_now();
+    }
+    gated.release.wait();
+
+    let (_, first_rows) = first
+        .join()
+        .expect("first item")
+        .expect("first item is written");
+    let (_, second_rows) = second
+        .join()
+        .expect("second item")
+        .expect("second item is written");
+    assert_eq!(
+        first_rows, 4,
+        "the item's row and those of `extra`, `holder` and the arc `holder` holds"
+    );
+    assert_eq!(second_rows, 1, "the item's row alone");
+}
+
+/// An error in writing an arc is the failure of the item that claimed the arc, whichever
+/// worker hit it. Here the first item claims `holder` and waits in the arc that `holder`
+/// holds, with `fails` still to write. The second item waits for `holder`, so it is idle
+/// and may be handed `fails` to write: it is still the first item that fails, and the
+/// second is written.
+#[test]
+fn error_is_the_failure_of_the_item_that_claimed_the_arc() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let fails = Arc::new(GatedValue::failing());
+
+    // Arcs are written from the last serialized.
+    let first = std::thread::spawn({
+        let (storage, finished) = (storage.dupe(), finished.dupe());
+        let (holder, fails) = (holder.dupe(), fails.dupe());
+        move || try_page_out_item_ticketed(&storage, &finished, 0, &[&fails, &holder], &|| false)
+    });
+    gated.started.wait();
+    let second = std::thread::spawn({
+        let (storage, finished, holder) = (storage.dupe(), finished.dupe(), holder.dupe());
+        move || try_page_out_item_ticketed(&storage, &finished, 1, &[&holder], &|| false)
+    });
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the second item never parked");
+        std::thread::yield_now();
+    }
+    gated.release.wait();
+    fails.started.wait();
+    fails.release.wait();
+
+    assert!(matches!(
+        first.join().expect("first item"),
+        Err(PageOutError::Failed(_))
+    ));
+    assert!(
+        second.join().expect("second item").is_ok(),
+        "the item that points to no arc that failed is written"
+    );
+}
+
+/// An item that is written just as the page-out is cancelled is handed back, and the
+/// items that were waiting for arcs meanwhile learn that they are cancelled: they do not
+/// go on waiting for an arc that a cancelled item will not write.
+#[test]
+fn cancelled_item_that_was_written_wakes_the_items_that_wait() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = Arc::new(CountingStorage::new(mem.handle()));
+    let finished = Arc::new(ArcSerCache::new());
+    let gated = Arc::new(GatedValue::new());
+    let holder = Arc::new(HoldsGatedValue(gated.dupe()));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let is_cancelled = {
+        let cancelled = cancelled.dupe();
+        move || cancelled.load(Ordering::SeqCst)
+    };
+
+    let claimer = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled.clone());
+    gated.started.wait();
+    let waiter = page_out_holder_on_thread(&storage, &finished, &holder, is_cancelled);
+    let parked_by = Instant::now() + ITEM_TIMEOUT;
+    while finished.idle.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < parked_by, "the waiting item never parked");
+        std::thread::yield_now();
+    }
+
+    // This item has one arc. The page-out is cancelled once the arc's row and the item's
+    // own are stored, which this item finds out before it returns.
+    let arc = Arc::new(vec![1u8; 8]);
+    let written = try_page_out_item_ticketed(&storage, &finished, 1, &[&arc], &|| {
+        if storage.store_count.load(Ordering::SeqCst) >= 2 {
+            cancelled.store(true, Ordering::SeqCst);
+        }
+        cancelled.load(Ordering::SeqCst)
+    });
+    assert!(
+        written.is_ok(),
+        "the item was written before the cancellation"
+    );
+
+    assert!(
+        matches!(
+            waiter.recv_timeout(ITEM_TIMEOUT),
+            Ok(Err(PageOutError::Cancelled))
+        ),
+        "the item that waited is still parked"
+    );
+    gated.release.wait();
+    assert!(matches!(
+        claimer.recv_timeout(ITEM_TIMEOUT),
+        Ok(Err(PageOutError::Cancelled))
+    ));
 }
 
 /// A cancelled item stops at the next row it would write, not once it has written

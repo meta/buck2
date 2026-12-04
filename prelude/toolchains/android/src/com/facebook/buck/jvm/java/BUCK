@@ -1,5 +1,6 @@
 load(
     "@prelude//toolchains/android/tools:build_rules.bzl",
+    "buck_java_binary",
     "buck_java_library",
     "buck_kotlin_library",
 )
@@ -107,6 +108,34 @@ buck_kotlin_library(
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java/abi:abi",
         ":remove_classes_patterns_matcher",
     ],
+)
+
+# Compares two jars byte for byte, or the way their consumers see them (equivalence mode).
+buck_kotlin_library(
+    name = "jar_differ",
+    srcs = [
+        "JarDiffer.java",
+        "JarDifferMain.java",
+        "JarDumper.java",
+        "KotlinMetadataDeclarations.kt",
+        "NormalizedJarDump.kt",
+    ],
+    tests = ["prelude//toolchains/android/test/com/facebook/buck/jvm/java/jardiffer:jardiffer"],
+    visibility = ["PUBLIC"],
+    deps = [
+        "prelude//toolchains/android/third-party:asm",
+        "prelude//toolchains/android/third-party:diffutils",
+        "prelude//toolchains/android/third-party:guava",
+        "prelude//toolchains/android/third-party:infer-annotations",
+        "prelude//toolchains/android/third-party:kotlin-metadata-jvm",
+    ],
+)
+
+buck_java_binary(
+    name = "jar_differ_cli",
+    main_class = "com.facebook.buck.jvm.java.JarDifferMain",
+    visibility = ["PUBLIC"],
+    deps = [":jar_differ"],
 )
 
 buck_java_library(

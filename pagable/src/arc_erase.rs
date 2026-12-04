@@ -73,6 +73,9 @@ pub trait ArcEraseDyn: std::any::Any + Send + Sync + 'static {
     /// Returns the storage key already associated with this arc, if any.
     fn data_key(&self) -> Option<DataKey>;
 
+    /// See [`ArcErase::strong_count`].
+    fn strong_count(&self) -> Option<usize>;
+
     /// Returns true if this arc needs to be written to storage.
     ///
     /// For pagable arcs, returns true if the arc doesn't have a storage key yet.
@@ -146,6 +149,10 @@ impl<T: ArcErase> ArcEraseDyn for T {
 
     fn data_key(&self) -> Option<DataKey> {
         ArcErase::data_key(self)
+    }
+
+    fn strong_count(&self) -> Option<usize> {
+        ArcErase::strong_count(self)
     }
 
     fn needs_paging_out(&self) -> bool {

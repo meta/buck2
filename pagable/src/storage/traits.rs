@@ -322,6 +322,13 @@ impl<'a> ArcSerCacheLocal<'a> {
     }
 
     fn get_or_insert(&mut self, arc: &dyn ArcEraseDyn) -> Arc<ArcSerSlot> {
+        // An arc that only the value being written and its serializer hold is reached
+        // through that value alone, so no other worker looks its slot up. Most arcs are
+        // such, and a slot in the cache stays for the whole page-out. If something else
+        // comes to hold the arc after this, the arc is written again, to the same row.
+        if arc.strong_count().is_some_and(|count| count <= 2) {
+            return Arc::new(ArcSerSlot::new(None));
+        }
         let type_id = arc.as_arc_any().type_id();
         let Self {
             shared, by_type, ..
@@ -336,7 +343,7 @@ impl<'a> ArcSerCacheLocal<'a> {
         }
         by_identity
             .entry(arc.identity())
-            .or_insert_with(|| Arc::new(ArcSerSlot::new(arc)))
+            .or_insert_with(|| Arc::new(ArcSerSlot::new(Some(arc.downgrade()))))
             .dupe()
     }
 }
@@ -1130,17 +1137,17 @@ pub struct ArcSerSlot {
     /// waiting at a time.
     waiters: Mutex<Option<Box<Vec<(Arc<Waiting>, usize)>>>>,
     /// Keeps the allocation, and so the identity this slot is keyed by, from being reused by
-    /// another arc while the cache lives.
-    _keep: Box<dyn WeakEraseDyn>,
+    /// another arc while the cache lives. `None` for a slot that is not in the cache.
+    _keep: Option<Box<dyn WeakEraseDyn>>,
 }
 
 impl ArcSerSlot {
-    fn new(arc: &dyn ArcEraseDyn) -> Self {
+    fn new(keep: Option<Box<dyn WeakEraseDyn>>) -> Self {
         Self {
             claimed: AtomicBool::new(false),
             result: OnceCell::new(),
             waiters: Mutex::new(None),
-            _keep: arc.downgrade(),
+            _keep: keep,
         }
     }
 

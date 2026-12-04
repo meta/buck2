@@ -2230,15 +2230,18 @@ fn shared_ser_cache_keeps_a_paged_out_arcs_address_reserved() {
     let storage = mem.handle();
     let finished = ArcSerCache::new();
 
+    // Held twice, so that it has a slot in the cache.
     let first = Arc::new(vec![1u8; 64]);
+    let also_first = first.dupe();
     let addr = Arc::as_ptr(&first) as usize;
     let first_key = page_out_arc(&storage, &first, &finished);
     assert_eq!(Arc::weak_count(&first), 1);
-    assert_eq!(Arc::strong_count(&first), 1);
-    drop(first);
+    assert_eq!(Arc::strong_count(&first), 2);
+    drop((first, also_first));
 
     assert!(alloc_arc_at(addr, 2).is_none());
     let second = Arc::new(vec![2u8; 64]);
+    let _also_second = second.dupe();
     let second_key = page_out_arc(&storage, &second, &finished);
     assert_ne!(second_key, first_key);
     assert_eq!(read_back_bytes(&storage, second_key), vec![2u8; 64]);
@@ -2248,6 +2251,26 @@ fn shared_ser_cache_keeps_a_paged_out_arcs_address_reserved() {
     assert_eq!(Arc::weak_count(&second), 0);
 }
 
+/// An arc that nothing but the value being written holds has no slot in the cache: nothing
+/// else can reach it, and a slot in the cache is kept for the whole page-out.
+#[test]
+fn arc_held_once_has_no_slot_in_the_cache() {
+    let mem = InMemoryPagableStorage::new();
+    let storage = mem.handle();
+    let finished = ArcSerCache::new();
+
+    let held_once = Arc::new(vec![1u8; 64]);
+    let key = page_out_arc(&storage, &held_once, &finished);
+    assert_eq!(finished.len(), 0);
+    assert_eq!(Arc::weak_count(&held_once), 0);
+    assert_eq!(read_back_bytes(&storage, key), vec![1u8; 64]);
+
+    let held_twice = Arc::new(vec![2u8; 64]);
+    let _also_held = held_twice.dupe();
+    page_out_arc(&storage, &held_twice, &finished);
+    assert_eq!(finished.len(), 1);
+}
+
 /// The chunks hold every slot, and the arcs stay reserved until the chunks are dropped.
 #[test]
 fn into_slot_chunks_returns_every_slot() {
@@ -2255,6 +2278,8 @@ fn into_slot_chunks_returns_every_slot() {
     let storage = mem.handle();
     let finished = ArcSerCache::new();
     let arcs: Vec<_> = (0..5u8).map(|i| Arc::new(vec![i; 64])).collect();
+    // Held twice, so that they have slots in the cache.
+    let _also_arcs = arcs.clone();
     for arc in &arcs {
         page_out_arc(&storage, arc, &finished);
     }

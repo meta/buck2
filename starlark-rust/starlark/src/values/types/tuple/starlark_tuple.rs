@@ -33,6 +33,7 @@ use crate::typing::Ty;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprHashable;
@@ -136,10 +137,14 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkTuple<'v, T> {
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkTuple<'v, T>> for ValueOf<'v, StarlarkTuple<'v, T>> {
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkTuple<'v, T>>
+    for ValueOfAndGet<'v, StarlarkTuple<'v, T>>
+{
     #[inline]
     fn from(tuple: StarlarkTuple<'v, T>) -> Self {
-        tuple.handle()
+        // The items were `T`s when this was read, which is all a handle says, and this is
+        // what the value was read as.
+        ValueOfAndGet::new_unchecked(tuple.to_value(), tuple)
     }
 }
 
@@ -217,8 +222,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTuple<'v, T> {
     /// The handle to this tuple, for a field or a return.
     #[inline]
     pub fn handle(self) -> ValueOf<'v, Self> {
-        // The items were `T`s when this was read, which is all a handle says.
-        ValueOf::new_unchecked(self.to_value())
+        ValueOfAndGet::from(self).handle()
     }
 
     /// The items. Each is checked to be a `T` as it is read unless the tuple is frozen: the

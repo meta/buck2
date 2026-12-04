@@ -59,9 +59,9 @@ pub trait StarlarkTypeExpr<'v>: Sized {
     /// ([`StarlarkList`](crate::values::list::StarlarkList) and the other three),
     /// `Either<A::Get, B::Get>` for a union.
     ///
-    /// For a [`StarlarkType`](crate::values::StarlarkType) it is copied freely and converts
-    /// into the handle of the value it was read from, a `ValueOf<'v, Self>`. It is what the
-    /// type's methods take as their receiver.
+    /// For a [`StarlarkType`](crate::values::StarlarkType) it is copied freely and converts into
+    /// the [`ValueOfAndGet`](crate::values::ValueOfAndGet) of the value it was read from: the
+    /// handle to that value, with this. It is what the type's methods take as their receiver.
     type Get;
 
     /// `value` as this type's [`Get`](Self::Get), if it is of this type: exactly what a Starlark

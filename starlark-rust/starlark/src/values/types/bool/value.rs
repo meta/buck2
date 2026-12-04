@@ -36,7 +36,7 @@ use crate::values::AllocStaticSimple;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 
 /// The result of calling `type()` on booleans.
@@ -131,10 +131,11 @@ impl<'v> StarlarkType<'v> for bool {
     }
 }
 
-impl<'v> From<bool> for ValueOf<'v, bool> {
+impl<'v> From<bool> for ValueOfAndGet<'v, bool> {
     #[inline]
-    fn from(x: bool) -> ValueOf<'v, bool> {
-        ValueOf::new_bool(x)
+    fn from(x: bool) -> ValueOfAndGet<'v, bool> {
+        // Indexing into a static keeps this branchless, as for `Value::new_bool`.
+        ValueOfAndGet::from_representation(VALUE_FALSE_TRUE[x as usize].at())
     }
 }
 

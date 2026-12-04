@@ -54,6 +54,7 @@ use crate::values::Trace;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::dict::DictRef;
 use crate::values::list::StarlarkList;
@@ -191,10 +192,12 @@ impl TypeMatcher for DummyTypeMatcher {
 // Register the canonical (`DummyTypeMatcher`) variant. Other matchers'
 // `Canonical` points here.
 
-impl<'v> From<TypeCompiled<'v>> for ValueOf<'v, TypeCompiled<'v>> {
+impl<'v> From<TypeCompiled<'v>> for ValueOfAndGet<'v, TypeCompiled<'v>> {
     #[inline]
     fn from(x: TypeCompiled<'v>) -> Self {
-        ValueOf::new_unchecked(x.0)
+        // A `TypeCompiled` is made by this type's test, or from a typed representation, which
+        // is a value that the test passes.
+        ValueOfAndGet::new_unchecked(x.0, x)
     }
 }
 
@@ -324,7 +327,7 @@ impl<'v> AllocValue<'v> for TypeCompiled<'v> {
     type Type = Self;
 
     fn alloc_value(self, _heap: Heap<'v>) -> ValueOf<'v, Self::Type> {
-        self.into()
+        ValueOfAndGet::from(self).handle()
     }
 }
 

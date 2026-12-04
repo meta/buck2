@@ -21,8 +21,11 @@ use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 
+use crate::values::StarlarkType;
+use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
 
@@ -31,9 +34,10 @@ use crate::values::type_expr::StarlarkTypeExprStable;
 /// value.
 ///
 /// The two are of one value, whoever made the `ValueOfAndGet`. One is made by testing a value
-/// ([`new`](Self::new)) or by reading a handle again ([`of_handle`](Self::of_handle),
-/// [`try_of_handle`](Self::try_of_handle)). Nothing takes a handle and a read from two
-/// places.
+/// ([`new`](Self::new)), by reading a handle again ([`of_handle`](Self::of_handle),
+/// [`try_of_handle`](Self::try_of_handle)), or from a typed representation
+/// ([`from_representation`](Self::from_representation)). Nothing takes a handle and a read
+/// from two places.
 pub struct ValueOfAndGet<'v, T: StarlarkTypeExpr<'v>> {
     handle: ValueOf<'v, T>,
     get: T::Get,
@@ -50,6 +54,16 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOfAndGet<'v, T> {
             handle: ValueOf::new_unchecked(value),
             get,
         })
+    }
+
+    /// `value` with `get`, which the caller knows to be what `T::get` gives for `value`. So
+    /// `value` is a `T`, as for [`ValueOf::new_unchecked`].
+    #[inline(always)]
+    pub(crate) fn new_unchecked(value: Value<'v>, get: T::Get) -> Self {
+        ValueOfAndGet {
+            handle: ValueOf::new_unchecked(value),
+            get,
+        }
     }
 
     /// The value of `handle` read again, for a `T` whose check cannot be invalidated
@@ -84,6 +98,32 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOfAndGet<'v, T> {
     #[inline(always)]
     pub fn get(self) -> T::Get {
         self.get
+    }
+}
+
+impl<'v, T: StarlarkType<'v>> ValueOfAndGet<'v, T> {
+    /// A typed value of a representation of `T`, with what `T` reads a value of that
+    /// representation as. Nothing is tested.
+    #[inline(always)]
+    pub fn from_representation<R>(value: ValueTyped<'v, R>) -> Self
+    where
+        R: StarlarkValue<'v, Type = T>,
+    {
+        ValueOfAndGet {
+            handle: ValueOf::from_representation(value),
+            // What `T::get` gives for this value: that is what `get_typed` is.
+            get: R::get_typed(value),
+        }
+    }
+}
+
+/// A typed value of a type with one representation is what the type reads its value as.
+impl<'v, T: StarlarkValue<'v, Type = T> + StarlarkType<'v>> From<ValueTyped<'v, T>>
+    for ValueOfAndGet<'v, T>
+{
+    #[inline(always)]
+    fn from(value: ValueTyped<'v, T>) -> Self {
+        Self::from_representation(value)
     }
 }
 

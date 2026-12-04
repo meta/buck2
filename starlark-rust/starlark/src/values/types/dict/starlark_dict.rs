@@ -34,6 +34,7 @@ use crate::typing::Ty;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::dict::Dict;
 use crate::values::dict::DictMut;
@@ -173,11 +174,13 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> UnpackValue<'v>
 }
 
 impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> From<StarlarkDict<'v, K, V>>
-    for ValueOf<'v, StarlarkDict<'v, K, V>>
+    for ValueOfAndGet<'v, StarlarkDict<'v, K, V>>
 {
     #[inline]
     fn from(dict: StarlarkDict<'v, K, V>) -> Self {
-        dict.handle()
+        // The entries were `K`s and `V`s when this was read, which is all a handle says, and
+        // this is what the value was read as.
+        ValueOfAndGet::new_unchecked(dict.to_value(), dict)
     }
 }
 
@@ -330,8 +333,7 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> StarlarkDict<'v, K, V
     /// The handle to this dict, for a field or a return.
     #[inline]
     pub fn handle(self) -> ValueOf<'v, Self> {
-        // The entries were `K`s and `V`s when this was read, which is all a handle says.
-        ValueOf::new_unchecked(self.to_value())
+        ValueOfAndGet::from(self).handle()
     }
 
     /// The entries. Each is checked to be a `K` and a `V` as it is read, since the dict may

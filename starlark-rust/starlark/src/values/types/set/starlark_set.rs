@@ -35,6 +35,7 @@ use crate::typing::Ty;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::set::SetMut;
 use crate::values::set::SetRef;
@@ -141,10 +142,14 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkSet<'v, T> {
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkSet<'v, T>> for ValueOf<'v, StarlarkSet<'v, T>> {
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkSet<'v, T>>
+    for ValueOfAndGet<'v, StarlarkSet<'v, T>>
+{
     #[inline]
     fn from(set: StarlarkSet<'v, T>) -> Self {
-        set.handle()
+        // The items were `T`s when this was read, which is all a handle says, and this is
+        // what the value was read as.
+        ValueOfAndGet::new_unchecked(set.to_value(), set)
     }
 }
 
@@ -268,8 +273,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkSet<'v, T> {
     /// The handle to this set, for a field or a return.
     #[inline]
     pub fn handle(self) -> ValueOf<'v, Self> {
-        // The items were `T`s when this was read, which is all a handle says.
-        ValueOf::new_unchecked(self.to_value())
+        ValueOfAndGet::from(self).handle()
     }
 
     /// The items. Each is checked to be a `T` as it is read, since the set may have been

@@ -120,14 +120,14 @@ fn derive_starlark_representations_impl(
         )*
 
         impl #impl_generics std::convert::From<#ident #type_generics>
-            for starlark::values::ValueOf<#lt, #ident #type_generics> #where_clause
+            for starlark::values::ValueOfAndGet<#lt, #ident #type_generics> #where_clause
         {
             #[inline]
             fn from(x: #ident #type_generics) -> Self {
                 match x {
                     #(
                         #ident::#variant_idents(x) => {
-                            starlark::values::ValueOf::from_representation(x)
+                            starlark::values::ValueOfAndGet::from_representation(x)
                         }
                     )*
                 }

@@ -38,6 +38,7 @@ use crate::values::UnpackValue;
 use crate::values::UnpackValueErrorInfallible;
 use crate::values::Value;
 use crate::values::ValueError;
+use crate::values::ValueOfAndGet;
 use crate::values::expected_type_error;
 use crate::values::unpack_then;
 
@@ -108,7 +109,8 @@ where
     X: UnpackValue<'v, Type = T>,
     X::Error: UnpackValueErrorInfallible,
 {
-    match X::unpack(this.into(), this) {
+    let read: ValueOfAndGet<'v, T> = this.into();
+    match X::unpack(read.handle(), read.get()) {
         Ok(x) => x,
         Err(e) => X::Error::into_infallible(e),
     }

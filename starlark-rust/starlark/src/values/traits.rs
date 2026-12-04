@@ -70,7 +70,7 @@ use crate::values::StringValue;
 use crate::values::Trace;
 use crate::values::Value;
 use crate::values::ValueError;
-use crate::values::ValueOf;
+use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::error::ControlError;
 use crate::values::function::FUNCTION_TYPE;
@@ -280,7 +280,7 @@ impl<'v, V> ComplexValue<'v> for V where V: StarlarkValue<'v> + Trace<'v> + Free
 #[allow(non_upper_case_globals, non_snake_case)] // For generated members.
 pub trait StarlarkType<'v>:
     'v
-    + StarlarkTypeExpr<'v, Get: Copy + Into<ValueOf<'v, Self>>>
+    + StarlarkTypeExpr<'v, Get: Copy + Into<ValueOfAndGet<'v, Self>>>
     + StarlarkTypeExprStable<'v>
     + ProvidesStaticType<'v>
     + Debug
@@ -431,7 +431,7 @@ pub trait StarlarkType<'v>:
         write!(
             collector,
             "{}",
-            this.into().to_value().get_ref().as_display()
+            this.into().handle().to_value().get_ref().as_display()
         )
         .unwrap()
     }
@@ -450,7 +450,7 @@ pub trait StarlarkType<'v>:
 
     /// String used when printing call stack. `repr(self)` by default.
     fn name_for_call_stack(this: Self::Get) -> String {
-        this.into().to_value().to_repr()
+        this.into().handle().to_value().to_repr()
     }
 
     /// Convert self to a boolean, as returned by the bool() function.

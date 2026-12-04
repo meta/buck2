@@ -23,9 +23,13 @@ import org.jetbrains.kotlin.ir.IrElement
 import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationParent
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithName
 import org.jetbrains.kotlin.ir.declarations.IrField
 import org.jetbrains.kotlin.ir.declarations.IrFile
 import org.jetbrains.kotlin.ir.declarations.IrFunction
+import org.jetbrains.kotlin.ir.declarations.IrMemberWithContainerSource
 import org.jetbrains.kotlin.ir.declarations.IrMetadataSourceOwner
 import org.jetbrains.kotlin.ir.declarations.IrModuleFragment
 import org.jetbrains.kotlin.ir.declarations.IrProperty
@@ -35,26 +39,45 @@ import org.jetbrains.kotlin.ir.declarations.IrTypeParameter
 import org.jetbrains.kotlin.ir.declarations.IrTypeParametersContainer
 import org.jetbrains.kotlin.ir.declarations.IrValueDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrValueParameter
+import org.jetbrains.kotlin.ir.declarations.IrVariable
 import org.jetbrains.kotlin.ir.expressions.IrBody
+import org.jetbrains.kotlin.ir.expressions.IrCall
+import org.jetbrains.kotlin.ir.expressions.IrCallableReference
 import org.jetbrains.kotlin.ir.expressions.IrClassReference
+import org.jetbrains.kotlin.ir.expressions.IrComposite
+import org.jetbrains.kotlin.ir.expressions.IrConstructorCall
 import org.jetbrains.kotlin.ir.expressions.IrDeclarationReference
 import org.jetbrains.kotlin.ir.expressions.IrExpression
 import org.jetbrains.kotlin.ir.expressions.IrExpressionBody
+import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
+import org.jetbrains.kotlin.ir.expressions.IrGetObjectValue
+import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
+import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
+import org.jetbrains.kotlin.ir.expressions.IrTypeOperator
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
+import org.jetbrains.kotlin.ir.expressions.IrVararg
 import org.jetbrains.kotlin.ir.symbols.IrSymbol
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
 import org.jetbrains.kotlin.ir.types.IrTypeProjection
+import org.jetbrains.kotlin.ir.types.classFqName
 import org.jetbrains.kotlin.ir.types.isMarkedNullable
 import org.jetbrains.kotlin.ir.util.classId
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.file
 import org.jetbrains.kotlin.ir.util.fileOrNull
 import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
+import org.jetbrains.kotlin.ir.util.getPackageFragment
 import org.jetbrains.kotlin.ir.util.hasAnnotation
+import org.jetbrains.kotlin.ir.util.isEnumClass
+import org.jetbrains.kotlin.ir.util.isEnumEntry
 import org.jetbrains.kotlin.ir.util.isInterface
+import org.jetbrains.kotlin.ir.util.isObject
+import org.jetbrains.kotlin.ir.util.kotlinFqName
+import org.jetbrains.kotlin.ir.util.parentClassOrNull
 import org.jetbrains.kotlin.ir.util.render
+import org.jetbrains.kotlin.load.kotlin.JvmPackagePartSource
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -446,75 +469,428 @@ internal class ComposableInlineBodies(
    * field or superclass type of a class of the same file, which the Compose plugin analyses
    * structurally.
    */
+  /**
+   * Why the lowering of [function] may decide a stability from a Kosabi stub or a stand-in, which
+   * can differ from the full compile's; null when it cannot. It follows where the Compose plugin
+   * reads stability (`StabilityInferencer` callers, Compose 2.4.21) and the order in which it
+   * decides a class:
+   * - read sites: the arguments, receivers included, of composable calls (`isComposableCall`), with
+   *   their sub-expressions and the initializers of the immutable variables they read (`isStatic`,
+   *   `stabilityOf(IrExpression)`); the result of a `remember` call; the values a lambda captures
+   *   (memoization); the parameters of the function and of its lambdas;
+   * - a class with a stable marker, on itself or on a supertype, is stable before anything else is
+   *   read; so are objects, enum classes and primitives; only a class of the same file is analysed
+   *   by its fields and superclass; otherwise its type arguments may count.
+   */
   private fun stabilityInputProblem(
       function: IrSimpleFunction,
       scratchFiles: Set<IrFile>,
   ): String? {
-    val seen: MutableSet<IrClass> = Collections.newSetFromMap(IdentityHashMap())
-    fun checkClass(irClass: IrClass): String? {
-      if (!seen.add(irClass)) return null
-      if (isStubOrStandIn(irClass)) {
-        return "its Compose lowering reads the stability of " +
+    val fieldsChecked: MutableSet<IrClass> = Collections.newSetFromMap(IdentityHashMap())
+    val targetFile = function.fileOrNull
+    fun stubProblem(irClass: IrClass): String =
+        "its Compose lowering reads the stability of " +
             "`${irClass.fqNameWhenAvailable}`, which a Kosabi stub or stand-in provides"
+
+    // A marker among the class's own annotations, as `hasStableMarker` reads it.
+    fun ownMarkerOf(irClass: IrClass): Marker {
+      var unknown: Marker.Unknown? = null
+      for (annotation in irClass.annotations) {
+        val annotationClass = annotation.symbol.owner.parentClassOrNull ?: continue
+        if (annotationClass.classId in KNOWN_STABLE_MARKERS) return Marker.Stable
+        if (isStubOrStandIn(annotationClass)) {
+          unknown = unknown ?: Marker.Unknown(annotationClass)
+          continue
+        }
+        if (annotationClass.hasAnnotation(STABLE_MARKER)) return Marker.Stable
       }
-      if (irClass.fileOrNull?.let { it in scratchFiles } != true) return null
+      return unknown ?: Marker.None
+    }
+
+    // Compose's `hasStableMarkedDescendant`: a marker on the class, its annotation classes and its
+    // supertypes. A marker reached without a stub decides both compiles; a stub on the way could
+    // hide one.
+    fun markerOf(irClass: IrClass, visiting: MutableSet<IrClass>): Marker {
+      if (!visiting.add(irClass)) return Marker.None
+      if (isStubOrStandIn(irClass)) return Marker.Unknown(irClass)
+      var unknown: Marker.Unknown? =
+          when (val own = ownMarkerOf(irClass)) {
+            Marker.Stable -> return Marker.Stable
+            is Marker.Unknown -> own
+            Marker.None -> null
+          }
+      for (superType in irClass.superTypes) {
+        val superClass = (superType as? IrSimpleType)?.classifier?.owner as? IrClass ?: continue
+        if (superClass.classId == ANY) continue
+        when (val marker = markerOf(superClass, visiting)) {
+          Marker.Stable -> return Marker.Stable
+          is Marker.Unknown -> unknown = unknown ?: marker
+          Marker.None -> {}
+        }
+      }
+      return unknown ?: Marker.None
+    }
+
+    fun checkType(type: IrType): String? {
+      val simple = type as? IrSimpleType ?: return null
+      val irClass = simple.classifier.owner as? IrClass ?: return null
+      if (isStubOrStandIn(irClass)) return stubProblem(irClass)
+      // Function types, composable ones included, are stable without their type arguments.
+      if (irClass.isFunctionType()) return null
+      // A value class: by its own marker, else by its underlying values (any class, of any module).
+      if (irClass.isValue) {
+        when (val marker = ownMarkerOf(irClass)) {
+          Marker.Stable -> return null
+          is Marker.Unknown -> return stubProblem(marker.irClass)
+          Marker.None -> {}
+        }
+        val underlying = irClass.valueClassRepresentation?.underlyingPropertyNamesToTypes
+        for ((_, underlyingType) in underlying.orEmpty()) {
+          checkType(underlyingType)?.let {
+            return it
+          }
+        }
+        for (argument in simple.arguments) {
+          (argument as? IrTypeProjection)?.type?.let(::checkType)?.let {
+            return it
+          }
+        }
+        return null
+      }
+      when (val marker = markerOf(irClass, Collections.newSetFromMap(IdentityHashMap()))) {
+        Marker.Stable -> return null
+        is Marker.Unknown -> return stubProblem(marker.irClass)
+        Marker.None -> {}
+      }
+      if (irClass.isObject || irClass.isEnumClass || irClass.isEnumEntry) return null
+      for (argument in simple.arguments) {
+        (argument as? IrTypeProjection)?.type?.let(::checkType)?.let {
+          return it
+        }
+      }
+      // Fields count only for a class of the file that reads the stability (Compose's
+      // `analysisEntryFile`); a public or internal class of another file gets runtime stability.
+      if (irClass.fileOrNull !== targetFile || irClass.isInterface) return null
+      if (!fieldsChecked.add(irClass)) return null
       for (member in irClass.declarations) {
-        val type =
+        val fieldType =
             when (member) {
               is IrProperty -> member.backingField?.type
               is IrField -> member.type
               else -> null
             } ?: continue
-        checkType(type, ::checkClass)?.let {
+        checkType(fieldType)?.let {
           return it
         }
       }
       for (superType in irClass.superTypes) {
         val superClass = (superType as? IrSimpleType)?.classifier?.owner as? IrClass ?: continue
         if (superClass.isInterface) continue
-        checkClass(superClass)?.let {
+        checkType(superType)?.let {
           return it
         }
       }
       return null
     }
+
     var problem: String? = null
-    val check = { type: IrType -> if (problem == null) problem = checkType(type, ::checkClass) }
-    function.parameters.forEach { check(it.type) }
-    check(function.returnType)
-    function.body?.acceptChildren(
+    fun read(type: IrType?) {
+      if (problem == null && type != null) problem = checkType(type)
+    }
+
+    // Whether Compose surely finds [type] stable (`knownStable`), deciding without a stub. A type
+    // it may find stable but this does not stays "not surely stable", which only reads more.
+    fun surelyStable(type: IrType): Boolean {
+      val simple = type as? IrSimpleType ?: return false
+      val irClass = simple.classifier.owner as? IrClass ?: return false
+      if (isStubOrStandIn(irClass)) return false
+      if (irClass.classId in SURELY_STABLE_CLASSES || irClass.isFunctionType()) return true
+      if (irClass.isValue) {
+        if (ownMarkerOf(irClass) == Marker.Stable) return true
+        val underlying = irClass.valueClassRepresentation?.underlyingPropertyNamesToTypes
+        return simple.arguments.isEmpty() &&
+            underlying != null &&
+            underlying.all { (_, underlyingType) -> surelyStable(underlyingType) }
+      }
+      if (markerOf(irClass, Collections.newSetFromMap(IdentityHashMap())) == Marker.Stable) {
+        return true
+      }
+      return irClass.isObject || irClass.isEnumClass || irClass.isEnumEntry
+    }
+
+    // `StabilityInferencer.stabilityOf(IrExpression)`: the type, and only when that is not known
+    // stable, what the expression is.
+    val stabilityVisited: MutableSet<IrExpression> = Collections.newSetFromMap(IdentityHashMap())
+    fun stabilityOf(expression: IrExpression) {
+      if (problem != null || !stabilityVisited.add(expression)) return
+      read(expression.type)
+      if (problem != null || surelyStable(expression.type)) return
+      when (expression) {
+        is IrCall ->
+            if (expression.symbol.owner.fqName() in STABLE_FUNCTIONS) {
+              expression.typeArguments.forEach(::read)
+            }
+        is IrGetValue ->
+            (expression.symbol.owner as? IrVariable)
+                ?.takeIf { !it.isVar }
+                ?.initializer
+                ?.let(::stabilityOf)
+        is IrComposite ->
+            expression.statements.forEach { (it as? IrExpression)?.let(::stabilityOf) }
+        else -> {}
+      }
+    }
+
+    // `AbstractComposeLowering.isStatic`: a stability that cannot change its answer is not read.
+    // Its answer also rests on declarations' own attributes (`@Stable`, `@Immutable`, `const`, a
+    // value or object class), which a stub or stand-in does not carry as the real declaration does.
+    val staticVisited: MutableSet<IrExpression> = Collections.newSetFromMap(IdentityHashMap())
+    lateinit var allArgumentsStatic: (IrMemberAccessExpression<*>) -> Unit
+    fun stubAttributes(declaration: IrDeclaration): Boolean {
+      val owner = stubOwnerName(declaration) ?: return false
+      problem =
+          problem
+              ?: ("its Compose lowering reads whether `$owner` declares `@Stable`, `@Immutable`, " +
+                  "`const` or a value class, which a Kosabi stub or stand-in provides")
+      return true
+    }
+    fun isStatic(expression: IrExpression) {
+      if (problem != null || !staticVisited.add(expression)) return
+      when (expression) {
+        is IrGetObjectValue -> {
+          if (stubAttributes(expression.symbol.owner)) return
+          if (!expression.symbol.owner.isObject) read(expression.type)
+        }
+        is IrConstructorCall -> {
+          val irClass = expression.symbol.owner.parentClassOrNull ?: return
+          if (stubAttributes(irClass)) return
+          if (irClass.isValue) {
+            irClass.valueClassRepresentation?.underlyingPropertyNamesToTypes?.forEach { (_, type) ->
+              read(type)
+            }
+            expression.arguments.firstOrNull()?.let(::isStatic)
+          } else if (irClass.hasAnnotation(IMMUTABLE)) {
+            allArgumentsStatic(expression)
+          }
+        }
+        is IrCall -> {
+          val callee = expression.symbol.owner
+          val fqName = callee.fqName()
+          when (expression.origin) {
+            IrStatementOrigin.GET_PROPERTY -> {
+              val property = callee.correspondingPropertySymbol?.owner ?: return
+              if (stubAttributes(callee)) return
+              if (property.isConst) return
+              val ownDefaultVal =
+                  property.fileOrNull === targetFile &&
+                      !property.isVar &&
+                      property.getter?.origin == IrDeclarationOrigin.DEFAULT_PROPERTY_ACCESSOR
+              val stableGetter = property.hasAnnotation(STABLE) || callee.hasAnnotation(STABLE)
+              if (!ownDefaultVal && !stableGetter) return
+              read(expression.type)
+              expression.arguments.forEach { it?.let(::isStatic) }
+            }
+            in MATH_OPERATORS -> {
+              if (fqName?.substringBefore('.') != "kotlin") {
+                if (stubAttributes(callee) || !callee.hasAnnotation(STABLE)) return
+              }
+              read(expression.type)
+              allArgumentsStatic(expression)
+            }
+            null -> {
+              when (fqName) {
+                REMEMBER -> read(expression.type)
+                COMPOSABLE_LAMBDA,
+                REMEMBER_COMPOSABLE_LAMBDA -> {}
+                in STABLE_FUNCTIONS -> allArgumentsStatic(expression)
+                else ->
+                    if (!stubAttributes(callee) && callee.hasAnnotation(STABLE)) {
+                      read(expression.type)
+                      allArgumentsStatic(expression)
+                    }
+              }
+            }
+            else -> {}
+          }
+        }
+        is IrGetValue ->
+            (expression.symbol.owner as? IrVariable)
+                ?.takeIf { !it.isVar }
+                ?.initializer
+                ?.let(::isStatic)
+        else -> {}
+      }
+    }
+    allArgumentsStatic = { access ->
+      access.arguments.forEach { argument ->
+        when (argument) {
+          null -> {}
+          is IrVararg -> argument.elements.forEach { (it as? IrExpression)?.let(::isStatic) }
+          else -> isStatic(argument)
+        }
+      }
+    }
+
+    // `ComposableFunctionBodyTransformer.populateArgumentMeta`, for each argument of a composable
+    // call (receivers included) and of `remember`.
+    fun argumentMeta(argument: IrExpression) {
+      if (problem != null) return
+      stabilityOf(argument)
+      isStatic(argument)
+      when (argument) {
+        is IrGetValue ->
+            (argument.symbol.owner as? IrVariable)
+                ?.takeIf { !it.isConst && !it.isVar }
+                ?.initializer
+                ?.let(::argumentMeta)
+        is IrTypeOperatorCall ->
+            if (
+                argument.operator == IrTypeOperator.CAST ||
+                    argument.operator == IrTypeOperator.IMPLICIT_CAST
+            ) {
+              argumentMeta(argument.argument)
+            }
+        is IrVararg -> read(argument.varargElementType)
+        else -> {}
+      }
+    }
+
+    val visitor =
         object : IrElementVisitorVoidCompat() {
+          val lambdas = ArrayDeque<IrFunction>()
+
           override fun visitElement(element: IrElement) {
             if (problem != null) return
             when (element) {
-              is IrExpression -> check(element.type)
-              is IrValueDeclaration -> check(element.type)
-              is IrFunction -> check(element.returnType)
+              is IrCall ->
+                  if (element.isComposableCall()) {
+                    element.arguments.forEach { it?.let(::argumentMeta) }
+                    // The intrinsic `remember`: static by its result type.
+                    if (element.symbol.owner.fqName() == REMEMBER) read(element.type)
+                  }
+              // `ComposerLambdaMemoization.isNullOrStable`.
+              is IrCallableReference<*> -> element.arguments.forEach { it?.let(::stabilityOf) }
+              is IrGetValue ->
+                  // A value a lambda captures: memoization reads its stability.
+                  lambdas.lastOrNull()?.let { lambda ->
+                    val declaration = element.symbol.owner
+                    if (!declaration.isInside(lambda)) {
+                      read(declaration.type)
+                      stabilityOf(element)
+                    }
+                  }
               else -> {}
             }
-            if (element is IrClassReference) check(element.classType)
-            if (element is IrTypeOperatorCall) check(element.typeOperand)
-            if (element is IrMemberAccessExpression<*>)
-                element.typeArguments.forEach { it?.let(check) }
+            if (element is IrFunctionExpression) {
+              // A composable lambda's parameters get `$changed` bits.
+              if (element.isComposableLambda())
+                  element.function.parameters.forEach { read(it.type) }
+              lambdas.addLast(element.function)
+              element.acceptChildren(this, null)
+              lambdas.removeLast()
+              return
+            }
             element.acceptChildren(this, null)
           }
-        },
-        null,
-    )
+        }
+    // A composable function's parameters get `$changed` bits, and the static-ness of their
+    // default values is read; a function that is not composable is not transformed itself.
+    val composableTarget = function.hasAnnotation(COMPOSABLE)
+    for (parameter in function.parameters) {
+      if (composableTarget) read(parameter.type)
+      parameter.defaultValue?.let { default ->
+        if (composableTarget) isStatic(default.expression)
+        default.acceptChildren(visitor, null)
+      }
+    }
+    function.body?.acceptChildren(visitor, null)
     return problem
   }
 
-  private fun checkType(type: IrType, checkClass: (IrClass) -> String?): String? {
-    val simple = type as? IrSimpleType ?: return null
-    for (argument in simple.arguments) {
-      (argument as? IrTypeProjection)
-          ?.type
-          ?.let { checkType(it, checkClass) }
-          ?.let {
-            return it
-          }
+  /**
+   * The name of the class that a use of [declaration] names in bytecode, when a Kosabi stub or
+   * stand-in provides it: a member's class, or a top-level declaration's file facade. A top-level
+   * declaration whose facade is unknown counts as a stub, unless it is Kotlin's own.
+   */
+  private fun stubOwnerName(declaration: IrDeclaration): String? {
+    val property = (declaration as? IrSimpleFunction)?.correspondingPropertySymbol?.owner
+    val member = property ?: declaration
+    member.parentClassOrNull?.let { irClass ->
+      return if (isStubOrStandIn(irClass)) irClass.fqNameWhenAvailable?.asString() else null
     }
-    return (simple.classifier.owner as? IrClass)?.let(checkClass)
+    (declaration as? IrClass)?.let {
+      return if (isStubOrStandIn(it)) it.fqNameWhenAvailable?.asString() else null
+    }
+    member.fileOrNull?.let { file ->
+      return if (file.fileEntry.name in nonOwnSourcePaths) file.fileEntry.name else null
+    }
+    val source =
+        ((declaration as? IrMemberWithContainerSource)?.containerSource
+            ?: (property as? IrMemberWithContainerSource)?.containerSource)
+            as? JvmPackagePartSource
+    val facade = source?.let { (it.facadeClassName ?: it.className).internalName }
+    if (facade == null) {
+      val packageName = member.getPackageFragment().packageFqName.asString()
+      return if (packageName == "kotlin" || packageName.startsWith("kotlin.")) null
+      else "$packageName.${member.nameForStubCheck()}"
+    }
+    return if (facade in stubClassNames!!) facade.replace('/', '.') else null
+  }
+
+  private fun IrDeclaration.nameForStubCheck(): String =
+      (this as? IrDeclarationWithName)?.name?.asString() ?: "?"
+
+  private fun IrFunction.fqName(): String? =
+      (parent as? IrDeclarationParent)?.let { kotlinFqName.asString() }
+
+  private fun IrFunctionExpression.isComposableLambda(): Boolean {
+    if (function.hasAnnotation(COMPOSABLE)) return true
+    val simple = type as? IrSimpleType ?: return false
+    if (simple.annotations.any { it.type.classFqName == COMPOSABLE }) return true
+    val classId = (simple.classifier.owner as? IrClass)?.classId ?: return false
+    return classId.packageFqName == COMPOSE_INTERNAL &&
+        classId.shortClassName.asString().contains("ComposableFunction")
+  }
+
+  private sealed interface Marker {
+    data object Stable : Marker
+
+    data object None : Marker
+
+    class Unknown(val irClass: IrClass) : Marker
+  }
+
+  /** Compose's `isComposableCall`: a `@Composable` callee, or `invoke` on a composable type. */
+  private fun IrCall.isComposableCall(): Boolean {
+    val callee = symbol.owner
+    if (callee.hasAnnotation(COMPOSABLE)) return true
+    if (callee.name.asString() != "invoke") return false
+    val receiverType = dispatchReceiver?.type as? IrSimpleType ?: return false
+    if (receiverType.annotations.any { it.type.classFqName == COMPOSABLE }) return true
+    val classId = (receiverType.classifier.owner as? IrClass)?.classId ?: return false
+    return classId.packageFqName == COMPOSE_INTERNAL &&
+        classId.shortClassName.asString().contains("ComposableFunction")
+  }
+
+  private fun IrClass.isFunctionType(): Boolean {
+    val classId = classId ?: return false
+    val name = classId.shortClassName.asString()
+    return when (classId.packageFqName.asString()) {
+      "kotlin",
+      "kotlin.jvm.functions" -> FUNCTION_TYPE_NAME.matches(name)
+      "kotlin.reflect" -> K_FUNCTION_TYPE_NAME.matches(name)
+      COMPOSE_INTERNAL.asString() -> name.contains("ComposableFunction")
+      else -> false
+    }
+  }
+
+  private fun IrValueDeclaration.isInside(function: IrFunction): Boolean {
+    var parent: Any? = (this as? IrDeclaration)?.parent
+    while (parent is IrDeclaration) {
+      if (parent === function) return true
+      parent = parent.parent
+    }
+    return parent === function
   }
 
   private fun isStubOrStandIn(irClass: IrClass): Boolean {
@@ -683,6 +1059,68 @@ internal class ComposableInlineBodies(
 
   private companion object {
     val COMPOSABLE = FqName("androidx.compose.runtime.Composable")
+    val STABLE_MARKER = FqName("androidx.compose.runtime.StableMarker")
+    val COMPOSE_INTERNAL = FqName("androidx.compose.runtime.internal")
+    val ANY = ClassId(FqName("kotlin"), Name.identifier("Any"))
+    val STABLE = FqName("androidx.compose.runtime.Stable")
+    val IMMUTABLE = FqName("androidx.compose.runtime.Immutable")
+    const val REMEMBER = "androidx.compose.runtime.remember"
+    const val COMPOSABLE_LAMBDA = "androidx.compose.runtime.internal.composableLambda"
+    const val REMEMBER_COMPOSABLE_LAMBDA =
+        "androidx.compose.runtime.internal.rememberComposableLambda"
+    // Compose's `KnownStableConstructs.stableFunctions`.
+    val STABLE_FUNCTIONS = setOf(
+        "kotlin.collections.emptyList",
+        "kotlin.collections.listOf",
+        "kotlin.collections.listOfNotNull",
+        "kotlin.collections.mapOf",
+        "kotlin.collections.emptyMap",
+        "kotlin.collections.setOf",
+        "kotlin.collections.emptySet",
+        "kotlin.to",
+        "kotlinx.collections.immutable.immutableListOf",
+        "kotlinx.collections.immutable.immutableSetOf",
+        "kotlinx.collections.immutable.immutableMapOf",
+        "kotlinx.collections.immutable.persistentListOf",
+        "kotlinx.collections.immutable.persistentSetOf",
+        "kotlinx.collections.immutable.persistentMapOf",
+    )
+    // `isSpecialCaseMathOp`.
+    val MATH_OPERATORS = setOf(
+        IrStatementOrigin.PLUS,
+        IrStatementOrigin.MUL,
+        IrStatementOrigin.MINUS,
+        IrStatementOrigin.ANDAND,
+        IrStatementOrigin.OROR,
+        IrStatementOrigin.DIV,
+        IrStatementOrigin.EQ,
+        IrStatementOrigin.EQEQ,
+        IrStatementOrigin.EQEQEQ,
+        IrStatementOrigin.GT,
+        IrStatementOrigin.GTEQ,
+        IrStatementOrigin.LT,
+        IrStatementOrigin.LTEQ,
+    )
+    // Stable in `stabilityOf(IrType)` before anything else is read.
+    val SURELY_STABLE_CLASSES = listOf(
+        "Unit",
+        "String",
+        "Boolean",
+        "Char",
+        "Byte",
+        "Short",
+        "Int",
+        "Long",
+        "Float",
+        "Double",
+    )
+        .map { ClassId(FqName("kotlin"), Name.identifier(it)) }
+        .toSet()
+    val FUNCTION_TYPE_NAME = Regex("(Suspend)?Function\\d+")
+    val K_FUNCTION_TYPE_NAME = Regex("K(Suspend)?Function\\d+")
+    // Compose's `KnownStableConstructs.stableMarkers`, besides annotations marked `@StableMarker`.
+    val KNOWN_STABLE_MARKERS =
+        setOf(ClassId(FqName("com.google.errorprone.annotations"), Name.identifier("Immutable")))
     val COMPOSER = ClassId(FqName("androidx.compose.runtime"), Name.identifier("Composer"))
     val COMPOSER_PARAMETER: Name = Name.identifier("\$composer")
     const val SINGLETONS_PREFIX = "ComposableSingletons$"

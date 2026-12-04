@@ -344,8 +344,8 @@ class InlineBodyKeepability(
     // k2-jvm-abi-gen's `composableInlineBodies` option: a body that abi-gen lowers with the Compose
     // compiler's own extension (the body of a `@Composable` function, or one that holds a
     // composable lambda) may carry `@Composable` on the function, its types and its lambdas, and
-    // may
-    // hold composable lambdas. Other Compose annotations stay rejected.
+    // may hold composable lambdas; a `@Composable` function may also be `@ReadOnlyComposable`.
+    // Other Compose annotations stay rejected.
     private val composableBodies: Boolean = false,
     // Whether the body of the `actual` function of an `expect` function of this module reaches the
     // source-only ABI: the backend calls the `actual` function instead, and inlines its body. A
@@ -2272,7 +2272,12 @@ class InlineBodyKeepability(
                   isOptInArgumentMarker(element) ||
                   (composableBodies &&
                       annotationFqn(element) == COMPOSABLE &&
-                      (isComposable(function) || hasComposableLambda(function)))
+                      (isComposable(function) || hasComposableLambda(function))) ||
+                  // The Compose plugin lowers a read-only composable without groups, from the
+                  // same annotation in both compiles.
+                  (composableBodies &&
+                      annotationFqn(element) == READ_ONLY_COMPOSABLE &&
+                      isComposable(function))
           is FirWhenExpression -> !isWhenOverEnum(element) || whenMappingsReject == null
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
@@ -2552,6 +2557,7 @@ class InlineBodyKeepability(
         }
 
     const val COMPOSABLE = "androidx.compose.runtime.Composable"
+    const val READ_ONLY_COMPOSABLE = "androidx.compose.runtime.ReadOnlyComposable"
 
     /** Whether [function] is annotated `@Composable`. */
     fun isComposable(function: FirFunction): Boolean =

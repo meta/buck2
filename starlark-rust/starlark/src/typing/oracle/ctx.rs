@@ -1094,10 +1094,8 @@ impl<'a> TypingOracleCtx<'a> {
             (TyBasic::Recursive(x), y) => x.intersects_one_side(y, *self),
             (TyBasic::Structural(x), y) => Ok(x.intersects_one_side(y)),
             (TyBasic::Nominal(x), y) => Ok(x.intersects_one_side(y)),
-            // TODO: `type` takes a user-defined type whether or not its values are types.
-            (TyBasic::Type, TyBasic::Nominal(y)) => {
-                Ok(y.as_starlark_value().is_none_or(|y| y.is_type()))
-            }
+            // The values of a user-defined type are values of its Starlark type.
+            (TyBasic::Type, TyBasic::Nominal(y)) => Ok(y.base().is_type()),
             (TyBasic::Type, _) => {
                 // TODO(nga): more precise.
                 Ok(true)

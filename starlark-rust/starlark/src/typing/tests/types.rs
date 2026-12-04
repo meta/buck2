@@ -170,8 +170,7 @@ def g():
     );
 }
 
-/// What the typechecker takes where a `type` is wanted, of a record type, an enum type and
-/// their values.
+/// A record type and an enum type are types to the typechecker, and their values are not.
 #[test]
 fn test_type_and_user_defined_types() {
     let a = Assert::new();
@@ -183,13 +182,34 @@ MyEnum = enum("a", "b")
 def takes(t: type):
     pass
 
-def test(r: MyRec, e: MyEnum):
+def test():
     takes(MyRec)
     takes(MyEnum)
-    # A record and an enum value are no types, and these pass.
+"#,
+    );
+    a.fail(
+        r#"
+MyRec = record(a = int)
+
+def takes(t: type):
+    pass
+
+def test(r: MyRec):
     takes(r)
+"#,
+        "Expected type `type` but got `MyRec`",
+    );
+    a.fail(
+        r#"
+MyEnum = enum("a", "b")
+
+def takes(t: type):
+    pass
+
+def test(e: MyEnum):
     takes(e)
 "#,
+        "Expected type `type` but got `MyEnum`",
     );
 }
 

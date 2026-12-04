@@ -405,16 +405,21 @@ fn convert_sqlite_entries_to_materializer_state(
     struct DirectoryData<'a> {
         timestamp: Option<Timestamp>,
         classification: Option<ArtifactClassification>,
-        children: Vec<SqliteEntry<'a>>,
+        children: Vec<&'a SqliteEntry<'a>>,
     }
 
     let mut directories: BuckMutMap<ProjectRelativePathBuf, DirectoryData> = BuckMutMap::default();
 
     let mut results = Vec::new();
 
+    // The rows are only borrowed, so that they are all dropped together, after the state is
+    // built of copies of what it keeps of them. A row's strings are allocated next to those
+    // of the rows around it. A string moved into the state would stay there, among strings
+    // that are dropped, and keep the allocator from returning their memory.
+    //
     // On a first pass convert entries representing actual artifacts
     // and collect information about each "full"-representation directory.
-    for entry in entries {
+    for entry in &entries {
         let path = ProjectRelativePathBuf::unchecked_new(entry.path.clone().into_owned());
         if let Some(parent_artifact_path) = entry.parent_path.clone() {
             // Represents a part of directory artifact
@@ -506,7 +511,7 @@ fn convert_sqlite_entries_to_materializer_state(
 }
 
 fn convert_non_directory_sqlite_entry_to_materializer_state_entry(
-    sqlite_entry: SqliteEntry,
+    sqlite_entry: &SqliteEntry,
     last_access_time: Timestamp,
     digest_config: DigestConfig,
 ) -> buck2_error::Result<MaterializerStateEntry> {
@@ -558,7 +563,7 @@ fn digest(
 }
 
 fn convert_non_directory_sqlite_entry_to_action_directory_member(
-    sqlite_entry: SqliteEntry,
+    sqlite_entry: &SqliteEntry,
     digest_config: DigestConfig,
 ) -> buck2_error::Result<ActionDirectoryMember> {
     Ok(match sqlite_entry.artifact_type {
@@ -584,11 +589,12 @@ fn convert_non_directory_sqlite_entry_to_action_directory_member(
             let symlink = Symlink::new(
                 sqlite_entry
                     .symlink_target
+                    .as_deref()
                     .ok_or(MaterializerStateTableError::ExpectedFieldIsMissing {
                         field: "symlink_target",
                         artifact_type: sqlite_entry.artifact_type,
                     })?
-                    .into_owned()
+                    .to_owned()
                     .into(),
             );
             ActionDirectoryMember::Symlink(Arc::new(symlink))
@@ -597,11 +603,12 @@ fn convert_non_directory_sqlite_entry_to_action_directory_member(
             let external_symlink = ExternalSymlink::new(
                 sqlite_entry
                     .symlink_target
+                    .as_deref()
                     .ok_or(MaterializerStateTableError::ExpectedFieldIsMissing {
                         field: "symlink_target",
                         artifact_type: sqlite_entry.artifact_type,
                     })?
-                    .into_owned()
+                    .to_owned()
                     .into(),
                 ForwardRelativePathBuf::default(),
             )?;

@@ -45,8 +45,7 @@ pub mod sig;
 pub use representations::ViewOfRepresentations;
 
 pub use crate::environment::GlobalsStatic;
-// Re-export for const_frozen_string!, static_starlark_value!, and
-// declare_starlark_value_as_type! macro registry.
+// Re-export for the const_frozen_string! and static_starlark_value! macro registry.
 pub use crate::pagable::StaticHeapEntry;
 pub use crate::pagable::StaticValueEntry;
 // Re-exports for error types.
@@ -54,7 +53,5 @@ pub use crate::pagable::error::PagableError;
 pub use crate::values::function::NativeConstructor;
 pub use crate::values::function::NativeConstructorSink;
 pub use crate::values::types::none::NoneType;
-// Re-export for declare_starlark_value_as_type!.
-pub use crate::values::types::starlark_value_as_type::StarlarkValueAsType;
 // Re-export for TypeMatcher pagable typetag registration macro.
 pub use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;

@@ -378,3 +378,307 @@ impl<'v> StarlarkValue<'v> for CallableTypeObject {
         this.ty.hash(hasher)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use allocative::Allocative;
+    use starlark_derive::NoSerialize;
+    use starlark_derive::ProvidesStaticType;
+    use starlark_derive::StarlarkPagable;
+    use starlark_derive::Trace;
+    use starlark_derive::starlark_module;
+    use starlark_derive::starlark_value;
+
+    use crate as starlark;
+    use crate::assert::Assert;
+    use crate::environment::GlobalsBuilder;
+    use crate::values::Freeze;
+    use crate::values::FreezeResult;
+    use crate::values::Freezer;
+    use crate::values::Heap;
+    use crate::values::StarlarkValue;
+    use crate::values::Value;
+    use crate::values::ValueOf;
+    use crate::values::types::type_object::tests;
+    use crate::values::typing::TypeObject;
+    use crate::values::typing::TypeType;
+
+    #[derive(
+        derive_more::Display,
+        Debug,
+        NoSerialize,
+        Allocative,
+        ProvidesStaticType,
+        StarlarkPagable
+    )]
+    struct StarlarkCompilerArgs(#[starlark_pagable(pagable)] String);
+
+    #[starlark_value(type = "compiler_args")]
+    impl<'v> StarlarkValue<'v> for StarlarkCompilerArgs {}
+
+    #[starlark_module]
+    fn compiler_args_globals(globals: &mut GlobalsBuilder) {
+        fn compiler_args(x: &str) -> anyhow::Result<StarlarkCompilerArgs> {
+            Ok(tests::StarlarkCompilerArgs(x.to_owned()))
+        }
+
+        globals.type_symbol_as::<StarlarkCompilerArgs>("CompilerArgs");
+    }
+
+    #[test]
+    fn test_pass() {
+        let mut a = Assert::new();
+        a.globals_add(compiler_args_globals);
+        a.pass(
+            r#"
+def f(x: CompilerArgs): pass
+
+f(compiler_args("hello"))
+        "#,
+        );
+    }
+
+    #[derive(
+        derive_more::Display,
+        Debug,
+        NoSerialize,
+        Allocative,
+        ProvidesStaticType,
+        StarlarkPagable
+    )]
+    #[display("flags")]
+    struct StarlarkFlags;
+
+    #[starlark_value(type = "tools.Flags")]
+    impl<'v> StarlarkValue<'v> for StarlarkFlags {}
+
+    #[derive(
+        derive_more::Display,
+        Debug,
+        NoSerialize,
+        Allocative,
+        ProvidesStaticType,
+        StarlarkPagable
+    )]
+    #[display("point({})", _0)]
+    struct StarlarkPoint(i32);
+
+    #[starlark_value(type = "point")]
+    impl<'v> StarlarkValue<'v> for StarlarkPoint {
+        /// Makes a point.
+        #[starlark(constructor, speculative_exec_safe)]
+        fn point(#[starlark(default = 0)] x: i32) -> anyhow::Result<Self> {
+            Ok(StarlarkPoint(x))
+        }
+    }
+
+    #[test]
+    fn test_the_symbol_of_a_type_with_a_constructor_is_called_as_the_constructor() {
+        let mut a = Assert::new();
+        a.globals_add(|globals| {
+            globals.type_symbol::<StarlarkPoint>();
+            globals.type_symbol_as::<StarlarkPoint>("Point");
+        });
+        a.pass(
+            r#"
+def f(p: point) -> point:
+    return p
+
+assert_eq(str(f(point(3))), "point(3)")
+assert_eq(str(point()), "point(0)")
+assert_true(isinstance(point(1), point))
+assert_true(not isinstance(1, point))
+
+# Under another name it is the same type object.
+assert_eq(str(Point(2)), "point(2)")
+assert_eq(Point, point)
+assert_eq(repr(Point), "point")
+assert_true(isinstance(Point(1), point))
+        "#,
+        );
+        a.fail(
+            "def g(p: point): pass\ng(1)",
+            "does not match the type annotation",
+        );
+    }
+
+    #[starlark_module]
+    fn point_type(globals: &mut GlobalsBuilder) {
+        fn point_type<'v>(heap: Heap<'v>) -> anyhow::Result<ValueOf<'v, TypeType>> {
+            Ok(heap.alloc(TypeObject::<StarlarkPoint>::new()))
+        }
+    }
+
+    /// Code that makes a type object as it runs allocates it in the heap of the evaluation,
+    /// which is not frozen. It is called as the constructor there, and after it is frozen.
+    #[test]
+    fn test_a_type_object_with_a_constructor_in_an_unfrozen_heap() {
+        let mut a = Assert::new();
+        a.globals_add(|globals| {
+            globals.type_symbol::<StarlarkPoint>();
+            point_type(globals);
+        });
+        a.module(
+            "made",
+            r#"
+made = point_type()
+assert_eq(str(made(4)), "point(4)")
+assert_eq(made, point)
+assert_true(isinstance(made(4), made))
+        "#,
+        );
+        a.pass(
+            r#"
+load("made", "made")
+assert_eq(str(made(5)), "point(5)")
+        "#,
+        );
+    }
+
+    #[derive(
+        derive_more::Display,
+        Debug,
+        NoSerialize,
+        Allocative,
+        ProvidesStaticType,
+        Trace,
+        StarlarkPagable
+    )]
+    #[display("held({})", _0)]
+    struct StarlarkHeld<'v>(Value<'v>);
+
+    #[starlark_value(type = "held", alloc = complex_and_frozen)]
+    impl<'v> StarlarkValue<'v> for StarlarkHeld<'v> {
+        /// Holds a value.
+        #[starlark(constructor)]
+        fn held(x: Value<'v>) -> anyhow::Result<Self> {
+            Ok(Self(x))
+        }
+    }
+
+    impl<'v> Freeze<'v> for StarlarkHeld<'v> {
+        type Frozen<'fv> = StarlarkHeld<'fv>;
+
+        fn freeze<'fv>(self, freezer: &Freezer<'v, 'fv>) -> FreezeResult<Self::Frozen<'fv>> {
+            Ok(StarlarkHeld(freezer.freeze(self.0)?))
+        }
+    }
+
+    /// A constructor names its type as `Self` where it makes the value too, and the type may
+    /// have a lifetime.
+    #[test]
+    fn test_a_constructor_makes_a_type_with_a_lifetime_as_self() {
+        let mut a = Assert::new();
+        a.globals_add(|globals| globals.type_symbol::<StarlarkHeld>());
+        a.pass(
+            r#"
+assert_eq(str(held(3)), "held(3)")
+assert_true(isinstance(held(1), held))
+        "#,
+        );
+    }
+
+    #[starlark_module]
+    fn symbols(globals: &mut GlobalsBuilder) {
+        const flags: StarlarkFlags = StarlarkFlags;
+
+        globals.type_symbol_as::<StarlarkCompilerArgs>("Args");
+        // Called what `TYPE` says after its namespace.
+        globals.type_symbol::<StarlarkFlags>();
+    }
+
+    #[test]
+    fn test_the_symbol_of_a_type_without_a_constructor() {
+        let mut a = Assert::new();
+        a.globals_add(|globals| {
+            compiler_args_globals(globals);
+            symbols(globals);
+        });
+        a.pass(
+            r#"
+def f(x: Args, y: Flags): pass
+
+f(compiler_args("hello"), flags)
+assert_eq(str(Flags), "tools.Flags")
+assert_eq(type(Flags), "type")
+assert_true(isinstance(compiler_args("hello"), Args))
+assert_true(not isinstance(flags, Args))
+
+# Under another name it is the same type object.
+assert_eq(Args, CompilerArgs)
+assert_true(Args != Flags)
+assert_eq({Args: 1}[CompilerArgs], 1)
+        "#,
+        );
+        a.fail(
+            r#"
+def g(x: Args): pass
+
+def h():
+    g([])
+"#,
+            r#"Expected type `compiler_args` but got"#,
+        );
+    }
+
+    #[test]
+    fn test_fail_compile_time() {
+        let mut a = Assert::new();
+        a.globals_add(compiler_args_globals);
+        a.fail(
+            r#"
+def g(x: CompilerArgs): pass
+
+def h():
+    g([])
+"#,
+            r#"Expected type `compiler_args` but got"#,
+        );
+    }
+
+    #[test]
+    fn test_fail_runtime() {
+        let mut a = Assert::new();
+        a.globals_add(compiler_args_globals);
+        a.fail(
+            r#"
+def h(x: CompilerArgs): pass
+
+noop(h)(1)
+            "#,
+            r#"Value `1` of type `int` does not match the type annotation"#,
+        );
+    }
+
+    #[test]
+    fn test_unsupported_param_on_custom_type() {
+        let mut a = Assert::new();
+        a.globals_add(compiler_args_globals);
+        a.fail(
+            r#"
+def f(x: CompilerArgs[int]): pass
+"#,
+            "does not support type parameters",
+        );
+    }
+
+    #[test]
+    fn test_supported_param_list() {
+        let a = Assert::new();
+        a.pass(
+            r#"
+def f(x: list[str]): pass
+"#,
+        );
+    }
+
+    #[test]
+    fn test_supported_param_dict() {
+        let a = Assert::new();
+        a.pass(
+            r#"
+def f(x: dict[str, int]): pass
+"#,
+        );
+    }
+}

@@ -198,8 +198,9 @@ pub fn recursive_ty<T: StarlarkRecursiveType>() -> Ty {
 /// contain itself, and it does not compile: the marker's `Get` is the expression's, which
 /// would contain itself as well.
 ///
-/// The declaration gives the marker a function `global()`, the value that stands for the type
-/// in Starlark, to set in a `GlobalsBuilder` under the name.
+/// The declaration gives the type a symbol:
+/// [`GlobalsBuilder::type_symbol`](crate::environment::GlobalsBuilder::type_symbol) sets the
+/// global that names it in Starlark.
 #[macro_export]
 macro_rules! starlark_recursive_type {
     (
@@ -307,18 +308,5 @@ macro_rules! starlark_recursive_type {
                     <$marker as $crate::values::recursive_type::StarlarkRecursiveType>::RECURSIVE_TYPE,
                 );
         }
-
-        const _: () = {
-            $crate::declare_starlark_value_as_type!(TYPE, $marker, new_recursive);
-
-            impl $marker {
-                /// The value that stands for this type in Starlark.
-                // Not every recursive type is given a global through it.
-                #[allow(dead_code)]
-                $vis fn global() -> $crate::values::starlark_value_as_type::StarlarkValueAsType<$marker> {
-                    TYPE
-                }
-            }
-        };
     };
 }

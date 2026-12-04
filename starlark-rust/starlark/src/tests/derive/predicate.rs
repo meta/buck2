@@ -54,6 +54,7 @@ use crate::values::predicate::StarlarkPredicate;
 use crate::values::string::StarlarkStr;
 use crate::values::tuple::StarlarkTuple;
 use crate::values::types::list::value::ListData;
+use crate::values::typing::TypeObject;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// What a shape is used through.
@@ -642,10 +643,15 @@ def test(shape: Shape):
     );
 }
 
-/// The value that stands for the type is documented by the declaration.
+/// The type object of the type is documented by the declaration.
 #[test]
 fn test_docs() {
-    let DocItem::Type(doc) = StarlarkShape::global().to_value().documentation() else {
+    let doc = Heap::temp(|heap| {
+        heap.alloc(TypeObject::<StarlarkShape>::new())
+            .to_value()
+            .documentation()
+    });
+    let DocItem::Type(doc) = doc else {
         panic!("a predicate type is documented as a type");
     };
     let docs = doc.docs.unwrap();
@@ -847,10 +853,15 @@ assert_false(isinstance([], Flags))
     );
 }
 
-/// The value that stands for a recursive type is documented by the declaration.
+/// The type object of a recursive type is documented by the declaration.
 #[test]
 fn test_recursive_type_docs() {
-    let DocItem::Type(doc) = StarlarkShapes::global().to_value().documentation() else {
+    let doc = Heap::temp(|heap| {
+        heap.alloc(TypeObject::<StarlarkShapes>::new())
+            .to_value()
+            .documentation()
+    });
+    let DocItem::Type(doc) = doc else {
         panic!("a recursive type is documented as a type");
     };
     assert_eq!("A shape, or a list of these.", doc.docs.unwrap().summary);
@@ -861,8 +872,9 @@ fn test_recursive_type_docs() {
 #[test]
 fn test_recursive_type_expression_names_its_lifetime() {
     assert_eq!("Ints", StarlarkInts::starlark_type_repr().to_string());
-    assert_eq!("Ints", StarlarkInts::global().to_value().to_string());
     Heap::temp(|heap| {
+        let ints = heap.alloc(TypeObject::<StarlarkInts>::new());
+        assert_eq!("Ints", ints.to_value().to_string());
         let nested = heap.alloc(AllocList([heap.alloc(AllocList([1i32, 2]))]));
         assert!(ValueOf::<StarlarkInts>::new(nested.to_value()).is_some());
         assert!(ValueOf::<StarlarkInts>::new(heap.alloc(1i32).to_value()).is_some());

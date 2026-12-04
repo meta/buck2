@@ -2387,43 +2387,6 @@ fn test_static_heap_paging_does_not_poison_inline_serialization() -> crate::Resu
     Ok(())
 }
 
-/// Phantom type used only as the `T` of `StarlarkValueAsType<T>` in the
-/// round-trip test below. Never allocated on a heap.
-#[derive(
-    Debug,
-    Display,
-    Allocative,
-    ProvidesStaticType,
-    NoSerialize,
-    StarlarkPagable
-)]
-#[display("AsTypeRoundTripTestType")]
-struct AsTypeRoundTripTestType;
-
-#[starlark_value(type = "AsTypeRoundTripTestType")]
-impl<'v> StarlarkValue<'v> for AsTypeRoundTripTestType {}
-
-crate::declare_starlark_value_as_type!(AS_TYPE_RT_STATIC, AsTypeRoundTripTestType);
-
-#[test]
-fn test_starlark_value_as_type_round_trip() -> crate::Result<()> {
-    let heap = ErasingHeap::new();
-    let static_fv = AS_TYPE_RT_STATIC.to_value();
-    let root = heap.alloc_ref_data(7, static_fv);
-    let heap_ref = heap.into_ref_named(TestHeapName::heap_name(
-        "test_starlark_value_as_type_round_trip",
-    ));
-
-    let restored = round_trip_owned(heap_ref, root)?;
-    let ref_data: &RefData = restored.as_ref().value().downcast_ref::<RefData>().unwrap();
-    assert_eq!(ref_data.label, 7);
-    assert_eq!(
-        ref_data.target.ptr_value().ptr_value_untagged(),
-        static_fv.ptr_value().ptr_value_untagged(),
-    );
-    Ok(())
-}
-
 // ============================================================================
 // Arc<T> blanket: starlark-only T, plain `Arc<T>` field — round-trips through
 // the `Arc<T>: StarlarkSerialize` blanket, no manual bridge.

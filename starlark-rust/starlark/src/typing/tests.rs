@@ -74,7 +74,7 @@ struct TypeCheck {
     loads: HashMap<String, (Interface, FrozenModule)>,
 }
 
-/// A simple custom type for testing `StarlarkValueAsType` parameterization errors.
+/// A simple custom type for testing the error of a type object that is given type parameters.
 #[derive(
     derive_more::Display,
     Debug,

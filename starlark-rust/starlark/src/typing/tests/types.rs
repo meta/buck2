@@ -77,7 +77,7 @@ def f(x: str[int]):
 }
 
 #[test]
-fn test_starlark_value_as_type_unsupported_param() {
+fn test_type_without_constructor_unsupported_param() {
     let mut a = Assert::new();
     a.globals_add(register_typecheck_globals);
     a.fail(

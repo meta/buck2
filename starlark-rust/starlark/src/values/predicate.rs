@@ -36,7 +36,8 @@
 //!
 //! `StarlarkCmdArgsLike` is then a [`StarlarkTypeExpr`] whose [`Get`](StarlarkTypeExpr::Get)
 //! is the trait object, so `ValueOf<'v, StarlarkCmdArgsLike>` is a parameter, a field and a
-//! handle, and `StarlarkCmdArgsLike::global()` is the value that names the type in Starlark.
+//! handle, and `globals.type_symbol::<StarlarkCmdArgsLike>()` sets the global that names the
+//! type in Starlark.
 //!
 //! A type is a member by a conversion from a value of it to the predicate's handle, written in
 //! its own `#[starlark_value]` block:
@@ -392,9 +393,9 @@ fn upstream_handle_out_of_line<'v, P: StarlarkPredicate>(
 ///   order written.
 ///
 /// This declares the marker as a [`StarlarkTypeExpr`](crate::values::StarlarkTypeExpr) whose
-/// `Get` is the handle, makes the handle a parameter binding, and gives the marker a
-/// function `global()`, the value that stands for the type in Starlark, to set in a
-/// `GlobalsBuilder` under the name.
+/// `Get` is the handle, makes the handle a parameter binding, and gives the type a symbol:
+/// [`GlobalsBuilder::type_symbol`](crate::environment::GlobalsBuilder::type_symbol) sets the
+/// global that names it in Starlark.
 #[macro_export]
 macro_rules! starlark_predicate_type {
     (
@@ -494,18 +495,5 @@ macro_rules! starlark_predicate_type {
                     <$marker as $crate::values::predicate::StarlarkPredicate>::PREDICATE,
                 );
         }
-
-        const _: () = {
-            $crate::declare_starlark_value_as_type!(TYPE, $marker, new_predicate);
-
-            impl $marker {
-                /// The value that stands for this type in Starlark.
-                // Not every predicate type is given a global.
-                #[allow(dead_code)]
-                $vis fn global() -> $crate::values::starlark_value_as_type::StarlarkValueAsType<$marker> {
-                    TYPE
-                }
-            }
-        };
     };
 }

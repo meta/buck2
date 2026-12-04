@@ -1271,6 +1271,12 @@ class InlineBodyKeepability(
         if (declaration is FirFunction && isCandidate(declaration) && isKeepable(declaration)) {
           continue
         }
+        // An earlier function that inlines shaped bodies lowers real as a numbering donor (see
+        // [transitiveNumberingDonors]), which takes its numbers itself: a replay would take them
+        // twice.
+        if (declaration is FirFunction && collectNumberingChains(declaration.body).isNotEmpty()) {
+          continue
+        }
         val reason = numberingReplayRejectReason(declaration, function) ?: continue
         return "not lowerable: $shape; an earlier `$name`, whose body the source-only ABI does " +
             "not keep, takes the first numbers of $numbers, which the source-only ABI cannot " +

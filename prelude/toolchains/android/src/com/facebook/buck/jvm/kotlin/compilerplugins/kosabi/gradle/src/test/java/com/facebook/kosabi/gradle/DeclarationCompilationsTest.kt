@@ -18,9 +18,11 @@ import org.gradle.api.internal.project.ProjectInternal
 import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
@@ -31,6 +33,22 @@ import org.junit.jupiter.api.io.TempDir
  */
 class DeclarationCompilationsTest {
   @TempDir lateinit var tmpDir: Path
+
+  /** Jars carry the marker unless a test says otherwise; [probed] lists the probed jars. */
+  private val probed = ArrayList<String>()
+
+  @BeforeEach
+  fun markedJars() {
+    KosabiKmpAbi.probeForTests = { jar ->
+      probed.add(jar.name)
+      null
+    }
+  }
+
+  @AfterEach
+  fun realProbe() {
+    KosabiKmpAbi.probeForTests = null
+  }
 
   /**
    * `:lib` with a compilation `decls` whose classes its main compilation reads as `compileOnly`, as
@@ -201,6 +219,29 @@ class DeclarationCompilationsTest {
     assertThrows<GradleException> { KosabiPlugin.declarationCompilations("a:decls") }
     assertThrows<GradleException> { KosabiPlugin.declarationCompilations(":a:") }
     assertThrows<GradleException> { KosabiPlugin.declarationCompilations(":a:x,:a:y") }
+  }
+
+  @Test
+  fun declarationsOnAJarWithoutTheMarkerFail() {
+    KosabiKmpAbi.probeForTests = { jar -> "${jar.name} carries no marker" }
+    val e =
+        assertThrows<Exception> {
+          lib("kosabi.declarationCompilations=:lib:decls", multiplatform = false)
+        }
+    assertTrue(
+        causes(e).any {
+          it.message ==
+              "kosabi: :lib: kosabi.declarationCompilations needs Kosabi with the W4 fixes " +
+                  "(kosabi-kmp-abi-v1): k2-jvm-abi-gen.jar carries no marker"
+        },
+        e.toString(),
+    )
+  }
+
+  @Test
+  fun aKotlinJvmModuleWithoutThePropertyRunsNoProbe() {
+    lib("", multiplatform = false)
+    assertEquals(emptyList<String>(), probed)
   }
 
   private fun causes(e: Throwable): Sequence<Throwable> = generateSequence(e) { it.cause }

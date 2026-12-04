@@ -120,6 +120,15 @@ sets, with the fragments, refines edges and options its compile uses) gets the A
 Mode `class` only consumes. A multiplatform module takes modes `flat`, `abidep`, `chained` and
 `class` only, and its ABI fails rather than stub a sibling: list such siblings as `abidep`.
 
+Mode `abidep` on a multiplatform module needs Kosabi jars with the W4 fixes: an older
+`k2-jvm-abi-gen.jar` writes wrong ABIs without an error (an older stdlib `$default` body folded a
+default to 0). When the plugin configures such a module, it resolves the ABI's compiler and probes
+the jar for the marker `kosabi-kmp-abi-v<N>` (N >= 1) in the value description of abi-gen's
+`outputDir` option. It fails the configuration with "needs Kosabi with the W4 fixes
+(kosabi-kmp-abi-v1)" when the marker is missing or the probe fails. The configuration cache runs
+the probe again before it reuses an entry.
+A build without this mode or `kosabi.declarationCompilations` (below) runs no probe.
+
 A target whose jar also holds the classes of further compilations lists them after a `+`:
 `kotlin-stdlib=abidep+mainJdk7,mainJdk8`. Each gets its own ABI task
 (`kosabi<Target><Compilation>Abi`), which reads the ABIs of the listed compilations it is
@@ -142,6 +151,10 @@ ABI reads fails the configuration (a reused configuration cache entry skips thes
 leaves out the compilation's compiler plugins, so name only declarations that need none. Each ABI
 that reads the classes compiles them again on each run: name only a few small files. Draft ABIs
 (`wave`) still read the classes.
+
+`kosabi.declarationCompilations` needs Kosabi jars with the W4 fixes too: each ABI whose compile
+classpath carries the declarations' classes probes its `k2-jvm-abi-gen.jar` as mode `abidep` does
+(above), also in Kotlin JVM modules and draft ABIs.
 
 ## Properties
 

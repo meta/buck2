@@ -1564,6 +1564,20 @@ abstract class KosabiPlugin : Plugin<Project> {
                 "org.jetbrains.kotlin:kotlin-compiler-embeddable:" + kotlinVersion,
             ),
         )
+    val kmpFeature =
+        when {
+          unit.declarations.isNotEmpty() -> DECLARATION_COMPILATIONS
+          unit.multiplatform && isAbiDep(moduleMode) -> "mode abidep on a multiplatform module"
+          else -> null
+        }
+    if (kmpFeature != null) {
+      KosabiKmpAbi.require(
+          project,
+          kmpFeature,
+          pluginJars.get(),
+          compiler,
+      )
+    }
 
     val compileKotlin = unit.compileKotlin
     // Resolved now, in `afterEvaluate`, not in the task's configuration action: realization at

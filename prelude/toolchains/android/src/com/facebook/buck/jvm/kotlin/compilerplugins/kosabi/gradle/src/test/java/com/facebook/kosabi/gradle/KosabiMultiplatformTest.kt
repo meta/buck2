@@ -18,16 +18,34 @@ import org.gradle.api.attributes.LibraryElements
 import org.gradle.api.internal.project.ProjectInternal
 import org.gradle.testfixtures.ProjectBuilder
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 
 class KosabiMultiplatformTest {
   @TempDir lateinit var tmpDir: Path
+
+  /** Jars carry the marker unless a test says otherwise; [probed] lists the probed jars. */
+  private val probed = ArrayList<String>()
+
+  @BeforeEach
+  fun markedJars() {
+    KosabiKmpAbi.probeForTests = { jar ->
+      probed.add(jar.name)
+      null
+    }
+  }
+
+  @AfterEach
+  fun realProbe() {
+    KosabiKmpAbi.probeForTests = null
+  }
 
   /** `:lib`, a multiplatform module with a JVM target, under a root whose modes file is [modes]. */
   private fun multiplatformLib(
@@ -275,6 +293,29 @@ class KosabiMultiplatformTest {
         causes(e).any { it.message?.contains("only a multiplatform JVM target") == true },
         e.toString(),
     )
+  }
+
+  @Test
+  fun abidepOnAJarWithoutTheMarkerFails() {
+    KosabiKmpAbi.probeForTests = { jar -> "${jar.name} carries no marker" }
+    val e = assertThrows<Exception> { multiplatformLib("lib=abidep\n") }
+    assertTrue(
+        causes(e).any {
+          it.message ==
+              "kosabi: :lib: mode abidep on a multiplatform module needs Kosabi with the W4 " +
+                  "fixes (kosabi-kmp-abi-v1): k2-jvm-abi-gen.jar carries no marker"
+        },
+        e.toString(),
+    )
+  }
+
+  @Test
+  fun onlyAbidepProbesTheJar() {
+    multiplatformLib("lib=flat\n")
+    multiplatformLib(null)
+    assertEquals(emptyList<String>(), probed)
+    multiplatformLib("lib=abidep\n")
+    assertEquals(listOf("k2-jvm-abi-gen.jar"), probed)
   }
 
   private fun causes(e: Throwable): Sequence<Throwable> = generateSequence(e) { it.cause }

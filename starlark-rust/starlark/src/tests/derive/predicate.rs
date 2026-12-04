@@ -638,6 +638,37 @@ def test(shape: Shape):
     );
 }
 
+/// What the typechecker says to an operation on a value of a type that values of any nominal
+/// type may be of: a predicate type, a recursive type, a callable, an iterable, `type`.
+#[test]
+fn test_operations_on_open_types() {
+    let mut a = Assert::new();
+    a.globals_add(shape_globals);
+    for ty in [
+        "Shape",
+        "Shapes",
+        "typing.Callable",
+        "typing.Iterable",
+        "type",
+    ] {
+        let test = |operation: &str| format!("def test(x: {ty}):\n    {operation}\n");
+        a.pass(&test("x.attr"));
+        a.pass(&test("x[0]"));
+        a.pass(&test("x + 1"));
+        a.pass(&test("1 in x"));
+        a.fail(&test("-x"), "Unary operator `-` is not available");
+        a.fail(&test("x[1:]"), "does not have [::] operator");
+        a.fail(&test("1 + x"), "Binary operator `+` is not available");
+        a.fail(&test("1 * x"), "Binary operator `*` is not available");
+        a.fail(&test("1 - x"), "Binary operator `-` is not available");
+    }
+    // `typing.Any` on the right of an operator that the left side does not have.
+    a.fail(
+        "def test(x):\n    None + x\n",
+        "Binary operator `+` is not available",
+    );
+}
+
 /// The type object of the type is documented by the declaration.
 #[test]
 fn test_docs() {

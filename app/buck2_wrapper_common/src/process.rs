@@ -12,6 +12,11 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[cfg(unix)]
+use nix::sys::signal::SigSet;
+#[cfg(unix)]
+use nix::sys::signal::Signal;
+
 /// Creates a command that does not show a window on Windows.
 pub fn background_command<S: AsRef<OsStr>>(program: S) -> Command {
     // ast-grep-ignore: rust/buck2-no-command-new
@@ -66,6 +71,21 @@ pub fn restore_process_name_after_exec() {
             return;
         };
         set_process_name(name.strip_suffix(" (deleted)").unwrap_or(name));
+    }
+}
+
+/// Unblocks `SIGCHLD` on the calling thread.
+///
+/// Call while the process is still single-threaded so worker threads and child processes inherit
+/// an unblocked `SIGCHLD`. On macOS, `tokio::process` waits for `SIGCHLD` to reap children, and
+/// callers on GCD workqueues (such as XPC services or Swift concurrency) spawn children with
+/// `SIGCHLD` blocked.
+pub fn unblock_sigchld() {
+    #[cfg(unix)]
+    {
+        let mut set = SigSet::empty();
+        set.add(Signal::SIGCHLD);
+        let _ignored = set.thread_unblock();
     }
 }
 

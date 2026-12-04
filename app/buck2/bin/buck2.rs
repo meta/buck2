@@ -196,6 +196,7 @@ fn exec_with_logging(
 // will start up their own tokio runtime.
 fn main() -> ! {
     buck2_wrapper_common::restore_process_name_after_exec();
+    buck2_wrapper_common::unblock_sigchld();
 
     // Enable sampling early so the side table exists before the daemon forks
     // (fork copies the heap). The dump watcher is started later, post-fork, in

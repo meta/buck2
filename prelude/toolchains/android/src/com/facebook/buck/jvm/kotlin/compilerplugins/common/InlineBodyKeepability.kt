@@ -74,10 +74,12 @@ import org.jetbrains.kotlin.fir.expressions.FirWrappedArgumentExpression
 import org.jetbrains.kotlin.fir.expressions.FirWrappedDelegateExpression
 import org.jetbrains.kotlin.fir.expressions.impl.FirContractCallBlock
 import org.jetbrains.kotlin.fir.expressions.resolvedArgumentMapping
+import org.jetbrains.kotlin.fir.moduleData
 import org.jetbrains.kotlin.fir.references.FirErrorNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedErrorReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.resolve.diagnostics.ConeVisibilityError
+import org.jetbrains.kotlin.fir.resolve.providers.FirProvider
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
 import org.jetbrains.kotlin.fir.resolve.transformers.isArrayConstructorWithLambda
@@ -1887,14 +1889,15 @@ class InlineBodyKeepability(
         when (symbol) {
           is FirClassLikeSymbol<*> ->
               if (symbol.origin.fromSource) {
-                session.firProvider.getFirClassifierContainerFileIfAny(symbol)
+                firProviderOf(symbol).getFirClassifierContainerFileIfAny(symbol)
               } else {
                 null
               }
           is FirCallableSymbol<*> -> {
             val callable = symbol.unwrapFakeOverrides()
             if (callable.origin.fromSource && callable.callableId?.classId?.isLocal != true) {
-              runCatching { session.firProvider.getFirCallableContainerFile(callable) }.getOrNull()
+              runCatching { firProviderOf(callable).getFirCallableContainerFile(callable) }
+                  .getOrNull()
             } else {
               null
             }
@@ -1939,11 +1942,27 @@ class InlineBodyKeepability(
     if (origin is FirDeclarationOrigin.Plugin) return false
     val file =
         when (symbol) {
-          is FirClassLikeSymbol<*> -> session.firProvider.getFirClassifierContainerFileIfAny(symbol)
-          is FirCallableSymbol<*> -> session.firProvider.getFirCallableContainerFile(symbol)
+          is FirClassLikeSymbol<*> ->
+              firProviderOf(symbol).getFirClassifierContainerFileIfAny(symbol)
+          is FirCallableSymbol<*> -> firProviderOf(symbol).getFirCallableContainerFile(symbol)
           else -> null
         }
     return file != null && !isStubFile(file)
+  }
+
+  // A multiplatform compilation analyzes each fragment (`commonMain`, `jvmMain`) in its own
+  // session, and the backend emits them all as one module. A declaration of a fragment that this
+  // one refines is a source of the module whose file only that fragment's provider knows.
+  private fun firProviderOf(symbol: FirBasedSymbol<*>): FirProvider {
+    val moduleData = symbol.moduleData
+    return if (
+        moduleData != session.moduleData &&
+            moduleData in session.moduleData.allDependsOnDependencies
+    ) {
+      moduleData.session.firProvider
+    } else {
+      session.firProvider
+    }
   }
 
   // Use-site enhanced copies of Java members carry no module info; attribute to the owner class.

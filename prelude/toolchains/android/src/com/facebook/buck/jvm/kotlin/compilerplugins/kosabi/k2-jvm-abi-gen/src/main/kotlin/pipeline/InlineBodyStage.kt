@@ -124,6 +124,7 @@ import org.jetbrains.kotlin.ir.expressions.IrFunctionExpression
 import org.jetbrains.kotlin.ir.expressions.IrGetEnumValue
 import org.jetbrains.kotlin.ir.expressions.IrGetField
 import org.jetbrains.kotlin.ir.expressions.IrGetValue
+import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrWhen
 import org.jetbrains.kotlin.ir.expressions.impl.IrConstImpl
@@ -684,6 +685,7 @@ internal class InlineBodyStage : AbiGenStage {
               },
               null,
           )
+          dropBodiesWithUnboundCallees(messageCollector)
           recordWhenMappingsOrders(moduleFragment, pluginContext, messageCollector, inlineDisabled)
         }
       }
@@ -1629,6 +1631,51 @@ internal class InlineBodyStage : AbiGenStage {
         }
       }
     }
+  }
+
+  /**
+   * A restored body whose callee neither the conversion, [resolveFakeOverrideSymbols] nor
+   * [bindCallee] bound (a fake override of the real stdlib's `commonMain`) crashes the backend's
+   * lowerings ("should not be called"). Such a body is given up with the callee named, and the IR
+   * stripper empties it, as it does every body that is not restored. A function without FIR has no
+   * draft throwing body, so its emptied body fails the compilation.
+   */
+  internal fun dropBodiesWithUnboundCallees(messageCollector: MessageCollector) {
+    for (function in restoredIrFunctions.toList()) {
+      val callee = unboundCallee(function) ?: continue
+      restoredIrFunctions -= function
+      val reason = "its IR calls a symbol that nothing bound ($callee)"
+      val firFunction = firFunctionOf(function)
+      if (firFunction == null) {
+        messageCollector.report(
+            CompilerMessageSeverity.ERROR,
+            "Kosabi inline bodies: the body of inline function `${function.kotlinFqName}` " +
+                "cannot be kept in the source-only ABI: $reason. Its callers would inline an " +
+                "empty body.",
+        )
+        continue
+      }
+      keptFirFunctions -= firFunction
+      skipBody(messageCollector, functionDisplayName(firFunction), reason, firFunction)
+    }
+  }
+
+  private fun unboundCallee(function: IrSimpleFunction): String? {
+    var found: String? = null
+    function.body?.acceptChildren(
+        object : IrElementVisitorVoidCompat() {
+          override fun visitElement(element: IrElement) {
+            if (found != null) return
+            if (element is IrMemberAccessExpression<*>) {
+              val symbol = element.symbol
+              if (runCatching { symbol.owner }.isFailure) found = "$symbol"
+            }
+            element.acceptChildren(this, null)
+          }
+        },
+        null,
+    )
+    return found
   }
 
   private fun collectActuals(declarations: List<FirDeclaration>, rule: InlineBodyKeepability) {

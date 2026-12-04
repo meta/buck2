@@ -214,7 +214,7 @@ stacker = "0.1.25"
 static_assertions = "1.1.0"
 strsim = "0.11.1"
 strum = { version = "0.28.0", features = ["derive"] }
-syn = { version = "3.0.9", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
+syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 sync_wrapper = "1.0.2"
 synstructure = "0.14.0"
 sys-info = "0.9.1"

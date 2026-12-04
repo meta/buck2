@@ -802,7 +802,28 @@ class InlineBodyKeepability(
    * suspend-function types: all fall back to null (fail closed). Unsigned and value-class
    * parameters are rejected before mapping (see [hasMangledParamType]).
    */
+  /**
+   * The bounds of the type parameters in scope of the descriptor [jvmDescriptor] builds, by name: a
+   * type variable's lookup tag names it, and not every compiler version reaches its symbol from the
+   * tag.
+   */
+  private var typeParameterBounds: Map<Name, List<ConeKotlinType>> = emptyMap()
+
   private fun jvmDescriptor(function: FirFunction): String? {
+    val outer = typeParameterBounds
+    val owner = function.symbol.callableId?.classId?.let(::regularClass)
+    typeParameterBounds =
+        (owner?.typeParameters.orEmpty() + function.typeParameters).associate { parameter ->
+          parameter.symbol.name to parameter.symbol.resolvedBounds.map { it.coneType }
+        }
+    try {
+      return jvmDescriptorInScope(function)
+    } finally {
+      typeParameterBounds = outer
+    }
+  }
+
+  private fun jvmDescriptorInScope(function: FirFunction): String? {
     // Context parameters are not mapped: fail closed until their order is proven.
     if (function.contextParameters.isNotEmpty()) return null
     // An unsigned or value-class parameter mangles the JVM name with an unpredictable hash.
@@ -976,6 +997,17 @@ class InlineBodyKeepability(
         is ConeDefinitelyNotNullType ->
             jvmTypeDescriptorInner(type.original, isReturn, false, isArrayComponent)
         is ConeErrorType -> null
+        // A type variable erases to its bound, as a generic argument (`Object` without one). More
+        // than one bound fails closed: the erasure picks one by kind.
+        is ConeTypeParameterType -> {
+          val bounds = typeParameterBounds[type.lookupTag.name]
+          when (bounds?.size) {
+            null -> null
+            0 -> "Ljava/lang/Object;"
+            1 -> jvmTypeDescriptorInner(bounds.single(), false, true, true)
+            else -> null
+          }
+        }
         is ConeClassLikeType -> {
           val classId = type.lookupTag.classId
           if (classId.isLocal) return null

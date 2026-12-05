@@ -559,4 +559,93 @@ public class KotlincStepTest {
   private static AbsPath path(String relativePath) {
     return TEST_ROOT.resolve(relativePath);
   }
+
+  @Test
+  public void effectiveJvmDefaultModeReadsLastFlagAndNormalizesLegacyNames() {
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xlambdas=class")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=no-compatibility")));
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=enable")));
+    assertEquals(
+        "disable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=disable")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=all")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=all-compatibility")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default=no-compatibility", "-jvm-default=enable")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=compatibility")));
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default=bogus")));
+  }
+
+  @Test
+  public void effectiveJvmDefaultModeReadsTheTwoTokenForm() {
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default", "no-compatibility")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default", "no-compatibility", "-jvm-default=enable")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of(
+                "-Xjvm-default=all-compatibility", "-jvm-default", "no-compatibility")));
+    assertEquals(
+        "enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default", "bogus")));
+    assertEquals("enable", KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-jvm-default")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default", "all")));
+    assertEquals(
+        "disable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-Xjvm-default", "disable")));
+  }
+
+  @Test
+  public void effectiveJvmDefaultModeSkipsEmptyArgumentsAndResetsOnEmptyValues() {
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default", "", "no-compatibility")));
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-jvm-default=")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(ImmutableList.of("-Xjvm-default=", "-jvm-default=")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default=no-compatibility", "-jvm-default=")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-Xjvm-default=")));
+  }
+
+  @Test
+  public void effectiveJvmDefaultModePrefersTheCurrentFlagOverTheLegacyOne() {
+    assertEquals(
+        "no-compatibility",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-jvm-default=no-compatibility", "-Xjvm-default=all-compatibility")));
+    assertEquals(
+        "enable",
+        KotlincStep.effectiveJvmDefaultMode(
+            ImmutableList.of("-Xjvm-default=all", "-jvm-default", "enable")));
+  }
 }

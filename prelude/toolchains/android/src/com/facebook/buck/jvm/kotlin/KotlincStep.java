@@ -693,6 +693,8 @@ public class KotlincStep implements IsolatedStep {
             Optional.ofNullable(
                 resolvedKosabiPluginOptionPath.get(
                     KosabiConfig.PROPERTY_KOSABI_APPLICABILITY_CELL_ROOT))));
+    addApplicabilityPluginOption(
+        builder, "jvm-default-mode", effectiveJvmDefaultMode(extraArguments));
     if (kotlincMode instanceof KotlincMode.Incremental) {
       // The plugin keeps its cross-file ledger next to the rest of the incremental state.
       AbsPath incrementalStateDir =
@@ -717,6 +719,69 @@ public class KotlincStep implements IsolatedStep {
           "Structured Kosabi applicability was enabled, but the plugin path is missing");
     }
     return plugin;
+  }
+
+  /**
+   * Effective {@code -jvm-default} mode for the Kosabi applicability plugin, as kotlinc resolves it
+   * from the command line this step builds: the last {@code -jvm-default} value, else the last
+   * legacy {@code -Xjvm-default} value (the current flag wins whatever the order), each in its
+   * {@code -name=value} or two-token {@code -name value} form, normalized to kotlinc's current mode
+   * names. Empty arguments are dropped as the command line drops them, and an empty value resets
+   * its flag to unset. Absent means kotlinc's default, {@code enable}; every mode but {@code
+   * no-compatibility} generates {@code $DefaultImpls}.
+   */
+  @VisibleForTesting
+  static String effectiveJvmDefaultMode(ImmutableList<String> extraArguments) {
+    ImmutableList<String> args =
+        extraArguments.stream()
+            .filter(arg -> !arg.isEmpty())
+            .collect(ImmutableList.toImmutableList());
+    String current = null;
+    String legacy = null;
+    for (int i = 0; i < args.size(); i++) {
+      String arg = args.get(i);
+      String value;
+      boolean isCurrent;
+      if (arg.equals("-jvm-default") || arg.equals("-Xjvm-default")) {
+        if (i + 1 == args.size()) {
+          break;
+        }
+        value = args.get(++i);
+        isCurrent = arg.equals("-jvm-default");
+      } else if (arg.startsWith("-jvm-default=")) {
+        value = arg.substring("-jvm-default=".length());
+        isCurrent = true;
+      } else if (arg.startsWith("-Xjvm-default=")) {
+        value = arg.substring("-Xjvm-default=".length());
+        isCurrent = false;
+      } else {
+        continue;
+      }
+      String resolved = value.isEmpty() ? null : value;
+      if (isCurrent) {
+        current = resolved;
+      } else {
+        legacy = resolved;
+      }
+    }
+    String value = current != null ? current : legacy;
+    if (value == null) {
+      return "enable";
+    }
+    switch (value) {
+      case "all":
+        return "no-compatibility";
+      case "all-compatibility":
+        return "enable";
+      case "disable":
+      case "enable":
+      case "no-compatibility":
+        return value;
+      default:
+        // kotlinc rejects any other value and fails the compile itself; resolve it to the default
+        // so the plugin option stays valid and the plugin never fails first.
+        return "enable";
+    }
   }
 
   @VisibleForTesting

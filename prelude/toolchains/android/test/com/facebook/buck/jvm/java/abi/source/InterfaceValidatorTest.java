@@ -1889,15 +1889,9 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
   }
 
   @Test
-  public void testInheritedMemberCheckDoesNotEnableLegacyAnnotationOrConstantChecks()
-      throws IOException {
+  public void testReducedClasspathCheckDoesNotRequireAnnotationRules() throws IOException {
     taskListenerFactory.setInheritedMemberTypesOnly(true);
-    withClasspath(
-        ImmutableMap.of(
-            "com/facebook/bar/Bar.java",
-            "package com.facebook.bar; public class Bar { public static final int VALUE = 1; }"));
-    compileWithValidation(
-        "import com.facebook.bar.Bar; @interface Foo { int value() default Bar.VALUE; }");
+    compileWithValidation("@interface Foo { int value() default 1; }");
     assertNoErrors();
   }
 

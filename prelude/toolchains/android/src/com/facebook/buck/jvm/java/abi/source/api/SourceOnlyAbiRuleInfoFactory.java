@@ -21,7 +21,11 @@ import org.jspecify.annotations.Nullable;
 public interface SourceOnlyAbiRuleInfoFactory {
   SourceOnlyAbiRuleInfo create(JavaFileManager fileManager);
 
-  /** Opt in only when the actual reduced dependency classpath is available. */
+  /**
+   * Opt in only when the actual reduced dependency classpath is available. Enables both the
+   * inherited member type check ({@code KOSABI_JASABI_MISSING_SUPERTYPES}) and the constant
+   * provider check ({@code SOURCE_ONLY_ABI_MISSING_CONSTANT_PROVIDERS}).
+   */
   default boolean shouldValidateInheritedMemberTypes() {
     return false;
   }

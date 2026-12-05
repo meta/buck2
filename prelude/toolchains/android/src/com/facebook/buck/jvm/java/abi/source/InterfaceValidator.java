@@ -18,12 +18,15 @@ import com.facebook.infer.annotation.Nullsafe;
 import com.sun.source.tree.AnnotationTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.Scope;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.VariableTree;
 import com.sun.source.util.TreePath;
+import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.Trees;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -33,10 +36,12 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
@@ -83,7 +88,7 @@ class InterfaceValidator {
   private final SourceOnlyAbiRuleInfo ruleInfo;
   private final FileManagerSimulator fileManager;
   private final CompilerTypeResolutionSimulator compilerResolver;
-  private final boolean inheritedMemberTypesOnly;
+  private final boolean reducedClasspathChecksOnly;
 
   public InterfaceValidator(
       Diagnostic.Kind messageKind, BuckJavacTask task, SourceOnlyAbiRuleInfo ruleInfo) {
@@ -94,9 +99,9 @@ class InterfaceValidator {
       Diagnostic.Kind messageKind,
       BuckJavacTask task,
       SourceOnlyAbiRuleInfo ruleInfo,
-      boolean inheritedMemberTypesOnly) {
+      boolean reducedClasspathChecksOnly) {
     this.messageKind = messageKind;
-    this.inheritedMemberTypesOnly = inheritedMemberTypesOnly;
+    this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
     trees = task.getTrees();
     types = task.getTypes();
     elements = task.getElements();
@@ -106,7 +111,7 @@ class InterfaceValidator {
   }
 
   public void validate(List<? extends CompilationUnitTree> compilationUnits) {
-    InterfaceScanner interfaceScanner = new InterfaceScanner(trees, inheritedMemberTypesOnly);
+    InterfaceScanner interfaceScanner = new InterfaceScanner(trees, reducedClasspathChecksOnly);
     for (CompilationUnitTree compilationUnit : compilationUnits) {
       interfaceScanner.findReferences(
           compilationUnit,
@@ -119,7 +124,7 @@ class InterfaceValidator {
               fileManager,
               compilerResolver,
               compilationUnit,
-              inheritedMemberTypesOnly));
+              reducedClasspathChecksOnly));
     }
   }
 
@@ -133,8 +138,9 @@ class InterfaceValidator {
     private final CompletionSimulator completer;
     private final CompilerTypeResolutionSimulator compilerResolver;
     private final ImportsTracker imports;
-    private final boolean inheritedMemberTypesOnly;
+    private final boolean reducedClasspathChecksOnly;
     private final Map<TypeElement, Set<TypeElement>> exposedSupertypes = new HashMap<>();
+    private final Map<CompilationUnitTree, UnitImports> importsByUnit = new HashMap<>();
 
     public ValidatingListener(
         Diagnostic.Kind messageKind,
@@ -145,9 +151,9 @@ class InterfaceValidator {
         FileManagerSimulator fileManager,
         CompilerTypeResolutionSimulator compilerResolver,
         CompilationUnitTree compilationUnit,
-        boolean inheritedMemberTypesOnly) {
+        boolean reducedClasspathChecksOnly) {
       this.messageKind = messageKind;
-      this.inheritedMemberTypesOnly = inheritedMemberTypesOnly;
+      this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
       this.trees = trees;
       this.elements = elements;
       this.ruleInfo = ruleInfo;
@@ -165,7 +171,7 @@ class InterfaceValidator {
 
     @Override
     public void onTypeDeclared(TypeElement type, TreePath path) {
-      if (inheritedMemberTypesOnly) {
+      if (reducedClasspathChecksOnly) {
         return;
       }
       ClassTree classTree = (ClassTree) path.getLeaf();
@@ -244,7 +250,7 @@ class InterfaceValidator {
         TreePath leafmostElementPath,
         QualifiedNameable leafmostElement,
         @Nullable Name memberName) {
-      if (!inheritedMemberTypesOnly && leafmostElement.getKind() != ElementKind.PACKAGE) {
+      if (!reducedClasspathChecksOnly && leafmostElement.getKind() != ElementKind.PACKAGE) {
         if (isStatic) {
           CompletedType completedType = completer.complete(leafmostElement, true);
           if (completedType != null
@@ -326,7 +332,7 @@ class InterfaceValidator {
     @Override
     public void onTypeReferenceFound(
         TypeElement canonicalTypeElement, TreePath path, Element referencingElement) {
-      if (inheritedMemberTypesOnly) {
+      if (reducedClasspathChecksOnly) {
         Tree.Kind kind = path.getLeaf().getKind();
         if ((kind != Tree.Kind.IDENTIFIER && kind != Tree.Kind.MEMBER_SELECT)
             || isInDiscardedSourceAnnotation(path)
@@ -339,7 +345,7 @@ class InterfaceValidator {
       treeBackedResolver.setImports(imports);
       ResolvedType compilerResolvedType = compilerResolver.resolve(path);
 
-      if (inheritedMemberTypesOnly) {
+      if (reducedClasspathChecksOnly) {
         if (!compilerResolvedType.missingMemberSupertypes.isEmpty()) {
           trees.printMessage(
               messageKind,
@@ -675,10 +681,351 @@ class InterfaceValidator {
       return false;
     }
 
+    private void collectMissingConstantProviders(
+        VariableElement constant, Set<VariableElement> visited, Set<String> missingProviders) {
+      if (!visited.add(constant)) {
+        return;
+      }
+      TreePath declaration = trees.getPath(constant);
+      if (declaration != null && declaration.getLeaf() instanceof VariableTree) {
+        Tree initializer = ((VariableTree) declaration.getLeaf()).getInitializer();
+        if (initializer != null) {
+          new TreePathScanner<Void, Void>() {
+            @Override
+            public Void visitIdentifier(IdentifierTree node, Void unused) {
+              inspectConstant();
+              return null;
+            }
+
+            @Override
+            public Void visitMemberSelect(MemberSelectTree node, Void unused) {
+              inspectConstant();
+              return null;
+            }
+
+            private void inspectConstant() {
+              Element element = trees.getElement(getCurrentPath());
+              if (element instanceof VariableElement
+                  && ((VariableElement) element).getConstantValue() != null) {
+                collectReferenceProviders(
+                    getCurrentPath(), (VariableElement) element, missingProviders);
+                collectMissingConstantProviders(
+                    (VariableElement) element, visited, missingProviders);
+              }
+            }
+          }.scan(new TreePath(declaration, initializer), null);
+        }
+        return;
+      }
+      TypeElement owner = (TypeElement) constant.getEnclosingElement();
+      if (!fileManager.typeWillBeAvailable(owner)) {
+        missingProviders.add(owner.getQualifiedName().toString());
+      }
+    }
+
+    /**
+     * Adds the classes that source-only ABI generation needs, and will not have, to resolve the
+     * constant reference at {@code reference} as the full compilation did: the classes its
+     * qualifier names, and those that {@code Resolve.findField} searches for the field, from the
+     * qualifier or, for a simple name, from the enclosing classes and then the static import that
+     * supplies it in the reference's own compilation unit. A simple name that none of them supplies
+     * names the field's class.
+     */
+    private void collectReferenceProviders(
+        TreePath reference, VariableElement constant, Set<String> missingProviders) {
+      TypeElement declarer = (TypeElement) constant.getEnclosingElement();
+      Tree leaf = reference.getLeaf();
+      if (leaf instanceof MemberSelectTree) {
+        TreePath qualifier = new TreePath(reference, ((MemberSelectTree) leaf).getExpression());
+        Element qualifierElement = trees.getElement(qualifier);
+        if (qualifierElement instanceof TypeElement) {
+          collectTypeNameProviders(qualifier, missingProviders);
+          collectSearchProviders((TypeElement) qualifierElement, declarer, false, missingProviders);
+        }
+        // An expression qualifier does not make a constant expression.
+        return;
+      }
+      if (collectScopeProviders(reference, declarer, missingProviders)) {
+        return;
+      }
+      UnitImports unitImports = importsOf(reference.getCompilationUnit());
+      for (List<TreePath> containers :
+          List.of(
+              unitImports.namedStatic.getOrDefault(constant.getSimpleName(), List.of()),
+              unitImports.onDemandStatic)) {
+        boolean supplied = false;
+        for (TreePath container : containers) {
+          TypeElement type = (TypeElement) Objects.requireNonNull(trees.getElement(container));
+          if (reaches(type, declarer, new HashSet<>())) {
+            supplied = true;
+            collectTypeNameProviders(container, missingProviders);
+            // javac reads every supertype of a statically imported class.
+            collectSearchProviders(type, declarer, true, missingProviders);
+          }
+        }
+        if (supplied) {
+          return;
+        }
+      }
+      missingProviders.add(declarer.getQualifiedName().toString());
+    }
+
+    /** Adds the unavailable classes that javac reads to resolve the type named at {@code path}. */
+    private void collectTypeNameProviders(TreePath path, Set<String> missingProviders) {
+      TypeElement type = (TypeElement) Objects.requireNonNull(trees.getElement(path));
+      Tree leaf = path.getLeaf();
+      if (type.getNestingKind() == NestingKind.MEMBER) {
+        TypeElement declarer = (TypeElement) Objects.requireNonNull(type.getEnclosingElement());
+        if (leaf instanceof MemberSelectTree) {
+          TreePath qualifier = new TreePath(path, ((MemberSelectTree) leaf).getExpression());
+          Element qualifierElement = trees.getElement(qualifier);
+          if (qualifierElement instanceof TypeElement) {
+            collectTypeNameProviders(qualifier, missingProviders);
+            collectSearchProviders(
+                (TypeElement) qualifierElement, declarer, false, missingProviders);
+            return;
+          }
+        } else {
+          if (collectScopeProviders(path, declarer, missingProviders)) {
+            return;
+          }
+          TreePath importLocation = importsOf(path.getCompilationUnit()).singleType.get(type);
+          if (importLocation != null) {
+            collectTypeNameProviders(importLocation, missingProviders);
+            return;
+          }
+        }
+        for (Element scope = declarer;
+            scope instanceof TypeElement;
+            scope = scope.getEnclosingElement()) {
+          if (!fileManager.typeWillBeAvailable((TypeElement) scope)) {
+            missingProviders.add(((TypeElement) scope).getQualifiedName().toString());
+          }
+        }
+      }
+      if (!fileManager.typeWillBeAvailable(type)) {
+        missingProviders.add(type.getQualifiedName().toString());
+      }
+    }
+
+    /**
+     * Adds the classes needed to find a member of {@code declarer} by simple name at {@code path}:
+     * javac searches the enclosing classes, innermost first, up to the first one that has the
+     * member.
+     *
+     * @return whether an enclosing class has the member
+     */
+    private boolean collectScopeProviders(
+        TreePath path, TypeElement declarer, Set<String> missingProviders) {
+      for (TypeElement scope : memberScopes(path)) {
+        if (reaches(scope, declarer, new HashSet<>())) {
+          collectSearchProviders(scope, declarer, false, missingProviders);
+          return true;
+        }
+        // Searched without success: only classes whose completion fails matter.
+        searchReducedClasspath(
+            scope, declarer, false, new HashSet<>(), missingProviders, new HashSet<>());
+      }
+      return false;
+    }
+
+    /**
+     * Adds the classes needed to find a member of {@code declarer} from {@code start}, which has it
+     * in the full compilation: the classes whose completion fails, and, when the member is out of
+     * reach, the unavailable supertypes that lead to it.
+     */
+    private void collectSearchProviders(
+        TypeElement start,
+        TypeElement declarer,
+        boolean searchPastDeclarer,
+        Set<String> missingProviders) {
+      Set<TypeElement> skipped = new LinkedHashSet<>();
+      if (searchReducedClasspath(
+          start, declarer, searchPastDeclarer, new HashSet<>(), missingProviders, skipped)) {
+        return;
+      }
+      for (TypeElement type : skipped) {
+        if (reaches(type, declarer, new HashSet<>())) {
+          missingProviders.add(type.getQualifiedName().toString());
+          searchReducedClasspath(
+              type,
+              declarer,
+              searchPastDeclarer,
+              new HashSet<>(),
+              missingProviders,
+              new HashSet<>());
+        }
+      }
+    }
+
+    /**
+     * The imports of one compilation unit. A reference followed into another unit of this
+     * compilation, such as the initializer of a constant declared there, resolves against that
+     * unit's imports.
+     */
+    private static final class UnitImports {
+      private final Map<Name, List<TreePath>> namedStatic = new HashMap<>();
+      private final List<TreePath> onDemandStatic = new ArrayList<>();
+      private final Map<Element, TreePath> singleType = new HashMap<>();
+    }
+
+    private UnitImports importsOf(CompilationUnitTree unit) {
+      return importsByUnit.computeIfAbsent(unit, this::readImports);
+    }
+
+    private UnitImports readImports(CompilationUnitTree unit) {
+      UnitImports result = new UnitImports();
+      TreePath unitPath = new TreePath(unit);
+      for (ImportTree importTree : unit.getImports()) {
+        if (!(importTree.getQualifiedIdentifier() instanceof MemberSelectTree)) {
+          continue;
+        }
+        MemberSelectTree imported = (MemberSelectTree) importTree.getQualifiedIdentifier();
+        TreePath importedPath = new TreePath(new TreePath(unitPath, importTree), imported);
+        boolean onDemand = imported.getIdentifier().contentEquals("*");
+        if (!importTree.isStatic()) {
+          if (!onDemand) {
+            Element type = trees.getElement(importedPath);
+            if (type instanceof TypeElement) {
+              result.singleType.put(type, importedPath);
+            }
+          }
+          continue;
+        }
+        TreePath container = new TreePath(importedPath, imported.getExpression());
+        if (!(trees.getElement(container) instanceof TypeElement)) {
+          continue;
+        }
+        if (onDemand) {
+          result.onDemandStatic.add(container);
+        } else {
+          result
+              .namedStatic
+              .computeIfAbsent(imported.getIdentifier(), ignored -> new ArrayList<>())
+              .add(container);
+        }
+      }
+      return result;
+    }
+
+    /**
+     * The classes whose members javac searches for a simple name at {@code path}, innermost first.
+     * A class header sees the members of the enclosing classes only.
+     */
+    private List<TypeElement> memberScopes(TreePath path) {
+      List<TypeElement> scopes = new ArrayList<>();
+      Tree child = path.getLeaf();
+      for (TreePath parent = path.getParentPath();
+          parent != null;
+          parent = parent.getParentPath()) {
+        Tree leaf = parent.getLeaf();
+        if (leaf instanceof ClassTree && ((ClassTree) leaf).getMembers().contains(child)) {
+          scopes.add((TypeElement) Objects.requireNonNull(trees.getElement(parent)));
+        }
+        child = leaf;
+      }
+      return scopes;
+    }
+
+    /**
+     * Whether {@code Resolve.findField} or {@code findMemberType} reaches {@code declarer} from
+     * {@code type} in the full compilation.
+     */
+    private boolean reaches(TypeElement type, TypeElement declarer, Set<TypeElement> visited) {
+      if (type.equals(declarer)) {
+        return true;
+      }
+      if (!visited.add(type)) {
+        return false;
+      }
+      for (TypeMirror supertype : directSupertypes(type)) {
+        if (supertype.getKind() == TypeKind.DECLARED
+            && reaches((TypeElement) ((DeclaredType) supertype).asElement(), declarer, visited)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Searches like {@code Resolve.findField} or {@code findMemberType} does in source-only ABI
+     * generation: from {@code type}, its superclass and every interface, recursively, except the
+     * supertypes of {@code declarer} unless {@code searchPastDeclarer}. A class compiled in this
+     * run sees an unavailable supertype as an error type, which javac skips: it goes to {@code
+     * skipped}. javac fails to complete an unavailable supertype of any other class: it goes to
+     * {@code missingProviders}, as does an unresolved supertype.
+     *
+     * @return whether {@code declarer} is reached
+     */
+    private boolean searchReducedClasspath(
+        TypeElement type,
+        TypeElement declarer,
+        boolean searchPastDeclarer,
+        Set<TypeElement> visited,
+        Set<String> missingProviders,
+        Set<TypeElement> skipped) {
+      if (!visited.add(type)) {
+        return false;
+      }
+      boolean found = type.equals(declarer);
+      if (found && !searchPastDeclarer) {
+        return true;
+      }
+      boolean compiledInCurrentRun = fileManager.isCompiledInCurrentRun(type);
+      for (TypeMirror supertype : directSupertypes(type)) {
+        if (supertype.getKind() != TypeKind.DECLARED) {
+          if (supertype.getKind() != TypeKind.NONE) {
+            missingProviders.add(supertype.toString());
+          }
+          continue;
+        }
+        TypeElement element = (TypeElement) ((DeclaredType) supertype).asElement();
+        if (!fileManager.typeWillBeAvailable(element)) {
+          if (compiledInCurrentRun) {
+            skipped.add(element);
+            continue;
+          }
+          missingProviders.add(element.getQualifiedName().toString());
+        }
+        found |=
+            searchReducedClasspath(
+                element, declarer, searchPastDeclarer, visited, missingProviders, skipped);
+      }
+      return found;
+    }
+
+    private static List<TypeMirror> directSupertypes(TypeElement type) {
+      List<TypeMirror> supertypes = new ArrayList<>();
+      supertypes.add(type.getSuperclass());
+      supertypes.addAll(type.getInterfaces());
+      return supertypes;
+    }
+
     @Override
     public void onConstantReferenceFound(
         VariableElement constant, TreePath path, Element referencingElement) {
-      if (inheritedMemberTypesOnly) {
+      if (reducedClasspathChecksOnly) {
+        if (constant.getConstantValue() == null
+            || isInDiscardedSourceAnnotation(path)
+            || isOutsideAbi(referencingElement)) {
+          return;
+        }
+        Set<String> missingProviders = new TreeSet<>();
+        collectReferenceProviders(path, constant, missingProviders);
+        collectMissingConstantProviders(constant, new HashSet<>(), missingProviders);
+        if (!missingProviders.isEmpty()) {
+          trees.printMessage(
+              messageKind,
+              String.format(
+                  "This constant requires unavailable providers during source-only ABI"
+                      + " generation.\n"
+                      + "Add the providers of the following classes to source_only_abi_deps in"
+                      + " %s.\n"
+                      + "SOURCE_ONLY_ABI_MISSING_CONSTANT_PROVIDERS: %s",
+                  ruleInfo.getRuleName(), String.join(", ", missingProviders)),
+              path.getLeaf(),
+              path.getCompilationUnit());
+        }
         return;
       }
       TypeElement constantEnclosingType = (TypeElement) constant.getEnclosingElement();

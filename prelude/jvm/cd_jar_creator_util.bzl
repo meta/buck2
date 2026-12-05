@@ -606,6 +606,7 @@ def encode_command(
     track_class_usage: bool,
     use_abi_dirs: bool = False,
     incremental_metadata_ignored_inputs_tag: ArtifactTag | None = None,
+    source_only_abi_classpath: cmd_args | None = None,
 ) -> struct:
     base_jar_command = encode_base_jar_command(
         target_type,
@@ -632,17 +633,15 @@ def encode_command(
         incremental_metadata_ignored_inputs_tag = incremental_metadata_ignored_inputs_tag,
     )
 
+    command = {
+        "baseJarCommand": base_jar_command,
+        "buildMode": build_mode,
+    }
     if kotlin_extra_params:
-        return struct(
-            buildMode = build_mode,
-            baseJarCommand = base_jar_command,
-            kotlinExtraParams = kotlin_extra_params,
-        )
-    else:
-        return struct(
-            buildMode = build_mode,
-            baseJarCommand = base_jar_command,
-        )
+        command["kotlinExtraParams"] = kotlin_extra_params
+    if source_only_abi_classpath != None and target_type == TargetType("library") and abi_generation_mode == AbiGenerationMode("source_only"):
+        command["sourceOnlyAbiClasspath"] = source_only_abi_classpath
+    return struct(**command)
 
 # buildifier: disable=unused-variable
 def generate_abi_jars(

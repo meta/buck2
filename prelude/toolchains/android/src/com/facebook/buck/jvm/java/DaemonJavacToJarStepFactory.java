@@ -59,6 +59,33 @@ public class DaemonJavacToJarStepFactory extends BaseJavacToJarStepFactory {
         AbiGenerationModeUtils.isNotClassAbi(compilerParameters.getAbiGenerationMode())
             || resolvedJavac instanceof JdkProvidedInMemoryJavac;
 
+    if (invokingRule.isLibraryJar()
+        && AbiGenerationModeUtils.checkForSourceOnlyAbiCompatibility(
+            compilerParameters.getAbiGenerationMode())) {
+      compilerParameters =
+          new CompilerParameters(
+              compilerParameters.getSourceFilePaths(),
+              compilerParameters.getClasspathEntries(),
+              compilerParameters.getClasspathSnapshots(),
+              compilerParameters.getOutputPaths(),
+              compilerParameters.getAbiGenerationMode(),
+              compilerParameters.getAbiCompatibilityMode(),
+              compilerParameters.getShouldTrackClassUsage(),
+              new ReducedClasspathSourceOnlyAbiRuleInfoFactory(
+                  Preconditions.checkNotNull(compilerParameters.getSourceOnlyAbiRuleInfoFactory()),
+                  ImmutableList.<RelPath>builder()
+                      .addAll(extraParams.getSourceOnlyAbiClasspath())
+                      .addAll(extraParams.getResolvedJavacOptions().getBootclasspathList())
+                      .build()
+                      .stream()
+                      .map(path -> buildCellRootPath.resolve(path).getPath())
+                      .collect(ImmutableList.toImmutableList()),
+                  ImmutableList.of(
+                      buildCellRootPath
+                          .resolve(compilerParameters.getOutputPaths().getClassesDir())
+                          .getPath())));
+    }
+
     if (isSpoolingToJarEnabled) {
       steps.add(
           new JavacStep(

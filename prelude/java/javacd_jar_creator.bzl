@@ -47,6 +47,7 @@ load(
     "encode_command",
     "generate_abi_jars",
     "get_abi_generation_mode",
+    "get_source_only_abi_compiling_deps",
     "prepare_cd_exe",
     "prepare_final_jar",
     "setup_dep_files",
@@ -118,6 +119,14 @@ def create_jar_artifact_javacd(
 
     compiling_deps_tset = get_compiling_deps_tset(actions, deps, [additional_classpath_entries] if additional_classpath_entries else [])
     full_library_compiler_depth = compiler_depth_for_action(label, "javacd_jar", compiling_deps_tset, identifier = actions_identifier)
+    source_only_abi_compiling_deps = (
+        get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+        if abi_generation_mode == AbiGenerationMode("source_only")
+        else None
+    )
+    source_only_abi_classpath = (
+        cmd_args(source_only_abi_compiling_deps.project_as_args("source_only_abi_jars")) if source_only_abi_compiling_deps else cmd_args()
+    )
 
     track_class_usage = java_toolchain.track_class_usage and enable_depfiles
     define_javacd_action = partial(
@@ -157,6 +166,8 @@ def create_jar_artifact_javacd(
         classpath_jars_tag = library_classpath_jars_tag,
         source_only_abi_compiling_deps = None,
         track_class_usage = track_class_usage,
+        # Leave validation inputs untagged: javac's dep file cannot describe availability checks.
+        source_only_abi_classpath = source_only_abi_classpath,
     )
     proto, used_jars_json = define_javacd_action(
         category_prefix = "",
@@ -194,6 +205,7 @@ def create_jar_artifact_javacd(
             final_jar = final_jar_output.final_jar,
             compiling_deps_tset = compiling_deps_tset,
             source_only_abi_deps = source_only_abi_deps,
+            source_only_abi_compiling_deps = source_only_abi_compiling_deps,
             class_abi_jar = class_abi_jar,
             class_abi_output_dir = class_abi_output_dir,
             track_class_usage = track_class_usage,

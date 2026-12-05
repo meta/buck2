@@ -14,11 +14,14 @@ import com.facebook.buck.cd.model.java.BuildCommand as ProtoBuildCommand
 import com.facebook.buck.core.filesystems.RelPath
 import com.facebook.buck.jvm.cd.command.BaseJarCommand
 import com.facebook.buck.jvm.cd.command.BuildMode
+import com.facebook.buck.jvm.cd.serialization.RelPathSerializer
+import com.google.common.collect.ImmutableList
 import java.util.Optional
 
 class BuildJavaCommand(
     val baseJarCommand: BaseJarCommand,
     val buildMode: BuildMode,
+    val sourceOnlyAbiClasspath: ImmutableList<RelPath>,
 ) {
 
   companion object {
@@ -26,7 +29,11 @@ class BuildJavaCommand(
       val baseJarCommand: BaseJarCommand =
           BaseJarCommand.fromProto(model.baseJarCommand, buckScratchPath)
       val buildMode: BuildMode = BuildMode.fromProto(model.buildMode)
-      return BuildJavaCommand(baseJarCommand, buildMode)
+      return BuildJavaCommand(
+          baseJarCommand,
+          buildMode,
+          RelPathSerializer.toListOfRelPath(model.sourceOnlyAbiClasspathList),
+      )
     }
   }
 }

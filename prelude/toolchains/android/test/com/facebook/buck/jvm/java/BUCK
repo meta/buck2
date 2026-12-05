@@ -64,6 +64,7 @@ buck_java_test(
         ["*Test.java"],
     ),
     _java_toolchain = "toolchains//:java_for_android",
+    env = {"JAVACD_ABSOLUTE_PATHS_ARE_RELATIVE_TO_CWD": "1"},
     java_version = "21",
     labels = [
         tpx_labels.long_running,
@@ -74,6 +75,7 @@ buck_java_test(
         "prelude//toolchains/android/src/com/facebook/buck/cd/resources/proto:javacd-model",
         "prelude//toolchains/android/src/com/facebook/buck/io/file:file",
         "prelude//toolchains/android/src/com/facebook/buck/io/pathformat:pathformat",
+        "prelude//toolchains/android/src/com/facebook/buck/jvm/cd/command/java:command",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/core:core",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java:steps",
         "prelude//toolchains/android/src/com/facebook/buck/jvm/java:support",

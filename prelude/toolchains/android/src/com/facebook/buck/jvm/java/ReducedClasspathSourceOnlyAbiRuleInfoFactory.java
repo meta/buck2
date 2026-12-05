@@ -13,7 +13,9 @@ package com.facebook.buck.jvm.java;
 import com.facebook.buck.jvm.java.abi.source.api.SourceOnlyAbiRuleInfoFactory;
 import com.facebook.buck.jvm.java.lang.model.MoreElements;
 import com.facebook.infer.annotation.Nullsafe;
+import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,6 +27,8 @@ import java.util.zip.ZipFile;
 import javax.lang.model.element.Element;
 import javax.lang.model.util.Elements;
 import javax.tools.JavaFileManager;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardLocation;
 import org.jspecify.annotations.Nullable;
 
 /** Availability on the reduced dependency classpath and this compilation's generated classes. */
@@ -85,7 +89,8 @@ public final class ReducedClasspathSourceOnlyAbiRuleInfoFactory
                 .anyMatch(
                     dir ->
                         Files.isRegularFile(dir.resolve(binaryName.replace('.', '/') + ".class")))
-            || base.elementIsAvailableForSourceOnlyAbi(elements, element);
+            || base.elementIsAvailableForSourceOnlyAbi(elements, element)
+            || classIsInLocalOutput(fileManager, binaryName);
       }
 
       @Override
@@ -98,5 +103,34 @@ public final class ReducedClasspathSourceOnlyAbiRuleInfoFactory
         return base.ruleIsRequiredForSourceOnlyAbi();
       }
     };
+  }
+
+  private static boolean classIsInLocalOutput(JavaFileManager fileManager, String binaryName) {
+    if (!fileManager.hasLocation(StandardLocation.CLASS_OUTPUT)) {
+      return false;
+    }
+    int separator = binaryName.lastIndexOf('.');
+    String packageName = separator < 0 ? "" : binaryName.substring(0, separator);
+    String simpleName = binaryName.substring(separator + 1);
+    try {
+      // Processor-generated class files can live only in the direct-to-jar file manager.
+      for (JavaFileObject file :
+          fileManager.list(
+              StandardLocation.CLASS_OUTPUT,
+              packageName,
+              Set.of(JavaFileObject.Kind.CLASS),
+              false)) {
+        if (file.isNameCompatible(simpleName, JavaFileObject.Kind.CLASS)) {
+          try (InputStream input = file.openInputStream()) {
+            return input.read() != -1;
+          } catch (FileNotFoundException e) {
+            // A processor can reserve an output handle without ever emitting the class.
+          }
+        }
+      }
+      return false;
+    } catch (IOException e) {
+      throw new UncheckedIOException("Cannot read local class output for " + binaryName, e);
+    }
   }
 }

@@ -52,7 +52,7 @@ public class JavaStepsBuilder implements BuildCommandStepsBuilder {
 
     if (buildJavaCommand.getBuildMode() == BuildMode.LIBRARY) {
       LibraryStepsBuilder libraryJarBuilder = factory.getLibraryBuilder();
-      handleLibraryJarCommand(libraryJarBuilder, buildJavaCommand.getBaseJarCommand());
+      handleLibraryJarCommand(libraryJarBuilder, buildJavaCommand);
       return libraryJarBuilder.buildIsolatedSteps();
     } else {
       AbiStepsBuilder abiJarBuilder = factory.getAbiBuilder();
@@ -62,7 +62,8 @@ public class JavaStepsBuilder implements BuildCommandStepsBuilder {
   }
 
   private void handleLibraryJarCommand(
-      LibraryStepsBuilder libraryJarBuilder, BaseJarCommand baseJarCommand) {
+      LibraryStepsBuilder libraryJarBuilder, BuildJavaCommand command) {
+    BaseJarCommand baseJarCommand = command.getBaseJarCommand();
 
     libraryJarBuilder.addBuildStepsForLibrary(
         baseJarCommand.getAbiCompatibilityMode(),
@@ -80,7 +81,8 @@ public class JavaStepsBuilder implements BuildCommandStepsBuilder {
         baseJarCommand.getBuildCellRootPath(),
         baseJarCommand.getResolvedJavac(),
         null,
-        JavaExtraParams.of(baseJarCommand.getResolvedJavacOptions()));
+        JavaExtraParams.of(
+            baseJarCommand.getResolvedJavacOptions(), command.getSourceOnlyAbiClasspath()));
 
     maybeAddMakeMissingOutputStep(baseJarCommand, libraryJarBuilder);
   }

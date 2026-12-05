@@ -10,6 +10,7 @@
 
 package com.facebook.buck.jvm.java;
 
+import com.facebook.buck.cd.model.java.AbiGenerationMode;
 import com.facebook.buck.core.build.execution.context.IsolatedExecutionContext;
 import com.facebook.buck.core.filesystems.AbsPath;
 import com.facebook.buck.core.filesystems.RelPath;
@@ -116,6 +117,14 @@ public class JavacStep implements IsolatedStep {
 
       if (exitCode != StepExecutionResults.SUCCESS_EXIT_CODE) {
         stderr = Optional.of(state.getStderrContents());
+      } else if (state.getCompilerParameters().getAbiGenerationMode()
+              == AbiGenerationMode.MIGRATING_TO_SOURCE_ONLY
+          && state.getCompilerParameters().getSourceOnlyAbiRuleInfoFactory() != null
+          && state
+              .getCompilerParameters()
+              .getSourceOnlyAbiRuleInfoFactory()
+              .shouldValidateInheritedMemberTypes()) {
+        context.getStdErr().print(state.getStderrContents());
       }
 
     } finally {

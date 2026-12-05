@@ -10,7 +10,9 @@
 
 package com.facebook.buck.jvm.java
 
+import com.facebook.buck.core.filesystems.RelPath
 import com.facebook.buck.jvm.java.CompileToJarStepFactory.ExtraParams
+import com.google.common.collect.ImmutableList
 
 /** Extra params instance used to create Java related compile build steps */
 data class JavaExtraParams(
@@ -21,8 +23,21 @@ data class JavaExtraParams(
      * output.
      */
     val skipIfNoCompilationUnits: Boolean = false,
+    val sourceOnlyAbiClasspath: ImmutableList<RelPath> = ImmutableList.of(),
 ) : ExtraParams {
   companion object {
+    @JvmStatic
+    fun of(
+        resolvedJavacOptions: ResolvedJavacOptions,
+        sourceOnlyAbiClasspath: ImmutableList<RelPath>,
+    ): JavaExtraParams {
+      return JavaExtraParams(
+          resolvedJavacOptions,
+          true,
+          sourceOnlyAbiClasspath = sourceOnlyAbiClasspath,
+      )
+    }
+
     @JvmStatic
     fun of(resolvedJavacOptions: ResolvedJavacOptions): JavaExtraParams {
       return JavaExtraParams(resolvedJavacOptions, true)

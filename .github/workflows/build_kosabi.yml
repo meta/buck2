@@ -88,6 +88,29 @@ jobs:
           fi
         done
       shell: bash
+    - name: Check that the jars name no Meta-internal host
+      working-directory: ${{ runner.temp }}/kosabi
+      run: |-
+        hosts=(-e internalfb.com -e intern.facebook.com -e thefacebook.com -e fb.com/intern)
+        for jar in kosabi-*.jar; do
+          # Stream every entry, duplicates included, since extracting to disk keeps one copy of each name.
+          set +e
+          unzip -p "$jar" | grep -a -i -F -c "${hosts[@]}" > /dev/null
+          codes=("${PIPESTATUS[@]}")
+          set -e
+          if [ "${codes[0]}" -ne 0 ] || [ "${codes[1]}" -gt 1 ]; then
+            echo "::error::could not scan $jar (unzip exit ${codes[0]}, grep exit ${codes[1]})"
+            exit 1
+          elif [ "${codes[1]}" -eq 0 ]; then
+            dir=$(mktemp -d)
+            unzip -q -o "$jar" -d "$dir"
+            grep -r -l -a -i -F "${hosts[@]}" "$dir" || true
+            unzip -Z1 "$jar" | sort | uniq -d | sed 's/^/duplicate entry: /'
+            echo "::error::$jar names a Meta-internal host"
+            exit 1
+          fi
+        done
+      shell: bash
     - name: Write kosabi-SHA256SUMS
       working-directory: ${{ runner.temp }}/kosabi
       run: |-

@@ -478,11 +478,11 @@ attributes, which is why the structure, not the environment, computes it.
 **Constancy across a window.** A window lies within the cover, and the cover is the intersection
 of the premises' intervals (§4.5): the window of a claim, which has one derivation by induction, or
 one interval of a history, over which one entry is in force. So every premise has one derivation
-across the window, and the attribute is the same at every version of it; and the same again at
-every version of a branch that inherits the claim, since inheritance means no commit of the
-inheriting branch has touched a premise.
+across the window, and the attribute is the same at every version of it. A fork inherits that
+attribute while its premises are untouched. Deleting an intermediate branch (§5.5) can materialize
+different premises on the child, so fill-in checks the child's attribute before inheriting a claim.
 
-**Where it is computed.** At install, in the same pass as the cover: the pieces of §4.5 carry the
+**Where it is computed.** At install and fill-in, in the same pass as the cover: the pieces of §4.5 carry the
 attribute of the premises considered so far, intersection combines, and the installed window takes
 its piece's attribute. Every other way a claim comes to be copies a claim whose derivation it
 shares: closing an inherited claim (§5.3), re-homing a child's view across an installation at its
@@ -548,7 +548,8 @@ which must now be discharged. For each immediate child c of b:
     different cert, and c's rdep map holds edges only for the one it has been inheriting.
  5. If c was previously not valid (equivalently, not attached) and the newly installed claim covers
     the branchpoint of c, attempt to perform fill-in: Compute `cover_c(C)`. If it is the entire
-    range `[0, head_c]`, attach K at c by only writing to the rdeps map (do not create a claim).
+    range `[0, head_c]`, attach K at c by writing to the rdeps map. If the cover's attribute differs from the
+    inherited claim's, also install an open claim at c with the cover's attribute.
     Queue up the children of c for recursive treatment as per this loop. Evict c from the candidate
     list.
  6. Otherwise, give c a claim that exactly matches its previous resolution, creating the slot if

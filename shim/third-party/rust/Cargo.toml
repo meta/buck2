@@ -156,7 +156,7 @@ parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde
 paste = "1.0.14"
 pathdiff = "0.2"
 perf-event = "0.4"
-perf-event-open-sys = "6.0.0"
+perf-event-open-sys = "7.1.0"
 pin-project = "1.1.13"
 plist = "1.10.3"
 postcard = { version = "1.0.8", features = ["use-crc", "use-std"] }

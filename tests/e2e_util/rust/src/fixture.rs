@@ -452,7 +452,13 @@ impl BuckTest {
                 fs::write(
                     project_dir.join(".watchmanconfig"),
                     // The FSEvents watcher is more reliable than the default.
-                    r#"{"ignore_dirs": ["buck-out", ".hg"], "fsevents_watch_files": true, "prefer_split_fsevents_watcher": false}"#,
+                    //
+                    // `.hg` is not ignored: Watchman keeps the cookie files of its queries in
+                    // a source control directory it watches, and in the project root without
+                    // one. There a cookie comes and goes with every `hg status` the daemon
+                    // runs, and a command fails when the hash crawler lists one and then
+                    // finds it gone.
+                    r#"{"ignore_dirs": ["buck-out"], "fsevents_watch_files": true, "prefer_split_fsevents_watcher": false}"#,
                 )?;
             }
             if self.setup_eden {

@@ -51,10 +51,36 @@ Buck2 itself — see [Building from Source](#building-from-source) below.
 
 Buck2 currently requires a nightly Rust toolchain. The simplest setup is via
 [rustup](https://rustup.rs/), which provisions the right `rustc`/`cargo` for
-you. Once it's installed, build and install `buck2` directly from GitHub:
+you. Once it's installed, install the toolchain:
 
-```bash
+```sh
 rustup install nightly-2026-09-24
+```
+
+Before building, set the `RUSTFLAGS` environment variable. `--cfg tokio_unstable`
+enables the unstable Tokio features that Buck2 relies on.
+
+Linux
+
+```sh
+export RUSTFLAGS="--cfg tokio_unstable"
+```
+
+macOS
+
+```sh
+export RUSTFLAGS="--cfg tokio_unstable"
+```
+
+Windows PowerShell
+
+```powershell
+$Env:RUSTFLAGS="--cfg tokio_unstable"
+```
+
+Then, in the same shell, build and install `buck2` directly from GitHub:
+
+```sh
 cargo +nightly-2026-09-24 install --git https://github.com/facebook/buck2.git buck2
 ```
 

@@ -84,7 +84,12 @@ impl WriteActionCache for ReWriteActionCache {
         let mut timings = buck2_data::CacheQueryTimings::default();
         let response = self
             .re_client
-            .action_cache(action.action, &self.platform.to_re_platform(), &mut timings)
+            .action_cache(
+                action.action,
+                &self.platform.to_re_platform(),
+                None,
+                &mut timings,
+            )
             .await?;
         Ok(response.map(|response| response.action_result))
     }
@@ -145,6 +150,7 @@ impl WriteActionCache for ReWriteActionCache {
             .write_action_result(
                 action.action,
                 &mut result,
+                None,
                 &self.platform.to_re_platform(),
                 ActionCacheWriteType::WriteAction,
             )

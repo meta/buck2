@@ -180,6 +180,28 @@ fn fill_in_attaches_child_and_grandchild_by_inheritance() {
     );
 }
 
+#[test]
+fn fill_in_after_a_delete_keeps_the_childs_derivation_attribute() {
+    let mut s = State::new();
+    let root = s.new_root();
+    let injected_at = s.assert_at(root, k(0), r(1));
+    s.write_checked(&cert(k(1), r(1), &[(k(0), r(1))], EpsilonToken::INITIAL));
+
+    let mid = s.fork_checked(injected_at);
+    let dirtied_at = s.dirty_at(mid, k(1));
+    let recomputed = cert(k(1), r(1), &[(k(0), r(1))], s.epsilon(k(1), dirtied_at));
+    s.write_checked(&recomputed);
+
+    let leaf = s.fork_checked(dirtied_at);
+    s.delete_checked(mid);
+
+    s.write_checked(&cert(k(2), r(1), &[(k(1), r(1))], EpsilonToken::INITIAL));
+
+    let at_leaf = v(leaf, 1);
+    assert_eq!(s.valid_at(k(2), at_leaf), Some(r(1)));
+    assert_eq!(s.attribute_at(k(2), at_leaf), s.attribute_at(k(1), at_leaf));
+}
+
 /// 2.5 falling through to 2.6: a child that newly resolves the certificate at its fork point
 /// but not over its whole range is shadowed, and picks the certificate up on its own turn.
 #[test]

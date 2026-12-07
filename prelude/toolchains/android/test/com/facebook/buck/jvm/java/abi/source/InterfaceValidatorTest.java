@@ -3098,6 +3098,165 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
   }
 
   @Test
+  public void testPackageClassFromNonAbiProcessorShadowedByJavaLangFails() throws IOException {
+    compileWithGeneratingProcessor(
+        true,
+        ImmutableMap.of(),
+        "package com.facebook.foo;",
+        "public class Foo {",
+        "  public Process get() { return null; }",
+        "}");
+    assertError(
+        nonAbiShadowError(
+            3,
+            "  public Process get() { return null; }",
+            "         ^",
+            "Process to java.lang.Process",
+            "Write Process as com.facebook.foo.Process.",
+            "com.facebook.foo.Process"));
+  }
+
+  @Test
+  public void testPackageClassFromAbiProcessorIsNotReported() throws IOException {
+    compileWithGeneratingProcessor(
+        false,
+        ImmutableMap.of(),
+        "package com.facebook.foo;",
+        "public class Foo {",
+        "  public Process get() { return null; }",
+        "}");
+    assertNoErrors();
+  }
+
+  @Test
+  public void testStarImportedTypeFromNonAbiProcessorFails() throws IOException {
+    compileWithGeneratingProcessor(
+        true,
+        ImmutableMap.of(),
+        "package com.facebook.foo;",
+        "import com.facebook.gen.*;",
+        "public class Foo {",
+        "  public Gen get() { return null; }",
+        "}");
+    assertError(
+        Joiner.on('\n')
+            .join(
+                "Foo.java:2: error: Source-only ABI generation resolves Gen into package"
+                    + " com.facebook.foo: this on-demand import alone supplies the file's API with"
+                    + " Gen, and only an annotation processor that does not affect the ABI"
+                    + " generates com.facebook.gen.Gen.",
+                "import com.facebook.gen.*;",
+                "                   ^",
+                "  Import Gen explicitly (arc aast codemod --jast kosabiexpandjavastarimports"
+                    + " //:rule -- --only-locations <path of this file>:2).",
+                "  KOSABI_JASABI_STAR_IMPORT: com.facebook.gen.Gen"));
+  }
+
+  @Test
+  public void testStarImportedTypesFromNonAbiProcessorAndClasspathNameOnlyTheProvidedEdge()
+      throws IOException {
+    compileWithGeneratingProcessor(
+        true,
+        ImmutableMap.of(
+            "com/facebook/gen/Other.java", "package com.facebook.gen; public interface Other { }"),
+        "package com.facebook.foo;",
+        "import com.facebook.gen.*;",
+        "public class Foo implements Other {",
+        "  public Gen get() { return null; }",
+        "}");
+    assertError(
+        Joiner.on('\n')
+            .join(
+                "Foo.java:2: error: Source-only ABI generation resolves Gen, Other into package"
+                    + " com.facebook.foo: this on-demand import alone supplies the file's API with"
+                    + " Gen, Other, and the reduced classpath lacks or only an annotation processor"
+                    + " that does not affect the ABI generates com.facebook.gen.Gen,"
+                    + " com.facebook.gen.Other.",
+                "import com.facebook.gen.*;",
+                "                   ^",
+                "  Import Gen, Other explicitly (arc aast codemod --jast"
+                    + " kosabiexpandjavastarimports //:rule -- --only-locations <path of this"
+                    + " file>:2), or add the provider of com.facebook.gen.Other to"
+                    + " source_only_abi_deps in //:rule.",
+                "  KOSABI_JASABI_STAR_IMPORT: com.facebook.gen.Gen, com.facebook.gen.Other"));
+  }
+
+  /**
+   * Compiles {@code lines} as {@code Foo.java} against {@code classpath}, with a processor that
+   * generates the interfaces {@code com.facebook.foo.Process} and {@code com.facebook.gen.Gen}.
+   */
+  private void compileWithGeneratingProcessor(
+      boolean doesNotAffectAbi, ImmutableMap<String, String> classpath, String... lines)
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    if (!classpath.isEmpty()) {
+      withClasspath(classpath);
+    }
+    testCompiler.setAllowCompilationErrors(true);
+    testCompiler.addProcessor(
+        new AbstractProcessor() {
+          private boolean generated;
+
+          @Override
+          public Set<String> getSupportedAnnotationTypes() {
+            return Collections.singleton("*");
+          }
+
+          @Override
+          public SourceVersion getSupportedSourceVersion() {
+            return SourceVersion.latestSupported();
+          }
+
+          @Override
+          public boolean process(
+              Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+            if (generated) {
+              return false;
+            }
+            generated = true;
+            generate(
+                "com.facebook.foo.Process",
+                "package com.facebook.foo; public interface Process { }");
+            generate("com.facebook.gen.Gen", "package com.facebook.gen; public interface Gen { }");
+            return false;
+          }
+
+          private void generate(String name, String source) {
+            try (Writer writer = processingEnv.getFiler().createSourceFile(name).openWriter()) {
+              writer.write(source);
+            } catch (IOException e) {
+              throw new UncheckedIOException(e);
+            }
+          }
+        },
+        doesNotAffectAbi);
+    initCompiler(ImmutableMap.of("Foo.java", Joiner.on('\n').join(lines)));
+    testCompiler.setTaskListener(taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    testCompiler.parse();
+    testCompiler.enter();
+  }
+
+  private static String nonAbiShadowError(
+      int line,
+      String sourceLine,
+      String caret,
+      String resolution,
+      String fix,
+      String packageType) {
+    return Joiner.on('\n')
+        .join(
+            String.format(
+                "Foo.java:%d: error: Source-only ABI generation resolves %s, but the compile"
+                    + " resolves it to %s of the file's own package, which only an annotation"
+                    + " processor that does not affect the ABI generates.",
+                line, resolution, packageType),
+            sourceLine,
+            caret,
+            "  " + fix,
+            "  KOSABI_JASABI_STAR_IMPORT: " + packageType);
+  }
+
+  @Test
   public void testSingleTypeImportedPackageClassIsNotReported() throws IOException {
     taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
     compileShadowedUser(

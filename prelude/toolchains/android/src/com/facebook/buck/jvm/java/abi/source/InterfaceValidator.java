@@ -102,6 +102,7 @@ class InterfaceValidator {
   private final FileManagerSimulator fileManager;
   private final CompilerTypeResolutionSimulator compilerResolver;
   private final boolean reducedClasspathChecksOnly;
+  private final Set<String> typesFromNonAbiProcessors;
   private final BridgeCheckSkips bridgeCheckSkips = new BridgeCheckSkips();
   private final DeferredBridgeChecks bridgeChecks;
 
@@ -147,6 +148,7 @@ class InterfaceValidator {
       Consumer<Runnable> untrackedReads) {
     this.messageKind = messageKind;
     this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
+    this.typesFromNonAbiProcessors = typesFromNonAbiProcessors;
     trees = task.getTrees();
     types = task.getTypes();
     elements = task.getElements();
@@ -189,6 +191,7 @@ class InterfaceValidator {
               compilerResolver,
               compilationUnit,
               reducedClasspathChecksOnly,
+              typesFromNonAbiProcessors,
               bridgeCheckSkips,
               bridgeChecks);
       interfaceScanner.findReferences(compilationUnit, listener);
@@ -346,6 +349,7 @@ class InterfaceValidator {
     private final CompilerTypeResolutionSimulator compilerResolver;
     private final ImportsTracker imports;
     private final boolean reducedClasspathChecksOnly;
+    private final Set<String> typesFromNonAbiProcessors;
     private final BridgeCheckSkips bridgeCheckSkips;
     private final DeferredBridgeChecks bridgeChecks;
     private final Map<TypeElement, Set<TypeElement>> exposedSupertypes = new HashMap<>();
@@ -367,10 +371,12 @@ class InterfaceValidator {
         CompilerTypeResolutionSimulator compilerResolver,
         CompilationUnitTree compilationUnit,
         boolean reducedClasspathChecksOnly,
+        Set<String> typesFromNonAbiProcessors,
         BridgeCheckSkips bridgeCheckSkips,
         DeferredBridgeChecks bridgeChecks) {
       this.messageKind = messageKind;
       this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
+      this.typesFromNonAbiProcessors = typesFromNonAbiProcessors;
       this.bridgeCheckSkips = bridgeCheckSkips;
       this.bridgeChecks = bridgeChecks;
       this.trees = trees;
@@ -647,14 +653,37 @@ class InterfaceValidator {
           return;
         }
       }
-      if (fileManager.typeWillBeAvailable(type)) {
+      if (isAvailableToSourceOnlyAbi(type)) {
         return;
       }
       TreePath location = importPath;
-      starImports
-          .computeIfAbsent(location.getLeaf(), leaf -> new StarImport(location))
-          .types
-          .add(type.getQualifiedName().toString());
+      StarImport starImport =
+          starImports.computeIfAbsent(location.getLeaf(), leaf -> new StarImport(location));
+      starImport.types.add(type.getQualifiedName().toString());
+      if (isGeneratedByNonAbiProcessor(type)) {
+        starImport.typesFromNonAbiProcessors.add(type.getQualifiedName().toString());
+      }
+    }
+
+    /**
+     * Whether source-only ABI generation finds {@code type}: the reduced classpath or this
+     * compilation provides it, and no annotation processor that does not affect the ABI generates
+     * it. Source-only ABI generation does not run those processors.
+     */
+    private boolean isAvailableToSourceOnlyAbi(TypeElement type) {
+      return fileManager.typeWillBeAvailable(type) && !isGeneratedByNonAbiProcessor(type);
+    }
+
+    /**
+     * Whether an annotation processor that does not affect the ABI generates {@code type}, or the
+     * class it is nested in, in this compilation.
+     */
+    private boolean isGeneratedByNonAbiProcessor(TypeElement type) {
+      TypeElement topLevel = type;
+      while (topLevel.getEnclosingElement() instanceof TypeElement) {
+        topLevel = (TypeElement) topLevel.getEnclosingElement();
+      }
+      return typesFromNonAbiProcessors.contains(topLevel.getQualifiedName().toString());
     }
 
     /**
@@ -664,11 +693,12 @@ class InterfaceValidator {
      * reduced classpath lacks {@code type} but has a class of that name that an on-demand import
      * supplies (a package or type import, a static import, or the implicit import of {@code
      * java.lang}), source-only ABI generation resolves the name to that class, and the ABI names
-     * the wrong class without an error. The implicit import has no line of its own, so its record
-     * sits at the first such name in the file.
+     * the wrong class without an error. Source-only ABI generation also lacks {@code type} when
+     * only an annotation processor that does not affect the ABI generates it. The implicit import
+     * has no line of its own, so its record sits at the first such name in the file.
      */
     private void recordOnDemandImportShadowing(TreePath head, TypeElement type) {
-      if (fileManager.typeWillBeAvailable(type)) {
+      if (isAvailableToSourceOnlyAbi(type)) {
         return;
       }
       Name name = type.getSimpleName();
@@ -676,7 +706,7 @@ class InterfaceValidator {
       TypeElement competitor = null;
       boolean implicit = false;
       for (TypeElement candidate : imports.getOnDemandTypes(name)) {
-        if (candidate.equals(type) || !fileManager.typeWillBeAvailable(candidate)) {
+        if (candidate.equals(type) || !isAvailableToSourceOnlyAbi(candidate)) {
           continue;
         }
         TreePath importPath = imports.getOnDemandImportLocation(candidate);
@@ -701,7 +731,7 @@ class InterfaceValidator {
           if (member.getSimpleName().contentEquals(name)
               && member.getModifiers().contains(Modifier.STATIC)
               && imports.exposesMember(container, member)
-              && fileManager.typeWillBeAvailable(member)) {
+              && isAvailableToSourceOnlyAbi(member)) {
             location = importPath;
             competitor = member;
             implicit = false;
@@ -720,6 +750,9 @@ class InterfaceValidator {
                   recordPath.getLeaf(), ignored -> new Shadowing(recordPath, false));
       shadowing.competitors.put(
           type.getQualifiedName().toString(), competitor.getQualifiedName().toString());
+      if (isGeneratedByNonAbiProcessor(type)) {
+        shadowing.typesFromNonAbiProcessors.add(type.getQualifiedName().toString());
+      }
     }
 
     private boolean isBefore(TreePath first, TreePath second) {
@@ -748,8 +781,8 @@ class InterfaceValidator {
 
     /**
      * The error for classes of the file's own package that source-only ABI generation replaces with
-     * classes an on-demand import supplies, because the reduced classpath lacks them. Tooling
-     * parses the last line, which names the classes of the package: their providers are the edges.
+     * classes an on-demand import supplies, because it lacks them. Tooling parses the last line,
+     * which names the classes of the package: their providers are the edges.
      */
     private String shadowingMessage(Shadowing shadowing) {
       String simpleNames =
@@ -759,31 +792,27 @@ class InterfaceValidator {
       String packageTypes = String.join(", ", shadowing.competitors.keySet());
       String importedTypes = String.join(", ", shadowing.competitors.values());
       boolean plural = shadowing.competitors.size() > 1;
+      Set<String> packageTypeSet = shadowing.competitors.keySet();
       String resolution =
           String.format(
               "Source-only ABI generation resolves %s %sto %s, but the compile resolves %s to %s"
-                  + " of the file's own package, which the reduced classpath lacks.\n",
+                  + " of the file's own package, which %s.\n",
               simpleNames,
               shadowing.implicit ? "" : "through this on-demand import ",
               importedTypes,
               plural ? "them" : "it",
-              packageTypes);
+              packageTypes,
+              unavailableReason(packageTypeSet, shadowing.typesFromNonAbiProcessors));
+      String edge = providerEdge(packageTypeSet, shadowing.typesFromNonAbiProcessors);
       String fix;
       if (shadowing.implicit) {
-        fix =
-            String.format(
-                "Write %s as %s, or add the provider of %s to source_only_abi_deps in %s.\n",
-                simpleNames, packageTypes, packageTypes, ruleInfo.getRuleName());
+        fix = String.format("Write %s as %s%s.\n", simpleNames, packageTypes, edge);
       } else {
         fix =
             String.format(
                 "Import the names the file uses from this import explicitly (arc aast codemod"
-                    + " --jast kosabiexpandjavastarimports %s -- --only-locations %s), or add the"
-                    + " provider of %s to source_only_abi_deps in %s.\n",
-                ruleInfo.getRuleName(),
-                codemodLocation(shadowing.path.getLeaf()),
-                packageTypes,
-                ruleInfo.getRuleName());
+                    + " --jast kosabiexpandjavastarimports %s -- --only-locations %s)%s.\n",
+                ruleInfo.getRuleName(), codemodLocation(shadowing.path.getLeaf()), edge);
       }
       return resolution + fix + "KOSABI_JASABI_STAR_IMPORT: " + packageTypes;
     }
@@ -796,6 +825,7 @@ class InterfaceValidator {
       private final TreePath path;
       private final boolean implicit;
       private final Map<String, String> competitors = new TreeMap<>();
+      private final Set<String> typesFromNonAbiProcessors = new TreeSet<>();
 
       private Shadowing(TreePath path, boolean implicit) {
         this.path = path;
@@ -804,8 +834,8 @@ class InterfaceValidator {
     }
 
     /**
-     * The error for an on-demand import that alone supplies types the file's ABI names, when the
-     * reduced classpath lacks their classes. Tooling parses the last line.
+     * The error for an on-demand import that alone supplies types the file's ABI names, when
+     * source-only ABI generation lacks their classes. Tooling parses the last line.
      */
     private String starImportMessage(StarImport starImport) {
       String simpleNames =
@@ -816,21 +846,52 @@ class InterfaceValidator {
       String packageName = enclosingPackage.getQualifiedName().toString();
       return String.format(
           "Source-only ABI generation resolves %s into package %s: this on-demand import alone"
-              + " supplies the file's API with %s, and the reduced classpath lacks %s.\n"
+              + " supplies the file's API with %s, and %s %s.\n"
               + "Import %s explicitly (arc aast codemod --jast kosabiexpandjavastarimports %s --"
-              + " --only-locations %s), or add the provider of %s to"
-              + " source_only_abi_deps in %s.\n"
+              + " --only-locations %s)%s.\n"
               + "KOSABI_JASABI_STAR_IMPORT: %s",
           simpleNames,
           packageName.isEmpty() ? "(default)" : packageName,
           simpleNames,
+          unavailableReason(starImport.types, starImport.typesFromNonAbiProcessors),
           qualifiedNames,
           simpleNames,
           ruleInfo.getRuleName(),
           codemodLocation(starImport.path.getLeaf()),
-          qualifiedNames,
-          ruleInfo.getRuleName(),
+          providerEdge(starImport.types, starImport.typesFromNonAbiProcessors),
           qualifiedNames);
+    }
+
+    /**
+     * Why source-only ABI generation lacks {@code types}, as the subject and verb of a clause
+     * naming them.
+     */
+    private static String unavailableReason(Set<String> types, Set<String> generated) {
+      if (generated.isEmpty()) {
+        return "the reduced classpath lacks";
+      }
+      if (generated.equals(types)) {
+        return "only an annotation processor that does not affect the ABI generates";
+      }
+      return "the reduced classpath lacks or only an annotation processor that does not affect the"
+          + " ABI generates";
+    }
+
+    /**
+     * The alternative fix for those of {@code types} that another target provides: a class an
+     * annotation processor generates in this compilation has no provider to add.
+     */
+    private String providerEdge(Set<String> types, Set<String> generated) {
+      String provided =
+          types.stream()
+              .filter(name -> !generated.contains(name))
+              .collect(Collectors.joining(", "));
+      if (provided.isEmpty()) {
+        return "";
+      }
+      return String.format(
+          ", or add the provider of %s to source_only_abi_deps in %s",
+          provided, ruleInfo.getRuleName());
     }
 
     /**
@@ -852,6 +913,7 @@ class InterfaceValidator {
     private static final class StarImport {
       private final TreePath path;
       private final Set<String> types = new TreeSet<>();
+      private final Set<String> typesFromNonAbiProcessors = new TreeSet<>();
 
       private StarImport(TreePath path) {
         this.path = path;

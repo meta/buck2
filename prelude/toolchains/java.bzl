@@ -299,8 +299,9 @@ _java_toolchain = rule(
         ),
         # `run_proguard` passes `-Xmx<value>`; same key and default as Meta's toolchain.
         "proguard_max_heap_size": attrs.string(default = read_root_config("tools", "proguard-max-heap-size", "1024M")),
-        "source_level": attrs.string(default = "8"),
-        "target_level": attrs.string(default = "8"),
+        # As `java_version`, or `source` and `target`, on each target that sets none.
+        "source_level": attrs.string(default = read_root_config("java", "source_level", "8")),
+        "target_level": attrs.string(default = read_root_config("java", "target_level", "8")),
         "track_class_usage": attrs.bool(default = False),
         "zip_scrubber": attrs.exec_dep(default = "prelude//toolchains/android/src/com/facebook/buck/util/zip:zip_scrubber"),
     },

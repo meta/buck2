@@ -76,6 +76,24 @@ project's `.buckconfig`:
 These are the versions the prelude has the jars of; any other version fails
 with `No sha1 for kotlin-stdlib <version>`.
 
+## Bytecode version
+
+Java and Kotlin code compiles for Java 8 unless its target sets `java_version`,
+or `source` and `target`. To compile a whole project for another version, as
+`sourceCompatibility`, `targetCompatibility` and `jvmTarget` do in Gradle, set
+it in the project's `.buckconfig`:
+
+```ini
+[java]
+  source_level = 17
+  target_level = 17
+```
+
+Code that calls inline functions of a library built for a newer version, as
+recent AndroidX libraries are, needs it: for Java 8, the Kotlin compiler fails
+with `Cannot inline bytecode built with JVM target 11 into bytecode that is
+being built with JVM target 1.8`.
+
 ## The Kotlin standard library
 
 `kotlin_library` compiles against the toolchain's Kotlin standard library but

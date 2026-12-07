@@ -73,13 +73,12 @@ load(
     "get_link_args_for_strategy",
     "set_link_info_link_whole",
 )
-load("@prelude//linking:lto.bzl", "LtoMode")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "merge_shared_libraries",
 )
 load("@prelude//linking:strip.bzl", "strip_debug_info")
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:types.bzl", "Linkage", "LtoMode")
 load("@prelude//os_lookup:defs.bzl", "OsLookup")
 load("@prelude//rust/tools:attrs.bzl", "RustInternalToolsInfo")
 load("@prelude//utils:argfile.bzl", "at_argfile")

@@ -44,14 +44,9 @@ load(
     "@prelude//cxx:cxx_sources.bzl",
     "CxxSrcWithFlags",  # @unused Used as a type
 )
+load("@prelude//cxx:cxx_toolchain_types.bzl", "HeaderMode")
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
-load(
-    "@prelude//cxx:headers.bzl",
-    "CHeader",
-    "HeaderMode",
-    "cxx_attr_headers",
-    "prepare_headers",
-)
+load("@prelude//cxx:headers.bzl", "CHeader", "cxx_attr_headers", "prepare_headers")
 load(
     "@prelude//cxx:link_groups.bzl",
     "get_link_group",

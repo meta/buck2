@@ -111,7 +111,6 @@ load(
     "LinkArgs",
     "LinkInfo",
     "LinkInfos",
-    "LinkStyle",
     "LinkedObject",
     "MergedLinkInfo",
     "SharedLibLinkable",
@@ -144,7 +143,7 @@ load(
     "merge_shared_libraries",
     "traverse_shared_library_info",
 )
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:types.bzl", "LinkStyle", "Linkage")
 load(
     "@prelude//python:python.bzl",
     "PythonLibraryInfo",

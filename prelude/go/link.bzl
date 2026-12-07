@@ -15,12 +15,7 @@ load(
 )
 load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo")
 load("@prelude//cxx:linker.bzl", "get_default_shared_library_name", "get_shared_library_name_linker_flags")
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-    "get_link_args_for_strategy",
-    "to_link_strategy",
-)
+load("@prelude//linking:link_info.bzl", "get_link_args_for_strategy", "to_link_strategy")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibraryInfo",
@@ -28,6 +23,7 @@ load(
     "traverse_shared_library_info",
 )
 load("@prelude//linking:stamp_build_info.bzl", "stamp_build_info")
+load("@prelude//linking:types.bzl", "LinkStyle")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 load(
     "@prelude//utils:utils.bzl",

@@ -10,7 +10,7 @@ load("@prelude//:paths.bzl", "paths")
 load("@prelude//haskell:library_info.bzl", "HaskellLibraryProvider")
 load("@prelude//haskell:link_info.bzl", "HaskellLinkInfo")
 load("@prelude//haskell:toolchain.bzl", "HaskellToolchainInfo")
-load("@prelude//linking:link_info.bzl", "LinkStyle")
+load("@prelude//linking:types.bzl", "LinkStyle")
 
 # This script computes a solution for loading a Haskell project in VSCode
 # The solution includes:

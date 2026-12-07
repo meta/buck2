@@ -28,7 +28,7 @@ load(
     "TransformationKind",
     "TransformationSpecContext",  # @unused Used as a type
 )
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:types.bzl", "Linkage", _LinkStyle = "LinkStyle")
 load("@prelude//utils:arglike.bzl", "ArgLike")
 
 ExtraLinkerOutputs = record(
@@ -100,13 +100,7 @@ LinkStrategy = enum(
     "shared",
 )
 
-# A legacy type that was previously used to encode both LibOutputStyle and LinkStrategy. Uses should
-# be updated to use the appropriate new enum.
-LinkStyle = enum(
-    "static",
-    "static_pic",
-    "shared",
-)
+LinkStyle = _LinkStyle
 
 # We still read link_style (and some related) attrs to LinkStyle but then usually convert them
 # immediately to LinkStrategy.

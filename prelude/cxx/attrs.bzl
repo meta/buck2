@@ -12,7 +12,8 @@ load("@prelude//android:native_build_commands.bzl", "EMIT_NATIVE_BUILD_COMMANDS"
 load("@prelude//apple:apple_common.bzl", "apple_common")
 load("@prelude//cxx:cuda.bzl", "CudaCompileStyle")
 load("@prelude//cxx:cxx_flags.bzl", "CxxFlagsInfo")
-load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo", "HeaderMode")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "HeaderMode")
+load("@prelude//cxx:headers.bzl", "CPrecompiledHeaderInfo")
 load("@prelude//cxx:link_groups_types.bzl", "LINK_GROUP_MAP_ATTR")
 load(
     "@prelude//decls:common.bzl",

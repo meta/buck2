@@ -17,15 +17,12 @@ load(
     "HaskellLinkInfo",
     "HaskellProfLinkInfo",
 )
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-    "MergedLinkInfo",
-)
+load("@prelude//linking:link_info.bzl", "MergedLinkInfo")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibraryInfo",
 )
+load("@prelude//linking:types.bzl", "LinkStyle")
 
 HASKELL_EXTENSIONS = [
     ".hs",

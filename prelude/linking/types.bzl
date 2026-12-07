@@ -18,3 +18,24 @@ Linkage = enum(
 
 # How much of the link step may be redone when inputs change.
 LinkPreference = enum("default", "full", "incremental")
+
+# A legacy type that was previously used to encode both LibOutputStyle and LinkStrategy. Uses should
+# be updated to use the appropriate new enum.
+LinkStyle = enum(
+    "static",
+    "static_pic",
+    "shared",
+)
+
+# Styles of LTO.
+LtoMode = enum(
+    # No LTO
+    "none",
+    # Object files contain both LTO IR and native code to allow binaries to link
+    # either via standard or LTO.
+    "fat",
+    # Traditional, monolithic LTO.
+    "monolithic",
+    # https://clang.llvm.org/docs/ThinLTO.html
+    "thin",
+)

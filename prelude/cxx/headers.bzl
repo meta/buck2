@@ -8,7 +8,13 @@
 
 load("@prelude//:paths.bzl", "paths")
 load("@prelude//cxx:compile_types.bzl", "HeadersDepFiles")
-load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerType")
+load(
+    "@prelude//cxx:cxx_toolchain_types.bzl",
+    "CxxToolchainInfo",
+    "HeaderMode",
+    "HeadersAsRawHeadersMode",
+    "LinkerType",
+)
 load("@prelude//cxx:hmap.bzl", "write_hmap")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:lazy.bzl", "lazy")
@@ -34,38 +40,6 @@ load("@prelude//utils:utils.bzl", "value_or")
 # 2) header from the dict should be included as NAMESPACE/DICT_KEY:
 # #include "namespace/wfh/baz.h"
 CxxHeadersNaming = enum("apple", "regular")
-
-# Modes supporting implementing the `raw_headers` parameter of C++ rules using
-# symlink trees and/or header maps through `headers`.
-RawHeadersAsHeadersMode = enum(
-    "enabled",
-    "disabled",
-)
-
-# Modes supporting implementing the `headers` parameter of C++ rules using raw
-# headers instead of e.g. symlink trees.
-HeadersAsRawHeadersMode = enum(
-    # Require that all headers be implemented as raw headers, failing if this
-    # is not possible.
-    "required",
-    # Attempt to implement headers via raw headers, falling to header maps or
-    # symlink tress when raw headers cannot be used (e.g. rule contains a
-    # generated header or remaps a header to an incompatible location in the
-    # header namespace).
-    "preferred",
-    "disabled",
-)
-
-HeaderMode = enum(
-    # Creates the header map that references the headers directly in the source
-    # tree.
-    "header_map_only",
-    # Creates the tree of symbolic links of headers.
-    "symlink_tree_only",
-    # Creates the tree of symbolic links of headers and creates the header map
-    # that references the symbolic links to the headers.
-    "symlink_tree_with_header_map",
-)
 
 HeaderStyle = enum(
     "local",

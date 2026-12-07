@@ -12,14 +12,8 @@ load(
     "single_artifact",
 )
 load("@prelude//:paths.bzl", "paths")
-load(
-    "@prelude//linking:link_info.bzl",
-    "DepMetadata",
-    "LinkStyle",
-    "LinkerFlags",
-    "MergedLinkInfo",
-)
-load("@prelude//linking:types.bzl", "Linkage")
+load("@prelude//linking:link_info.bzl", "DepMetadata", "LinkerFlags", "MergedLinkInfo")
+load("@prelude//linking:types.bzl", "LinkStyle", "Linkage")
 load(
     "@prelude//utils:utils.bzl",
     "filter_and_map_idx",

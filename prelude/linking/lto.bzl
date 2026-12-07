@@ -12,19 +12,7 @@ load(
     "LinkerType",
 )
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
-
-# Styles of LTO.
-LtoMode = enum(
-    # No LTO
-    "none",
-    # Object files contain both LTO IR and native code to allow binaries to link
-    # either via standard or LTO.
-    "fat",
-    # Traditional, monolithic LTO.
-    "monolithic",
-    # https://clang.llvm.org/docs/ThinLTO.html
-    "thin",
-)
+load("@prelude//linking:types.bzl", "LtoMode")
 
 def lto_compiler_flags(lto_mode: LtoMode) -> list[str]:
     if lto_mode == LtoMode("none"):

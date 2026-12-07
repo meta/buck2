@@ -28,10 +28,7 @@ load(
     "output_extensions",
     "srcs_to_pairs",
 )
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-)
+load("@prelude//linking:types.bzl", "LinkStyle")
 load("@prelude//utils:argfile.bzl", "at_argfile")
 
 # The type of the return value of the `_compile()` function.

@@ -45,13 +45,10 @@ load(
     "unpack_external_debug_info",
     "unpack_link_args",
 )
-load(
-    "@prelude//linking:lto.bzl",
-    "LtoMode",
-    "get_split_debug_lto_info",
-)
+load("@prelude//linking:lto.bzl", "get_split_debug_lto_info")
 load("@prelude//linking:stamp_build_info.bzl", "cxx_stamp_build_info", "stamp_build_info")
 load("@prelude//linking:strip.bzl", "strip_object")
+load("@prelude//linking:types.bzl", "LtoMode")
 load("@prelude//utils:actions.bzl", "ActionExecutionAttributes")
 load("@prelude//utils:expect.bzl", "expect")
 load(

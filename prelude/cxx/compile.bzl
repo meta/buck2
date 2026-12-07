@@ -40,7 +40,7 @@ load(
     "@prelude//ide_integrations/xcode:argsfiles.bzl",
     "XCODE_ARG_SUBSTITUTIONS",
 )
-load("@prelude//linking:lto.bzl", "LtoMode")
+load("@prelude//linking:types.bzl", "LtoMode")
 load("@prelude//utils:argfile.bzl", "argsfile_with_artifacts", _mk_argsfile = "mk_argsfile")
 load("@prelude//utils:expect.bzl", "expect")
 load(

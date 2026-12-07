@@ -14,10 +14,7 @@ load("@prelude//decls:common.bzl", "buck")
 load("@prelude//decls:toolchains_common.bzl", "toolchains_common")
 load("@prelude//dist:dist_info.bzl", "DistInfo")
 load("@prelude//go/transitions:defs.bzl", "build_tags_attr", "cgo_enabled_attr", "coverage_mode_attr", "go_binary_transition")
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-)
+load("@prelude//linking:types.bzl", "LinkStyle")
 load(
     "@prelude//utils:utils.bzl",
     "from_named_set",

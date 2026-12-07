@@ -17,16 +17,13 @@ load(
 )
 load(":attr_selection.bzl", "cxx_by_language_ext")
 load(":cxx_context.bzl", "get_cxx_toolchain_info")
-load(":cxx_toolchain_types.bzl", "CXX_COMPILER_TYPES")
+load(":cxx_toolchain_types.bzl", "CXX_COMPILER_TYPES", "HeaderMode", "HeadersAsRawHeadersMode", "RawHeadersAsHeadersMode")
 load(
     ":headers.bzl",
     "CHeader",  # @unused Used as a type
     "CxxHeadersLayout",  # @unused Used as a type
     "CxxHeadersNaming",
-    "HeaderMode",
     "HeaderStyle",
-    "HeadersAsRawHeadersMode",
-    "RawHeadersAsHeadersMode",
     "as_headers",
     "as_raw_headers",
     "cxx_attr_exported_header_style",

@@ -18,6 +18,7 @@ load(
     "CxxObjectFormat",
     "CxxPlatformInfo",
     "CxxToolchainInfo",
+    "HeaderMode",
     "LinkerInfo",
     "LinkerType",
     "ObjcCompilerInfo",
@@ -29,17 +30,12 @@ load(
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_toolchain_allow_cache_upload_args")
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
-load("@prelude//cxx:headers.bzl", "HeaderMode")
 load("@prelude//cxx:linker.bzl", "is_pdb_generated")
-load(
-    "@prelude//linking:link_info.bzl",
-    "LinkStyle",
-)
-load("@prelude//linking:lto.bzl", "LtoMode")
 load(
     "@prelude//linking:shared_libraries.bzl",
     "SharedLibraryInfo",
 )
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//user:rule_spec.bzl", "RuleRegistrationSpec")
 load("@prelude//utils:pick.bzl", _pick = "pick", _pick_and_add = "pick_and_add", _pick_bin = "pick_bin", _pick_dep = "pick_dep", _pick_raw = "pick_raw")
 load("@prelude//utils:utils.bzl", "flatten", "map_val", "value_or")

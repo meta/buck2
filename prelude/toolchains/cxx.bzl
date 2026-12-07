@@ -16,6 +16,7 @@ load(
     "CxxPlatformInfo",
     "CxxToolchainInfo",
     "DepTrackingMode",
+    "HeaderMode",
     "LinkerInfo",
     "LinkerType",
     "PicBehavior",
@@ -23,11 +24,10 @@ load(
     "RuntimeDependencyHandling",
     "ShlibInterfacesMode",
 )
-load("@prelude//cxx:headers.bzl", "HeaderMode")
 load("@prelude//cxx:linker.bzl", "is_pdb_generated")
 load("@prelude//decls:common.bzl", "buck")
-load("@prelude//linking:link_info.bzl", "LinkOrdering", "LinkStyle")
-load("@prelude//linking:lto.bzl", "LtoMode")
+load("@prelude//linking:link_info.bzl", "LinkOrdering")
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 
 CxxToolsInfo = provider(

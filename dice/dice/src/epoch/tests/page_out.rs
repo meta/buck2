@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -64,7 +65,9 @@ use crate::DynKey;
 use crate::EvictionPolicy;
 use crate::EvictionStrategy;
 use crate::PagableStorageBackend;
+use crate::PageOutCancel;
 use crate::PageOutPolicy;
+use crate::PageOutTimes;
 use crate::ReclaimOptions;
 use crate::api::activation_tracker::ActivationData;
 use crate::api::activation_tracker::ActivationTracker;
@@ -3811,6 +3814,50 @@ impl Key for ThreeArcsKey {
     fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
         PagableValueSerialize::new()
     }
+}
+
+/// A page-out says when each of its steps ended, in the order they run. One that is
+/// cancelled goes through the same steps and two of its own, and one with nothing to write
+/// through none.
+#[tokio::test]
+async fn page_out_returns_when_its_steps_ended() -> anyhow::Result<()> {
+    let backing = InMemoryPagableStorage::new();
+    let (dice, root) = make_dice(DiceStorage::new(backing.handle())).await;
+    assert_eq!(
+        dice.page_out_cancellable(|| false, Vec::new()).await?,
+        PageOutTimes::default(),
+        "the graph has no value yet"
+    );
+
+    let tx = dice.updater(root).commit().await;
+    tx.compute(&PagableKey(1)).await?;
+    drop(tx);
+    dice.wait_for_idle().await;
+
+    // The first is cancelled before it writes the value, which is left for the second.
+    let cancelled: [PageOutCancel; 2] = [|| true, || false];
+    for cancelled in cancelled {
+        let before = Instant::now();
+        let times = dice.page_out_cancellable(cancelled, Vec::new()).await?;
+        let of_a_cancel = [times.rows_dropped, times.cancel_committed];
+        assert_eq!(of_a_cancel.map(|step| step.is_some()), [cancelled(); 2]);
+        let steps = [
+            times.writing_started,
+            times.workers_stopped,
+            times.evictor_stopped,
+            times.rows_dropped,
+            times.cancel_committed,
+            times.rows_flushed,
+            times.values_committed,
+            times.arcs_dropped,
+            times.finished,
+        ];
+        let ran: Vec<Instant> = steps.into_iter().flatten().collect();
+        assert_eq!(ran.len(), if cancelled() { 9 } else { 7 }, "{times:?}");
+        assert!(before <= ran[0] && ran.is_sorted(), "{times:?}");
+    }
+    assert_eq!(dice.pagable_node_counts().await.candidates, 0);
+    Ok(())
 }
 
 /// A cancelled page-out stops at the next row, part of the way through the value it is

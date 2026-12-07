@@ -41,6 +41,7 @@ use crate::metrics::PageInKeyTypeMetrics;
 use crate::metrics::PagingMemorySnapshot;
 use crate::storage::DiceStorage;
 use crate::storage::EvictionPolicy;
+use crate::storage::PageOutTimes;
 use crate::storage::ReallocationScope;
 use crate::storage::ReclaimOptions;
 use crate::updater::TransactionUpdater;
@@ -496,7 +497,8 @@ impl Dice {
     /// No-op if `DiceStorage` was not configured on the builder.
     pub async fn page_out(self: &StdArc<Self>) -> anyhow::Result<()> {
         // Never cancelled.
-        self.page_out_cancellable(|| false, Vec::new()).await
+        self.page_out_cancellable(|| false, Vec::new()).await?;
+        Ok(())
     }
 
     /// Like [`Dice::page_out`], but stops promptly once `cancelled` returns true
@@ -504,8 +506,8 @@ impl Dice {
     /// paged-out values hydrate back on demand). Used by automatic idle page-out
     /// so it can yield promptly when a new command starts.
     ///
-    /// Returns no count. Evictions are applied asynchronously on the state
-    /// thread and are not all done when this returns, so read
+    /// Returns when the steps of the page-out ended, and no count. Evictions are applied
+    /// asynchronously on the state thread and are not all done when this returns, so read
     /// [`Dice::paged_out_node_total`] once the queue has drained instead.
     ///
     /// `roots` are values that are not the graph's, for this page-out to write with it: each
@@ -517,7 +519,7 @@ impl Dice {
         self: &StdArc<Self>,
         cancelled: PageOutCancel,
         roots: Vec<Box<dyn PageOutRoot>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PageOutTimes> {
         if !self.no_computation_running().await {
             // A command can race in and start computing even after the caller
             // waited for idle — `wait_for_idle` is not a lasting guarantee. On the
@@ -526,14 +528,14 @@ impl Dice {
             // aren't cancelled, something called this while a computation runs, which
             // risks paging out a value that's being recomputed — surface it.
             if cancelled() {
-                return Ok(());
+                return Ok(PageOutTimes::default());
             }
             return Err(anyhow::anyhow!(
                 "Dice::page_out called while a computation is running"
             ));
         }
         let Some(storage) = self.pagable_storage.as_ref() else {
-            return Ok(());
+            return Ok(PageOutTimes::default());
         };
         // Before any value is written: the writing takes far longer and is what a command
         // cancels, and a value it wrote can be evicted whether or not it finished.

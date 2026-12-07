@@ -402,6 +402,35 @@ pub struct DiceStorage {
 /// thread off that cache.
 pub type ReallocationScope = fn() -> Box<dyn Any>;
 
+/// When the steps of a page-out ended, in the order they run. A step that the page-out did
+/// not reach has no time. A cancelled page-out goes through the steps after the first as one
+/// that writes every value does, and through two of its own, so their times say where it
+/// spent the time it took to stop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageOutTimes {
+    /// The values to write are known, and the workers start on them.
+    pub writing_started: Option<Instant>,
+    /// No worker is left serializing a value or handing a row to the store.
+    pub workers_stopped: Option<Instant>,
+    /// The task that pages out, while the workers run, the values whose rows have committed
+    /// has finished its last round.
+    pub evictor_stopped: Option<Instant>,
+    /// Of a cancelled page-out only: the store is told to drop the rows it has not written.
+    pub rows_dropped: Option<Instant>,
+    /// Of a cancelled page-out only: the values whose rows had committed by then are paged
+    /// out, and their arcs bound.
+    pub cancel_committed: Option<Instant>,
+    /// The store has no row left to write: what was queued is committed, or the write that
+    /// was in progress when a cancelled page-out dropped the rest.
+    pub rows_flushed: Option<Instant>,
+    /// The values whose rows have committed are paged out, and the arcs bound to their rows.
+    pub values_committed: Option<Instant>,
+    /// The record of the arcs written is freed.
+    pub arcs_dropped: Option<Instant>,
+    /// The store's caches are released and its size is measured: the page-out is over.
+    pub finished: Option<Instant>,
+}
+
 /// What the core state is given about paging: where to record what paging moves, and which
 /// values a page-out writes. A `Dice` without storage never pages and has none.
 #[derive(Clone, Dupe)]
@@ -570,6 +599,8 @@ impl DiceStorage {
     /// Stops before the next row once `cancelled` returns true, leaving the remaining
     /// keys paged in (a valid state). Pass an always-`false` flag for an
     /// uninterruptible page-out.
+    ///
+    /// Returns when its steps ended: none of them, with nothing to write.
     pub(crate) async fn page_out(
         &self,
         keys: Vec<(DiceKey, DiceValidValue)>,
@@ -577,10 +608,12 @@ impl DiceStorage {
         state_handle: &CoreStateHandle,
         cancelled: PageOutCancel,
         roots: Vec<Box<dyn PageOutRoot>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<PageOutTimes> {
+        let mut times = PageOutTimes::default();
         if keys.is_empty() && roots.is_empty() {
-            return Ok(());
+            return Ok(times);
         }
+        times.writing_started = Some(Instant::now());
         let finished = Arc::new(ArcSerCache::new());
         let rows_before = self.io_metrics.data_keys_out.load(Ordering::Relaxed);
         let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS");
@@ -656,6 +689,7 @@ impl DiceStorage {
         while let Some(done) = workers.join_next().await {
             errors.extend(failure(done));
         }
+        times.workers_stopped = Some(Instant::now());
         let mut worker_error = if errors.len() > 1 {
             Some(anyhow::anyhow!(
                 "{} page-out workers failed: {}",
@@ -679,6 +713,7 @@ impl DiceStorage {
                 None => error.into(),
             });
         }
+        times.evictor_stopped = Some(Instant::now());
         if cancelled() {
             // Rows committed by now may already back evicted values, so the
             // arcs those rows hold are bound, and the values they cover
@@ -691,18 +726,22 @@ impl DiceStorage {
             // committed.
             let committed = self.storage.commit_frontier();
             self.storage.discard_unwritten();
+            times.rows_dropped = Some(Instant::now());
             awaiting_commit.commit_covered(&committed).await;
             pending.clear();
             pending_roots.clear();
             finished.discard_unbound();
+            times.cancel_committed = Some(Instant::now());
         }
         let flushed = self.storage.flush();
+        times.rows_flushed = Some(Instant::now());
         // Only rows the flush committed may be bound or evicted: after a failed
         // flush the frontier still names the rows that never landed, and their
         // values stay resident.
         awaiting_commit
             .commit_covered(&self.storage.commit_frontier())
             .await;
+        times.values_committed = Some(Instant::now());
         // Every row was written for some value or root, and each of those is paged out by now
         // or will not be by this page-out.
         let rows = self.io_metrics.data_keys_out.load(Ordering::Relaxed) - rows_before;
@@ -713,6 +752,7 @@ impl DiceStorage {
         // slot still holds is not freed by it.
         drop(awaiting_commit);
         drop_in_parallel(finished).await;
+        times.arcs_dropped = Some(Instant::now());
         // Evictions are fire-and-forget. The sweep must run after the core has
         // processed every one, or the arcs of late evictions stay pinned until
         // the next sweep. State requests are FIFO, so any round trip is the barrier.
@@ -721,6 +761,7 @@ impl DiceStorage {
         // The append-only store only changes here; refresh the cached size so the
         // command-end path reports it without a filesystem walk.
         self.refresh_db_size_bytes().await;
+        times.finished = Some(Instant::now());
         if let Some(e) = worker_error {
             // The worker error is the root cause; the flush failure still decides
             // whether the evicted keys' data committed, so it rides along.
@@ -732,7 +773,7 @@ impl DiceStorage {
             });
         }
         flushed?;
-        Ok(())
+        Ok(times)
     }
 
     /// Drops the resident values a row already backs, one read back or written by an earlier

@@ -42,7 +42,7 @@ def android_build_config_impl(ctx: AnalysisContext) -> list[Provider]:
         ctx,
         ctx.attrs.name,
         ctx.attrs.package,
-        use_constant_expressions = False,
+        use_constant_expressions = ctx.attrs.use_constant_expressions,
         default_values_files = default_values_files,
         override_values_files = [],
     )
@@ -289,6 +289,15 @@ android_build_config = prelude_rule(
 
                  Note that values\\_file can be a generated file, as can build\\_config\\_values\\_file as
                  demonstrated in the example below.
+            """,
+            ),
+            "use_constant_expressions": attrs.bool(
+                default = False,
+                doc = """
+                Make the fields constant expressions, as in the `BuildConfig` that Gradle generates, so
+                 that code can use them where Java and Kotlin require constants, such as a Kotlin
+                 `const val` or a Java `case` label. The compilers copy constants into the code that
+                 uses them, so values that an `android_binary()` overrides do not change that code.
             """,
             ),
             "_android_toolchain": toolchains_common.android(),

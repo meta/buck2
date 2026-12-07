@@ -14,12 +14,15 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
 use buck2_artifact::actions::key::ActionKey;
+use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+use buck2_core::target::label::label::TargetLabel;
 use buck2_data::ToProtoMessage;
 use buck2_data::action_graph_alias::Canonical;
 use buck2_data::action_graph_footer::Incomplete;
@@ -33,6 +36,7 @@ use dice::UserComputationData;
 use dupe::Dupe;
 use futures::FutureExt;
 
+use crate::actions::RegisteredAction;
 use crate::actions::calculation::ActionCalculation;
 use crate::actions::impls::run_action_knobs::HasRunActionKnobs;
 use crate::artifact_groups::ArtifactGroup;
@@ -44,13 +48,18 @@ const ACTION_GRAPH_SCHEMA: u32 = 1;
 /// A transitive-set definition bigger than this is split across several events.
 ///
 /// Nothing enforces a limit (these events go only to the client and the event log); splitting
-/// only stops one huge set from becoming an event every log reader must decode whole. Real sets
-/// are far smaller: in recorded builds of buck2 and PyTorch (470K sets), the biggest was 125 KB
+/// only stops one huge tset from becoming an event every log reader must decode whole. Real tsets
+/// are far smaller: in recorded builds of buck2 and PyTorch (470K tsets), the biggest was 125 KB
 /// and 99.9% were under 4 KB.
 const TSET_DEF_BUDGET_BYTES: usize = 4 << 20;
 
 /// Characters of a projection key kept for display.
 const DISPLAY_KEY_CHARS: usize = 200;
+
+/// Lookups of each kind the definitions walk runs concurrently in one round, and definitions it
+/// writes between yields. Cached lookups complete without suspending, so the walk yields between
+/// rounds; on a representative large build 4,096 per round was as fast as 65,536.
+const WALK_BATCH: usize = 4096;
 
 /// The action graph recorder's state for one command.
 #[derive(Clone, Dupe, Default)]
@@ -73,6 +82,9 @@ struct RecorderState {
     definitions_walk: TotalTime,
     structure_defs: AtomicU64,
     aliases: AtomicU64,
+    /// Whether the walk after the command found nothing reused among the inputs, direct or
+    /// indirect, of the actions that ran.
+    nothing_reused: AtomicBool,
 }
 
 /// A time that threads add to without a lock. It is kept exact, and rounded only when written.
@@ -169,6 +181,7 @@ impl GraphRecorder {
             definitions_walk_us: Micros::from(self.0.definitions_walk.get()).into(),
             structure_defs: self.0.structure_defs.load(Ordering::Relaxed),
             aliases: self.0.aliases.load(Ordering::Relaxed),
+            nothing_reused: self.0.nothing_reused.load(Ordering::Relaxed),
         }
     }
 
@@ -206,6 +219,26 @@ impl GraphRecorder {
             inputs_omitted: false,
         });
         self.0.structure_defs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn write_omitted_structure_def(&self, key: &ActionKey, name: buck2_data::ActionName) {
+        instant_event(buck2_data::ActionGraphStructureDef {
+            reused_id: self.reused_id(key),
+            key: Some(key.as_proto()),
+            name: Some(name),
+            inputs_omitted: true,
+            ..Default::default()
+        });
+        self.0.structure_defs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn write_omitted_tset_def(&self, id: u64, key: &TransitiveSetProjectionKey) {
+        self.emit_tset_def(buck2_data::TransitiveSetProjectionDef {
+            tset_id: id,
+            display_key: key.to_string().chars().take(DISPLAY_KEY_CHARS).collect(),
+            contents_omitted: true,
+            ..Default::default()
+        });
     }
 
     /// Writes the definition of projection `id`, split across events if it is big. Sizes are
@@ -409,111 +442,423 @@ async fn finish_recording(ctx: &mut DiceComputations<'_>, incomplete: Option<Inc
     instant_event(recorder.footer(incomplete));
 }
 
-/// After the command, writes what the recorded graph refers to but hasn't defined yet: a structure
-/// for each action whose result was reused, starting from those that ran actions referred to, and a
-/// definition for each transitive-set projection. It follows what those contain until nothing new
-/// is found. Nothing is written when no action ran: there is no critical path to explain. Returns
-/// `false` if some could not be read, in which case they stay undefined.
+/// After the command, defines what the actions that ran refer to. Below a node means among its
+/// inputs, direct or indirect. Reused actions and tsets (transitive-set projections) with an
+/// action that ran somewhere below them get a full definition: they can be on a path between two
+/// actions that ran, so the critical path needs their edges. The others that a ran action or a
+/// full definition refers to get a definition without their inputs: nothing below them ran in
+/// this command, so they can't change its critical path. Nothing is written when no action ran.
+/// Returns `false` if something could not be read, in which case it stays undefined.
 async fn write_graph_definitions(ctx: &mut DiceComputations<'_>, recorder: &GraphRecorder) -> bool {
     if recorder.0.action_ends.load(Ordering::Relaxed) == 0 {
         return true;
     }
     let start = Instant::now();
+    let mut graph = ReusedGraph::default();
+    let mut seeds = Vec::new();
+    for (key, _) in recorder.referenced_reused() {
+        if !recorder.ran(&key) {
+            seeds.push(graph.action_node(&key));
+        }
+    }
     let mut referenced = recorder.referenced_tsets();
     referenced.sort_unstable_by_key(|(_, id)| *id);
-    let mut tsets: VecDeque<_> = referenced.into();
-    let mut actions: VecDeque<ActionKey> = recorder
-        .referenced_reused()
-        .into_iter()
-        .map(|(key, _)| key)
-        .collect();
-    let mut written_tsets = BuckMutSet::default();
-    let mut written_actions = BuckMutSet::default();
-    let mut finished = true;
-    let mut steps: u64 = 0;
+    for (key, id) in referenced {
+        seeds.push(graph.tset_node(&key, id));
+    }
+    let explored = graph.explore(ctx, recorder).await;
+    recorder
+        .0
+        .nothing_reused
+        .store(explored && graph.nothing_reused(), Ordering::Relaxed);
+    let written = graph.write(ctx, recorder, &seeds).await;
+    recorder.0.definitions_walk.add(Instant::now() - start);
+    explored && written
+}
 
-    loop {
-        // Cached lookups complete without suspending, so without this a large walk would hold
-        // its executor thread for its whole length and delay cancellation.
-        steps += 1;
-        if steps.is_multiple_of(1000) {
-            tokio::task::yield_now().await;
+/// A reused action or tset below the actions that ran.
+enum Node {
+    /// Found, not looked up yet.
+    Pending,
+    Unreadable,
+    Action(Arc<RegisteredAction>),
+    /// A transitive-set projection, with its per-command id.
+    Tset {
+        key: TransitiveSetProjectionKey,
+        id: u64,
+    },
+    /// A key bound inside a dynamic output. Its one child is the node of the action that produced
+    /// the output, unless that action ran. Boxed: two keys would double the size of every node.
+    Alias(Box<Alias>),
+}
+
+struct Alias {
+    key: ActionKey,
+    canonical: ActionKey,
+}
+
+buck2_util::size_assert::words_of_type!(Node, 6);
+
+/// The reused part of the graph reachable from the actions that ran.
+#[derive(Default)]
+struct ReusedGraph {
+    nodes: Vec<Node>,
+    /// Whether an action that ran is a direct input of the node, or, for an alias, whether the
+    /// action it stands for ran.
+    ran_input: Vec<bool>,
+    /// Each node's children, as a start and end index into `edges`.
+    child_ranges: Vec<(u32, u32)>,
+    edges: Vec<u32>,
+    action_nodes: BuckMutMap<ActionKey, u32>,
+    tset_nodes: BuckMutMap<u64, u32>,
+    pending_actions: VecDeque<(ActionKey, u32)>,
+    pending_tsets: VecDeque<(TransitiveSetProjectionKey, u64, u32)>,
+}
+
+impl ReusedGraph {
+    fn add(&mut self) -> u32 {
+        let node = self.nodes.len() as u32;
+        self.nodes.push(Node::Pending);
+        self.ran_input.push(false);
+        self.child_ranges.push((0, 0));
+        node
+    }
+
+    fn action_node(&mut self, key: &ActionKey) -> u32 {
+        if let Some(node) = self.action_nodes.get(key) {
+            return *node;
         }
-        let sub_inputs = if let Some(key) = actions.pop_front() {
-            if recorder.ran(&key) || !written_actions.insert(key.dupe()) {
-                continue;
-            }
-            let action = match ActionCalculation::get_action(ctx, &key).await {
-                Ok(action) => action,
-                Err(e) => {
-                    tracing::debug!("Could not look up reused action `{key}`: {e:#}");
-                    finished = false;
-                    continue;
-                }
-            };
-            let key = if action.key() == &key {
-                key
-            } else {
-                // An output bound inside a dynamic output: point the consumers' key at the action.
-                recorder.write_alias(&key, action.key());
-                let canonical = action.key().dupe();
-                if recorder.ran(&canonical) || !written_actions.insert(canonical.dupe()) {
-                    continue;
-                }
-                canonical
-            };
-            let inputs = match action.inputs() {
-                Ok(inputs) => inputs.into_owned(),
-                Err(e) => {
-                    tracing::debug!("Could not get inputs of reused action `{key}`: {e:#}");
-                    finished = false;
-                    continue;
-                }
-            };
-            let node = DirectProducers::collect_uncounted(recorder, &inputs);
-            let name = buck2_data::ActionName {
-                category: action.category().as_str().to_owned(),
-                identifier: action.identifier().unwrap_or("").to_owned(),
-            };
-            actions.extend(producer_keys(&inputs).0.into_iter().cloned());
-            recorder.write_structure_def(&key, name, node);
-            inputs
-        } else if let Some((key, id)) = tsets.pop_front() {
-            if !written_tsets.insert(id) {
-                continue;
-            }
-            let sub_inputs = match key.key.lookup(ctx).await {
-                Ok(set) => set.by_ref(|s| s.get_projection_sub_inputs(key.projection)),
-                Err(e) => Err(e),
-            };
-            let sub_inputs = match sub_inputs {
-                Ok(sub_inputs) => sub_inputs,
-                Err(e) => {
-                    tracing::debug!("Could not define transitive set `{key}`: {e:#}");
-                    finished = false;
-                    continue;
-                }
-            };
-            let node = DirectProducers::collect_uncounted(recorder, &sub_inputs);
-            actions.extend(producer_keys(&sub_inputs).0.into_iter().cloned());
-            recorder.write_tset_def(id, &key, node);
-            sub_inputs
-        } else {
-            break;
-        };
+        let node = self.add();
+        self.action_nodes.insert(key.dupe(), node);
+        self.pending_actions.push_back((key.dupe(), node));
+        node
+    }
 
-        for input in &sub_inputs {
-            if let ArtifactGroup::TransitiveSetProjection(child) = input {
-                let child_id = recorder.tset_id(&child.key);
-                if !written_tsets.contains(&child_id) {
-                    tsets.push_back((child.key.dupe(), child_id));
+    fn tset_node(&mut self, key: &TransitiveSetProjectionKey, id: u64) -> u32 {
+        if let Some(node) = self.tset_nodes.get(&id) {
+            return *node;
+        }
+        let node = self.add();
+        self.tset_nodes.insert(id, node);
+        self.pending_tsets.push_back((key.dupe(), id, node));
+        node
+    }
+
+    fn children(&self, node: u32) -> &[u32] {
+        let (start, end) = self.child_ranges[node as usize];
+        &self.edges[start as usize..end as usize]
+    }
+
+    fn set_children(&mut self, node: u32, children: Vec<u32>) {
+        let start = self.edges.len() as u32;
+        self.edges.extend(children);
+        self.child_ranges[node as usize] = (start, self.edges.len() as u32);
+    }
+
+    /// Records which of `node`'s inputs ran, and a child for each reused producer and tset.
+    fn set_inputs(&mut self, recorder: &GraphRecorder, node: u32, inputs: &[ArtifactGroup]) {
+        let (keys, tsets) = producer_keys(inputs);
+        let mut ran_input = false;
+        let mut reused = Vec::with_capacity(keys.len());
+        let spans = recorder.0.producer_spans.lock().expect("poisoned lock");
+        for key in keys {
+            if spans.contains_key(key) {
+                ran_input = true;
+            } else {
+                reused.push(key);
+            }
+        }
+        drop(spans);
+        let mut children = Vec::with_capacity(reused.len() + tsets.len());
+        for key in reused {
+            children.push(self.action_node(key));
+        }
+        for tset in tsets {
+            let id = recorder.tset_id(tset);
+            children.push(self.tset_node(tset, id));
+        }
+        self.ran_input[node as usize] = ran_input;
+        self.set_children(node, children);
+    }
+
+    /// Looks up every pending node and what it leads to, concurrently in batches.
+    async fn explore(&mut self, ctx: &mut DiceComputations<'_>, recorder: &GraphRecorder) -> bool {
+        let mut finished = true;
+        loop {
+            // Cached lookups complete without suspending, so without this a large walk would hold
+            // its executor thread for its whole length and delay cancellation.
+            tokio::task::yield_now().await;
+            let mut actions = Vec::new();
+            while actions.len() < WALK_BATCH
+                && let Some((key, node)) = self.pending_actions.pop_front()
+            {
+                if matches!(self.nodes[node as usize], Node::Pending) {
+                    actions.push((key, node));
+                }
+            }
+            let mut tsets = Vec::new();
+            while tsets.len() < WALK_BATCH
+                && let Some(pending) = self.pending_tsets.pop_front()
+            {
+                tsets.push(pending);
+            }
+            if actions.is_empty() && tsets.is_empty() {
+                return finished;
+            }
+
+            let fetched_actions = ctx
+                .compute_join(actions, async |ctx, (key, node)| {
+                    let action = ActionCalculation::get_action(ctx, &key).await;
+                    (key, node, action)
+                })
+                .await;
+            let fetched_tsets = ctx
+                .compute_join(tsets, async |ctx, (key, id, node)| {
+                    let sub_inputs = match key.key.lookup(ctx).await {
+                        Ok(tset) => tset.by_ref(|s| s.get_projection_sub_inputs(key.projection)),
+                        Err(e) => Err(e),
+                    };
+                    (key, id, node, sub_inputs)
+                })
+                .await;
+
+            for (key, node, action) in fetched_actions {
+                // An alias earlier in this round may have resolved the node already.
+                if !matches!(self.nodes[node as usize], Node::Pending) {
+                    continue;
+                }
+                let action = match action {
+                    Ok(action) => action,
+                    Err(e) => {
+                        tracing::debug!("Could not look up reused action `{key}`: {e:#}");
+                        self.nodes[node as usize] = Node::Unreadable;
+                        finished = false;
+                        continue;
+                    }
+                };
+                // Before reading the inputs, which walks the whole command line: on a cold build
+                // nearly every alias stands for an action that ran, and nothing uses its inputs.
+                // Reading them anyway was a third of the walk on a large build.
+                if action.key() != &key && recorder.ran(action.key()) {
+                    self.ran_input[node as usize] = true;
+                    let canonical = action.key().dupe();
+                    self.nodes[node as usize] = Node::Alias(Box::new(Alias { key, canonical }));
+                    continue;
+                }
+                // The node of the action itself: this node, or for an alias of a reused action
+                // the node the alias leads to. Whichever lookup gets to an action first reads
+                // its inputs, and the others, such as a second alias of the action, don't.
+                let canonical = (action.key() != &key).then(|| action.key().dupe());
+                let target = match &canonical {
+                    Some(canonical) => self.action_node(canonical),
+                    None => node,
+                };
+                if matches!(self.nodes[target as usize], Node::Pending) {
+                    let inputs = match action.inputs() {
+                        Ok(inputs) => inputs,
+                        Err(e) => {
+                            tracing::debug!("Could not get inputs of reused action `{key}`: {e:#}");
+                            self.nodes[node as usize] = Node::Unreadable;
+                            finished = false;
+                            continue;
+                        }
+                    };
+                    self.set_inputs(recorder, target, &inputs);
+                    drop(inputs);
+                    self.nodes[target as usize] = Node::Action(action);
+                }
+                if let Some(canonical) = canonical {
+                    self.set_children(node, vec![target]);
+                    self.nodes[node as usize] = Node::Alias(Box::new(Alias { key, canonical }));
+                }
+            }
+            for (key, id, node, sub_inputs) in fetched_tsets {
+                match sub_inputs {
+                    Ok(sub_inputs) => {
+                        self.set_inputs(recorder, node, &sub_inputs);
+                        self.nodes[node as usize] = Node::Tset { key, id };
+                    }
+                    Err(e) => {
+                        tracing::debug!("Could not define transitive set `{key}`: {e:#}");
+                        self.nodes[node as usize] = Node::Unreadable;
+                        finished = false;
+                    }
                 }
             }
         }
     }
 
-    recorder.0.definitions_walk.add(Instant::now() - start);
-    finished
+    /// Whether everything below the actions that ran also ran in this command: the walk found no
+    /// reused action. A tset that is written without its contents then has no built file below
+    /// it, so a reader can take the graph for the whole graph below the actions that ran.
+    fn nothing_reused(&self) -> bool {
+        self.nodes.iter().all(|node| match node {
+            // An alias of a reused action has that action as a node of its own.
+            Node::Tset { .. } | Node::Alias(_) => true,
+            Node::Action(_) | Node::Pending | Node::Unreadable => false,
+        })
+    }
+
+    /// Writes the definitions: full for nodes with a ran action below, inputs omitted for the rest
+    /// that a ran action (`seeds` are what they refer to) or a full definition refers to. Aliases
+    /// are followed to the action they stand for.
+    async fn write(
+        &self,
+        ctx: &mut DiceComputations<'_>,
+        recorder: &GraphRecorder,
+        seeds: &[u32],
+    ) -> bool {
+        let below = marked_below(&self.ran_input, |node| self.children(node as u32));
+        let mut referenced = vec![false; self.nodes.len()];
+        let mut todo = seeds.to_vec();
+        while let Some(node) = todo.pop() {
+            if std::mem::replace(&mut referenced[node as usize], true) {
+                continue;
+            }
+            if below[node as usize] || matches!(self.nodes[node as usize], Node::Alias(_)) {
+                todo.extend(self.children(node));
+            }
+        }
+
+        let mut aliases = Vec::new();
+        let mut full_actions = Vec::new();
+        let mut omitted_actions = Vec::new();
+        let mut full_tsets = Vec::new();
+        let mut omitted_tsets = Vec::new();
+        for (node, full) in below
+            .iter()
+            .enumerate()
+            .filter(|(node, _)| referenced[*node])
+        {
+            match &self.nodes[node] {
+                Node::Alias(alias) => aliases.push(alias),
+                Node::Action(action) if *full => full_actions.push(action),
+                Node::Action(action) => omitted_actions.push(action),
+                Node::Tset { key, id } if *full => full_tsets.push((key.dupe(), *id)),
+                Node::Tset { key, id } => omitted_tsets.push((key, *id)),
+                Node::Pending | Node::Unreadable => {}
+            }
+        }
+        // Definitions from nearby targets share most of their bytes, so each kind is written in
+        // target order, which makes the event log compress better.
+        aliases.sort_by(|a, b| owning_target(a.key.owner()).cmp(&owning_target(b.key.owner())));
+        full_actions.sort_by(|a, b| owning_target(a.owner()).cmp(&owning_target(b.owner())));
+        omitted_actions.sort_by(|a, b| owning_target(a.owner()).cmp(&owning_target(b.owner())));
+        full_tsets.sort_by(|(a, _), (b, _)| tset_owner(a).cmp(&tset_owner(b)));
+        omitted_tsets.sort_by(|(a, _), (b, _)| tset_owner(a).cmp(&tset_owner(b)));
+
+        // Writing an event doesn't suspend either, so each kind is written in chunks with a yield
+        // between them.
+        let mut finished = true;
+        for chunk in aliases.chunks(WALK_BATCH) {
+            tokio::task::yield_now().await;
+            for alias in chunk {
+                recorder.write_alias(&alias.key, &alias.canonical);
+            }
+        }
+        for chunk in full_actions.chunks(WALK_BATCH) {
+            tokio::task::yield_now().await;
+            for action in chunk {
+                match action.inputs() {
+                    Ok(inputs) => {
+                        let node = DirectProducers::collect_uncounted(recorder, &*inputs);
+                        recorder.write_structure_def(action.key(), action_name(action), node);
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "Could not get inputs of reused action `{}`: {e:#}",
+                            action.key()
+                        );
+                        finished = false;
+                    }
+                }
+            }
+        }
+        for chunk in omitted_actions.chunks(WALK_BATCH) {
+            tokio::task::yield_now().await;
+            for action in chunk {
+                recorder.write_omitted_structure_def(action.key(), action_name(action));
+            }
+        }
+        for chunk in omitted_tsets.chunks(WALK_BATCH) {
+            tokio::task::yield_now().await;
+            for (key, id) in chunk {
+                recorder.write_omitted_tset_def(*id, key);
+            }
+        }
+        for chunk in full_tsets.chunks(WALK_BATCH) {
+            tokio::task::yield_now().await;
+            let fetched_tsets = ctx
+                .compute_join(chunk.to_vec(), async |ctx, (key, id)| {
+                    let sub_inputs = match key.key.lookup(ctx).await {
+                        Ok(tset) => tset.by_ref(|s| s.get_projection_sub_inputs(key.projection)),
+                        Err(e) => Err(e),
+                    };
+                    (key, id, sub_inputs)
+                })
+                .await;
+            for (key, id, sub_inputs) in fetched_tsets {
+                match sub_inputs {
+                    Ok(sub_inputs) => {
+                        let node = DirectProducers::collect_uncounted(recorder, &sub_inputs);
+                        recorder.write_tset_def(id, &key, node);
+                    }
+                    Err(e) => {
+                        tracing::debug!("Could not define transitive set `{key}`: {e:#}");
+                        finished = false;
+                    }
+                }
+            }
+        }
+        finished
+    }
+}
+
+/// For each node of an acyclic graph, whether it or a node reachable from it through `children`
+/// is marked in `marked`.
+fn marked_below<'a>(marked: &[bool], children: impl Fn(usize) -> &'a [u32]) -> Vec<bool> {
+    let mut below = marked.to_vec();
+    let mut done = vec![false; marked.len()];
+    let mut stack = Vec::new();
+    for root in 0..marked.len() {
+        stack.push((root, false));
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded {
+                below[node] = below[node] || children(node).iter().any(|c| below[*c as usize]);
+                continue;
+            }
+            if done[node] {
+                continue;
+            }
+            done[node] = true;
+            stack.push((node, true));
+            stack.extend(
+                children(node)
+                    .iter()
+                    .filter(|c| !done[**c as usize])
+                    .map(|c| (*c as usize, false)),
+            );
+        }
+    }
+    below
+}
+
+fn action_name(action: &RegisteredAction) -> buck2_data::ActionName {
+    buck2_data::ActionName {
+        category: action.category().as_str().to_owned(),
+        identifier: action.identifier().unwrap_or("").to_owned(),
+    }
+}
+
+fn tset_owner(key: &TransitiveSetProjectionKey) -> Option<&TargetLabel> {
+    owning_target(key.key.holder_key().owner())
+}
+
+fn owning_target(owner: &BaseDeferredKey) -> Option<&TargetLabel> {
+    match owner {
+        BaseDeferredKey::TargetLabel(label) => Some(label.unconfigured()),
+        BaseDeferredKey::AnonTarget(_) | BaseDeferredKey::BxlLabel(_) => None,
+    }
 }
 
 pub trait HasGraphRecorder {
@@ -563,6 +908,19 @@ mod tests {
             unreachable!()
         };
         artifact.action_key().unwrap().dupe()
+    }
+
+    #[test]
+    fn test_marked_below_follows_chains_and_skips_dead_ends() {
+        // 0 -> 1 -> 2 (marked); 3 -> 4 (nothing marked); 5 -> {1, 4}: shares a child with each.
+        let children: Vec<Vec<u32>> = vec![vec![1], vec![2], vec![], vec![4], vec![], vec![1, 4]];
+        let marked = [false, false, true, false, false, false];
+        let below = marked_below(&marked, |node| &children[node]);
+        assert_eq!(
+            below,
+            vec![true, true, true, false, false, true],
+            "only nodes with the marked node under them"
+        );
     }
 
     #[test]

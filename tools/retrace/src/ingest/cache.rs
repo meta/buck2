@@ -44,8 +44,9 @@ use crate::types::Outcome;
 
 /// Bump when scan/emission semantics change, even if the wire format does
 /// not. This is deliberately independent of GUI-only binary rebuilds.
-/// Version 14 records the bytes the RE worker moved for each action.
-const CONVERSION_VERSION: u32 = 14;
+/// Version 15 takes a capture whose footer says nothing was reused for the command's whole
+/// graph, whatever its sets omit.
+const CONVERSION_VERSION: u32 = 15;
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {

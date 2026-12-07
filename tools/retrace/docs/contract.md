@@ -67,8 +67,11 @@ them took no time in that command. A command where no action ran records no defi
 
 Retrace reads schema 1 only; any other declared schema fails closed, by name. Start and
 footer must agree. A capture where actions ran and no reused producer was defined is the
-command's whole graph (scope `full`). Otherwise it is scoped to what the actions that ran
-depend on (`current_action_ancestors`), which includes a command where nothing ran.
+command's whole graph (scope `full`). A tset recorded without its contents can hide reused
+producers, so it scopes the capture too, unless the footer says that nothing below the
+actions that ran was reused (`nothing_reused`): such a tset has no built file below it.
+Otherwise the capture is scoped to what the actions that ran depend on
+(`current_action_ancestors`), which includes a command where nothing ran.
 Completeness follows `buck2 log graph`: the footer is present and does not mark the graph
 incomplete, its action-end, set-definition, structure and alias counts match the stream,
 and nothing referenced is undefined.

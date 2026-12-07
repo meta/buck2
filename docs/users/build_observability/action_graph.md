@@ -61,7 +61,9 @@ Records refer to each other by three kinds of id:
 
 ### Records
 
-Every line is an object with a `kind`. In output order:
+Every line is an object with a `kind`. In these descriptions, below an action
+or a tset means among what it depends on, directly or indirectly: its
+producers, their producers, and so on. In output order:
 
 - `header`, first: the recorded `command`.
 - `action`, one per action that ran, in event order: its `span`, `key`,
@@ -72,10 +74,15 @@ Every line is an object with a `kind`. In output order:
   `display_key` (for display only: it is truncated, and two tsets can share
   it), its `own` producer spans, its `reused` producer ids and its `children`
   tset ids. A big definition is split across events in the log; this record
-  merges them.
+  merges them. `contents_omitted` is true when nothing below the tset ran in
+  this command, so its contents weren't recorded. When
+  `stats.footer.nothing_reused` is true, every action below the actions that
+  ran also ran in this command, and such a tset has no built file below it.
 - `structure`, one per reused action that the graph refers to: its reused
   `id`, `key`, `category`, `identifier`, `deps`, `reused` and `tsets`, as for
-  `action`.
+  `action`. `inputs_omitted` is true when nothing below it ran in this
+  command, so its inputs weren't recorded: nothing below it can be on this
+  command's critical path.
 - `alias`: a reused `id` and `key` that consumers refer to for an output bound
   inside a dynamic output, with the action it stands for: `canonical_span` if
   that action ran, otherwise `canonical_id`.
@@ -86,9 +93,10 @@ Every line is an object with a `kind`. In output order:
 - `dangling_reused`: a reused `id` that is referred to but has no `structure`
   or `alias`.
 - `stats`, last: counts of `actions`, `edges` (entries in the `deps` of
-  actions), `reused` (entries in the `reused` of actions), `tsets`,
-  `tset_def_events`, `structures`, `aliases`, `dangling` spans,
-  `dangling_tsets` and `dangling_reused`; the recording's `schema`; the
+  actions), `reused` (entries in the `reused` of actions), `tsets` (of which
+  `tsets_contents_omitted`), `tset_def_events`, `structures` (of which
+  `structures_inputs_omitted`), `aliases`, `dangling` spans, `dangling_tsets`
+  and `dangling_reused`; the recording's `schema`; the
   `footer` the build wrote, or null if the log has none; `integrity`, the
   reasons the graph can't be trusted as complete; and `complete`, true when
   there are none.
@@ -120,4 +128,5 @@ The records above are read from these events, defined in
   reused actions and aliases the graph refers to.
 - `ConcurrentCommands`, when other commands shared the daemon.
 - `ActionGraphFooter`, last, with counts of what was written, the recording's
-  own cost, and the reason if the graph is incomplete.
+  own cost, whether anything below the actions that ran was reused, and the
+  reason if the graph is incomplete.

@@ -106,6 +106,7 @@ enum Record<'a> {
         own: &'a [u64],
         reused: &'a [u64],
         children: &'a [u64],
+        contents_omitted: bool,
     },
     Dangling {
         span: u64,
@@ -119,6 +120,7 @@ enum Record<'a> {
         deps: &'a [u64],
         reused: &'a [u64],
         tsets: &'a [u64],
+        inputs_omitted: bool,
     },
     Alias {
         id: u64,
@@ -137,8 +139,10 @@ enum Record<'a> {
         edges: u64,
         reused: u64,
         tsets: u64,
+        tsets_contents_omitted: u64,
         tset_def_events: u64,
         structures: u64,
+        structures_inputs_omitted: u64,
         aliases: u64,
         dangling: u64,
         dangling_tsets: u64,
@@ -157,6 +161,7 @@ struct TsetDef {
     own: Vec<u64>,
     reused: Vec<u64>,
     children: Vec<u64>,
+    contents_omitted: bool,
 }
 
 #[derive(Default)]
@@ -224,6 +229,7 @@ impl GraphReader {
                     if tset.display_key.is_empty() {
                         tset.display_key.clone_from(&def.display_key);
                     }
+                    tset.contents_omitted |= def.contents_omitted;
                     let (own, reused, children) = producers(def.producers.as_ref());
                     tset.own.extend(own);
                     tset.reused.extend(reused);
@@ -299,6 +305,7 @@ impl GraphReader {
                     own: &tset.own,
                     reused: &tset.reused,
                     children: &tset.children,
+                    contents_omitted: tset.contents_omitted,
                 },
             )?;
         }
@@ -325,6 +332,7 @@ impl GraphReader {
                     deps,
                     reused,
                     tsets,
+                    inputs_omitted: structure.inputs_omitted,
                 },
             )?;
         }
@@ -393,8 +401,15 @@ impl GraphReader {
                 edges: self.edges,
                 reused: self.reused,
                 tsets: ids.len() as u64,
+                tsets_contents_omitted: self.tsets.values().filter(|t| t.contents_omitted).count()
+                    as u64,
                 tset_def_events: self.tset_def_events,
                 structures: self.structures.len() as u64,
+                structures_inputs_omitted: self
+                    .structures
+                    .iter()
+                    .filter(|s| s.inputs_omitted)
+                    .count() as u64,
                 aliases: self.aliases.len() as u64,
                 dangling: dangling.len() as u64,
                 dangling_tsets: dangling_tsets.len() as u64,
@@ -611,6 +626,59 @@ mod tests {
     }
 
     #[test]
+    fn test_omitted_definitions_resolve_references() {
+        let mut consumer = action_end(1, vec![]);
+        let Some(buck2_data::buck_event::Data::SpanEnd(end)) = &mut consumer.data else {
+            unreachable!()
+        };
+        let Some(buck2_data::span_end_event::Data::ActionExecution(action)) = &mut end.data else {
+            unreachable!()
+        };
+        let producers = action.graph_producers.as_mut().unwrap();
+        producers.reused_ids = vec![7];
+        producers.tset_ids = vec![0];
+        let records = read(&[
+            consumer,
+            instant(
+                buck2_data::ActionGraphStructureDef {
+                    reused_id: 7,
+                    inputs_omitted: true,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            instant(
+                buck2_data::TransitiveSetProjectionDef {
+                    tset_id: 0,
+                    contents_omitted: true,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        ]);
+        let structure = records.iter().find(|r| r["kind"] == "structure").unwrap();
+        assert_eq!(structure["inputs_omitted"], true);
+        let tset = records.iter().find(|r| r["kind"] == "tset").unwrap();
+        assert_eq!(tset["contents_omitted"], true);
+        let stats = records.last().unwrap();
+        assert_eq!(
+            (
+                stats["structures_inputs_omitted"].as_u64(),
+                stats["tsets_contents_omitted"].as_u64()
+            ),
+            (Some(1), Some(1))
+        );
+        assert_eq!(
+            (
+                stats["dangling_reused"].as_u64(),
+                stats["dangling_tsets"].as_u64()
+            ),
+            (Some(0), Some(0)),
+            "a definition without inputs still defines what it names"
+        );
+    }
+
+    #[test]
     fn test_aliases_define_reused_ids() {
         let mut consumer = action_end(1, vec![]);
         let Some(buck2_data::buck_event::Data::SpanEnd(end)) = &mut consumer.data else {
@@ -724,6 +792,27 @@ mod tests {
             ]),
             json!([{"kind": "concurrent_commands", "trace_ids": ["a", "b"]}]),
             "each other command once, whether it was running first or started later"
+        );
+    }
+
+    #[test]
+    fn test_footer_without_newer_fields_is_read_from_json() {
+        // What a Buck2 that does not write `nothing_reused` puts in a JSON event log.
+        let footer: buck2_data::ActionGraphFooter = serde_json::from_value(json!({
+            "schema": 1,
+            "incomplete": null,
+            "action_ends": 2,
+            "capture_us": 3,
+            "tset_def_events": 0,
+            "definitions_walk_us": 31,
+            "structure_defs": 0,
+            "aliases": 0,
+        }))
+        .unwrap();
+        assert_eq!(footer.action_ends, 2);
+        assert!(
+            !footer.nothing_reused,
+            "a footer that does not say reads as one that could not tell"
         );
     }
 

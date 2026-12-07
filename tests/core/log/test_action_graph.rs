@@ -246,6 +246,10 @@ async fn test_nothing_is_defined_when_nothing_ran(buck: &Buck) -> anyhow::Result
         json!([0, 0, 0])
     );
     assert_eq!(stats["footer"]["structure_defs"], 0);
+    assert_eq!(
+        stats["footer"]["nothing_reused"], false,
+        "nothing ran, so nothing says what lies below"
+    );
     assert_eq!(stats["complete"], true);
     Ok(())
 }
@@ -266,7 +270,243 @@ async fn test_warm_rebuild_keeps_chains_connected(buck: &Buck) -> anyhow::Result
         json!([write["id"]]),
         "the reused producer is defined by a structure"
     );
+    assert_eq!(
+        write["inputs_omitted"], true,
+        "nothing ran under the reused producer"
+    );
     assert_eq!(stats(&records)?["dangling_reused"], 0);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_reused_action_between_two_that_ran_is_defined_in_full(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:join"]).await?;
+    std::fs::write(buck.cwd().join("constant_src.txt"), "v2\n")?;
+    std::fs::write(buck.cwd().join("other.txt"), "v2\n")?;
+    buck.build(&["//:join", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    let actions = by_category(&records, "action");
+    assert_eq!(
+        actions.keys().copied().collect::<Vec<_>>(),
+        ["constant", "join"],
+        "the constant step re-ran with the same output, and the join ran"
+    );
+    let structures = by_category(&records, "structure");
+    let pass_on = structures["pass_on"];
+    assert_eq!(pass_on["inputs_omitted"], false);
+    assert_eq!(
+        pass_on["deps"],
+        json!([actions["constant"]["span"]]),
+        "the join waited on the constant step through the reused one"
+    );
+    assert_eq!(
+        structures["copy"]["inputs_omitted"], true,
+        "nothing ran under the copy"
+    );
+    assert!(
+        !structures.contains_key("write"),
+        "nothing under a definition without inputs"
+    );
+    assert_eq!(stats(&records)?["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_reused_action_above_an_alias_of_an_action_that_ran_is_defined_in_full(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:join_alias"]).await?;
+    std::fs::write(buck.cwd().join("constant_src.txt"), "v2\n")?;
+    std::fs::write(buck.cwd().join("other.txt"), "v2\n")?;
+    buck.build(&["//:join_alias", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    let actions = by_category(&records, "action");
+    assert_eq!(
+        actions.keys().copied().collect::<Vec<_>>(),
+        ["constant_in_dyn", "join"],
+        "the step bound inside the dynamic output re-ran with the same output, and the join ran"
+    );
+    let [alias] = of_kind(&records, "alias")[..] else {
+        anyhow::bail!("Expected one alias: {records:?}");
+    };
+    assert_eq!(
+        alias["canonical_span"], actions["constant_in_dyn"]["span"],
+        "the alias stands for the step that ran"
+    );
+    let structures = by_category(&records, "structure");
+    let pass_on = structures["pass_on"];
+    assert_eq!(pass_on["inputs_omitted"], false);
+    assert_eq!(
+        pass_on["reused"],
+        json!([alias["id"]]),
+        "the join waited on the step that ran through the reused one and the alias"
+    );
+    let stats = stats(&records)?;
+    assert_eq!(
+        json!([stats["dangling"], stats["dangling_reused"]]),
+        json!([0, 0])
+    );
+    assert_eq!(stats["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_two_aliases_of_one_reused_action_both_stand_for_it(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:join_two"]).await?;
+    std::fs::write(buck.cwd().join("constant_src.txt"), "v2\n")?;
+    std::fs::write(buck.cwd().join("other.txt"), "v2\n")?;
+    buck.build(&["//:join_two", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    let actions = by_category(&records, "action");
+    assert_eq!(
+        actions.keys().copied().collect::<Vec<_>>(),
+        ["constant", "join_outputs"],
+        "the constant step re-ran with the same output, and the join ran"
+    );
+    let structures = by_category(&records, "structure");
+    let two = structures["two_in_dyn"];
+    let aliases = of_kind(&records, "alias");
+    assert_eq!(
+        aliases
+            .iter()
+            .map(|alias| &alias["canonical_id"])
+            .collect::<Vec<_>>(),
+        [&two["id"], &two["id"]],
+        "each of the two declared outputs stands for the one reused action that wrote both"
+    );
+    let mut waited_for = actions["join_outputs"]["reused"]
+        .as_array()
+        .context("No `reused`")?
+        .clone();
+    let mut alias_ids: Vec<Value> = aliases.iter().map(|alias| alias["id"].clone()).collect();
+    waited_for.sort_by_key(Value::as_u64);
+    alias_ids.sort_by_key(Value::as_u64);
+    assert_eq!(waited_for, alias_ids, "the join refers to both outputs");
+    assert_eq!(two["inputs_omitted"], false);
+    assert_eq!(
+        two["deps"],
+        json!([actions["constant"]["span"]]),
+        "the join waited on the constant step through both aliases and the reused action"
+    );
+    let stats = stats(&records)?;
+    assert_eq!(
+        json!([stats["dangling"], stats["dangling_reused"]]),
+        json!([0, 0])
+    );
+    assert_eq!(stats["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_warm_rebuild_omits_the_contents_of_tsets_with_nothing_run_below(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:consume_mixed"]).await?;
+    std::fs::write(buck.cwd().join("leaf_src.txt"), "v2\n")?;
+    buck.build(&["//:consume_mixed", "--log-action-graph"])
+        .await?;
+    let records = graph(buck).await?;
+    let actions = by_category(&records, "action");
+    assert_eq!(
+        actions.keys().copied().collect::<Vec<_>>(),
+        ["consume", "src_leaf"],
+        "the copy of the edited source and its consumer ran"
+    );
+    let tsets: BTreeMap<String, &Value> = records
+        .iter()
+        .filter(|r| r["kind"] == "tset")
+        .map(|r| (r["id"].to_string(), r))
+        .collect();
+    let outer = tsets[&only(&actions["consume"]["tsets"])?.to_string()];
+    assert_eq!(
+        outer["contents_omitted"], false,
+        "the copy that ran is below the consumed tset"
+    );
+    let children = outer["children"].as_array().context("No children")?;
+    let (ran, untouched): (Vec<&Value>, Vec<&Value>) = children
+        .iter()
+        .map(|id| tsets[&id.to_string()])
+        .partition(|tset| tset["own"] == json!([actions["src_leaf"]["span"]]));
+    let ([ran], [untouched]) = (&ran[..], &untouched[..]) else {
+        anyhow::bail!("Expected one child tset holding the copy and one other: {children:?}");
+    };
+    assert_eq!(ran["contents_omitted"], false);
+    assert_eq!(
+        untouched["contents_omitted"], true,
+        "nothing below the other leaf's tset ran"
+    );
+    assert_eq!(untouched["children"], json!([]));
+    let stats = stats(&records)?;
+    assert_eq!(
+        json!([
+            stats["dangling"],
+            stats["dangling_tsets"],
+            stats["dangling_reused"]
+        ]),
+        json!([0, 0, 0])
+    );
+    assert_eq!(
+        stats["footer"]["nothing_reused"], false,
+        "the other leaf's file was built by the first command"
+    );
+    assert_eq!(stats["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_cold_build_says_nothing_was_reused_whatever_its_tsets_omit(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:consume_src", "--log-action-graph"])
+        .await?;
+    let records = graph(buck).await?;
+    let [tset] = of_kind(&records, "tset")[..] else {
+        anyhow::bail!("Expected one tset: {records:?}");
+    };
+    assert_eq!(
+        tset["contents_omitted"], true,
+        "the tset holds a source file: nothing below it is built"
+    );
+    let stats = stats(&records)?;
+    assert_eq!(
+        stats["footer"]["nothing_reused"], true,
+        "so a tset without contents hides no action from a reader"
+    );
+    assert_eq!(stats["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_warm_rebuild_through_a_dynamic_output_alias(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&["//:copy_dyn"]).await?;
+    buck.build(&["//:copy_dyn2", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    let [copy] = of_kind(&records, "action")[..] else {
+        anyhow::bail!("Expected one action: {records:?}");
+    };
+    let [alias] = of_kind(&records, "alias")[..] else {
+        anyhow::bail!("Expected one alias: {records:?}");
+    };
+    let [write] = of_kind(&records, "structure")[..] else {
+        anyhow::bail!("Expected one structure: {records:?}");
+    };
+    assert_eq!(
+        copy["reused"],
+        json!([alias["id"]]),
+        "the copy refers to the output by the id of its declared key"
+    );
+    assert_eq!(
+        alias["canonical_id"], write["id"],
+        "the alias stands for the reused write"
+    );
+    assert_eq!(write["inputs_omitted"], true, "nothing ran under the write");
+    let stats = stats(&records)?;
+    assert_eq!(stats["dangling_reused"], 0);
+    assert_eq!(stats["complete"], true);
     Ok(())
 }
 

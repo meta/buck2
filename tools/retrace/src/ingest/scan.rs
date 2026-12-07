@@ -1656,12 +1656,17 @@ fn validate_graph_identity(scan: &mut Scan) {
     }
     // The recorder writes reused structure only where an action that ran lies below it, and
     // nothing at all when no action ran, so such captures are scoped to what the actions that
-    // ran depend on. When actions ran and no reused producer was defined, every producer ran,
-    // and the graph is the command's whole graph.
+    // ran depend on. When actions ran and no reused producer was defined, every producer below
+    // them ran, and the graph is taken for the command's whole graph. It is not the whole graph
+    // when a target the command asked for was reused whole: nothing that ran depends on it, so
+    // it is not in the graph, and nothing in the log says so. A tset written without its
+    // contents can hide reused producers, unless the footer says that nothing below the actions
+    // that ran was reused: such a tset then has no built file below it.
+    let nothing_reused = scan.footer.as_ref().is_some_and(|f| f.nothing_reused);
     if scan.capture_schema.is_some()
         && (scan.action_ends_seen == 0
             || !scan.structures.is_empty()
-            || scan.tset_defs.values().any(|d| d.contents_omitted))
+            || (!nothing_reused && scan.tset_defs.values().any(|d| d.contents_omitted)))
     {
         scan.capture_scope = CaptureScope::CurrentActionAncestors;
     }
@@ -3438,6 +3443,57 @@ mod tests {
                     fanout.get("bound").is_none(),
                     "intact scoped paths are not degraded"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn tsets_without_contents_scope_a_capture_unless_nothing_was_reused() {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for nothing_reused in [false, true] {
+            let dir = crate::temp_path(&format!("nothing-reused-{nothing_reused}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+            crate::ingest::testlog::rewrite(&path, |records| {
+                for record in records {
+                    let Some(Progress::Event(event)) = &mut record.progress else {
+                        continue;
+                    };
+                    let Some(Data::Instant(instant)) = &mut event.data else {
+                        continue;
+                    };
+                    match &mut instant.data {
+                        // As the recorder writes a tset with no action that ran below it.
+                        Some(Instant::TransitiveSetProjectionDef(def)) => {
+                            def.producers = None;
+                            def.contents_omitted = true;
+                        }
+                        Some(Instant::ActionGraphFooter(footer)) => {
+                            footer.nothing_reused = nothing_reused;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let log = crate::ingest::infer(&path).unwrap();
+            let expected = if nothing_reused {
+                CaptureScope::Full
+            } else {
+                CaptureScope::CurrentActionAncestors
+            };
+            for interface in 0..9 {
+                let scan = runtime
+                    .block_on(fixture_interface_scan(&log, false, interface))
+                    .unwrap();
+                let state = scan.capture_state();
+                assert_eq!(state.scope(), Some(expected), "interface {interface}");
+                assert_eq!(state.is_complete(), Some(true), "{:?}", state.problems());
             }
         }
     }

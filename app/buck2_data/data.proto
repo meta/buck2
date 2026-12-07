@@ -571,8 +571,9 @@ message ActionGraphAlias {
 // An action that this command depends on but did not run, defining the id the
 // recorded graph refers to it by, so that the graph stays connected through
 // results this command did not compute. Written after the command, once per
-// such action that an action run by this command depends on, directly or
-// through other reused actions.
+// such action that the recorded graph refers to: one among the inputs of an
+// action that ran, or of a reused action or a transitive-set projection that
+// is defined with its inputs.
 message ActionGraphStructureDef {
   uint64 reused_id = 1;
   ActionKey key = 2;
@@ -584,10 +585,11 @@ message ActionGraphStructureDef {
   bool inputs_omitted = 5;
 }
 
-// The contents of one transitive-set projection that a recorded action
-// referred to, or that such a projection contains. Written after the command,
-// once per projection; a projection too big for one event is split across
-// several with the same `tset_id`, and readers union them.
+// The contents of one transitive-set projection that the recorded graph refers
+// to: one among the inputs of an action that ran, or of a reused action or
+// another projection that is defined with its inputs. Written after the
+// command, once per projection; a projection too big for one event is split
+// across several with the same `tset_id`, and readers union them.
 message TransitiveSetProjectionDef {
   // Per-command id, as in `ActionGraphProducers.tset_ids`.
   uint64 tset_id = 1;
@@ -643,6 +645,12 @@ message ActionGraphFooter {
   uint64 structure_defs = 7;
   // Alias events written.
   uint64 aliases = 8;
+  // Set when nothing below the actions that ran, that is, among their inputs,
+  // direct or indirect, was reused: every action there ran in this command. A
+  // projection written with `contents_omitted` then has no built file below
+  // it, and the graph is the whole graph below the actions that ran. Not set
+  // by a command in which no action ran.
+  bool nothing_reused = 10;
 }
 
 message PreviousCommandWithMismatchedConfig {

@@ -141,6 +141,11 @@ fn main() -> io::Result<()> {
             "buck.data.CommandExecution.Failure.missing_materialized_inputs",
             "#[serde(default, skip_serializing_if = \"std::ops::Not::not\")]",
         )
+        // A JSON event log from a Buck2 that does not write this field is still read.
+        .field_attribute(
+            "buck.data.ActionGraphFooter.nothing_reused",
+            "#[serde(default)]",
+        )
         .field_attribute(
             "timestamp",
             "#[serde(with = \"::buck2_proto_serde::serialize_timestamp\")]",

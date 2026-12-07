@@ -57,6 +57,7 @@ def android_apk_impl(ctx: AnalysisContext) -> list[Provider]:
         packaging_options = ctx.attrs.packaging_options,
         # Exclude BUCK_BUILD_ID from assets/BuildInfo.json for release builds.
         include_build_info_file = ctx.attrs.include_build_info_file and ctx.attrs.package_type != "release",
+        is_release = ctx.attrs.package_type == "release",
     )
 
     # With a deferred relink, the apk this rule outputs is built from the relinked libraries, and
@@ -225,6 +226,7 @@ def build_apk(
     validation_deps_outputs: [list[Artifact], None] = None,
     packaging_options: dict | None = None,
     include_build_info_file: bool = False,
+    is_release: bool = False,
     # Prefixes the files declared besides the apk, so one analysis can build two apks.
     name_prefix: str = "",
 ) -> Artifact:
@@ -317,8 +319,13 @@ def build_apk(
 
         # The deflate threads run on as many cores when the action runs locally.
         weight = android_toolchain.apk_builder_compression_threads
-    if android_toolchain.apk_v1_signing_policy != "always":
-        apk_builder_args.add("--v1-signing-policy", android_toolchain.apk_v1_signing_policy)
+    v1_signing_policy = android_toolchain.apk_v1_signing_policy
+    if v1_signing_policy not in ("always", "min-sdk", "min-sdk-non-release"):
+        fail("Invalid apk_v1_signing_policy: {}".format(v1_signing_policy))
+    if v1_signing_policy == "min-sdk-non-release":
+        v1_signing_policy = "always" if is_release else "min-sdk"
+    if v1_signing_policy != "always":
+        apk_builder_args.add("--v1-signing-policy", v1_signing_policy)
 
     actions.run(apk_builder_args, category = "apk_build", identifier = output_filename, allow_cache_upload = True, weight = weight)
 

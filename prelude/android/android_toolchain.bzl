@@ -48,7 +48,8 @@ AndroidToolchainInfo = provider(
         "apk_builder_fast_packaging": provider_field(bool, default = False),
         "apk_module_graph": provider_field(typing.Any, default = None),
         # `always` signs APKs with v1 and v2 signatures; `min-sdk` adds the v1 signature only when
-        # the APK's minSdkVersion is below 24.
+        # the APK's minSdkVersion is below 24; `min-sdk-non-release` applies `min-sdk` to
+        # non-release APKs and `always` to release APKs.
         "apk_v1_signing_policy": provider_field(str, default = "always"),
         "app_without_resources_stub": provider_field(typing.Any, default = None),
         "build_info_generator": provider_field(typing.Any, default = None),

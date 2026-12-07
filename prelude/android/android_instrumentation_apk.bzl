@@ -169,6 +169,8 @@ This will lead to overbuilding and is not supported. Configuration {} not found 
         dex_files_info = dex_files_info,
         native_library_info = native_library_info,
         resources_info = resources_info,
+        # Instrumentation APKs are test-only, never release.
+        is_release = False,
     )
 
     class_to_srcs, _, class_to_srcs_subtargets = get_class_to_source_map_info(

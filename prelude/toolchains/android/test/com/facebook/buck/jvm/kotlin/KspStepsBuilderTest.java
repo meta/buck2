@@ -105,6 +105,31 @@ public class KspStepsBuilderTest {
     assertTrue(steps.get(4) instanceof CopyIsolatedStep);
   }
 
+  @Test
+  public void kspOutputsAffectAbi_onlyWhenSomeProcessorAffectsIt() {
+    assertFalse(
+        KspStepsBuilder.kspOutputsAffectAbi(
+            ImmutableList.of(nonAbiProcessor("KSP:a.NonAbi"), nonAbiProcessor("KSP:b.NonAbi"))));
+    // KSP runs every processor of a target into one output, so one ABI-affecting processor keeps
+    // all of it, such as the React Native props processor's `$$PropsSetter` classes, checked.
+    assertTrue(
+        KspStepsBuilder.kspOutputsAffectAbi(
+            ImmutableList.of(
+                nonAbiProcessor("KSP:a.NonAbi"),
+                processorWithNames(
+                    "KSP:com.facebook.annotationprocessors.reactnative.kspnative."
+                        + "ReactPropertyNativeKspProcessorProvider"))));
+    assertTrue(
+        KspStepsBuilder.kspOutputsAffectAbi(
+            ImmutableList.of(processorWithNames("KSP:com.example.AbiProcessor"))));
+  }
+
+  private static ResolvedJavacPluginProperties nonAbiProcessor(String processorName) {
+    ResolvedJavacPluginProperties processor = processorWithNames(processorName);
+    when(processor.getDoesNotAffectAbi()).thenReturn(true);
+    return processor;
+  }
+
   private static ImmutableList<IsolatedStep> stagingStepsFor(String processorName) {
     return KspStepsBuilder.createKspOutputStagingSteps(
         mock(AbsPath.class),

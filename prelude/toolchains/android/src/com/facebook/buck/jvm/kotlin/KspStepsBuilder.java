@@ -32,12 +32,14 @@ import com.facebook.buck.step.isolatedsteps.common.RmIsolatedStep;
 import com.facebook.buck.step.isolatedsteps.common.ZipIsolatedStep;
 import com.facebook.buck.util.zip.ZipCompressionLevel;
 import com.facebook.infer.annotation.Nullsafe;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import java.util.List;
 import java.util.Optional;
+import org.jspecify.annotations.Nullable;
 
 @Nullsafe(Nullsafe.Mode.LOCAL)
 public class KspStepsBuilder {
@@ -100,8 +102,7 @@ public class KspStepsBuilder {
 
     // More KSP folders
     RelPath kspGenOutputFolder = buildTargetValueExtraParams.getGenPath("__%s_ksp_gen_sources__");
-    RelPath kspGenOutput =
-        buildTargetValueExtraParams.getGenPath("__%s_ksp_gen_sources__/generated" + SRC_ZIP);
+    RelPath kspGenOutput = kspGenSourcesArchive(buildTargetValueExtraParams);
 
     // Creating KSP dirs
     steps.addAll(MakeCleanDirectoryIsolatedStep.of(kspClassesOutput));
@@ -176,6 +177,39 @@ public class KspStepsBuilder {
 
     javacSourceBuilder.add(kspGenOutput);
     return Optional.of(rootPath.resolve(kspClassesOutput));
+  }
+
+  /**
+   * The archive of KSP-generated sources when the target runs KSP processors and every one is
+   * marked as not affecting the ABI, else null. Source-only ABI generation does not run such
+   * processors, so no source-only ABI contains their classes.
+   */
+  @Nullable
+  public static RelPath nonAbiKspSources(
+      JavacPluginParams annotationProcessorParams,
+      BuildTargetValueExtraParams buildTargetValueExtraParams) {
+    ImmutableList<ResolvedJavacPluginProperties> kspAnnotationProcessors =
+        getKspAnnotationProcessors(getAnnotationProcessors(annotationProcessorParams));
+    if (kspAnnotationProcessors.isEmpty() || kspOutputsAffectAbi(kspAnnotationProcessors)) {
+      return null;
+    }
+    return kspGenSourcesArchive(buildTargetValueExtraParams);
+  }
+
+  private static RelPath kspGenSourcesArchive(
+      BuildTargetValueExtraParams buildTargetValueExtraParams) {
+    return buildTargetValueExtraParams.getGenPath("__%s_ksp_gen_sources__/generated" + SRC_ZIP);
+  }
+
+  /**
+   * Whether the source-only ABI can contain classes these KSP processors generate. KSP runs every
+   * processor of a target in one invocation into one output, so a class cannot be traced to its
+   * processor: the output counts as not affecting the ABI only when no processor affects it.
+   */
+  @VisibleForTesting
+  static boolean kspOutputsAffectAbi(List<ResolvedJavacPluginProperties> kspAnnotationProcessors) {
+    return !kspAnnotationProcessors.stream()
+        .allMatch(ResolvedJavacPluginProperties::getDoesNotAffectAbi);
   }
 
   static ImmutableList<IsolatedStep> createKspOutputStagingSteps(

@@ -11,6 +11,9 @@
 package com.facebook.buck.jvm.java.abi.source.api;
 
 import com.facebook.infer.annotation.Nullsafe;
+import java.nio.file.Path;
+import java.util.Collections;
+import java.util.List;
 import javax.lang.model.element.Element;
 import javax.lang.model.util.Elements;
 import javax.tools.JavaFileManager;
@@ -28,6 +31,15 @@ public interface SourceOnlyAbiRuleInfoFactory {
    */
   default boolean shouldValidateInheritedMemberTypes() {
     return false;
+  }
+
+  /**
+   * The generated-source archives ({@code .src.zip}) whose classes no source-only ABI contains,
+   * because only annotation processors that do not affect the ABI generated them. The inherited
+   * member type check skips their classes.
+   */
+  default List<Path> getNonAbiGeneratedSourceArchives() {
+    return Collections.emptyList();
   }
 
   /** Provides information related to source-only abi support. */

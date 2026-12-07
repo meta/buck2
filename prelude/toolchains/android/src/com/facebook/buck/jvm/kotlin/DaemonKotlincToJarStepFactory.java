@@ -113,6 +113,7 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
         ImmutableSortedSet.orderedBy(RelPath.comparator()).addAll(sourceFilePaths);
 
     steps.addAll(MakeCleanDirectoryIsolatedStep.of(annotationGenFolder));
+    @Nullable RelPath nonAbiKspSources = null;
     // Only invoke kotlinc if we have kotlin or src zip files.
     if (hasKotlinSources) {
       RelPath reportsOutput = buildTargetValueExtraParams.getAnnotationOutputPath("__%s_reports__");
@@ -247,6 +248,8 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
                   kotlinCDAnalytics)
               .map(ImmutableList::of)
               .orElse(ImmutableList.of());
+      nonAbiKspSources =
+          KspStepsBuilder.nonAbiKspSources(annotationProcessorParams, buildTargetValueExtraParams);
 
       // Reduced SO-ABI classpath for the applicability plugin (rfsoa +
       // source_only_abi_deps only). Distinct from compilationClasspath which
@@ -318,7 +321,8 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
             ? ImmutableList.of(kotlinOutputDirectory, outputDirectory)
             : ImmutableList.of(outputDirectory),
         javacSourceBuilder,
-        abiJarParameters);
+        abiJarParameters,
+        nonAbiKspSources);
   }
 
   @Override

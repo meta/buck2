@@ -23,6 +23,7 @@ import com.facebook.buck.jvm.java.abi.SourceBasedAbiStubber;
 import com.facebook.buck.jvm.java.abi.SourceVersionUtils;
 import com.facebook.buck.jvm.java.abi.StubGenerator;
 import com.facebook.buck.jvm.java.abi.source.api.FrontendOnlyJavacTaskProxy;
+import com.facebook.buck.jvm.java.abi.source.api.NonAbiProcessorOutputs;
 import com.facebook.buck.jvm.java.abi.source.api.SourceOnlyAbiRuleInfoFactory;
 import com.facebook.buck.jvm.java.abi.source.api.StopCompilation;
 import com.facebook.buck.jvm.java.plugin.PluginLoader;
@@ -31,6 +32,7 @@ import com.facebook.buck.jvm.java.plugin.api.PluginClassLoader;
 import com.facebook.buck.jvm.java.plugin.api.PluginClassLoaderFactory;
 import com.facebook.buck.util.zip.JarBuilder;
 import com.facebook.infer.annotation.Nullsafe;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSortedSet;
@@ -70,6 +72,16 @@ import org.jspecify.annotations.Nullable;
 class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
 
   private static final Logger LOG = Logger.get(Jsr199JavacInvocation.class);
+
+  /**
+   * The top-level type that a generated source entry such as {@code com/example/Foo.java} declares
+   * under its file name. Another top-level type in the same file is not recorded, so the check
+   * keeps reporting it.
+   */
+  @VisibleForTesting
+  static String topLevelTypeOfSourceEntry(String entryName) {
+    return entryName.substring(0, entryName.length() - ".java".length()).replace('/', '.');
+  }
 
   private static final ListeningExecutorService THREAD_POOL =
       MoreExecutors.listeningDecorator(
@@ -587,9 +599,17 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
           }
 
           Iterable<? extends JavaFileObject> compilationUnits;
+          List<String> typesFromNonAbiArchives = new ArrayList<>();
           try {
             compilationUnits =
-                createCompilationUnits(fileManager, ruleCellRoot::resolve, javaSourceFilePaths);
+                createCompilationUnits(
+                    fileManager,
+                    ruleCellRoot::resolve,
+                    javaSourceFilePaths,
+                    ruleInfoFactory == null
+                        ? List.of()
+                        : ruleInfoFactory.getNonAbiGeneratedSourceArchives(),
+                    typesFromNonAbiArchives);
             compilationUnits.forEach(this::addCloseable);
           } catch (IOException e) {
             LOG.warn(e, "Error building compilation units");
@@ -635,10 +655,14 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
 
           Diagnostic.Kind diagnosticKind =
               getDiagnosticKindForSourceOnlyAbiCompatibility(abiGenerationMode);
+          NonAbiProcessorOutputs nonAbiProcessorOutputs = null;
           if (diagnosticKind != null
               && !generatingSourceOnlyAbi
               && ruleInfoFactory != null
               && ruleInfoFactory.shouldValidateInheritedMemberTypes()) {
+            nonAbiProcessorOutputs = new NonAbiProcessorOutputs();
+            nonAbiProcessorOutputs.recordGeneratedTypes(typesFromNonAbiArchives);
+            wrappedFileManager.setNonAbiProcessorOutputs(nonAbiProcessorOutputs);
             javacTask.addTaskListener(
                 SourceBasedAbiStubber.newInheritedMemberTypeValidatingTaskListener(
                     pluginLoader,
@@ -662,7 +686,8 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
           addCloseable(processorFactory);
 
           javacTask.setProcessors(
-              processorFactory.createProcessors(context, annotationProcessorParams));
+              processorFactory.createProcessors(
+                  context, annotationProcessorParams, nonAbiProcessorOutputs));
           lazyJavacTask = javacTask;
         } catch (IOException e) {
           LOG.error(e);
@@ -695,7 +720,9 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
     private Iterable<? extends JavaFileObject> createCompilationUnits(
         StandardJavaFileManager fileManager,
         Function<RelPath, AbsPath> absolutifier,
-        Set<RelPath> javaSourceFilePaths)
+        Set<RelPath> javaSourceFilePaths,
+        List<Path> nonAbiGeneratedSourceArchives,
+        List<String> typesFromNonAbiArchives)
         throws IOException {
       List<JavaFileObject> compilationUnits = new ArrayList<>();
       boolean seenZipOrJarSources = false;
@@ -709,7 +736,12 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
         } else if (pathString.endsWith(JavaPaths.SRC_ZIP)
             || pathString.endsWith(JavaPaths.SRC_JAR)) {
           // For a Zip of .java files, create a JavaFileObject for each .java entry.
-          ZipFile zipFile = new ZipFile(absolutifier.apply(path).toFile());
+          AbsPath archive = absolutifier.apply(path);
+          Path normalizedArchive = archive.getPath().toAbsolutePath().normalize();
+          boolean nonAbiArchive =
+              nonAbiGeneratedSourceArchives.stream()
+                  .anyMatch(p -> p.toAbsolutePath().normalize().equals(normalizedArchive));
+          ZipFile zipFile = new ZipFile(archive.toFile());
           boolean hasZipFileBeenUsed = false;
           seenZipOrJarSources = true;
           for (Enumeration<? extends ZipEntry> entries = zipFile.entries();
@@ -721,6 +753,9 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
 
             hasZipFileBeenUsed = true;
             compilationUnits.add(new ZipEntryJavaFileObject(zipFile, entry));
+            if (nonAbiArchive) {
+              typesFromNonAbiArchives.add(topLevelTypeOfSourceEntry(entry.getName()));
+            }
           }
 
           if (!hasZipFileBeenUsed) {

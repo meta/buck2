@@ -11,6 +11,7 @@
 package com.facebook.buck.jvm.java;
 
 import com.facebook.buck.core.filesystems.AbsPath;
+import com.facebook.buck.jvm.java.abi.source.api.NonAbiProcessorOutputs;
 import com.facebook.buck.util.ClassLoaderCache;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.annotations.VisibleForTesting;
@@ -18,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import java.io.IOException;
 import java.util.List;
 import javax.annotation.processing.Processor;
+import org.jspecify.annotations.Nullable;
 
 @Nullsafe(Nullsafe.Mode.LOCAL)
 class AnnotationProcessorFactory implements AutoCloseable {
@@ -41,13 +43,19 @@ class AnnotationProcessorFactory implements AutoCloseable {
   }
 
   public List<Processor> createProcessors(
-      JavacExecutionContext context, JavacPluginParams processorParams) {
+      JavacExecutionContext context,
+      JavacPluginParams processorParams,
+      @Nullable NonAbiProcessorOutputs nonAbiProcessorOutputs) {
     ImmutableList.Builder<Processor> builder = ImmutableList.builder();
     for (ResolvedJavacPluginProperties plugin : processorParams.getPluginProperties()) {
       ClassLoader classLoader = getClassLoaderForProcessorGroup(plugin, context.getRuleCellRoot());
-      plugin.getProcessorNames().stream()
-          .map(name -> createProcessor(classLoader, name))
-          .forEach((v) -> builder.add(v));
+      for (String name : plugin.getProcessorNames()) {
+        Processor processor = createProcessor(classLoader, name);
+        builder.add(
+            nonAbiProcessorOutputs != null && plugin.getDoesNotAffectAbi()
+                ? nonAbiProcessorOutputs.wrap(processor)
+                : processor);
+      }
     }
     return builder.build();
   }

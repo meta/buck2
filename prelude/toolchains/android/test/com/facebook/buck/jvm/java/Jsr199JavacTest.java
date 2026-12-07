@@ -52,6 +52,14 @@ public class Jsr199JavacTest {
       ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("foobar.java")).build();
 
   @Test
+  public void testTopLevelTypeOfGeneratedSourceEntry() {
+    assertEquals(
+        "com.facebook.foo.Foo$$PropsSetter",
+        Jsr199JavacInvocation.topLevelTypeOfSourceEntry("com/facebook/foo/Foo$$PropsSetter.java"));
+    assertEquals("Root", Jsr199JavacInvocation.topLevelTypeOfSourceEntry("Root.java"));
+  }
+
+  @Test
   public void testJavacCommand() {
     JdkProvidedInMemoryJavac firstOrder = createTestStep();
     JdkProvidedInMemoryJavac warn = createTestStep();

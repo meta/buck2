@@ -38,19 +38,34 @@ public final class ReducedClasspathSourceOnlyAbiRuleInfoFactory
   private final SourceOnlyAbiRuleInfoFactory delegate;
   private final List<Path> classpath;
   private final List<Path> localClassDirectories;
+  private final List<Path> nonAbiGeneratedSourceArchives;
 
   public ReducedClasspathSourceOnlyAbiRuleInfoFactory(
       SourceOnlyAbiRuleInfoFactory delegate,
       List<Path> classpath,
       List<Path> localClassDirectories) {
+    this(delegate, classpath, localClassDirectories, List.of());
+  }
+
+  public ReducedClasspathSourceOnlyAbiRuleInfoFactory(
+      SourceOnlyAbiRuleInfoFactory delegate,
+      List<Path> classpath,
+      List<Path> localClassDirectories,
+      List<Path> nonAbiGeneratedSourceArchives) {
     this.delegate = delegate;
     this.classpath = List.copyOf(classpath);
     this.localClassDirectories = List.copyOf(localClassDirectories);
+    this.nonAbiGeneratedSourceArchives = List.copyOf(nonAbiGeneratedSourceArchives);
   }
 
   @Override
   public boolean shouldValidateInheritedMemberTypes() {
     return true;
+  }
+
+  @Override
+  public List<Path> getNonAbiGeneratedSourceArchives() {
+    return nonAbiGeneratedSourceArchives;
   }
 
   @Override

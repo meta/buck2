@@ -10,6 +10,7 @@
 
 package com.facebook.buck.jvm.java;
 
+import com.facebook.buck.jvm.java.abi.source.api.NonAbiProcessorOutputs;
 import com.facebook.infer.annotation.Nullsafe;
 import java.io.File;
 import java.io.IOException;
@@ -39,6 +40,7 @@ class ListenableFileManager extends ForwardingStandardJavaFileManager {
   private final List<FileManagerListener> listeners = new ArrayList<>();
   @Nullable private final CompilerClassToSourceMap classToSourceMap;
   private final Path sourceRoot;
+  @Nullable private NonAbiProcessorOutputs nonAbiProcessorOutputs;
 
   public ListenableFileManager(StandardJavaFileManager fileManager) {
     this(fileManager, null, Paths.get(""));
@@ -60,6 +62,11 @@ class ListenableFileManager extends ForwardingStandardJavaFileManager {
 
   public void removeListener(FileManagerListener listener) {
     listeners.remove(listener);
+  }
+
+  /** Reports every Java output this file manager is asked for to {@code outputs}. */
+  public void setNonAbiProcessorOutputs(NonAbiProcessorOutputs outputs) {
+    nonAbiProcessorOutputs = outputs;
   }
 
   @Override
@@ -143,6 +150,10 @@ class ListenableFileManager extends ForwardingStandardJavaFileManager {
       Location location, String className, JavaFileObject.Kind kind, @Nullable FileObject sibling)
       throws IOException {
     JavaFileObject javaFileObject = super.getJavaFileForOutput(location, className, kind, sibling);
+    NonAbiProcessorOutputs outputs = nonAbiProcessorOutputs;
+    if (outputs != null) {
+      outputs.onJavaFileForOutput(className, kind);
+    }
     if (classToSourceMap != null
         && location == StandardLocation.CLASS_OUTPUT
         && kind == JavaFileObject.Kind.CLASS) {

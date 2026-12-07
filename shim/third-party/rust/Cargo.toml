@@ -113,7 +113,7 @@ hyperlocal = { version = "0.9", features = ["client"] }
 image = { version = "0.25.10", features = ["bmp", "dds", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "tga", "tiff", "webp"], default-features = false }
 indent_write = "2.2.0"
 indenter = "0.3.4"
-index_vec = "0.1.4"
+index_vec = { version = "0.1.4", features = ["serde"] }
 indexmap = { version = "2.14.2", features = ["arbitrary", "rayon", "serde"] }
 indoc = "2.0.8"
 inferno = { version = "0.12.8", default-features = false }

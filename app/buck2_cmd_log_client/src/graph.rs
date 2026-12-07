@@ -77,10 +77,20 @@ impl BuckSubcommand for GraphCommand {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Integrity {
     NoFooter,
-    Incomplete { reason: String },
-    EventCountMismatch { footer: u64, stream: u64 },
-    DanglingReferences { count: u64 },
-    ConcurrentCommands { trace_ids: Vec<String> },
+    Incomplete {
+        reason: String,
+    },
+    EventCountMismatch {
+        events: &'static str,
+        footer: u64,
+        stream: u64,
+    },
+    DanglingReferences {
+        count: u64,
+    },
+    ConcurrentCommands {
+        trace_ids: Vec<String>,
+    },
 }
 
 /// One line of output. When you change a record or its fields, update
@@ -96,6 +106,12 @@ enum Record<'a> {
         key: Option<&'a buck2_data::ActionKey>,
         category: &'a str,
         identifier: &'a str,
+        deps: &'a [u64],
+        reused: &'a [u64],
+        tsets: &'a [u64],
+    },
+    LambdaInputs {
+        span: u64,
         deps: &'a [u64],
         reused: &'a [u64],
         tsets: &'a [u64],
@@ -138,6 +154,7 @@ enum Record<'a> {
         actions: u64,
         edges: u64,
         reused: u64,
+        lambda_inputs: u64,
         tsets: u64,
         tsets_contents_omitted: u64,
         tset_def_events: u64,
@@ -173,6 +190,7 @@ struct GraphReader {
     tset_def_events: u64,
     structures: Vec<buck2_data::ActionGraphStructureDef>,
     aliases: Vec<buck2_data::ActionGraphAlias>,
+    lambda_inputs: Vec<buck2_data::ActionGraphLambdaInputs>,
     /// Set ids referred to by actions.
     referenced_tsets: BuckMutSet<u64>,
     /// Reused-action ids referred to.
@@ -218,6 +236,9 @@ impl GraphReader {
                 }
                 Some(buck2_data::instant_event::Data::ActionGraphAlias(alias)) => {
                     self.aliases.push(alias.clone());
+                }
+                Some(buck2_data::instant_event::Data::ActionGraphLambdaInputs(inputs)) => {
+                    self.lambda_inputs.push(inputs.clone());
                 }
                 Some(buck2_data::instant_event::Data::ConcurrentCommands(concurrent)) => {
                     self.concurrent_commands
@@ -363,6 +384,28 @@ impl GraphReader {
             )?;
         }
 
+        for inputs in &self.lambda_inputs {
+            let (deps, reused, tsets) = producers(inputs.producers.as_ref());
+            for span in std::iter::once(&inputs.span_id).chain(deps) {
+                if !self.defined.contains(span) {
+                    self.undefined.entry(*span).or_insert(0);
+                }
+            }
+            self.edges += deps.len() as u64;
+            self.reused += reused.len() as u64;
+            referenced_tsets.extend(tsets);
+            self.referenced_reused.extend(reused);
+            self.write(
+                w,
+                &Record::LambdaInputs {
+                    span: inputs.span_id,
+                    deps,
+                    reused,
+                    tsets,
+                },
+            )?;
+        }
+
         let mut dangling: Vec<_> = self.undefined.iter().map(|(s, r)| (*s, *r)).collect();
         dangling.sort_unstable();
         for (span, referenced_by) in &dangling {
@@ -400,6 +443,7 @@ impl GraphReader {
                 actions: self.actions,
                 edges: self.edges,
                 reused: self.reused,
+                lambda_inputs: self.lambda_inputs.len() as u64,
                 tsets: ids.len() as u64,
                 tsets_contents_omitted: self.tsets.values().filter(|t| t.contents_omitted).count()
                     as u64,
@@ -436,20 +480,34 @@ impl GraphReader {
                             ),
                     });
                 } else {
-                    let footer_events = footer.action_ends
-                        + footer.tset_def_events
-                        + footer.structure_defs
-                        + footer.aliases;
-                    let stream_events = self.actions
-                        + self.tset_def_events
-                        + self.structures.len() as u64
-                        + self.aliases.len() as u64;
-                    if footer_events != stream_events {
-                        integrity.push(Integrity::EventCountMismatch {
-                            footer: footer_events,
-                            stream: stream_events,
-                        });
-                    }
+                    // Kind by kind: a total would hide an event lost of one kind behind an
+                    // extra one of another.
+                    let counts = [
+                        ("action_ends", footer.action_ends, self.actions),
+                        (
+                            "tset_def_events",
+                            footer.tset_def_events,
+                            self.tset_def_events,
+                        ),
+                        (
+                            "structure_defs",
+                            footer.structure_defs,
+                            self.structures.len() as u64,
+                        ),
+                        ("aliases", footer.aliases, self.aliases.len() as u64),
+                        (
+                            "lambda_inputs",
+                            footer.lambda_inputs,
+                            self.lambda_inputs.len() as u64,
+                        ),
+                    ];
+                    integrity.extend(counts.into_iter().filter_map(|(events, footer, stream)| {
+                        (footer != stream).then_some(Integrity::EventCountMismatch {
+                            events,
+                            footer,
+                            stream,
+                        })
+                    }));
                 }
             }
         }
@@ -724,6 +782,92 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_lambda_inputs() {
+        let lambda_inputs = |span_id, deps| {
+            instant(
+                buck2_data::ActionGraphLambdaInputs {
+                    span_id,
+                    producers: Some(buck2_data::ActionGraphProducers {
+                        span_ids: deps,
+                        ..Default::default()
+                    }),
+                }
+                .into(),
+            )
+        };
+        let records = read(&[
+            action_end(1, vec![]),
+            action_end(2, vec![]),
+            lambda_inputs(2, vec![1]),
+            lambda_inputs(3, vec![4]),
+        ]);
+        let inputs: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "lambda_inputs")
+            .map(|r| (r["span"].as_u64().unwrap(), r["deps"].clone()))
+            .collect();
+        assert_eq!(inputs, vec![(2, json!([1])), (3, json!([4]))]);
+        let dangling: Vec<_> = records
+            .iter()
+            .filter(|r| r["kind"] == "dangling")
+            .map(|r| r["span"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            dangling,
+            vec![3, 4],
+            "an action that isn't in the log and its producer"
+        );
+        let stats = records.last().unwrap();
+        assert_eq!(
+            (stats["lambda_inputs"].as_u64(), stats["edges"].as_u64()),
+            (Some(2), Some(2))
+        );
+        assert_eq!(
+            integrity(&[
+                action_end(1, vec![]),
+                lambda_inputs(1, vec![]),
+                footer(1, None)
+            ]),
+            json!([{
+                "kind": "event_count_mismatch",
+                "events": "lambda_inputs",
+                "footer": 0,
+                "stream": 1,
+            }]),
+            "the footer counts lambda inputs events too"
+        );
+        let alias = instant(
+            buck2_data::ActionGraphAlias {
+                id: 0,
+                canonical: Some(Canonical::SpanId(1)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let wrote_one_lambda_inputs = instant(
+            buck2_data::ActionGraphFooter {
+                action_ends: 1,
+                lambda_inputs: 1,
+                ..Default::default()
+            }
+            .into(),
+        );
+        assert_eq!(
+            integrity(&[action_end(1, vec![]), alias, wrote_one_lambda_inputs]),
+            json!([
+                {"kind": "event_count_mismatch", "events": "aliases", "footer": 0, "stream": 1},
+                {
+                    "kind": "event_count_mismatch",
+                    "events": "lambda_inputs",
+                    "footer": 1,
+                    "stream": 0,
+                },
+            ]),
+            "a lost event of one kind is not hidden by an extra one of another"
+        );
+    }
+
     fn footer(
         action_ends: u64,
         incomplete: Option<buck2_data::action_graph_footer::Incomplete>,
@@ -759,7 +903,12 @@ mod tests {
         );
         assert_eq!(
             integrity(&[action_end(1, vec![]), footer(2, None)]),
-            json!([{"kind": "event_count_mismatch", "footer": 2, "stream": 1}])
+            json!([{
+                "kind": "event_count_mismatch",
+                "events": "action_ends",
+                "footer": 2,
+                "stream": 1,
+            }])
         );
         assert_eq!(
             integrity(&[footer(5, Some(Incomplete::BuildFailed))]),
@@ -797,7 +946,8 @@ mod tests {
 
     #[test]
     fn test_footer_without_newer_fields_is_read_from_json() {
-        // What a Buck2 that does not write `nothing_reused` puts in a JSON event log.
+        // What a Buck2 that writes neither `lambda_inputs` nor `nothing_reused` puts in a JSON
+        // event log.
         let footer: buck2_data::ActionGraphFooter = serde_json::from_value(json!({
             "schema": 1,
             "incomplete": null,
@@ -810,6 +960,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(footer.action_ends, 2);
+        assert_eq!(footer.lambda_inputs, 0);
         assert!(
             !footer.nothing_reused,
             "a footer that does not say reads as one that could not tell"

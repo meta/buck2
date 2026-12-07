@@ -80,6 +80,70 @@ def _dyn(ctx):
 
 dyn = rule(impl = _dyn, attrs = {})
 
+def _dyn_constant(ctx):
+    # The lambda reads the output of `dep`, which a source edit can re-run without changing.
+    src = ctx.attrs.dep[DefaultInfo].default_outputs[0]
+    out = ctx.actions.declare_output("dyn_constant_output")
+    ctx.actions.dynamic_output_new(_dyn_f(src = src, out = out.as_output()))
+    return [DefaultInfo(default_output = out)]
+
+dyn_constant = rule(impl = _dyn_constant, attrs = {"dep": attrs.dep()})
+
+ValueInfo = provider(fields = ["text"])
+
+def _read_value_impl(actions: AnalysisActions, src: ArtifactValue) -> list[Provider]:
+    _ignore = (actions,)  # buildifier: disable=unused-variable
+    return [ValueInfo(text = src.read_string())]
+
+_read_value = dynamic_actions(
+    impl = _read_value_impl,
+    attrs = {"src": dynattrs.artifact_value()},
+)
+
+def _write_value_impl(actions: AnalysisActions, out: OutputArtifact, value: ResolvedDynamicValue) -> list[Provider]:
+    actions.write(out, value.providers[ValueInfo].text)
+    return []
+
+_write_value = dynamic_actions(
+    impl = _write_value_impl,
+    attrs = {
+        "out": dynattrs.output(),
+        "value": dynattrs.dynamic_value(),
+    },
+)
+
+def _dyn_value(ctx):
+    src = ctx.actions.write("value_input", "7")
+    value = ctx.actions.dynamic_output_new(_read_value(src = src))
+    out = ctx.actions.declare_output("value_output")
+    ctx.actions.dynamic_output_new(_write_value(out = out.as_output(), value = value))
+    return [DefaultInfo(default_output = out)]
+
+dyn_value = rule(impl = _dyn_value, attrs = {})
+
+def _outer_impl(actions: AnalysisActions, src: ArtifactValue, out: OutputArtifact) -> list[Provider]:
+    mid = actions.write("nested_mid", src.read_string())
+    inner = actions.declare_output("nested_inner")
+    actions.dynamic_output_new(_dyn_f(src = mid, out = inner.as_output()))
+    actions.copy_file(out, inner)
+    return []
+
+_outer = dynamic_actions(
+    impl = _outer_impl,
+    attrs = {
+        "out": dynattrs.output(),
+        "src": dynattrs.artifact_value(),
+    },
+)
+
+def _dyn_nested(ctx):
+    src = ctx.actions.write("nested_input", "9")
+    out = ctx.actions.declare_output("nested_output")
+    ctx.actions.dynamic_output_new(_outer(src = src, out = out.as_output()))
+    return [DefaultInfo(default_output = out)]
+
+dyn_nested = rule(impl = _dyn_nested, attrs = {})
+
 def _constant(ctx):
     # Reads `src` but writes the same bytes whatever it holds: editing `src` re-runs this action
     # without changing its output, so what consumes the output is reused.

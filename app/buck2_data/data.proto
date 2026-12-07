@@ -530,6 +530,8 @@ message InstantEvent {
     // A settings value seen by this daemon for the first time.
     BuckSettingsObserved buck_settings_observed = 70;
 
+    ActionGraphLambdaInputs action_graph_lambda_inputs = 73;
+
     // What the client of the command said about itself.
     ClientSnapshot client_snapshot = 74;
 
@@ -578,7 +580,9 @@ message ActionGraphStructureDef {
   uint64 reused_id = 1;
   ActionKey key = 2;
   ActionName name = 3;
-  // Its inputs, as in `ActionExecutionEnd.graph_producers`.
+  // Its inputs, as in `ActionExecutionEnd.graph_producers`, and for an action a
+  // dynamic output created, what its lambdas read, as in
+  // `ActionGraphLambdaInputs`.
   ActionGraphProducers producers = 4;
   // Set when nothing that ran in this command is below this action: its
   // inputs took no time in this command, so they are not recorded.
@@ -602,10 +606,28 @@ message TransitiveSetProjectionDef {
   bool contents_omitted = 4;
 }
 
+// What an action that ran in this command and that a dynamic output created
+// also waited for: the producers of what the dynamic output's lambda read
+// before it ran, and of what each lambda that created that one, or whose value
+// it read, read in turn. They are not the action's inputs, so they are not in
+// its `ActionExecutionEnd.graph_producers`. Written after the command, once
+// per such action whose lambdas read anything.
+//
+// Only what a lambda is declared to read is recorded. A BXL lambda can also
+// start a build or resolve a dynamic value on its own; the actions it creates
+// waited for that too, and nothing here says so.
+message ActionGraphLambdaInputs {
+  // The span id of the action's ActionExecution event.
+  uint64 span_id = 1;
+  ActionGraphProducers producers = 2;
+}
+
 // Written when a command starts recording the action graph
 // (`--log-action-graph`), so that a log cut off before the footer still says
 // which schema it uses.
 message ActionGraphStart {
+  // 2. A schema-1 recording has no `ActionGraphLambdaInputs` events: it does
+  // not have what the lambdas of a dynamic output read.
   uint32 schema = 1;
 }
 
@@ -622,9 +644,9 @@ message ActionGraphFooter {
     FAIL_FAST = 2;
     // The command hit `--overall-timeout`.
     TIMEOUT = 3;
-    // Writing the transitive-set or reused-action definitions did not finish,
-    // or what a dynamic output read could not be looked up for an action that
-    // ran.
+    // Something the walk after the command looks up could not be read, so it
+    // did not write everything: transitive-set and reused-action definitions,
+    // and what dynamic outputs read.
     UNFINISHED_WALK = 4;
   }
 
@@ -645,6 +667,8 @@ message ActionGraphFooter {
   uint64 structure_defs = 7;
   // Alias events written.
   uint64 aliases = 8;
+  // `ActionGraphLambdaInputs` events written.
+  uint64 lambda_inputs = 9;
   // Set when nothing below the actions that ran, that is, among their inputs,
   // direct or indirect, was reused: every action there ran in this command. A
   // projection written with `contents_omitted` then has no built file below
@@ -2789,11 +2813,11 @@ message ActionExecutionEnd {
   reserved 48, 49;
 
   // The producers of this action's direct inputs, recorded only with
-  // `--log-action-graph`. For an action a dynamic output created, they include
-  // the producers of what its lambda read, since the action could not start
-  // before those were built. Inputs that arrive through a transitive set are
-  // referenced by the set's id instead of being expanded. Written to the event
-  // log only, not to Scribe.
+  // `--log-action-graph`. Inputs that arrive through a transitive set are
+  // referenced by its tset id instead of being expanded. For an action a
+  // dynamic output created, what its lambda read is recorded after the command,
+  // in an `ActionGraphLambdaInputs`. Written to the event log only, not to
+  // Scribe.
   ActionGraphProducers graph_producers = 50;
 
   // The name of the execution group the action ran in; empty for the default

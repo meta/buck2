@@ -109,3 +109,18 @@ consume(
     name = "consume_mixed",
     dep = ":mixed",
 )
+
+dyn_value(name = "dyn_value")
+
+dyn_nested(name = "dyn_nested")
+
+dyn_constant(
+    name = "dyn_constant",
+    dep = ":constant",
+)
+
+join(
+    name = "join_dyn",
+    src = "other.txt",
+    deps = [":dyn_constant"],
+)

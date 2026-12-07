@@ -138,8 +138,8 @@ async fn test_one_footer_counting_the_action_ends(buck: &Buck) -> anyhow::Result
     buck.build(&["//:copy", "--log-action-graph"]).await?;
     let start = graph_event(buck, "ActionGraphStart").await?;
     let footer = graph_event(buck, "ActionGraphFooter").await?;
-    assert_eq!(start["schema"], 1);
-    assert_eq!(footer["schema"], 1);
+    assert_eq!(start["schema"], 2);
+    assert_eq!(footer["schema"], 2);
     assert_eq!(action_ends(buck).await?.len(), 2);
     assert_eq!(footer["action_ends"], 2);
     assert!(json_get(&footer, &["incomplete"]).is_none());
@@ -187,7 +187,7 @@ async fn test_log_graph_exports_the_recorded_graph(buck: &Buck) -> anyhow::Resul
         json!([stats["actions"], stats["edges"], stats["dangling"]]),
         json!([2, 1, 0])
     );
-    assert_eq!(stats["schema"], 1);
+    assert_eq!(stats["schema"], 2);
     assert_eq!(stats["footer"]["action_ends"], 2);
     Ok(())
 }
@@ -541,6 +541,121 @@ async fn test_dynamic_output_alias(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The `deps` of the lambda inputs record of the action of `category` and `identifier`.
+fn lambda_deps<'a>(
+    records: &'a [Value],
+    category: &str,
+    identifier: &str,
+) -> anyhow::Result<&'a Value> {
+    let span = &action(records, category, identifier)?["span"];
+    let [inputs] = records
+        .iter()
+        .filter(|r| r["kind"] == "lambda_inputs" && &r["span"] == span)
+        .collect::<Vec<_>>()[..]
+    else {
+        anyhow::bail!("Expected one lambda inputs record for span {span}: {records:?}");
+    };
+    Ok(&inputs["deps"])
+}
+
+/// The spans of the `write` actions of `identifiers`, sorted.
+fn write_spans(records: &[Value], identifiers: &[&str]) -> anyhow::Result<Value> {
+    let mut spans = identifiers
+        .iter()
+        .map(|id| {
+            action(records, "write", id)?["span"]
+                .as_u64()
+                .context("No span")
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    spans.sort_unstable();
+    Ok(json!(spans))
+}
+
+#[buck_test]
+async fn test_dynamic_output_action_waited_for_what_its_lambda_read(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:dyn", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    assert_eq!(
+        action(&records, "write", "dyn_output")?["deps"],
+        json!([]),
+        "the bound write declares no inputs"
+    );
+    assert_eq!(
+        lambda_deps(&records, "write", "dyn_output")?,
+        &write_spans(&records, &["dyn_input"])?,
+        "it waited for the file its lambda read"
+    );
+    let stats = stats(&records)?;
+    assert_eq!(stats["footer"]["lambda_inputs"], 1);
+    assert_eq!(stats["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lambda_inputs_follow_dynamic_values(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&["//:dyn_value", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    assert_eq!(
+        lambda_deps(&records, "write", "value_output")?,
+        &write_spans(&records, &["value_input"])?,
+        "the lambda that wrote it waited for the value of another, which read the file"
+    );
+    assert_eq!(stats(&records)?["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_lambda_inputs_follow_the_lambda_that_created_the_lambda(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:dyn_nested", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    assert_eq!(
+        lambda_deps(&records, "write", "nested_inner")?,
+        &write_spans(&records, &["nested_mid", "nested_input"])?,
+        "the inner lambda read the middle file, and the outer lambda that created it read the input"
+    );
+    assert_eq!(
+        lambda_deps(&records, "copy", "nested_output")?,
+        &write_spans(&records, &["nested_input"])?,
+        "the outer lambda read the input"
+    );
+    assert_eq!(stats(&records)?["complete"], true);
+    Ok(())
+}
+
+#[buck_test]
+async fn test_reused_dynamic_output_action_is_defined_with_what_its_lambda_read(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.build(&["//:join_dyn"]).await?;
+    std::fs::write(buck.cwd().join("constant_src.txt"), "v2\n")?;
+    std::fs::write(buck.cwd().join("other.txt"), "v2\n")?;
+    buck.build(&["//:join_dyn", "--log-action-graph"]).await?;
+    let records = graph(buck).await?;
+    let actions = by_category(&records, "action");
+    assert_eq!(
+        actions.keys().copied().collect::<Vec<_>>(),
+        ["constant", "join"],
+        "the constant step re-ran with the same output, and the join ran"
+    );
+    let write = records
+        .iter()
+        .find(|r| r["kind"] == "structure" && r["identifier"] == "dyn_constant_output")
+        .with_context(|| format!("No structure for the bound write: {records:?}"))?;
+    assert_eq!(write["inputs_omitted"], false);
+    assert_eq!(
+        write["deps"],
+        json!([actions["constant"]["span"]]),
+        "the reused write waited for the constant step, which its lambda read"
+    );
+    assert_eq!(stats(&records)?["complete"], true);
+    Ok(())
+}
+
 #[buck_test]
 async fn test_complete_build_is_complete(buck: &Buck) -> anyhow::Result<()> {
     buck.build(&["//:consume", "--log-action-graph"]).await?;
@@ -557,8 +672,8 @@ async fn test_bxl_writes_a_footer(buck: &Buck) -> anyhow::Result<()> {
         .await?;
     let start = graph_event(buck, "ActionGraphStart").await?;
     let footer = graph_event(buck, "ActionGraphFooter").await?;
-    assert_eq!(start["schema"], 1);
-    assert_eq!(footer["schema"], 1);
+    assert_eq!(start["schema"], 2);
+    assert_eq!(footer["schema"], 2);
     assert_eq!(footer["action_ends"], 2);
     assert!(json_get(&footer, &["incomplete"]).is_none());
     Ok(())

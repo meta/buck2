@@ -80,23 +80,33 @@ producers, their producers, and so on. In output order:
   ran also ran in this command, and such a tset has no built file below it.
 - `structure`, one per reused action that the graph refers to: its reused
   `id`, `key`, `category`, `identifier`, `deps`, `reused` and `tsets`, as for
-  `action`. `inputs_omitted` is true when nothing below it ran in this
-  command, so its inputs weren't recorded: nothing below it can be on this
-  command's critical path.
+  `action`, including what its lambdas read if a dynamic output created it.
+  `inputs_omitted` is true when nothing below it ran in this command, so its
+  inputs weren't recorded: nothing below it can be on this command's critical
+  path.
 - `alias`: a reused `id` and `key` that consumers refer to for an output bound
   inside a dynamic output, with the action it stands for: `canonical_span` if
   that action ran, otherwise `canonical_id`.
-- `dangling`: a `span` that an action or a tset refers to but that no action in
-  the log has, with one span that refers to it in `referenced_by` (0 when only
-  tsets, structures or aliases refer to it).
+- `lambda_inputs`, one per action that ran and that a dynamic output created,
+  when its lambdas read anything: the action's `span` and, in `deps`, `reused`
+  and `tsets` as for `action`, the producers of what the dynamic output's
+  lambdas read. The action waited for those too, though they aren't its inputs.
+  Only what a lambda is declared to read is recorded. A BXL script can also
+  wait on its own, at its top level or in a dynamic output's lambda, for a
+  build it starts or a dynamic value it resolves. An action it declares
+  afterwards waited for that as well, and the graph has no edge for it:
+  `complete` does not vouch for it.
+- `dangling`: a `span` that the graph refers to but that no action in the log
+  has, with one action span that refers to it in `referenced_by` (0 when only
+  other records refer to it).
 - `dangling_tset`: a tset `id` that is referred to but never defined.
 - `dangling_reused`: a reused `id` that is referred to but has no `structure`
   or `alias`.
-- `stats`, last: counts of `actions`, `edges` (entries in the `deps` of
-  actions), `reused` (entries in the `reused` of actions), `tsets` (of which
-  `tsets_contents_omitted`), `tset_def_events`, `structures` (of which
-  `structures_inputs_omitted`), `aliases`, `dangling` spans, `dangling_tsets`
-  and `dangling_reused`; the recording's `schema`; the
+- `stats`, last: counts of `actions`, `edges` (entries in the `deps` of actions
+  and lambda inputs), `reused` (entries in their `reused`), `lambda_inputs`,
+  `tsets` (of which `tsets_contents_omitted`), `tset_def_events`, `structures`
+  (of which `structures_inputs_omitted`), `aliases`, `dangling` spans,
+  `dangling_tsets` and `dangling_reused`; the recording's `schema`; the
   `footer` the build wrote, or null if the log has none; `integrity`, the
   reasons the graph can't be trusted as complete; and `complete`, true when
   there are none.
@@ -110,7 +120,8 @@ Each reason in `stats.integrity` has a `kind`:
 - `incomplete`: the recorder says it can't vouch for the graph, with the
   `reason`, for example a failed build. The event count check is skipped then.
 - `event_count_mismatch`: the `footer` says it wrote a different number of
-  graph events than the log has (`stream`).
+  graph events of one kind than the log has (`stream`). `events` names the
+  kind by its count in the footer, for example `lambda_inputs`.
 - `dangling_references`: `count` references point at nothing in the log.
 - `concurrent_commands`: other commands, by `trace_ids`, shared the daemon while
   this one ran. Actions they ran show up here as reused; their own logs record
@@ -124,11 +135,16 @@ Each reason in `stats.integrity` has a `kind`:
 The records above are read from these events, defined in
 `app/buck2_data/data.proto`:
 
-- `ActionGraphStart`, when a recorded command starts, with the `schema`.
+- `ActionGraphStart`, when a recorded command starts, with the `schema`: 2.
+  A recording of schema 1 has no `ActionGraphLambdaInputs`: it does not have
+  what a dynamic output's lambdas read.
 - `ActionExecutionEnd.graph_producers`: the producers of each action's inputs.
 - `TransitiveSetProjectionDef`, `ActionGraphStructureDef` and
   `ActionGraphAlias`, written after the command: the definitions of the tsets,
   reused actions and aliases the graph refers to.
+- `ActionGraphLambdaInputs`, written after the command, for each action that
+  ran and that a dynamic output created: the producers of what its lambdas read.
+  A reused action's `ActionGraphStructureDef` includes them instead.
 - `ConcurrentCommands`, when other commands shared the daemon.
 - `ActionGraphFooter`, last, with counts of what was written, the recording's
   own cost, whether anything below the actions that ran was reused, and the

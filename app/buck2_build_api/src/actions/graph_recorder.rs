@@ -23,6 +23,8 @@ use std::time::Instant;
 
 use buck2_artifact::actions::key::ActionKey;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
+use buck2_core::deferred::dynamic::DynamicLambdaResultsKey;
+use buck2_core::deferred::key::DeferredHolderKey;
 use buck2_core::target::label::label::TargetLabel;
 use buck2_data::ToProtoMessage;
 use buck2_data::action_graph_alias::Canonical;
@@ -49,9 +51,13 @@ use crate::actions::impls::run_action_knobs::HasRunActionKnobs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::TransitiveSetProjectionKey;
 use crate::artifact_groups::calculation::EnsureTransitiveSetProjectionKey;
+use crate::deferred::calculation::lookup_deferred_holder;
 
-/// The schema of recorded action graphs.
-const ACTION_GRAPH_SCHEMA: u32 = 1;
+/// The schema of recorded action graphs. What the lambdas of a dynamic output read is written in
+/// `ActionGraphLambdaInputs` events. A schema-1 recording does not have it, and a reader that
+/// knows only schema 1 would skip those events and still call the graph complete, so a recording
+/// with those events says 2.
+const ACTION_GRAPH_SCHEMA: u32 = 2;
 
 /// A transitive-set definition bigger than this is split across several events.
 ///
@@ -91,6 +97,7 @@ struct RecorderState {
     definitions_walk: TotalTime,
     structure_defs: AtomicU64,
     aliases: AtomicU64,
+    lambda_inputs: AtomicU64,
     /// Whether the walk after the command found nothing reused among the inputs, direct or
     /// indirect, of the actions that ran.
     nothing_reused: AtomicBool,
@@ -234,8 +241,17 @@ impl GraphRecorder {
             definitions_walk_us: Micros::from(self.0.definitions_walk.get()).into(),
             structure_defs: self.0.structure_defs.load(Ordering::Relaxed),
             aliases: self.0.aliases.load(Ordering::Relaxed),
+            lambda_inputs: self.0.lambda_inputs.load(Ordering::Relaxed),
             nothing_reused: self.0.nothing_reused.load(Ordering::Relaxed),
         }
+    }
+
+    fn write_lambda_inputs(&self, span_id: u64, producers: buck2_data::ActionGraphProducers) {
+        instant_event(buck2_data::ActionGraphLambdaInputs {
+            span_id,
+            producers: Some(producers),
+        });
+        self.0.lambda_inputs.fetch_add(1, Ordering::Relaxed);
     }
 
     fn write_alias(&self, key: &ActionKey, canonical: &ActionKey) {
@@ -528,6 +544,47 @@ fn start_recording(ctx: &DiceComputations<'_>) -> bool {
     recording
 }
 
+/// What a lambda waited for before it ran: the artifacts it read, and what each lambda that created
+/// it, or whose value it read, waited for in turn.
+async fn lambda_inputs(
+    ctx: &mut DiceComputations<'_>,
+    lambda: &DynamicLambdaResultsKey,
+) -> buck2_error::Result<Vec<ArtifactGroup>> {
+    let mut inputs = Vec::new();
+    let mut seen = BuckMutSet::default();
+    let mut todo = vec![lambda.dupe()];
+    while let Some(lambda) = todo.pop() {
+        if !seen.insert(lambda.dupe()) {
+            continue;
+        }
+        let creator = lookup_deferred_holder(ctx, lambda.holder_key()).await?;
+        let read = creator
+            .analysis_values()?
+            .analysis_storage()?
+            .value()
+            .lambda_params
+            .dynamic_lambda_inputs(&lambda)?;
+        inputs.extend(read.artifacts.into_iter().map(ArtifactGroup::Artifact));
+        todo.extend(read.value_lambdas);
+        if let DeferredHolderKey::DynamicLambda(parent) = lambda.holder_key() {
+            todo.push((**parent).dupe());
+        }
+    }
+    Ok(inputs)
+}
+
+/// What the lambdas of the dynamic output that created `action` read; empty for an action that
+/// analysis created.
+async fn action_lambda_inputs(
+    ctx: &mut DiceComputations<'_>,
+    action: &ActionKey,
+) -> buck2_error::Result<Vec<ArtifactGroup>> {
+    match action.holder_key() {
+        DeferredHolderKey::DynamicLambda(lambda) => lambda_inputs(ctx, lambda).await,
+        DeferredHolderKey::Base(_) => Ok(Vec::new()),
+    }
+}
+
 /// Ends a command that records the action graph: writes the definitions the graph refers to, then
 /// the footer.
 async fn finish_recording(ctx: &mut DiceComputations<'_>, incomplete: Option<Incomplete>) {
@@ -537,20 +594,23 @@ async fn finish_recording(ctx: &mut DiceComputations<'_>, incomplete: Option<Inc
     instant_event(recorder.footer(incomplete));
 }
 
-/// After the command, defines what the actions that ran refer to. Below a node means among its
-/// inputs, direct or indirect. Reused actions and tsets (transitive-set projections) with an
-/// action that ran somewhere below them get a full definition: they can be on a path between two
-/// actions that ran, so the critical path needs their edges. The others that a ran action or a
-/// full definition refers to get a definition without their inputs: nothing below them ran in
-/// this command, so they can't change its critical path. The walk reads the inputs of only the
-/// reused actions and tsets DICE activated in this command; it looks the others up only for their
-/// names. Nothing is written when no action ran. Returns `false` if something could not be read,
-/// in which case it stays undefined.
+/// After the command, writes what each action that ran and that a dynamic output created waited
+/// for through its lambdas, then defines what the actions that ran refer to. Below a node means
+/// among its inputs, direct or indirect. Reused actions and tsets (transitive-set projections)
+/// with an action that ran somewhere below them get a full definition: they can be on a path
+/// between two actions that ran, so the critical path needs their edges. The others that a ran
+/// action or a full definition refers to get a definition without their inputs: nothing below
+/// them ran in this command, so they can't change its critical path. The walk reads the inputs of
+/// only the reused actions and tsets DICE activated in this command; it looks the others up only
+/// for their names. Nothing is written when no action ran. Returns `false` if something could not
+/// be read, in which case it stays undefined.
 async fn write_graph_definitions(ctx: &mut DiceComputations<'_>, recorder: &GraphRecorder) -> bool {
     if recorder.0.action_ends.load(Ordering::Relaxed) == 0 {
         return true;
     }
     let start = Instant::now();
+    // First, since what the lambdas read can refer to reused actions and tsets that need defining.
+    let lambdas_written = write_ran_lambda_inputs(ctx, recorder).await;
     let mut graph = ReusedGraph::default();
     let mut seeds = Vec::new();
     for (key, _) in recorder.referenced_reused() {
@@ -570,7 +630,60 @@ async fn write_graph_definitions(ctx: &mut DiceComputations<'_>, recorder: &Grap
         .store(explored && graph.nothing_reused(), Ordering::Relaxed);
     let written = graph.write(ctx, recorder, &seeds).await;
     recorder.0.definitions_walk.add(Instant::now() - start);
-    explored && written
+    lambdas_written && explored && written
+}
+
+/// Writes an `ActionGraphLambdaInputs` for each action that ran and that a dynamic output created
+/// whose lambdas read anything. Returns `false` if what some lambda read could not be looked up.
+async fn write_ran_lambda_inputs(ctx: &mut DiceComputations<'_>, recorder: &GraphRecorder) -> bool {
+    let mut by_lambda = BuckMutMap::<DynamicLambdaResultsKey, Vec<u64>>::default();
+    for (key, span) in recorder
+        .0
+        .producer_spans
+        .lock()
+        .expect("poisoned lock")
+        .iter()
+    {
+        if let DeferredHolderKey::DynamicLambda(lambda) = key.holder_key() {
+            by_lambda.entry((**lambda).dupe()).or_default().push(*span);
+        }
+    }
+    let mut lambdas: Vec<_> = by_lambda.into_iter().collect();
+    lambdas.sort_by(|(a, _), (b, _)| owning_target(a.owner()).cmp(&owning_target(b.owner())));
+
+    let mut finished = true;
+    let mut lambdas = lambdas.into_iter();
+    loop {
+        let chunk: Vec<_> = lambdas.by_ref().take(WALK_BATCH).collect();
+        if chunk.is_empty() {
+            return finished;
+        }
+        tokio::task::yield_now().await;
+        let fetched = ctx
+            .compute_join(chunk, async |ctx, (lambda, spans)| {
+                let inputs = lambda_inputs(ctx, &lambda).await;
+                (lambda, spans, inputs)
+            })
+            .await;
+        for (lambda, mut spans, inputs) in fetched {
+            let inputs = match inputs {
+                Ok(inputs) => inputs,
+                Err(e) => {
+                    tracing::debug!("Could not look up what dynamic output `{lambda}` read: {e:#}");
+                    finished = false;
+                    continue;
+                }
+            };
+            if inputs.is_empty() {
+                continue;
+            }
+            let producers = DirectProducers::collect_uncounted(recorder, &inputs).into_proto();
+            spans.sort_unstable();
+            for span in spans {
+                recorder.write_lambda_inputs(span, producers.clone());
+            }
+        }
+    }
 }
 
 /// A reused action or tset below the actions that ran.
@@ -604,14 +717,18 @@ buck2_util::size_assert::words_of_type!(Node, 6);
 #[derive(Default)]
 struct ReusedGraph {
     nodes: Vec<Node>,
-    /// Whether an action that ran is a direct input of the node, or, for an alias, whether the
-    /// action it stands for ran.
+    /// Whether an action that ran produced one of the node's inputs or something its lambdas read,
+    /// or, for an alias, whether the action it stands for ran.
     ran_input: Vec<bool>,
     /// Each node's children, as a start and end index into `edges`.
     child_ranges: Vec<(u32, u32)>,
     edges: Vec<u32>,
     action_nodes: BuckMutMap<ActionKey, u32>,
     tset_nodes: BuckMutMap<u64, u32>,
+    /// What the lambdas of each reused action that a dynamic output created read, when they read
+    /// anything. Part of the action's definition, as the action could not start before they were
+    /// built.
+    lambda_inputs: BuckMutMap<ActionKey, Vec<ArtifactGroup>>,
     pending_actions: VecDeque<(ActionKey, u32)>,
     pending_tsets: VecDeque<(TransitiveSetProjectionKey, u64, u32)>,
     /// Whether the walk did not read the contents of some tset, because DICE did not activate it.
@@ -729,7 +846,16 @@ impl ReusedGraph {
             let fetched_actions = ctx
                 .compute_join(actions, async |ctx, (key, node)| {
                     let action = ActionCalculation::get_action(ctx, &key).await;
-                    (key, node, action)
+                    let lambda_inputs = match &action {
+                        // An alias of an action that ran needs neither its inputs nor what its
+                        // lambdas read.
+                        Ok(action) if action.key() != &key && recorder.ran(action.key()) => {
+                            Ok(Vec::new())
+                        }
+                        Ok(action) => action_lambda_inputs(ctx, action.key()).await,
+                        Err(_) => Ok(Vec::new()),
+                    };
+                    (key, node, action, lambda_inputs)
                 })
                 .await;
             let fetched_tsets = ctx
@@ -742,7 +868,7 @@ impl ReusedGraph {
                 })
                 .await;
 
-            for (key, node, action) in fetched_actions {
+            for (key, node, action, lambda_inputs) in fetched_actions {
                 // An alias earlier in this round may have resolved the node already.
                 if !matches!(self.nodes[node as usize], Node::Pending) {
                     continue;
@@ -774,7 +900,7 @@ impl ReusedGraph {
                     None => node,
                 };
                 if matches!(self.nodes[target as usize], Node::Pending) {
-                    let inputs = match action.inputs() {
+                    let mut inputs = match action.inputs() {
                         Ok(inputs) => inputs,
                         Err(e) => {
                             tracing::debug!("Could not get inputs of reused action `{key}`: {e:#}");
@@ -783,6 +909,22 @@ impl ReusedGraph {
                             continue;
                         }
                     };
+                    // Without what its lambdas read, the action is still defined from its own
+                    // inputs, and the graph is marked incomplete.
+                    match lambda_inputs {
+                        Ok(lambda_inputs) if !lambda_inputs.is_empty() => {
+                            inputs.to_mut().extend(lambda_inputs.iter().cloned());
+                            self.lambda_inputs
+                                .insert(action.key().dupe(), lambda_inputs);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::debug!(
+                                "Could not look up what `{key}`'s dynamic output read: {e:#}"
+                            );
+                            finished = false;
+                        }
+                    }
                     self.set_inputs(recorder, target, &inputs);
                     drop(inputs);
                     self.nodes[target as usize] = Node::Action(action);
@@ -930,7 +1072,11 @@ impl ReusedGraph {
             for action in chunk {
                 match action.inputs() {
                     Ok(inputs) => {
-                        let node = DirectProducers::collect_uncounted(recorder, &*inputs);
+                        let lambda_inputs = self.lambda_inputs.get(action.key());
+                        let node = DirectProducers::collect_uncounted(
+                            recorder,
+                            inputs.iter().chain(lambda_inputs.into_iter().flatten()),
+                        );
                         recorder.write_structure_def(action.key(), action_name(action), node);
                     }
                     Err(e) => {

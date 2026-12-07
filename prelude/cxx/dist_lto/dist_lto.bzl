@@ -836,6 +836,7 @@ def cxx_gnu_dist_link(
         final_output = output
         split_debug_output = None
 
+    unstripped_output = final_output
     if dwp_tool_available:
         dwp_output = ctx.actions.declare_output(output.short_path.removesuffix(PRE_BOLT_SUFFIX) + ".dwp", has_content_based_path = False)
 
@@ -868,7 +869,7 @@ def cxx_gnu_dist_link(
             run_dwp_action(
                 ctx = ctx,
                 toolchain = cxx_toolchain,
-                obj = final_output,
+                obj = unstripped_output,
                 identifier = identifier,
                 category_suffix = category_suffix,
                 referenced_objects = referenced_objects,
@@ -890,7 +891,6 @@ def cxx_gnu_dist_link(
     else:
         dwp_output = None
 
-    unstripped_output = final_output
     if opts.strip:
         strip_args = opts.strip_args_factory(ctx) if opts.strip_args_factory else cmd_args()
         final_output = strip_object(ctx, cxx_toolchain, final_output, strip_args, category_suffix, allow_cache_upload = enable_cache_upload)

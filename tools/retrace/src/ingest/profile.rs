@@ -338,6 +338,7 @@ impl Collector {
                     | InstantKind::TransitiveSetProjectionDef
                     | InstantKind::ActionGraphStructureDef
                     | InstantKind::ActionGraphAlias
+                    | InstantKind::ActionGraphLambdaInputs
                     | InstantKind::ActionGraphStart
                     | InstantKind::ActionGraphFooter
                     | InstantKind::ConcurrentCommands
@@ -556,6 +557,7 @@ impl Collector {
                 | InstantKind::TransitiveSetProjectionDef
                 | InstantKind::ActionGraphStructureDef
                 | InstantKind::ActionGraphAlias
+                | InstantKind::ActionGraphLambdaInputs
                 | InstantKind::ActionGraphStart
                 | InstantKind::ActionGraphFooter
                 | InstantKind::ConcurrentCommands

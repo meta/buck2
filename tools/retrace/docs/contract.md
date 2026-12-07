@@ -58,14 +58,17 @@ separation and the no-stored-percentages rule.
 
 ## Graph scope is separate from capture integrity
 
-`--log-action-graph` records schema 1. It records every action that ran with its direct
+`--log-action-graph` records schema 2. It records every action that ran with its direct
 inputs, and after the command it defines the reused actions and transitive sets those
 inputs refer to. A reused action or set with an action that ran somewhere below it gets
 a full definition, with its own inputs; the others the recording refers to are named
 without their inputs (`inputs_omitted`, `contents_omitted`), because everything under
-them took no time in that command. A command where no action ran records no definitions.
+them took no time in that command. An action that a dynamic output created is also recorded
+with what the dynamic output's lambdas read: it waited for those too, though they are not
+among its inputs. A command where no action ran records no definitions.
 
-Retrace reads schema 1 only; any other declared schema fails closed, by name. Start and
+Retrace reads schemas 1 and 2: only a schema-2 recording has what a dynamic output's
+lambdas read. Any other declared schema fails closed, by name. Start and
 footer must agree. A capture where actions ran and no reused producer was defined is the
 command's whole graph (scope `full`). A tset recorded without its contents can hide reused
 producers, so it scopes the capture too, unless the footer says that nothing below the
@@ -73,8 +76,9 @@ actions that ran was reused (`nothing_reused`): such a tset has no built file be
 Otherwise the capture is scoped to what the actions that ran depend on
 (`current_action_ancestors`), which includes a command where nothing ran.
 Completeness follows `buck2 log graph`: the footer is present and does not mark the graph
-incomplete, its action-end, set-definition, structure and alias counts match the stream,
-and nothing referenced is undefined.
+incomplete, its action-end, tset-definition, structure, alias and lambda-input counts match
+the stream, and nothing referenced is undefined. A trace converted before lambda inputs
+were counted has neither count of them, and is held to the other four.
 
 Retrace full sidecars retain `kind:"full", enc:2`. Activity sidecars use
 `kind:"current_action_ancestors", enc:3` and preserve scope in `dep_capture` metadata.

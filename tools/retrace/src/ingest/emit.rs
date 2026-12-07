@@ -2779,7 +2779,9 @@ fn emit_with_options_and_execution(
     let mut graph_digest = None;
     let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
     let has_structural_graph = activity_scope
-        || (scan.capture_schema == Some(super::scan::SUPPORTED_CAPTURE_SCHEMA)
+        || (scan
+            .capture_schema
+            .is_some_and(|schema| super::scan::SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
             && (!scan.structures.is_empty()
                 || !scan.tset_defs.is_empty()
                 || !scan.aliases.is_empty()));

@@ -44,9 +44,8 @@ use crate::types::Outcome;
 
 /// Bump when scan/emission semantics change, even if the wire format does
 /// not. This is deliberately independent of GUI-only binary rebuilds.
-/// Version 15 takes a capture whose footer says nothing was reused for the command's whole
-/// graph, whatever its sets omit.
-const CONVERSION_VERSION: u32 = 15;
+/// Version 16 adds what dynamic outputs' lambdas read to the actions they created.
+const CONVERSION_VERSION: u32 = 16;
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {

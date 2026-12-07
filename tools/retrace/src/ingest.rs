@@ -1951,6 +1951,205 @@ mod tests {
     }
 
     #[test]
+    fn lambda_inputs_add_the_edges_direct_producers_would() {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        use buck2_data::span_end_event::Data as End;
+
+        let dir = tmp("lambda-inputs");
+        let log = demo_log(&dir, Some(1), true, true);
+        let original = run(&Source::Path(log.clone()), &dir, &dir, false)
+            .expect("the ordinary log should ingest");
+        let expected = std::fs::read(&original.graph_path).expect("should read ordinary graph");
+        testlog::rewrite(&log, |records| {
+            let mut moved = Vec::new();
+            let mut footer_at = None;
+            for (i, record) in records.iter_mut().enumerate() {
+                let Some(Progress::Event(event)) = &mut record.progress else {
+                    continue;
+                };
+                match &mut event.data {
+                    Some(Data::SpanEnd(end)) if event.span_id == 20 => {
+                        if let Some(End::ActionExecution(action)) = &mut end.data {
+                            let producers = action.graph_producers.get_or_insert_default();
+                            moved = std::mem::take(&mut producers.span_ids);
+                        }
+                    }
+                    // Lambda inputs events are what schema 2 has.
+                    Some(Data::Instant(instant)) => match &mut instant.data {
+                        Some(Instant::ActionGraphStart(start)) => start.schema = 2,
+                        Some(Instant::ActionGraphFooter(footer)) => {
+                            footer.schema = 2;
+                            footer.lambda_inputs = 2;
+                            footer_at = Some(i);
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            assert!(!moved.is_empty(), "action 20 has producers that ran");
+            let footer_at = footer_at.expect("the demo log has a footer");
+            let lambda_inputs = |span_id, span_ids| {
+                let mut record = records[footer_at].clone();
+                if let Some(Progress::Event(event)) = &mut record.progress
+                    && let Some(Data::Instant(instant)) = &mut event.data
+                {
+                    instant.data = Some(Instant::ActionGraphLambdaInputs(
+                        buck2_data::ActionGraphLambdaInputs {
+                            span_id,
+                            producers: Some(buck2_data::ActionGraphProducers {
+                                span_ids,
+                                ..Default::default()
+                            }),
+                        },
+                    ));
+                }
+                record
+            };
+            let unknown = lambda_inputs(123_456, vec![10]);
+            let known = lambda_inputs(20, moved);
+            records.splice(footer_at..footer_at, [known, unknown]);
+        });
+        let out = run(&Source::Path(log.clone()), &dir, &dir, false)
+            .expect("lambda inputs should ingest");
+        let actual = std::fs::read(&out.graph_path).expect("should read graph");
+        // The header line differs: it carries the capture counts, lambda inputs events included.
+        let rows = |graph: &[u8]| -> (serde_json::Value, Vec<u8>) {
+            let (header, rows) = graph.split_at(
+                graph
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .expect("graph has a header"),
+            );
+            let header: serde_json::Value =
+                serde_json::from_slice(header).expect("graph header should be JSON");
+            (header["graph"]["coverage"]["edges"].clone(), rows.to_vec())
+        };
+        assert_eq!(
+            rows(&actual),
+            rows(&expected),
+            "the action keeps the edges its lambda inputs gave it"
+        );
+        let scan = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(super::scan::scan(&super::infer(&log).unwrap()))
+            .unwrap();
+        assert_eq!(
+            scan.integrity.dangling_producer_spans, 1,
+            "lambda inputs for an action the log doesn't have"
+        );
+        let CaptureState::Started(capture) = scan.capture_state() else {
+            panic!("the demo log records the graph");
+        };
+        let structure = capture.structure.expect("a recorded capture");
+        assert_eq!(structure.observed.lambda_input_events, Some(2));
+        assert_eq!(structure.declared.lambda_input_events, Some(2));
+        assert_eq!(scan.capture_schema, Some(2));
+    }
+
+    #[test]
+    fn lambda_inputs_of_a_repeated_span_go_to_the_row_that_stands_for_it() {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::buck_event::Data;
+        use buck2_data::instant_event::Data as Instant;
+        use buck2_data::span_end_event::Data as End;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for conflicting in [false, true] {
+            let dir = tmp(if conflicting {
+                "lambda-inputs-conflicting-span"
+            } else {
+                "lambda-inputs-repeated-span"
+            });
+            let log = demo_log(&dir, Some(1), true, true);
+            testlog::rewrite(&log, |records| {
+                let mut moved = Vec::new();
+                let mut start_at = None;
+                let mut end_at = None;
+                let mut footer_at = None;
+                for (i, record) in records.iter_mut().enumerate() {
+                    let Some(Progress::Event(event)) = &mut record.progress else {
+                        continue;
+                    };
+                    match &mut event.data {
+                        Some(Data::SpanStart(_)) if event.span_id == 20 => start_at = Some(i),
+                        Some(Data::SpanEnd(end)) if event.span_id == 20 => {
+                            if let Some(End::ActionExecution(action)) = &mut end.data {
+                                let producers = action.graph_producers.get_or_insert_default();
+                                moved = std::mem::take(&mut producers.span_ids);
+                                end_at = Some(i);
+                            }
+                        }
+                        Some(Data::Instant(instant)) => {
+                            if let Some(Instant::ActionGraphFooter(_)) = &instant.data {
+                                footer_at = Some(i);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(!moved.is_empty(), "action 20 has producers that ran");
+                let start_at = start_at.expect("the demo log has action 20");
+                let end_at = end_at.expect("the demo log has action 20");
+                let footer_at = footer_at.expect("the demo log has a footer");
+                let mut inputs = records[footer_at].clone();
+                if let Some(Progress::Event(event)) = &mut inputs.progress
+                    && let Some(Data::Instant(instant)) = &mut event.data
+                {
+                    instant.data = Some(Instant::ActionGraphLambdaInputs(
+                        buck2_data::ActionGraphLambdaInputs {
+                            span_id: 20,
+                            producers: Some(buck2_data::ActionGraphProducers {
+                                span_ids: moved,
+                                ..Default::default()
+                            }),
+                        },
+                    ));
+                }
+                // The span a second time: of the same action, or of another one.
+                let started_again = records[start_at].clone();
+                let mut again = records[end_at].clone();
+                if conflicting
+                    && let Some(Progress::Event(event)) = &mut again.progress
+                    && let Some(Data::SpanEnd(end)) = &mut event.data
+                    && let Some(End::ActionExecution(action)) = &mut end.data
+                    && let Some(key) = &mut action.key
+                {
+                    key.key.push_str("-another");
+                }
+                // the later position first, so that the earlier one still holds
+                records.insert(footer_at, inputs);
+                records.splice(end_at + 1..end_at + 1, [started_again, again]);
+            });
+            let scan = runtime
+                .block_on(super::scan::scan(&super::infer(&log).unwrap()))
+                .unwrap();
+            let rows: Vec<_> = scan.actions.iter().filter(|row| row.sid == 20).collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(scan.ambiguous_spans.contains(&20), conflicting);
+            if conflicting {
+                assert!(
+                    rows.iter().all(|row| row.dep_span_ids.is_empty()),
+                    "a span that two actions claim stands for neither"
+                );
+            } else {
+                assert!(
+                    !rows[0].dep_span_ids.is_empty(),
+                    "the first row is the one the graph has for the span"
+                );
+                assert!(rows[1].dep_span_ids.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn a_projection_row_is_named_after_its_wire_id() {
         // The id is the identity `dep_tset_ids` and `child_ids` join
         // on; the display key is a capped rendering that distinct
@@ -2307,7 +2506,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("schema 9"), "{err}");
-        assert!(err.contains("reads schema 1"), "{err}");
+        assert!(err.contains("reads schemas 1 to 2"), "{err}");
     }
 
     #[test]
@@ -2681,7 +2880,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("schema 9"), "{err}");
-        assert!(err.contains("reads schema 1"), "{err}");
+        assert!(err.contains("reads schemas 1 to 2"), "{err}");
     }
 
     #[test]
@@ -2692,7 +2891,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("schema 9"), "{err}");
-        assert!(err.contains("reads schema 1"), "{err}");
+        assert!(err.contains("reads schemas 1 to 2"), "{err}");
     }
 
     #[test]

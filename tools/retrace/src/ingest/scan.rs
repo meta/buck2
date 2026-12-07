@@ -18,11 +18,13 @@
 //! `ActionGraphStart.schema` as soon as the build command starts
 //! and `ActionGraphFooter.schema` in the end-of-build footer, so
 //! even a log truncated short of the footer names its encoding.  This
-//! reader speaks schema 1: integer-id tset projections, and reused
+//! reader speaks schemas 1 and 2: integer-id tset projections, and reused
 //! structure recorded only where an action that ran lies below it. The
 //! rest of the reused graph is named without its inputs, which makes the
-//! capture scoped to what the actions that ran depend on. It refuses any
-//! other declared schema by name — never a shape heuristic — and checks
+//! capture scoped to what the actions that ran depend on. Schema 2 has
+//! what the lambdas of a dynamic output read in `ActionGraphLambdaInputs`
+//! events; schema 1 does not record it. It
+//! refuses any other declared schema by name — never a shape heuristic — and checks
 //! that start and footer declarations agree.  A log with neither
 //! declaration was written without dep capture; absence downgrades
 //! completeness (dangling refs stop being proof of corruption) but is not
@@ -30,6 +32,8 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::ops::RangeInclusive;
 
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_event_log::stream_value::StreamValue;
@@ -44,19 +48,21 @@ use crate::types::CaptureState;
 use crate::types::CaptureStatus;
 use crate::types::Finality;
 
-/// The one action-graph encoding this reader speaks; compare against
+/// The action-graph encodings this reader speaks; compare against
 /// `ActionGraphStart.schema` / `ActionGraphFooter.schema`.
-pub const SUPPORTED_CAPTURE_SCHEMA: u32 = 1;
+pub const SUPPORTED_CAPTURE_SCHEMAS: RangeInclusive<u32> = 1..=2;
 
 fn schema_mismatch(declared: u32) -> anyhow::Error {
     anyhow::anyhow!(
-        "this log declares action-graph schema {declared} and this retrace reads schema \
-         {SUPPORTED_CAPTURE_SCHEMA}; use a retrace built alongside the buck2 that wrote the log"
+        "this log declares action-graph schema {declared} and this retrace reads schemas {} to \
+         {}; use a retrace built alongside the buck2 that wrote the log",
+        SUPPORTED_CAPTURE_SCHEMAS.start(),
+        SUPPORTED_CAPTURE_SCHEMAS.end()
     )
 }
 
 fn check_capture_schema(schema: u32) -> anyhow::Result<()> {
-    if schema != SUPPORTED_CAPTURE_SCHEMA {
+    if !SUPPORTED_CAPTURE_SCHEMAS.contains(&schema) {
         return Err(schema_mismatch(schema));
     }
     Ok(())
@@ -410,10 +416,14 @@ pub struct Scan {
     /// Aliases as carried, by key digest, until `resolve_reused_ids`
     /// resolves what they stand for into `aliases`.
     pub pending_aliases: Vec<(u128, buck2_data::action_graph_alias::Canonical)>,
+    /// What dynamic outputs' lambdas read, by the span of the action they created, until
+    /// `merge_lambda_inputs` adds them to that action's dependencies.
+    pub pending_lambda_inputs: Vec<(u64, buck2_data::ActionGraphProducers)>,
     /// Trace ids of other commands the daemon ran while this one ran.
     pub concurrent_commands: Vec<String>,
     pub structure_def_events_seen: u64,
     pub alias_events_seen: u64,
+    pub lambda_input_events_seen: u64,
     pub capture_schema: Option<u32>,
     pub capture_scope: CaptureScope,
     pub re_session: Option<String>,
@@ -506,16 +516,19 @@ impl Scan {
     fn structure_capture(&self) -> Option<crate::types::StructureCapture> {
         use crate::types::StructureCapture;
         use crate::types::StructureCounts;
-        if self.capture_schema != Some(SUPPORTED_CAPTURE_SCHEMA)
+        if !self
+            .capture_schema
+            .is_some_and(|schema| SUPPORTED_CAPTURE_SCHEMAS.contains(&schema))
             && self.structure_def_events_seen == 0
             && self.alias_events_seen == 0
+            && self.lambda_input_events_seen == 0
         {
             return None;
         }
         let footer = self
             .footer
             .as_ref()
-            .filter(|f| f.schema == SUPPORTED_CAPTURE_SCHEMA);
+            .filter(|f| SUPPORTED_CAPTURE_SCHEMAS.contains(&f.schema));
         // The footer marks a walk that could not look something up; it doesn't count the
         // failures. Every reused producer an action that ran refers to is walked, so there are no
         // unexpanded roots, and each definition comes from a lookup, so none is unproven.
@@ -530,12 +543,14 @@ impl Scan {
                 definitions: footer.map(|f| f.structure_defs),
                 definition_events: footer.map(|f| f.structure_defs),
                 alias_events: footer.map(|f| f.aliases),
+                lambda_input_events: footer.map(|f| f.lambda_inputs),
                 unproven: footer.map(|_| 0),
             },
             observed: StructureCounts {
                 definitions: Some(self.structures.len() as u64),
                 definition_events: Some(self.structure_def_events_seen),
                 alias_events: Some(self.alias_events_seen),
+                lambda_input_events: Some(self.lambda_input_events_seen),
                 unproven: Some(0),
             },
             malformed: false,
@@ -965,9 +980,11 @@ async fn scan_input_with_details_cancellable(
         aliases: HashMap::new(),
         reused_keys: HashMap::new(),
         pending_aliases: Vec::new(),
+        pending_lambda_inputs: Vec::new(),
         concurrent_commands: Vec::new(),
         structure_def_events_seen: 0,
         alias_events_seen: 0,
+        lambda_input_events_seen: 0,
         capture_schema: None,
         capture_scope: CaptureScope::Full,
         re_session: None,
@@ -1211,6 +1228,18 @@ async fn scan_input_with_details_cancellable(
                             out.integrity.structural_conflicts += 1;
                         }
                         out.pending_aliases.push((key, canonical));
+                        continue;
+                    }
+                    InstantKind::ActionGraphLambdaInputs => {
+                        let Some(buck2_data::instant_event::Data::ActionGraphLambdaInputs(d)) =
+                            &mut i.data
+                        else {
+                            unreachable!("instant classifier preserves payload kind")
+                        };
+                        out.capture_started = true;
+                        out.lambda_input_events_seen += 1;
+                        out.pending_lambda_inputs
+                            .push((d.span_id, d.producers.take().unwrap_or_default()));
                         continue;
                     }
                     InstantKind::ConcurrentCommands => {
@@ -1598,6 +1627,7 @@ async fn scan_input_with_details_cancellable(
                         | InstantKind::TransitiveSetProjectionDef
                         | InstantKind::ActionGraphStructureDef
                         | InstantKind::ActionGraphAlias
+                        | InstantKind::ActionGraphLambdaInputs
                         | InstantKind::ConcurrentCommands
                         | InstantKind::InstallFinished
                         | InstantKind::Ignored => {}
@@ -1629,10 +1659,16 @@ fn validate_graph_identity(scan: &mut Scan) {
             scan.integrity.invalid_span_ids += 1;
             scan.ambiguous_spans.insert(0);
         }
-        if let Some(previous) = producers.insert(action.sid, i) {
-            let first: &ActionRec = &scan.actions[previous];
-            if first.key_hash != action.key_hash || first.full_target != action.full_target {
-                scan.ambiguous_spans.insert(action.sid);
+        // The first row of a span stands for it, as in the graph that is written from the scan.
+        match producers.entry(action.sid) {
+            Entry::Vacant(first) => {
+                first.insert(i);
+            }
+            Entry::Occupied(first) => {
+                let first: &ActionRec = &scan.actions[*first.get()];
+                if first.key_hash != action.key_hash || first.full_target != action.full_target {
+                    scan.ambiguous_spans.insert(action.sid);
+                }
             }
         }
         if let Some(key) = action.key_hash
@@ -1648,6 +1684,7 @@ fn validate_graph_identity(scan: &mut Scan) {
     for sid in &scan.ambiguous_spans {
         scan.stages.remove(sid);
     }
+    merge_lambda_inputs(scan, &producers);
     resolve_reused_ids(scan, &producers);
     for key in scan.aliases.keys() {
         if keys.contains_key(key) || scan.structures.contains_key(key) {
@@ -1733,6 +1770,27 @@ fn validate_graph_identity(scan: &mut Scan) {
                 true
             }
         });
+    }
+}
+
+/// Adds what dynamic outputs' lambdas read to the dependencies of the actions they created, which
+/// could not start before it was built. Reused ids stay per-command ids for `resolve_reused_ids`.
+fn merge_lambda_inputs(scan: &mut Scan, producers: &HashMap<u64, usize>) {
+    for (sid, inputs) in std::mem::take(&mut scan.pending_lambda_inputs) {
+        // A span that two different actions claim stands for neither, and is not in the graph.
+        if scan.ambiguous_spans.contains(&sid) {
+            continue;
+        }
+        let Some(&i) = producers.get(&sid) else {
+            scan.integrity.dangling_producer_spans += 1;
+            continue;
+        };
+        let action = &mut scan.actions[i];
+        action.dep_span_ids.extend(inputs.span_ids);
+        action
+            .dep_action_keys
+            .extend(inputs.reused_ids.into_iter().map(u128::from));
+        action.dep_tset_ids.extend(inputs.tset_ids);
     }
 }
 

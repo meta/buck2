@@ -37,6 +37,7 @@ pub(super) enum InstantKind {
     TransitiveSetProjectionDef,
     ActionGraphStructureDef,
     ActionGraphAlias,
+    ActionGraphLambdaInputs,
     ActionGraphStart,
     ActionGraphFooter,
     ConcurrentCommands,
@@ -54,6 +55,7 @@ pub(super) fn instant_kind(data: Option<&buck2_data::instant_event::Data>) -> In
         Some(Data::TransitiveSetProjectionDef(_)) => InstantKind::TransitiveSetProjectionDef,
         Some(Data::ActionGraphStructureDef(_)) => InstantKind::ActionGraphStructureDef,
         Some(Data::ActionGraphAlias(_)) => InstantKind::ActionGraphAlias,
+        Some(Data::ActionGraphLambdaInputs(_)) => InstantKind::ActionGraphLambdaInputs,
         Some(Data::ActionGraphStart(_)) => InstantKind::ActionGraphStart,
         Some(Data::ActionGraphFooter(_)) => InstantKind::ActionGraphFooter,
         Some(Data::ConcurrentCommands(_)) => InstantKind::ConcurrentCommands,
@@ -395,6 +397,10 @@ mod tests {
             (
                 InstantKind::TransitiveSetProjectionDef,
                 Instant::TransitiveSetProjectionDef(Default::default()),
+            ),
+            (
+                InstantKind::ActionGraphLambdaInputs,
+                Instant::ActionGraphLambdaInputs(Default::default()),
             ),
             (
                 InstantKind::ActionGraphStart,

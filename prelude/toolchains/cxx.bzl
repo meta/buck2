@@ -8,6 +8,8 @@
 
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
+    "AsCompilerInfo",
+    "AsmCompilerInfo",
     "BinaryUtilitiesInfo",
     "CCompilerInfo",
     "CvtresCompilerInfo",
@@ -204,12 +206,12 @@ def _cxx_toolchain_from_cxx_tools_info(ctx: AnalysisContext, cxx_tools_info: Cxx
                 compiler_type = cxx_tools_info.compiler_type,
                 supports_content_based_paths = ctx.attrs.supports_content_based_paths,
             ),
-            as_compiler_info = CCompilerInfo(
+            as_compiler_info = AsCompilerInfo(
                 compiler = _run_info(cxx_tools_info.compiler),
                 compiler_type = cxx_tools_info.compiler_type,
                 supports_content_based_paths = ctx.attrs.supports_content_based_paths,
             ),
-            asm_compiler_info = CCompilerInfo(
+            asm_compiler_info = AsmCompilerInfo(
                 compiler = _run_info(cxx_tools_info.asm_compiler),
                 compiler_type = cxx_tools_info.asm_compiler_type,
             ),

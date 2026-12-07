@@ -969,6 +969,33 @@ class KosabiPluginTest {
   }
 
   @Test
+  fun everyModuleListsItsValueClassesAndTheTypealiasesToThem() {
+    val p = substitutionProject("kosabi.unreadableDeclarations=false\n")
+    val aliases = p.tasks.getByName("kosabiAliases") as KosabiAliasesTask
+    val src = p.projectDir.resolve("src/main/kotlin/V.kt")
+    src.parentFile.mkdirs()
+    src.writeText(
+        "package p\n\n" +
+            "// writes to out/*\n" +
+            "@JvmInline value class Foo(val x: Long)\n\n" +
+            "class Outer {\n  @JvmInline value class Inner(val s: String) // a value class\n}\n\n" +
+            "typealias FooAlias2 = FooAlias\n" +
+            "typealias FooAlias = Foo\n" +
+            "typealias Name = String\n" +
+            "class Plain(val value: Int)\n" +
+            "/** Unlike the inline class Color, Plain boxes. */\n" +
+            "val doc = \"value class Fake(val x: Int)\"\n" +
+            "@JvmInline value class Ref private constructor(private val s: String)\n",
+    )
+    aliases.sources.from(src)
+    aliases.run()
+    assertEquals(
+        "p.Foo boxed-nullable\np.FooAlias\np.FooAlias2\np.Inner\np.Ref\n",
+        aliases.outputDir.get().asFile.resolve(KosabiAliasesTask.VALUE_CLASSES).readText(),
+    )
+  }
+
+  @Test
   fun theUnreadableDeclarationsCheckReadsTheStubbedSiblingsLists() {
     val p = substitutionProject("kosabi.unreadableDeclarations=true\n")
     val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask

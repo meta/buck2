@@ -431,6 +431,20 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
      * from the compiler's loader either way -- and the scan reads a kilobyte instead of the whole
      * jar. Returns [plugin] when it declares no such service, or cannot be read.
      */
+    /**
+     * The value classes of the siblings this flat compile may have only as stubs: the union of
+     * their [KosabiAliasesTask.VALUE_CLASSES] files.
+     */
+    internal fun stubbedValueClasses(depAliases: Set<File>): List<String> {
+      val names = java.util.TreeSet<String>()
+      for (dir in depAliases) {
+        val f = dir.toPath().resolve(KosabiAliasesTask.VALUE_CLASSES)
+        if (!Files.isRegularFile(f)) continue
+        for (line in Files.readAllLines(f)) if (line.isNotBlank()) names.add(line.trim())
+      }
+      return ArrayList(names)
+    }
+
     internal fun servicesJar(plugin: Path, out: Path): Path {
       try {
         ZipFile(plugin.toFile()).use { z ->
@@ -678,6 +692,15 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       abiArgs.add("$ABI_GEN:$STUBSGEN_DIR=$stubs")
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:stubsClassDir=$stubClasses")
+    }
+    if (!p.completeClasspath.get()) {
+      val valueClasses = stubbedValueClasses(p.depAliases.files)
+      if (!valueClasses.isEmpty()) {
+        val list = work.resolve("value-classes.txt")
+        write(list, valueClasses.joinToString("\n") + "\n")
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:stubbedValueClasses=$list")
+      }
     }
     if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
       val unreadable = work.resolve("unreadable-declarations.txt")

@@ -119,6 +119,16 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val STUBBED_VALUE_CLASSES_OPTION: CliOption = CliOption(
+        "stubbedValueClasses",
+        "<path>",
+        "A file of `<package>.<simple name>` lines, one per value class (or typealias to one) of " +
+            "the modules this compile may have only as Kosabi stubs. The ABI fails with " +
+            "KOSABI_STUBBED_VALUE_CLASS when a non-private declaration's JVM name or descriptor " +
+            "depends on a listed class that is a stub here. Without it, nothing is checked.",
+        false,
+    )
+
     val COMPOSABLE_INLINE_BODIES_OPTION: CliOption = CliOption(
         "composableInlineBodies",
         "<boolean>",
@@ -330,6 +340,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         SKIP_NON_ABI_BODIES_OPTION,
         KEPT_BODY_STUB_CHECK_OPTION,
         STUB_INFERRED_TYPE_CHECK_OPTION,
+        STUBBED_VALUE_CLASSES_OPTION,
         COMPOSABLE_INLINE_BODIES_OPTION,
         SERIALIZATION_LOWERING_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
@@ -378,6 +389,15 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, value != "false")
       STUB_INFERRED_TYPE_CHECK_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, value == "true")
+      STUBBED_VALUE_CLASSES_OPTION ->
+          configuration.put(
+              K2JvmAbiConfigurationKeys.STUBBED_VALUE_CLASSES,
+              try {
+                java.io.File(value).readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+              } catch (e: java.io.IOException) {
+                throw CliOptionProcessingException("stubbedValueClasses: cannot read `$value`: $e")
+              },
+          )
       COMPOSABLE_INLINE_BODIES_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.COMPOSABLE_INLINE_BODIES, value == "true")
       SERIALIZATION_LOWERING_OPTION ->

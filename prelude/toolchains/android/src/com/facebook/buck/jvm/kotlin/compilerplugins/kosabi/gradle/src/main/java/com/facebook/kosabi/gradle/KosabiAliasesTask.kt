@@ -49,6 +49,59 @@ abstract class KosabiAliasesTask : DefaultTask() {
     /** The module's Kotlin and Java source paths, one per line, for consumers' stand-in sources. */
     internal const val SOURCES = "sources.txt"
 
+    /**
+     * The module's value classes and its typealiases to them, `package.SimpleName` per line: a flat
+     * consumer has them only as stubs, and abi-gen refuses a stub of one in a signature.
+     */
+    internal const val VALUE_CLASSES = "value-classes.txt"
+
+    private val VALUE_CLASS =
+        Pattern.compile("(?:^|[\\s(])(?:value|inline)\\s+class\\s+(\\w+)", Pattern.MULTILINE)
+    private val ALIAS_TARGET = Pattern.compile("typealias\\s+(\\w+)(?:<[^=]*>)?\\s*=\\s*([\\w.]+)")
+
+    /** The simple names of the value classes [text] declares, nested ones included. */
+    internal fun valueClasses(text: String): List<String> = valueClassLines(text).map { it.first }
+
+    private val PRIMITIVES =
+        setOf("Boolean", "Byte", "Char", "Short", "Int", "Long", "Float", "Double") +
+            setOf("UByte", "UShort", "UInt", "ULong")
+    private val UNDERLYING =
+        Pattern.compile("^\\s*\\((?:[^:()]*\\s)?val\\s+\\w+\\s*:\\s*([\\w.]+\\??)\\s*\\)")
+
+    /**
+     * Each value class of [text] with whether its nullable form is boxed: its one-line primary
+     * constructor shows a primitive or nullable underlying type. Anything else counts as unboxed.
+     */
+    internal fun valueClassLines(text: String): List<Pair<String, Boolean>> {
+      val result = ArrayList<Pair<String, Boolean>>()
+      for (line in codeOnly(text).split("\n")) {
+        val code = stripComment(line)
+        val m = VALUE_CLASS.matcher(code)
+        while (m.find()) {
+          val rest =
+              code
+                  .substring(m.end())
+                  .replace(Regex("^\\s*(?:private|internal|public|protected)?\\s*constructor"), "")
+          val u = UNDERLYING.matcher(rest)
+          val type = if (u.find()) u.group(1) else ""
+          result.add(
+              m.group(1) to (type.endsWith("?") || type.substringAfterLast('.') in PRIMITIVES),
+          )
+        }
+      }
+      return result
+    }
+
+    /** The typealiases of [text] whose target's simple name is in [valueClasses]. */
+    internal fun valueClassAliases(text: String, valueClasses: Set<String>): List<String> {
+      val result = ArrayList<String>()
+      for (decl in aliases(text)) {
+        val m = ALIAS_TARGET.matcher(decl)
+        if (m.find() && m.group(2).substringAfterLast('.') in valueClasses) result.add(m.group(1))
+      }
+      return result
+    }
+
     private val PACKAGE = Pattern.compile("^package\\s+([\\w.`]+)", Pattern.MULTILINE)
     private val IMPORT = Pattern.compile("^import\\s+[^\\n]+$", Pattern.MULTILINE)
     private val ALIAS_START =
@@ -80,6 +133,13 @@ abstract class KosabiAliasesTask : DefaultTask() {
       }
       return result
     }
+
+    private val NON_CODE =
+        Regex("(?s)//[^\\n]*|/\\*.*?\\*/|\"\"\".*?\"\"\"|\"(?:\\\\.|[^\"\\\\\\n])*\"")
+
+    /** [text] without comments and string literals; line breaks inside them are kept. */
+    private fun codeOnly(text: String): String =
+        NON_CODE.replace(text) { m -> "\n".repeat(m.value.count { it == '\n' }) }
 
     private fun stripComment(s: String): String {
       val c = s.indexOf("//")
@@ -142,8 +202,8 @@ abstract class KosabiAliasesTask : DefaultTask() {
     for (f in javaSources.files) {
       classifiers.addAll(StarImports.javaClassifiers(Files.readString(f.toPath())))
     }
-    for (f in files) {
-      val text = Files.readString(f.toPath())
+    val texts = files.map { f -> Files.readString(f.toPath()) }
+    for ((f, text) in files.zip(texts)) {
       classifiers.addAll(StarImports.kotlinClassifiers(text))
       val aliases = aliases(text)
       if (aliases.isEmpty()) continue
@@ -159,6 +219,22 @@ abstract class KosabiAliasesTask : DefaultTask() {
           sb.toString(),
       )
     }
+    // Aliases of aliases too: grow the simple names until no alias adds one.
+    val simpleNames = texts.flatMap { valueClasses(it) }.toMutableSet()
+    while (simpleNames.addAll(texts.flatMap { valueClassAliases(it, simpleNames) })) {}
+    val valueClassNames = TreeSet<String>()
+    for (text in texts) {
+      val pkg = PACKAGE.matcher(text)
+      val prefix = if (pkg.find()) pkg.group(1).replace("`", "") + "." else ""
+      for ((name, boxed) in valueClassLines(text)) {
+        valueClassNames.add(prefix + name + if (boxed) " boxed-nullable" else "")
+      }
+      for (name in valueClassAliases(text, simpleNames)) valueClassNames.add(prefix + name)
+    }
+    Files.writeString(
+        out.resolve(VALUE_CLASSES),
+        valueClassNames.joinToString("\n") + (if (valueClassNames.isEmpty()) "" else "\n"),
+    )
     Files.writeString(
         out.resolve(CLASSIFIERS),
         classifiers.joinToString("\n") + (if (classifiers.isEmpty()) "" else "\n"),

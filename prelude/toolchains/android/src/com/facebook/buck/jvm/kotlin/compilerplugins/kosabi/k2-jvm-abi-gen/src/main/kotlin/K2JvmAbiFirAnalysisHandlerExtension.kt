@@ -1770,6 +1770,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // signal even when a later phase fails.
       reportFabricatedConstants(state, configuration)
       recordStubInferredTypes(session, fir, configuration)
+      reportStubbedValueClasses(session, fir, configuration)
       if (configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE) != null) {
         val found = findInexactTypes(session, fir, standIns.paths)
         inexactTypes += found.types
@@ -1793,6 +1794,29 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   ) {
     if (!configuration.get(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, false)) return
     pipeline.repairLog.stubInferredTypes += findStubInferredTypes(session, files)
+  }
+
+  // Unconditional once the build lists its siblings' value classes: a stub in place of a value
+  // class changes JVM names and descriptors, so no validation mode may let it through.
+  private fun reportStubbedValueClasses(
+      session: FirSession,
+      files: List<FirFile>,
+      configuration: CompilerConfiguration,
+  ) {
+    val valueClasses = configuration.get(K2JvmAbiConfigurationKeys.STUBBED_VALUE_CLASSES) ?: return
+    // Stand-in sources declare siblings' classes; nothing of theirs reaches this module's ABI.
+    val standIns =
+        configuration
+            .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
+            ?.let(StandInSources::readPaths)
+            ?.mapTo(HashSet()) { java.io.File(it).absoluteFile.normalize().path } ?: emptySet()
+    val own = files.filter { f ->
+      val path = f.sourceFile?.path ?: return@filter true
+      java.io.File(path).absoluteFile.normalize().path !in standIns
+    }
+    for (message in findStubbedValueClasses(session, own, valueClasses)) {
+      configuration.messageCollector.report(CompilerMessageSeverity.ERROR, message)
+    }
   }
 
   private fun reportFabricatedConstants(state: AbiGenState, configuration: CompilerConfiguration) {

@@ -45,6 +45,19 @@ class KosabiWorkActionTest {
       ZipFile(jar.toFile()).use { z -> Collections.list(z.entries()).map { it.name }.sorted() }
 
   @Test
+  fun aFlatAbiListsTheValueClassesOfEverySibling() {
+    val a = Files.createDirectories(tmpDir.resolve("a"))
+    val b = Files.createDirectories(tmpDir.resolve("b"))
+    val none = Files.createDirectories(tmpDir.resolve("none"))
+    Files.writeString(a.resolve(KosabiAliasesTask.VALUE_CLASSES), "p.Foo\np.FooAlias\n")
+    Files.writeString(b.resolve(KosabiAliasesTask.VALUE_CLASSES), "\nq.Bar\np.Foo\n")
+    assertEquals(
+        listOf("p.Foo", "p.FooAlias", "q.Bar"),
+        KosabiWorkAction.stubbedValueClasses(setOf(a.toFile(), b.toFile(), none.toFile())),
+    )
+  }
+
+  @Test
   fun aPluginJarIsNamedByItsServiceEntriesAlone() {
     val plugin = jar(
         "plugin.jar",

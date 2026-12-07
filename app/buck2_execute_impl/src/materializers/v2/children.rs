@@ -28,8 +28,8 @@ use mini_vec::MiniBoxSlice;
 
 /// Above this many children a node switches to a map. Binary search over names that share long
 /// prefixes is cheap only for few entries: measured against the map, a lookup is 2.4x faster at one
-/// child, even at two and up to 2x slower at four to eight (`bench_against_hash_map`). On a
-/// measured buck-out, nodes above 8 children held 32% of all children.
+/// child, even at two and up to 2x slower at four to eight (D135459570). On a measured buck-out,
+/// nodes above 8 children held 32% of all children.
 const LARGE: usize = 8;
 
 #[derive(Allocative)]
@@ -289,54 +289,5 @@ mod tests {
             all[..keep].iter().map(|s| s.as_str()).collect::<Vec<_>>(),
             "the slice is back in name order with exactly the kept children"
         );
-    }
-
-    /// Lookup and insert cost against the hash map this replaces, across fan-outs. Not a pass/fail
-    /// test: run the test binary with `bench_against_hash_map --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn bench_against_hash_map() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        const ROUNDS: usize = 200_000;
-        for fanout in [1, 2, 4, 8, 16, 64, 256, 1300] {
-            // Names shaped like buck-out components (~19 bytes on average).
-            let all: Vec<String> = (0..fanout)
-                .map(|i| format!("__some_target_{i:05}__"))
-                .collect();
-            let insert_start = Instant::now();
-            let mut children = Children::<u64>::default();
-            for n in &all {
-                *children.get_or_insert_default(name(n)) += 1;
-            }
-            let children_insert = Instant::now() - insert_start;
-            let insert_start = Instant::now();
-            let mut map = BuckMutMap::<FileNameBuf, u64>::default();
-            for n in &all {
-                *map.entry(name(n).to_owned()).or_default() += 1;
-            }
-            let map_insert = Instant::now() - insert_start;
-
-            let start = Instant::now();
-            let mut hits = 0u64;
-            for r in 0..ROUNDS {
-                hits += *black_box(&children).get(name(&all[r % fanout])).unwrap();
-            }
-            let children_get = Instant::now() - start;
-            let start = Instant::now();
-            for r in 0..ROUNDS {
-                hits += *black_box(&map).get(name(&all[r % fanout])).unwrap();
-            }
-            let map_get = Instant::now() - start;
-            assert_eq!(hits, 2 * ROUNDS as u64);
-            eprintln!(
-                "BENCH fanout={fanout:5} get: children {:6.1} ns, map {:6.1} ns | insert all: children {:8.1} us, map {:8.1} us",
-                children_get.as_nanos() as f64 / ROUNDS as f64,
-                map_get.as_nanos() as f64 / ROUNDS as f64,
-                children_insert.as_nanos() as f64 / 1000.0,
-                map_insert.as_nanos() as f64 / 1000.0,
-            );
-        }
     }
 }

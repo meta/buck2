@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -28,19 +29,26 @@ use buck2_data::action_graph_alias::Canonical;
 use buck2_data::action_graph_footer::Incomplete;
 use buck2_data::timing::Micros;
 use buck2_events::dispatch::instant_event;
+use buck2_hash::BuckDashSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
+use dice::ActivationData;
+use dice::ActivationTracker;
 use dice::DiceComputations;
 use dice::DiceTransaction;
+use dice::DynKey;
+use dice::PageInPhase;
 use dice::UserComputationData;
 use dupe::Dupe;
 use futures::FutureExt;
 
 use crate::actions::RegisteredAction;
 use crate::actions::calculation::ActionCalculation;
+use crate::actions::calculation::BuildKey;
 use crate::actions::impls::run_action_knobs::HasRunActionKnobs;
 use crate::artifact_groups::ArtifactGroup;
 use crate::artifact_groups::TransitiveSetProjectionKey;
+use crate::artifact_groups::calculation::EnsureTransitiveSetProjectionKey;
 
 /// The schema of recorded action graphs.
 const ACTION_GRAPH_SCHEMA: u32 = 1;
@@ -56,9 +64,10 @@ const TSET_DEF_BUDGET_BYTES: usize = 4 << 20;
 /// Characters of a projection key kept for display.
 const DISPLAY_KEY_CHARS: usize = 200;
 
-/// Lookups of each kind the definitions walk runs concurrently in one round, and definitions it
-/// writes between yields. Cached lookups complete without suspending, so the walk yields between
-/// rounds; on a representative large build 4,096 per round was as fast as 65,536.
+/// Entries of each kind the definitions walk takes up in one round, which bounds the lookups it
+/// runs concurrently, and definitions it writes between yields. Cached lookups complete without
+/// suspending, so the walk yields between rounds; on a representative large build 4,096 per round
+/// was as fast as 65,536.
 const WALK_BATCH: usize = 4096;
 
 /// The action graph recorder's state for one command.
@@ -85,6 +94,20 @@ struct RecorderState {
     /// Whether the walk after the command found nothing reused among the inputs, direct or
     /// indirect, of the actions that ran.
     nothing_reused: AtomicBool,
+    /// What DICE activated in this command, made when the first activation is noted. Each of its
+    /// tables allocates in proportion to the machine's CPUs, and a command that does not record
+    /// the graph notes no activation.
+    activations: OnceLock<Activations>,
+}
+
+/// What DICE activated in a command. A reused action or tset that is not here has no action that
+/// ran among its inputs, direct or indirect.
+#[derive(Default)]
+struct Activations {
+    /// Reused actions DICE re-checked, and actions bound inside dynamic outputs that it built.
+    actions: BuckDashSet<ActionKey>,
+    /// Transitive-set projections DICE built or re-checked.
+    tsets: BuckDashSet<TransitiveSetProjectionKey>,
 }
 
 /// A time that threads add to without a lock. It is kept exact, and rounded only when written.
@@ -158,6 +181,36 @@ impl GraphRecorder {
             .iter()
             .map(|(key, id)| (key.dupe(), *id))
             .collect()
+    }
+
+    /// Wraps `next` to also note which actions and tsets DICE activates in this command.
+    pub fn activation_tracker(
+        &self,
+        next: Arc<dyn ActivationTracker>,
+    ) -> Arc<dyn ActivationTracker> {
+        Arc::new(NoteActivations {
+            recorder: self.dupe(),
+            next,
+        })
+    }
+
+    /// Where activations are noted, made on first use.
+    fn noted(&self) -> &Activations {
+        self.0.activations.get_or_init(Activations::default)
+    }
+
+    fn action_was_activated(&self, key: &ActionKey) -> bool {
+        self.0
+            .activations
+            .get()
+            .is_some_and(|noted| noted.actions.contains(key))
+    }
+
+    fn tset_was_activated(&self, key: &TransitiveSetProjectionKey) -> bool {
+        self.0
+            .activations
+            .get()
+            .is_some_and(|noted| noted.tsets.contains(key))
     }
 
     /// Counts an action-end event that was written with graph fields.
@@ -287,6 +340,48 @@ impl GraphRecorder {
     fn emit_tset_def(&self, event: buck2_data::TransitiveSetProjectionDef) {
         instant_event(event);
         self.0.tset_def_events.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Notes the actions and tsets DICE activates, then passes every call on to `next` unchanged.
+///
+/// DICE reports every key it re-checks or computes; a key whose stored version still matches is
+/// returned without a report (the `VersionedGraphResult::Match` path of its worker). In a command
+/// that has the daemon to itself, nothing such a key depends on, directly or indirectly, was
+/// recomputed: no action among its inputs ran, however deep, and the walk after the command needs
+/// to read the inputs of only the keys reported here. DICE reports a key only to the command that
+/// re-checked it, so a command that shares the daemon with another can miss edges through keys
+/// the other re-checked; the log then holds a `ConcurrentCommands` event and `buck2 log graph`
+/// doesn't call the graph complete.
+struct NoteActivations {
+    recorder: GraphRecorder,
+    next: Arc<dyn ActivationTracker>,
+}
+
+impl ActivationTracker for NoteActivations {
+    fn key_activated(
+        &self,
+        key: &DynKey,
+        deps: &mut dyn Iterator<Item = &DynKey>,
+        activation_data: ActivationData,
+    ) {
+        if let Some(BuildKey(action)) = key.downcast_ref::<BuildKey>() {
+            // An action that ran is recorded by span; a key bound inside a dynamic output that
+            // was built may stand for an action that ran under another key.
+            if matches!(activation_data, ActivationData::Reused) || action.holder_key().is_dynamic()
+            {
+                self.recorder.noted().actions.insert(action.dupe());
+            }
+        } else if let Some(EnsureTransitiveSetProjectionKey(tset)) =
+            key.downcast_ref::<EnsureTransitiveSetProjectionKey>()
+        {
+            self.recorder.noted().tsets.insert(tset.dupe());
+        }
+        self.next.key_activated(key, deps, activation_data);
+    }
+
+    fn key_paged_in(&self, key: &DynKey, start: Instant, duration: Duration, phase: PageInPhase) {
+        self.next.key_paged_in(key, start, duration, phase);
     }
 }
 
@@ -447,8 +542,10 @@ async fn finish_recording(ctx: &mut DiceComputations<'_>, incomplete: Option<Inc
 /// action that ran somewhere below them get a full definition: they can be on a path between two
 /// actions that ran, so the critical path needs their edges. The others that a ran action or a
 /// full definition refers to get a definition without their inputs: nothing below them ran in
-/// this command, so they can't change its critical path. Nothing is written when no action ran.
-/// Returns `false` if something could not be read, in which case it stays undefined.
+/// this command, so they can't change its critical path. The walk reads the inputs of only the
+/// reused actions and tsets DICE activated in this command; it looks the others up only for their
+/// names. Nothing is written when no action ran. Returns `false` if something could not be read,
+/// in which case it stays undefined.
 async fn write_graph_definitions(ctx: &mut DiceComputations<'_>, recorder: &GraphRecorder) -> bool {
     if recorder.0.action_ends.load(Ordering::Relaxed) == 0 {
         return true;
@@ -481,7 +578,11 @@ enum Node {
     /// Found, not looked up yet.
     Pending,
     Unreadable,
+    /// A reused action that DICE activated in this command: the walk reads its inputs.
     Action(Arc<RegisteredAction>),
+    /// A reused action that DICE didn't activate: no action among its inputs, direct or indirect,
+    /// ran, so the walk doesn't read them.
+    Untouched(ActionKey),
     /// A transitive-set projection, with its per-command id.
     Tset {
         key: TransitiveSetProjectionKey,
@@ -513,6 +614,9 @@ struct ReusedGraph {
     tset_nodes: BuckMutMap<u64, u32>,
     pending_actions: VecDeque<(ActionKey, u32)>,
     pending_tsets: VecDeque<(TransitiveSetProjectionKey, u64, u32)>,
+    /// Whether the walk did not read the contents of some tset, because DICE did not activate it.
+    /// Reused actions can be among the producers of such a tset's contents.
+    left_a_tset_alone: bool,
 }
 
 impl ReusedGraph {
@@ -581,6 +685,14 @@ impl ReusedGraph {
         self.set_children(node, children);
     }
 
+    /// The next round of `explore`: up to `WALK_BATCH` entries off the front of `pending`. Every
+    /// entry counts, whether or not it turns out to need a lookup, so that a long run of entries
+    /// that need none is not all handled between two yields.
+    fn take_round<T>(pending: &mut VecDeque<T>) -> Vec<T> {
+        let round = pending.len().min(WALK_BATCH);
+        pending.drain(..round).collect()
+    }
+
     /// Looks up every pending node and what it leads to, concurrently in batches.
     async fn explore(&mut self, ctx: &mut DiceComputations<'_>, recorder: &GraphRecorder) -> bool {
         let mut finished = true;
@@ -588,22 +700,30 @@ impl ReusedGraph {
             // Cached lookups complete without suspending, so without this a large walk would hold
             // its executor thread for its whole length and delay cancellation.
             tokio::task::yield_now().await;
+            if self.pending_actions.is_empty() && self.pending_tsets.is_empty() {
+                return finished;
+            }
             let mut actions = Vec::new();
-            while actions.len() < WALK_BATCH
-                && let Some((key, node)) = self.pending_actions.pop_front()
-            {
-                if matches!(self.nodes[node as usize], Node::Pending) {
+            for (key, node) in Self::take_round(&mut self.pending_actions) {
+                if !matches!(self.nodes[node as usize], Node::Pending) {
+                    continue;
+                }
+                if recorder.action_was_activated(&key) {
                     actions.push((key, node));
+                } else {
+                    self.nodes[node as usize] = Node::Untouched(key);
                 }
             }
             let mut tsets = Vec::new();
-            while tsets.len() < WALK_BATCH
-                && let Some(pending) = self.pending_tsets.pop_front()
-            {
-                tsets.push(pending);
-            }
-            if actions.is_empty() && tsets.is_empty() {
-                return finished;
+            for (key, id, node) in Self::take_round(&mut self.pending_tsets) {
+                if recorder.tset_was_activated(&key) {
+                    tsets.push((key, id, node));
+                } else {
+                    // DICE didn't activate it, so no action that produced any of its contents,
+                    // direct or indirect, ran: it keeps no children and is written without them.
+                    self.nodes[node as usize] = Node::Tset { key, id };
+                    self.left_a_tset_alone = true;
+                }
             }
 
             let fetched_actions = ctx
@@ -689,14 +809,16 @@ impl ReusedGraph {
     }
 
     /// Whether everything below the actions that ran also ran in this command: the walk found no
-    /// reused action. A tset that is written without its contents then has no built file below
-    /// it, so a reader can take the graph for the whole graph below the actions that ran.
+    /// reused action, and read the contents of every tset, so none is hidden in a tset it left
+    /// alone. A tset that is written without its contents then has no built file below it, so a
+    /// reader can take the graph for the whole graph below the actions that ran.
     fn nothing_reused(&self) -> bool {
-        self.nodes.iter().all(|node| match node {
-            // An alias of a reused action has that action as a node of its own.
-            Node::Tset { .. } | Node::Alias(_) => true,
-            Node::Action(_) | Node::Pending | Node::Unreadable => false,
-        })
+        !self.left_a_tset_alone
+            && self.nodes.iter().all(|node| match node {
+                // An alias of a reused action has that action as a node of its own.
+                Node::Tset { .. } | Node::Alias(_) => true,
+                Node::Action(_) | Node::Untouched(_) | Node::Pending | Node::Unreadable => false,
+            })
     }
 
     /// Writes the definitions: full for nodes with a ran action below, inputs omitted for the rest
@@ -723,6 +845,7 @@ impl ReusedGraph {
         let mut aliases = Vec::new();
         let mut full_actions = Vec::new();
         let mut omitted_actions = Vec::new();
+        let mut untouched = Vec::new();
         let mut full_tsets = Vec::new();
         let mut omitted_tsets = Vec::new();
         for (node, full) in below
@@ -731,29 +854,75 @@ impl ReusedGraph {
             .filter(|(node, _)| referenced[*node])
         {
             match &self.nodes[node] {
-                Node::Alias(alias) => aliases.push(alias),
+                Node::Alias(alias) => aliases.push((alias.key.dupe(), alias.canonical.dupe())),
                 Node::Action(action) if *full => full_actions.push(action),
-                Node::Action(action) => omitted_actions.push(action),
+                Node::Action(action) => {
+                    omitted_actions.push((action.key().dupe(), action_name(action)))
+                }
+                Node::Untouched(key) => untouched.push(key.dupe()),
                 Node::Tset { key, id } if *full => full_tsets.push((key.dupe(), *id)),
                 Node::Tset { key, id } => omitted_tsets.push((key, *id)),
                 Node::Pending | Node::Unreadable => {}
             }
         }
+
+        // Untouched actions are looked up only for their names. One bound inside a dynamic output
+        // still gets an alias to the action it stands for, defined without inputs unless the walk
+        // already defines it or it ran.
+        let mut finished = true;
+        let mut named_canonicals = BuckMutSet::default();
+        for round in untouched.chunks(WALK_BATCH) {
+            // In rounds, as the rest of the walk: these lookups don't suspend either.
+            tokio::task::yield_now().await;
+            let named = ctx
+                .compute_join(round.to_vec(), async |ctx, key| {
+                    let action = ActionCalculation::get_action(ctx, &key).await;
+                    (key, action)
+                })
+                .await;
+            for (key, action) in named {
+                let action = match action {
+                    Ok(action) => action,
+                    Err(e) => {
+                        tracing::debug!("Could not look up reused action `{key}`: {e:#}");
+                        finished = false;
+                        continue;
+                    }
+                };
+                if action.key() == &key {
+                    omitted_actions.push((key, action_name(&action)));
+                    continue;
+                }
+                let canonical = action.key().dupe();
+                let defined = self
+                    .action_nodes
+                    .get(&canonical)
+                    .is_some_and(|node| referenced[*node as usize]);
+                if !defined
+                    && !recorder.ran(&canonical)
+                    && named_canonicals.insert(canonical.dupe())
+                {
+                    omitted_actions.push((canonical.dupe(), action_name(&action)));
+                }
+                aliases.push((key, canonical));
+            }
+        }
+
         // Definitions from nearby targets share most of their bytes, so each kind is written in
         // target order, which makes the event log compress better.
-        aliases.sort_by(|a, b| owning_target(a.key.owner()).cmp(&owning_target(b.key.owner())));
+        aliases.sort_by(|(a, _), (b, _)| owning_target(a.owner()).cmp(&owning_target(b.owner())));
         full_actions.sort_by(|a, b| owning_target(a.owner()).cmp(&owning_target(b.owner())));
-        omitted_actions.sort_by(|a, b| owning_target(a.owner()).cmp(&owning_target(b.owner())));
+        omitted_actions
+            .sort_by(|(a, _), (b, _)| owning_target(a.owner()).cmp(&owning_target(b.owner())));
         full_tsets.sort_by(|(a, _), (b, _)| tset_owner(a).cmp(&tset_owner(b)));
         omitted_tsets.sort_by(|(a, _), (b, _)| tset_owner(a).cmp(&tset_owner(b)));
 
         // Writing an event doesn't suspend either, so each kind is written in chunks with a yield
         // between them.
-        let mut finished = true;
         for chunk in aliases.chunks(WALK_BATCH) {
             tokio::task::yield_now().await;
-            for alias in chunk {
-                recorder.write_alias(&alias.key, &alias.canonical);
+            for (key, canonical) in chunk {
+                recorder.write_alias(key, canonical);
             }
         }
         for chunk in full_actions.chunks(WALK_BATCH) {
@@ -774,11 +943,11 @@ impl ReusedGraph {
                 }
             }
         }
-        for chunk in omitted_actions.chunks(WALK_BATCH) {
-            tokio::task::yield_now().await;
-            for action in chunk {
-                recorder.write_omitted_structure_def(action.key(), action_name(action));
+        for (i, (key, name)) in omitted_actions.into_iter().enumerate() {
+            if i.is_multiple_of(WALK_BATCH) {
+                tokio::task::yield_now().await;
             }
+            recorder.write_omitted_structure_def(&key, name);
         }
         for chunk in omitted_tsets.chunks(WALK_BATCH) {
             tokio::task::yield_now().await;
@@ -886,6 +1055,9 @@ mod tests {
     use buck2_artifact::artifact::artifact_type::testing::BuildArtifactTestingExt;
     use buck2_artifact::artifact::build_artifact::BuildArtifact;
     use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::deferred::dynamic::DynamicLambdaIndex;
+    use buck2_core::deferred::dynamic::DynamicLambdaResultsKey;
+    use buck2_core::deferred::key::DeferredHolderKey;
     use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 
     use super::*;
@@ -977,6 +1149,129 @@ mod tests {
             path_resolution_may_require_artifact_value: false,
             is_eligible_for_dedupe: false,
         }))
+    }
+
+    #[derive(Default)]
+    struct CountCalls {
+        activations: AtomicU64,
+        page_ins: AtomicU64,
+    }
+
+    impl ActivationTracker for CountCalls {
+        fn key_activated(
+            &self,
+            _key: &DynKey,
+            _deps: &mut dyn Iterator<Item = &DynKey>,
+            _activation_data: ActivationData,
+        ) {
+            self.activations.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn key_paged_in(
+            &self,
+            _key: &DynKey,
+            _start: Instant,
+            _duration: Duration,
+            _phase: PageInPhase,
+        ) {
+            self.page_ins.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn test_a_round_of_the_walk_takes_a_bounded_number_of_entries() {
+        let mut pending: VecDeque<usize> = (0..WALK_BATCH + 3).collect();
+        let first = ReusedGraph::take_round(&mut pending);
+        assert_eq!(first.len(), WALK_BATCH);
+        assert_eq!(first[0], 0, "from the front");
+        assert_eq!(
+            ReusedGraph::take_round(&mut pending),
+            vec![WALK_BATCH, WALK_BATCH + 1, WALK_BATCH + 2]
+        );
+        assert!(ReusedGraph::take_round(&mut pending).is_empty());
+    }
+
+    #[test]
+    fn test_nothing_is_allocated_for_activations_until_one_is_noted() {
+        let recorder = GraphRecorder::default();
+        let tracker = recorder.activation_tracker(Arc::new(CountCalls::default()));
+        let reused = key(&build_artifact(1));
+        assert!(
+            recorder.0.activations.get().is_none(),
+            "a command that does not record the graph allocates nothing for activations"
+        );
+        assert!(!recorder.action_was_activated(&reused));
+        assert!(recorder.0.activations.get().is_none(), "asking makes none");
+        tracker.key_activated(
+            &DynKey::from_key(BuildKey(reused.dupe())),
+            &mut std::iter::empty::<&DynKey>(),
+            ActivationData::Reused,
+        );
+        assert!(recorder.action_was_activated(&reused));
+    }
+
+    #[test]
+    fn test_activations_are_noted_and_passed_on() {
+        let recorder = GraphRecorder::default();
+        let next = Arc::new(CountCalls::default());
+        let tracker = recorder.activation_tracker(next.dupe());
+        let reused = key(&build_artifact(1));
+        let ran = key(&build_artifact(2));
+        let lambda =
+            DynamicLambdaResultsKey::new(ran.holder_key().dupe(), DynamicLambdaIndex::new(0));
+        let bound = ActionKey::new(
+            DeferredHolderKey::for_dynamic_lambda(lambda),
+            ActionIndex::new(0),
+        );
+        let ArtifactGroup::TransitiveSetProjection(projection) = tset(0) else {
+            unreachable!()
+        };
+        let activate = |key: DynKey, data: ActivationData| {
+            tracker.key_activated(&key, &mut std::iter::empty::<&DynKey>(), data)
+        };
+        activate(
+            DynKey::from_key(BuildKey(reused.dupe())),
+            ActivationData::Reused,
+        );
+        activate(
+            DynKey::from_key(BuildKey(ran.dupe())),
+            ActivationData::Evaluated(None),
+        );
+        activate(
+            DynKey::from_key(BuildKey(bound.dupe())),
+            ActivationData::Evaluated(None),
+        );
+        activate(
+            DynKey::from_key(EnsureTransitiveSetProjectionKey(projection.key.dupe())),
+            ActivationData::Evaluated(None),
+        );
+        tracker.key_paged_in(
+            &DynKey::from_key(BuildKey(reused.dupe())),
+            Instant::now(),
+            Duration::ZERO,
+            PageInPhase::ValueDemand,
+        );
+
+        assert!(recorder.action_was_activated(&reused), "DICE re-checked it");
+        assert!(
+            !recorder.action_was_activated(&ran),
+            "an action that ran is recorded by span, not here"
+        );
+        assert!(
+            recorder.action_was_activated(&bound),
+            "a key bound inside a dynamic output may stand for an action that ran under another key"
+        );
+        assert!(recorder.tset_was_activated(&projection.key));
+        assert_eq!(
+            next.activations.load(Ordering::Relaxed),
+            4,
+            "every activation is passed on"
+        );
+        assert_eq!(
+            next.page_ins.load(Ordering::Relaxed),
+            1,
+            "page-ins are passed on"
+        );
     }
 
     #[test]

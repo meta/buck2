@@ -114,7 +114,10 @@ Each reason in `stats.integrity` has a `kind`:
 - `dangling_references`: `count` references point at nothing in the log.
 - `concurrent_commands`: other commands, by `trace_ids`, shared the daemon while
   this one ran. Actions they ran show up here as reused; their own logs record
-  them.
+  them. Edges can be missing from this graph too: a reused action or tset is
+  recorded with its inputs only when buck2 re-checked it for this command. One
+  that another command re-checked first is recorded here without them, even if
+  an action below it ran in this command.
 
 ## In the event log
 

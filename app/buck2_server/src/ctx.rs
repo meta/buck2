@@ -1158,6 +1158,12 @@ impl DiceCommandUpdater<'_, '_> {
             .dice_manager
             .unsafe_dice()
             .dupe();
+        let graph_recorder = GraphRecorder::default();
+        let activation_tracker = if run_action_knobs.log_action_graph {
+            graph_recorder.activation_tracker(self.build_signals.activation_tracker.dupe())
+        } else {
+            self.build_signals.activation_tracker.dupe()
+        };
         let mut data = UserComputationData {
             data,
             tracker: Arc::new(BuckDiceTracker::new(
@@ -1167,7 +1173,7 @@ impl DiceCommandUpdater<'_, '_> {
                     processed_requests: dice.core_state_processed_requests() as u64,
                 }),
             )?),
-            activation_tracker: Some(self.build_signals.activation_tracker.dupe()),
+            activation_tracker: Some(activation_tracker),
             ..Default::default()
         };
         data.set_detailed_aggregated_metrics_events_holder();
@@ -1263,7 +1269,7 @@ impl DiceCommandUpdater<'_, '_> {
         data.init_materialization_queue_tracker();
         data.set_build_signals(self.build_signals.build_signals.dupe());
         data.set_run_action_knobs(run_action_knobs);
-        data.set_graph_recorder(GraphRecorder::default());
+        data.set_graph_recorder(graph_recorder);
         data.set_invocation_re_settings(invocation_re_settings);
         data.set_invocation_buck_settings(self.cmd_ctx.buck_settings.invocation.dupe());
         data.set_create_unhashed_symlink_lock(

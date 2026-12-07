@@ -20,6 +20,7 @@ import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
+import com.sun.source.tree.LineMap;
 import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.Scope;
@@ -41,11 +42,13 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.logging.Level;
@@ -175,8 +178,7 @@ class InterfaceValidator {
   public void validate(List<? extends CompilationUnitTree> compilationUnits) {
     InterfaceScanner interfaceScanner = new InterfaceScanner(trees, reducedClasspathChecksOnly);
     for (CompilationUnitTree compilationUnit : compilationUnits) {
-      interfaceScanner.findReferences(
-          compilationUnit,
+      ValidatingListener listener =
           new ValidatingListener(
               messageKind,
               elements,
@@ -188,7 +190,9 @@ class InterfaceValidator {
               compilationUnit,
               reducedClasspathChecksOnly,
               bridgeCheckSkips,
-              bridgeChecks));
+              bridgeChecks);
+      interfaceScanner.findReferences(compilationUnit, listener);
+      listener.reportStarImports();
     }
   }
 
@@ -346,6 +350,12 @@ class InterfaceValidator {
     private final DeferredBridgeChecks bridgeChecks;
     private final Map<TypeElement, Set<TypeElement>> exposedSupertypes = new HashMap<>();
     private final Map<CompilationUnitTree, UnitImports> importsByUnit = new HashMap<>();
+    private final CompilationUnitTree compilationUnit;
+    private final PackageElement enclosingPackage;
+    private final Map<TypeElement, TreePath> staticStarImports = new HashMap<>();
+    private final Map<Tree, StarImport> starImports = new LinkedHashMap<>();
+    private final Map<Tree, Shadowing> shadowings = new LinkedHashMap<>();
+    private final Map<TypeElement, Shadowing> implicitShadowings = new LinkedHashMap<>();
 
     public ValidatingListener(
         Diagnostic.Kind messageKind,
@@ -369,12 +379,10 @@ class InterfaceValidator {
       this.fileManager = fileManager;
       this.compilerResolver = compilerResolver;
       completer = new CompletionSimulator(fileManager);
-      imports =
-          new ImportsTracker(
-              elements,
-              types,
-              (PackageElement)
-                  Objects.requireNonNull(trees.getElement(new TreePath(compilationUnit))));
+      this.compilationUnit = compilationUnit;
+      enclosingPackage =
+          (PackageElement) Objects.requireNonNull(trees.getElement(new TreePath(compilationUnit)));
+      imports = new ImportsTracker(elements, types, enclosingPackage);
       treeBackedResolver = new TreeBackedTypeResolutionSimulator(elements, trees, compilationUnit);
     }
 
@@ -522,6 +530,7 @@ class InterfaceValidator {
         imports.importStatic((TypeElement) leafmostElement, Objects.requireNonNull(memberName));
       } else {
         imports.importStaticMembers((TypeElement) leafmostElement);
+        staticStarImports.putIfAbsent((TypeElement) leafmostElement, leafmostElementPath);
       }
     }
 
@@ -578,6 +587,8 @@ class InterfaceValidator {
                   canonicalTypeElement, path, compilerResolvedType.missingMemberSupertypes),
               path.getLeaf(),
               path.getCompilationUnit());
+        } else {
+          recordStarImportSupplying(path);
         }
         return;
       }
@@ -591,6 +602,259 @@ class InterfaceValidator {
             reportMissingDeps(compilerResolvedType, path);
           }
         }
+      }
+    }
+
+    /**
+     * Records the on-demand import that alone supplies the type named by the simple name at {@code
+     * path}, when source-only ABI generation cannot find the type's class on the reduced classpath.
+     * There, nothing binds the name to the import's type, so the ABI names a class of this file's
+     * package instead. A single-type import, a top-level class of the file's package or a class the
+     * file declares binds the name first; javac resolves the name to that class, which no on-demand
+     * import supplies, and {@link #recordOnDemandImportShadowing} checks a class of the package.
+     */
+    private void recordStarImportSupplying(TreePath path) {
+      // A qualified name `Bar.Nested` resolves through its leftmost identifier. The compile's
+      // attributed symbol for that identifier tells a type (checked like a simple name) from a
+      // package (a fully qualified name, which needs no import).
+      TreePath head = path;
+      while (head.getLeaf().getKind() == Tree.Kind.MEMBER_SELECT) {
+        head = new TreePath(head, ((MemberSelectTree) head.getLeaf()).getExpression());
+      }
+      if (head.getLeaf().getKind() != Tree.Kind.IDENTIFIER) {
+        return;
+      }
+      Element element = trees.getElement(head);
+      if (!(element instanceof TypeElement)) {
+        return;
+      }
+      TypeElement type = (TypeElement) element;
+      if (imports.isSingleTypeImported(type)) {
+        return;
+      }
+      if (type.getEnclosingElement() == enclosingPackage) {
+        recordOnDemandImportShadowing(head, type);
+        return;
+      }
+      TreePath importPath = imports.getOnDemandImportLocation(type);
+      if (importPath == null) {
+        TypeElement container = imports.getOnDemandStaticImportContainer(type);
+        if (container == null || container != type.getEnclosingElement()) {
+          return;
+        }
+        importPath = staticStarImports.get(container);
+        if (importPath == null) {
+          return;
+        }
+      }
+      if (fileManager.typeWillBeAvailable(type)) {
+        return;
+      }
+      TreePath location = importPath;
+      starImports
+          .computeIfAbsent(location.getLeaf(), leaf -> new StarImport(location))
+          .types
+          .add(type.getQualifiedName().toString());
+    }
+
+    /**
+     * Records the on-demand import whose class source-only ABI generation takes for the simple name
+     * at {@code head} instead of {@code type}, a top-level class of the file's own package. The
+     * package shadows every on-demand import, so javac resolves the name to {@code type}; when the
+     * reduced classpath lacks {@code type} but has a class of that name that an on-demand import
+     * supplies (a package or type import, a static import, or the implicit import of {@code
+     * java.lang}), source-only ABI generation resolves the name to that class, and the ABI names
+     * the wrong class without an error. The implicit import has no line of its own, so its record
+     * sits at the first such name in the file.
+     */
+    private void recordOnDemandImportShadowing(TreePath head, TypeElement type) {
+      if (fileManager.typeWillBeAvailable(type)) {
+        return;
+      }
+      Name name = type.getSimpleName();
+      TreePath location = null;
+      TypeElement competitor = null;
+      boolean implicit = false;
+      for (TypeElement candidate : imports.getOnDemandTypes(name)) {
+        if (candidate.equals(type) || !fileManager.typeWillBeAvailable(candidate)) {
+          continue;
+        }
+        TreePath importPath = imports.getOnDemandImportLocation(candidate);
+        if (importPath == null) {
+          if (location == null && competitor == null) {
+            competitor = candidate;
+            implicit = true;
+          }
+        } else if (location == null || isBefore(importPath, location)) {
+          location = importPath;
+          competitor = candidate;
+          implicit = false;
+        }
+      }
+      for (TypeElement container : imports.getOnDemandStaticTypeImportContainers(name)) {
+        TreePath importPath = staticStarImports.get(container);
+        if (importPath == null || (location != null && !isBefore(importPath, location))) {
+          continue;
+        }
+        for (TypeElement member :
+            Objects.requireNonNull(ElementFilter.typesIn(elements.getAllMembers(container)))) {
+          if (member.getSimpleName().contentEquals(name)
+              && member.getModifiers().contains(Modifier.STATIC)
+              && imports.exposesMember(container, member)
+              && fileManager.typeWillBeAvailable(member)) {
+            location = importPath;
+            competitor = member;
+            implicit = false;
+            break;
+          }
+        }
+      }
+      if (competitor == null) {
+        return;
+      }
+      TreePath recordPath = implicit ? head : Objects.requireNonNull(location);
+      Shadowing shadowing =
+          implicit
+              ? implicitShadowings.computeIfAbsent(type, ignored -> new Shadowing(recordPath, true))
+              : shadowings.computeIfAbsent(
+                  recordPath.getLeaf(), ignored -> new Shadowing(recordPath, false));
+      shadowing.competitors.put(
+          type.getQualifiedName().toString(), competitor.getQualifiedName().toString());
+    }
+
+    private boolean isBefore(TreePath first, TreePath second) {
+      return trees.getSourcePositions().getStartPosition(compilationUnit, first.getLeaf())
+          < trees.getSourcePositions().getStartPosition(compilationUnit, second.getLeaf());
+    }
+
+    /**
+     * Reports each on-demand import that {@link #recordStarImportSupplying} and {@link
+     * #recordOnDemandImportShadowing} recorded.
+     */
+    void reportStarImports() {
+      for (StarImport starImport : starImports.values()) {
+        trees.printMessage(
+            messageKind, starImportMessage(starImport), starImport.path.getLeaf(), compilationUnit);
+      }
+      for (Shadowing shadowing : shadowings.values()) {
+        trees.printMessage(
+            messageKind, shadowingMessage(shadowing), shadowing.path.getLeaf(), compilationUnit);
+      }
+      for (Shadowing shadowing : implicitShadowings.values()) {
+        trees.printMessage(
+            messageKind, shadowingMessage(shadowing), shadowing.path.getLeaf(), compilationUnit);
+      }
+    }
+
+    /**
+     * The error for classes of the file's own package that source-only ABI generation replaces with
+     * classes an on-demand import supplies, because the reduced classpath lacks them. Tooling
+     * parses the last line, which names the classes of the package: their providers are the edges.
+     */
+    private String shadowingMessage(Shadowing shadowing) {
+      String simpleNames =
+          shadowing.competitors.keySet().stream()
+              .map(qualifiedName -> qualifiedName.substring(qualifiedName.lastIndexOf('.') + 1))
+              .collect(Collectors.joining(", "));
+      String packageTypes = String.join(", ", shadowing.competitors.keySet());
+      String importedTypes = String.join(", ", shadowing.competitors.values());
+      boolean plural = shadowing.competitors.size() > 1;
+      String resolution =
+          String.format(
+              "Source-only ABI generation resolves %s %sto %s, but the compile resolves %s to %s"
+                  + " of the file's own package, which the reduced classpath lacks.\n",
+              simpleNames,
+              shadowing.implicit ? "" : "through this on-demand import ",
+              importedTypes,
+              plural ? "them" : "it",
+              packageTypes);
+      String fix;
+      if (shadowing.implicit) {
+        fix =
+            String.format(
+                "Write %s as %s, or add the provider of %s to source_only_abi_deps in %s.\n",
+                simpleNames, packageTypes, packageTypes, ruleInfo.getRuleName());
+      } else {
+        fix =
+            String.format(
+                "Import the names the file uses from this import explicitly (arc aast codemod"
+                    + " --jast kosabiexpandjavastarimports %s -- --only-locations %s), or add the"
+                    + " provider of %s to source_only_abi_deps in %s.\n",
+                ruleInfo.getRuleName(),
+                codemodLocation(shadowing.path.getLeaf()),
+                packageTypes,
+                ruleInfo.getRuleName());
+      }
+      return resolution + fix + "KOSABI_JASABI_STAR_IMPORT: " + packageTypes;
+    }
+
+    /**
+     * An on-demand import, or the implicit import of {@code java.lang}, and the classes of the
+     * file's package that source-only ABI generation replaces with its classes.
+     */
+    private static final class Shadowing {
+      private final TreePath path;
+      private final boolean implicit;
+      private final Map<String, String> competitors = new TreeMap<>();
+
+      private Shadowing(TreePath path, boolean implicit) {
+        this.path = path;
+        this.implicit = implicit;
+      }
+    }
+
+    /**
+     * The error for an on-demand import that alone supplies types the file's ABI names, when the
+     * reduced classpath lacks their classes. Tooling parses the last line.
+     */
+    private String starImportMessage(StarImport starImport) {
+      String simpleNames =
+          starImport.types.stream()
+              .map(name -> name.substring(name.lastIndexOf('.') + 1))
+              .collect(Collectors.joining(", "));
+      String qualifiedNames = String.join(", ", starImport.types);
+      String packageName = enclosingPackage.getQualifiedName().toString();
+      return String.format(
+          "Source-only ABI generation resolves %s into package %s: this on-demand import alone"
+              + " supplies the file's API with %s, and the reduced classpath lacks %s.\n"
+              + "Import %s explicitly (arc aast codemod --jast kosabiexpandjavastarimports %s --"
+              + " --only-locations %s), or add the provider of %s to"
+              + " source_only_abi_deps in %s.\n"
+              + "KOSABI_JASABI_STAR_IMPORT: %s",
+          simpleNames,
+          packageName.isEmpty() ? "(default)" : packageName,
+          simpleNames,
+          qualifiedNames,
+          simpleNames,
+          ruleInfo.getRuleName(),
+          codemodLocation(starImport.path.getLeaf()),
+          qualifiedNames,
+          ruleInfo.getRuleName(),
+          qualifiedNames);
+    }
+
+    /**
+     * The location the codemod's {@code --only-locations} takes for {@code tree}. javac keeps no
+     * line map when line debug information is off ({@code -g:none}), so the line is then left for
+     * the reader to fill in from the diagnostic.
+     */
+    private String codemodLocation(Tree tree) {
+      LineMap lineMap = compilationUnit.getLineMap();
+      if (lineMap == null) {
+        return "<path of this file>:<line of this import>";
+      }
+      return "<path of this file>:"
+          + lineMap.getLineNumber(
+              trees.getSourcePositions().getStartPosition(compilationUnit, tree));
+    }
+
+    /** An on-demand import, and the types it alone supplies to the file's ABI. */
+    private static final class StarImport {
+      private final TreePath path;
+      private final Set<String> types = new TreeSet<>();
+
+      private StarImport(TreePath path) {
+        this.path = path;
       }
     }
 

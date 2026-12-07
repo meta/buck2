@@ -53,7 +53,7 @@ load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//target_stats:target_stats_tools.bzl", "TargetStatsToolsInfo")
 load("@prelude//utils:utils.bzl", "flatten", "value_or")
 
-def cxx_toolchain_impl(ctx):
+def cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
     c_compiler = _get_maybe_wrapped_msvc(
         ctx.attrs.c_compiler[RunInfo], ctx.attrs.c_compiler_type or ctx.attrs.compiler_type, ctx.attrs._msvc_hermetic_exec[RunInfo]
     )
@@ -315,7 +315,7 @@ def cxx_toolchain_impl(ctx):
         target_stats_tools = ctx.attrs.target_stats_tools[TargetStatsToolsInfo] if ctx.attrs.target_stats_tools else None,
     )
 
-def cxx_toolchain_extra_attributes(is_toolchain_rule):
+def cxx_toolchain_extra_attributes(is_toolchain_rule: bool) -> dict[str, Attr]:
     dep_type = attrs.exec_dep if is_toolchain_rule else attrs.dep
     return {
         "allow_dep_file_cache_upload": attrs.bool(default = False),

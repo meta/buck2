@@ -83,6 +83,7 @@ public class GenerateManifest {
       ImmutableList<Path> libraryManifestPaths,
       ImmutableMap<String, String> placeholders,
       SdkVersions defaultSdkVersions,
+      @Nullable String namespace,
       Path outManifestPath,
       Path mergeReportPath,
       @Nullable Path preprocessLogPath,
@@ -148,6 +149,7 @@ public class GenerateManifest {
             skeletonManifestPath.toFile(),
             libraryManifestFiles,
             missingSdkVersions,
+            namespace,
             mergeReportPath,
             logger);
 
@@ -196,7 +198,9 @@ public class GenerateManifest {
 
   /**
    * Merges the library manifests into the main one. {@code missingSdkVersions} are the SDK versions
-   * the main manifest does not declare, which the merger takes as if it did.
+   * the main manifest does not declare, which the merger takes as if it did. {@code namespace}, if
+   * not null, is the package of the merged manifest, as Gradle's {@code namespace} is; the main
+   * manifest then needs no {@code package} attribute.
    */
   @VisibleForTesting
   static MergingReport mergeManifests(
@@ -204,12 +208,18 @@ public class GenerateManifest {
       File mainManifestFile,
       List<File> libraryManifestFiles,
       SdkVersions missingSdkVersions,
+      @Nullable String namespace,
       Path mergeReportPath,
       ILogger logger) {
     try {
       ManifestMerger2.Invoker manifestInvoker =
           ManifestMerger2.newMerger(
               mainManifestFile, logger, ManifestMerger2.MergeType.APPLICATION);
+      if (namespace != null) {
+        manifestInvoker
+            .setNamespace(namespace)
+            .setOverride(ManifestSystemProperty.Document.PACKAGE, namespace);
+      }
       String minSdkVersion = missingSdkVersions.getMinSdkVersion();
       if (minSdkVersion != null) {
         manifestInvoker.setOverride(ManifestSystemProperty.UsesSdk.MIN_SDK_VERSION, minSdkVersion);

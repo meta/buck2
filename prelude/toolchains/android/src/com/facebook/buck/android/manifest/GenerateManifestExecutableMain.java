@@ -60,6 +60,11 @@ public class GenerateManifestExecutableMain {
   @Nullable
   private String minSdkVersion = null;
 
+  /** The package of the merged manifest; the skeleton then needs no {@code package} attribute. */
+  @Option(name = "--namespace", required = false)
+  @Nullable
+  private String namespace = null;
+
   /** The targetSdkVersion to merge with when the skeleton manifest declares none. */
   @Option(name = "--target-sdk-version", required = false)
   @Nullable
@@ -100,6 +105,7 @@ public class GenerateManifestExecutableMain {
             libraryManifestsFilePaths,
             placeholderEntries,
             new GenerateManifest.SdkVersions(minSdkVersion, targetSdkVersion),
+            namespace,
             outputPath,
             Paths.get(mergeReport),
             preprocessLogPath,

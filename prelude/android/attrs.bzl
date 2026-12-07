@@ -285,7 +285,7 @@ android_library(), android_resource(), cxx_library(), groovy_library(), java_lib
             key = attrs.string(),
             value = attrs.any(),
             default = {},
-            doc = "Insert values into the packaged AndroidManifest.xml file. Valid values are min_sdk_version, target_sdk_version, version_code, version_name, and debug_mode. When the `manifest_skeleton` declares no `<uses-sdk>` versions, the manifest merger checks the libraries' manifests against min_sdk_version and target_sdk_version, as Gradle does with minSdk and targetSdk.",
+            doc = "Insert values into the packaged AndroidManifest.xml file. Valid values are min_sdk_version, target_sdk_version, version_code, version_name, debug_mode, and namespace. When the `manifest_skeleton` declares no `<uses-sdk>` versions, the manifest merger checks the libraries' manifests against min_sdk_version and target_sdk_version, as Gradle does with minSdk and targetSdk. namespace is the package of the merged manifest, and so of the app's R class, as Gradle's namespace is; the `manifest_skeleton` then needs no `package` attribute.",
         ),
         "manifest_skeleton": attrs.option(
             attrs.one_of(attrs.transition_dep(cfg = cpu_transition), attrs.source()),

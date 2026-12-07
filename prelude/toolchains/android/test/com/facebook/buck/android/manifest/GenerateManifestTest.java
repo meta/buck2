@@ -770,6 +770,7 @@ public class GenerateManifestTest {
         app,
         ImmutableList.of(library),
         missing,
+        null,
         tempFolder.newFile("merge-report.txt").toPath(),
         LOGGER);
   }
@@ -790,5 +791,37 @@ public class GenerateManifestTest {
     assertThrows(
         RuntimeException.class,
         () -> mergeWithLibraryNeedingSdk23(new GenerateManifest.SdkVersions(null, null)));
+  }
+
+  private MergingReport mergeSkeletonWithoutPackage(String namespace) throws IOException {
+    File app = tempFolder.newFile("AndroidManifest.xml");
+    Files.write(
+        app.toPath(),
+        ("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
+                + "  <application />\n"
+                + "</manifest>")
+            .getBytes());
+    return GenerateManifest.mergeManifests(
+        "dex",
+        app,
+        ImmutableList.of(),
+        new GenerateManifest.SdkVersions(null, null),
+        namespace,
+        tempFolder.newFile("merge-report.txt").toPath(),
+        LOGGER);
+  }
+
+  @Test
+  public void shouldUseNamespaceAsPackageOfSkeletonWithoutOne() throws IOException {
+    String merged =
+        mergeSkeletonWithoutPackage("com.example.app")
+            .getMergedDocument(MergingReport.MergedManifestKind.MERGED);
+    assertNotNull(merged);
+    assertTrue(merged, merged.contains("package=\"com.example.app\""));
+  }
+
+  @Test
+  public void shouldFailMergeOfSkeletonWithoutPackageOrNamespace() {
+    assertThrows(RuntimeException.class, () -> mergeSkeletonWithoutPackage(null));
   }
 }

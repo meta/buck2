@@ -63,6 +63,30 @@ It takes `[android] sdk_path` from `$ANDROID_HOME` when that is set.
   absolute path; otherwise it uses the `adb` on `PATH`. `[android] adb` names
   another one for `buck2 install`.
 
+## Manifests of Gradle projects
+
+A Gradle project declares the app's package (`namespace`), `minSdk` and
+`targetSdk` in its build file, not in `AndroidManifest.xml`. Set them in
+`manifest_entries`:
+
+```python
+android_binary(
+    name = "app",
+    keystore = ":debug",
+    manifest_entries = {
+        "min_sdk_version": 24,
+        "namespace": "com.example.app",
+        "target_sdk_version": 35,
+    },
+    manifest_skeleton = "src/main/AndroidManifest.xml",
+    deps = [...],
+)
+```
+
+`namespace` becomes the package of the merged manifest and of the app's `R`
+class. The manifest merger checks the libraries' manifests against the two SDK
+versions, as Gradle does.
+
 ## App bundles
 
 `android_bundle` builds an AAB. It needs a version code, which bundletool

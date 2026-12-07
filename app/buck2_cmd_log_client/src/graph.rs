@@ -27,42 +27,13 @@ use tokio_stream::StreamExt;
 
 /// Print the action graph recorded in a build's event log, as JSON Lines.
 ///
-/// Record the graph by building with `--log-action-graph`; a log recorded without it is an error.
-/// One object per line, each with a `kind`:
+/// Record the graph by building with `--setting event_log.action_graph=true`. Each line is a
+/// record with a `kind`: a `header` first, then the actions that ran, the transitive sets and
+/// reused actions they refer to, and `stats` last. `stats.complete` is false when the graph can't
+/// be trusted as complete, and `stats.integrity` says why.
 ///
-/// - `header`, first: the recorded command.
-/// - `action`, one per executed action, in event order: its `span` (the span id of its
-///   `ActionExecution` event, which is the action's id here), `key`, `category`, `identifier`,
-///   `deps` (the spans of producers that ran in this command), `reused` (the per-command ids of
-///   producers this command did not run) and `tsets` (the per-command ids
-///   of transitive-set projections among its inputs).
-/// - `tset`, after the actions, one per transitive-set projection, by `id`: its `display_key`
-///   (display only), `own` producer spans, `reused` producer ids and `children` ids, merged
-///   across the events a big definition is split into.
-/// - `structure`, one per action whose result was reused rather than run: its reused `id`,
-///   `key`, `category`, `identifier`, `deps`, `reused` and `tsets`, as for `action`.
-/// - `dangling`: a `span` that an action or a set refers to but that no action in the log has,
-///   with one span that refers to it (0 when only sets or structures refer to it).
-/// - `dangling_tset`: a set `id` that is referred to but never defined.
-/// - `alias`: a reused `id` and `key` that consumers refer to for an output bound inside a
-///   dynamic output, with the action it stands for: `canonical_span` if that ran, otherwise
-///   `canonical_id`.
-/// - `dangling_reused`: a reused `id` that is referred to but has no `structure` or `alias`.
-/// - `stats`, last: counts of `actions`, `edges` (entries in `deps`), `reused` references,
-///   `tsets`, `tset_def_events`, `structures`, `aliases`, `dangling` spans, `dangling_tsets` and
-///   `dangling_reused`; the `schema` from the start event; the `footer` the build wrote, or null
-///   if the log has none; `integrity`, the reasons the graph can't be trusted as complete; and
-///   `complete`, true when there are none.
-///
-/// The `integrity` reasons are:
-/// - `no_footer`: the log was cut off.
-/// - `incomplete`: the recorder says it can't vouch for the graph, with the `reason` (for example
-///   a failed build). The event count check is skipped then.
-/// - `event_count_mismatch`: the `footer` says it wrote a different number of graph events than
-///   the `stream` has.
-/// - `dangling_references`: `count` references that point at nothing in the log.
-/// - `concurrent_commands`: other commands, by `trace_ids`, shared the daemon while this one ran.
-///   Actions they ran show up here as reused, and their logs, not this one, record them.
+/// The records and their fields:
+/// https://buck2.build/docs/users/build_observability/action_graph/
 #[derive(Debug, clap::Parser)]
 pub struct GraphCommand {
     #[clap(flatten)]
@@ -100,7 +71,8 @@ impl BuckSubcommand for GraphCommand {
     }
 }
 
-/// Why a recorded graph can't be trusted as complete.
+/// Why a recorded graph can't be trusted as complete. When you change these, update their list in
+/// `docs/users/build_observability/action_graph.md`.
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Integrity {
@@ -111,6 +83,8 @@ enum Integrity {
     ConcurrentCommands { trace_ids: Vec<String> },
 }
 
+/// One line of output. When you change a record or its fields, update
+/// `docs/users/build_observability/action_graph.md`, which documents them for users.
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Record<'a> {
@@ -481,7 +455,8 @@ impl GraphReader {
 fn not_recorded() -> buck2_error::Error {
     buck2_error::buck2_error!(
         buck2_error::ErrorTag::Input,
-        "The event log has no recorded action graph: build with `--log-action-graph` to record one"
+        "The event log has no recorded action graph: build with \
+         `--setting event_log.action_graph=true` to record one"
     )
 }
 

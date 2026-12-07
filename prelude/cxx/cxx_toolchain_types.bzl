@@ -56,7 +56,7 @@ LinkerInfo = provider(
         # "archiver_platform",
         # "" on Unix, "exe" on Windows
         "binary_extension": provider_field(typing.Any, default = None),  # str
-        "dist_thin_lto_codegen_flags": provider_field([cmd_args, None], default = None),
+        "dist_thin_lto_codegen_flags": provider_field(cmd_args | None, default = None),
         "extra_outputs": provider_field(list[str], default = []),
         "generate_linker_maps": provider_field(typing.Any, default = None),  # bool
         "generate_gc_sections": provider_field(typing.Any, default = None),  # bool
@@ -118,7 +118,7 @@ BinaryUtilitiesInfo = provider(
         "bolt": provider_field(typing.Any, default = None),
         "custom_tools": provider_field(dict[str, RunInfo], default = {}),
         "dwp": provider_field(typing.Any, default = None),
-        "elf_stamp": provider_field([RunInfo, None], default = None),
+        "elf_stamp": provider_field(RunInfo | None, default = None),
         "nm": provider_field(typing.Any, default = None),
         "objcopy": provider_field(typing.Any, default = None),
         "objdump": provider_field(typing.Any, default = None),
@@ -319,25 +319,25 @@ CxxToolchainInfo = provider(
         "hip_compiler_info": provider_field(typing.Any, default = None),
         # See prelude/cxx/hip_debug_extract.bzl. `hip_debug_extract` is the
         # wrapper RunInfo (None on unsupported ROCm).
-        "hip_debug_extract": provider_field([RunInfo, None], default = None),
+        "hip_debug_extract": provider_field(RunInfo | None, default = None),
         "hip_device_debug_extract": provider_field(bool, default = False),
         "hip_gpu_archs": provider_field(list[str], default = []),
         "internal_tools": provider_field(CxxInternalTools),
         "libclang": provider_field(typing.Any, default = None),
         "linker_info": provider_field(typing.Any, default = None),
-        "lipo": provider_field([RunInfo, None], default = None),
-        "llvm_cgdata": provider_field([RunInfo, None], default = None),
+        "lipo": provider_field(RunInfo | None, default = None),
+        "llvm_cgdata": provider_field(RunInfo | None, default = None),
         "llvm_link": provider_field(typing.Any, default = None),
         # Whether a top-level binary's unpacked external debug info (e.g.
         # split-dwarf .dwo files) is materialized as part of building it, via
         # DefaultInfo.other_outputs. When False, it can still be materialized
         # explicitly via the `[debuginfo]` sub-target.
         "materialize_external_debug_info": provider_field(bool, default = True),
-        "minimum_os_version": provider_field([str, None], default = None),
-        "objc_compiler_info": provider_field([ObjcCompilerInfo, None], default = None),
-        "objcxx_compiler_info": provider_field([ObjcxxCompilerInfo, None], default = None),
+        "minimum_os_version": provider_field(str | None, default = None),
+        "objc_compiler_info": provider_field(ObjcCompilerInfo | None, default = None),
+        "objcxx_compiler_info": provider_field(ObjcxxCompilerInfo | None, default = None),
         "object_format": provider_field(typing.Any, default = None),
-        "pass_plugin": provider_field([Artifact, None], default = None),
+        "pass_plugin": provider_field(Artifact | None, default = None),
         "pic_behavior": provider_field(typing.Any, default = None),
         "raw_headers_as_headers_mode": provider_field(typing.Any, default = None),
         "rc_compiler_info": provider_field(typing.Any, default = None),
@@ -346,7 +346,7 @@ CxxToolchainInfo = provider(
         "split_debug_mode": provider_field(typing.Any, default = None),
         "strip_flags_info": provider_field(typing.Any, default = None),
         "supported_compile_flavors": provider_field(typing.Any, default = []),
-        "target_stats_tools": provider_field([TargetStatsToolsInfo, None], default = None),
+        "target_stats_tools": provider_field(TargetStatsToolsInfo | None, default = None),
         "use_dep_files": provider_field(typing.Any, default = None),
         "use_distributed_thinlto": provider_field(typing.Any, default = None),
     },

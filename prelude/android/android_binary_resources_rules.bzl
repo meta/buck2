@@ -485,6 +485,7 @@ def get_manifest(
             ROOT_MODULE,
             manifests,
             manifest_entries.get("placeholders", {}),
+            manifest_entries,
         )
 
     if should_replace_application_id_placeholders:

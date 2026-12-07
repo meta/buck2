@@ -41,6 +41,7 @@ def generate_android_manifest(
     module_name: str,
     manifests: [ManifestTSet, list[Artifact], None],
     placeholder_entries: dict,
+    manifest_entries: dict = {},
 ) -> (Artifact, Artifact):
     generate_manifest_cmd = cmd_args(generate_manifest)
     generate_manifest_cmd.add([
@@ -49,6 +50,12 @@ def generate_android_manifest(
         "--module-name",
         module_name,
     ])
+
+    # The SDK versions to merge with when the skeleton declares none, as Gradle merges with
+    # minSdk and targetSdk.
+    for key in ["min_sdk_version", "target_sdk_version"]:
+        if manifest_entries.get(key) != None:
+            generate_manifest_cmd.add(["--" + key.replace("_", "-"), str(manifest_entries[key])])
 
     if not manifests:
         manifests = []

@@ -55,6 +55,16 @@ public class GenerateManifestExecutableMain {
   @Nullable
   private String preprocessLog = null;
 
+  /** The minSdkVersion to merge with when the skeleton manifest declares none. */
+  @Option(name = "--min-sdk-version", required = false)
+  @Nullable
+  private String minSdkVersion = null;
+
+  /** The targetSdkVersion to merge with when the skeleton manifest declares none. */
+  @Option(name = "--target-sdk-version", required = false)
+  @Nullable
+  private String targetSdkVersion = null;
+
   public static void main(String[] args) throws IOException {
     GenerateManifestExecutableMain main = new GenerateManifestExecutableMain();
     CmdLineParser parser = new CmdLineParser(main);
@@ -89,6 +99,7 @@ public class GenerateManifestExecutableMain {
             moduleName,
             libraryManifestsFilePaths,
             placeholderEntries,
+            new GenerateManifest.SdkVersions(minSdkVersion, targetSdkVersion),
             outputPath,
             Paths.get(mergeReport),
             preprocessLogPath,

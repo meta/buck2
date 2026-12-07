@@ -146,6 +146,7 @@ third_party_jar(
     url = "mvn:https://maven.google.com:com.android.tools.build:manifest-merger:jar:32.5.0",
     visibility = [
         "prelude//toolchains/android/src/com/facebook/buck/android/manifest:manifest",
+        "prelude//toolchains/android/test/com/facebook/buck/android/manifest:manifest",
         "prelude//toolchains/android/third-party:manifest-merger",
         "prelude//toolchains/android/third-party/aosp:aosp",
     ],

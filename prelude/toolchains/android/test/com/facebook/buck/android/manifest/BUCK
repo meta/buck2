@@ -12,6 +12,7 @@ buck_java_test(
         "prelude//toolchains/android/src/com/facebook/buck/android/manifest:manifest",
         "prelude//toolchains/android/third-party:guava",
         "prelude//toolchains/android/third-party:junit",
+        "prelude//toolchains/android/third-party:manifest-merger",
         "prelude//toolchains/android/third-party:tools-sdk-common",
     ],
 )

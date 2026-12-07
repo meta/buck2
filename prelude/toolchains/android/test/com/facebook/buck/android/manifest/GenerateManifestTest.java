@@ -13,9 +13,13 @@ package com.facebook.buck.android.manifest;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
+import com.android.manifmerger.MergingReport;
 import com.android.utils.ILogger;
 import com.android.utils.NullLogger;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import java.io.File;
 import java.io.IOException;
@@ -741,5 +745,50 @@ public class GenerateManifestTest {
     assertNotNull(result);
     assertEquals("uses-sdk", result.getTagName());
     assertEquals(result, manifest.getFirstChild());
+  }
+
+  private MergingReport mergeWithLibraryNeedingSdk23(GenerateManifest.SdkVersions missing)
+      throws IOException {
+    File app = tempFolder.newFile("AndroidManifest.xml");
+    Files.write(
+        app.toPath(),
+        ("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+                + "    package=\"com.example.app\">\n"
+                + "  <application />\n"
+                + "</manifest>")
+            .getBytes());
+    File library = tempFolder.newFile("library_manifest.xml");
+    Files.write(
+        library.toPath(),
+        ("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"\n"
+                + "    package=\"com.example.library\">\n"
+                + "  <uses-sdk android:minSdkVersion=\"23\" android:targetSdkVersion=\"34\" />\n"
+                + "</manifest>")
+            .getBytes());
+    return GenerateManifest.mergeManifests(
+        "dex",
+        app,
+        ImmutableList.of(library),
+        missing,
+        tempFolder.newFile("merge-report.txt").toPath(),
+        LOGGER);
+  }
+
+  @Test
+  public void shouldMergeWithBinarySdkVersionsWhenSkeletonDeclaresNone() throws IOException {
+    MergingReport report =
+        mergeWithLibraryNeedingSdk23(new GenerateManifest.SdkVersions("24", "35"));
+
+    String merged = report.getMergedDocument(MergingReport.MergedManifestKind.MERGED);
+    assertNotNull(merged);
+    assertTrue(merged, merged.contains("android:minSdkVersion=\"24\""));
+    assertTrue(merged, merged.contains("android:targetSdkVersion=\"35\""));
+  }
+
+  @Test
+  public void shouldFailMergeWhenNoSdkVersionIsKnown() {
+    assertThrows(
+        RuntimeException.class,
+        () -> mergeWithLibraryNeedingSdk23(new GenerateManifest.SdkVersions(null, null)));
   }
 }

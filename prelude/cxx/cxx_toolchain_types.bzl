@@ -226,9 +226,26 @@ ObjcCompilerInfo = provider(fields = _compiler_fields)
 ObjcxxCompilerInfo = provider(fields = _compiler_fields)
 RcCompilerInfo = provider(fields = _compiler_fields)
 
+AnyCompilerInfo = (
+    AsCompilerInfo
+    | AsmCompilerInfo
+    | CCompilerInfo
+    | CudaCompilerInfo
+    | CvtresCompilerInfo
+    | CxxCompilerInfo
+    | HipCompilerInfo
+    | ObjcCompilerInfo
+    | ObjcxxCompilerInfo
+    | RcCompilerInfo
+)
+
 def compiler_info_with_argsfiles(
-    compiler_info: typing.Any, ctor: typing.Callable, argsfile: cmd_args, argsfile_xcode: cmd_args, argsfile_precompile: cmd_args | None = None
-) -> typing.Any:
+    compiler_info: AnyCompilerInfo,
+    ctor: typing.Callable,
+    argsfile: cmd_args,
+    argsfile_xcode: cmd_args,
+    argsfile_precompile: cmd_args | None = None,
+) -> AnyCompilerInfo:
     fields = {k: getattr(compiler_info, k) for k in _compiler_fields}
     fields["argsfile"] = argsfile
     fields["argsfile_xcode"] = argsfile_xcode
@@ -395,7 +412,7 @@ CxxPlatformInfo = provider(
     },
 )
 
-def _validate_linker_info(info: LinkerInfo):
+def _validate_linker_info(info: LinkerInfo) -> None:
     if info.requires_archives and info.requires_objects:
         fail("only one of `requires_archives` and `requires_objects` can be enabled")
 
@@ -403,59 +420,59 @@ def is_bitcode_format(format: CxxObjectFormat) -> bool:
     return format in [CxxObjectFormat("bitcode"), CxxObjectFormat("embedded-bitcode")]
 
 def cxx_toolchain_infos(
-    platform_name,
-    c_compiler_info,
-    cxx_compiler_info,
-    linker_info,
-    binary_utilities_info,
-    header_mode,
+    platform_name: str | None,
+    c_compiler_info: CCompilerInfo,
+    cxx_compiler_info: CxxCompilerInfo,
+    linker_info: LinkerInfo,
+    binary_utilities_info: BinaryUtilitiesInfo,
+    header_mode: HeaderMode | None,
     internal_tools: CxxInternalTools,
-    headers_as_raw_headers_mode = None,
-    raw_headers_as_headers_mode = None,
-    asm_compiler_info = None,
-    as_compiler_info = None,
-    hip_compiler_info = None,
-    hip_debug_extract = None,
-    hip_device_debug_extract = False,
-    hip_gpu_archs = [],
-    cuda_compiler_info = None,
-    cvtres_compiler_info = None,
-    rc_compiler_info = None,
-    object_format = CxxObjectFormat("native"),
-    use_distributed_thinlto = False,
-    use_dep_files = False,
-    allow_dep_file_cache_upload = False,
-    clang_remarks = None,
-    clang_llvm_statistics = False,
-    gcno_files = None,
-    clang_trace = False,
-    cpp_dep_tracking_mode = DepTrackingMode("none"),
-    cuda_dep_tracking_mode = DepTrackingMode("none"),
-    strip_flags_info = None,
-    split_debug_mode = SplitDebugMode("none"),
-    materialize_external_debug_info = True,
-    bolt_enabled = False,
-    cell_to_path_prefix_map = {},
-    llvm_cgdata = None,
-    llvm_link = None,
-    platform_deps_aliases = [],
-    pic_behavior = PicBehavior("supported"),
-    dumpbin_toolchain_path = None,
-    minimum_os_version = None,
-    libclang = None,
-    lipo = None,
-    remap_cwd = False,
-    compiler_flavor_flags = {},
-    compiler_flavor_lang_compiler_flags = {},
-    supported_compile_flavors = ["pic"],
-    objc_compiler_info = None,
-    objcxx_compiler_info = None,
-    cxx_error_handler = None,
-    pass_plugin = None,
-    default_deps = [],
-    runtime_dependency_handling = RuntimeDependencyHandling("no_symlink"),
-    target_stats_tools = None,
-):
+    headers_as_raw_headers_mode: HeadersAsRawHeadersMode | None = None,
+    raw_headers_as_headers_mode: RawHeadersAsHeadersMode | None = None,
+    asm_compiler_info: AsmCompilerInfo | None = None,
+    as_compiler_info: AsCompilerInfo | None = None,
+    hip_compiler_info: HipCompilerInfo | None = None,
+    hip_debug_extract: RunInfo | None = None,
+    hip_device_debug_extract: bool = False,
+    hip_gpu_archs: list[str] = [],
+    cuda_compiler_info: CudaCompilerInfo | None = None,
+    cvtres_compiler_info: CvtresCompilerInfo | None = None,
+    rc_compiler_info: RcCompilerInfo | None = None,
+    object_format: CxxObjectFormat | None = CxxObjectFormat("native"),
+    use_distributed_thinlto: bool | None = False,
+    use_dep_files: bool | None = False,
+    allow_dep_file_cache_upload: bool = False,
+    clang_remarks: str | None = None,
+    clang_llvm_statistics: bool | None = False,
+    gcno_files: bool | str | None = None,
+    clang_trace: bool = False,
+    cpp_dep_tracking_mode: DepTrackingMode | None = DepTrackingMode("none"),
+    cuda_dep_tracking_mode: DepTrackingMode | None = DepTrackingMode("none"),
+    strip_flags_info: StripFlagsInfo | None = None,
+    split_debug_mode: SplitDebugMode | None = SplitDebugMode("none"),
+    materialize_external_debug_info: bool = True,
+    bolt_enabled: bool | None = False,
+    cell_to_path_prefix_map: dict[str, str] = {},
+    llvm_cgdata: RunInfo | None = None,
+    llvm_link: RunInfo | None = None,
+    platform_deps_aliases: list[str] | None = [],
+    pic_behavior: PicBehavior | None = PicBehavior("supported"),
+    dumpbin_toolchain_path: Artifact | None = None,
+    minimum_os_version: str | None = None,
+    libclang: Dependency | None = None,
+    lipo: RunInfo | None = None,
+    remap_cwd: bool = False,
+    compiler_flavor_flags: dict[str, list[str]] = {},
+    compiler_flavor_lang_compiler_flags: dict[str, dict[str, list[str]]] = {},
+    supported_compile_flavors: list[str] = ["pic"],
+    objc_compiler_info: ObjcCompilerInfo | None = None,
+    objcxx_compiler_info: ObjcxxCompilerInfo | None = None,
+    cxx_error_handler: typing.Callable[[ActionErrorCtx], list[ActionSubError]] | None = None,
+    pass_plugin: Artifact | None = None,
+    default_deps: list[Dependency] = [],
+    runtime_dependency_handling: RuntimeDependencyHandling = RuntimeDependencyHandling("no_symlink"),
+    target_stats_tools: TargetStatsToolsInfo | None = None,
+) -> list[Provider]:
     """
     Creates the collection of cxx-toolchain Infos for a cxx toolchain.
 
@@ -479,7 +496,7 @@ def cxx_toolchain_infos(
         binary_utilities_info = binary_utilities_info,
         # Normalize at this funnel: every Starlark toolchain constructor goes
         # through here, so bolt_enabled must imply a configured BOLT tool.
-        bolt_enabled = bolt_enabled and binary_utilities_info != None and binary_utilities_info.bolt != None,
+        bolt_enabled = bolt_enabled and binary_utilities_info.bolt != None,
         cell_to_path_prefix_map = cell_to_path_prefix_map,
         c_compiler_info = c_compiler_info,
         clang_remarks = clang_remarks,
@@ -529,7 +546,7 @@ def cxx_toolchain_infos(
     )
 
     ldflags_shared_extra, ldflags_static_extra = None, None
-    if linker_info.type == LinkerType("darwin") and is_valid_apple_platform_name(platform_name):
+    if linker_info.type == LinkerType("darwin") and platform_name != None and is_valid_apple_platform_name(platform_name):
         # These flags are used in `cxx_genrule()`, using the toolchain's target sdk version is
         # the best we can do, as there's no target sdk on the rule itself.
         #
@@ -573,8 +590,8 @@ def cxx_toolchain_infos(
     placeholders_info = TemplatePlaceholderInfo(unkeyed_variables = unkeyed_variables)
     return [toolchain_info, placeholders_info, CxxPlatformInfo(name = platform_name, deps_aliases = platform_deps_aliases)]
 
-def _shell_quote(xs, extra = None):
-    return cmd_args(xs, extra or [], quote = "shell")
+def _shell_quote(xs: CmdArgsInput | None, extra: CmdArgsInput | None = None) -> cmd_args:
+    return cmd_args(xs or [], extra or [], quote = "shell")
 
 # export these things under a single "cxx" struct
 cxx = struct(

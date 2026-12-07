@@ -771,6 +771,7 @@ public class GenerateManifestTest {
         ImmutableList.of(library),
         missing,
         null,
+        null,
         tempFolder.newFile("merge-report.txt").toPath(),
         LOGGER);
   }
@@ -807,6 +808,7 @@ public class GenerateManifestTest {
         ImmutableList.of(),
         new GenerateManifest.SdkVersions(null, null),
         namespace,
+        null,
         tempFolder.newFile("merge-report.txt").toPath(),
         LOGGER);
   }
@@ -823,5 +825,50 @@ public class GenerateManifestTest {
   @Test
   public void shouldFailMergeOfSkeletonWithoutPackageOrNamespace() {
     assertThrows(RuntimeException.class, () -> mergeSkeletonWithoutPackage(null));
+  }
+
+  private String mergeWithApplicationId(String packageAttribute, String namespace)
+      throws IOException {
+    File app = tempFolder.newFile("AndroidManifest.xml");
+    Files.write(
+        app.toPath(),
+        ("<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\""
+                + packageAttribute
+                + ">\n"
+                + "  <application>\n"
+                + "    <activity android:name=\".main.MainActivity\" />\n"
+                + "    <provider android:name=\"androidx.core.content.FileProvider\"\n"
+                + "        android:authorities=\"${applicationId}.fileprovider\" />\n"
+                + "  </application>\n"
+                + "</manifest>")
+            .getBytes());
+    String merged =
+        GenerateManifest.mergeManifests(
+                "dex",
+                app,
+                ImmutableList.of(),
+                new GenerateManifest.SdkVersions(null, null),
+                namespace,
+                "com.example.app.dev",
+                tempFolder.newFile("merge-report.txt").toPath(),
+                LOGGER)
+            .getMergedDocument(MergingReport.MergedManifestKind.MERGED);
+    assertNotNull(merged);
+    return GenerateManifest.replaceApplicationIdPlaceholders(merged, SANITY_CHECK_ENABLED);
+  }
+
+  @Test
+  public void shouldInstallAsApplicationIdWithClassesInNamespace() throws IOException {
+    String merged = mergeWithApplicationId("", "com.example.app");
+    assertTrue(merged, merged.contains("package=\"com.example.app.dev\""));
+    assertTrue(merged, merged.contains("android:name=\"com.example.app.main.MainActivity\""));
+    assertTrue(merged, merged.contains("android:authorities=\"com.example.app.dev.fileprovider\""));
+  }
+
+  @Test
+  public void shouldKeepClassesInSkeletonPackageWithApplicationId() throws IOException {
+    String merged = mergeWithApplicationId(" package=\"com.example.app\"", null);
+    assertTrue(merged, merged.contains("package=\"com.example.app.dev\""));
+    assertTrue(merged, merged.contains("android:name=\"com.example.app.main.MainActivity\""));
   }
 }

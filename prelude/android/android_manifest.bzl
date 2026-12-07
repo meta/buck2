@@ -52,8 +52,9 @@ def generate_android_manifest(
     ])
 
     # The SDK versions to merge with when the skeleton declares none, as Gradle merges with
-    # minSdk and targetSdk, and the package of the merged manifest, as Gradle's namespace.
-    for key in ["min_sdk_version", "target_sdk_version", "namespace"]:
+    # minSdk and targetSdk, and the package of the merged manifest, as Gradle's namespace and
+    # applicationId.
+    for key in ["min_sdk_version", "target_sdk_version", "namespace", "application_id"]:
         if manifest_entries.get(key) != None:
             generate_manifest_cmd.add(["--" + key.replace("_", "-"), str(manifest_entries[key])])
 

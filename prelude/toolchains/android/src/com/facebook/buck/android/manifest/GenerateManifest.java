@@ -84,6 +84,7 @@ public class GenerateManifest {
       ImmutableMap<String, String> placeholders,
       SdkVersions defaultSdkVersions,
       @Nullable String namespace,
+      @Nullable String applicationId,
       Path outManifestPath,
       Path mergeReportPath,
       @Nullable Path preprocessLogPath,
@@ -150,6 +151,7 @@ public class GenerateManifest {
             libraryManifestFiles,
             missingSdkVersions,
             namespace,
+            applicationId,
             mergeReportPath,
             logger);
 
@@ -200,7 +202,9 @@ public class GenerateManifest {
    * Merges the library manifests into the main one. {@code missingSdkVersions} are the SDK versions
    * the main manifest does not declare, which the merger takes as if it did. {@code namespace}, if
    * not null, is the package of the merged manifest, as Gradle's {@code namespace} is; the main
-   * manifest then needs no {@code package} attribute.
+   * manifest then needs no {@code package} attribute. {@code applicationId}, if not null, replaces
+   * that package as Gradle's {@code applicationId} does: the app is installed as it and {@code
+   * ${applicationId}} is replaced with it, while class names stay relative to the namespace.
    */
   @VisibleForTesting
   static MergingReport mergeManifests(
@@ -209,16 +213,26 @@ public class GenerateManifest {
       List<File> libraryManifestFiles,
       SdkVersions missingSdkVersions,
       @Nullable String namespace,
+      @Nullable String applicationId,
       Path mergeReportPath,
-      ILogger logger) {
+      ILogger logger)
+      throws IOException {
     try {
       ManifestMerger2.Invoker manifestInvoker =
           ManifestMerger2.newMerger(
               mainManifestFile, logger, ManifestMerger2.MergeType.APPLICATION);
-      if (namespace != null) {
-        manifestInvoker
-            .setNamespace(namespace)
-            .setOverride(ManifestSystemProperty.Document.PACKAGE, namespace);
+      String classPackage = namespace;
+      if (classPackage == null && applicationId != null) {
+        classPackage =
+            Strings.emptyToNull(
+                DefaultAndroidManifestReader.forPath(mainManifestFile.toPath()).getPackage());
+      }
+      if (classPackage != null) {
+        manifestInvoker.setNamespace(classPackage);
+      }
+      String packageName = applicationId != null ? applicationId : namespace;
+      if (packageName != null) {
+        manifestInvoker.setOverride(ManifestSystemProperty.Document.PACKAGE, packageName);
       }
       String minSdkVersion = missingSdkVersions.getMinSdkVersion();
       if (minSdkVersion != null) {

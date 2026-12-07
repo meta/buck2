@@ -65,6 +65,11 @@ public class GenerateManifestExecutableMain {
   @Nullable
   private String namespace = null;
 
+  /** The package the app is installed as, if not the namespace. */
+  @Option(name = "--application-id", required = false)
+  @Nullable
+  private String applicationId = null;
+
   /** The targetSdkVersion to merge with when the skeleton manifest declares none. */
   @Option(name = "--target-sdk-version", required = false)
   @Nullable
@@ -106,6 +111,7 @@ public class GenerateManifestExecutableMain {
             placeholderEntries,
             new GenerateManifest.SdkVersions(minSdkVersion, targetSdkVersion),
             namespace,
+            applicationId,
             outputPath,
             Paths.get(mergeReport),
             preprocessLogPath,

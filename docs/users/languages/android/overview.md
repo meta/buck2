@@ -87,6 +87,11 @@ android_binary(
 class. The manifest merger checks the libraries' manifests against the two SDK
 versions, as Gradle does.
 
+For an `applicationId` other than the namespace, such as one with an
+`applicationIdSuffix`, also set `"application_id"`. The app installs under it
+and `${applicationId}` in the manifests becomes it, while the manifest's class
+names and the `R` class stay in the namespace.
+
 ## App bundles
 
 `android_bundle` builds an AAB. It needs a version code, which bundletool

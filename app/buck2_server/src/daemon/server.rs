@@ -452,6 +452,9 @@ pub(crate) struct BuckdServerData {
 /// How long a daemon that is restarting gives its commands to hear of it.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// The most of the shutdown budget the daemon's final resource-control report may take.
+const SHUTDOWN_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The shutdown of the daemon that this process runs. An in-process daemon's is not kept
 /// here: its client is the only one that could start another.
 static DAEMON_SHUTDOWN: Mutex<Weak<DaemonShutdown>> = Mutex::new(Weak::new());
@@ -921,6 +924,17 @@ impl BuckdServer {
         let shutdown_deadline = shutdown_deadline
             .await
             .unwrap_or_else(|_| tokio::time::Instant::now() + DEFAULT_KILL_TIMEOUT);
+        // The report gets a small slice of the budget, so that a stalled Scribe send cannot
+        // take the time the log flush and the DICE idle wait below are owed.
+        let report_deadline =
+            shutdown_deadline.min(tokio::time::Instant::now() + SHUTDOWN_REPORT_TIMEOUT);
+        if let Some(memory_tracker) = &daemon_state.data().memory_tracker
+            && timeout_at(report_deadline, memory_tracker.report_daemon_shutdown())
+                .await
+                .is_err()
+        {
+            eprintln!("timed out reporting the daemon's shutdown");
+        }
         end_logs(shutdown_deadline).await;
         if timeout_at(shutdown_deadline, daemon_state.data().wait_for_dice_idle())
             .await

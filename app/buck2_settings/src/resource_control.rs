@@ -98,6 +98,16 @@ pub struct ResourceControl {
         overridable_in(CommandLine, LocalSettings)
     )]
     experimental_suspension_algo_variant: Option<u8>,
+    /// Whether the daemon reports its memory on a slow cadence while no
+    /// command runs, and once more as it shuts down, so that a daemon that
+    /// dies between commands leaves a last reading behind. A daemon-level
+    /// behaviour, so not settable per command.
+    #[setting(
+        internal_default = false,
+        oss_default = false,
+        overridable_in(LocalSettings)
+    )]
+    enable_daemon_heartbeat: Option<bool>,
     /// How an action is suspended: `kill_and_retry` (the default when unset)
     /// or `cgroup_freeze`.
     #[setting(

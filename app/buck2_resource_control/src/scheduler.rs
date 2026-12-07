@@ -27,7 +27,7 @@ use crate::RetryFuture;
 use crate::cgroup::EffectiveResourceConstraints;
 use crate::memory_tracker::MemoryReading;
 use crate::scheduler::event::EventSenderState;
-use crate::scheduler::event::ResourceControlEventMostly;
+pub(crate) use crate::scheduler::event::ResourceControlEventMostly;
 use crate::scheduler::forecast::InflatedCurrentPressureForecast;
 use crate::scheduler::forecast::PressureForecast;
 use crate::scheduler::suspend_timing::SpreadHalfSuspendTiming;
@@ -43,6 +43,11 @@ mod swap_headroom;
 mod timeseries;
 
 const OOMD_THRESHOLD: f64 = 60.0;
+
+/// How often the daemon reports its memory while no command runs. Nothing buck does changes it
+/// then, so a slow cadence bounds how stale the last reading before an abrupt end can be without
+/// adding to a build's own events.
+const DAEMON_IDLE_EVENT_FREQ: Duration = Duration::from_secs(60);
 
 /// Configuration for experimental variations to this algorithm.
 ///
@@ -347,6 +352,24 @@ impl Scheduler {
         self.event_sender_state.command_started(event_tx);
     }
 
+    /// Register the daemon's own receiver, which gets a `Scheduled` event every
+    /// [`DAEMON_IDLE_EVENT_FREQ`] while no command is registered.
+    pub(crate) fn daemon_started(
+        &mut self,
+        event_tx: mpsc::UnboundedSender<ResourceControlEventMostly>,
+    ) {
+        self.event_sender_state.daemon_started(event_tx);
+    }
+
+    /// The daemon's last event, carrying its final reading; the caller delivers it. No idle
+    /// event follows it.
+    pub(crate) fn daemon_shutdown_event(&mut self) -> ResourceControlEventMostly {
+        self.event_sender_state.daemon_shutdown_event(
+            self.running_scenes.len() as u64,
+            self.suspended_scenes.len() as u64,
+        )
+    }
+
     fn allocate_scene_id(&mut self) -> SceneId {
         // This is 64 bits so we don't need to worry about reuse
         let after_scene_id = SceneId(self.next_scene_id.0 + 1);
@@ -552,6 +575,7 @@ impl Scheduler {
             };
         self.event_sender_state.maybe_send_scheduled_event(
             scheduled_event_freq,
+            DAEMON_IDLE_EVENT_FREQ,
             self.running_scenes.len() as u64,
             self.suspended_scenes.len() as u64,
             now,
@@ -780,6 +804,8 @@ mod tests {
 
     use super::*;
     use crate::host_swap::HostSwap;
+    use crate::scheduler::event::DAEMON_IDLE_TAG;
+    use crate::scheduler::event::DAEMON_SHUTDOWN_TAG;
 
     struct UpdateBuilder(BuckMutMap<SceneIdRef, SceneResourceReading>);
 
@@ -1256,5 +1282,71 @@ mod tests {
         assert_eq!(event.allprocs_page_cache, 3_000);
         assert_eq!(event.allprocs_page_cache_active, 2_000);
         assert_eq!(event.allprocs_swap_failures, 7);
+    }
+
+    fn update_idle(scheduler: &mut Scheduler, timeline: &TestTimeline, sec: u64) {
+        scheduler.update(
+            MemoryReading::zero(),
+            UpdateBuilder::new().build(),
+            timeline.secs(sec),
+        );
+    }
+
+    #[test]
+    fn test_daemon_is_reported_on_its_own_cadence_only_while_no_command_runs() {
+        let (mut scheduler, timeline) = TestTimeline::new();
+        let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
+        scheduler.daemon_started(daemon_tx);
+
+        update_idle(&mut scheduler, &timeline, 1);
+        let first = daemon_rx.try_recv().unwrap().complete(&TraceId::new());
+        assert_eq!(
+            first.kind,
+            buck2_data::ResourceControlEventKind::Scheduled as i32
+        );
+        assert!(first.tags.iter().any(|tag| tag == DAEMON_IDLE_TAG));
+        // Nothing more within the idle cadence, which is much slower than a command's.
+        update_idle(&mut scheduler, &timeline, 30);
+        assert!(daemon_rx.try_recv().is_err());
+        update_idle(&mut scheduler, &timeline, 61);
+        assert!(daemon_rx.try_recv().is_ok());
+
+        // A command's events go to the command alone.
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        scheduler.command_started(event_tx);
+        update_idle(&mut scheduler, &timeline, 200);
+        let command_event = event_rx.try_recv().unwrap().complete(&TraceId::new());
+        assert!(!command_event.tags.iter().any(|tag| tag == DAEMON_IDLE_TAG));
+        assert!(daemon_rx.try_recv().is_err());
+
+        // Once the command is gone, the daemon's own reports resume.
+        drop(event_rx);
+        update_idle(&mut scheduler, &timeline, 300);
+        assert!(daemon_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn test_daemon_shutdown_event_carries_the_last_reading_and_ends_the_series() {
+        let (mut scheduler, timeline) = TestTimeline::new();
+        let (daemon_tx, mut daemon_rx) = mpsc::unbounded_channel();
+        scheduler.daemon_started(daemon_tx);
+        scheduler.update(
+            MemoryReading {
+                daemon_memory_current: 4_000,
+                ..MemoryReading::zero()
+            },
+            UpdateBuilder::new().build(),
+            timeline.secs(1),
+        );
+        assert!(daemon_rx.try_recv().is_ok());
+
+        let event = scheduler.daemon_shutdown_event().complete(&TraceId::new());
+        assert_eq!(event.daemon_memory_current, 4_000);
+        assert!(event.tags.iter().any(|tag| tag == DAEMON_SHUTDOWN_TAG));
+
+        // The shutdown is the last word: the idle cadence elapsing during the rest of the
+        // shutdown does not report the daemon as idle again.
+        update_idle(&mut scheduler, &timeline, 120);
+        assert!(daemon_rx.try_recv().is_err());
     }
 }

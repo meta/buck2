@@ -10,6 +10,7 @@
 
 //! Metadata collection, for telemetry purposes.
 use std::env;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use buck2_core::ci::ci_identifiers;
@@ -104,6 +105,23 @@ pub fn collect(daemon: &DaemonId) -> IntentionallyStdHashMap<String, String> {
     add_env_var(&mut map, "fbpackage_version", "FBPACKAGE_PACKAGE_VERSION");
     add_env_var(&mut map, "fbpackage_release", "FBPACKAGE_PACKAGE_RELEASE");
 
+    map.insert(
+        "execution_environment".to_owned(),
+        execution_environment().to_owned(),
+    );
+    // The identifiers the environment's own records of this process's container or task are
+    // keyed by. The hostname is not one: a host runs many of either.
+    if let Some(env_id) = atlas_guest().and_then(|guest| guest.env_id.as_deref()) {
+        map.insert("atlas_env_id".to_owned(), env_id.to_owned());
+    }
+    add_env_var(&mut map, "waas_tasklet_id", "WAAS_TASKLET_ID");
+    add_env_var(&mut map, "faas_job_id", "FAAS_JOB_ID");
+    add_env_var(&mut map, "tw_task_id", "TW_TASK_ID");
+    add_env_var(&mut map, "tw_job_name", "TW_JOB_NAME");
+    if let Some(limit) = buck2_util::system_stats::container_memory_limit_bytes() {
+        map.insert("container_memory_limit_bytes".to_owned(), limit.to_string());
+    }
+
     if let Ok(ci_identifiers) = ci_identifiers() {
         for (ci_name, ci_value) in ci_identifiers {
             if let Some(ci_value) = ci_value {
@@ -196,6 +214,121 @@ pub fn devx_session_id() -> Option<String> {
     {
         None
     }
+}
+
+/// What kind of guest the Atlas preparer started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(fbcode_build),
+    expect(
+        dead_code,
+        reason = "only the fbcode build reads the Atlas record, so only it constructs a backend"
+    )
+)]
+enum AtlasBackend {
+    Vm,
+    Container,
+}
+
+/// What the Atlas preparer recorded about the guest this process runs in, read once from
+/// `/etc/atlaswhoami`. Each field is absent when the preparer did not write it.
+struct AtlasGuest {
+    /// Absent when an older launcher wrote the file.
+    backend: Option<AtlasBackend>,
+    /// The environment id Atlas's own records are keyed by.
+    env_id: Option<String>,
+}
+
+/// `None` outside an Atlas guest, and in a guest whose file cannot be read.
+fn atlas_guest() -> Option<&'static AtlasGuest> {
+    static CELL: OnceLock<Option<AtlasGuest>> = OnceLock::new();
+
+    CELL.get_or_init(|| {
+        #[cfg(fbcode_build)]
+        {
+            use atlas_whoami::AtlasWhoAmI;
+            use atlas_whoami::GuestKind;
+
+            let whoami = AtlasWhoAmI::current().ok().flatten()?;
+            Some(AtlasGuest {
+                backend: whoami.backend.map(|kind| match kind {
+                    GuestKind::Vm => AtlasBackend::Vm,
+                    GuestKind::Container => AtlasBackend::Container,
+                }),
+                env_id: whoami.env_id.clone(),
+            })
+        }
+        #[cfg(not(fbcode_build))]
+        {
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// The kind of host or container this process runs in, such as `atlas_vm` or `devserver`.
+///
+/// Read from what the launcher recorded about the guest, then from the markers each launcher
+/// leaves in the environment, so that it is known while the process lives: the records an
+/// environment keeps of an ended container or task differ by environment, and nothing inside the
+/// environment can be asked once it has ended.
+pub fn execution_environment() -> &'static str {
+    static CELL: OnceLock<&'static str> = OnceLock::new();
+
+    CELL.get_or_init(|| {
+        let set = |var: &str| env::var_os(var).is_some_and(|value| !value.is_empty());
+        let file = |path: &str| Path::new(path).exists();
+        execution_environment_from(
+            atlas_guest().and_then(|guest| guest.backend),
+            &os_type(),
+            &set,
+            &file,
+            hostname().as_deref().unwrap_or(""),
+        )
+    })
+}
+
+/// `atlas_backend` is what `/etc/atlaswhoami` says the guest is, `set` tells whether an
+/// environment variable is set to something, `file` whether a path exists.
+fn execution_environment_from(
+    atlas_backend: Option<AtlasBackend>,
+    os: &str,
+    set: &dyn Fn(&str) -> bool,
+    file: &dyn Fn(&str) -> bool,
+    hostname: &str,
+) -> &'static str {
+    // The preparer knows what it started, and a VM guest can inherit the FaaS variables below
+    // through systemd's default environment, so Atlas's own record comes first. An older
+    // launcher leaves the backend unset, which says nothing, not "container".
+    match atlas_backend {
+        Some(AtlasBackend::Vm) => return "atlas_vm",
+        Some(AtlasBackend::Container) => return "atlas_container",
+        None => {}
+    }
+    // A CI job sets this wherever it runs, and a launcher nested in it does not unset it.
+    if set("SANDCASTLE") {
+        return "sandcastle";
+    }
+    // FaaS runs a Dev Docker container inside a WaaS tasklet; the launcher propagates both.
+    if set("FAAS_JOB_ID") || set("WAAS_TASKLET_ID") {
+        return "faas_container";
+    }
+    if set("TW_TASK_ID") {
+        return "tupperware";
+    }
+    match os {
+        "darwin" => return "mac",
+        "windows" => return "windows",
+        _ => {}
+    }
+    // The files every OnDemand host and every devserver describe themselves in.
+    if file("/etc/ondemand-whoami") {
+        return "ondemand";
+    }
+    if file("/etc/devserver.whoami") || hostname.starts_with("dev") {
+        return "devserver";
+    }
+    "unknown"
 }
 
 pub fn environment() -> Option<String> {
@@ -324,6 +457,131 @@ mod tests {
         assert_ne!(data["os_version"], "6.2.9200");
         // This is true for both Windows 10 and Windows 11: https://learn.microsoft.com/en-us/windows/win32/sysinfo/operating-system-version
         assert!(data["os_version"].starts_with("10.0."));
+    }
+}
+
+#[cfg(test)]
+mod execution_environment_tests {
+    use super::*;
+
+    fn classify(os: &str, vars: &[&str], files: &[&str], hostname: &str) -> &'static str {
+        classify_atlas(None, os, vars, files, hostname)
+    }
+
+    fn classify_atlas(
+        atlas_backend: Option<AtlasBackend>,
+        os: &str,
+        vars: &[&str],
+        files: &[&str],
+        hostname: &str,
+    ) -> &'static str {
+        execution_environment_from(
+            atlas_backend,
+            os,
+            &|var| vars.contains(&var),
+            &|path| files.contains(&path),
+            hostname,
+        )
+    }
+
+    #[test]
+    fn the_atlas_record_wins_over_inherited_markers() {
+        // A DevBox VM guest inherits the FaaS variables, and is not a FaaS container.
+        assert_eq!(
+            classify_atlas(
+                Some(AtlasBackend::Vm),
+                "linux",
+                &["FAAS_JOB_ID", "WAAS_TASKLET_ID"],
+                &[],
+                "twshared1.fbinfra.net"
+            ),
+            "atlas_vm"
+        );
+        assert_eq!(
+            classify_atlas(
+                Some(AtlasBackend::Container),
+                "linux",
+                &["FAAS_JOB_ID"],
+                &[],
+                "twshared1"
+            ),
+            "atlas_container"
+        );
+        // An Atlas container started on a devserver by hand is still an Atlas container.
+        assert_eq!(
+            classify_atlas(
+                Some(AtlasBackend::Container),
+                "linux",
+                &[],
+                &[],
+                "devvm1.abc0.facebook.com"
+            ),
+            "atlas_container"
+        );
+        // An older launcher leaves the backend unset, which decides nothing.
+        assert_eq!(
+            classify_atlas(None, "linux", &["TW_TASK_ID"], &[], "twshared1"),
+            "tupperware"
+        );
+    }
+
+    #[test]
+    fn launcher_markers_name_the_environment() {
+        assert_eq!(
+            classify(
+                "linux",
+                &["FAAS_JOB_ID", "TW_TASK_ID"],
+                &[],
+                "twshared1.fbinfra.net"
+            ),
+            "faas_container"
+        );
+        assert_eq!(
+            classify("linux", &["WAAS_TASKLET_ID"], &[], "twshared1.fbinfra.net"),
+            "faas_container"
+        );
+        assert_eq!(
+            classify("linux", &["TW_TASK_ID"], &[], "twshared1.fbinfra.net"),
+            "tupperware"
+        );
+        assert_eq!(
+            classify(
+                "linux",
+                &["SANDCASTLE", "TW_TASK_ID"],
+                &[],
+                "twshared1.fbinfra.net"
+            ),
+            "sandcastle"
+        );
+    }
+
+    #[test]
+    fn hosts_without_a_launcher_are_told_by_what_they_are() {
+        assert_eq!(
+            classify(
+                "linux",
+                &[],
+                &["/etc/ondemand-whoami"],
+                "od123.od.fbinfra.net"
+            ),
+            "ondemand"
+        );
+        assert_eq!(
+            classify(
+                "linux",
+                &[],
+                &["/etc/devserver.whoami"],
+                "devvm1.abc0.facebook.com"
+            ),
+            "devserver"
+        );
+        assert_eq!(
+            classify("linux", &[], &[], "devgpu2.abc0.facebook.com"),
+            "devserver"
+        );
+        assert_eq!(classify("darwin", &[], &[], "mac.local"), "mac");
+        assert_eq!(classify("windows", &[], &[], "pc"), "windows");
+        assert_eq!(classify("linux", &[], &[], "laptop"), "unknown");
     }
 }
 

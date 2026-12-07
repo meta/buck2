@@ -252,6 +252,11 @@ pub struct ResourceControlConfig {
     pub memory_swap_max_actions: Option<String>,
     /// Enable suspension when memory pressure is high.
     pub enable_suspension: bool,
+    /// Report the daemon's memory while no command runs, and once more as it shuts down.
+    ///
+    /// The corresponding setting is `resource_control.enable_daemon_heartbeat`.
+    #[serde(default)]
+    pub enable_daemon_heartbeat: bool,
     pub experimental_suspension_algo_variant: Option<u8>,
     pub preferred_action_suspend_strategy: ActionSuspendStrategy,
 }
@@ -415,6 +420,7 @@ impl ResourceControlConfig {
             memory_max_actions: resource_control.memory_max_actions(&mut buckconfig)?,
             memory_swap_max_actions: resource_control.memory_swap_max_actions(&mut buckconfig)?,
             enable_suspension,
+            enable_daemon_heartbeat: resource_control.enable_daemon_heartbeat(),
             experimental_suspension_algo_variant: resource_control
                 .experimental_suspension_algo_variant(&mut buckconfig)?,
             preferred_action_suspend_strategy,

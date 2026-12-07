@@ -2554,6 +2554,16 @@ impl DaemonState {
                 .build();
 
             tracing::info!("Creating memory tracker...");
+            // The daemon's own resource-control events, those of no command, go to Scribe under
+            // one trace id for the daemon's life.
+            let daemon_heartbeat_dispatcher = match &scribe_sink {
+                Some(sink) => EventDispatcher::new(
+                    TraceId::new(),
+                    daemon_id.dupe(),
+                    sink.dupe().to_event_sync(),
+                ),
+                None => EventDispatcher::null(),
+            };
             let memory_tracker = memory_tracker::create_memory_tracker(
                 cgroup_tree,
                 &init_ctx
@@ -2561,6 +2571,7 @@ impl DaemonState {
                     .startup_options
                     .resource_control,
                 &daemon_id,
+                daemon_heartbeat_dispatcher,
             )
             .await?;
 

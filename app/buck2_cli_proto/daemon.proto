@@ -645,6 +645,9 @@ message TestRequest {
   // should be built instead of only test providers. When unset, this defaults
   // to the `test.build_targets` setting.
   optional bool build_run_info = 16;
+
+  // Exact, fully qualified target labels to exclude from tests.
+  repeated string excluded_targets = 17;
 }
 
 message BxlRequest {

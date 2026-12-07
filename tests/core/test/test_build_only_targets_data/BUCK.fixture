@@ -1,0 +1,6 @@
+load(":defs.bzl", "internal_build_only_test", "non_test", "test_case")
+
+test_case(name = "build_only", exit_code = 1)
+internal_build_only_test(name = "internal_build_only")
+test_case(name = "build_only_sibling", exit_code = 0)
+non_test(name = "non_test")

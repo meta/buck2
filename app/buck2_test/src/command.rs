@@ -68,10 +68,12 @@ use buck2_core::package::PackageLabelWithModifiers;
 use buck2_core::pattern::pattern::Modifiers;
 use buck2_core::pattern::pattern::ModifiersError;
 use buck2_core::pattern::pattern::PackageSpec;
+use buck2_core::pattern::pattern::ParsedPattern;
 use buck2_core::pattern::pattern::ProvidersLabelWithModifiers;
 use buck2_core::pattern::pattern::TargetLabelWithModifiers;
 use buck2_core::pattern::pattern_type::ConfiguredProvidersPatternExtra;
 use buck2_core::pattern::pattern_type::ProvidersPatternExtra;
+use buck2_core::pattern::pattern_type::TargetPatternExtra;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::provider::label::ProvidersLabel;
 use buck2_core::tag_result;
@@ -398,6 +400,29 @@ async fn test_inner(
     let cwd = server_ctx.working_dir();
     let cell_resolver = ctx.ctx().get_cell_resolver().await?;
     let working_dir_cell = cell_resolver.find(cwd);
+    let mut excluded_targets = BuckMutSet::default();
+    if !request.excluded_targets.is_empty() {
+        let aliases = ctx.ctx().get_cell_alias_resolver(working_dir_cell).await?;
+        for target in &request.excluded_targets {
+            if !target
+                .split_once("//")
+                .is_some_and(|(cell, _)| !cell.is_empty())
+            {
+                return Err(buck2_error::buck2_error!(
+                    ErrorTag::Input,
+                    "Expected a fully qualified target in --exclude-targets, got `{target}`"
+                ));
+            }
+            let label = ParsedPattern::<TargetPatternExtra>::parse_precise(
+                target,
+                working_dir_cell,
+                cell_resolver,
+                aliases,
+            )?
+            .as_target_label(target)?;
+            excluded_targets.insert(label);
+        }
+    }
 
     // Where a setting is unset, its buckconfig fallback is read from the root cell's config
     // through DICE.
@@ -537,12 +562,15 @@ async fn test_inner(
         resolved_pattern,
         global_cfg_options,
         test_executor_args,
-        Arc::new(TestLabelFiltering::new(
-            request.included_labels.clone(),
-            request.excluded_labels.clone(),
-            request.always_exclude,
-            request.build_filtered_targets,
-        )),
+        Arc::new(TestLabelFiltering {
+            excluded_targets,
+            ..TestLabelFiltering::new(
+                request.included_labels.clone(),
+                request.excluded_labels.clone(),
+                request.always_exclude,
+                request.build_filtered_targets,
+            )
+        }),
         &*launcher,
         session,
         cell_resolver.dupe(),
@@ -1549,7 +1577,6 @@ impl<'a, 'e> TestDriver<'a, 'e> {
         let should_test = !build_target_result.build_failed && !build_target_result.is_empty();
         self.build_target_result.extend(build_target_result);
 
-        // Build has failed, no need to continue with test.
         if !should_test {
             return;
         }
@@ -1605,14 +1632,15 @@ async fn build_target_result(
         .require_compatible()?;
     let collections = providers.provider_collection();
 
-    // We build target if any of the following is true
-    // 1. It's a test (aka it produces a TestInfo provider) and it is not skipped by label filtering
-    // 2. --build-default-info is requested
-    // 3. --build-run-info is requested and the target produces a RunInfo
+    // Test targets skipped by filtering still build with --build-filtered.
+    // Non-test targets follow --build-default-info and --build-run-info.
     if let Some(test_info) = test_provider_from_collection(collections)? {
-        let skip_build_based_on_labels = !label_filtering.build_filtered_targets
-            && label_filtering.is_excluded(test_info.labels()?);
-        if skip_build_based_on_labels {
+        if !label_filtering.build_filtered_targets
+            && (label_filtering
+                .excluded_targets
+                .contains(label.target().unconfigured())
+                || label_filtering.is_excluded(test_info.labels()?))
+        {
             return Ok((BuildTargetResult::new(), providers));
         }
     } else if !(build_default_info
@@ -1684,6 +1712,12 @@ async fn test_target<'a, 'e>(
     oncall: Option<String>,
     tenting_acl_names: TentingStatus,
 ) -> buck2_error::Result<Option<ConfiguredProvidersLabel>> {
+    if label_filtering
+        .excluded_targets
+        .contains(target.target().unconfigured())
+    {
+        return Ok(None);
+    }
     let collection = providers.provider_collection();
 
     // Check for InternalRunnerTestInfo first — run in-process.
@@ -1903,6 +1937,8 @@ fn finish_error_only_targets(mut events: Vec<BuildEvent>) -> Vec<BuildEvent> {
 }
 
 struct TestLabelFiltering {
+    // Explicit target exclusions apply independently of label precedence.
+    excluded_targets: BuckMutSet<TargetLabel>,
     /// These have the highest order of precedence. Order of precedence within the label is the
     /// iteration order.
     /// A single string label will mean match that label. A `!` prefix turns that label into an
@@ -1959,6 +1995,7 @@ impl TestLabelFiltering {
         build_filtered_targets: bool,
     ) -> Self {
         Self {
+            excluded_targets: BuckMutSet::default(),
             included_labels: included_labels.into_iter().collect(),
             excluded_labels: excluded_labels.into_iter().collect(),
             always_exclude,

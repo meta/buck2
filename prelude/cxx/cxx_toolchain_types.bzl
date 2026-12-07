@@ -115,24 +115,24 @@ LinkerInfo = provider(
 
 BinaryUtilitiesInfo = provider(
     fields = {
-        "bolt": provider_field(typing.Any, default = None),
+        "bolt": provider_field(RunInfo | None, default = None),
         "custom_tools": provider_field(dict[str, RunInfo], default = {}),
-        "dwp": provider_field(typing.Any, default = None),
+        "dwp": provider_field(RunInfo | None, default = None),
         "elf_stamp": provider_field(RunInfo | None, default = None),
-        "nm": provider_field(typing.Any, default = None),
-        "objcopy": provider_field(typing.Any, default = None),
-        "objdump": provider_field(typing.Any, default = None),
-        "ranlib": provider_field(typing.Any, default = None),
-        "strip": provider_field(typing.Any, default = None),
+        "nm": provider_field(RunInfo | None, default = None),
+        "objcopy": provider_field(RunInfo | None, default = None),
+        "objdump": provider_field(RunInfo | None, default = None),
+        "ranlib": provider_field(RunInfo | None, default = None),
+        "strip": provider_field(RunInfo | None, default = None),
     }
 )
 
 StripFlagsInfo = provider(
     # @unsorted-dict-items
     fields = {
-        "strip_debug_flags": provider_field(typing.Any, default = None),  # [["str"], None]
-        "strip_non_global_flags": provider_field(typing.Any, default = None),  # [["str"], None]
-        "strip_all_flags": provider_field(typing.Any, default = None),  # [["str"], None]
+        "strip_debug_flags": provider_field(CmdArgsInput | None, default = None),
+        "strip_non_global_flags": provider_field(CmdArgsInput | None, default = None),
+        "strip_all_flags": provider_field(CmdArgsInput | None, default = None),
     },
 )
 
@@ -388,9 +388,9 @@ CxxToolchainInfo = provider(
 CxxPlatformInfo = provider(
     # @unsorted-dict-items
     fields = {
-        "name": provider_field(typing.Any, default = None),
+        "name": provider_field(str | None, default = None),
         # List of aliases used to resolve platform_deps
-        "deps_aliases": provider_field(typing.Any, default = None),
+        "deps_aliases": provider_field(list[str] | None, default = None),
     },
 )
 

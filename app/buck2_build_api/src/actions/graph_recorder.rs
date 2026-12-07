@@ -67,9 +67,6 @@ const ACTION_GRAPH_SCHEMA: u32 = 2;
 /// and 99.9% were under 4 KB.
 const TSET_DEF_BUDGET_BYTES: usize = 4 << 20;
 
-/// Characters of a projection key kept for display.
-const DISPLAY_KEY_CHARS: usize = 200;
-
 /// Entries of each kind the definitions walk takes up in one round, which bounds the lookups it
 /// runs concurrently, and definitions it writes between yields. Cached lookups complete without
 /// suspending, so the walk yields between rounds; on a representative large build 4,096 per round
@@ -301,10 +298,9 @@ impl GraphRecorder {
         self.0.structure_defs.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn write_omitted_tset_def(&self, id: u64, key: &TransitiveSetProjectionKey) {
+    fn write_omitted_tset_def(&self, id: u64) {
         self.emit_tset_def(buck2_data::TransitiveSetProjectionDef {
             tset_id: id,
-            display_key: key.to_string().chars().take(DISPLAY_KEY_CHARS).collect(),
             contents_omitted: true,
             ..Default::default()
         });
@@ -312,18 +308,17 @@ impl GraphRecorder {
 
     /// Writes the definition of projection `id`, split across events if it is big. Sizes are
     /// estimated, not exact.
-    fn write_tset_def(&self, id: u64, key: &TransitiveSetProjectionKey, node: DirectProducers) {
+    fn write_tset_def(&self, id: u64, node: DirectProducers) {
         let mut event = buck2_data::TransitiveSetProjectionDef {
             tset_id: id,
-            display_key: key.to_string().chars().take(DISPLAY_KEY_CHARS).collect(),
             ..Default::default()
         };
         let mut producers = buck2_data::ActionGraphProducers::default();
         // Encoded sizes, rounded up: `id` takes at most 11 bytes (a 1-byte tag and a varint of up
-        // to 10) and `display_key` adds a tag and a 2-byte length. The producers message and its
-        // three lists add a tag and a length of at most 4 bytes each, and each id in a list takes
-        // at most 10.
-        let mut size = event.display_key.len() + 34;
+        // to 10). The producers message and its three lists add a tag and a length of at most 4
+        // bytes each, and each id in a list takes at most 10.
+        const EMPTY: usize = 31;
+        let mut size = EMPTY;
         let lists: [(
             &[u64],
             fn(&mut buck2_data::ActionGraphProducers) -> &mut Vec<u64>,
@@ -343,7 +338,7 @@ impl GraphRecorder {
                             ..Default::default()
                         },
                     ));
-                    size = 31;
+                    size = EMPTY;
                 }
                 size += 10;
                 list(&mut producers).push(item);
@@ -1097,8 +1092,8 @@ impl ReusedGraph {
         }
         for chunk in omitted_tsets.chunks(WALK_BATCH) {
             tokio::task::yield_now().await;
-            for (key, id) in chunk {
-                recorder.write_omitted_tset_def(*id, key);
+            for (_, id) in chunk {
+                recorder.write_omitted_tset_def(*id);
             }
         }
         for chunk in full_tsets.chunks(WALK_BATCH) {
@@ -1116,7 +1111,7 @@ impl ReusedGraph {
                 match sub_inputs {
                     Ok(sub_inputs) => {
                         let node = DirectProducers::collect_uncounted(recorder, &sub_inputs);
-                        recorder.write_tset_def(id, &key, node);
+                        recorder.write_tset_def(id, node);
                     }
                     Err(e) => {
                         tracing::debug!("Could not define transitive set `{key}`: {e:#}");
@@ -1438,16 +1433,13 @@ mod tests {
     #[test]
     fn test_big_tset_definitions_are_split() {
         let recorder = GraphRecorder::default();
-        let ArtifactGroup::TransitiveSetProjection(t) = tset(1) else {
-            unreachable!()
-        };
         let node = DirectProducers {
             span_ids: (0..TSET_DEF_BUDGET_BYTES as u64 / 10 + 1).collect(),
             ..Default::default()
         };
         buck2_events::dispatch::with_dispatcher(
             buck2_events::dispatch::EventDispatcher::null(),
-            || recorder.write_tset_def(0, &t.key, node),
+            || recorder.write_tset_def(0, node),
         );
         assert_eq!(
             recorder.footer(None).tset_def_events,

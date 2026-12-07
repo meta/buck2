@@ -329,13 +329,6 @@ pub struct SnapRec {
 /// chunks and DICE re-emissions carrying the same id.
 #[derive(Default)]
 pub struct TsetDef {
-    /// The wire `display_key` is not kept in any form: it is a
-    /// truncated rendering that distinct projections can share
-    /// (`data.proto`: "Display only, never a join key"), so nothing
-    /// downstream may derive identity from it, and on a mobile capture
-    /// the strings run to kilobytes apiece.  The integer id is the
-    /// identity, in the graph as on the wire.
-    ///
     /// Reused producers by key digest, held as their per-command ids
     /// until `resolve_reused_ids`, as in [`ActionRec::dep_action_keys`].
     pub own_keys: Vec<u128>,

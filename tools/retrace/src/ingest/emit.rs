@@ -3293,10 +3293,7 @@ fn write_full_graph(
     parallel: Option<ParallelEmit>,
 ) -> anyhow::Result<(usize, usize, ArtifactDigest)> {
     // A projection's identity is its command-local integer id: that is
-    // what `dep_tset_ids` and `child_ids` join on, and the wire
-    // `display_key` is a rendering capped at 4 KiB that distinct
-    // projections under one deep dynamic-output chain share
-    // (`data.proto`: "Display only, never a join key").  Rows are named
+    // what `dep_tset_ids` and `child_ids` join on.  Rows are named
     // `tset:<id>`; the graph reader keys on the `tset:` prefix alone.
     // Split chunks of one definition were already unioned by id in the
     // scan, so nothing merges here.

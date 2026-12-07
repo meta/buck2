@@ -595,12 +595,11 @@ message ActionGraphStructureDef {
 // command, once per projection; a projection too big for one event is split
 // across several with the same `tset_id`, and readers union them.
 message TransitiveSetProjectionDef {
+  reserved 3; // display_key
   // Per-command id, as in `ActionGraphProducers.tset_ids`.
   uint64 tset_id = 1;
   // This node's own producers, and its child projections as `tset_ids`.
   ActionGraphProducers producers = 2;
-  // For display only; truncated, and not an identity.
-  string display_key = 3;
   // Set when nothing that ran in this command is below this projection: its
   // contents took no time in this command, so they are not recorded.
   bool contents_omitted = 4;

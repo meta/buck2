@@ -71,13 +71,12 @@ producers, their producers, and so on. In output order:
   this command; `reused`, the ids of its producers that this command didn't
   run; and `tsets`, the ids of the transitive-set projections among its inputs.
 - `tset`, after the actions, one per transitive-set projection, by `id`: its
-  `display_key` (for display only: it is truncated, and two tsets can share
-  it), its `own` producer spans, its `reused` producer ids and its `children`
-  tset ids. A big definition is split across events in the log; this record
-  merges them. `contents_omitted` is true when nothing below the tset ran in
-  this command, so its contents weren't recorded. When
-  `stats.footer.nothing_reused` is true, every action below the actions that
-  ran also ran in this command, and such a tset has no built file below it.
+  `own` producer spans, its `reused` producer ids and its `children` tset ids.
+  A big definition is split across events in the log; this record merges them.
+  `contents_omitted` is true when nothing below the tset ran in this command,
+  so its contents weren't recorded. When `stats.footer.nothing_reused` is true,
+  every action below the actions that ran also ran in this command, and such a
+  tset has no built file below it.
 - `structure`, one per reused action that the graph refers to: its reused
   `id`, `key`, `category`, `identifier`, `deps`, `reused` and `tsets`, as for
   `action`, including what its lambdas read if a dynamic output created it.

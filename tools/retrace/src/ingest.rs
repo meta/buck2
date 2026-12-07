@@ -2152,8 +2152,7 @@ mod tests {
     #[test]
     fn a_projection_row_is_named_after_its_wire_id() {
         // The id is the identity `dep_tset_ids` and `child_ids` join
-        // on; the display key is a capped rendering that distinct
-        // projections can share and is never used for anything.
+        // on.
         let d = tmp("tsetname");
         let log = demo_log(&d, Some(1), true, true);
         let out = run(&Source::Path(log), &d, &d, false).unwrap();
@@ -2162,35 +2161,12 @@ mod tests {
     }
 
     #[test]
-    fn equal_display_keys_do_not_merge_distinct_projections() {
-        // Two projections with byte-identical display keys but
-        // different ids own different producers.  Joining them by
-        // label would give `D` a false edge to `A` and a 30s critical
-        // path; the recorded one is `B -> D` = 21s.
-        let d = tmp("equal-label");
-        let log = crate::ingest::testlog::equal_label_log(&d);
-        let out = run(&Source::Path(log), &d, &d, false).unwrap();
-        let g = std::fs::read_to_string(&out.graph_path).unwrap();
-        assert!(g.contains("\"tset:0\"") && g.contains("\"tset:1\""), "{g}");
-        let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
-        let graph = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
-        assert_eq!(graph.undefined_joins, 0);
-        let (b, st) = crate::dag::build_full(&tr, &graph, None).unwrap();
-        assert_eq!(st.n_matched, st.n_events, "every action has a graph node");
-        assert_eq!(
-            b.dag.cp, 21_000_000,
-            "B (1s) -> D (20s); no invented A -> D edge"
-        );
-    }
-
-    #[test]
     fn graph_bytes_are_identical_across_repeated_ingests() {
         // The graph artifact must hash identically run to run: a
         // byte-stable file is how a rewrite of the emitter is proven
         // to have moved nothing.  The fixture's diamond of eight defs
         // drives the join-row worklist — the one place map iteration
-        // order could reach the file — and its four same-key defs pin
-        // that a label never merges rows.
+        // order could reach the file.
         let d = tmp("det");
         let log = many_tsets_log(&d);
         let mut graphs: Vec<Vec<u8>> = Vec::new();

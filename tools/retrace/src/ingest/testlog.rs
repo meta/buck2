@@ -502,7 +502,6 @@ pub fn demo_log_with(dir: &Path, o: DemoOpts) -> PathBuf {
                         span_ids: vec![10],
                         ..Default::default()
                     }),
-                    display_key: "TransitiveSetProjection(demo)".to_owned(),
                     ..Default::default()
                 },
             )),
@@ -1645,11 +1644,9 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
     path
 }
 
-/// One action over a diamond of eight tset defs, four of which share
-/// one display key.  Walking the join-row worklist their children seed
-/// is where map iteration order could reach the bytes of `graph.json`,
-/// and the shared key pins that a label is never an identity: four
-/// defs, four rows.  Complete log, footer schema 1.
+/// One action over a diamond of eight tset defs.  Walking the join-row
+/// worklist their children seed is where map iteration order could
+/// reach the bytes of `graph.json`.  Complete log, footer schema 1.
 pub fn many_tsets_log(dir: &Path) -> PathBuf {
     let mut frames: Vec<Vec<u8>> = vec![
         buck2_data::Invocation {
@@ -1695,7 +1692,7 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
             )),
         ),
     ));
-    let def = |id: u64, key: &str, child_ids: Vec<u64>| {
+    let def = |id: u64, child_ids: Vec<u64>| {
         instant(buck2_data::instant_event::Data::TransitiveSetProjectionDef(
             buck2_data::TransitiveSetProjectionDef {
                 tset_id: id,
@@ -1703,19 +1700,17 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
                     tset_ids: child_ids,
                     ..Default::default()
                 }),
-                display_key: format!("TransitiveSetProjection({key})"),
                 ..Default::default()
             },
         ))
     };
-    frames.push(event(2_000, 0, 0, def(0, "a", vec![1, 3, 5, 6])));
+    frames.push(event(2_000, 0, 0, def(0, vec![1, 3, 5, 6])));
     for (id, child) in [(1, 2), (3, 4), (6, 7)] {
-        frames.push(event(2_000, 0, 0, def(id, "b", vec![child])));
+        frames.push(event(2_000, 0, 0, def(id, vec![child])));
     }
-    frames.push(event(2_000, 0, 0, def(5, "b", vec![])));
-    frames.push(event(2_000, 0, 0, def(2, "c", vec![])));
-    frames.push(event(2_000, 0, 0, def(4, "d", vec![])));
-    frames.push(event(2_000, 0, 0, def(7, "e", vec![])));
+    for id in [5, 2, 4, 7] {
+        frames.push(event(2_000, 0, 0, def(id, vec![])));
+    }
     frames.push(event(
         300_000,
         0,
@@ -1750,123 +1745,6 @@ pub fn many_tsets_log(dir: &Path) -> PathBuf {
         }),
     )));
     let path = dir.join("many_tsets_events.pb");
-    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
-    path
-}
-
-/// Four actions and two projections whose display keys are identical
-/// (the producer caps the rendering at 4 KiB, so deep dynamic-output
-/// chains render alike).  `A` (10s) and `B` (1s) are owned by
-/// projections 0 and 1 respectively; `C` (1s) depends on projection 0
-/// and `D` (20s) on projection 1.  The true critical path is
-/// `B -> D` = 21s; a reader that joined the two projections by label
-/// would invent `A -> D` = 30s.  Complete log, footer schema 1.
-pub fn equal_label_log(dir: &Path) -> PathBuf {
-    let mut frames: Vec<Vec<u8>> = vec![
-        buck2_data::Invocation {
-            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
-            working_dir: "/repo".to_owned(),
-            trace_id: Some(RUN_ID.to_owned()),
-            start_time: Some(ts(0)),
-            ..Default::default()
-        }
-        .encode_length_delimited_to_vec(),
-    ];
-    frames.push(event(
-        500,
-        0,
-        0,
-        instant(buck2_data::instant_event::Data::ActionGraphStart(
-            buck2_data::ActionGraphStart { schema: 1 },
-        )),
-    ));
-    // (action number, span id, start, duration, projection it depends on)
-    let acts: [(u8, u64, i64, i64, Option<u64>); 4] = [
-        (1, 10, 1_000, 10_000_000, None),
-        (2, 20, 1_000, 1_000_000, None),
-        (3, 30, 10_001_000, 1_000_000, Some(0)),
-        (4, 40, 1_001_000, 20_000_000, Some(1)),
-    ];
-    for (n, sid, start, dur_us, dep) in acts {
-        frames.push(event(start, sid, 1, span_start(action_start(n, "compile"))));
-        frames.push(event(
-            start + dur_us,
-            sid,
-            1,
-            span_end(
-                dur_us,
-                buck2_data::span_end_event::Data::ActionExecution(Box::new(
-                    buck2_data::ActionExecutionEnd {
-                        key: Some(action_key(n)),
-                        kind: 3,
-                        name: Some(buck2_data::ActionName {
-                            category: "compile".to_owned(),
-                            identifier: String::new(),
-                        }),
-                        execution_kind: 1,
-                        commands: vec![local_success(&["cc"], dur_us)],
-                        graph_producers: Some(buck2_data::ActionGraphProducers {
-                            tset_ids: dep.into_iter().collect(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                )),
-            ),
-        ));
-    }
-    for (id, owner_sid) in [(0u64, 10u64), (1, 20)] {
-        frames.push(event(
-            2_000,
-            0,
-            0,
-            instant(buck2_data::instant_event::Data::TransitiveSetProjectionDef(
-                buck2_data::TransitiveSetProjectionDef {
-                    tset_id: id,
-                    producers: Some(buck2_data::ActionGraphProducers {
-                        span_ids: vec![owner_sid],
-                        ..Default::default()
-                    }),
-                    display_key: "TransitiveSetProjection(same truncated rendering...)".to_owned(),
-                    ..Default::default()
-                },
-            )),
-        ));
-    }
-    frames.push(event(
-        22_000_000,
-        0,
-        0,
-        instant(buck2_data::instant_event::Data::ActionGraphFooter(
-            buck2_data::ActionGraphFooter {
-                schema: 1,
-                action_ends: 4,
-                tset_def_events: 2,
-                ..Default::default()
-            },
-        )),
-    ));
-    frames.push(event(
-        22_001_000,
-        2,
-        0,
-        span_end(
-            22_001_000,
-            buck2_data::span_end_event::Data::Command(buck2_data::CommandEnd {
-                is_success: true,
-                ..Default::default()
-            }),
-        ),
-    ));
-    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
-        Box::new(buck2_cli_proto::CommandResult {
-            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
-                buck2_cli_proto::BuildResponse::default(),
-            )),
-            ..Default::default()
-        }),
-    )));
-    let path = dir.join("equal_label_events.pb");
     std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
     path
 }

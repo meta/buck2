@@ -118,7 +118,6 @@ enum Record<'a> {
     },
     Tset {
         id: u64,
-        display_key: &'a str,
         own: &'a [u64],
         reused: &'a [u64],
         children: &'a [u64],
@@ -174,7 +173,6 @@ enum Record<'a> {
 /// A transitive-set definition, merged across the events it was split into.
 #[derive(Default)]
 struct TsetDef {
-    display_key: String,
     own: Vec<u64>,
     reused: Vec<u64>,
     children: Vec<u64>,
@@ -247,9 +245,6 @@ impl GraphReader {
                 Some(buck2_data::instant_event::Data::TransitiveSetProjectionDef(def)) => {
                     self.tset_def_events += 1;
                     let tset = self.tsets.entry(def.tset_id).or_default();
-                    if tset.display_key.is_empty() {
-                        tset.display_key.clone_from(&def.display_key);
-                    }
                     tset.contents_omitted |= def.contents_omitted;
                     let (own, reused, children) = producers(def.producers.as_ref());
                     tset.own.extend(own);
@@ -322,7 +317,6 @@ impl GraphReader {
                 w,
                 &Record::Tset {
                     id: *id,
-                    display_key: &tset.display_key,
                     own: &tset.own,
                     reused: &tset.reused,
                     children: &tset.children,

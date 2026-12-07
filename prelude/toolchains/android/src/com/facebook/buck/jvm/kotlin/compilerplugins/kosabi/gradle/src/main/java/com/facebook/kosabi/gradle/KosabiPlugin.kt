@@ -1586,15 +1586,23 @@ abstract class KosabiPlugin : Plugin<Project> {
 
     // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: one
     // per 3 GiB of daemon heap for ABIs in the daemon, no bound for ABIs in worker processes).
-    val abiSlots =
-        KosabiAbiSlots.register(
-            project.gradle.sharedServices,
-            KosabiAbiSlots.bound(
-                project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull,
-                project.providers.gradleProperty("kosabi.isolation").getOrElse("daemon"),
-                project.providers.of(DaemonMaxHeap::class.java) {}.get(),
-            ),
+    val isolation = project.providers.gradleProperty("kosabi.isolation").getOrElse("daemon")
+    val abiBound =
+        KosabiAbiSlots.bound(
+            project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull,
+            isolation,
+            project.providers.of(DaemonMaxHeap::class.java) {}.get(),
         )
+    val abiSlots = KosabiAbiSlots.register(project.gradle.sharedServices, abiBound)
+    // Read only under process isolation: the machine's memory is then a configuration input.
+    val workerHeap =
+        if (isolation != "process") ""
+        else
+            KosabiWorkerHeap.heap(
+                project.providers.gradleProperty(KosabiWorkerHeap.PROPERTY).orNull,
+                KosabiWorkerHeap.parallel(abiBound, project.gradle.startParameter.maxWorkerCount),
+                project.providers.of(PhysicalMemory::class.java) {}.get(),
+            )
     val base =
         Action<KosabiAbiTask> { t ->
           if (abiSlots != null) t.usesService(abiSlots)
@@ -1673,7 +1681,8 @@ abstract class KosabiPlugin : Plugin<Project> {
                     .orElse(""),
             )
           }
-          t.isolation.set(project.providers.gradleProperty("kosabi.isolation").orElse("daemon"))
+          t.isolation.set(isolation)
+          t.workerHeap.set(workerHeap)
           t.unreadableDeclarations.set(false)
           t.unreadableDeclarationsExplicit.set(false)
           t.rootDir.set(project.rootDir)

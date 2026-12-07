@@ -260,6 +260,9 @@ abstract class KosabiAbiTask : DefaultTask() {
   /** "process" (default): reused worker JVMs. "classloader": inside the Gradle daemon. */
   @get:Internal abstract val isolation: Property<String>
 
+  /** The `-Xmx` of the worker processes under `isolation` "process" ([KosabiWorkerHeap]). */
+  @get:Internal abstract val workerHeap: Property<String>
+
   @get:OutputFile abstract val abiJar: RegularFileProperty
 
   /**
@@ -485,7 +488,7 @@ abstract class KosabiAbiTask : DefaultTask() {
         // fresh classloader, so in-daemon runs exhaust class space at high parallelism.
         .processIsolation { s ->
           s.forkOptions { f ->
-            f.maxHeapSize = "3g"
+            f.maxHeapSize = workerHeap.get()
             f.jvmArgs(
                 "-XX:CompressedClassSpaceSize=1g",
                 "-XX:+UseParallelGC",

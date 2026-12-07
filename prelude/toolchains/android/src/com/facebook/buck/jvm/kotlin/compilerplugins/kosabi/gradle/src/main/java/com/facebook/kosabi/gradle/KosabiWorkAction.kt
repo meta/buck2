@@ -982,7 +982,12 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val cl = loaded.loader
     write(
         work.resolve("$step.loader"),
-        (if (loaded.fresh) "created" else "reused") + " one of " + loaded.count + "\n",
+        (if (loaded.fresh) "created" else "reused") +
+            " one of " +
+            loaded.count +
+            " in process " +
+            ProcessHandle.current().pid() +
+            "\n",
     )
     val bytes = ByteArrayOutputStream()
     val code: Int

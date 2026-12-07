@@ -182,6 +182,7 @@ classpath carries the declarations' classes probes its `k2-jvm-abi-gen.jar` as m
 | `kosabi.draft` | `false` | every ABI is a tolerant draft; its warnings list what keeps a module from a flat ABI |
 | `kosabi.isolation` | `daemon` | `process`: run Kosabi in Gradle worker processes |
 | `kosabi.maxParallelAbis` | daemon heap / 3 GiB (at least 1); no bound with `kosabi.isolation=process` | at most N Kosabi ABI tasks run at once (a shared build service with `maxParallelUsages = N`); a large N removes the bound |
+| `kosabi.workerHeap` | memory / (2 x parallel ABIs), within 3 GiB..8 GiB | `-Xmx` of the worker processes under `kosabi.isolation=process` (`8g`, `6144m`: a size in `m` or `g`); parallel ABIs is the smaller of `kosabi.maxParallelAbis` and Gradle's max workers |
 | `kosabi.firstCompiles` | `3` | settings plugin: how many of the largest compiles to request first |
 | `-Dkosabi.lazyStandIns` | `true` | Kosabi `lazyStandIns` for `flatsi`/`standin` |
 | `-Dkosabi.standInJvmDefault` | `no-compatibility` | Kosabi `standInJvmDefault`: the `-jvm-default` mode of the stand-ins' modules |

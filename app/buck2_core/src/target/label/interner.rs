@@ -64,16 +64,15 @@ pub(crate) fn global_intern(pkg: PackageLabel, name: &TargetNameRef) -> TargetLa
 mod tests {
     use std::ptr;
 
-    use buck2_hash::BuckMutMap;
-
     use crate::target::label::label::TargetLabel;
 
+    // A contended `parking_lot` lock calls `GetModuleHandleA`, which Miri does not implement on
+    // Windows.
+    #[cfg(not(all(miri, windows)))]
     #[test]
-    #[cfg_attr(
-        all(miri, windows),
-        ignore = "a contended `parking_lot` lock calls `GetModuleHandleA`, which Miri does not implement"
-    )]
     fn test_concurrent_interning_is_canonical() {
+        use buck2_hash::BuckMutMap;
+
         // Race many threads interning the same small label set to exercise
         // the losing side of concurrent inserts.
         const DISTINCT: usize = if cfg!(miri) { 10 } else { 100 };

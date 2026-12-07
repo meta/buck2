@@ -633,6 +633,18 @@ def _is_small_compile(srcs: list[Artifact], max_srcs: int) -> bool:
             return False
     return True
 
+def _in_jit_ab_arm(qualified_name: str, percent: int) -> bool:
+    # The `kotlincd_jit:` salt keeps this split independent of `in_aot_cache_arm`. To recompute the arm offline:
+    # `Math.floorMod(("kotlincd_jit:" + "cell//path:name").hashCode(), 100) < percent`.
+    return hash("kotlincd_jit:" + qualified_name.split("[")[0]) % 100 < percent
+
+def _gets_small_action_jvm_args(qualified_name: str, srcs: list[Artifact], kotlin_toolchain: KotlinToolchainInfo) -> bool:
+    percent = kotlin_toolchain.kotlincd_small_action_ab_target_percent
+    if percent != None and _in_jit_ab_arm(qualified_name, percent):
+        max_srcs = kotlin_toolchain.kotlincd_small_action_ab_max_srcs
+        return max_srcs == None or _is_small_compile(srcs, max_srcs)
+    return _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs)
+
 # buildifier: disable=uninitialized
 # buildifier: disable=unused-variable
 def _define_kotlincd_action(
@@ -682,7 +694,7 @@ def _define_kotlincd_action(
         extra_jvm_args = kotlin_toolchain.kotlincd_jvm_args,
         extra_jvm_args_target = kotlin_toolchain.kotlincd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
-        non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs) else [],
+        non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _gets_small_action_jvm_args(qualified_name, srcs, kotlin_toolchain) else [],
         aot = kotlin_toolchain.kotlincd_aot,
     )
 

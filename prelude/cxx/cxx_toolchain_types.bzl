@@ -14,6 +14,7 @@ load(
     "is_valid_apple_platform_name",
 )
 load("@prelude//cxx:debug.bzl", "SplitDebugMode")
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//target_stats:target_stats_tools.bzl", "TargetStatsToolsInfo")
 
 # The named execution group that carries C/C++ compile actions onto an
@@ -48,38 +49,38 @@ LinkerInfo = provider(
         "archiver": provider_field(typing.Any, default = None),
         "archiver_flags": provider_field(typing.Any, default = None),
         "archiver_reads_inputs": provider_field(bool, default = True),
-        "archiver_supports_argfiles": provider_field(typing.Any, default = None),
-        "archiver_type": provider_field(typing.Any, default = None),
-        "archive_contents": provider_field(typing.Any, default = "normal"),
-        "archive_objects_locally": provider_field(typing.Any, default = None),
+        "archiver_supports_argfiles": provider_field(bool | None, default = None),
+        "archiver_type": provider_field(str | None, default = None),
+        "archive_contents": provider_field(str | None, default = "normal"),
+        "archive_objects_locally": provider_field(bool | None, default = None),
         "archive_symbol_table": provider_field(bool, default = True),
         # "archiver_platform",
         # "" on Unix, "exe" on Windows
-        "binary_extension": provider_field(typing.Any, default = None),  # str
+        "binary_extension": provider_field(str | None, default = None),
         "dist_thin_lto_codegen_flags": provider_field(cmd_args | None, default = None),
         "extra_outputs": provider_field(list[str], default = []),
-        "generate_linker_maps": provider_field(typing.Any, default = None),  # bool
-        "generate_gc_sections": provider_field(typing.Any, default = None),  # bool
+        "generate_linker_maps": provider_field(bool | None, default = None),
+        "generate_gc_sections": provider_field(bool | None, default = None),
         # Whether to run native links locally.  We support this for fbcode platforms
         # to avoid issues with C++ static links (see comment in
         # `platform/cxx_toolchains.bzl` for details).
-        "link_binaries_locally": provider_field(typing.Any, default = None),
+        "link_binaries_locally": provider_field(bool | None, default = None),
         # Whether to run native shared library links locally. For certain use cases
         # (e.g., large Apple frameworks), it's more efficient to link locally due
         # GiBs of object files (which can also lead to RE errors/timesouts etc).
-        "link_libraries_locally": provider_field(typing.Any, default = None),
-        "link_style": provider_field(typing.Any, default = None),  # LinkStyle
-        "link_weight": provider_field(int, default = 1),  # int
-        "link_ordering": provider_field(typing.Any, default = None),  # LinkOrdering
+        "link_libraries_locally": provider_field(bool | None, default = None),
+        "link_style": provider_field(LinkStyle | None, default = None),
+        "link_weight": provider_field(int, default = 1),
+        "link_ordering": provider_field(str | None, default = None),
         "linker": provider_field(typing.Any, default = None),
         "linker_flags": provider_field(typing.Any, default = None),
         "executable_linker_flags": provider_field(typing.Any, default = []),
         "binary_linker_flags": provider_field(typing.Any, default = []),
         "link_metadata_flag": provider_field(str | None, default = None),
-        "lto_mode": provider_field(typing.Any, default = None),
+        "lto_mode": provider_field(LtoMode | None, default = None),
         "mk_shlib_intf": provider_field(typing.Any, default = None),
         # "o" on Unix, "obj" on Windows
-        "object_file_extension": provider_field(typing.Any, default = None),  # str
+        "object_file_extension": provider_field(str | None, default = None),
         "post_linker_flags": provider_field(typing.Any, default = None),
         # `LinkInfo`s (list[LinkInfo]) of the runtime libraries the toolchain provides.
         "runtime_library_files": provider_field(list[typing.Any], default = []),
@@ -88,23 +89,23 @@ LinkerInfo = provider(
         "shlib_interfaces": provider_field(ShlibInterfacesMode),
         "shared_dep_runtime_ld_flags": provider_field(typing.Any, default = None),
         # "lib" on Linux/Mac/Android, "" on Windows.
-        "shared_library_name_default_prefix": provider_field(typing.Any, default = None),  # str
+        "shared_library_name_default_prefix": provider_field(str | None, default = None),
         # "{}.so" on Linux, "{}.dylib" on Mac, "{}.dll" on Windows
-        "shared_library_name_format": provider_field(typing.Any, default = None),  # str
-        "shared_library_versioned_name_format": provider_field(typing.Any, default = None),  # str
+        "shared_library_name_format": provider_field(str | None, default = None),
+        "shared_library_versioned_name_format": provider_field(str | None, default = None),
         "static_dep_runtime_ld_flags": provider_field(typing.Any, default = None),
         # "a" on Unix, "lib" on Windows
-        "static_library_extension": provider_field(typing.Any, default = None),  # str
+        "static_library_extension": provider_field(str | None, default = None),
         "static_pic_dep_runtime_ld_flags": provider_field(typing.Any, default = None),
-        "requires_archives": provider_field(typing.Any, default = None),
-        "requires_objects": provider_field(typing.Any, default = None),
-        "supports_distributed_thinlto": provider_field(typing.Any, default = None),
+        "requires_archives": provider_field(bool | None, default = None),
+        "requires_objects": provider_field(bool | None, default = None),
+        "supports_distributed_thinlto": provider_field(bool | None, default = None),
         "independent_shlib_interface_linker_flags": provider_field(typing.Any, default = None),
         "thin_lto_double_codegen_enabled": provider_field(bool, default = False),
         "type": LinkerType,
-        "use_archiver_flags": provider_field(typing.Any, default = None),
-        "force_full_hybrid_if_capable": provider_field(typing.Any, default = None),
-        "is_pdb_generated": provider_field(typing.Any, default = None),  # bool
+        "use_archiver_flags": provider_field(bool | None, default = None),
+        "force_full_hybrid_if_capable": provider_field(bool | None, default = None),
+        "is_pdb_generated": provider_field(bool | None, default = None),
         # Flags to use to "sandbox" exported library linker flags.
         "push_pop_state_flags": provider_field(typing.Any, default = None),
         "supports_content_based_paths_for_archiving": provider_field(bool, default = False),

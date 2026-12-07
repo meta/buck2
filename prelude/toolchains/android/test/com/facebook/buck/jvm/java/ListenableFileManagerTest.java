@@ -12,6 +12,7 @@ package com.facebook.buck.jvm.java;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 import com.google.common.jimfs.Configuration;
 import com.google.common.jimfs.Jimfs;
@@ -76,6 +77,26 @@ public class ListenableFileManagerTest {
 
     assertFilesRead("C");
     assertNoFilesWritten();
+  }
+
+  @Test
+  public void testReadsInsideRunUntrackedAreNotReported() throws IOException {
+    JavaFileObject file =
+        fileManager.getJavaFileForInput(null, SINGLE_FILE_NAME, JavaFileObject.Kind.CLASS);
+    fileManager.runUntracked(
+        () -> {
+          try {
+            file.openInputStream();
+            file.openReader(true);
+            file.getCharContent(true);
+          } catch (IOException e) {
+            throw new AssertionError(e);
+          }
+        });
+    assertTrue(filesRead.isEmpty());
+
+    file.openInputStream();
+    assertFilesRead("C");
   }
 
   @Test

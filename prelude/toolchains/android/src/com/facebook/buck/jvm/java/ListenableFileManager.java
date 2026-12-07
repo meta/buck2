@@ -41,6 +41,7 @@ class ListenableFileManager extends ForwardingStandardJavaFileManager {
   @Nullable private final CompilerClassToSourceMap classToSourceMap;
   private final Path sourceRoot;
   @Nullable private NonAbiProcessorOutputs nonAbiProcessorOutputs;
+  private boolean readsUntracked = false;
 
   public ListenableFileManager(StandardJavaFileManager fileManager) {
     this(fileManager, null, Paths.get(""));
@@ -62,6 +63,27 @@ class ListenableFileManager extends ForwardingStandardJavaFileManager {
 
   public void removeListener(FileManagerListener listener) {
     listeners.remove(listener);
+  }
+
+  /**
+   * Runs {@code action} without reporting the files it reads to the listeners, so reads that javac
+   * does not need, such as a report-only check's after javac has finished, stay out of the class
+   * usage that decides when the target rebuilds.
+   */
+  public void runUntracked(Runnable action) {
+    boolean previous = readsUntracked;
+    readsUntracked = true;
+    try {
+      action.run();
+    } finally {
+      readsUntracked = previous;
+    }
+  }
+
+  private void reportRead(FileObject fileObject) {
+    if (!readsUntracked) {
+      listeners.forEach(it -> it.onFileRead(fileObject));
+    }
   }
 
   /** Reports every Java output this file manager is asked for to {@code outputs}. */
@@ -260,20 +282,20 @@ class ListenableFileManager extends ForwardingStandardJavaFileManager {
 
     @Override
     public InputStream openInputStream() throws IOException {
-      listeners.forEach(it -> it.onFileRead(fileObject));
+      reportRead(fileObject);
       return super.openInputStream();
     }
 
     @Override
     public Reader openReader(boolean ignoreEncodingErrors) throws IOException {
-      listeners.forEach(it -> it.onFileRead(fileObject));
+      reportRead(fileObject);
       return super.openReader(ignoreEncodingErrors);
     }
 
     @Override
     @Nullable
     public CharSequence getCharContent(boolean ignoreEncodingErrors) throws IOException {
-      listeners.forEach(it -> it.onFileRead(fileObject));
+      reportRead(fileObject);
       return super.getCharContent(ignoreEncodingErrors);
     }
 

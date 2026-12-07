@@ -62,6 +62,11 @@ public class BuckJavacTask extends JavacTask {
     this.inner = inner;
   }
 
+  /** The compiler's own task, which this one wraps. */
+  public JavacTask getWrappedTask() {
+    return inner;
+  }
+
   @Override
   public Iterable<? extends CompilationUnitTree> parse() throws IOException {
     prepare();

@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
 import javax.tools.Diagnostic;
 import javax.tools.JavaFileManager;
@@ -45,7 +46,9 @@ public class AbiValidationInputTest {
                     mock(BuckJavacTaskProxy.class),
                     mock(SourceOnlyAbiRuleInfo.class),
                     () -> false,
-                    Diagnostic.Kind.ERROR));
+                    Diagnostic.Kind.ERROR,
+                    Collections.emptySet(),
+                    Runnable::run));
     assertTrue(failure.getCause() instanceof ClassNotFoundException);
     String message = failure.getMessage();
     assertTrue(

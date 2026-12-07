@@ -8,6 +8,12 @@ source_listing()
 buck_java_library(
     name = "source",
     srcs = glob(["*.java"]),
+    extra_arguments = [
+        "--add-exports",
+        "jdk.compiler/com.sun.tools.javac.api=ALL-UNNAMED",
+        "--add-exports",
+        "jdk.compiler/com.sun.tools.javac.util=ALL-UNNAMED",
+    ],
     provided_deps = [
         "prelude//toolchains/android/third-party:infer-annotations",
         "prelude//toolchains/android/third-party:jspecify",

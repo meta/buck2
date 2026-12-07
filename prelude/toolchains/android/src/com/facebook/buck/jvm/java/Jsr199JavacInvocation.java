@@ -671,7 +671,9 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
                     () ->
                         diagnosticsSnapshot().stream()
                             .anyMatch(diagnostic -> diagnostic.getKind() == Diagnostic.Kind.ERROR),
-                    diagnosticKind));
+                    diagnosticKind,
+                    nonAbiProcessorOutputs.getGeneratedTypes(),
+                    wrappedFileManager::runUntracked));
           }
 
           // Ensure annotation processors are loaded from their own classloader. If we don't do

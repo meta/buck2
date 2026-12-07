@@ -16,11 +16,17 @@ import static org.junit.Assert.assertTrue;
 
 import com.facebook.buck.jvm.java.testutil.compiler.CompilerTreeApiTest;
 import com.google.common.base.Joiner;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.sun.source.tree.CompilationUnitTree;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import javax.tools.ToolProvider;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -59,7 +65,8 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
 
   @Before
   public void setUp() {
-    taskListenerFactory = new ValidatingTaskListenerFactory("//:rule");
+    taskListenerFactory =
+        new ValidatingTaskListenerFactory("//:rule", testCompiler.getTypesFromNonAbiProcessors());
   }
 
   @Test
@@ -1671,6 +1678,178 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
                 "  KOSABI_JASABI_MISSING_SUPERTYPES: com.facebook.bar.Bar"));
   }
 
+  /**
+   * A classpath class whose class file makes javac warn when read: its annotation's class file is
+   * gone. Only the bridge computation reads it, through a method of the superclass the bridge does
+   * not involve.
+   */
+  private static final Map<String, String> WARNS_WHEN_READ =
+      ImmutableMap.of(
+          "com/facebook/gone/Gone.java",
+          "package com.facebook.gone; import java.lang.annotation.*;"
+              + " @Retention(RetentionPolicy.RUNTIME) public @interface Gone { int mv(); }",
+          "com/facebook/odd/Odd.java",
+          "package com.facebook.odd; @com.facebook.gone.Gone(mv = 1) public class Odd {}",
+          "com/facebook/bar/Runner.java",
+          "package com.facebook.bar; public interface Runner<T> {"
+              + " void run(T value, com.facebook.odd.Odd odd); }",
+          "com/facebook/bar/Base.java",
+          "package com.facebook.bar; public abstract class Base<T> implements Runner<T> { public"
+              + " abstract T get(); public void run(T value, com.facebook.odd.Odd odd) {} }");
+
+  private static final String FOO_BRIDGING_BASE =
+      "package com.facebook.foo; public abstract class Foo extends"
+          + " com.facebook.bar.Base<String> { @Override public String get() { return \"\"; } }";
+
+  @Test
+  public void testABridgeCheckWhoseJavacLogCannotBeReadSaysSoAndTheCompilePasses()
+      throws IOException {
+    InterfaceValidator.javacLogFailureForTesting = true;
+    String errors;
+    try {
+      errors =
+          compileWerrorAgainstWarningClassFile(
+              true, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+    } finally {
+      InterfaceValidator.javacLogFailureForTesting = false;
+    }
+    assertEquals("[]", errors);
+    assertNoBridgeNotes();
+    List<String> checkNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(message -> message.contains("Bridge method check"))
+            .collect(ImmutableList.toImmutableList());
+    assertEquals(checkNotes.toString(), 1, checkNotes.size());
+    assertTrue(
+        checkNotes.get(0),
+        checkNotes.get(0).contains("Bridge method check did not run: java.lang.LinkageError"));
+  }
+
+  @Test
+  public void testBridgeChecksReadClassFilesUntracked() throws IOException {
+    // The class files only the checks read must not count as used by the compile.
+    InterfaceValidator.bridgeCheckFaultForTesting =
+        type -> assertTrue(type.toString(), taskListenerFactory.untracked);
+    try {
+      assertEquals("[]", compileWerrorAgainstWarningClassFile(true));
+    } finally {
+      InterfaceValidator.bridgeCheckFaultForTesting = null;
+    }
+    assertEquals(1, taskListenerFactory.untrackedRuns);
+    assertEquals(0, taskListenerFactory.getBridgeCheckSkips());
+  }
+
+  @Test
+  public void testABridgeCheckThatCannotRunSaysSo() throws IOException {
+    InterfaceValidator.discardUnavailableForTesting = true;
+    try {
+      compileWerrorAgainstWarningClassFile(true, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+    } finally {
+      InterfaceValidator.discardUnavailableForTesting = false;
+    }
+    assertNoBridgeNotes();
+    List<String> checkNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(message -> message.contains("Bridge method check"))
+            .collect(ImmutableList.toImmutableList());
+    assertEquals(checkNotes.toString(), 1, checkNotes.size());
+    assertTrue(
+        checkNotes.get(0),
+        checkNotes
+            .get(0)
+            .contains("Bridge method check did not run: no javac log to drop diagnostics into"));
+  }
+
+  /** Compiles Foo with {@code -Werror}, running every phase, and returns the errors. */
+  private String compileWerrorAgainstWarningClassFile(boolean validate) throws IOException {
+    return compileWerrorAgainstWarningClassFile(
+        validate, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+  }
+
+  private String compileWerrorAgainstWarningClassFile(boolean validate, Map<String, String> sources)
+      throws IOException {
+    Path classes = compileToDeletedClassFile(WARNS_WHEN_READ);
+    testCompiler.addClasspath(ImmutableList.of(classes));
+    testCompiler.addCompilerOptions(ImmutableList.of("-Werror", "-Xlint:all"));
+    testCompiler.setAllowCompilationErrors(true);
+    initCompiler(sources);
+    if (validate) {
+      taskListenerFactory.setInheritedMemberTypesOnly(true);
+      testCompiler.setTaskListener(
+          taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    }
+    testCompiler.compile();
+    return testCompiler.getErrorMessages().toString();
+  }
+
+  private static Path compileToDeletedClassFile(Map<String, String> files) throws IOException {
+    Path sources = Files.createTempDirectory("gone-src");
+    Path classes = Files.createTempDirectory("gone-classes");
+    List<String> args = new ArrayList<>(List.of("-d", classes.toString()));
+    for (Map.Entry<String, String> file : files.entrySet()) {
+      Path path = sources.resolve(file.getKey());
+      Files.createDirectories(path.getParent());
+      Files.writeString(path, file.getValue());
+      args.add(path.toString());
+    }
+    assertEquals(
+        0, ToolProvider.getSystemJavaCompiler().run(null, null, null, args.toArray(new String[0])));
+    Files.delete(classes.resolve("com/facebook/gone/Gone.class"));
+    return classes;
+  }
+
+  @Test
+  public void testUnexpectedBridgeCheckFailureIsSkippedAndCounted() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    InterfaceValidator.bridgeCheckFaultForTesting =
+        type -> {
+          throw new ClassCastException("unexpected mirror for " + type);
+        };
+    try {
+      compileWithValidation(
+          Joiner.on('\n')
+              .join(
+                  "package com.facebook.foo;",
+                  "public class Foo extends com.facebook.bar.Bar<String> {",
+                  "  @Override public String get() { return null; }",
+                  "  public static class Inner extends com.facebook.bar.Bar<Integer> {",
+                  "    @Override public Integer get() { return null; }",
+                  "  }",
+                  "}"));
+    } finally {
+      InterfaceValidator.bridgeCheckFaultForTesting = null;
+    }
+    assertNoErrors();
+    assertNoBridgeNotes();
+    assertEquals(2, taskListenerFactory.getBridgeCheckSkips());
+    List<String> skipNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(m -> m.contains("Bridge method check skipped"))
+            .collect(Collectors.toList());
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, skipNotes.size());
+    assertTrue(
+        skipNotes.get(0),
+        skipNotes
+            .get(0)
+            .contains(
+                "Bridge method check skipped 2 classes: com.facebook.foo.Foo:"
+                    + " java.lang.ClassCastException"));
+  }
+
+  private List<String> bridgeNotes() {
+    return testCompiler.getNoteMessages().stream()
+        .filter(m -> m.contains("Source-only ABI generation cannot compute bridge methods"))
+        .collect(Collectors.toList());
+  }
+
+  private void assertNoBridgeNotes() {
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 0, bridgeNotes().size());
+  }
+
   @Test
   public void testInheritedMemberCheckPreservesAvailableDiamondPath() throws IOException {
     taskListenerFactory.setInheritedMemberTypesOnly(true);
@@ -2437,7 +2616,9 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
 
   protected Iterable<? extends CompilationUnitTree> compileWithValidation(
       Map<String, String> sources) throws IOException {
-    return compile(sources, taskListenerFactory);
+    Iterable<? extends CompilationUnitTree> units = compile(sources, taskListenerFactory);
+    taskListenerFactory.finishBridgeChecks();
+    return units;
   }
 
   private void assertFixTextsOfferOnlySourceOnlyAbiDeps(String provider) {

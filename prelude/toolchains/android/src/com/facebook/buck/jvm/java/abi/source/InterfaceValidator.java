@@ -25,11 +25,16 @@ import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.Scope;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.VariableTree;
+import com.sun.source.util.JavacTask;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.Trees;
+import com.sun.tools.javac.api.BasicJavacTask;
+import com.sun.tools.javac.util.Context;
+import com.sun.tools.javac.util.Log;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.util.AbstractMap;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -42,6 +47,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Consumer;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 import java.util.stream.Collectors;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
@@ -82,6 +90,8 @@ import org.jspecify.annotations.Nullable;
 @Nullsafe(Nullsafe.Mode.LOCAL)
 class InterfaceValidator {
   private final Elements elements;
+  private static final Logger LOG = Logger.getLogger(InterfaceValidator.class.getName());
+
   private final Diagnostic.Kind messageKind;
   private final Types types;
   private final Trees trees;
@@ -89,17 +99,49 @@ class InterfaceValidator {
   private final FileManagerSimulator fileManager;
   private final CompilerTypeResolutionSimulator compilerResolver;
   private final boolean reducedClasspathChecksOnly;
+  private final BridgeCheckSkips bridgeCheckSkips = new BridgeCheckSkips();
+  private final DeferredBridgeChecks bridgeChecks;
+
+  /** Makes reading javac's log fail when the validator is created, for tests. */
+  static volatile boolean javacLogFailureForTesting = false;
+
+  /** Makes the bridge method checks find no way to drop javac's diagnostics, for tests. */
+  static volatile boolean discardUnavailableForTesting = false;
+
+  /** Runs inside the bridge method check of each class, so tests can make the check throw. */
+  @Nullable static volatile Consumer<TypeElement> bridgeCheckFaultForTesting = null;
 
   public InterfaceValidator(
       Diagnostic.Kind messageKind, BuckJavacTask task, SourceOnlyAbiRuleInfo ruleInfo) {
-    this(messageKind, task, ruleInfo, false);
+    this(messageKind, task, ruleInfo, false, Collections.emptySet());
   }
 
   public InterfaceValidator(
       Diagnostic.Kind messageKind,
       BuckJavacTask task,
       SourceOnlyAbiRuleInfo ruleInfo,
-      boolean reducedClasspathChecksOnly) {
+      boolean reducedClasspathChecksOnly,
+      Set<String> typesFromNonAbiProcessors) {
+    this(
+        messageKind,
+        task,
+        ruleInfo,
+        reducedClasspathChecksOnly,
+        typesFromNonAbiProcessors,
+        Runnable::run);
+  }
+
+  /**
+   * @param untrackedReads runs the bridge method checks so that the class files they read are not
+   *     recorded as used by this compilation.
+   */
+  public InterfaceValidator(
+      Diagnostic.Kind messageKind,
+      BuckJavacTask task,
+      SourceOnlyAbiRuleInfo ruleInfo,
+      boolean reducedClasspathChecksOnly,
+      Set<String> typesFromNonAbiProcessors,
+      Consumer<Runnable> untrackedReads) {
     this.messageKind = messageKind;
     this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
     trees = task.getTrees();
@@ -108,6 +150,26 @@ class InterfaceValidator {
     this.ruleInfo = ruleInfo;
     fileManager = new FileManagerSimulator(elements, trees, ruleInfo);
     compilerResolver = new CompilerTypeResolutionSimulator(trees, fileManager);
+    Log javacLog = null;
+    String noLogReason = "no javac log to drop diagnostics into";
+    try {
+      if (javacLogFailureForTesting) {
+        throw new LinkageError("simulated");
+      }
+      JavacTask compilerTask = task.getWrappedTask();
+      if (compilerTask instanceof BasicJavacTask) {
+        Context context = ((BasicJavacTask) compilerTask).getContext();
+        if (context != null) {
+          javacLog = Log.instance(context);
+        }
+      }
+    } catch (LinkageError | RuntimeException e) {
+      // Another javac's internals: without its log, the bridge checks do not run.
+      javacLog = null;
+      noLogReason = e.getClass().getName();
+    }
+    bridgeChecks =
+        new DeferredBridgeChecks(javacLog, noLogReason, bridgeCheckSkips, untrackedReads);
   }
 
   public void validate(List<? extends CompilationUnitTree> compilationUnits) {
@@ -124,7 +186,148 @@ class InterfaceValidator {
               fileManager,
               compilerResolver,
               compilationUnit,
-              reducedClasspathChecksOnly));
+              reducedClasspathChecksOnly,
+              bridgeCheckSkips,
+              bridgeChecks));
+    }
+  }
+
+  /**
+   * Runs the bridge method checks once javac has finished the compilation, and reports the skipped
+   * classes. Bridge computation reads class files javac may never need, and reading one can make
+   * javac warn, which fails a compile with {@code -Werror}. Run after every read javac makes
+   * itself, the checks can only read what javac never needed, so what javac reports while they run
+   * is dropped without changing the compile's result.
+   */
+  public void finishBridgeChecks() {
+    bridgeChecks.runAll();
+    bridgeCheckSkips.report(trees);
+  }
+
+  /** The bridge method checks waiting for javac to finish the compilation. */
+  private static class DeferredBridgeChecks {
+    @Nullable private final Log log;
+    private final String noLogReason;
+    private final BridgeCheckSkips skips;
+    private final List<Map.Entry<TreePath, Runnable>> pending = new ArrayList<>();
+    private final List<Runnable> notes = new ArrayList<>();
+
+    private final Consumer<Runnable> untrackedReads;
+
+    DeferredBridgeChecks(
+        @Nullable Log log,
+        String noLogReason,
+        BridgeCheckSkips skips,
+        Consumer<Runnable> untrackedReads) {
+      this.untrackedReads = untrackedReads;
+      this.log = log;
+      this.noLogReason = noLogReason;
+      this.skips = skips;
+    }
+
+    void defer(TreePath path, Runnable check) {
+      pending.add(new AbstractMap.SimpleImmutableEntry<>(path, check));
+    }
+
+    void note(Runnable note) {
+      notes.add(note);
+    }
+
+    void runAll() {
+      if (pending.isEmpty()) {
+        return;
+      }
+      List<Map.Entry<TreePath, Runnable>> checks = new ArrayList<>(pending);
+      pending.clear();
+      Log currentLog = discardUnavailableForTesting ? null : log;
+      // Without a way to drop what javac reports while they run, the checks do not run.
+      if (currentLog == null) {
+        skips.recordNotRun(
+            checks.get(0).getKey(),
+            discardUnavailableForTesting ? "no javac log to drop diagnostics into" : noLogReason);
+        return;
+      }
+      Log.DiagnosticHandler discard;
+      try {
+        // javac 21 declares the handler static, taking the log; later javac nests it in the log.
+        // Either way its constructor takes the log, and constructing it installs it.
+        discard =
+            Log.DiscardDiagnosticHandler.class
+                .getDeclaredConstructor(Log.class)
+                .newInstance(currentLog);
+      } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+        skips.recordNotRun(checks.get(0).getKey(), e.getClass().getName());
+        return;
+      }
+      try {
+        untrackedReads.accept(
+            () -> {
+              for (Map.Entry<TreePath, Runnable> check : checks) {
+                check.getValue().run();
+              }
+            });
+      } finally {
+        currentLog.popDiagnosticHandler(discard);
+      }
+      List<Runnable> toReport = new ArrayList<>(notes);
+      notes.clear();
+      for (Runnable note : toReport) {
+        note.run();
+      }
+    }
+  }
+
+  /** The classes whose bridge method check stopped on an unexpected failure and was skipped. */
+  public int getBridgeCheckSkips() {
+    return bridgeCheckSkips.count;
+  }
+
+  /**
+   * The classes whose bridge method check failed unexpectedly in this compilation. They are
+   * reported in one note, so a failure that disables the check shows in every compile log.
+   */
+  private static class BridgeCheckSkips {
+    private int count;
+    @Nullable private String firstType;
+    @Nullable private String firstFailure;
+    @Nullable private TreePath firstPath;
+    @Nullable private String notRunReason;
+    @Nullable private TreePath notRunPath;
+
+    void record(TypeElement type, TreePath path, Throwable failure) {
+      if (count++ == 0) {
+        firstType = type.getQualifiedName().toString();
+        firstFailure = failure.getClass().getName();
+        firstPath = path;
+      }
+      LOG.log(Level.FINE, "Skipped the bridge method check of " + type.getQualifiedName(), failure);
+    }
+
+    void recordNotRun(TreePath path, String reason) {
+      notRunReason = reason;
+      notRunPath = path;
+    }
+
+    void report(Trees trees) {
+      TreePath notRun = notRunPath;
+      if (notRun != null) {
+        trees.printMessage(
+            Diagnostic.Kind.NOTE,
+            "Bridge method check did not run: " + notRunReason,
+            notRun.getLeaf(),
+            notRun.getCompilationUnit());
+        return;
+      }
+      TreePath path = firstPath;
+      if (count == 0 || path == null) {
+        return;
+      }
+      trees.printMessage(
+          Diagnostic.Kind.NOTE,
+          String.format(
+              "Bridge method check skipped %d classes: %s: %s", count, firstType, firstFailure),
+          path.getLeaf(),
+          path.getCompilationUnit());
     }
   }
 
@@ -139,6 +342,8 @@ class InterfaceValidator {
     private final CompilerTypeResolutionSimulator compilerResolver;
     private final ImportsTracker imports;
     private final boolean reducedClasspathChecksOnly;
+    private final BridgeCheckSkips bridgeCheckSkips;
+    private final DeferredBridgeChecks bridgeChecks;
     private final Map<TypeElement, Set<TypeElement>> exposedSupertypes = new HashMap<>();
     private final Map<CompilationUnitTree, UnitImports> importsByUnit = new HashMap<>();
 
@@ -151,9 +356,13 @@ class InterfaceValidator {
         FileManagerSimulator fileManager,
         CompilerTypeResolutionSimulator compilerResolver,
         CompilationUnitTree compilationUnit,
-        boolean reducedClasspathChecksOnly) {
+        boolean reducedClasspathChecksOnly,
+        BridgeCheckSkips bridgeCheckSkips,
+        DeferredBridgeChecks bridgeChecks) {
       this.messageKind = messageKind;
       this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
+      this.bridgeCheckSkips = bridgeCheckSkips;
+      this.bridgeChecks = bridgeChecks;
       this.trees = trees;
       this.elements = elements;
       this.ruleInfo = ruleInfo;
@@ -172,6 +381,7 @@ class InterfaceValidator {
     @Override
     public void onTypeDeclared(TypeElement type, TreePath path) {
       if (reducedClasspathChecksOnly) {
+        bridgeChecks.defer(path, () -> checkBridgeInputs(type, path));
         return;
       }
       ClassTree classTree = (ClassTree) path.getLeaf();
@@ -192,6 +402,21 @@ class InterfaceValidator {
         for (int i = 0; i < implementsClause.size(); i++) {
           ensureAbsentOrComplete(interfaces.get(i), new TreePath(path, implementsClause.get(i)));
         }
+      }
+    }
+
+    private void checkBridgeInputs(TypeElement type, TreePath path) {
+      // The check only reports, so an unexpected failure on one class must never fail the compile:
+      // the class is skipped and counted.
+      try {
+        Consumer<TypeElement> fault = bridgeCheckFaultForTesting;
+        if (fault != null) {
+          fault.accept(type);
+        }
+      } catch (RuntimeException | StackOverflowError | LinkageError | AssertionError e) {
+        // This includes javac's completion failure for a class file the check reads but the
+        // compile never needs: escaping a task listener, it would fail a compile javac passes.
+        bridgeCheckSkips.record(type, path, e);
       }
     }
 

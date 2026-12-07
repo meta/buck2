@@ -20,8 +20,11 @@ import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.util.TaskEvent;
 import com.sun.source.util.TaskListener;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import javax.tools.Diagnostic;
 import org.jspecify.annotations.Nullable;
@@ -37,8 +40,10 @@ public class ValidatingTaskListener implements TaskListener {
   private final SourceOnlyAbiRuleInfo ruleInfo;
   private final Diagnostic.Kind messageKind;
   private final boolean inheritedMemberTypesOnly;
+  private final Set<String> typesFromNonAbiProcessors;
   private final PostEnterTaskListener postEnterListener;
 
+  private final Consumer<Runnable> untrackedReads;
   @Nullable private InterfaceValidator validator;
 
   public ValidatingTaskListener(
@@ -46,19 +51,49 @@ public class ValidatingTaskListener implements TaskListener {
       SourceOnlyAbiRuleInfo ruleInfo,
       Supplier<Boolean> errorsExist,
       Diagnostic.Kind messageKind) {
-    this(task, ruleInfo, errorsExist, messageKind, false);
+    this(task, ruleInfo, errorsExist, messageKind, false, Collections.emptySet());
   }
 
+  /**
+   * @param typesFromNonAbiProcessors the types that annotation processors which do not affect the
+   *     ABI generate in this compilation. They are not in the source-only ABI, so the bridge method
+   *     check skips them and the classes nested in them.
+   */
   public ValidatingTaskListener(
       BuckJavacTaskProxy task,
       SourceOnlyAbiRuleInfo ruleInfo,
       Supplier<Boolean> errorsExist,
       Diagnostic.Kind messageKind,
-      boolean inheritedMemberTypesOnly) {
+      boolean inheritedMemberTypesOnly,
+      Set<String> typesFromNonAbiProcessors) {
+    this(
+        task,
+        ruleInfo,
+        errorsExist,
+        messageKind,
+        inheritedMemberTypesOnly,
+        typesFromNonAbiProcessors,
+        Runnable::run);
+  }
+
+  /**
+   * @param untrackedReads runs the bridge method checks so that the class files they read are not
+   *     recorded as used by this compilation: javac never needed them.
+   */
+  public ValidatingTaskListener(
+      BuckJavacTaskProxy task,
+      SourceOnlyAbiRuleInfo ruleInfo,
+      Supplier<Boolean> errorsExist,
+      Diagnostic.Kind messageKind,
+      boolean inheritedMemberTypesOnly,
+      Set<String> typesFromNonAbiProcessors,
+      Consumer<Runnable> untrackedReads) {
+    this.untrackedReads = untrackedReads;
     this.javacTask = ((BuckJavacTaskProxyImpl) task).getInner();
     this.ruleInfo = ruleInfo;
     this.messageKind = messageKind;
     this.inheritedMemberTypesOnly = inheritedMemberTypesOnly;
+    this.typesFromNonAbiProcessors = typesFromNonAbiProcessors;
     this.postEnterListener =
         new PostEnterTaskListener(
             javacTask,
@@ -69,11 +104,23 @@ public class ValidatingTaskListener implements TaskListener {
             });
   }
 
+  /** The classes whose bridge method check stopped on an unexpected failure and was skipped. */
+  public int getBridgeCheckSkips() {
+    InterfaceValidator current = validator;
+    return current == null ? 0 : current.getBridgeCheckSkips();
+  }
+
   private InterfaceValidator getValidator() {
     // We can't do this on construction, because the Task might not be fully initialized yet
     if (validator == null) {
       validator =
-          new InterfaceValidator(messageKind, javacTask, ruleInfo, inheritedMemberTypesOnly);
+          new InterfaceValidator(
+              messageKind,
+              javacTask,
+              ruleInfo,
+              inheritedMemberTypesOnly,
+              typesFromNonAbiProcessors,
+              untrackedReads);
     }
     return Objects.requireNonNull(validator);
   }
@@ -89,5 +136,23 @@ public class ValidatingTaskListener implements TaskListener {
       compilationUnits.add(e.getCompilationUnit());
     }
     postEnterListener.finished(e);
+    InterfaceValidator current = validator;
+    if (current != null) {
+      if (e.getKind() == TaskEvent.Kind.COMPILATION) {
+        current.finishBridgeChecks();
+      }
+    }
+  }
+
+  /**
+   * Runs the bridge method checks still waiting. A compile runs them when javac finishes the
+   * compilation; tests call this after they only enter sources. A compile that stops before javac
+   * finishes drops the waiting checks: that compile failed, so no ABI is published.
+   */
+  public void finishBridgeChecks() {
+    InterfaceValidator current = validator;
+    if (current != null) {
+      current.finishBridgeChecks();
+    }
   }
 }

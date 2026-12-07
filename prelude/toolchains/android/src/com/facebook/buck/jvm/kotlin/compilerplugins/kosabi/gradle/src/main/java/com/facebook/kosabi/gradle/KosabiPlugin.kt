@@ -1584,12 +1584,16 @@ abstract class KosabiPlugin : Plugin<Project> {
     // execution must not reach into the root project.
     val checkerRecord = KosabiReturnValueStatus.checkerRecordFile(project.rootProject)
 
-    // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: no
-    // bound).
+    // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: one
+    // per 3 GiB of daemon heap for ABIs in the daemon, no bound for ABIs in worker processes).
     val abiSlots =
         KosabiAbiSlots.register(
             project.gradle.sharedServices,
-            KosabiAbiSlots.parse(project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull),
+            KosabiAbiSlots.bound(
+                project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull,
+                project.providers.gradleProperty("kosabi.isolation").getOrElse("daemon"),
+                project.providers.of(DaemonMaxHeap::class.java) {}.get(),
+            ),
         )
     val base =
         Action<KosabiAbiTask> { t ->

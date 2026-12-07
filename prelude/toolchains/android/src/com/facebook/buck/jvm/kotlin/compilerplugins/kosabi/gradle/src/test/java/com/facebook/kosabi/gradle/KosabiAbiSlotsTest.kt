@@ -10,10 +10,13 @@
 
 package com.facebook.kosabi.gradle
 
+import com.sun.management.HotSpotDiagnosticMXBean
+import java.lang.management.ManagementFactory
 import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class KosabiAbiSlotsTest {
@@ -35,6 +38,47 @@ class KosabiAbiSlotsTest {
     for (bad in arrayOf("0", "-8", "n/2", "8.5", "1e3")) {
       assertThrows(IllegalArgumentException::class.java, { KosabiAbiSlots.parse(bad) }, bad)
     }
+  }
+
+  @Test
+  fun inDaemonDefaultIsOneSlotPerThreeGibOfHeap() {
+    val g = 1L shl 30
+    assertEquals(1, KosabiAbiSlots.bound(null, "daemon", 2 * g))
+    assertEquals(1, KosabiAbiSlots.bound(null, "daemon", 4 * g))
+    assertEquals(2, KosabiAbiSlots.bound(null, "daemon", 6 * g))
+    assertEquals(4, KosabiAbiSlots.bound("", "daemon", 12 * g))
+    assertEquals(21, KosabiAbiSlots.bound(null, "daemon", 64 * g))
+    // Parallel GC reports -Xmx6g less one survivor space.
+    assertEquals(2, KosabiAbiSlots.bound(null, "daemon", 6 * g - (256L shl 20)))
+  }
+
+  @Test
+  fun propertyOverridesTheHeapDefault() {
+    assertEquals(8, KosabiAbiSlots.bound("8", "daemon", 6L shl 30))
+    assertEquals(1, KosabiAbiSlots.bound("1", "daemon", 64L shl 30))
+    assertEquals(3, KosabiAbiSlots.bound("3", "process", 6L shl 30))
+    assertThrows(IllegalArgumentException::class.java) {
+      KosabiAbiSlots.bound("0", "daemon", 6L shl 30)
+    }
+  }
+
+  @Test
+  fun noDefaultBoundInWorkerProcessesOrWithoutAHeapLimit() {
+    assertNull(KosabiAbiSlots.bound(null, "process", 6L shl 30))
+    assertNull(KosabiAbiSlots.bound(null, "daemon", Long.MAX_VALUE))
+  }
+
+  @Test
+  fun daemonMaxHeapIsThisJvmsMaxHeapFlag() {
+    val p = ProjectBuilder.builder().build()
+    val flag =
+        ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean::class.java)
+            .getVMOption("MaxHeapSize")
+            .value
+            .toLong()
+    assertEquals(flag, p.providers.of(DaemonMaxHeap::class.java) {}.get())
+    // Runtime.maxMemory() may leave out a survivor space; the flag never does.
+    assertTrue(flag >= Runtime.getRuntime().maxMemory())
   }
 
   @Test

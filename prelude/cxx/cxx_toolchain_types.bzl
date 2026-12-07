@@ -192,32 +192,32 @@ DepTrackingMode = enum(
 
 # In cxx_library, we support a bunch of different types of files (ex. cuda),
 # the toolchain for these follow this common pattern.
-_compiler_fields = [
-    "compiler",
-    "compiler_type",
-    "compiler_flags",
+_compiler_fields = {
+    # Controls cache upload for object files
+    "allow_cache_upload": provider_field(bool | None, default = None),
     # An optional argsfile that contains the preprocessor flags and the compiler flags.
-    "argsfile",  # `cmd_args | None`
-    # An optional argsfile that contains the preprocessor flags and the compiler flags,
-    # formatted for xcode.
-    "argsfile_xcode",  # `cmd_args | None`
+    "argsfile": provider_field(cmd_args | None, default = None),
     # An optional copy of `argsfile` filtered for C++20 module precompilation,
     # as an `argsfile_with_artifacts()` value.
-    "argsfile_precompile",  # `cmd_args | None`
-    "preprocessor",
-    "preprocessor_type",
-    "preprocessor_flags",
-    # Controls cache upload for object files
-    "allow_cache_upload",
-    "supports_two_phase_compilation",
-    "compiler_with_wrapper",
-    "supports_content_based_paths",
-]
+    "argsfile_precompile": provider_field(cmd_args | None, default = None),
+    # An optional argsfile that contains the preprocessor flags and the compiler flags,
+    # formatted for xcode.
+    "argsfile_xcode": provider_field(cmd_args | None, default = None),
+    "compiler": provider_field(RunInfo | None, default = None),
+    "compiler_flags": provider_field(CmdArgsInput | None, default = None),
+    "compiler_type": provider_field(str | None, default = None),
+    "compiler_with_wrapper": provider_field(RunInfo | None, default = None),
+    "preprocessor": provider_field(RunInfo | None, default = None),
+    "preprocessor_flags": provider_field(CmdArgsInput | None, default = None),
+    "preprocessor_type": provider_field(str | None, default = None),
+    "supports_content_based_paths": provider_field(bool | None, default = None),
+    "supports_two_phase_compilation": provider_field(bool | None, default = None),
+}
 
 AsCompilerInfo = provider(fields = _compiler_fields)
 AsmCompilerInfo = provider(fields = _compiler_fields)
 CCompilerInfo = provider(fields = _compiler_fields)
-CudaCompilerInfo = provider(fields = _compiler_fields + ["compiler_for_dryrun"])
+CudaCompilerInfo = provider(fields = _compiler_fields | {"compiler_for_dryrun": provider_field(RunInfo | None, default = None)})
 CvtresCompilerInfo = provider(fields = _compiler_fields)
 CxxCompilerInfo = provider(fields = _compiler_fields)
 HipCompilerInfo = provider(fields = _compiler_fields)

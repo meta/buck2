@@ -49,6 +49,8 @@ def _read_package_value_from_string_impl(_ctx):
     # Read package values using a package string
     value = bxl.read_package_value("root//sub_dir", "test.key")
     asserts.equals(value, "inner_value")
+    asserts.equals(bxl.read_package_value("//sub_dir", "test.key"), "inner_value")
+    asserts.equals(bxl.read_package_value("@root//sub_dir", "test.key"), "inner_value")
 
     dict_value = bxl.read_package_value("root//sub_dir", "test.dict")
     asserts.equals(dict_value["name"], "inner_dict")
@@ -275,3 +277,29 @@ def _lazy_mixed_batch(ctx):
     asserts.equals(results[4].unwrap(), {"name": "inner_dict", "value": 100})
 
 lazy_mixed_batch = bxl_main(impl = _lazy_mixed_batch, cli_args = {})
+
+def _read_absolute_paths(ctx):
+    for package, key, expected in [
+        ("root//", "test.key", "root_value"),
+        ("root//sub_dir", "test.key", "inner_value"),
+        ("root//sub_dir/nested", "test.key", "inner_value"),
+        ("root//sub_dir", "test.dict", {"name": "inner_dict", "value": 100}),
+        ("nested//", "test.cell", "nested"),
+        ("root//", "test.non_exist_key", None),
+    ]:
+        directory = ctx.fs.abs_path_unsafe(package)
+        for path in [directory, directory + "//."]:
+            asserts.equals(expected, bxl.read_package_value(path, key))
+            asserts.equals(expected, ctx.lazy.read_package_value(path, key).resolve())
+
+read_absolute_paths = bxl_main(impl = _read_absolute_paths, cli_args = {})
+
+def _read_outside_path(ctx):
+    bxl.read_package_value(ctx.fs.abs_path_unsafe("root//") + "/..", "test.key")
+
+read_outside_path = bxl_main(impl = _read_outside_path, cli_args = {})
+
+def _lazy_read_outside_path(ctx):
+    ctx.lazy.read_package_value(ctx.fs.abs_path_unsafe("root//") + "/..", "test.key").resolve()
+
+lazy_read_outside_path = bxl_main(impl = _lazy_read_outside_path, cli_args = {})

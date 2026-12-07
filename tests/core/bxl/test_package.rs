@@ -127,3 +127,23 @@ async fn test_lazy_mixed_package_reads(buck: &Buck) -> anyhow::Result<()> {
     buck.bxl(&["//package.bxl:lazy_mixed_batch"]).await?;
     Ok(())
 }
+
+#[buck_test]
+async fn test_read_absolute_package_paths(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//package.bxl:read_absolute_paths"]).await?;
+    Ok(())
+}
+
+#[buck_test]
+async fn test_read_absolute_path_outside_project(buck: &Buck) -> anyhow::Result<()> {
+    for target in [
+        "//package.bxl:read_outside_path",
+        "//package.bxl:lazy_read_outside_path",
+    ] {
+        buck.bxl(&[target])
+            .await
+            .expect_failure()
+            .assert_stderr_matches("relativize path");
+    }
+    Ok(())
+}

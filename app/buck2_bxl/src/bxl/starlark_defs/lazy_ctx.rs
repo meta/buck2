@@ -97,8 +97,8 @@ impl<'v> StarlarkLazyCtx<'v> {
 impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {
     /// Read PACKAGE metadata lazily, including inherited values.
     ///
-    /// Accepts a `PackagePath` or a cell-qualified string, as in
-    /// `bxl.read_package_value()`. Missing keys resolve to `None`. Evaluates
+    /// Accepts a `PackagePath`, a cell-qualified string, or an absolute directory
+    /// path, as in `bxl.read_package_value()`. Missing keys resolve to `None`. Evaluates
     /// PACKAGE files without loading BUCK files or configuring targets.
     ///
     /// Use `.catch()` to capture errors in the PACKAGE or its ancestors:
@@ -117,7 +117,7 @@ impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {
         #[starlark(require = pos)] key: &str,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
-        let package = package_path.pkg(this.ctx.cell_alias_resolver())?;
+        let package = package_path.pkg(&this.ctx)?;
         let key = MetadataKeyRef::new(key)
             .map_err(buck2_error::Error::from)?
             .to_owned();

@@ -35,6 +35,14 @@ internal object KosabiWorkerHeap {
   fun parallel(abiBound: Int?, maxWorkers: Int): Int = minOf(abiBound ?: maxWorkers, maxWorkers)
 
   /**
+   * The default compile servers under `kosabi.isolation=worker`: one per 2 x [MAX] of
+   * [physicalMemory], so the pool at its default heap holds at most half the machine, and at most
+   * [maxWorkers].
+   */
+  fun defaultSlots(maxWorkers: Int, physicalMemory: Long): Int =
+      (physicalMemory / (2 * MAX)).coerceIn(1L, maxOf(1, maxWorkers).toLong()).toInt()
+
+  /**
    * The `-Xmx` value: the property when it is set, else `<MiB>m` for [physicalMemory] / (2 x
    * [parallel]) within [MIN]..[MAX].
    */

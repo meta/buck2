@@ -1587,21 +1587,30 @@ abstract class KosabiPlugin : Plugin<Project> {
     // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: one
     // per 3 GiB of daemon heap for ABIs in the daemon, no bound for ABIs in worker processes).
     val isolation = project.providers.gradleProperty("kosabi.isolation").getOrElse("daemon")
+    val outOfDaemon = isolation == "process" || isolation == "worker"
+    // Read only outside the daemon: the machine's memory is then a configuration input.
+    val physicalMemory =
+        if (outOfDaemon) project.providers.of(PhysicalMemory::class.java) {}.get() else 0L
+    val boundProperty = project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull
+    val maxWorkers = project.gradle.startParameter.maxWorkerCount
     val abiBound =
-        KosabiAbiSlots.bound(
-            project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull,
-            isolation,
-            project.providers.of(DaemonMaxHeap::class.java) {}.get(),
-        )
+        if (isolation == "worker" && KosabiAbiSlots.parse(boundProperty) == null) {
+          KosabiWorkerHeap.defaultSlots(maxWorkers, physicalMemory)
+        } else {
+          KosabiAbiSlots.bound(
+              boundProperty,
+              isolation,
+              project.providers.of(DaemonMaxHeap::class.java) {}.get(),
+          )
+        }
     val abiSlots = KosabiAbiSlots.register(project.gradle.sharedServices, abiBound)
-    // Read only under process isolation: the machine's memory is then a configuration input.
     val workerHeap =
-        if (isolation != "process") ""
+        if (!outOfDaemon) ""
         else
             KosabiWorkerHeap.heap(
                 project.providers.gradleProperty(KosabiWorkerHeap.PROPERTY).orNull,
-                KosabiWorkerHeap.parallel(abiBound, project.gradle.startParameter.maxWorkerCount),
-                project.providers.of(PhysicalMemory::class.java) {}.get(),
+                KosabiWorkerHeap.parallel(abiBound, maxWorkers),
+                physicalMemory,
             )
     val base =
         Action<KosabiAbiTask> { t ->
@@ -1683,6 +1692,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           }
           t.isolation.set(isolation)
           t.workerHeap.set(workerHeap)
+          t.workerSlots.set(abiBound ?: maxWorkers)
           t.unreadableDeclarations.set(false)
           t.unreadableDeclarationsExplicit.set(false)
           t.rootDir.set(project.rootDir)

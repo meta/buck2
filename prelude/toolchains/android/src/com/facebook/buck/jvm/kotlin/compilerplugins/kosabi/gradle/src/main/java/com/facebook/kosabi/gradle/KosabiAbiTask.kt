@@ -260,8 +260,11 @@ abstract class KosabiAbiTask : DefaultTask() {
   /** "process" (default): reused worker JVMs. "classloader": inside the Gradle daemon. */
   @get:Internal abstract val isolation: Property<String>
 
-  /** The `-Xmx` of the worker processes under `isolation` "process" ([KosabiWorkerHeap]). */
+  /** The `-Xmx` of the worker processes under `isolation` "process" or "worker". */
   @get:Internal abstract val workerHeap: Property<String>
+
+  /** The compile servers of the pool under `isolation` "worker" ([KosabiCompileWorkers]). */
+  @get:Internal abstract val workerSlots: Property<Int>
 
   @get:OutputFile abstract val abiJar: RegularFileProperty
 
@@ -364,7 +367,8 @@ abstract class KosabiAbiTask : DefaultTask() {
   @TaskAction
   fun run() {
     // "daemon" (default): run in the Gradle daemon with a JVM-wide cached compiler classloader.
-    // "process": the same, inside reused Gradle worker processes.
+    // "process": the same, inside reused Gradle worker processes. "worker": in the daemon, with
+    // each kotlinc run in a long-lived compile server.
     val queue: WorkQueue =
         if (isolation.get() == "process") processQueue() else getWorkerExecutor().noIsolation()
     for (f in substitutionFallbacks.get()) {
@@ -478,6 +482,9 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.declarationJdkVersion.set(declarationJdkVersion)
       p.abiJar.set(abiJar)
       p.abiDir.set(abiDir)
+      p.isolation.set(isolation)
+      p.workerSlots.set(workerSlots)
+      p.workerHeap.set(workerHeap)
       p.workDir.set(workDir)
     }
   }

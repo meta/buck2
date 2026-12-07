@@ -180,7 +180,7 @@ classpath carries the declarations' classes probes its `k2-jvm-abi-gen.jar` as m
 | `kosabi.javaAbi` | `javac` | `stripped`: the Java part of a mixed module's ABI is compiled from body-stripped sources |
 | `kosabi.classAbi` | `false` | compiles also write JetBrains' class ABI, and CompareABI compares against it |
 | `kosabi.draft` | `false` | every ABI is a tolerant draft; its warnings list what keeps a module from a flat ABI |
-| `kosabi.isolation` | `daemon` | `process`: run Kosabi in Gradle worker processes |
+| `kosabi.isolation` | `daemon` | `process`: run Kosabi in Gradle worker processes (Gradle stops them after every build); `worker`: run each kotlinc and javac call in a long-lived compile server, one per ABI slot (default slots: memory / 16 GiB, at most Gradle's max workers), which keeps its compiler loaded and JIT-compiled across builds and exits after 2 h idle or once every Gradle daemon it served has exited; the servers listen on `rw-------` Unix-domain sockets in `<java.io.tmpdir>/kosabi-<user>/`, a directory that must be `rwx------`, and serve only their own user (`SO_PEERCRED`: Linux and macOS JDKs; elsewhere `worker` fails) |
 | `kosabi.maxParallelAbis` | daemon heap / 3 GiB (at least 1); no bound with `kosabi.isolation=process` | at most N Kosabi ABI tasks run at once (a shared build service with `maxParallelUsages = N`); a large N removes the bound |
 | `kosabi.workerHeap` | memory / (2 x parallel ABIs), within 3 GiB..8 GiB | `-Xmx` of the worker processes under `kosabi.isolation=process` (`8g`, `6144m`: a size in `m` or `g`); parallel ABIs is the smaller of `kosabi.maxParallelAbis` and Gradle's max workers |
 | `kosabi.firstCompiles` | `3` | settings plugin: how many of the largest compiles to request first |

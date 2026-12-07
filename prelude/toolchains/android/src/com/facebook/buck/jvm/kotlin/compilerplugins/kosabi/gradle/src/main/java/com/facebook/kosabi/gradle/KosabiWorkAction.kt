@@ -138,6 +138,14 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
 
     val abiDir: DirectoryProperty
 
+    /** `kosabi.isolation`: "worker" sends each kotlinc run to a [KosabiCompileWorkers] slot. */
+    val isolation: Property<String>
+
+    /** The slots and the `-Xmx` of the "worker" pool. */
+    val workerSlots: Property<Int>
+
+    val workerHeap: Property<String>
+
     val workDir: DirectoryProperty
   }
 
@@ -888,10 +896,6 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       }
       sourcepath = root.toString()
     }
-    val javac = ToolProvider.getSystemJavaCompiler()
-    if (javac == null) {
-      throw GradleException("kosabi: no system Java compiler for the Java sources")
-    }
     val args = ArrayList(listOf("-proc:none", "-implicit:none", "-nowarn"))
     if (sourcepath != null) {
       args.add("-sourcepath")
@@ -908,9 +912,24 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     )
     args.addAll(p.javacArgs.get())
     args.addAll(sources)
-    val bytes = ByteArrayOutputStream()
-    val code = javac.run(null, bytes, bytes, *args.toTypedArray())
-    val log = bytes.toString(StandardCharsets.UTF_8)
+    val code: Int
+    val log: String
+    if (p.isolation.get() == "worker") {
+      val r = KosabiCompileWorkers.javac(workerPool(), args)
+      if (r.code == CompileProtocol.NOT_RUN) {
+        throw GradleException("kosabi: cannot run javac:\n${r.log}")
+      }
+      code = r.code
+      log = r.log
+    } else {
+      val javac = ToolProvider.getSystemJavaCompiler()
+      if (javac == null) {
+        throw GradleException("kosabi: no system Java compiler for the Java sources")
+      }
+      val bytes = ByteArrayOutputStream()
+      code = javac.run(null, bytes, bytes, *args.toTypedArray())
+      log = bytes.toString(StandardCharsets.UTF_8)
+    }
     write(work.resolve("javac.log"), args.joinToString("\n") + "\n---\n" + log)
     write(work.resolve("javac.ms"), ((System.nanoTime() - t0) / 1_000_000).toString())
     if (code != 0) {
@@ -976,33 +995,43 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     return args
   }
 
-  private fun compile(step: String, args: List<String>, doneMarker: String, work: Path) {
-    val t0 = System.nanoTime()
-    val loaded = CompilerLoaders.load(ArrayList(parameters.compilerClasspath.files))
-    val cl = loaded.loader
+  private fun workerPool(): KosabiCompileWorkers.Pool =
+      KosabiCompileWorkers.pool(parameters.workerSlots.get(), parameters.workerHeap.get())
+
+  private fun writeLoader(work: Path, step: String, fresh: Boolean, count: Int, pid: Long) {
     write(
         work.resolve("$step.loader"),
-        (if (loaded.fresh) "created" else "reused") +
-            " one of " +
-            loaded.count +
-            " in process " +
-            ProcessHandle.current().pid() +
-            "\n",
+        (if (fresh) "created" else "reused") + " one of " + count + " in process " + pid + "\n",
     )
-    val bytes = ByteArrayOutputStream()
+  }
+
+  private fun compile(step: String, args: List<String>, doneMarker: String, work: Path) {
+    val t0 = System.nanoTime()
+    val classpath = ArrayList(parameters.compilerClasspath.files)
     val code: Int
-    try {
-      PrintStream(bytes, true, StandardCharsets.UTF_8).use { err ->
-        val k2 = Class.forName("org.jetbrains.kotlin.cli.jvm.K2JVMCompiler", true, cl)
-        val compiler = k2.getDeclaredConstructor().newInstance()
-        val exec = k2.getMethod("exec", PrintStream::class.java, Array<String>::class.java)
-        val exit = exec.invoke(compiler, err, args.toTypedArray())
-        code = exit.javaClass.getMethod("getCode").invoke(exit) as Int
+    val log: String
+    if (parameters.isolation.get() == "worker") {
+      val r = KosabiCompileWorkers.run(workerPool(), classpath, args)
+      if (r.code == CompileProtocol.NOT_RUN) {
+        throw GradleException("kosabi: cannot run kotlinc for $step:\n${r.log}")
       }
-    } catch (e: ReflectiveOperationException) {
-      throw GradleException("kosabi: cannot run kotlinc for $step", e)
+      writeLoader(work, step, r.fresh, r.loaders, r.pid)
+      code = r.code
+      log = r.log
+    } else {
+      val loaded = CompilerLoaders.load(classpath)
+      writeLoader(work, step, loaded.fresh, loaded.count, ProcessHandle.current().pid())
+      val bytes = ByteArrayOutputStream()
+      try {
+        code =
+            PrintStream(bytes, true, StandardCharsets.UTF_8).use { err ->
+              Kotlinc.exec(loaded.loader, err, args)
+            }
+      } catch (e: ReflectiveOperationException) {
+        throw GradleException("kosabi: cannot run kotlinc for $step", e)
+      }
+      log = bytes.toString(StandardCharsets.UTF_8)
     }
-    val log = bytes.toString(StandardCharsets.UTF_8)
     write(work.resolve("$step.log"), args.joinToString("\n") + "\n---\n" + log)
     write(work.resolve("$step.ms"), ((System.nanoTime() - t0) / 1_000_000).toString())
     val ok = code == 0 || (code == 2 && log.contains(doneMarker))

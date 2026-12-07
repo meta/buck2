@@ -57,6 +57,26 @@ abstract class KosabiAbiSlots : BuildService<BuildServiceParameters.None> {
       return n
     }
 
+    /** Below this daemon heap, ABIs default to `kosabi.isolation=worker`. */
+    internal const val WORKER_BELOW: Long = 12L shl 30
+
+    /**
+     * The default `kosabi.isolation`: `worker` below [WORKER_BELOW] of daemon heap, where in-daemon
+     * ABI compiles crowd the daemon's own work out of its heap; `daemon` above, where they run warm
+     * at no such cost. Always `daemon` on Windows, and where the JVM cannot check the user of a
+     * compile server's peer ([KosabiCompileServer.peerCredentials]).
+     */
+    internal fun defaultIsolation(
+        daemonMaxHeap: Long,
+        osName: String = System.getProperty("os.name"),
+        peerCredentials: Boolean = KosabiCompileServer.peerCredentials,
+    ): String =
+        if (daemonMaxHeap < WORKER_BELOW && !osName.startsWith("Windows") && peerCredentials) {
+          "worker"
+        } else {
+          "daemon"
+        }
+
     /**
      * The bound for a build: the property when it is set; else, for ABIs in the daemon, one slot
      * per [HEAP_PER_ABI] of [daemonMaxHeap] (at least one); else, under `kosabi.isolation=process`

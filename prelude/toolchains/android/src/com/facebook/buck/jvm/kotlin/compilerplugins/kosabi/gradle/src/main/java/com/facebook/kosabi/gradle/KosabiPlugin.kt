@@ -1586,7 +1586,11 @@ abstract class KosabiPlugin : Plugin<Project> {
 
     // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: one
     // per 3 GiB of daemon heap for ABIs in the daemon, no bound for ABIs in worker processes).
-    val isolation = project.providers.gradleProperty("kosabi.isolation").getOrElse("daemon")
+    val daemonMaxHeap = project.providers.of(DaemonMaxHeap::class.java) {}.get()
+    val isolation =
+        project.providers
+            .gradleProperty("kosabi.isolation")
+            .getOrElse(KosabiAbiSlots.defaultIsolation(daemonMaxHeap))
     val outOfDaemon = isolation == "process" || isolation == "worker"
     // Read only outside the daemon: the machine's memory is then a configuration input.
     val physicalMemory =
@@ -1600,7 +1604,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           KosabiAbiSlots.bound(
               boundProperty,
               isolation,
-              project.providers.of(DaemonMaxHeap::class.java) {}.get(),
+              daemonMaxHeap,
           )
         }
     val abiSlots = KosabiAbiSlots.register(project.gradle.sharedServices, abiBound)

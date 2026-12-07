@@ -69,6 +69,28 @@ class KosabiAbiSlotsTest {
   }
 
   @Test
+  fun smallDaemonHeapsDefaultToCompileServers() {
+    val g = 1L shl 30
+    assertEquals("worker", KosabiAbiSlots.defaultIsolation(6 * g, "Linux", true))
+    assertEquals("worker", KosabiAbiSlots.defaultIsolation(12 * g - 1, "Mac OS X", true))
+    assertEquals("daemon", KosabiAbiSlots.defaultIsolation(12 * g, "Linux", true))
+    assertEquals("daemon", KosabiAbiSlots.defaultIsolation(64 * g, "Linux", true))
+    assertEquals("daemon", KosabiAbiSlots.defaultIsolation(Long.MAX_VALUE, "Linux", true))
+  }
+
+  @Test
+  fun windowsAndJvmsWithoutPeerCredentialsDefaultToTheDaemon() {
+    val g = 1L shl 30
+    assertEquals("daemon", KosabiAbiSlots.defaultIsolation(6 * g, "Windows 11", true))
+    assertEquals("daemon", KosabiAbiSlots.defaultIsolation(6 * g, "Windows Server 2022", false))
+    assertEquals("daemon", KosabiAbiSlots.defaultIsolation(6 * g, "Mac OS X", false))
+    assertEquals(
+        if (System.getProperty("os.name").startsWith("Windows")) "daemon" else "worker",
+        KosabiAbiSlots.defaultIsolation(6 * g),
+    )
+  }
+
+  @Test
   fun daemonMaxHeapIsThisJvmsMaxHeapFlag() {
     val p = ProjectBuilder.builder().build()
     val flag =

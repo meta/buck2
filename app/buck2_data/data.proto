@@ -338,6 +338,42 @@ message PageOutSummary {
   optional int64 daemon_idle_evicted_bytes = 47;
   optional int64 daemon_idle_eviction_resident_bytes_freed = 48;
   optional int64 daemon_idle_eviction_allocated_bytes_freed = 49;
+  /// When a command asked this page-out to stop, in milliseconds from the
+  /// start of the page-out, as `duration_ms` counts them; 0 if the command
+  /// asked before then. What follows it, up to `duration_ms`, is the time the
+  /// page-out took to stop. Absent unless `cancelled`.
+  optional uint64 cancel_requested_at_ms = 50;
+  /// When the steps of the page-out ended, in the order they run and in the
+  /// same milliseconds. A cancelled page-out goes through all of them after
+  /// the first. Absent for a step that the page-out did not reach, and all
+  /// absent if it had nothing to write or failed.
+  ///
+  /// The values to write were collected, and the workers started on them.
+  optional uint64 writing_started_at_ms = 51;
+  /// No worker was left serializing a value or handing a row to the store.
+  optional uint64 workers_stopped_at_ms = 52;
+  /// The task that pages out, while the workers run, the values whose rows
+  /// have committed had finished its last round.
+  optional uint64 evictor_stopped_at_ms = 53;
+  /// Of a cancelled page-out only: the store was told to drop the rows it
+  /// had not written.
+  optional uint64 rows_dropped_at_ms = 54;
+  /// Of a cancelled page-out only: the values whose rows had committed by
+  /// then were paged out, and their arcs bound to their rows.
+  optional uint64 cancel_committed_at_ms = 55;
+  /// The store had no row left to write: what was queued was committed, or
+  /// the write that was in progress when a cancelled page-out dropped the
+  /// rest.
+  optional uint64 rows_flushed_at_ms = 56;
+  /// The values whose rows had committed were paged out, and the arcs bound
+  /// to their rows.
+  optional uint64 values_committed_at_ms = 57;
+  /// The record of the arcs written was freed.
+  optional uint64 arcs_dropped_at_ms = 58;
+  /// The store's caches were released and its size measured. What is left of
+  /// `duration_ms` goes to the deferred writes, the reclaim and the purge of
+  /// freed memory.
+  optional uint64 storage_finished_at_ms = 59;
 }
 
 // An event that represents a single point in time.

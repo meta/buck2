@@ -68,6 +68,7 @@ use dice::EvictionSnapshot;
 use dice::EvictionStrategy;
 use dice::PagableNodeCounts;
 use dice::PageOutCancel;
+use dice::PageOutTimes;
 use dice::ReclaimOptions;
 use dice::StorageIoSnapshot;
 use dupe::Dupe;
@@ -395,12 +396,14 @@ impl PagingWork {
     }
 }
 
+/// Returns when the steps of the page-out ended, if `work` has one.
 async fn run_paging(
     dice: &Arc<Dice>,
     gate: &EvictionGate,
     cancelled: PageOutCancel,
     work: PagingWork,
-) -> buck2_error::Result<()> {
+) -> buck2_error::Result<PageOutTimes> {
+    let mut page_out_times = PageOutTimes::default();
     if matches!(work, PagingWork::PageOut | PagingWork::PageOutAndReclaim) {
         if buck2_env!("BUCK2_TEST_FAIL_PAGE_OUT", bool, applicability = testing).unwrap() {
             return Err(buck2_error::buck2_error!(
@@ -415,7 +418,8 @@ async fn run_paging(
             Some(storage) => gate.dep_file_entries_to_page_out(&storage),
             None => Vec::new(),
         };
-        dice.page_out_cancellable(cancelled, dep_file_entries)
+        page_out_times = dice
+            .page_out_cancellable(cancelled, dep_file_entries)
             .await
             .map_err(|e| from_any_with_tag(e, ErrorTag::Environment))?;
         // Deferred writes need their own disk backing before eviction. Packing them here
@@ -447,7 +451,7 @@ async fn run_paging(
         OffGraphEvictions::default()
     };
     if work == PagingWork::Reclaim && reclaimed == 0 && off_graph == OffGraphEvictions::default() {
-        return Ok(());
+        return Ok(page_out_times);
     }
 
     // Drain queued state changes before returning freed memory to the OS.
@@ -456,7 +460,7 @@ async fn run_paging(
         compact_after_eviction(dice, cancelled).await;
     }
     memory::purge_jemalloc()?;
-    Ok(())
+    Ok(page_out_times)
 }
 
 /// Lock-free state of the background idle page-out, doubling as the single-flight
@@ -473,6 +477,10 @@ const CANCELLED: u8 = 2;
 /// Notified when an idle page-out finishes, so `status --wait` can await it
 /// instead of polling.
 static PAGE_OUT_DONE: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+/// When a command last asked an idle page-out to stop. The page-out that finds itself
+/// cancelled is the one that was asked: only one runs at a time.
+static PAGE_OUT_CANCEL_REQUESTED: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Set when an idle page-out returns an error. Once set, no further idle
 /// page-outs are scheduled for the rest of this daemon's lifetime.
@@ -551,7 +559,12 @@ pub(crate) async fn wait_for_idle_page_out() {
 /// `triggers_idle_page_out`), by the manual page-out / page-in subcommands, and by
 /// the page-out itself when its tenant generation is evicted.
 pub(crate) fn cancel_active_page_out() {
-    let _ = PAGE_OUT.compare_exchange(RUNNING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed);
+    if PAGE_OUT
+        .compare_exchange(RUNNING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        *PAGE_OUT_CANCEL_REQUESTED.lock() = Some(Instant::now());
+    }
 }
 
 /// Cancel the in-progress idle page-out, if any, and wait for it to finish.
@@ -788,6 +801,7 @@ async fn paging_measured(
     let start = Instant::now();
     let result = run_paging(dice, gate, cancelled, work).await;
     let duration_ms = (Instant::now() - start).as_millis() as u64;
+    let times = result.as_ref().copied().unwrap_or_default();
     let (resident_bytes_after, allocated_bytes_after, db_size_bytes_after) =
         page_out_memory_snapshot(dice);
     let starlark_serialization_state_bytes_after =
@@ -811,7 +825,7 @@ async fn paging_measured(
         .zip(evictions_before)
         .map(|(after, before)| after.since(before));
     let error = match &result {
-        Ok(()) => None,
+        Ok(_) => None,
         Err(e) => Some(e.into()),
     };
     // Read after `run_paging` has drained the state queue, so every eviction it
@@ -821,12 +835,19 @@ async fn paging_measured(
         .paged_out_node_total()
         .zip(nodes_before)
         .map_or(0, |(after, before)| after.saturating_sub(before));
+    let was_cancelled = cancelled();
+    // A manual page-out is never cancelled, and so does not read the time of an idle one.
+    let cancel_requested = was_cancelled
+        .then(|| *PAGE_OUT_CANCEL_REQUESTED.lock())
+        .flatten();
+    let at_ms =
+        |at: Option<Instant>| at.map(|at| at.saturating_duration_since(start).as_millis() as u64);
     let mut summary = buck2_data::PageOutSummary {
         metadata: metadata::collect(dispatcher.daemon_id()),
         command_uuid: Some(dispatcher.trace_id().to_string()),
         paged_out_count,
         duration_ms,
-        cancelled: cancelled(),
+        cancelled: was_cancelled,
         error,
         resident_bytes_before,
         resident_bytes_after,
@@ -871,9 +892,19 @@ async fn paging_measured(
         daemon_idle_evicted_bytes: None,
         daemon_idle_eviction_resident_bytes_freed: None,
         daemon_idle_eviction_allocated_bytes_freed: None,
+        cancel_requested_at_ms: at_ms(cancel_requested),
+        writing_started_at_ms: at_ms(times.writing_started),
+        workers_stopped_at_ms: at_ms(times.workers_stopped),
+        evictor_stopped_at_ms: at_ms(times.evictor_stopped),
+        rows_dropped_at_ms: at_ms(times.rows_dropped),
+        cancel_committed_at_ms: at_ms(times.cancel_committed),
+        rows_flushed_at_ms: at_ms(times.rows_flushed),
+        values_committed_at_ms: at_ms(times.values_committed),
+        arcs_dropped_at_ms: at_ms(times.arcs_dropped),
+        storage_finished_at_ms: at_ms(times.finished),
     };
     set_idle_evictions(&mut summary, gate.idle_evictions());
-    (result, summary)
+    (result.map(|_| ()), summary)
 }
 
 /// The `buck2_page_outs` row for a command that evicted backed values or paged values in but
@@ -1303,6 +1334,7 @@ fn page_out_memory_snapshot(dice: &Arc<Dice>) -> (Option<u64>, Option<u64>, Opti
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Instant;
 
     use buck2_data::PageOutStarted;
     use buck2_hash::IntentionallyStdHashMap;
@@ -1312,6 +1344,7 @@ mod tests {
 
     use super::EvictionGate;
     use super::IdleEvictions;
+    use super::PAGE_OUT_CANCEL_REQUESTED;
     use super::PageOutGuard;
     use super::PageOutThresholds;
     use super::PagingWork;
@@ -1359,7 +1392,10 @@ mod tests {
         let guard = PageOutGuard::acquire().expect("initial page-out should acquire the guard");
         for cancelled in [false, true] {
             if cancelled {
+                let before = Instant::now();
                 cancel_active_page_out();
+                let requested = *PAGE_OUT_CANCEL_REQUESTED.lock();
+                assert!(requested.is_some_and(|requested| requested >= before));
             }
             for _ in 0..2 {
                 assert!(PageOutGuard::acquire().is_none());
@@ -1370,6 +1406,13 @@ mod tests {
 
         drop(guard);
         assert!(!page_out_in_progress());
+        let requested = *PAGE_OUT_CANCEL_REQUESTED.lock();
+        cancel_active_page_out();
+        assert_eq!(
+            *PAGE_OUT_CANCEL_REQUESTED.lock(),
+            requested,
+            "no page-out is running, so none was asked to stop"
+        );
 
         let next = PageOutGuard::acquire().expect("guard should be released after page-out");
         assert!(!page_out_cancelled());

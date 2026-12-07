@@ -1626,6 +1626,32 @@ async fn test_page_out_command_reports_summary(buck: &Buck) -> anyhow::Result<()
         field("db_size_bytes_after")? >= field("db_size_bytes_before")?,
         "the pagable store shrank across a page-out: {summary}"
     );
+    // When the steps ended, in the order they run and within the page-out.
+    let steps = [
+        "writing_started_at_ms",
+        "workers_stopped_at_ms",
+        "evictor_stopped_at_ms",
+        "rows_flushed_at_ms",
+        "values_committed_at_ms",
+        "arcs_dropped_at_ms",
+        "storage_finished_at_ms",
+        "duration_ms",
+    ];
+    let times = steps
+        .into_iter()
+        .map(field)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    assert!(times.is_sorted(), "steps out of order: {summary}");
+    for of_a_cancel in [
+        "cancel_requested_at_ms",
+        "rows_dropped_at_ms",
+        "cancel_committed_at_ms",
+    ] {
+        assert!(
+            summary[of_a_cancel].is_null(),
+            "nothing asked the page-out to stop: {summary}"
+        );
+    }
     Ok(())
 }
 

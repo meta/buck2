@@ -322,33 +322,33 @@ CxxToolchainInfo = provider(
         "as_compiler_info": provider_field(AsCompilerInfo | None, default = None),
         "asm_compiler_info": provider_field(AsmCompilerInfo | None, default = None),
         "binary_utilities_info": provider_field(BinaryUtilitiesInfo | None, default = None),
-        "bolt_enabled": provider_field(typing.Any, default = None),
+        "bolt_enabled": provider_field(bool | None, default = None),
         "c_compiler_info": provider_field(CCompilerInfo | None, default = None),
         # Maps cell names to their repo-relative path prefix. Used by coverage
         # prefix maps to translate cell-relative paths to repo-relative paths.
         # e.g. {"fbcode": "fbcode"} means cell "fbcode" maps to the "fbcode/"
         # subdirectory. Cells not in the map are assumed to be the repo root.
         "cell_to_path_prefix_map": provider_field(dict[str, str], default = {}),
-        "clang_llvm_statistics": provider_field(typing.Any, default = None),
-        "clang_remarks": provider_field(typing.Any, default = None),
+        "clang_llvm_statistics": provider_field(bool | None, default = None),
+        "clang_remarks": provider_field(str | None, default = None),
         # Produce a time profiler JSON report by calling clang with `-ftime-trace`.
         "clang_trace": provider_field(bool, default = False),
-        "compiler_flavor_flags": provider_field(typing.Any, default = {}),
+        "compiler_flavor_flags": provider_field(dict[str, list[str]], default = {}),
         # Per-language compile-flavor flags: flavor -> `lang_compiler` key
         # (e.g. "c_cpp_output") -> flags. Unlike `compiler_flavor_flags`,
         # these apply only to matching languages.
-        "compiler_flavor_lang_compiler_flags": provider_field(typing.Any, default = {}),
-        "cpp_dep_tracking_mode": provider_field(typing.Any, default = None),
+        "compiler_flavor_lang_compiler_flags": provider_field(dict[str, dict[str, list[str]]], default = {}),
+        "cpp_dep_tracking_mode": provider_field(DepTrackingMode | None, default = None),
         "cuda_compiler_info": provider_field(CudaCompilerInfo | None, default = None),
-        "cuda_dep_tracking_mode": provider_field(typing.Any, default = None),
+        "cuda_dep_tracking_mode": provider_field(DepTrackingMode | None, default = None),
         "cvtres_compiler_info": provider_field(CvtresCompilerInfo | None, default = None),
         "cxx_compiler_info": provider_field(CxxCompilerInfo | None, default = None),
-        "cxx_error_handler": provider_field(typing.Any, default = None),
+        "cxx_error_handler": provider_field(typing.Callable[[ActionErrorCtx], list[ActionSubError]] | None, default = None),
         "default_deps": provider_field(list[Dependency], default = []),
-        "dumpbin_toolchain_path": provider_field(typing.Any, default = None),
-        "gcno_files": provider_field(typing.Any, default = None),
-        "header_mode": provider_field(typing.Any, default = None),
-        "headers_as_raw_headers_mode": provider_field(typing.Any, default = None),
+        "dumpbin_toolchain_path": provider_field(Artifact | None, default = None),
+        "gcno_files": provider_field(bool | str | None, default = None),
+        "header_mode": provider_field(HeaderMode | None, default = None),
+        "headers_as_raw_headers_mode": provider_field(HeadersAsRawHeadersMode | None, default = None),
         "hip_compiler_info": provider_field(HipCompilerInfo | None, default = None),
         # See prelude/cxx/hip_debug_extract.bzl. `hip_debug_extract` is the
         # wrapper RunInfo (None on unsupported ROCm).
@@ -356,11 +356,11 @@ CxxToolchainInfo = provider(
         "hip_device_debug_extract": provider_field(bool, default = False),
         "hip_gpu_archs": provider_field(list[str], default = []),
         "internal_tools": provider_field(CxxInternalTools),
-        "libclang": provider_field(typing.Any, default = None),
+        "libclang": provider_field(Dependency | None, default = None),
         "linker_info": provider_field(LinkerInfo | None, default = None),
         "lipo": provider_field(RunInfo | None, default = None),
         "llvm_cgdata": provider_field(RunInfo | None, default = None),
-        "llvm_link": provider_field(typing.Any, default = None),
+        "llvm_link": provider_field(RunInfo | None, default = None),
         # Whether a top-level binary's unpacked external debug info (e.g.
         # split-dwarf .dwo files) is materialized as part of building it, via
         # DefaultInfo.other_outputs. When False, it can still be materialized
@@ -369,19 +369,19 @@ CxxToolchainInfo = provider(
         "minimum_os_version": provider_field(str | None, default = None),
         "objc_compiler_info": provider_field(ObjcCompilerInfo | None, default = None),
         "objcxx_compiler_info": provider_field(ObjcxxCompilerInfo | None, default = None),
-        "object_format": provider_field(typing.Any, default = None),
+        "object_format": provider_field(CxxObjectFormat | None, default = None),
         "pass_plugin": provider_field(Artifact | None, default = None),
-        "pic_behavior": provider_field(typing.Any, default = None),
-        "raw_headers_as_headers_mode": provider_field(typing.Any, default = None),
+        "pic_behavior": provider_field(PicBehavior | None, default = None),
+        "raw_headers_as_headers_mode": provider_field(RawHeadersAsHeadersMode | None, default = None),
         "rc_compiler_info": provider_field(RcCompilerInfo | None, default = None),
         "remap_cwd": provider_field(bool, default = False),
         "runtime_dependency_handling": provider_field(RuntimeDependencyHandling),
-        "split_debug_mode": provider_field(typing.Any, default = None),
+        "split_debug_mode": provider_field(SplitDebugMode | None, default = None),
         "strip_flags_info": provider_field(StripFlagsInfo | None, default = None),
-        "supported_compile_flavors": provider_field(typing.Any, default = []),
+        "supported_compile_flavors": provider_field(list[str], default = []),
         "target_stats_tools": provider_field(TargetStatsToolsInfo | None, default = None),
-        "use_dep_files": provider_field(typing.Any, default = None),
-        "use_distributed_thinlto": provider_field(typing.Any, default = None),
+        "use_dep_files": provider_field(bool | None, default = None),
+        "use_distributed_thinlto": provider_field(bool | None, default = None),
     },
 )
 

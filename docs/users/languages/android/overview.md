@@ -211,7 +211,9 @@ python3 maven_to_buck.py app/libs/external_deps.txt --out app/libs --package //a
 ```
 
 It adds the libraries' dependencies, picks one version of each library as Gradle
-does, and writes one BUCK file per library. A BOM in the list, such as
+does, and writes one BUCK file per library. Of a Kotlin Multiplatform library,
+such as `androidx.compose.ui:ui`, it takes the Android module Gradle would take,
+`ui-android`. A BOM in the list, such as
 `androidx.compose:compose-bom:2025.01.00`, versions the libraries listed as
 `group:artifact`, as Gradle's `platform()` does. A Gradle project can pass its
 version catalog, `gradle/libs.versions.toml`, instead of a list. To change a

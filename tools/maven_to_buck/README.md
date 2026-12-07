@@ -54,6 +54,11 @@ How it resolves:
 - Parent POMs, properties, imported BOMs and version ranges are followed.
 - A BOM in the list raises the versions of the libraries it manages anywhere in the graph, but
   never lowers them. It gets no BUCK file of its own.
+- A Kotlin Multiplatform library, such as `androidx.compose.ui:ui`, resolves to the module Gradle
+  picks from its module metadata for Android: `ui-android`, or the `-jvm` module for a library
+  without an Android one. The library's BUCK file is an `alias` of that module, and every
+  dependency on the library or its `-jvm` module goes to it, so its classes are on the classpath
+  once.
 
 Options:
 

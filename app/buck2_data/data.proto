@@ -3897,7 +3897,8 @@ message InvocationRecord {
   repeated SoftError soft_error_categories = 57;
   // Version number of EdenFS if mount is EdenFS
   optional string eden_version = 58;
-  // Duration of when the concurrent command is blocking
+  // How long the command waited for commands that ran at the same time; zero
+  // when it did not wait.
   google.protobuf.Duration concurrent_command_blocking_duration = 59;
   // How many analyses were executed
   optional uint64 analysis_count = 60;

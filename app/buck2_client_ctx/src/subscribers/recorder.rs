@@ -1183,10 +1183,12 @@ impl InvocationRecorder {
             soft_error_categories: std::mem::take(&mut self.soft_error_categories)
                 .into_iter()
                 .collect(),
-            concurrent_command_blocking_duration: self
-                .stats
-                .counted
-                .concurrent_command_blocking_duration,
+            concurrent_command_blocking_duration: Some(
+                self.stats
+                    .counted
+                    .concurrent_command_blocking_duration
+                    .unwrap_or_default(),
+            ),
             analysis_count: Some(self.stats.counted.analysis_count),
             load_count: Some(self.stats.counted.load_count),
             restarted_trace_id: self.restarted_trace_id.as_ref().map(|t| t.to_string()),

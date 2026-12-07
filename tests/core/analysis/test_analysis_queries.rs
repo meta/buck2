@@ -14,6 +14,7 @@ use std::io::Read;
 use std::path::Path;
 
 use buck2_e2e::prelude::*;
+use buck2_e2e::utils::filter_events;
 use buck2_e2e::utils::replace_in_file;
 
 async fn test_analysis_query_invalidation_impl(buck: &Buck, name: &str) -> anyhow::Result<()> {
@@ -125,6 +126,46 @@ async fn analysis_query_keys(buck: &Buck, dump: &Path) -> anyhow::Result<Vec<Str
         .collect();
     keys.sort();
     Ok(keys)
+}
+
+#[buck_test(data_dir = "analysis_query_sharing")]
+async fn test_shared_query_in_critical_path_graph(buck: &mut Buck) -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct LoggedNode {
+        key: String,
+        deps: Vec<String>,
+        time_span: (u64, u64),
+    }
+
+    buck.set_env("BUCK2_TEST_CRITICAL_PATH_LOGGING_BACKEND", "true");
+    buck.audit(&["providers", "--quiet", "//a:q", "//a:q2"])
+        .await?;
+    let events = filter_events(
+        buck,
+        &["Event", "data", "Instant", "data", "UnstableE2eData"],
+    )
+    .await?;
+    let nodes: Vec<LoggedNode> = events
+        .iter()
+        .filter(|event| event["key"] == "critical_path_logging_node")
+        .map(|event| serde_json::from_str(event["data"].as_str().unwrap()))
+        .collect::<Result<_, _>>()?;
+
+    let mut queries = nodes
+        .iter()
+        .filter(|n| n.key.starts_with("AnalysisQueryKey("));
+    let shared = queries.next().expect("expected a query node");
+    assert!(queries.next().is_none(), "expected a single shared query");
+    assert!(shared.time_span.1 > shared.time_span.0);
+    for target in ["root//a:q", "root//a:q2"] {
+        let prefix = format!("AnalysisKey({target} ");
+        let analysis = nodes.iter().find(|n| n.key.starts_with(&prefix)).unwrap();
+        assert!(
+            analysis.deps.contains(&shared.key),
+            "{target} must depend on the query"
+        );
+    }
+    Ok(())
 }
 
 #[buck_test(data_dir = "analysis_query_sharing")]

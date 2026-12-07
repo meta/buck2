@@ -1929,16 +1929,34 @@ impl ChromeTraceWriter {
             return Ok(());
         }
 
-        // Get display info for the main entry (this becomes the parent name)
-        let main_display =
-            CriticalPathEntryDisplay::from_entry(main_entry, target_display_options)?;
-        let main_display = match main_display {
-            Some(display) => display,
-            None => return Ok(()),
+        let Some(mut main_display) =
+            CriticalPathEntryDisplay::from_entry(main_entry, target_display_options)?
+        else {
+            return Ok(());
         };
 
+        let mut execution_args = serde_json::Map::new();
+        if let Some(buck2_data::critical_path_entry2::Entry::AnalysisQuery(query)) =
+            &main_entry.entry
+        {
+            execution_args.insert("query".to_owned(), json!(query.query));
+            if let Some(cfg) = &query.configuration {
+                execution_args.insert("configuration".to_owned(), json!(cfg.full_name));
+            }
+
+            // A generated query can be thousands of bytes. Both slices keep the full query in their args.
+            const MAX_QUERY_TITLE_BYTES: usize = 120;
+            if main_display.name.len() > MAX_QUERY_TITLE_BYTES {
+                let end = main_display
+                    .name
+                    .floor_char_boundary(MAX_QUERY_TITLE_BYTES - '…'.len_utf8());
+                main_display.name.truncate(end);
+                main_display.name.push('…');
+            }
+        }
+
         // Build args for parent span
-        let mut parent_args = serde_json::Map::new();
+        let mut parent_args = execution_args.clone();
         parent_args.insert("kind".to_owned(), json!(main_display.kind));
         if main_display.reused {
             parent_args.insert("reused".to_owned(), json!(true));
@@ -2007,6 +2025,7 @@ impl ChromeTraceWriter {
 
             if adjusted_duration >= Duration::from_millis(1) {
                 let exec_name = format!("{}: execution", main_display.kind);
+                execution_args.insert("kind".to_owned(), json!("execution"));
                 self.trace_events.push(
                     ChromeTraceClosedSpan {
                         open: ChromeTraceOpenSpan {
@@ -2015,7 +2034,7 @@ impl ChromeTraceWriter {
                             process_id: 0,
                             track: SpanTrackAssignment::Inherited(track_id),
                             categories: vec![],
-                            args: json!({"kind": "execution"}),
+                            args: execution_args.into(),
                         },
                         duration: adjusted_duration,
                     }
@@ -2406,6 +2425,56 @@ mod tests {
         let command =
             ChromeTraceCommand::try_parse_from(["chrome-trace", "--trace-path", "trace.json"]);
         assert!(command.is_ok(), "{command:?}");
+    }
+
+    #[test]
+    fn analysis_query_slices_keep_full_details() -> buck2_error::Result<()> {
+        let invocation = Invocation {
+            command_line_args: vec!["buck2".to_owned(), "audit".to_owned()],
+            expanded_command_line_args: vec![],
+            working_dir: "/".to_owned(),
+            trace_id: TraceId::new(),
+            start_time: None,
+        };
+        let mut writer = ChromeTraceWriter::new(invocation, ChromeTraceFirstPass::new(), 1);
+        let long_query = format!("deps({})", "界".repeat(80));
+        for (query, config) in [(long_query.as_str(), Some("test#123")), ("set()", None)] {
+            let entry = buck2_data::CriticalPathEntry2 {
+                entry: Some(
+                    buck2_data::critical_path_entry2::AnalysisQuery {
+                        query: query.to_owned(),
+                        configuration: config.map(|cfg| buck2_data::Configuration {
+                            full_name: cfg.to_owned(),
+                        }),
+                    }
+                    .into(),
+                ),
+                total_duration: Some(Duration::from_millis(10).try_into().unwrap()),
+                start_offset_ns: Some(0),
+                ..Default::default()
+            };
+            writer.write_critical_path(SpanCategorization::DetailedCriticalPath, &[entry])?;
+            let [parent, execution] = writer.trace_events.as_slice() else {
+                panic!("expected a parent query slice and an execution slice");
+            };
+            let title = parent["name"].as_str().expect("query slice needs a title");
+            assert!(title.starts_with("analysis_query: "));
+            if config.is_some() {
+                assert!(title.ends_with('…') && title.len() < query.len());
+            } else {
+                assert_eq!(title, "analysis_query: set()");
+            }
+            assert_eq!(execution["name"], "analysis_query: execution");
+            for slice in [parent, execution] {
+                assert_eq!(slice["args"]["query"], query);
+                assert_eq!(
+                    slice["args"].get("configuration").and_then(|v| v.as_str()),
+                    config
+                );
+            }
+            writer.trace_events.clear();
+        }
+        Ok(())
     }
 
     /// Renders `spans` overlapping top-level command spans with `max_tracks` and returns the

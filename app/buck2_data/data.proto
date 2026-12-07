@@ -1048,6 +1048,13 @@ message CriticalPathEntry2 {
     optional uint32 part = 3;
   }
 
+  message AnalysisQuery {
+    string query = 1;
+    // Shared by the query's resolved literals. Absent for a query without
+    // literals.
+    optional Configuration configuration = 2;
+  }
+
   message AnonAnalysis {
     AnonTarget anon_target = 1;
     // When anon analysis is split due to inner anon target dependencies:
@@ -1204,6 +1211,7 @@ message CriticalPathEntry2 {
     AnonAnalysis anon_analysis = 112;
     PageIn page_in = 113;
     Install install = 114;
+    AnalysisQuery analysis_query = 115;
   }
 }
 

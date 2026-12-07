@@ -8,7 +8,11 @@
  * above-listed licenses.
  */
 
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -24,6 +28,8 @@ use buck2_build_api::build::detailed_aggregated_metrics::dice::HasDetailedAggreg
 use buck2_build_api::deferred::calculation::DeferredHolder;
 use buck2_build_api::keep_going::KeepGoing;
 use buck2_build_signals::env::WaitingData;
+use buck2_build_signals::node_key::BuildSignalsNodeKey;
+use buck2_build_signals::node_key::BuildSignalsNodeKeyImpl;
 use buck2_core::configuration::compatibility::MaybeCompatible;
 use buck2_core::configuration::compatibility::ResultMaybeCompatible;
 use buck2_core::configuration::compatibility::ResultMaybeCompatibleValueSerialize;
@@ -58,6 +64,7 @@ use buck2_query::query::syntax::simple::eval::label_indexed::LabelIndexedSet;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use buck2_util::time_span::TimeSpan;
 use dice::CancellationContext;
+use dice::Demand;
 use dice::DiceComputations;
 use dice::EqualityBehavior;
 use dice::Key;
@@ -174,6 +181,44 @@ fn configuration(literals: &[(String, ConfiguredTargetLabel)]) -> String {
     }
 }
 
+impl BuildSignalsNodeKeyImpl for AnalysisQueryKey {
+    fn kind(&self) -> &'static str {
+        "analysis_query"
+    }
+
+    fn critical_path_entry_proto(&self) -> Option<buck2_data::critical_path_entry2::Entry> {
+        Some(
+            buck2_data::critical_path_entry2::AnalysisQuery {
+                query: self.query.to_string(),
+                configuration: self
+                    .literals
+                    .first()
+                    .map(|(_, target)| target.cfg().as_proto()),
+            }
+            .into(),
+        )
+    }
+}
+
+pub struct AnalysisQueryEvaluationTime(pub TimeSpan);
+
+impl AnalysisQueryEvaluationTime {
+    async fn measure<T>(evaluation: impl Future<Output = T>) -> (T, Self) {
+        let mut evaluation = pin!(evaluation);
+        let mut active = Duration::ZERO;
+        poll_fn(|cx| {
+            let start = Instant::now();
+            let result = evaluation.as_mut().poll(cx);
+            let end = Instant::now();
+            active += end - start;
+            // The graph represents a key with one interval. Place its active work at
+            // completion so time parked on a provider lookup is not charged to the query.
+            result.map(|value| (value, Self(TimeSpan::from_end_and_duration(end, active))))
+        })
+        .await
+    }
+}
+
 #[async_trait]
 impl Key for AnalysisQueryKey {
     type Value = buck2_error::Result<Arc<[ConfiguredTargetLabel]>>;
@@ -194,8 +239,17 @@ impl Key for AnalysisQueryKey {
             .await?;
         let resolved_literals: BuckMutMap<String, ConfiguredTargetNode> =
             nodes.into_iter().collect();
-        let targets = (EVAL_ANALYSIS_QUERY.get()?)(ctx, &self.query, resolved_literals).await?;
-        Ok(targets.iter().map(|node| node.label().dupe()).collect())
+        let (result, timing) = AnalysisQueryEvaluationTime::measure(async {
+            let targets = (EVAL_ANALYSIS_QUERY.get()?)(ctx, &self.query, resolved_literals).await?;
+            Ok(targets.iter().map(|node| node.label().dupe()).collect())
+        })
+        .await;
+        ctx.store_evaluation_data(timing)?;
+        result
+    }
+
+    fn provide<'a>(&'a self, demand: &mut Demand<'a>) {
+        demand.provide_value_with(|| BuildSignalsNodeKey::new(self.dupe()))
     }
 
     fn equality_behavior() -> EqualityBehavior<Self::Value> {

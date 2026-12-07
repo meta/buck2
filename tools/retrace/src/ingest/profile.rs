@@ -914,6 +914,7 @@ fn cp_label(entry: &buck2_data::CriticalPathEntry2) -> (&'static str, String) {
                 None => String::new(),
             },
         ),
+        Some(Entry::AnalysisQuery(p)) => ("AnalysisQuery", p.query.clone()),
         Some(Entry::ActionExecution(p)) => (
             "ActionExecution",
             p.name
@@ -1205,6 +1206,10 @@ mod tests {
             Entry::Waiting(Default::default()),
             Entry::EnsureTransitiveSetProjection(Default::default()),
             Entry::PageIn(Default::default()),
+            Entry::AnalysisQuery(buck2_data::critical_path_entry2::AnalysisQuery {
+                query: "deps(:t)".to_owned(),
+                configuration: None,
+            }),
         ];
         let mut c = Collector::new(Some(1_000), "run".to_owned());
         c.event(&start(1, 1_100, Start::Command(Default::default())));
@@ -1233,9 +1238,11 @@ mod tests {
         assert_eq!(cp.backend.as_deref(), Some("longest-path-graph"));
         assert_eq!(cp.command_start_offset_us, Some(100));
         assert!(cp.approximate_alignment);
-        assert_eq!(cp.entries.len(), 14);
+        assert_eq!(cp.entries.len(), 15);
         assert_eq!(cp.entries[0].kind, "Analysis");
         assert_eq!(cp.entries[13].kind, "PageIn");
+        assert_eq!(cp.entries[14].kind, "AnalysisQuery");
+        assert_eq!(cp.entries[14].label, "deps(:t)");
         for e in &cp.entries {
             assert_eq!(
                 (
@@ -1253,7 +1260,7 @@ mod tests {
             // interval for their original execution.
             assert_eq!(cp.positioned_start_us(e), Some(223));
         }
-        assert_eq!(p.rejected_records, 14);
+        assert_eq!(p.rejected_records, 15);
         assert_eq!(p.lifecycle_open_at_eof, 1);
     }
 

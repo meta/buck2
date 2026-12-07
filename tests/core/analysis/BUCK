@@ -5,7 +5,10 @@ oncall("build_infra")
 buck2_core_tests(
     target_extra_attrs = {
         "test_analysis_queries": {
-            "deps": ["fbsource//third-party/rust:flate2"],
+            "deps": [
+                "fbsource//third-party/rust:flate2",
+                "fbsource//third-party/rust:serde",
+            ],
         },
     },
 )

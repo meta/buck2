@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use buck2_analysis::analysis::calculation::AnalysisKey;
+use buck2_analysis::analysis::calculation::AnalysisQueryEvaluationTime;
 use buck2_artifact::actions::key::ActionKey;
 use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_build_api::actions::RegisteredAction;
@@ -808,6 +809,14 @@ impl ActivationTracker for BuildSignalSender {
                     queue: None,
                 };
                 signal.spans = spans;
+            } else if let Some(AnalysisQueryEvaluationTime(time_span)) =
+                downcast_and_take(&mut activation_data)
+            {
+                signal.duration = NodeDuration {
+                    user: time_span.duration(),
+                    total: time_span,
+                    queue: None,
+                };
             } else if let Some(EnsureTransitiveSetProjectionKeyActivationData { time_span }) =
                 downcast_and_take(&mut activation_data)
             {

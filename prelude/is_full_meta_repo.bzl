@@ -6,5 +6,9 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//utils:buckconfig.bzl", "read_string")
+
+_IS_FULL_META_REPO = read_string("buck2", "is_full_meta_repo", root_cell = True, logging = False) == "true"
+
 def is_full_meta_repo() -> bool:
-    return read_root_config("buck2", "is_full_meta_repo", None) == "true"
+    return _IS_FULL_META_REPO

@@ -249,10 +249,15 @@ impl TransactionData {
             }
             Err(paged_out) => paged_out,
         };
-        let outcome = paged_out
-            .outcome
-            .get_or_init(|| self.read_or_create_recovery(demand.key, value, paged_out))
-            .await;
+        // Not held to the task's cooperative budget, which the cell and the read's join handle
+        // both draw on: a task that joins many of these waits would start only as many reads
+        // per poll as the budget allows, and poll every other wait again each time.
+        let outcome = tokio::task::unconstrained(
+            paged_out
+                .outcome
+                .get_or_init(|| self.read_or_create_recovery(demand.key, value, paged_out)),
+        )
+        .await;
         // Await recovery outside initialization so every demander registers its own interest.
         let key = demand.key;
         let value = self.resolve_page_in(outcome, demand).await?;

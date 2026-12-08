@@ -11,6 +11,7 @@
 //! End-to-end tests for `Dice::page_out` and the worker's page-in step.
 
 use std::collections::BTreeSet;
+use std::future::poll_fn;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -27,6 +28,7 @@ use async_trait::async_trait;
 use derive_more::Display;
 use dice_error::DiceError;
 use dice_futures::cancellation::CancellationContext;
+use dice_futures::join::join_all;
 use dupe::Dupe;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -1346,6 +1348,46 @@ async fn values_one_task_demands_together_are_read_at_the_same_time() -> anyhow:
     assert!(
         !READS_TOGETHER.read_alone.load(Ordering::SeqCst),
         "a value was read while the read of the other had not started"
+    );
+    Ok(())
+}
+
+/// A task that waits for many paged-out values at once, as a query over a wide target pattern
+/// does, polls each wait a few times, however many the others are. tokio lets a task make 128
+/// budgeted operations per poll: waits held to that budget would start at most that many reads
+/// per poll of the task, and every poll would poll each wait whose read had not started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_one_task_joins_are_each_polled_a_few_times() -> anyhow::Result<()> {
+    const KEYS: u32 = 8192;
+    let storage = InMemoryPagableStorage::new();
+    let (dice, root) = make_dice(DiceStorage::new(storage.handle())).await;
+    let tx = dice.updater(root).commit().await;
+    join_all((0..KEYS).map(|i| tx.compute(&PagableKey(i)))).await;
+    drop(tx);
+    dice.wait_for_idle().await;
+    dice.page_out().await?;
+    assert_eq!(dice.pagable_status().await.paged_out_count, KEYS as usize);
+
+    let tx = dice.updater(root).commit().await;
+    let polls = AtomicUsize::new(0);
+    let polls = &polls;
+    let values = join_all((0..KEYS).map(|i| {
+        let mut wait = tx.compute(&PagableKey(i)).boxed();
+        poll_fn(move |cx| {
+            polls.fetch_add(1, Ordering::Relaxed);
+            wait.poll_unpin(cx)
+        })
+    }))
+    .await;
+
+    for (i, value) in (0..KEYS).zip(values) {
+        assert_eq!(*value?, u64::from(i) * 100);
+    }
+    assert_eq!(page_in_count::<PagableKey>(&dice), u64::from(KEYS));
+    let polls = polls.load(Ordering::Relaxed);
+    assert!(
+        polls <= 8 * KEYS as usize,
+        "{KEYS} waits were polled {polls} times"
     );
     Ok(())
 }

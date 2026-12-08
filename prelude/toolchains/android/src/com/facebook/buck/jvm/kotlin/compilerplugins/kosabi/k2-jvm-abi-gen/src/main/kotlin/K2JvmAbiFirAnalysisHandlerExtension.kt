@@ -239,11 +239,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       if (inProcessStubsgen != null) {
         val stubSources =
             inProcessStubsgen.generate(
-                ownSourceFiles + standInFiles,
-                configuration.javaSourceRoots + standInJavaPaths,
+                ownSourceFiles,
+                configuration.javaSourceRoots,
                 configuration.jvmClasspathRoots,
                 configuration,
                 projectEnvironment.project,
+                standInKtFiles = standInFiles,
+                standInJavaRoots = standInJavaPaths,
             )
         ownSourceFiles +=
             createSourceFilesFromSourceRoots(
@@ -1726,7 +1728,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
               !standIns.isEmpty() &&
               sessionsWithSources.size == 1
       val missingConstants = collectMissingConstantsFromSourceFiles(
-          sources,
+          sources.filter { it.viewProvider.virtualFile.path !in standIns.paths },
           session,
           state,
           readPackagesFromAst =

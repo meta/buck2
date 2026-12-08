@@ -13,6 +13,7 @@ package com.facebook.kotlin.compilerplugins.kosabi.stubsgen.generators
 import com.facebook.kotlin.compilerplugins.kosabi.common.FullTypeQualifier
 import com.facebook.kotlin.compilerplugins.kosabi.common.Logger
 import com.facebook.kotlin.compilerplugins.kosabi.common.filterDifferentOuterClassIn
+import com.facebook.kotlin.compilerplugins.kosabi.common.outerClassOnlyQualifier
 import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 import com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util.calculateQualifierList
 import org.jetbrains.kotlin.psi.KtClassOrObject
@@ -192,7 +193,9 @@ class InterfaceStubsGenerator : StubsGenerator {
     }
     return scopes.any { scope ->
       val qualifier = FullTypeQualifier.unsafeBuildQualifier(scope + name)
-      qualifier in context.declaredTypes || qualifier in context.externalTypeReferences
+      qualifier in context.declaredTypes ||
+          qualifier in context.externalTypeReferences ||
+          qualifier.outerClassOnlyQualifier()?.let { it in context.externalTypeReferences } == true
     }
   }
 

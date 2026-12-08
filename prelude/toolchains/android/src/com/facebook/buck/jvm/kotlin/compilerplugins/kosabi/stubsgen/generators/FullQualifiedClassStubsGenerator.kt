@@ -18,9 +18,17 @@ import com.facebook.kotlin.compilerplugins.kosabi.common.stub.model.KStub
 class FullQualifiedClassStubsGenerator : StubsGenerator {
 
   override fun generateStubs(context: GenerationContext) {
-    (context.fullQualifierTypes + context.javaFullQualifierTypes)
+    val kotlinQualifiers =
+        context.fullQualifierTypes.filterNot {
+          context.externalTypeReferences.contains(it.outerClassOnlyQualifier())
+        }
+    val javaQualifiers =
+        context.javaFullQualifierTypes.filterNot {
+          context.classpathExternalTypeReferences.contains(it.outerClassOnlyQualifier())
+        }
+    (kotlinQualifiers + javaQualifiers)
+        .toSet()
         .filterDifferentOuterClassIn(context.declaredTypes)
-        .filterNot { context.externalTypeReferences.contains(it.outerClassOnlyQualifier()) }
         .filter { it.pkg.isNotEmpty() && it.names.isNotEmpty() }
         // As in PrimitiveStubsGenerator: a written `kotlinx.coroutines.CancellationException` names
         // a typealias, and a phantom class stub would shadow it in every file of the module.

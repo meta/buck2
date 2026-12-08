@@ -50,7 +50,9 @@ class SamePackageClassStubsGenerator : StubsGenerator {
     allKnownSymbols.addAll(sdkInternalTypes)
     // `java.lang` default imports: the static list and the classpath's `java.lang` types. The
     // applicability checks read the same set (JavaLangDefaultImports).
-    allKnownSymbols.addAll(JavaLangDefaultImports.knownNames(context.externalTypeReferences))
+    allKnownSymbols.addAll(
+        JavaLangDefaultImports.knownNames(context.classpathExternalTypeReferences),
+    )
 
     // Imported types and declared types. Other classpath types (android.*, javax.*, ...) need
     // explicit imports and are not included here, so their simple names do not hide same-package
@@ -178,7 +180,11 @@ class SamePackageClassStubsGenerator : StubsGenerator {
                           directive.isAllUnder &&
                               directive.importedFqName?.let { fqName ->
                                 val starPkg = fqName.pathSegments().map { it.asString() }
+                                val starCandidate =
+                                    FullTypeQualifier(starPkg + name).outerClassOnlyQualifier()
                                 context.kotlinClasspathDeclarations.isProvided(starPkg, name) ||
+                                    (starCandidate != null &&
+                                        context.externalTypeReferences.contains(starCandidate)) ||
                                     (!classpathHasPlatform && isJdkClass(starPkg, name))
                               } == true
                         }

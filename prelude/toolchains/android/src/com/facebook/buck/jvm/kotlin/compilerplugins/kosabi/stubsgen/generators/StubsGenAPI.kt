@@ -38,6 +38,9 @@ open class StubsGenAPI(
       configuration: CompilerConfiguration,
       project: Project,
       javaSources: Collection<JavaSourceInfo> = emptyList(),
+      extraExternalTypes: Set<FullTypeQualifier> = emptySet(),
+      extraDeclaredCallables: Set<List<String>> = emptySet(),
+      extraSourcePackages: Collection<List<String>> = emptyList(),
   ): Collection<KtFile> {
 
     // Star imports never reach stub creation (JavaSourceInfo keeps them out of `imports`):
@@ -87,6 +90,8 @@ open class StubsGenAPI(
         getKnownKspGeneratedTypes(),
         lightweight = false,
         javaSources,
+        extraExternalTypes = extraExternalTypes,
+        extraDeclaredCallables = extraDeclaredCallables,
     )
     // The stubsgen classpath lacks the JDK, which kotlinc reads from its home, so an import of a
     // JDK
@@ -101,7 +106,7 @@ open class StubsGenAPI(
               declarations,
               (additionalSrcs + knownSources).map { file ->
                 file.packageFqName.pathSegments().map { it.asString() }
-              } + javaSources.map { it.packageSegments },
+              } + javaSources.map { it.packageSegments } + extraSourcePackages,
           )
               .filter(generateStubs(stubsGenerators + configureExtraGenerators(), context))
               .filterNot { stub -> hasJdk && isJdkStub(stub) }

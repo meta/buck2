@@ -100,10 +100,22 @@ class GenerationContext {
   val companionCallableImports: Set<FullTypeQualifier>
 
   /**
+   * Imports that share a local name in the same file with an import of a known class: Kotlin
+   * rejects two classes under one name, so these name capitalized callables and must not be stubbed
+   * as classes.
+   */
+  private val shadowedCallableImports: Set<FullTypeQualifier>
+
+  /**
    * This contains external types outside from the local source codes, etc: classpath, code
    * generation
    */
   val externalTypeReferences: Set<FullTypeQualifier>
+
+  /**
+   * Classpath and known generated types only (excludes `extraExternalTypes` from stand-in indexes).
+   */
+  val classpathExternalTypeReferences: Set<FullTypeQualifier>
   val knownGeneratedTypes: Set<FullTypeQualifier>
   val pkgsInClasspath: Set<List<String>>
   val interfaceTypes: List<KtUserType>
@@ -129,6 +141,7 @@ class GenerationContext {
   val multiBoundGroups: List<List<KtUserType>>
   val annotationEntries: List<KtAnnotationEntry>
   val declaredTypes: Set<FullTypeQualifier>
+  val extraDeclaredCallables: Set<List<String>>
   val fullQualifierTypes: Set<FullTypeQualifier>
 
   /**
@@ -195,15 +208,19 @@ class GenerationContext {
       knownGeneratedTypes: Set<FullTypeQualifier> = emptySet(),
       lightweight: Boolean = true,
       javaSources: Collection<JavaSourceInfo> = emptyList(),
+      extraExternalTypes: Set<FullTypeQualifier> = emptySet(),
+      extraDeclaredCallables: Set<List<String>> = emptySet(),
   ) {
     this.projectFiles = projectFiles
     this.stubsContainer = StubsContainerImpl()
     this.kotlinClasspathDeclarations = KotlinClasspathDeclarations(classpath)
     this.classpath = classpath
     this.knownGeneratedTypes = knownGeneratedTypes
+    this.extraDeclaredCallables = extraDeclaredCallables
 
     if (lightweight) {
       this.externalTypeReferences = emptySet()
+      this.classpathExternalTypeReferences = emptySet()
       this.pkgsInClasspath = emptySet()
       this.importedDeclarations = emptySet()
       this.importedTypes = emptySet()
@@ -212,6 +229,7 @@ class GenerationContext {
       this.javaGenericTypeUsages = emptySet()
       this.importedTypesByFile = emptyMap()
       this.companionCallableImports = emptySet()
+      this.shadowedCallableImports = emptySet()
       this.interfaceTypes = emptyList()
       this.ambiguousInterfaceTypes = emptySet()
       this.superclassCallTypes = emptyList()
@@ -281,7 +299,12 @@ class GenerationContext {
 
       val dataInClasspath: Pair<Set<FullTypeQualifier>, Set<List<String>>> =
           parseClasspathFileClassesAndPackages(classpath)
-      externalTypeReferences = dataInClasspath.first + knownGeneratedTypes
+      classpathExternalTypeReferences =
+          if (knownGeneratedTypes.isEmpty()) dataInClasspath.first
+          else dataInClasspath.first + knownGeneratedTypes
+      externalTypeReferences =
+          if (extraExternalTypes.isEmpty()) classpathExternalTypeReferences
+          else UnionSet(classpathExternalTypeReferences, extraExternalTypes)
       pkgsInClasspath = dataInClasspath.second
 
       // declaredTypes is a structural getChildrenOfType recursion (it intentionally excludes
@@ -411,7 +434,7 @@ class GenerationContext {
       // A capitalized name the module declares as a top-level function or property parses as a
       // class, but it names that declaration: a stub class beside it would make a call of it
       // ambiguous with the stub's constructor. A name some file uses as a type keeps its stub.
-      val ownCallables =
+      val localCallables =
           projectFiles.flatMapTo(HashSet()) { file ->
             val pkg = file.packageFqName.pathSegments().map { it.asString() }
             file.declarations.mapNotNull { declaration ->
@@ -421,17 +444,54 @@ class GenerationContext {
                   ?.let { pkg + it }
             }
           }
+      val ownCallables: Set<List<String>> =
+          if (extraDeclaredCallables.isEmpty()) localCallables
+          else UnionSet(localCallables, extraDeclaredCallables)
+      fun isKnownClassImport(q: FullTypeQualifier): Boolean {
+        if (q in declaredTypes) return true
+        val member = q.member
+        if (member == null) {
+          if (q in externalTypeReferences) return true
+          if (isJdkClass(q.pkg, q.names.joinToString("$"))) return true
+        } else if (q.names.isEmpty()) {
+          val promoted = FullTypeQualifier.unsafeBuildQualifier(q.segments, q.pkg, listOf(member))
+          if (promoted in declaredTypes || promoted in externalTypeReferences) return true
+          if (isJdkClass(q.pkg, member)) return true
+        }
+        return kotlinClasspathDeclarations
+            .binaryNamesOfOneName(q.segments.joinToString("."))
+            .isNotEmpty()
+      }
+      val collidingCallableImports = HashSet<FullTypeQualifier>()
+      for ((_, imports) in explicitByFile) {
+        val byLocalName = HashMap<String, MutableList<FullTypeQualifier>>()
+        for (directive in imports) {
+          val q = directive.toImportedClass() ?: continue
+          val localName = directive.aliasName ?: q.names.lastOrNull() ?: q.member ?: continue
+          byLocalName.getOrPut(localName) { mutableListOf() }.add(q)
+        }
+        for (group in byLocalName.values) {
+          if (group.size < 2) continue
+          val (known, unknown) = group.partition(::isKnownClassImport)
+          if (known.isNotEmpty()) {
+            collidingCallableImports.addAll(unknown)
+          }
+        }
+      }
+      this.shadowedCallableImports = collidingCallableImports
       fun namesOwnCallable(imp: FullTypeQualifier): Boolean =
           imp.member == null &&
               imp.names.size == 1 &&
               imp.names.first() !in usedUserTypeNames &&
               imp.pkg + imp.names in ownCallables
+      fun isExcludedCallable(imp: FullTypeQualifier): Boolean =
+          namesOwnCallable(imp) || imp in collidingCallableImports
       this.importedTypes =
-          rawImportedTypes.filterNotTo(LinkedHashSet(), ::namesOwnCallable) +
+          rawImportedTypes.filterNotTo(LinkedHashSet(), ::isExcludedCallable) +
               promoteProvenClassImports(importedDeclarations)
       this.importedTypesByFile = importsByFile.mapValues { (_, imports) ->
         val quals = imports.mapNotNull { it.toImportedClass() }
-        quals.filterNot { it.isTopLevelDeclaration() || namesOwnCallable(it) }.toSet() +
+        quals.filterNot { it.isTopLevelDeclaration() || isExcludedCallable(it) }.toSet() +
             promoteProvenClassImports(quals)
       }
       this.companionCallableImports =
@@ -618,6 +678,7 @@ class GenerationContext {
    * usage proves it. A member never used as a type stays a declaration (a top-level const or fun).
    */
   fun isProvenClassImport(imp: FullTypeQualifier): Boolean {
+    if (imp in shadowedCallableImports) return false
     val name =
         imp.member?.takeIf { imp.names.isEmpty() && it.first().isUpperCase() } ?: return false
     return name in usedUserTypeNames
@@ -746,4 +807,18 @@ private fun FullTypeQualifier.isThroughCompanion(): Boolean {
     if (names[i] == "Companion") return true
   }
   return false
+}
+
+/** Zero-copy union view over two sets so large stand-in exclusion sets are never copied. */
+private class UnionSet<E>(
+    private val first: Set<E>,
+    private val second: Set<E>,
+) : AbstractSet<E>() {
+  override val size: Int
+    get() = first.size + second.size
+
+  override fun contains(element: E): Boolean = element in first || element in second
+
+  override fun iterator(): Iterator<E> =
+      (first.asSequence() + second.asSequence().filter { it !in first }).iterator()
 }

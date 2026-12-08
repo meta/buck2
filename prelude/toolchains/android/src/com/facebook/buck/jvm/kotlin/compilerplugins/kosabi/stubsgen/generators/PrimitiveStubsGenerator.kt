@@ -25,14 +25,23 @@ class PrimitiveStubsGenerator(private val postfixToSkip: String?) : StubsGenerat
 
   override fun generateStubs(context: GenerationContext) {
     // Java imports join the creation set: stub-if-missing is file-independent. They stay out of
-    // every resolution pool (see GenerationContext.javaImportedTypes).
-    val imports: Set<FullTypeQualifier> = context.importedTypes + context.javaImportedTypes
+    // every resolution pool (see GenerationContext.javaImportedTypes) and are filtered only against
+    // classpath external types so mixed Kotlin+Java modules still emit stubs for sibling classes
+    // referenced only from Java sources when lazy skeletons do not load them.
+    val kotlinImports =
+        context.importedTypes.filterNot {
+          context.externalTypeReferences.contains(it.outerClassOnlyQualifier())
+        }
+    val javaImports =
+        context.javaImportedTypes.filterNot {
+          context.classpathExternalTypeReferences.contains(it.outerClassOnlyQualifier())
+        }
+    val imports: Set<FullTypeQualifier> = (kotlinImports + javaImports).toSet()
 
     // We're creating simple stubs for everything we found not in classpaths
     imports
         .filterNot { it.pkgAsString().isSdkImport() }
         .filterDifferentOuterClassIn(context.declaredTypes)
-        .filterNot { context.externalTypeReferences.contains(it.outerClassOnlyQualifier()) }
         .filterNot { imp ->
           // Never fabricate a class the classpath already provides: the entry-name scan
           // misses skip-listed jars and typeless Kotlin declarations (typealiases), and a

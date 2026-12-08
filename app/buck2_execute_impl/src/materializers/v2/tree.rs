@@ -152,9 +152,9 @@ pub(crate) enum Mode {
 /// What a request needs at its root.
 #[derive(Clone, Debug)]
 pub(crate) enum Want {
-    /// The holder reads this content at the root. Granted in read mode when it is tracked there,
-    /// in write mode when the holder has to put it there first.
-    Content(ArtifactMetadata),
+    /// The holder reads this content at the root, its links of these types. Granted in read mode
+    /// when it is tracked there, in write mode when the holder has to put it there first.
+    Content(ArtifactMetadata, LinkTypes),
     /// The holder produces whatever ends up at the root.
     Write,
     /// The holder makes this content at the root unless it is tracked there: granted in read
@@ -624,14 +624,28 @@ impl<R> DiskTree<R> {
         }
     }
 
-    /// Whether `entry` is what is tracked at `path`, as a root or inside one.
-    pub(crate) fn matches(&self, path: &ProjectRelativePath, entry: &ArtifactMetadata) -> bool {
+    /// Whether `entry`, its links of types `links`, is what is tracked at `path`, as a root or
+    /// inside one.
+    pub(crate) fn matches(
+        &self,
+        path: &ProjectRelativePath,
+        entry: &ArtifactMetadata,
+        links: &LinkTypes,
+    ) -> bool {
         match self.lookup(path) {
-            Lookup::Exact(tracked) => tracked.entry.matches(entry),
+            Lookup::Exact(tracked) => tracked.entry.matches(entry) && tracked.links.serves(links),
             Lookup::Inside {
+                root,
                 entry: Some(inside),
-                ..
-            } => inside.matches(entry),
+            } => {
+                inside.matches(entry) && {
+                    let root_path = self.root_above(path);
+                    let below = path
+                        .strip_prefix(&root_path)
+                        .expect("a path inside a root starts with it");
+                    root.links.below(below).serves(links)
+                }
+            }
             Lookup::Inside { entry: None, .. } | Lookup::UnderLeaf { .. } | Lookup::Untracked => {
                 false
             }
@@ -689,6 +703,31 @@ impl<R> DiskTree<R> {
         if keep.is_empty() {
             if let Some(node) = self.root.get_mut(path.iter()) {
                 node.untrack_below(path, &mut change);
+            }
+        } else if let Lookup::Exact(tracked) = self.lookup(path) {
+            let tracked = tracked.dupe();
+            let slot = self
+                .root
+                .get_mut(path.iter())
+                .expect("an exact tracked root has a node");
+            slot.tracked = None;
+            change.removed(path.to_buf(), tracked.dupe());
+            for kept in keep {
+                let below = kept
+                    .strip_prefix(path)
+                    .expect("every exclusion lies strictly below the write root");
+                let entry = tracked
+                    .entry
+                    .find(below)
+                    .expect("every excluded subpath exists inside the tracked directory");
+                let child = Tracked {
+                    entry,
+                    links: tracked.links.below(below),
+                    last_access_time: tracked.last_access_time,
+                    classification: tracked.classification,
+                };
+                self.root.get_or_insert(kept.iter()).tracked = Some(child.dupe());
+                change.added.push((kept.clone(), child));
             }
         } else {
             let roots: Vec<ProjectRelativePathBuf> = self
@@ -938,17 +977,35 @@ impl<R> DiskTree<R> {
                 panic!("lease invariant broken: `{path}` is tracked while held for writing")
             }
         }
-        for (root, tracked) in self.roots_at_or_below(path) {
+        let mut node = node;
+        let excluded = self.roots_at_or_below(path);
+        for (root, tracked) in &excluded {
             let below = root
                 .strip_prefix(path)
                 .expect("a root below the path starts with it");
-            let agrees = node
-                .entry
-                .find(below)
-                .is_some_and(|wanted| tracked.entry.same_content(&wanted));
+            let agrees = node.entry.find(below).is_some_and(|wanted| {
+                tracked.entry.same_content(&wanted)
+                    && Self::child_links_excludable(
+                        &tracked.entry,
+                        &tracked.links,
+                        &node.links.below(below),
+                    )
+            });
             if !agrees {
-                return Err((hold, Disagreement { root }));
+                return Err((hold, Disagreement { root: root.clone() }));
             }
+        }
+        if !excluded.is_empty() {
+            let child_links: Vec<(&ForwardRelativePath, &LinkTypes)> = excluded
+                .iter()
+                .map(|(root, tracked)| {
+                    let below = root
+                        .strip_prefix(path)
+                        .expect("a root below the path starts with it");
+                    (below, &tracked.links)
+                })
+                .collect();
+            node.links = node.links.with_excluded(&child_links);
         }
         let WriteHold(path) = hold;
         let mut effects = Effects::default();
@@ -1070,15 +1127,15 @@ impl<R> DiskTree<R> {
     fn resolve(&self, path: &ProjectRelativePath, want: &Want) -> Root {
         let (mode, exclusions) = match want {
             Want::Write => (Mode::Write, Vec::new()),
-            Want::Content(entry) => {
-                if self.matches(path, entry) {
+            Want::Content(entry, links) => {
+                if self.matches(path, entry, links) {
                     (Mode::Read, Vec::new())
                 } else {
-                    (Mode::Write, self.exclusions(path, entry))
+                    (Mode::Write, self.exclusions(path, entry, links))
                 }
             }
             Want::Produce(entry) => {
-                if self.matches(path, entry) {
+                if self.matches(path, entry, &LinkTypes::Untyped) {
                     (Mode::Read, Vec::new())
                 } else {
                     (Mode::Write, Vec::new())
@@ -1092,15 +1149,68 @@ impl<R> DiskTree<R> {
         }
     }
 
-    /// The tracked roots strictly below `path` that hold what `entry` has at their relative path.
+    /// Whether `tracked_links` on `tracked_entry` can be excluded under a write whose own plan
+    /// gives that subtree `want_links`: an untyped entry with no relative symlinks has nothing for
+    /// a typed parent to narrow, so it can always be excluded.
+    fn child_links_excludable(
+        tracked_entry: &DiskEntry,
+        tracked_links: &LinkTypes,
+        want_links: &LinkTypes,
+    ) -> bool {
+        match (tracked_links, want_links) {
+            (LinkTypes::Untyped, LinkTypes::Typed(_)) => !tracked_entry.has_symlinks(),
+            _ => tracked_links.excludable_by(want_links),
+        }
+    }
+
+    /// The tracked roots strictly below `path` (plus any matching read-leased subpaths inside a
+    /// tracked directory at or above `path`) that hold what `entry`, its links of types `links`,
+    /// has at their relative path.
     fn exclusions(
         &self,
         path: &ProjectRelativePath,
         entry: &ArtifactMetadata,
+        links: &LinkTypes,
     ) -> Vec<ProjectRelativePathBuf> {
         let DirectoryEntry::Dir(dir) = entry else {
             return Vec::new();
         };
+        let tracked_at_path = match self.lookup(path) {
+            Lookup::Exact(tracked) => Some((tracked.entry.dupe(), tracked.links.dupe())),
+            Lookup::Inside {
+                root,
+                entry: Some(inside),
+            } => {
+                let root_path = self.root_above(path);
+                let below = path
+                    .strip_prefix(&root_path)
+                    .expect("a path inside a root starts with it");
+                Some((inside, root.links.below(below)))
+            }
+            Lookup::Inside { entry: None, .. } | Lookup::UnderLeaf { .. } => return Vec::new(),
+            Lookup::Untracked => None,
+        };
+        if let Some((tracked_entry, tracked_links)) = tracked_at_path {
+            let Some(node) = self.root.get(path.iter()) else {
+                return Vec::new();
+            };
+            if node.below().leases == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            let mut cursor = path.to_buf();
+            Self::excluded_read_leases_below(
+                node,
+                path,
+                &mut cursor,
+                &tracked_entry,
+                &tracked_links,
+                dir,
+                links,
+                &mut out,
+            );
+            return out;
+        }
         self.roots_at_or_below(path)
             .into_iter()
             .filter_map(|(root, tracked)| {
@@ -1109,9 +1219,65 @@ impl<R> DiskTree<R> {
                     return None;
                 }
                 let wanted = find_in(dir, below)?;
-                tracked.entry.matches(&wanted).then_some(root)
+                (tracked.entry.matches(&wanted)
+                    && Self::child_links_excludable(
+                        &tracked.entry,
+                        &tracked.links,
+                        &links.below(below),
+                    ))
+                .then_some(root)
             })
             .collect()
+    }
+
+    /// Walks strictly below `node` (at `cursor`, under `base`) to find maximal read-leased
+    /// subpaths inside `tracked_entry` whose content and link types satisfy `(dir, links)`.
+    fn excluded_read_leases_below(
+        node: &Node<R>,
+        base: &ProjectRelativePath,
+        cursor: &mut ProjectRelativePathBuf,
+        tracked_entry: &DiskEntry,
+        tracked_links: &LinkTypes,
+        dir: &ActionSharedDirectory,
+        links: &LinkTypes,
+        out: &mut Vec<ProjectRelativePathBuf>,
+    ) {
+        if node.below().leases == 0 {
+            return;
+        }
+        for (name, child) in &node.children {
+            cursor.push(name);
+            let mut excluded_here = false;
+            if matches!(child.lease(), Some(LeaseState::Read { .. })) {
+                let below = cursor
+                    .strip_prefix(base)
+                    .expect("a descendant starts with its ancestor");
+                if let (Some(sub_entry), Some(wanted)) =
+                    (tracked_entry.find(below), find_in(dir, below))
+                {
+                    let sub_links = tracked_links.below(below);
+                    if sub_entry.matches(&wanted)
+                        && Self::child_links_excludable(&sub_entry, &sub_links, &links.below(below))
+                    {
+                        out.push(cursor.clone());
+                        excluded_here = true;
+                    }
+                }
+            }
+            if !excluded_here && child.below().leases > 0 {
+                Self::excluded_read_leases_below(
+                    child,
+                    base,
+                    cursor,
+                    tracked_entry,
+                    tracked_links,
+                    dir,
+                    links,
+                    out,
+                );
+            }
+            cursor.pop();
+        }
     }
 
     /// Whether `root` may be granted now to a request with `ticket`: nothing held and no request
@@ -1448,6 +1614,7 @@ mod tests {
     use buck2_execute::directory::ActionDirectoryBuilder;
     use buck2_execute::directory::ActionDirectoryMember;
     use buck2_execute::directory::INTERNER;
+    use buck2_execute::directory::new_symlink;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
     use buck2_hash::BuckMutMap;
     use futures::FutureExt;
@@ -1570,9 +1737,14 @@ mod tests {
         )
     }
 
+    /// A content want for `entry`, its links of any types.
+    fn content(entry: ArtifactMetadata) -> Want {
+        Want::Content(entry, LinkTypes::Untyped)
+    }
+
     /// A content want for the file that `present` puts at `p`: its own path.
     fn read(p: &str) -> Want {
-        Want::Content(file(p))
+        content(file(p))
     }
 
     /// The paths `present` and `read` agree on: each holds a file whose content is its path.
@@ -1762,10 +1934,10 @@ mod tests {
         tree.load(path("d"), tracked(dir(&[("a", "A"), ("sub/b", "B")])));
         tree.load(path("f"), tracked(file("F")));
         assert!(matches!(tree.lookup(&path("d")), Lookup::Exact(_)));
-        assert!(tree.matches(&path("d/a"), &file("A")));
-        assert!(!tree.matches(&path("d/a"), &file("B")));
-        assert!(tree.matches(&path("d/sub/b"), &file("B")));
-        assert!(tree.matches(&path("d/sub"), &dir(&[("b", "B")])));
+        assert!(tree.matches(&path("d/a"), &file("A"), &LinkTypes::Untyped));
+        assert!(!tree.matches(&path("d/a"), &file("B"), &LinkTypes::Untyped));
+        assert!(tree.matches(&path("d/sub/b"), &file("B"), &LinkTypes::Untyped));
+        assert!(tree.matches(&path("d/sub"), &dir(&[("b", "B")]), &LinkTypes::Untyped));
         assert!(matches!(
             tree.lookup(&path("d/missing")),
             Lookup::Inside { entry: None, .. }
@@ -1775,7 +1947,7 @@ mod tests {
             tree.lookup(&path("f/x")),
             Lookup::UnderLeaf { .. }
         ));
-        assert!(!tree.matches(&path("f/x"), &file("X")));
+        assert!(!tree.matches(&path("f/x"), &file("X"), &LinkTypes::Untyped));
         assert!(tree.roots_at_or_below(&path("f/x")).is_empty());
         assert!(matches!(tree.lookup(&path("e")), Lookup::Untracked));
         tree.check_invariants();
@@ -1789,11 +1961,11 @@ mod tests {
         h.tree.load(path("x"), tracked(file("x")));
         h.tree.load(path("d/a"), tracked(file("a")));
 
-        let granted = h.granted(1, "x", Want::Content(file("x")));
+        let granted = h.granted(1, "x", content(file("x")));
         assert_eq!(granted.mode, Mode::Read);
         h.release(1);
 
-        let granted = h.granted(2, "d", Want::Content(dir(&[("a", "a"), ("b", "b")])));
+        let granted = h.granted(2, "d", content(dir(&[("a", "a"), ("b", "b")])));
         assert_eq!(granted.mode, Mode::Write);
         assert_eq!(granted.exclusions, vec![path("d/a")]);
         assert_eq!(roots(&h.tree), vec!["d/a", "x"]);
@@ -1822,6 +1994,256 @@ mod tests {
             links,
             ..tracked(entry)
         }
+    }
+
+    /// A tracked root is read where each link the want types, at the root or inside it, was made
+    /// with that type. A link the want leaves to the disk serves as it is, as do untyped links.
+    #[test]
+    fn test_a_read_needs_the_tracked_link_types() {
+        let (d, sub) = (dir(&[("sub/a", "A")]), dir(&[("a", "A")]));
+        let (directory, file) = (LinkType::Directory, LinkType::File);
+        for (p, want, mode) in [
+            (
+                "d",
+                Want::Content(d.dupe(), typed(&[("sub/link", directory)])),
+                Mode::Read,
+            ),
+            (
+                "d/sub",
+                Want::Content(sub.dupe(), typed(&[("link", directory)])),
+                Mode::Read,
+            ),
+            (
+                "d",
+                Want::Content(d.dupe(), typed(&[("sub/link", file)])),
+                Mode::Write,
+            ),
+            (
+                "d/sub",
+                Want::Content(sub.dupe(), typed(&[("link", file)])),
+                Mode::Write,
+            ),
+            ("d", Want::Content(d.dupe(), typed(&[])), Mode::Read),
+            ("d", content(d.dupe()), Mode::Read),
+            (
+                "u",
+                Want::Content(d.dupe(), typed(&[("sub/link", file)])),
+                Mode::Read,
+            ),
+            // `disk` made its link as the disk had the target.
+            (
+                "disk",
+                Want::Content(d.dupe(), typed(&[("sub/link", directory)])),
+                Mode::Write,
+            ),
+            ("disk", Want::Content(d.dupe(), typed(&[])), Mode::Read),
+        ] {
+            let mut h = Harness::new();
+            h.tree.load(
+                path("d"),
+                tracked_with(d.dupe(), typed(&[("sub/link", directory)])),
+            );
+            h.tree.load(path("u"), tracked(d.dupe()));
+            h.tree
+                .load(path("disk"), tracked_with(d.dupe(), typed(&[])));
+            assert_eq!(h.granted(0, p, want).mode, mode, "`{p}`");
+            h.finish();
+        }
+    }
+
+    /// A write keeps tracked roots below it only when their link types serve the want without
+    /// narrowing an untyped child into a typed parent, and reporting preserves the excluded
+    /// child's recorded link types.
+    #[test]
+    fn test_an_exclusion_needs_the_tracked_link_types() {
+        let d = dir(&[("b", "B"), ("sub/a", "A")]);
+        let mut sub_builder = ActionDirectoryBuilder::empty_exhaustive();
+        sub_builder
+            .insert(
+                ForwardRelativePath::unchecked_new("a"),
+                file("A").map_dir(|d| d.into_builder()),
+            )
+            .unwrap();
+        sub_builder
+            .insert(
+                ForwardRelativePath::unchecked_new("link"),
+                DirectoryEntry::Leaf(new_symlink("../target").unwrap()),
+            )
+            .unwrap();
+        sub_builder.mark_uniformly_exhaustive();
+        let sub_with_link: ArtifactMetadata = DirectoryEntry::Dir(
+            sub_builder
+                .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+                .shared(&*INTERNER),
+        );
+        let mut parent_builder = ActionDirectoryBuilder::empty_exhaustive();
+        parent_builder
+            .insert(
+                ForwardRelativePath::unchecked_new("b"),
+                file("B").map_dir(|d| d.into_builder()),
+            )
+            .unwrap();
+        parent_builder
+            .insert(
+                ForwardRelativePath::unchecked_new("sub"),
+                sub_with_link.dupe().map_dir(|d| d.into_builder()),
+            )
+            .unwrap();
+        parent_builder.mark_uniformly_exhaustive();
+        let d_with_link: ArtifactMetadata = DirectoryEntry::Dir(
+            parent_builder
+                .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+                .shared(&*INTERNER),
+        );
+
+        for (child_links, parent_links, excluded) in [
+            (
+                typed(&[("link", LinkType::Directory)]),
+                typed(&[("sub/link", LinkType::Directory)]),
+                vec!["d/sub"],
+            ),
+            (
+                typed(&[("link", LinkType::Directory)]),
+                typed(&[("sub/link", LinkType::File)]),
+                vec![],
+            ),
+            (
+                typed(&[("link", LinkType::Directory)]),
+                typed(&[]),
+                vec!["d/sub"],
+            ),
+            (
+                typed(&[("link", LinkType::Directory)]),
+                LinkTypes::Untyped,
+                vec!["d/sub"],
+            ),
+            // An untyped child containing a symlink is excluded by an untyped write, never by a
+            // typed write.
+            (LinkTypes::Untyped, LinkTypes::Untyped, vec!["d/sub"]),
+            (
+                LinkTypes::Untyped,
+                typed(&[("sub/link", LinkType::File)]),
+                vec![],
+            ),
+            (LinkTypes::Untyped, typed(&[]), vec![]),
+        ] {
+            let mut h = Harness::new();
+            h.tree.load(
+                path("d/sub"),
+                tracked_with(sub_with_link.dupe(), child_links),
+            );
+            let granted = h.granted(0, "d", Want::Content(d_with_link.dupe(), parent_links));
+            assert_eq!(granted.mode, Mode::Write);
+            assert_eq!(paths(&granted.exclusions), excluded);
+            h.finish();
+        }
+
+        // An untyped child with no symlinks (such as a regular file) is still excluded under a
+        // typed parent write.
+        let mut h = Harness::new();
+        h.tree.load(path("d/b"), tracked(file("B")));
+        let granted = h.granted(
+            0,
+            "d",
+            Want::Content(
+                d_with_link.dupe(),
+                typed(&[("sub/link", LinkType::Directory)]),
+            ),
+        );
+        assert_eq!(granted.mode, Mode::Write);
+        assert_eq!(paths(&granted.exclusions), vec!["d/b"]);
+        h.finish();
+
+        // Reporting a parent that leaves out an excluded child's link type preserves the child's
+        // recorded type, while reporting a contradicting type is refused.
+        let mut h = Harness::new();
+        h.tree.load(
+            path("d/sub"),
+            tracked_with(dir(&[("a", "A")]), typed(&[("link", LinkType::Directory)])),
+        );
+        let granted = h.granted(0, "d", Want::Content(d.dupe(), typed(&[])));
+        assert_eq!(paths(&granted.exclusions), vec!["d/sub"]);
+        let Some(Hold::Write(hold)) = h.holds.remove(&0) else {
+            panic!("expected write hold");
+        };
+        let Err((hold, disagreement)) = h.tree.report(
+            hold,
+            tracked_with(d.dupe(), typed(&[("sub/link", LinkType::File)])),
+        ) else {
+            panic!("reporting contradicting link types over an excluded child should be refused");
+        };
+        assert_eq!(disagreement.root, path("d/sub"));
+        let Ok((hold, _)) = h.tree.report(hold, tracked_with(d.dupe(), typed(&[]))) else {
+            panic!("reporting compatible link types should preserve the excluded child's types");
+        };
+        h.holds.insert(0, Hold::Read(hold));
+        let Lookup::Exact(reported) = h.tree.lookup(&path("d")) else {
+            panic!("`d` is not tracked");
+        };
+        assert_eq!(reported.links, typed(&[("sub/link", LinkType::Directory)]));
+        h.finish();
+
+        // Regression test: an untyped child with symlinks must not be excluded by a typed parent
+        // download, so a later reader on the child cannot slip ahead of a queued typed request.
+        let mut h = Harness::new();
+        h.tree.load(path("d/sub"), tracked(sub_with_link.dupe()));
+        let g1 = h.granted(
+            1,
+            "d",
+            Want::Content(d_with_link.dupe(), typed(&[("sub/link", LinkType::File)])),
+        );
+        assert!(g1.exclusions.is_empty());
+        h.queued(2, "d", Want::Content(d_with_link.dupe(), typed(&[])));
+        h.queued(3, "d/sub", Want::Content(sub_with_link.dupe(), typed(&[])));
+        h.finish();
+
+        // Regression test: after A reports `d` (folding excluded `d/sub` into `d`) while C still
+        // holds a read lease on `d/sub`, queued B (which needs a different link type elsewhere in
+        // `d`) must still exclude `d/sub` and proceed once A releases `d`, rather than deadlocking
+        // on C's read lease.
+        let mut h = Harness::new();
+        h.tree.load(
+            path("d/sub"),
+            tracked_with(sub_with_link.dupe(), typed(&[("link", LinkType::File)])),
+        );
+        let g1 = h.granted(1, "d", Want::Content(d_with_link.dupe(), typed(&[])));
+        assert_eq!(paths(&g1.exclusions), vec!["d/sub"]);
+        h.queued(
+            2,
+            "d",
+            Want::Content(
+                d_with_link.dupe(),
+                typed(&[("other", LinkType::Directory), ("sub/link", LinkType::File)]),
+            ),
+        );
+        assert_eq!(
+            h.granted(
+                3,
+                "d/sub",
+                Want::Content(sub_with_link.dupe(), typed(&[("link", LinkType::File)])),
+            )
+            .mode,
+            Mode::Read
+        );
+        let Some(Hold::Write(hold1)) = h.holds.remove(&1) else {
+            panic!("expected write hold for 1");
+        };
+        let Ok((read1, effects)) = h
+            .tree
+            .report(hold1, tracked_with(d_with_link.dupe(), typed(&[])))
+        else {
+            panic!("report of 1 should succeed");
+        };
+        assert!(effects.grants.is_empty());
+        h.holds.insert(1, Hold::Read(read1));
+        assert_eq!(
+            h.release(1),
+            vec![2],
+            "2 must wake without waiting for 3's read on d/sub"
+        );
+        assert_eq!(h.mode(2), Mode::Write);
+        assert_eq!(roots(&h.tree), vec!["d/sub"]);
+        h.finish();
     }
 
     /// Expanding a tracked directory gives each child the types of the links below it.
@@ -1875,11 +2297,17 @@ mod tests {
         assert_eq!(removed(&effects.change), vec!["d", "d/a"]);
         assert_eq!(added(&effects.change), vec!["d/b"]);
         assert_eq!(roots(&h.tree), vec!["d/b"]);
-        assert!(h.tree.matches(&path("d/b"), &file("B")));
+        assert!(
+            h.tree
+                .matches(&path("d/b"), &file("B"), &LinkTypes::Untyped)
+        );
         h.woken(effects);
         h.report(0, file("A2"));
         assert_eq!(roots(&h.tree), vec!["d/a", "d/b"]);
-        assert!(h.tree.matches(&path("d/a"), &file("A2")));
+        assert!(
+            h.tree
+                .matches(&path("d/a"), &file("A2"), &LinkTypes::Untyped)
+        );
         h.finish();
     }
 
@@ -1899,8 +2327,14 @@ mod tests {
         assert_eq!(roots(&h.tree), vec!["d/a", "d/s/t/y", "d/s/z"]);
         h.report(0, file("X2"));
         assert_eq!(roots(&h.tree), vec!["d/a", "d/s/t/x", "d/s/t/y", "d/s/z"]);
-        assert!(h.tree.matches(&path("d/s/t/x"), &file("X2")));
-        assert!(h.tree.matches(&path("d/s/t/y"), &file("Y")));
+        assert!(
+            h.tree
+                .matches(&path("d/s/t/x"), &file("X2"), &LinkTypes::Untyped)
+        );
+        assert!(
+            h.tree
+                .matches(&path("d/s/t/y"), &file("Y"), &LinkTypes::Untyped)
+        );
         h.finish();
     }
 
@@ -1918,7 +2352,7 @@ mod tests {
         h.finish();
         // A reader of the file blocks the write below it until it is done.
         let mut h = Harness::with(&[("a", "old")]);
-        h.granted(1, "a", Want::Content(file("old")));
+        h.granted(1, "a", content(file("old")));
         h.queued(2, "a/b", Want::Write);
         assert_eq!(h.release(1), vec![2]);
         h.finish();
@@ -1970,7 +2404,7 @@ mod tests {
         let mut h = Harness::new();
         h.tree
             .load(path("d"), tracked(dir(&[("a", "A"), ("b", "B")])));
-        h.granted(1, "d/a", Want::Content(file("A")));
+        h.granted(1, "d/a", content(file("A")));
         h.granted(2, "d/b", Want::Write);
         assert_eq!(roots(&h.tree), vec!["d/a"]);
         assert!(matches!(
@@ -2022,8 +2456,8 @@ mod tests {
         h.granted(1, "a/d", read("a/d"));
         h.granted(2, "ab", read("ab"));
         h.queued(3, "a/b/c", read("a/b/c"));
-        h.queued(4, "a/b/c/d", Want::Content(file("D")));
-        h.queued(5, "a/b", Want::Content(dir(&[("c", "a/b/c")])));
+        h.queued(4, "a/b/c/d", content(file("D")));
+        h.queued(5, "a/b", content(dir(&[("c", "a/b/c")])));
         h.queued(6, "a/b/c", Want::Write);
         h.queued(7, "a", Want::Write);
         h.queued(8, "a/b/c/d", Want::Write);
@@ -2044,34 +2478,35 @@ mod tests {
     fn test_a_content_want_the_tree_lacks_is_a_write() {
         let mut h = Harness::present();
         // Present with other content, and absent altogether.
-        let grant = h.granted(0, "a/b/c", Want::Content(file("other")));
+        let grant = h.granted(0, "a/b/c", content(file("other")));
         assert_eq!(grant.mode, Mode::Write);
         assert!(
-            !h.tree.matches(&path("a/b/c"), &file("a/b/c")),
+            !h.tree
+                .matches(&path("a/b/c"), &file("a/b/c"), &LinkTypes::Untyped),
             "untracked by the grant"
         );
-        let grant = h.granted(1, "new", Want::Content(file("new")));
+        let grant = h.granted(1, "new", content(file("new")));
         assert_eq!(grant.mode, Mode::Write);
         // A write want is a write even over matching content, and untracks it.
         let grant = h.granted(2, "c", Want::Write);
         assert_eq!(grant.mode, Mode::Write);
-        assert!(!h.tree.matches(&path("c"), &file("c")));
+        assert!(!h.tree.matches(&path("c"), &file("c"), &LinkTypes::Untyped));
         h.finish();
     }
 
     #[test]
     fn test_a_waiting_request_takes_the_mode_the_tree_has_when_it_is_examined() {
         let mut h = Harness::new();
-        h.granted(0, "p", Want::Content(file("P")));
-        h.queued(1, "p", Want::Content(file("P")));
+        h.granted(0, "p", content(file("P")));
+        h.queued(1, "p", content(file("P")));
         // The first reports: the second finds its content there and reads it.
         assert_eq!(h.report(0, file("P")), vec![1]);
         assert_eq!(h.mode(1), Mode::Read);
         h.finish();
         // The first releases without reporting: the second has to write it itself.
         let mut h = Harness::new();
-        h.granted(0, "p", Want::Content(file("P")));
-        h.queued(1, "p", Want::Content(file("P")));
+        h.granted(0, "p", content(file("P")));
+        h.queued(1, "p", content(file("P")));
         assert_eq!(h.release(0), vec![1]);
         assert_eq!(h.mode(1), Mode::Write);
         h.finish();
@@ -2081,16 +2516,13 @@ mod tests {
     fn test_a_write_excludes_and_keeps_the_matching_roots_below_it() {
         let mut h = Harness::with(&[("d/a", "A"), ("d/b", "old"), ("d/sub/c", "C"), ("d/x", "X")]);
         let want = dir(&[("a", "A"), ("b", "B"), ("sub/c", "C")]);
-        let grant = h.granted(0, "d", Want::Content(want.dupe()));
+        let grant = h.granted(0, "d", content(want.dupe()));
         assert_eq!(grant.mode, Mode::Write);
         assert_eq!(paths(&grant.exclusions), vec!["d/a", "d/sub/c"]);
         // What matched stays tracked, what did not is gone, and readers of what stays are fine.
         assert_eq!(roots(&h.tree), vec!["d/a", "d/sub/c"]);
-        assert_eq!(
-            h.granted(1, "d/a", Want::Content(file("A"))).mode,
-            Mode::Read
-        );
-        h.queued(2, "d/b", Want::Content(file("B")));
+        assert_eq!(h.granted(1, "d/a", content(file("A"))).mode, Mode::Read);
+        h.queued(2, "d/b", content(file("B")));
         // Reporting the whole directory replaces the excluded roots by the one root, and the
         // reader inside is granted on it.
         assert_eq!(h.report(0, want), vec![2]);
@@ -2116,7 +2548,7 @@ mod tests {
     #[test]
     fn test_a_report_that_disagrees_with_what_it_excluded_is_refused() {
         let mut h = Harness::with(&[("d/a", "A"), ("d/b", "B")]);
-        h.granted(0, "d", Want::Content(dir(&[("a", "A"), ("b", "B2")])));
+        h.granted(0, "d", content(dir(&[("a", "A"), ("b", "B2")])));
         assert_eq!(roots(&h.tree), vec!["d/a"]);
         // The holder promised to leave `d/a` alone; a report that says something else is there,
         // or that `d` is a file, cannot be right.
@@ -2135,9 +2567,9 @@ mod tests {
     #[test]
     fn test_a_read_held_root_outside_the_exclusions_blocks_the_write() {
         let mut h = Harness::with(&[("d/a", "A"), ("d/b", "old")]);
-        h.granted(0, "d/b", Want::Content(file("old")));
+        h.granted(0, "d/b", content(file("old")));
         // `d/b` does not match the want, so the write cannot exclude it, and it is read-held.
-        h.queued(1, "d", Want::Content(dir(&[("a", "A"), ("b", "B")])));
+        h.queued(1, "d", content(dir(&[("a", "A"), ("b", "B")])));
         assert_eq!(h.release(0), vec![1]);
         h.finish();
     }
@@ -2145,16 +2577,13 @@ mod tests {
     #[test]
     fn test_a_queued_write_lets_readers_of_what_it_excludes_through() {
         let mut h = Harness::with(&[("d/a", "A"), ("d/b", "old")]);
-        h.granted(0, "d/b", Want::Content(file("old")));
-        h.queued(1, "d", Want::Content(dir(&[("a", "A"), ("b", "B")])));
+        h.granted(0, "d/b", content(file("old")));
+        h.queued(1, "d", content(dir(&[("a", "A"), ("b", "B")])));
         // `d/a` is excluded by the waiting write: reading it does not queue behind the write.
-        assert_eq!(
-            h.granted(2, "d/a", Want::Content(file("A"))).mode,
-            Mode::Read
-        );
+        assert_eq!(h.granted(2, "d/a", content(file("A"))).mode, Mode::Read);
         // `d/b` is not: a later reader of it queues behind the write, and writes anywhere under
         // `d` do too.
-        h.queued(3, "d/b", Want::Content(file("old")));
+        h.queued(3, "d/b", content(file("old")));
         h.queued(4, "d/new", Want::Write);
         h.tree.check_invariants();
     }
@@ -2177,10 +2606,10 @@ mod tests {
     #[test]
     fn test_a_report_wakes_readers_but_not_writers() {
         let mut h = Harness::new();
-        h.granted(0, "p", Want::Content(file("P")));
-        h.queued(1, "p", Want::Content(file("P")));
+        h.granted(0, "p", content(file("P")));
+        h.queued(1, "p", content(file("P")));
         h.queued(2, "p", Want::Write);
-        h.queued(3, "p", Want::Content(file("P")));
+        h.queued(3, "p", content(file("P")));
         // The report turns the holder into a reader. The first waiting reader shares it; the
         // writer behind it still waits, and so does the reader behind the writer.
         assert_eq!(h.report(0, file("P")), vec![1]);
@@ -2259,7 +2688,7 @@ mod tests {
         assert_eq!(roots(&h.tree), vec!["d/b", "e"]);
         h.holds.insert(0, grant.hold);
         // A root someone read since the scan has another access time: refused.
-        h.granted(1, "d/b", Want::Content(file("B")));
+        h.granted(1, "d/b", content(file("B")));
         h.release(1);
         assert!(
             h.tree
@@ -2274,7 +2703,7 @@ mod tests {
         // A root somebody holds is refused; an untracked path with roots below is not
         // untracked; an untracked path with nothing below is taken; a waiting writer above is
         // ahead of the cleaner.
-        h.granted(2, "e", Want::Content(file("E")));
+        h.granted(2, "e", content(file("E")));
         assert!(
             h.tree
                 .take_for_cleaning(
@@ -2314,7 +2743,7 @@ mod tests {
             .hold_for_reading(path("p"), Some(t0))
             .expect("free and as expected");
         // Readers share it and touch it; a writer waits for it.
-        assert_eq!(h.granted(0, "p", Want::Content(file("P"))).mode, Mode::Read);
+        assert_eq!(h.granted(0, "p", content(file("P"))).mode, Mode::Read);
         h.queued(1, "p", Want::Write);
         let Lookup::Exact(root) = h.tree.lookup(&path("p")) else {
             panic!()
@@ -2397,11 +2826,7 @@ mod tests {
         let mut h = Harness::with(&[("d/x", "X")]);
         h.granted(0, "d/p", Want::Write);
         h.release_with(0, vec![pending_task("d/p")]);
-        assert!(
-            h.granted(1, "d/x", Want::Content(file("X")))
-                .tasks
-                .is_empty()
-        );
+        assert!(h.granted(1, "d/x", content(file("X"))).tasks.is_empty());
         assert_eq!(
             task_roots(&h.granted(2, "d/p/inner", Want::Write).tasks),
             vec!["d/p"]
@@ -2451,7 +2876,7 @@ mod tests {
                         exclusions: Vec::new(),
                     }
                 }
-                Want::Content(entry) => {
+                Want::Content(entry, _) => {
                     let matches = self
                         .entry_at(path)
                         .is_some_and(|e| artifact_metadata_matches_entry(&e, entry));
@@ -2654,11 +3079,11 @@ mod tests {
                         0 => (path(LEAVES[rng.below(LEAVES.len())]), Want::Write),
                         1 => {
                             let d = DIRS[rng.below(DIRS.len())];
-                            (path(d), Want::Content(dir_want(&mut rng, d)))
+                            (path(d), content(dir_want(&mut rng, d)))
                         }
                         _ => (
                             path(LEAVES[rng.below(LEAVES.len())]),
-                            Want::Content(file(LABELS[rng.below(LABELS.len())])),
+                            content(file(LABELS[rng.below(LABELS.len())])),
                         ),
                     };
                     let label = next_label;

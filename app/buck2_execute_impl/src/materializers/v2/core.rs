@@ -736,7 +736,12 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
             .roots
             .as_slice()
             .iter()
-            .map(|root| (root.path.clone(), Want::Content(root.entry.dupe())))
+            .map(|root| {
+                (
+                    root.path.clone(),
+                    Want::Content(root.entry.dupe(), LinkTypes::Untyped),
+                )
+            })
             .collect();
         let has_outputs = !outputs.is_empty();
         wants.extend(outputs.into_iter().map(|path| (path, Want::Write)));
@@ -862,9 +867,11 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
     ) -> buck2_error::Result<DeclareMatchOutcome> {
         let all_match = self
             .on_processor(move |processor| {
-                let all_match = artifacts
-                    .iter()
-                    .all(|(path, value)| processor.tree.matches(path, value.entry()));
+                let all_match = artifacts.iter().all(|(path, value)| {
+                    processor
+                        .tree
+                        .matches(path, value.entry(), &LinkTypes::Untyped)
+                });
                 if all_match {
                     let now = Timestamp::now();
                     let mut change = TreeChange::default();

@@ -121,7 +121,7 @@ impl PlannedRoots {
 }
 
 /// The type Windows fixes for a link when the link is made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Allocative)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Allocative)]
 pub(crate) enum LinkType {
     Directory,
     File,
@@ -140,6 +140,63 @@ pub(crate) enum LinkTypes {
 }
 
 impl LinkTypes {
+    /// Whether links made with these types serve a want that types them as `want` does: each link
+    /// `want` types was made with that type. A link `want` leaves to the disk serves as it is, and
+    /// so do links made without types.
+    pub(crate) fn serves(&self, want: &LinkTypes) -> bool {
+        let (Self::Typed(made), Self::Typed(want)) = (self, want) else {
+            return true;
+        };
+        let made: BuckMutSet<_> = made.iter().collect();
+        want.iter().all(|link| made.contains(link))
+    }
+
+    /// Whether a tracked child with these link types may be excluded under a write whose plan
+    /// gives the child's links `want`: the child must serve `want`, and an untyped child is not
+    /// excluded under a typed write so reporting the parent never narrows what the child serves.
+    pub(crate) fn excludable_by(&self, want: &LinkTypes) -> bool {
+        match (self, want) {
+            (Self::Untyped, Self::Typed(_)) => false,
+            _ => self.serves(want),
+        }
+    }
+
+    /// Combines these link types with those of tracked children excluded under this root, so
+    /// reporting the parent preserves link types already recorded in children it did not rewrite.
+    pub(crate) fn with_excluded(
+        &self,
+        excluded: &[(&ForwardRelativePath, &LinkTypes)],
+    ) -> LinkTypes {
+        let Self::Typed(parent) = self else {
+            return Self::Untyped;
+        };
+        let mut extra = Vec::new();
+        for (below, child) in excluded {
+            if let Self::Typed(links) = child {
+                for (link, link_type) in links.iter() {
+                    let full = below.join(link);
+                    if !parent.iter().any(|(existing, _)| *existing == full) {
+                        extra.push((full, *link_type));
+                    }
+                }
+            }
+        }
+        if extra.is_empty() {
+            return self.dupe();
+        }
+        let mut merged: Vec<(ForwardRelativePathBuf, LinkType)> =
+            Vec::with_capacity(parent.len() + extra.len());
+        merged.extend(parent.iter().cloned());
+        merged.extend(extra);
+        merged.sort_by(|a, b| {
+            a.0.iter()
+                .map(FileName::as_str)
+                .cmp(b.0.iter().map(FileName::as_str))
+        });
+        merged.dedup();
+        Self::Typed(merged.into())
+    }
+
     /// The types of the links at or below `path`, by path relative to it.
     pub(crate) fn below(&self, path: &ForwardRelativePath) -> LinkTypes {
         match self {

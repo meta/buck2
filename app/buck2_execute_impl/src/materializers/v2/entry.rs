@@ -173,6 +173,15 @@ impl DiskEntry {
         }
     }
 
+    /// Whether this entry is, or contains, a relative symlink.
+    pub(crate) fn has_symlinks(&self) -> bool {
+        match self {
+            Self::Symlink(_) => true,
+            Self::File(_) | Self::ExternalSymlink(_) => false,
+            Self::Dir(dir) => dir.entries.iter().any(|(_, entry)| entry.has_symlinks()),
+        }
+    }
+
     /// What the entry holds at `path`: itself for the empty path, nothing for a path through a
     /// leaf.
     pub(crate) fn find(&self, path: &ForwardRelativePath) -> Option<DiskEntry> {

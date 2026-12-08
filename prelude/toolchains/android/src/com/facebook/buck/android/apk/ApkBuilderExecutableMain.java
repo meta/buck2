@@ -12,8 +12,8 @@ package com.facebook.buck.android.apk;
 
 import com.android.apksig.ApkSigner;
 import com.facebook.buck.android.apk.sdk.ApkCreationException;
+import com.facebook.buck.android.apk.sdk.ApkJarBuilder;
 import com.facebook.buck.android.apk.sdk.DuplicateFileException;
-import com.facebook.buck.android.apk.sdk.FastPackaging;
 import com.facebook.buck.android.apk.sdk.SealedApkException;
 import com.facebook.buck.android.zipalign.ZipAlign;
 import com.facebook.buck.util.zip.RepackZipEntries;
@@ -95,17 +95,8 @@ public class ApkBuilderExecutableMain {
   @Nullable
   private String buildInfoGeneratorArgs = null;
 
-  @Option(
-      name = "--fast-packaging",
-      usage =
-          "Copy deflated entries of zip inputs without recompressing them, and deflate files on"
-              + " --compression-threads threads")
-  private boolean fastPackaging;
-
-  @Option(
-      name = "--compression-threads",
-      usage = "Threads that deflate files with --fast-packaging")
-  private int compressionThreads = 4;
+  @Option(name = "--compression-threads", usage = "Threads that deflate APK entries")
+  private int compressionThreads = ApkJarBuilder.DEFAULT_COMPRESSION_THREADS;
 
   @Option(
       name = "--v1-signing-policy",
@@ -212,10 +203,7 @@ public class ApkBuilderExecutableMain {
           null,
           excludedResources,
           archivePath -> matchesAny(uncompressedFilePatterns, archivePath),
-          fastPackaging
-              ? FastPackaging.withCompressionThreads(
-                  Math.min(compressionThreads, Runtime.getRuntime().availableProcessors()))
-              : null);
+          Math.min(compressionThreads, Runtime.getRuntime().availableProcessors()));
 
       if (compressResourcesDotArsc) {
         Path intermediateApkWithCompressedResources =

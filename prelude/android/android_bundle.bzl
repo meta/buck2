@@ -218,16 +218,10 @@ def build_bundle(
     fast_packaging = android_toolchain.bundle_builder_fast_packaging
     if packaging_options:
         for key, value in packaging_options.items():
-            if key == "excluded_resources":
-                bundle_builder_args.add("--excluded-resources", actions.write(name_prefix + "excluded_resources.txt", value, has_content_based_path = False))
-            elif key == "fast_packaging":
-                if len(value) != 1 or value[0] not in ("true", "false"):
-                    fail("packaging_options 'fast_packaging' must be exactly one of 'true' or 'false'")
-                # Never allow a per-target APK `fast_packaging = ["true"]` to override the
-                # toolchain-level `bundle_builder_fast_packaging = False` kill switch.
-                fast_packaging = fast_packaging and value[0] == "true"
+            if key != "excluded_resources":
+                fail("Only 'excluded_resources' is supported in packaging_options right now!")
             else:
-                fail("Only 'excluded_resources' and 'fast_packaging' are supported in packaging_options right now!")
+                bundle_builder_args.add("--excluded-resources", actions.write(name_prefix + "excluded_resources.txt", value, has_content_based_path = False))
 
     threads = max(1, android_toolchain.apk_builder_compression_threads)
     weight = 1

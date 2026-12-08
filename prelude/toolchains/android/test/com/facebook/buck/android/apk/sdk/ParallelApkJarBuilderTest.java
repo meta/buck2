@@ -111,19 +111,19 @@ public class ParallelApkJarBuilderTest {
   }
 
   @Test
-  public void parallelArchiveIsByteIdenticalToTheSerialOne() throws Exception {
-    byte[] serial = build(0, Long.MAX_VALUE, Integer.MAX_VALUE);
-    assertArrayEquals(serial, build(1, Long.MAX_VALUE, Integer.MAX_VALUE));
-    assertArrayEquals(serial, build(4, Long.MAX_VALUE, Integer.MAX_VALUE));
-    assertArrayEquals(serial, build(8, 1, Integer.MAX_VALUE));
+  public void parallelArchiveIsByteIdenticalAcrossThreadCountsAndStreaming() throws Exception {
+    byte[] singleThread = build(1, Long.MAX_VALUE, Integer.MAX_VALUE);
+    assertArrayEquals(singleThread, build(1, Long.MAX_VALUE, 0));
+    assertArrayEquals(singleThread, build(4, Long.MAX_VALUE, Integer.MAX_VALUE));
+    assertArrayEquals(singleThread, build(8, 1, Integer.MAX_VALUE));
   }
 
   @Test
   public void entriesTooLargeToBufferAreStreamedIdentically() throws Exception {
-    byte[] serial = build(0, Long.MAX_VALUE, Integer.MAX_VALUE);
+    byte[] buffered = build(1, Long.MAX_VALUE, Integer.MAX_VALUE);
     // 300,000 bytes: the two largest files and the two big resources take the streaming path.
-    assertArrayEquals(serial, build(4, Long.MAX_VALUE, 300_000));
-    assertArrayEquals(serial, build(4, Long.MAX_VALUE, 299_999));
+    assertArrayEquals(buffered, build(4, Long.MAX_VALUE, 300_000));
+    assertArrayEquals(buffered, build(4, Long.MAX_VALUE, 299_999));
   }
 
   private byte[] buildEmptyLast(int threads, int maxBufferedEntry) throws Exception {
@@ -140,10 +140,10 @@ public class ParallelApkJarBuilderTest {
 
   @Test
   public void emptyEntriesKeepTheirPlaceAndTheLastIsWritten() throws Exception {
-    byte[] serial = buildEmptyLast(0, Integer.MAX_VALUE);
-    assertArrayEquals(serial, buildEmptyLast(4, Integer.MAX_VALUE));
+    byte[] singleThread = buildEmptyLast(1, Integer.MAX_VALUE);
+    assertArrayEquals(singleThread, buildEmptyLast(4, Integer.MAX_VALUE));
     // "big" is too large to buffer, so it is streamed after the queue is drained.
-    assertArrayEquals(serial, buildEmptyLast(4, 300_000));
+    assertArrayEquals(singleThread, buildEmptyLast(4, 300_000));
   }
 
   @Test
@@ -163,7 +163,7 @@ public class ParallelApkJarBuilderTest {
 
   @Test
   public void aRepeatedNameFailsWhenItIsWritten() throws Exception {
-    for (int threads : new int[] {0, 4}) {
+    for (int threads : new int[] {1, 4}) {
       ApkJarBuilder builder =
           new ApkJarBuilder(
               new ByteArrayOutputStream(), false, threads, Long.MAX_VALUE, Integer.MAX_VALUE);
@@ -175,6 +175,18 @@ public class ParallelApkJarBuilderTest {
         assertTrue(e.getMessage(), e.getMessage().contains("duplicate entry: same"));
       } finally {
         builder.cleanUp();
+      }
+    }
+  }
+
+  @Test
+  public void rejectsNonPositiveCompressionThreads() throws Exception {
+    for (int threads : new int[] {0, -1}) {
+      try {
+        new ApkJarBuilder(new ByteArrayOutputStream(), false, threads);
+        fail("expected IllegalArgumentException for " + threads + " threads");
+      } catch (IllegalArgumentException e) {
+        assertTrue(e.getMessage(), e.getMessage().contains("compressionThreads must be positive"));
       }
     }
   }

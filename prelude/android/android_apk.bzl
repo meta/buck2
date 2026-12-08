@@ -295,30 +295,20 @@ def build_apk(
             ),
         )
 
-    fast_packaging = android_toolchain.apk_builder_fast_packaging
     if packaging_options:
         for key, value in packaging_options.items():
             if key == "excluded_resources":
                 apk_builder_args.add("--excluded-resources", actions.write(name_prefix + "excluded_resources.txt", value, has_content_based_path = False))
             elif key == "uncompressed_files":
                 apk_builder_args.add("--uncompressed-files", actions.write(name_prefix + "uncompressed_files.txt", value, has_content_based_path = False))
-            elif key == "fast_packaging":
-                if len(value) != 1 or value[0] not in ("true", "false"):
-                    fail("packaging_options 'fast_packaging' must be exactly one of 'true' or 'false'")
-                fast_packaging = value[0] == "true"
             else:
-                fail("Only 'excluded_resources', 'uncompressed_files' and 'fast_packaging' are supported in packaging_options right now!")
+                fail("Only 'excluded_resources' and 'uncompressed_files' are supported in packaging_options right now!")
 
-    weight = 1
-    if fast_packaging:
-        apk_builder_args.add(
-            "--fast-packaging",
-            "--compression-threads",
-            str(android_toolchain.apk_builder_compression_threads),
-        )
-
-        # The deflate threads run on as many cores when the action runs locally.
-        weight = android_toolchain.apk_builder_compression_threads
+    compression_threads = max(1, android_toolchain.apk_builder_compression_threads)
+    apk_builder_args.add(
+        "--compression-threads",
+        str(compression_threads),
+    )
     v1_signing_policy = android_toolchain.apk_v1_signing_policy
     if v1_signing_policy not in ("always", "min-sdk", "min-sdk-non-release"):
         fail("Invalid apk_v1_signing_policy: {}".format(v1_signing_policy))
@@ -327,7 +317,14 @@ def build_apk(
     if v1_signing_policy != "always":
         apk_builder_args.add("--v1-signing-policy", v1_signing_policy)
 
-    actions.run(apk_builder_args, category = "apk_build", identifier = output_filename, allow_cache_upload = True, weight = weight)
+    # The deflate threads run on as many cores when the action runs locally.
+    actions.run(
+        apk_builder_args,
+        category = "apk_build",
+        identifier = output_filename,
+        allow_cache_upload = True,
+        weight = compression_threads,
+    )
 
     return output_apk
 

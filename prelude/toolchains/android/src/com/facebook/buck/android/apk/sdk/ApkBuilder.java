@@ -275,12 +275,12 @@ public final class ApkBuilder implements IArchiveBuilder {
         verboseStream,
         excludedResources,
         storedPaths,
-        null);
+        ApkJarBuilder.DEFAULT_COMPRESSION_THREADS);
   }
 
   /**
-   * Creates a new instance that deflates entries on {@code fastPackaging}'s threads when it is set.
-   * The APK is byte-identical either way.
+   * Creates a new instance that writes the files whose archive path matches {@code storedPaths}
+   * without compressing them, deflating entries on {@code compressionThreads} threads.
    */
   public ApkBuilder(
       File apkFile,
@@ -290,11 +290,11 @@ public final class ApkBuilder implements IArchiveBuilder {
       @Nullable PrintStream verboseStream,
       Set<String> excludedResources,
       Predicate<String> storedPaths,
-      @Nullable FastPackaging fastPackaging)
+      int compressionThreads)
       throws ApkCreationException {
     mFilter = new JavaAndNativeResourceFilter(excludedResources);
     mStoredPaths = storedPaths;
-    init(apkFile, resFile, dexFile, packageMetaInfVersionFiles, verboseStream, fastPackaging);
+    init(apkFile, resFile, dexFile, packageMetaInfVersionFiles, verboseStream, compressionThreads);
   }
 
   private void init(
@@ -303,7 +303,7 @@ public final class ApkBuilder implements IArchiveBuilder {
       @Nullable File dexFile,
       boolean packageMetaInfVersionFiles,
       @Nullable PrintStream verboseStream,
-      @Nullable FastPackaging fastPackaging)
+      int compressionThreads)
       throws ApkCreationException {
 
     try {
@@ -320,7 +320,7 @@ public final class ApkBuilder implements IArchiveBuilder {
           new ApkJarBuilder(
               new FileOutputStream(mApkFile, false /* append */),
               packageMetaInfVersionFiles,
-              fastPackaging == null ? 0 : fastPackaging.getCompressionThreads());
+              compressionThreads);
 
       verbosePrintln("Packaging %s", mApkFile.getName());
 

@@ -6,19 +6,10 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-# Default exec platform marker constraint value.
-# This is the constraint value that gets injected into all execution platforms.
-_DEFAULT_EXEC_PLATFORM_MARKER = "prelude//cfg/exec_platform/marker:is_exec_platform[true]"
+load("@prelude//utils:buckconfig.bzl", "read_string")
+
+_EXEC_PLATFORM_MARKER = read_string("build", "exec_platform_marker", "prelude//cfg/exec_platform/marker:is_exec_platform[true]", root_cell = True)
 
 def get_exec_platform_marker() -> str:
-    """
-    Get the exec platform marker constraint value target.
-
-    This reads from buckconfig `[build].exec_platform_marker` and defaults to
-    `prelude//cfg/exec_platform/marker:is_exec_platform[true]`.
-
-    Returns:
-        The target label string for the exec platform marker constraint value,
-        unless the buckconfig doesn't exist, then `_DEFAULT_EXEC_PLATFORM_MARKER`.
-    """
-    return read_root_config("build", "exec_platform_marker", _DEFAULT_EXEC_PLATFORM_MARKER)
+    """Get the exec platform marker constraint value target from root buckconfig."""
+    return _EXEC_PLATFORM_MARKER

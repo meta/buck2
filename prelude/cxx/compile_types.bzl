@@ -65,7 +65,7 @@ HeadersDepFiles = record(
     # A function that produces new cmd_args to append to the compile command to
     # get it to emit the dep file. This will receive the output dep file as an
     # input.
-    mk_flags = field(typing.Callable),
+    mk_flags = field(typing.Callable[[AnalysisActions, str, Artifact], tuple[cmd_args, cmd_args]]),
     # Dependency tracking mode to know how to generate dep file
     dep_tracking_mode = field(DepTrackingMode),
 )
@@ -128,14 +128,14 @@ CxxSrcCompileCommand = record(
     # The CxxCompileCommand to use to compile this file.
     cxx_compile_cmd = field(CxxCompileCommand),
     # Arguments specific to the source file.
-    args = field(list[typing.Any]),
+    args = field(list[CmdArgsLike]),
     # Is this a header file?
     is_header = field(bool, False),
     # Whether to use content-based paths for the outputs of the compilation command.
     uses_content_based_paths = field(bool),
     # The index store factory to use to generate index store for this source file.
     index_store_factory = field(IndexStoreFactory | None, None),
-    error_handler = field(typing.Callable | None, None),
+    error_handler = field(typing.Callable[[ActionErrorCtx], list[ActionSubError]] | None, None),
     # Whether to set expect_eligible_for_dedupe on compile actions.
     expect_eligible_for_dedupe = field(bool, False),
     # Local executor slots the compile action takes.
@@ -150,10 +150,10 @@ CxxSrcPrecompileCommand = record(
     # The CxxCompileCommand to use to compile this file.
     cxx_compile_cmd = field(CxxCompileCommand),
     # Arguments specific to the source file.
-    args = field(list[typing.Any]),
+    args = field(list[CmdArgsLike]),
     # Arguments for -fsyntax-only check (args without --precompile and
     # -DFACEBOOK_CPP_HEADER_UNIT=1, with -fsyntax-only instead).
-    check_args = field(list[typing.Any], []),
+    check_args = field(list[CmdArgsLike], []),
     # Extra argsfile to include after any other header units argsfile but before the
     # main argsfiles.
     extra_argsfile = field(CompileArgsfile | None, None),

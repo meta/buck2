@@ -255,6 +255,8 @@ pub struct InvocationRecorder {
     peak_used_disk_space_bytes: Option<u64>,
     peak_normalized_system_load1: Option<f64>,
     peak_normalized_system_load5: Option<f64>,
+    peak_blob_store_entries: Option<u64>,
+    peak_blob_store_logical_bytes: Option<u64>,
     active_networks_kinds: BuckMutSet<i32>,
     target_cfg: Option<TargetCfg>,
     hg_revision: Option<String>,
@@ -441,6 +443,8 @@ impl InvocationRecorder {
             peak_used_disk_space_bytes: None,
             peak_normalized_system_load1: None,
             peak_normalized_system_load5: None,
+            peak_blob_store_entries: None,
+            peak_blob_store_logical_bytes: None,
             active_networks_kinds: BuckMutSet::default(),
             target_cfg: None,
             hg_revision: None,
@@ -1261,6 +1265,8 @@ impl InvocationRecorder {
             peak_used_disk_space_bytes: self.peak_used_disk_space_bytes.take(),
             peak_normalized_system_load1: self.peak_normalized_system_load1.take(),
             peak_normalized_system_load5: self.peak_normalized_system_load5.take(),
+            peak_blob_store_entries: self.peak_blob_store_entries.take(),
+            peak_blob_store_logical_bytes: self.peak_blob_store_logical_bytes.take(),
             zdb_download_queries,
             zdb_download_bytes,
             zdb_upload_queries,
@@ -2060,6 +2066,14 @@ impl InvocationRecorder {
         self.peak_used_disk_space_bytes = max(
             self.peak_used_disk_space_bytes,
             update.used_disk_space_bytes,
+        );
+        self.peak_blob_store_entries = max(
+            self.peak_blob_store_entries,
+            Some(update.blob_store_entries),
+        );
+        self.peak_blob_store_logical_bytes = max(
+            self.peak_blob_store_logical_bytes,
+            Some(update.blob_store_bytes),
         );
 
         if let Some(ref unix_stats) = update.unix_system_stats {

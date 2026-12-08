@@ -1685,7 +1685,8 @@ message Snapshot {
   uint64 deferred_materializer_intermediate_only_logical_bytes = 203;
   // The BlobStore's stash: the files in it and their bytes, the bytes it has
   // unlinked and the files it has put at their destinations since the daemon
-  // started.
+  // started. Bytes are logical, the blobs' sizes as their digests state them,
+  // not what they take on disk, where clones share extents.
   uint64 blob_store_entries = 204;
   uint64 blob_store_bytes = 205;
   uint64 blob_store_removed_bytes = 206;
@@ -4286,6 +4287,12 @@ message InvocationRecord {
   optional uint64 dep_file_db_writes_queued = 758;
   // Names of the RE quotas that throttled this command's actions.
   repeated string re_exceeded_quotas = 761;
+  // The daemon's BlobStore stash at its largest during this command: the files
+  // in it and their logical bytes, the blobs' sizes as their digests state
+  // them, from `Snapshot`. Daemon-wide, so under daemon sharing every tenant's
+  // content counts.
+  optional uint64 peak_blob_store_entries = 783;
+  optional uint64 peak_blob_store_logical_bytes = 784;
 }
 
 enum InvocationOutcome {

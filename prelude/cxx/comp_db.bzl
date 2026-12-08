@@ -9,6 +9,7 @@
 load("@prelude//:paths.bzl", "paths")
 load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxInternalTools", "CxxPlatformInfo", "CxxToolchainInfo")
 load("@prelude//utils:argfile.bzl", "at_argfile")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:lazy.bzl", "lazy")
 load(
     ":compile_types.bzl",
@@ -17,6 +18,8 @@ load(
 )
 load(":cxx_context.bzl", "get_cxx_toolchain_info")
 load(":cxx_library_utility.bzl", "EMPTY_DEFAULT_INFO")
+
+_BATCH_COMPILATION_DATABASE = read_string("cxx", "batch_compilation_database", "false", root_cell = True) == "true"
 
 # Provider that exposes the compilation database information
 CxxCompilationDbInfo = provider(
@@ -186,7 +189,7 @@ def _create_batched_compilation_database(ctx: AnalysisContext, src_compile_cmds:
 def create_compilation_database(ctx: AnalysisContext, src_compile_cmds: list[CxxSrcCompileCommand], identifier: str) -> DefaultInfo:
     if (
         identifier == "full-compilation-database"
-        and read_root_config("cxx", "batch_compilation_database", "false") == "true"
+        and _BATCH_COMPILATION_DATABASE
         and lazy.is_all(lambda entry: entry.cxx_compile_cmd.argsfile.compdb_cmd_form != None, src_compile_cmds)
     ):
         return _create_batched_compilation_database(ctx, src_compile_cmds, identifier)

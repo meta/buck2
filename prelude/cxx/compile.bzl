@@ -42,6 +42,7 @@ load(
 )
 load("@prelude//linking:types.bzl", "LtoMode")
 load("@prelude//utils:argfile.bzl", "argsfile_with_artifacts", _mk_argsfile = "mk_argsfile")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:expect.bzl", "expect")
 load(
     "@prelude//utils:utils.bzl",
@@ -89,6 +90,8 @@ load(
 # Output folder shared by every per-source object declaration; the shared CUDA
 # plan must declare its outputs under the same folder as the objects it feeds.
 _OBJECTS_FOLDER = "__objects__"
+
+_BATCH_COMPILATION_DATABASE = read_string("cxx", "batch_compilation_database", "false", root_cell = True) == "true"
 
 _CUDA_DRYRUN_SOURCE_PLACEHOLDER = "__buck2_cuda_dryrun_placeholder__.cu"
 
@@ -2652,7 +2655,7 @@ def _mk_argsfiles(
         file = argsfile,
         cmd_form = cmd_form,
         compdb_cmd_form = cmd_args(argsfile, format = argsfile_format, hidden = file_args)
-        if not is_nasm and not is_xcode_argsfile and read_root_config("cxx", "batch_compilation_database", "false") == "true"
+        if not is_nasm and not is_xcode_argsfile and _BATCH_COMPILATION_DATABASE
         else None,
         cmd_form_with_header_units = cmd_form_with_header_units,
         cmd_form_cuda_dryrun = cmd_form_cuda_dryrun,

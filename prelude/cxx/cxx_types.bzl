@@ -33,6 +33,7 @@ load(
     "SharedLibrary",
 )
 load("@prelude//linking:types.bzl", "LinkPreference")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load(":argsfiles.bzl", "CompileArgsfiles")
 load(
     ":compile_types.bzl",
@@ -65,6 +66,8 @@ load(
     "cxx_populate_xcode_attributes",
 )
 
+_XCODE_DATA_ENABLED = read_string("cxx", "enable_xcode_data", "false", root_cell = True).lower() == "true"
+
 CxxLibraryInfo = provider(
     fields = dict(
         target = provider_field(Label),
@@ -91,7 +94,7 @@ CxxRuleSubTargetParams = record(
 
 def xcode_data_enabled() -> bool:
     # Project generators must manually enable xcode data because it measurably increases memory usage.
-    return read_root_config("cxx", "enable_xcode_data", "false").lower() == "true"
+    return _XCODE_DATA_ENABLED
 
 # Parameters to control which providers to define when processing Cxx rules.
 # By default, generates all providers.

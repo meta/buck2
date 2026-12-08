@@ -16,9 +16,13 @@ load(
     "LinkerType",
 )
 load("@prelude//cxx:hmap.bzl", "write_hmap")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:lazy.bzl", "lazy")
 load("@prelude//utils:utils.bzl", "value_or")
+
+_HEADER_PREFIX_MAP_SOURCE_ROOT = read_string("cxx", "header_prefix_map_source_root", "false", root_cell = True) == "true"
+_NATIVE_HMAP = read_string("buck2", "native_hmap", "false", root_cell = True) == "true"
 
 # Defines the varying bits of implementation affecting on how the end user
 # should include the headers.
@@ -443,7 +447,7 @@ def _get_prefix_map_replacement(
 
     package = header_dir.owner.package
     source_root = None
-    if read_root_config("cxx", "header_prefix_map_source_root", "false") == "true":
+    if _HEADER_PREFIX_MAP_SOURCE_ROOT:
         source_root = _common_source_root({k: (v.short_path if v.is_source else None) for k, v in srcs.items()}, package)
     if source_root != None:
         # Rendered from a header's source artifact, so that it includes the
@@ -520,7 +524,7 @@ def _mk_hmap(
         has_content_based_path = uses_content_based_paths,
     )
 
-    if read_root_config("buck2", "native_hmap", "false") == "true":
+    if _NATIVE_HMAP:
         native_hmap = write_hmap(actions, output, headers)
         if native_hmap != None:
             return native_hmap

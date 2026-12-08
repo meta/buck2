@@ -175,6 +175,10 @@ public class D8ExecutableMain {
   @Nullable
   private String secondaryDexCanaryClassName = null;
 
+  @Option(name = "--synthesize-canary-class-name")
+  @Nullable
+  private String synthesizeCanaryClassName = null;
+
   private static final String DEX_JAR_SUFFIX = ".dex.jar";
 
   // DEX file header offsets for method and field ID counts.
@@ -285,6 +289,10 @@ public class D8ExecutableMain {
             ? Files.createTempDirectory(scratchDir, "dexTmpDir")
             : outputPath;
 
+    Optional<byte[]> canaryClassBytes =
+        Optional.ofNullable(synthesizeCanaryClassName)
+            .map(name -> CanaryUtils.createCanaryClassByteCode(name.replace('.', '/')));
+
     try {
       D8Output d8InternalData =
           selectedClassNamesPath.isPresent()
@@ -297,6 +305,7 @@ public class D8ExecutableMain {
                   Paths.get(androidJar),
                   classpathFiles,
                   minSdkVersion,
+                  canaryClassBytes,
                   desugaredLibraryConfiguration)
               : D8Utils.runD8Command(
                   new D8Utils.D8DiagnosticsHandler(),
@@ -307,6 +316,7 @@ public class D8ExecutableMain {
                   Paths.get(androidJar),
                   classpathFiles,
                   minSdkVersion,
+                  canaryClassBytes,
                   desugaredLibraryConfiguration);
 
       Collection<String> referencedResources = d8InternalData.getResources();

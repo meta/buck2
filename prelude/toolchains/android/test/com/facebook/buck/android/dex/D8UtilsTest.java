@@ -30,6 +30,7 @@ import java.nio.file.Path;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
@@ -296,5 +297,36 @@ public class D8UtilsTest {
         java.util.List.of(
             "com/Alpha\t200\t9\t4\t12\tcom/Alpha\tcom/Alpha$$Backport0\tcom/Alpha$$Backport1"),
         D8ExecutableMain.toDexUnitLines(Map.of("com/Alpha", unit), Map.of("com/Alpha", 100), 2));
+  }
+
+  @Test
+  public void testRunD8CommandWithSelectedClasses_synthesizesExtraClassProgramData()
+      throws Exception {
+    Path androidJar = tmp.getRoot().toPath().resolve("android.jar");
+    try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(androidJar))) {
+      // Empty library jar is sufficient with NO_DESUGAR for interface bytecode.
+    }
+    Path selectedClassNames = tmp.getRoot().toPath().resolve("selected.txt");
+    Files.writeString(selectedClassNames, "");
+    Path outputDir = tmp.newFolder("d8-canary-out").toPath();
+
+    byte[] canaryBytes = CanaryUtils.createCanaryClassByteCode("secondary/dex07/Canary");
+    D8Output output =
+        D8Utils.runD8CommandWithSelectedClasses(
+            new D8Utils.D8DiagnosticsHandler(),
+            outputDir,
+            List.of(),
+            EnumSet.of(D8Options.NO_DESUGAR, D8Options.NO_OPTIMIZE),
+            selectedClassNames,
+            androidJar,
+            List.of(),
+            Optional.empty(),
+            Optional.of(canaryBytes),
+            Optional.empty());
+
+    assertTrue(
+        "Synthesized canary class should be written into classes.dex",
+        output.getWrittenClassDescriptors().contains("Lsecondary/dex07/Canary;"));
+    assertTrue("D8 should emit classes.dex", Files.exists(outputDir.resolve("classes.dex")));
   }
 }

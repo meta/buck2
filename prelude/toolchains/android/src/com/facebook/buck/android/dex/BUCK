@@ -67,6 +67,7 @@ buck_java_library(
         "prelude//toolchains/android/third-party:guava",
         "prelude//toolchains/android/third-party:infer-annotations",
         "prelude//toolchains/android/third-party:kotlin-annotations",
+        ":canary",
         ":dex",
     ],
 )

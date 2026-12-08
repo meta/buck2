@@ -103,7 +103,7 @@ class KosabiClassUsageCollector {
 
     for (output in analysisResults.outputs) {
       val session = output.session
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         firFile.accept(ClassUsageVisitor(session))
       }
     }

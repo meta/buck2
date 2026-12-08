@@ -22,17 +22,29 @@ import org.jetbrains.kotlin.backend.jvm.classNameOverride
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.SourceElement
+import org.jetbrains.kotlin.descriptors.Visibilities
+import org.jetbrains.kotlin.fileClasses.JvmFileClassInfo
 import org.jetbrains.kotlin.fileClasses.JvmFileClassUtil
+import org.jetbrains.kotlin.fileClasses.JvmMultifileClassPartInfo
+import org.jetbrains.kotlin.fileClasses.JvmSimpleFileClassInfo
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
 import org.jetbrains.kotlin.fir.declarations.FirCallableDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirDeclarationOrigin
 import org.jetbrains.kotlin.fir.declarations.FirFile
+import org.jetbrains.kotlin.fir.declarations.FirNamedFunction
+import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirPropertyAccessor
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
+import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
+import org.jetbrains.kotlin.fir.declarations.utils.isCompanion
 import org.jetbrains.kotlin.fir.declarations.utils.isData
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
+import org.jetbrains.kotlin.fir.declarations.utils.visibility
+import org.jetbrains.kotlin.fir.expressions.FirAnnotation
+import org.jetbrains.kotlin.fir.expressions.FirAnnotationCall
+import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
 import org.jetbrains.kotlin.fir.isNewPlaceForBodyGeneration
 import org.jetbrains.kotlin.fir.lazy.AbstractFir2IrLazyDeclaration
 import org.jetbrains.kotlin.fir.psi
@@ -40,6 +52,7 @@ import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.resolve.providers.firProvider
 import org.jetbrains.kotlin.fir.scopes.unsubstitutedScope
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
+import org.jetbrains.kotlin.fir.types.FirUserTypeRef
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneTypeOrNull
 import org.jetbrains.kotlin.ir.IrElement
@@ -56,6 +69,7 @@ import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.createThisReceiverParameter
 import org.jetbrains.kotlin.ir.util.isInterface
 import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.load.kotlin.PackagePartClassUtils
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -86,21 +100,99 @@ import org.jetbrains.kotlin.util.OperatorNameConventions
  * the module does not reach can fail it.
  */
 internal class StandInSources(
-    val files: List<KtFile>,
+    initialFiles: List<KtFile>,
     /** The module's own sources: a callable name they also declare is not the stand-ins' alone. */
     private val ownFiles: List<KtFile> = emptyList(),
 ) {
-  /** The paths of [files], as `VirtualFile.path` and `IrFileEntry.name` spell them. */
-  val paths: Set<String> = files.mapTo(HashSet()) { it.viewProvider.virtualFile.path }
+  private val _files: MutableList<KtFile> = initialFiles.toMutableList()
+
+  /** Eager stand-in Kotlin PSI files (for `standInSources` mode). */
+  val files: List<KtFile>
+    get() = _files
+
+  /** Lazily loaded LightTree stand-in FIR files (no PSI tree allocated). */
+  private val _lazyFirFiles: MutableList<FirFile> = ArrayList()
+
+  private val _paths: MutableSet<String> =
+      initialFiles.mapTo(HashSet()) { it.viewProvider.virtualFile.path }
 
   /**
-   * The dot-separated names of the classes and top-level callables that [files] declare and the
+   * The paths of all eager and lazy stand-ins, as `VirtualFile.path` and `IrFileEntry.name` spell
+   * them.
+   */
+  val paths: Set<String>
+    get() = _paths
+
+  private val ownDeclarationNames: Set<String> by lazy { namesDeclaredIn(ownFiles) }
+
+  private var cachedDeclarationNames: MutableSet<String>? = null
+
+  /**
+   * The dot-separated names of the classes and top-level callables that stand-ins declare and the
    * module's own sources do not: a repair-log owner names a callable without its signature, so an
    * own overload of a stand-in function (`app.format(String)` beside the stand-in
    * `app.format(Int)`) has the same owner, and its repairs must stay checked.
    */
-  private val declarationNames: Set<String> by lazy {
-    namesDeclaredIn(files) - namesDeclaredIn(ownFiles)
+  private val declarationNames: Set<String>
+    get() =
+        cachedDeclarationNames
+            ?: ((namesDeclaredIn(_files) + namesDeclaredInFir(_lazyFirFiles)) - ownDeclarationNames)
+                .toMutableSet()
+                .also { cachedDeclarationNames = it }
+
+  /** Registers a LightTree skeleton file lazily loaded by [LazySkeletonSymbolProvider]. */
+  fun addLoaded(
+      firFile: FirFile,
+      rawPath: String,
+      defaultJvmDefault: Boolean,
+      jvmDefaultRules: List<Pair<String, Boolean>>,
+  ) {
+    val path = firFile.sourceFile?.path ?: rawPath
+    if (!_paths.add(path)) return
+    _lazyFirFiles += firFile
+    cachedDeclarationNames?.let { names ->
+      for (n in namesDeclaredInFir(listOf(firFile))) {
+        if (n !in ownDeclarationNames) names += n
+      }
+    }
+    val enabled =
+        jvmDefaultRules.firstOrNull { isUnder(rawPath, it.first) }?.second ?: defaultJvmDefault
+    recordJvmDefaultModeForFile(firFile, enabled)
+  }
+
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun namesDeclaredInFir(firFiles: List<FirFile>): Set<String> {
+    if (firFiles.isEmpty()) return emptySet()
+    val names = HashSet<String>()
+    fun collect(declarations: List<FirDeclaration>, pkgPrefix: String) {
+      for (decl in declarations) {
+        when (decl) {
+          is FirRegularClass -> {
+            names += decl.symbol.classId.asSingleFqName().asString()
+            collect(decl.declarations, pkgPrefix)
+          }
+          is FirTypeAlias -> names += decl.symbol.classId.asSingleFqName().asString()
+          is FirNamedFunction -> names += pkgPrefix + decl.name.asString()
+          is FirProperty -> names += pkgPrefix + decl.name.asString()
+          else -> {}
+        }
+      }
+    }
+    for (file in firFiles) {
+      val pkg = file.packageDirective.packageFqName.asString()
+      val prefix = if (pkg.isEmpty()) "" else "$pkg."
+      collect(file.declarations, prefix)
+    }
+    return names
+  }
+
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun recordJvmDefaultModeForFile(firFile: FirFile, enabled: Boolean) {
+    forEachClass(firFile.declarations) { firClass ->
+      if (firClass.classKind == ClassKind.INTERFACE) {
+        firClass.isNewPlaceForBodyGeneration = enabled
+      }
+    }
   }
 
   private fun namesDeclaredIn(sources: List<KtFile>): Set<String> {
@@ -121,16 +213,17 @@ internal class StandInSources(
     return names
   }
 
-  fun isEmpty(): Boolean = files.isEmpty()
+  fun isEmpty(): Boolean = _files.isEmpty() && _lazyFirFiles.isEmpty()
 
   /**
    * Binary names (`pkg.Outer$Inner` and file facades such as `pkg.FooKt` or `@file:JvmName` /
-   * multifile facades) declared by [files]. Lazy stand-in files that [forIr] leaves out of IR are
+   * multifile facades) declared by stand-ins. Lazy stand-in files that [forIr] leaves out of IR are
    * not present in `standInOutputs`, yet the dependency's jar provides their classes and facades at
    * runtime.
    */
+  @OptIn(DirectDeclarationsAccess::class)
   fun providedClassNames(): Set<String> {
-    if (files.isEmpty()) return emptySet()
+    if (isEmpty()) return emptySet()
     val names = HashSet<String>()
     fun collectClasses(declarations: List<KtDeclaration>, prefix: String, sep: Char) {
       for (declaration in declarations) {
@@ -148,7 +241,7 @@ internal class StandInSources(
         }
       }
     }
-    for (file in files) {
+    for (file in _files) {
       val pkg = file.packageFqName.asString()
       collectClasses(file.declarations, pkg, '.')
       val hasNonPrivateTopLevelCallable =
@@ -164,14 +257,39 @@ internal class StandInSources(
         }
       }
     }
+    fun collectFirClasses(declarations: List<FirDeclaration>, prefix: String, sep: Char) {
+      for (decl in declarations) {
+        if (decl is FirRegularClass) {
+          val simpleName =
+              if (decl.isCompanion && decl.name.isSpecial) "Companion" else decl.name.asString()
+          val binary = if (prefix.isEmpty()) simpleName else "$prefix$sep$simpleName"
+          names += binary
+          collectFirClasses(decl.declarations, binary, '$')
+        }
+      }
+    }
+    for (firFile in _lazyFirFiles) {
+      val pkg = firFile.packageDirective.packageFqName.asString()
+      collectFirClasses(firFile.declarations, pkg, '.')
+      val hasNonPrivateTopLevelCallable =
+          firFile.declarations.any { decl ->
+            (decl is FirNamedFunction || decl is FirProperty) &&
+                (decl as FirCallableDeclaration).visibility != Visibilities.Private
+          }
+      if (hasNonPrivateTopLevelCallable) {
+        val info = fileClassInfoOf(firFile)
+        names += info.fileClassFqName.asString()
+        if (info.withJvmMultifileClass) {
+          names += info.facadeClassFqName.asString()
+        }
+      }
+    }
     return names
   }
 
   /** Whether every source of [output] is a stand-in source. */
   fun produced(output: OutputFile): Boolean =
-      files.isNotEmpty() &&
-          output.sourceFiles.isNotEmpty() &&
-          output.sourceFiles.all { it.path in paths }
+      !isEmpty() && output.sourceFiles.isNotEmpty() && output.sourceFiles.all { it.path in paths }
 
   /**
    * Whether a repair-log owner (a class id, a callable id or a member of either, with `/` or `.`
@@ -191,7 +309,7 @@ internal class StandInSources(
    * Drops what [log] recorded for the declarations of the stand-in sources: they are not checked.
    */
   fun dropRepairsOf(log: AbiGenRepairLog) {
-    if (files.isEmpty()) return
+    if (isEmpty()) return
     log.clearedPropertyInitializers.removeAll { owns(it.owner) }
     log.replacedFieldInitializers.removeAll { owns(it.owner) }
     log.strippedSupertypes.removeAll { owns(it.owner) }
@@ -214,7 +332,7 @@ internal class StandInSources(
       analysisResults: FrontendOutputCompat,
       javaRoots: Collection<String>,
   ): Set<String> {
-    if (files.isEmpty()) return emptySet()
+    if (isEmpty()) return emptySet()
     val words = HashSet<String>()
     val identifier = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
     for (root in javaRoots) {
@@ -228,19 +346,21 @@ internal class StandInSources(
     val result = HashSet<String>()
     val pending = ArrayDeque<FirFile>()
     for (output in analysisResults.outputs) {
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         val path = firFile.sourceFile?.path ?: continue
         if (path !in paths) {
           pending += firFile
           continue
         }
         val ktFile = firFile.psi as? KtFile
-        val facade = ktFile?.let { JvmFileClassUtil.getFileClassInfoNoResolve(it) }
+        val facade =
+            ktFile?.let { JvmFileClassUtil.getFileClassInfoNoResolve(it) }
+                ?: fileClassInfoOf(firFile)
         val names =
             firFile.declarations.filterIsInstance<FirRegularClass>().map { it.name.asString() } +
                 listOfNotNull(
-                    facade?.fileClassFqName?.shortName()?.asString(),
-                    facade?.facadeClassFqName?.shortName()?.asString(),
+                    facade.fileClassFqName.shortName().asString(),
+                    facade.facadeClassFqName.shortName().asString(),
                 )
         if (names.any { it in words } && result.add(path)) pending += firFile
       }
@@ -368,11 +488,11 @@ internal class StandInSources(
       keptStandInPaths: Set<String>,
       alsoKeptPaths: Set<String> = emptySet(),
   ): FrontendOutputCompat {
-    if (files.isEmpty()) return analysisResults
+    if (isEmpty()) return analysisResults
     return frontendOutputCompat(
         analysisResults.outputs.map { output ->
           val (kept, lazy) =
-              output.fir.partition { file ->
+              output.fir.toList().partition { file ->
                 val path = file.sourceFile?.path
                 path !in paths || path in keptStandInPaths || path in alsoKeptPaths
               }
@@ -460,8 +580,9 @@ internal class StandInSources(
         } ?: return
     val file = fir.moduleData.session.firProvider.getFirCallableContainerFile(fir.symbol) ?: return
     if (file.sourceFile?.path !in paths) return
-    val ktFile = file.psi as? KtFile ?: return
-    val info = JvmFileClassUtil.getFileClassInfoNoResolve(ktFile)
+    val ktFile = file.psi as? KtFile
+    val info =
+        ktFile?.let { JvmFileClassUtil.getFileClassInfoNoResolve(it) } ?: fileClassInfoOf(file)
     val facadeName =
         JvmClassName.byFqNameWithoutInnerClasses(
             if (info.withJvmMultifileClass) info.facadeClassFqName else info.fileClassFqName,
@@ -503,6 +624,46 @@ internal class StandInSources(
     )
 
     private val JVM_DEFAULT_CLASS_ID = ClassId(FqName("kotlin.jvm"), Name.identifier("JvmDefault"))
+
+    /** Computes JVM file-class / multifile facade info directly from [FirFile] (no PSI needed). */
+    internal fun fileClassInfoOf(firFile: FirFile): JvmFileClassInfo {
+      var jvmName: String? = null
+      var jvmPackageName: String? = null
+      var multifile = false
+      for (ann in firFile.annotations) {
+        val simpleName = annotationSimpleName(ann) ?: continue
+        when (simpleName) {
+          "JvmName" -> jvmName = firstStringArg(ann)
+          "JvmPackageName" -> jvmPackageName = firstStringArg(ann)
+          "JvmMultifileClass" -> multifile = true
+        }
+      }
+      val pkg = jvmPackageName?.let(::FqName) ?: firFile.packageDirective.packageFqName
+      val defaultPart = PackagePartClassUtils.getFilePartShortName(firFile.name)
+      return if (jvmName != null && Name.isValidIdentifier(jvmName)) {
+        val facadeFq = pkg.child(Name.identifier(jvmName))
+        if (multifile) {
+          val partFq =
+              pkg.child(Name.identifier(JvmFileClassUtil.manglePartName(jvmName, defaultPart)))
+          JvmMultifileClassPartInfo(partFq, facadeFq)
+        } else {
+          JvmSimpleFileClassInfo(facadeFq, withJvmName = true)
+        }
+      } else {
+        JvmSimpleFileClassInfo(pkg.child(Name.identifier(defaultPart)), withJvmName = false)
+      }
+    }
+
+    private fun annotationSimpleName(ann: FirAnnotation): String? =
+        ann.annotationTypeRef.coneTypeOrNull?.classId?.shortClassName?.asString()
+            ?: (ann.annotationTypeRef as? FirUserTypeRef)?.qualifier?.lastOrNull()?.name?.asString()
+
+    private fun firstStringArg(ann: FirAnnotation): String? {
+      val args =
+          (ann as? FirAnnotationCall)?.argumentList?.arguments
+              ?: ann.argumentMapping.mapping.values.toList()
+      return (args.firstOrNull() as? FirLiteralExpression)?.value as? String
+    }
 
     /** Reads a `standInSources` list: one absolute path per line; blank lines are ignored. */
     fun readPaths(listFile: String): List<String> =

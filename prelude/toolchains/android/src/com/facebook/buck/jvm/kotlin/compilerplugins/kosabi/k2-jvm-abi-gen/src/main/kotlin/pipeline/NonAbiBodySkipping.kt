@@ -121,15 +121,31 @@ internal fun FirSession.runResolutionSkippingNonAbiBodies(
     scopeSession: ScopeSession = ScopeSession(),
     bodyReturnTypeCalculator: ReturnTypeCalculator? = null,
     keepComposableBodies: Boolean = false,
+    lazySkeletons: LazySkeletonSymbolProvider? = null,
 ): Pair<ScopeSession, List<FirFile>> {
   for (processor in createAllCompilerResolveProcessors(this, scopeSession)) {
+    val phase = processor.phase
+    if (phase != null) {
+      lazySkeletons?.currentPhase = phase
+    }
     val files =
-        if (processor.phase in DEFERRED_PHASES && deferred.isNotEmpty()) {
+        if (phase in DEFERRED_PHASES && deferred.isNotEmpty()) {
           firFiles.filter { it.sourceFile?.path !in deferred }
+        } else if (
+            lazySkeletons != null &&
+                phase != null &&
+                phase > LazySkeletonSymbolProvider.EAGER_CATCH_UP_MAX
+        ) {
+          firFiles.filter {
+            (!lazySkeletons.isLazySkeleton(it) || lazySkeletons.needsEagerTypeResolution(it)) &&
+                !lazySkeletons.hasCompletedPhase(it, phase)
+          }
         } else {
-          firFiles
+          firFiles.filter {
+            lazySkeletons == null || phase == null || !lazySkeletons.hasCompletedPhase(it, phase)
+          }
         }
-    if (processor.phase == FirResolvePhase.BODY_RESOLVE) {
+    if (phase == FirResolvePhase.BODY_RESOLVE) {
       val composeSession = if (keepComposableBodies) this else null
       for (file in files) {
         emptyNonAbiBodies(file.declarations, composeSession)
@@ -144,12 +160,36 @@ internal fun FirSession.runResolutionSkippingNonAbiBodies(
       when (processor) {
         is FirTransformerBasedResolveProcessor ->
             for (file in files) {
-              withFileAnalysisExceptionWrapping(file) { processor.processFile(file) }
+              if (phase != null && lazySkeletons?.hasCompletedPhase(file, phase) == true) continue
+              if (phase != null) lazySkeletons?.beginOuterPhase(file, phase)
+              try {
+                withFileAnalysisExceptionWrapping(file) { processor.processFile(file) }
+                if (phase != null) lazySkeletons?.finishOuterPhase(file, phase)
+              } finally {
+                if (phase != null) lazySkeletons?.endOuterPhase(file)
+              }
             }
-        is FirGlobalResolveProcessor -> processor.process(files)
+        is FirGlobalResolveProcessor -> {
+          if (phase != null && lazySkeletons != null) {
+            for (file in files) lazySkeletons.beginOuterPhase(file, phase)
+          }
+          try {
+            processor.process(files)
+            if (phase != null && lazySkeletons != null) {
+              for (file in files) lazySkeletons.finishOuterPhase(file, phase)
+            }
+          } finally {
+            if (phase != null && lazySkeletons != null) {
+              for (file in files) lazySkeletons.endOuterPhase(file)
+            }
+          }
+        }
       }
     } finally {
       processor.afterPhase()
+    }
+    if (phase != null && phase > LazySkeletonSymbolProvider.EAGER_CATCH_UP_MAX) {
+      lazySkeletons?.drainPendingEagerTypeFiles()
     }
   }
   return scopeSession to firFiles
@@ -197,22 +237,43 @@ internal class DeferredResolution(
   private val pendingImplicitTypes: MutableMap<String, FirFile> = LinkedHashMap()
   private val pendingBodies: MutableMap<String, FirFile> = LinkedHashMap()
   private val fileOf: MutableMap<FirDeclaration, String> = IdentityHashMap()
+  private val firFileOf: MutableMap<String, FirFile> = HashMap()
+
+  /** Optional hook to advance a lazy skeleton file through pre-body phases on demand. */
+  var onLazyPhaseRequested: ((FirFile, FirResolvePhase) -> Unit)? = null
 
   init {
     for (file in files) {
-      val path = file.sourceFile?.path ?: continue
-      pendingImplicitTypes[path] = file
-      pendingBodies[path] = file
-      index(file.declarations, path)
+      register(file)
     }
+  }
+
+  /** Registers an additional stand-in file whose implicit types and body stay deferred. */
+  fun register(file: FirFile) {
+    val path = file.sourceFile?.path ?: return
+    if (path in pendingBodies) return
+    pendingImplicitTypes[path] = file
+    pendingBodies[path] = file
+    firFileOf[path] = file
+    index(file.declarations, path)
   }
 
   private fun index(declarations: List<FirDeclaration>, path: String) {
     for (declaration in declarations) {
       fileOf[declaration] = path
+      if (declaration is org.jetbrains.kotlin.fir.declarations.FirTypeParameterRefsOwner) {
+        for (tp in declaration.typeParameters) {
+          if (tp is FirDeclaration) fileOf[tp] = path
+        }
+      }
       when (declaration) {
         is FirRegularClass -> index(declaration.declarations, path)
+        is FirFunction -> {
+          declaration.receiverParameter?.let { fileOf[it] = path }
+          for (vp in declaration.valueParameters) fileOf[vp] = path
+        }
         is FirProperty -> {
+          declaration.receiverParameter?.let { fileOf[it] = path }
           declaration.getter?.let { fileOf[it] = path }
           declaration.setter?.let { fileOf[it] = path }
           declaration.backingField?.let { fileOf[it] = path }
@@ -238,8 +299,20 @@ internal class DeferredResolution(
             toPhase: FirResolvePhase,
         ) {
           val wholeOnRead = resolveWholeOnRead && depth == 0
+          val path =
+              when (element) {
+                is FirFile -> element.sourceFile?.path
+                is FirDeclaration -> fileOf[element]
+                else -> null
+              } ?: return
+          val file = firFileOf[path]
+          if (file != null && toPhase >= FirResolvePhase.TYPES) {
+            onLazyPhaseRequested?.invoke(
+                file,
+                minOf(toPhase, FirResolvePhase.ANNOTATION_ARGUMENTS),
+            )
+          }
           if (toPhase < FirResolvePhase.IMPLICIT_TYPES_BODY_RESOLVE && !wholeOnRead) return
-          val path = (element as? FirDeclaration)?.let { fileOf[it] } ?: return
           if (toPhase >= FirResolvePhase.BODY_RESOLVE || wholeOnRead) {
             resolve(listOf(path))
           } else {
@@ -282,6 +355,7 @@ internal class DeferredResolution(
 
   private fun resolveImplicitTypes(path: String) {
     val file = pendingImplicitTypes.remove(path) ?: return
+    onLazyPhaseRequested?.invoke(file, FirResolvePhase.ANNOTATION_ARGUMENTS)
     run(listOf(file), FirResolvePhase.IMPLICIT_TYPES_BODY_RESOLVE)
   }
 
@@ -341,6 +415,7 @@ internal class DeferredResolution(
     paths.forEach(::resolveImplicitTypes)
     val files = paths.mapNotNull { pendingBodies.remove(it) }
     if (files.isEmpty()) return
+    files.forEach { onLazyPhaseRequested?.invoke(it, FirResolvePhase.ANNOTATION_ARGUMENTS) }
     files.forEach { emptyNonAbiBodies(it.declarations) }
     nested { session.resolveBodies(files, scopeSession, returnTypeCalculator) }
     if (resolveWholeOnRead) files.forEach(onResolvedWhole)

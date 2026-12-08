@@ -146,7 +146,7 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
    */
   fun cleanupFirTree(firResult: FirResultCompat, skip: (FirFile) -> Boolean = { false }) {
     for (output in firResult.outputs) {
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         if (skip(firFile)) continue
         sanitize(firFile)
       }

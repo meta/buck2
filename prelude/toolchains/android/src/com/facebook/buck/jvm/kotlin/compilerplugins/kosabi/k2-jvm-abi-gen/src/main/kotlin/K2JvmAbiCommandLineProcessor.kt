@@ -187,6 +187,15 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val STAND_IN_INDEX_OPTION: CliOption = CliOption(
+        "standInIndex",
+        "<path>",
+        "A tab-separated symbol index (`C|F|P|J\\tpkg\\tname\\tskeletonPath[\\trawPath]`) of " +
+            "dependency API skeletons loaded lazily on FIR symbol lookup without eagerly parsing " +
+            "unreferenced dependency files.",
+        false,
+    )
+
     val LAZY_STAND_INS_OPTION: CliOption = CliOption(
         "lazyStandIns",
         "true|false",
@@ -356,6 +365,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
         STAND_IN_SOURCES_OPTION,
+        STAND_IN_INDEX_OPTION,
         STAND_IN_CLASSES_DIR_OPTION,
         LAZY_STAND_INS_OPTION,
         STAND_IN_JVM_DEFAULT_OPTION,
@@ -427,6 +437,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
       }
       STAND_IN_SOURCES_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES, value)
+      STAND_IN_INDEX_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_INDEX, value)
       LAZY_STAND_INS_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.LAZY_STAND_INS, value.toBoolean())
       STAND_IN_CLASSES_DIR_OPTION ->

@@ -148,6 +148,11 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   /** [StandInSources.javaReferencedPaths] for [javacReadJavaRoots], computed once. */
   private var javaReferencedStandInPaths: Set<String>? = null
 
+  /**
+   * Dot-separated binary names of sibling Java classes provided by [LazyJavaStandInSymbolProvider].
+   */
+  private var lazyJavaProvidedClassNames: Set<String> = emptySet()
+
   // Annotations a code-rewriting plugin is configured to read in THIS compilation:
   // allopen's explicit `annotation=` values plus its preset expansions (spring, quarkus,
   // micronaut, jpa). InlineBodyKeepability subtracts these from its allowlist, so a
@@ -184,6 +189,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         configuration
             .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
             ?.let(StandInSources::readPaths) ?: emptyList()
+    val rawStandInIndex =
+        configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_INDEX)?.let(StandInIndex::read)
     val (standInJavaPaths, standInKotlinPaths) = standInPaths.partition { it.endsWith(".java") }
     javacReadJavaRoots =
         if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) != null) {
@@ -236,16 +243,31 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           projectEnvironment.project,
           standInKotlinPaths.map { KotlinSourceRoot(it, false, null) },
       )
+      val standInIndex = rawStandInIndex?.filterAgainstOwnSources(ownSourceFiles)
       if (inProcessStubsgen != null) {
+        // With a lazy standInIndex, transitive supertypes of siblings are loaded on demand by
+        // LazySkeletonSymbolProvider so stubsgen runs on own sources only. With eager stand-in
+        // files and no index, stand-in headers can still reference un-selected transitive
+        // supertypes, so stubsgen includes the stand-in files as before.
+        val stubInputs = if (standInIndex != null) ownSourceFiles else ownSourceFiles + standInFiles
+        val stubJavaInputs =
+            if (standInIndex != null) {
+              configuration.javaSourceRoots
+            } else {
+              configuration.javaSourceRoots + standInJavaPaths
+            }
         val stubSources =
             inProcessStubsgen.generate(
-                ownSourceFiles,
-                configuration.javaSourceRoots,
+                stubInputs,
+                stubJavaInputs,
                 configuration.jvmClasspathRoots,
                 configuration,
                 projectEnvironment.project,
-                standInKtFiles = standInFiles,
-                standInJavaRoots = standInJavaPaths,
+                standInKtFiles = if (standInIndex != null) standInFiles else emptyList(),
+                standInJavaRoots = if (standInIndex != null) standInJavaPaths else emptyList(),
+                extraExternalTypes = standInIndex?.externalTypes.orEmpty(),
+                extraDeclaredCallables = standInIndex?.declaredCallables.orEmpty(),
+                extraSourcePackages = standInIndex?.packagesAsSegments.orEmpty(),
             )
         ownSourceFiles +=
             createSourceFilesFromSourceRoots(
@@ -256,7 +278,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       }
       val standIns = StandInSources(standInFiles, ownFiles = ownSourceFiles)
       this.standIns = standIns
-      val sourceFiles = ownSourceFiles + standIns.files
+      val initialSourceFiles = ownSourceFiles + standIns.files
 
       // Run FIR frontend to analyze source files
       inexactTypes.clear()
@@ -264,9 +286,11 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       val analysisResults = runFrontendForKosabi(
           projectEnvironment,
           updatedConfiguration,
-          sourceFiles,
+          initialSourceFiles,
           module,
+          standInIndex = standInIndex,
       )
+      val sourceFiles = ownSourceFiles + standIns.files
       if (inexactTypesFailed) return false
       configuration.get(K2JvmAbiConfigurationKeys.INEXACT_TYPES_FILE)?.let { report ->
         writeInexactTypes(
@@ -293,7 +317,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       // and stop before the backend on an error.
       val unavailableJavaConstants = findUnavailableJavaConstantReads(
           analysisResults.outputs.map { output ->
-            output.session to output.fir.filter { it.sourceFile?.path !in standIns.paths }
+            output.session to output.fir.toList().filter { it.sourceFile?.path !in standIns.paths }
           },
       )
       if (
@@ -410,7 +434,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     for (output in analysisResults.outputs) {
       val session = output.session
 
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         // A stand-in file that nothing needed whole is not converted to IR.
         if (deferredStandIns?.isPending(firFile.sourceFile?.path) == true) continue
         firFile.accept(MissingTypeCollectorVisitor(session, missingTypes))
@@ -695,7 +719,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     for (output in analysisResults.outputs) {
       val session = output.session
 
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         firFile.accept(
             object : FirDefaultVisitorVoid() {
               override fun visitElement(element: FirElement) {}
@@ -965,7 +989,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 standInOutputs
                     .filter { it.relativePath.endsWith(".class") }
                     .mapTo(HashSet()) { it.relativePath.removeSuffix(".class").replace('/', '.') } +
-                    standIns.providedClassNames(),
+                    standIns.providedClassNames() +
+                    lazyJavaProvidedClassNames,
             skippedSourcePaths = standIns.paths,
         ),
         keptBodyStubCheck = configuration.get(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, true),
@@ -1341,6 +1366,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       session: FirSession,
       state: AbiGenState,
       readPackagesFromAst: Boolean,
+      extraSourcePackages: Set<FqName> = emptySet(),
+      standInIndex: StandInIndex? = null,
   ): Map<ClassId, Set<String>> {
     val missingConstants = mutableMapOf<ClassId, MutableSet<String>>()
 
@@ -1355,7 +1382,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
               if (readPackagesFromAst) file.node
               file.packageFqName
             }
-            .toSet()
+            .toSet() + extraSourcePackages
 
     for (sourceFile in sourceFiles) {
       val usedConstants = mutableSetOf<String>()
@@ -1423,6 +1450,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 session,
                 sourcePackages,
                 segments.size,
+                standInIndex,
             )
             if (classId != null) {
               missingConstants.getOrPut(classId) { mutableSetOf() }.add(propertyName)
@@ -1437,6 +1465,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
                 session,
                 sourcePackages,
                 classSegments.size,
+                standInIndex,
             )
             if (classId != null) {
               missingConstants.getOrPut(classId) { mutableSetOf() }.add(importedName)
@@ -1463,6 +1492,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       session: FirSession,
       sourcePackages: Set<FqName>,
       originalImportLength: Int,
+      standInIndex: StandInIndex? = null,
   ): ClassId? {
     if (segments.size < 2) return null
 
@@ -1621,6 +1651,13 @@ class K2JvmAbiFirAnalysisHandlerExtension(
     // packageFqName would be "test.PermissionType" which starts with source package "test".
     // This indicates the constant is defined in source code, not in dependencies.
     if (
+        standInIndex != null &&
+            classNameParts.isNotEmpty() &&
+            ClassId(packageFqName, classNameParts.first()) in standInIndex.classifiers
+    ) {
+      return null
+    }
+    if (
         sourcePackages.any { sourcePackage ->
           packageFqName == sourcePackage ||
               packageFqName.asString().startsWith(sourcePackage.asString() + ".")
@@ -1684,6 +1721,14 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       configuration: CompilerConfiguration,
       sources: List<KtFile>,
       module: Module,
+  ): FrontendOutputCompat = runFrontendForKosabi(environment, configuration, sources, module, null)
+
+  internal fun runFrontendForKosabi(
+      environment: VfsBasedProjectEnvironment,
+      configuration: CompilerConfiguration,
+      sources: List<KtFile>,
+      module: Module,
+      standInIndex: StandInIndex? = null,
   ): FrontendOutputCompat {
     return compileSourceFilesToAnalyzedFirViaPsi(
         sources,
@@ -1692,6 +1737,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
         true,
         environment,
         configuration,
+        standInIndex = standInIndex,
     )!!
   }
 
@@ -1702,6 +1748,7 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       ignoreErrors: Boolean = false,
       projectEnvironment: VfsBasedProjectEnvironment,
       configuration: CompilerConfiguration,
+      standInIndex: StandInIndex? = null,
   ): FrontendOutputCompat? {
 
     val (librariesScope, providerAndScopeForIncrementalCompilation) =
@@ -1728,46 +1775,117 @@ class K2JvmAbiFirAnalysisHandlerExtension(
           configuration.get(K2JvmAbiConfigurationKeys.LAZY_STAND_INS) == true &&
               !standIns.isEmpty() &&
               sessionsWithSources.size == 1
+      val extraConstantPackages =
+          sources.mapNotNullTo(HashSet()) { file ->
+            if (file.viewProvider.virtualFile.path in standIns.paths) file.packageFqName else null
+          }
       val missingConstants = collectMissingConstantsFromSourceFiles(
           sources.filter { it.viewProvider.virtualFile.path !in standIns.paths },
           session,
           state,
           readPackagesFromAst =
               configuration.get(K2JvmAbiConfigurationKeys.AST_PACKAGE_NAMES) != false,
+          extraSourcePackages = extraConstantPackages,
+          standInIndex = standInIndex,
       )
       state.missingConstants.putAll(missingConstants)
       // Skip checkers - ABI generation only needs resolved types, and third-party
       // plugin checkers (like Litho K2) crash on unresolved references from stubs.
-      val firFiles = session.buildFirFromKtFiles(sources)
-      standIns.recordJvmDefaultMode(
-          firFiles,
+      val firFiles = session.buildFirFromKtFiles(sources).toMutableList()
+      val defaultJvmDefault =
           configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT)
-              ?: configuration.languageVersionSettings.jvmDefaultMode.isEnabled,
-          configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT_PATHS).orEmpty(),
-      )
+              ?: configuration.languageVersionSettings.jvmDefaultMode.isEnabled
+      val jvmDefaultRules =
+          configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_JVM_DEFAULT_PATHS).orEmpty()
+      standIns.recordJvmDefaultMode(firFiles, defaultJvmDefault, jvmDefaultRules)
       val composeEmu =
           configuration.get(K2JvmAbiConfigurationKeys.ENABLE_COMPOSE_ABI_EMULATION) == true
       val skipNonAbiBodies =
           configuration.get(K2JvmAbiConfigurationKeys.SKIP_NON_ABI_BODIES) != false
+      val useLazyIndex = standInIndex != null && !standInIndex.isEmpty()
       val (scopeSession, fir) =
           if (skipNonAbiBodies) {
             val scopeSession = ScopeSession()
-            if (lazyStandIns) {
-              deferredStandIns =
+            val sessionDeferred =
+                if (lazyStandIns || useLazyIndex) {
                   DeferredResolution(
                       session,
                       scopeSession,
                       firFiles.filter { it.sourceFile?.path in standIns.paths },
                   )
                       .also { it.install() }
+                } else {
+                  null
+                }
+            if (sessionsWithSources.size == 1) {
+              deferredStandIns = sessionDeferred
             }
-            session.runResolutionSkippingNonAbiBodies(
-                firFiles,
-                deferred = if (lazyStandIns) standIns.paths else emptySet(),
-                scopeSession = scopeSession,
-                bodyReturnTypeCalculator = deferredStandIns?.returnTypeCalculator,
-                keepComposableBodies = composeEmu,
-            )
+            val lazySkeletons =
+                if (useLazyIndex && sessionDeferred != null) {
+                  val stubSourcePaths =
+                      ktFiles
+                          .filter { it.isStub() }
+                          .mapTo(HashSet()) { it.viewProvider.virtualFile.path }
+                  LazySkeletonSymbolProvider(
+                      session = session,
+                      scopeSession = scopeSession,
+                      project = projectEnvironment.project,
+                      fileSystems = projectEnvironment.knownFileSystems,
+                      index = standInIndex!!,
+                      standIns = standIns,
+                      deferred = sessionDeferred,
+                      firFiles = firFiles,
+                      defaultJvmDefault = defaultJvmDefault,
+                      jvmDefaultRules = jvmDefaultRules,
+                      stubSourcePaths = stubSourcePaths,
+                  )
+                      .also {
+                        it.markAlreadyLoaded(standIns.paths)
+                        it.install()
+                        sessionDeferred.onLazyPhaseRequested = { file, phase ->
+                          it.advanceFileToPhase(file, phase)
+                        }
+                      }
+                } else {
+                  null
+                }
+            val result =
+                try {
+                  val resolved =
+                      session.runResolutionSkippingNonAbiBodies(
+                          firFiles,
+                          deferred = if (sessionDeferred != null) standIns.paths else emptySet(),
+                          scopeSession = scopeSession,
+                          bodyReturnTypeCalculator = sessionDeferred?.returnTypeCalculator,
+                          keepComposableBodies = composeEmu,
+                          lazySkeletons = lazySkeletons,
+                      )
+                  if (lazySkeletons != null && javacReadJavaRoots.isNotEmpty()) {
+                    val extraJava = lazySkeletons.loadForOwnJavaRoots(javacReadJavaRoots)
+                    if (extraJava.isNotEmpty()) {
+                      javacReadJavaRoots = javacReadJavaRoots + extraJava
+                    }
+                  }
+                  if (sessionsWithSources.size > 1 && sessionDeferred != null) {
+                    sessionDeferred.resolve(standIns.paths.toList())
+                  }
+                  if (lazySkeletons != null) {
+                    lazyJavaProvidedClassNames =
+                        lazyJavaProvidedClassNames + lazySkeletons.providedJavaClassNames()
+                    configuration.messageCollector.report(
+                        CompilerMessageSeverity.INFO,
+                        "KOSABI_LAZY_SKELETONS loaded=${lazySkeletons.loadedCount} " +
+                            "indexed=${lazySkeletons.indexedFileCount} " +
+                            "java_loaded=${lazySkeletons.loadedJavaCount} " +
+                            "java_indexed=${standInIndex!!.javaClassifiers.size} " +
+                            "java_hooked=${lazySkeletons.isJavaFileManagerHooked}",
+                    )
+                  }
+                  resolved
+                } finally {
+                  lazySkeletons?.close()
+                }
+            result
           } else {
             session.runResolution(firFiles)
           }
@@ -1821,14 +1939,11 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   ) {
     val valueClasses = configuration.get(K2JvmAbiConfigurationKeys.STUBBED_VALUE_CLASSES) ?: return
     // Stand-in sources declare siblings' classes; nothing of theirs reaches this module's ABI.
-    val standIns =
-        configuration
-            .get(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES)
-            ?.let(StandInSources::readPaths)
-            ?.mapTo(HashSet()) { java.io.File(it).absoluteFile.normalize().path } ?: emptySet()
+    val normalizedStandIns =
+        standIns.paths.mapTo(HashSet()) { java.io.File(it).absoluteFile.normalize().path }
     val own = files.filter { f ->
       val path = f.sourceFile?.path ?: return@filter true
-      java.io.File(path).absoluteFile.normalize().path !in standIns
+      java.io.File(path).absoluteFile.normalize().path !in normalizedStandIns
     }
     for (message in findStubbedValueClasses(session, own, valueClasses)) {
       configuration.messageCollector.report(CompilerMessageSeverity.ERROR, message)

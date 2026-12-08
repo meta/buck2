@@ -326,7 +326,7 @@ internal class InlineBodyStage : AbiGenStage {
           // only when a kept body inlines it (transitively), for that body to inline it; the
           // dependency's own build checks the others.
           val standInFiles: MutableMap<FirFunction, String> = IdentityHashMap()
-          for (firFile in output.fir) {
+          for (firFile in output.fir.toList()) {
             val path = firFile.sourceFile?.path ?: continue
             if (path in standInPaths)
                 forEachFunction(firFile.declarations) { standInFiles[it] = path }
@@ -370,7 +370,8 @@ internal class InlineBodyStage : AbiGenStage {
                     null
                   },
           )
-          if (multiplatform) for (firFile in output.fir) collectActuals(firFile.declarations, rule)
+          if (multiplatform)
+              for (firFile in output.fir.toList()) collectActuals(firFile.declarations, rule)
           Triple(output, standInFiles, rule)
         }
     for ((output, standInFiles, rule) in rules) {
@@ -378,13 +379,13 @@ internal class InlineBodyStage : AbiGenStage {
       val files: MutableMap<FirFunction, FirFile> = IdentityHashMap()
       val ownDeclarations: MutableSet<FirDeclaration> = Collections.newSetFromMap(IdentityHashMap())
       if (unreadableShadowing != null) {
-        for (firFile in output.fir) {
+        for (firFile in output.fir.toList()) {
           forEachFunction(firFile.declarations) { files[it] = firFile }
           val path = firFile.sourceFile?.path
           if (path !in stubPaths && path !in standInPaths) ownDeclarations += firFile.declarations
         }
       }
-      for (firFile in output.fir) {
+      for (firFile in output.fir.toList()) {
         if (firFile.sourceFile?.path in stubPaths) continue
         if (firFile.sourceFile?.path in standInPaths) continue
         forEachFunction(firFile.declarations) {

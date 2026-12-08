@@ -130,13 +130,14 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
     for (output in analysisResults.outputs) {
       val overrides = mutableListOf<Override>()
       val classes = mutableListOf<FirRegularClass>()
-      for (file in output.fir) {
+      val firSnapshot = output.fir.toList()
+      for (file in firSnapshot) {
         for (declaration in file.declarations) {
           if (declaration is FirRegularClass) collect(declaration, overrides, classes)
         }
       }
       val standInEvidence =
-          if (resolved) checkerAnnotationsByPackage(output.fir, standInPaths) else emptyMap()
+          if (resolved) checkerAnnotationsByPackage(firSnapshot, standInPaths) else emptyMap()
       ModuleRepair(
           output.session,
           output.scopeSession,

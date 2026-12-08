@@ -19,7 +19,6 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import org.jetbrains.kotlin.cli.jvm.compiler.KotlinCliJavaFileManagerImpl
-import org.jetbrains.kotlin.cli.jvm.index.JavaFileExtensions
 import org.jetbrains.kotlin.cli.jvm.index.JavaRoot
 import org.jetbrains.kotlin.cli.jvm.index.JvmDependenciesIndex
 import org.jetbrains.kotlin.com.intellij.core.CoreJavaFileManager
@@ -392,13 +391,13 @@ internal class LazyJavaStandInSymbolProvider(
         "findClassVirtualFiles" -> {
           if (args != null && args.size == 2) {
             val classId = args[0] as ClassId
-            val acceptedExtensions = args[1] as JavaFileExtensions
+            val acceptedExtensions = args[1]!!
             val fromDelegate = invokeDelegate(method, args) as Collection<VirtualFile>
             if (bypassStandIn) {
               bypassedLookups += classId.outermostClassId.asSingleFqName()
               return fromDelegate
             }
-            if (!acceptedExtensions.contains("java")) return fromDelegate
+            if (!acceptsJavaExtension(acceptedExtensions)) return fromDelegate
             if (fromDelegate.any { !isStubClassFileLocation(it.path) }) return fromDelegate
             val resolved = resolveStandInVirtualFile(classId) ?: return fromDelegate
             return listOf(resolved.first)
@@ -407,14 +406,14 @@ internal class LazyJavaStandInSymbolProvider(
         "findClassFiles" -> {
           if (args != null && args.size >= 2) {
             val classId = args[0] as ClassId
-            val acceptedExtensions = args[1] as JavaFileExtensions
+            val acceptedExtensions = args[1]!!
             val filter = if (args.size >= 3) args[2] else null
             val fromDelegate = invokeDelegate(method, args) as Collection<Any?>
             if (bypassStandIn) {
               bypassedLookups += classId.outermostClassId.asSingleFqName()
               return fromDelegate
             }
-            if (!acceptedExtensions.contains("java")) return fromDelegate
+            if (!acceptsJavaExtension(acceptedExtensions)) return fromDelegate
             val getFile = indexedClassFileGetFile
             if (
                 getFile != null &&
@@ -480,6 +479,33 @@ internal class LazyJavaStandInSymbolProvider(
         }
       }
           .getOrNull()
+    }
+
+    private val javaFileExtensionsContainsMethod: Method? by lazy {
+      try {
+        Class.forName(
+                "org.jetbrains.kotlin.cli.jvm.index.JavaFileExtensions",
+                false,
+                JvmDependenciesIndex::class.java.classLoader,
+            )
+            .getMethod("contains", String::class.java)
+      } catch (_: ClassNotFoundException) {
+        null
+      } catch (_: NoSuchMethodException) {
+        null
+      }
+    }
+
+    internal fun acceptsJavaExtension(acceptedExtensions: Any): Boolean {
+      val method =
+          javaFileExtensionsContainsMethod?.takeIf {
+            it.declaringClass.isInstance(acceptedExtensions)
+          } ?: acceptedExtensions.javaClass.getMethod("contains", String::class.java)
+      return try {
+        method.invoke(acceptedExtensions, "java") as Boolean
+      } catch (e: InvocationTargetException) {
+        throw e.targetException
+      }
     }
 
     private val indexedClassFileClass: Class<*>? by lazy {

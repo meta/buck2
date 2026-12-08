@@ -10,15 +10,15 @@ load("@prelude//utils:expect.bzl", "expect")
 
 _DEFAULT_FMT = 'found different values for key "{}": {} != {}'
 
-def update_x(dst: dict[typing.Any, typing.Any], k: typing.Any, v: typing.Any, fmt = _DEFAULT_FMT):
+def update_x(dst: dict[typing.Any, typing.Any], k: typing.Any, v: typing.Any, fmt: str = _DEFAULT_FMT) -> None:
     p = dst.setdefault(k, v)
     expect(p == v, fmt, k, p, v)
 
-def merge_x(dst: dict[typing.Any, typing.Any], src: dict[typing.Any, typing.Any], fmt = _DEFAULT_FMT):
+def merge_x(dst: dict[typing.Any, typing.Any], src: dict[typing.Any, typing.Any], fmt: str = _DEFAULT_FMT) -> None:
     for k, v in src.items():
         update_x(dst, k, v, fmt = fmt)
 
-def flatten_x(ds: list[dict[typing.Any, typing.Any]], fmt = _DEFAULT_FMT) -> dict[typing.Any, typing.Any]:
+def flatten_x(ds: list[dict[typing.Any, typing.Any]], fmt: str = _DEFAULT_FMT) -> dict[typing.Any, typing.Any]:
     out = {}
     for d in ds:
         merge_x(out, d, fmt = fmt)

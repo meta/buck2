@@ -104,3 +104,5 @@ buck2 kill
 - `stackstoscuba.fb.md` - for uploading a profile to Scuba so that a human can look at it
   (Meta-only)
 - `ci.fb.md` - for profiling in CI jobs (Meta-only, mostly human-only)
+- `release_builds.fb.md` - how the Buck2 that users run is built (ThinLTO and PGO on Linux), and
+  when a measurement needs that build instead of an opt build (Meta-only)

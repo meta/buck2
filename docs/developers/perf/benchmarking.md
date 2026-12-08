@@ -46,7 +46,8 @@ buck run @fbcode//mode/opt fbcode//buck2/scripts/abtest:abtest -- \
   e.g. `audit providers --quiet @fbcode//mode/opt-mac-arm64 <target>`. `--unicastle-size` is
   Linux-only.
 - `--release` builds every row the way a Linux release is built, with ThinLTO and a PGO profile
-  trained for that row, instead of in opt mode.
+  trained for that row, instead of in opt mode. If your change is likely to interact with LTO or
+  PGO, see `release_builds.fb.md`.
 - Scheduling prints the workflow URL; `analyze` waits for the workflow, so it can be run
   immediately after.
 - Start with the default `--samples 100 --shards 50`. All shards run at once and each runs its

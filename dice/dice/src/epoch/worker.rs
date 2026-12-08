@@ -24,6 +24,7 @@ use futures::future::BoxFuture;
 use futures::pin_mut;
 use futures::stream;
 use futures::stream::FuturesUnordered;
+use smallvec::SmallVec;
 use variant_name::VariantName;
 
 use crate::ActivationTracker;
@@ -231,7 +232,7 @@ impl DiceTaskWorker {
         let v = self.eval.version_state.get_version();
 
         // handle cancelled/cache hits before sending started events
-        let (candidate, epsilon, own_sources) = match self.mode {
+        let (candidates, epsilon, own_sources) = match self.mode {
             DiceTaskMode::Lookup => match state_handle
                 .lookup_key(VersionedGraphKey::new(v, self.k))
                 .await
@@ -240,12 +241,12 @@ impl DiceTaskWorker {
                     return Finished::new(value, cancellations.try_disable_cancellation());
                 }
                 VersionedGraphResult::Unknown {
-                    candidate,
+                    candidates,
                     epsilon,
                     sources,
-                } => (candidate, epsilon, sources),
+                } => (candidates, epsilon, sources),
             },
-            DiceTaskMode::Recompute(epsilon, sources) => (None, epsilon, sources),
+            DiceTaskMode::Recompute(epsilon, sources) => (SmallVec::new(), epsilon, sources),
         };
 
         self.eval.started(self.k);
@@ -253,61 +254,60 @@ impl DiceTaskWorker {
             self.eval.finished(self.k);
         };
 
-        let revalidatable = candidate.as_ref().filter(|c| c.revalidatable);
+        let mut deps_check_continuables = None;
+        // The certificates are tried one after the other, in the order the state offers them. One
+        // recorded under another revision of the key's untracked input cannot hold here.
+        for to_revalidate in candidates.iter().filter(|c| c.cert.epsilon == epsilon) {
+            self.eval.check_deps_started(self.k);
 
-        let deps_check_continuables = match revalidatable {
-            Some(to_revalidate) => {
-                self.eval.check_deps_started(self.k);
+            let check_deps_result = {
+                scopeguard::defer! {
+                    self.eval.check_deps_finished(self.k);
+                }
+                check_dependencies(
+                    &self.eval,
+                    ParentKey::Some(self.k),
+                    &to_revalidate.cert.deps,
+                )
+                .await
+            };
 
-                let check_deps_result = {
-                    scopeguard::defer! {
-                        self.eval.check_deps_finished(self.k);
+            match check_deps_result {
+                CheckDependenciesResult::NoChange { .. } => {
+                    let mut invalidation_sources =
+                        check_deps_result.unwrap_no_change_invalidation_sources();
+                    invalidation_sources.update(own_sources);
+
+                    let cancellation_disabled = cancellations
+                        .try_disable_cancellation()
+                        .ok_or(WorkerCancelled)?;
+                    let activation_info = self.activation_info(
+                        to_revalidate.cert.deps.iter_keys(),
+                        ActivationData::Reused,
+                    );
+                    let response = state_handle
+                        .revalidate(
+                            VersionedGraphKey::new(v, self.k),
+                            self.eval.storage_type(self.k),
+                            to_revalidate.dupe(),
+                            invalidation_sources,
+                        )
+                        .await;
+
+                    if let Some(activation_info) = activation_info {
+                        activation_info.report();
                     }
-                    check_dependencies(
-                        &self.eval,
-                        ParentKey::Some(self.k),
-                        &to_revalidate.cert.deps,
-                    )
-                    .await
-                };
-
-                match check_deps_result {
-                    CheckDependenciesResult::NoChange { .. } => {
-                        let mut invalidation_sources =
-                            check_deps_result.unwrap_no_change_invalidation_sources();
-                        invalidation_sources.update(own_sources);
-
-                        let cancellation_disabled = cancellations
-                            .try_disable_cancellation()
-                            .ok_or(WorkerCancelled)?;
-                        let activation_info = self.activation_info(
-                            to_revalidate.cert.deps.iter_keys(),
-                            ActivationData::Reused,
-                        );
-                        let response = state_handle
-                            .revalidate(
-                                VersionedGraphKey::new(v, self.k),
-                                self.eval.storage_type(self.k),
-                                to_revalidate.dupe(),
-                                invalidation_sources,
-                            )
-                            .await;
-
-                        if let Some(activation_info) = activation_info {
-                            activation_info.report();
-                        }
-                        return Finished::new(response, Some(cancellation_disabled));
-                    }
-                    CheckDependenciesResult::NoDeps => {
-                        // TODO(cjhopman): Why do we treat nodeps as deps not matching? There seems to be some
-                        // implicit meaning to a node having no deps at this point, but it's unclear what that is.
-                        None
-                    }
-                    CheckDependenciesResult::Changed { continuables } => Some(continuables),
+                    return Finished::new(response, Some(cancellation_disabled));
+                }
+                CheckDependenciesResult::NoDeps => {
+                    // TODO(cjhopman): Why do we treat nodeps as deps not matching? There seems to be some
+                    // implicit meaning to a node having no deps at this point, but it's unclear what that is.
+                }
+                CheckDependenciesResult::Changed { continuables } => {
+                    deps_check_continuables = Some(continuables);
                 }
             }
-            None => None,
-        };
+        }
 
         let Evaluated {
             result,
@@ -329,31 +329,38 @@ impl DiceTaskWorker {
                 Ok(value) => {
                     let v = self.eval.version_state.get_version();
                     let key = self.eval.dice.key_index.get(self.k).dupe();
-                    if let Some(stale) = candidate.as_ref()
-                        && !key.equality_is_always_unequal()
-                    {
-                        let cached = match &stale.entry {
-                            MaybeResident::Resident(cached) => {
-                                key.equality_has_prepare().then(|| cached.dupe())
-                            }
-                            // If the dependencies still match, restore the old value so
-                            // `update_computed` can compare it with the recomputed value.
-                            MaybeResident::PagedOut(data_key)
-                                if result.deps.equal_ignoring_revisions(&stale.cert.deps) =>
+                    if !key.equality_is_always_unequal() {
+                        for (i, stale) in candidates.iter().enumerate() {
+                            // Several certificates may name one value.
+                            if candidates[..i]
+                                .iter()
+                                .any(|c| c.cert.revision == stale.cert.revision)
                             {
-                                self.hydrate_and_rehydrate(
-                                    &state_handle,
-                                    *data_key,
-                                    PageInPhase::AfterRecompute,
-                                )
-                                .await
-                                .inspect_err(|e| self.eval.hydration_failed(self.k, e))
-                                .ok()
+                                continue;
                             }
-                            MaybeResident::PagedOut(_) => None,
-                        };
-                        if let Some(cached) = cached {
-                            cached.prepare_equality(&value);
+                            let cached = match &stale.entry {
+                                MaybeResident::Resident(cached) => {
+                                    key.equality_has_prepare().then(|| cached.dupe())
+                                }
+                                // If the dependencies still match, restore the old value so
+                                // `update_computed` can compare it with the recomputed value.
+                                MaybeResident::PagedOut(data_key)
+                                    if result.deps.equal_ignoring_revisions(&stale.cert.deps) =>
+                                {
+                                    self.hydrate_and_rehydrate(
+                                        &state_handle,
+                                        *data_key,
+                                        PageInPhase::AfterRecompute,
+                                    )
+                                    .await
+                                    .inspect_err(|e| self.eval.hydration_failed(self.k, e))
+                                    .ok()
+                                }
+                                MaybeResident::PagedOut(_) => None,
+                            };
+                            if let Some(cached) = cached {
+                                cached.prepare_equality(&value);
+                            }
                         }
                     }
                     state_handle
@@ -606,38 +613,43 @@ async fn validate_projection_without_base(
 ) -> ProjectionValidation {
     let v = eval.version_state.get_version();
     let state_handle = &eval.dice.state_handle;
-    let (candidate, own_sources) = match state_handle
+    let (candidates, epsilon, own_sources) = match state_handle
         .lookup_key(VersionedGraphKey::new(v, key))
         .await
     {
         VersionedGraphResult::Match { value } => return ProjectionValidation::Resolved(value),
         VersionedGraphResult::Unknown {
-            candidate, sources, ..
-        } => (candidate, sources),
+            candidates,
+            epsilon,
+            sources,
+        } => (candidates, epsilon, sources),
     };
-    let Some(candidate) = candidate.filter(|c| c.revalidatable) else {
-        return ProjectionValidation::NeedsRecompute;
-    };
-    let cert = candidate.cert.dupe();
-    let mut invalidation_sources =
-        match check_dependencies(eval, ParentKey::Some(key), &cert.deps).await {
-            result @ CheckDependenciesResult::NoChange { .. } => {
-                result.unwrap_no_change_invalidation_sources()
-            }
-            CheckDependenciesResult::NoDeps | CheckDependenciesResult::Changed { .. } => {
-                return ProjectionValidation::NeedsRecompute;
-            }
-        };
-    invalidation_sources.update(own_sources);
-    let projection = state_handle
-        .revalidate(
-            VersionedGraphKey::new(v, key),
-            eval.storage_type(key),
-            candidate,
-            invalidation_sources,
-        )
-        .await;
-    ProjectionValidation::Resolved(projection)
+    for candidate in candidates {
+        if candidate.cert.epsilon != epsilon {
+            continue;
+        }
+        let cert = candidate.cert.dupe();
+        let mut invalidation_sources =
+            match check_dependencies(eval, ParentKey::Some(key), &cert.deps).await {
+                result @ CheckDependenciesResult::NoChange { .. } => {
+                    result.unwrap_no_change_invalidation_sources()
+                }
+                CheckDependenciesResult::NoDeps | CheckDependenciesResult::Changed { .. } => {
+                    continue;
+                }
+            };
+        invalidation_sources.update(own_sources);
+        let projection = state_handle
+            .revalidate(
+                VersionedGraphKey::new(v, key),
+                eval.storage_type(key),
+                candidate,
+                invalidation_sources,
+            )
+            .await;
+        return ProjectionValidation::Resolved(projection);
+    }
+    ProjectionValidation::NeedsRecompute
 }
 
 #[derive(VariantName)]

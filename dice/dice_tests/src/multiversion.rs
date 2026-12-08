@@ -245,10 +245,9 @@ async fn injected_key_returning_to_earlier_value_revalidates_dependents() {
 }
 
 /// A root that holds a certificate of its own for a key, one that does not hold there any more,
-/// is offered that one alone for reuse. The certificate another root holds for the key is not
-/// tried, though it holds at this root too, and the key is computed again.
+/// reuses the certificate another root holds for the key where that one holds.
 #[tokio::test]
-async fn root_with_own_certificate_recomputes_what_another_root_certified() {
+async fn root_with_own_certificate_reuses_what_another_root_certified() {
     #[derive(Allocative, Clone, Debug, Display, Eq, PartialEq, Hash, Pagable)]
     #[display("{:?}", self)]
     #[pagable_typetag(DiceKeyDyn)]
@@ -344,5 +343,5 @@ async fn root_with_own_certificate_recomputes_what_another_root_certified() {
     assert_eq!(compute_top_with_leaf(&dice, other, 11).await, vec![false]);
     // `Tenth` comes out here as it did at the other root, so the other root's certificate for
     // `Top` holds here.
-    assert_eq!(compute_top_with_leaf(&dice, this, 12).await, vec![false]);
+    assert_eq!(compute_top_with_leaf(&dice, this, 12).await, vec![true]);
 }

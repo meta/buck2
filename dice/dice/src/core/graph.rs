@@ -88,7 +88,7 @@ mini_vec::size_assert::words_of_type!(DiceCert, 4);
 mini_vec::size_assert::words_of_type!(dice_core::Claim<DiceEnv>, 4);
 mini_vec::size_assert::words_of_type!(dice_core::Slot<DiceEnv>, 6);
 mini_vec::size_assert::words_of_type!(KeyValues, 6);
-mini_vec::size_assert::words_of_type!(Candidate, 5);
+mini_vec::size_assert::words_of_type!(Candidate, 4);
 
 /// A value produced by running the key's computation: Appendix A's fused write.
 pub(crate) struct ComputedValueUpdate {
@@ -462,7 +462,7 @@ impl VersionedGraph {
             // included. The ε handed out here is never retained: `update` keeps nothing that a
             // transaction on a deleted branch writes.
             return VersionedGraphResult::Unknown {
-                candidate: None,
+                candidates: SmallVec::new(),
                 epsilon: EpsilonToken::INITIAL,
                 sources: InvalidationSources::NONE,
             };
@@ -483,12 +483,13 @@ impl VersionedGraph {
                 epsilon,
                 untracked,
             } => VersionedGraphResult::Unknown {
-                // Of the certificates offered, the one of the version's own lineage.
-                candidate: certs.first().map(|cert| Candidate {
-                    entry: self.stored(key, cert.revision),
-                    cert: (*cert).dupe(),
-                    revalidatable: cert.epsilon == epsilon,
-                }),
+                candidates: certs
+                    .iter()
+                    .map(|cert| Candidate {
+                        entry: self.stored(key, cert.revision),
+                        cert: (*cert).dupe(),
+                    })
+                    .collect(),
                 epsilon,
                 sources: untracked,
             },

@@ -210,12 +210,12 @@ fn revalidate(
     out
 }
 
+/// The candidate offered first for `k` at `v`, which does not resolve there.
 fn candidate_at(graph: &VersionedGraph, k: DiceKey, v: VersionNumber) -> Candidate {
     match graph.get(VersionedGraphKey::new(v, k)) {
-        VersionedGraphResult::Unknown {
-            candidate: Some(candidate),
-            ..
-        } => candidate,
+        VersionedGraphResult::Unknown { mut candidates, .. } if !candidates.is_empty() => {
+            candidates.swap_remove(0)
+        }
         other => panic!("expected an Unknown with a candidate, got {other:?}"),
     }
 }
@@ -400,8 +400,12 @@ fn a_dep_less_recompute_under_the_same_epsilon_adopts_the_stored_revision() {
     assert!(same_allocation);
     let v2 = dirty(&mut graph, root, key(1));
     match graph.get(VersionedGraphKey::new(v2, key(1))) {
-        VersionedGraphResult::Unknown { candidate, .. } => {
-            assert!(candidate.is_none_or(|c| !c.revalidatable));
+        VersionedGraphResult::Unknown {
+            candidates,
+            epsilon,
+            ..
+        } => {
+            assert!(candidates.iter().all(|c| c.cert.epsilon != epsilon));
         }
         other => panic!("a dirty ends the trace, got {other:?}"),
     }
@@ -474,10 +478,10 @@ fn a_dirtied_key_offers_a_stale_candidate() {
     let v3 = dirty(&mut graph, root, key(1));
     match graph.get(VersionedGraphKey::new(v3, key(1))) {
         VersionedGraphResult::Unknown {
-            candidate: Some(candidate),
+            candidates,
             epsilon,
             ..
-        } => assert_ne!(candidate.cert.epsilon, epsilon),
+        } if candidates.len() == 1 => assert_ne!(candidates[0].cert.epsilon, epsilon),
         other => panic!("expected a stale candidate, got {other:?}"),
     }
     // Recomputing to the same value under the new ε re-finds the revision and re-attaches.
@@ -818,9 +822,7 @@ fn deleting_a_branch_releases_its_values_and_retains_nothing_written_from_it() {
     );
 
     match graph.get(VersionedGraphKey::new(child_v2, key(1))) {
-        VersionedGraphResult::Unknown {
-            candidate: None, ..
-        } => {}
+        VersionedGraphResult::Unknown { candidates, .. } if candidates.is_empty() => {}
         other => panic!("a deleted branch resolves nothing, got {other:?}"),
     }
     let late = value(3);

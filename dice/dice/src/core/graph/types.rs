@@ -11,6 +11,7 @@
 //! Type definitions for objects relating to the Versioned Graph
 
 use dupe::Dupe;
+use smallvec::SmallVec;
 use variant_name::VariantName;
 
 use crate::api::invalidation_tracking::InvalidationSources;
@@ -37,16 +38,16 @@ impl VersionedGraphKey {
 }
 
 /// A certificate offered by a lookup that could not resolve the key, with its value.
+///
+/// The caller may re-establish the certificate (see `docs/incrementality.md` §2.2, "Intended
+/// use") and re-issue it as is, unless it is stamped with another revision of the key's untracked
+/// input than the version's. Such a one is of use only for comparing a recompute against its
+/// value.
 #[derive(Clone, Dupe, Debug)]
 pub(crate) struct Candidate {
     pub(crate) cert: Arc<DiceCert>,
     /// The value named by `cert.revision`. Still paged out if nothing has read it back.
     pub(crate) entry: MaybeResident<DiceValidValue>,
-    /// Whether the caller may re-establish the certificate (see `docs/incrementality.md` §2.2,
-    /// "Intended use") and re-issue it as is. A certificate stamped with another revision of the
-    /// key's untracked input cannot be, and is offered only so that a recompute can be compared
-    /// against its value.
-    pub(crate) revalidatable: bool,
 }
 
 /// The core state's answer to a lookup of a key at a version.
@@ -54,10 +55,10 @@ pub(crate) struct Candidate {
 pub(crate) enum VersionedGraphResult {
     /// The key resolves to `value` at the version.
     Match { value: MaybeResidentComputedValue },
-    /// The key does not resolve at the version. `candidate` is the nearest certificate the
-    /// state retains for the key, if any.
+    /// The key does not resolve at the version. `candidates` are the certificates the state
+    /// retains for the key, on whichever branch, that of the version's own lineage first.
     Unknown {
-        candidate: Option<Candidate>,
+        candidates: SmallVec<[Candidate; 1]>,
         /// The key's untracked-input revision, stamped on a newly computed certificate.
         epsilon: EpsilonToken,
         /// The sources of the key's own dirty in force, which anything computed here depends on.

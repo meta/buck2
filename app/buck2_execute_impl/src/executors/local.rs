@@ -1504,8 +1504,10 @@ impl PreparedCommandExecutor for LocalExecutor {
             buck2_data::LocalStage {
                 stage: Some(buck2_data::LocalQueued {}.into()),
             },
-            self.host_sharing_broker
-                .acquire(request.host_sharing_requirements()),
+            self.host_sharing_broker.acquire_with_priority(
+                request.host_sharing_requirements(),
+                request.local_priority(),
+            ),
         )
         .await;
         manager.start_waiting_category(WaitingCategory::Unknown);

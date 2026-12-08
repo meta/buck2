@@ -88,6 +88,7 @@ pub async fn run_internal_test(
             None,
             required_local_resources.clone(),
             false,
+            None,
         )
         .await
         .buck_error_context("Listing execution failed")?;
@@ -169,6 +170,7 @@ pub async fn run_internal_test(
                     None,
                     required_local_resources.clone(),
                     false,
+                    None,
                 )
                 .await;
             (entry_name, test_response)

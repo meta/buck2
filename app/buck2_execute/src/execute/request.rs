@@ -369,6 +369,10 @@ pub struct CommandExecutionRequest {
     timeout: Option<Duration>,
     pub executor_preference: ExecutorPreference,
     host_sharing_requirements: Arc<HostSharingRequirements>,
+    /// When this command waits for local permits, it goes behind commands with a smaller value;
+    /// see `HostSharingBroker::acquire_with_priority`. `None` bypasses the priority gate and is
+    /// prioritized ahead of waiting prioritized commands.
+    local_priority: Option<u64>,
     // Used to disable the low pass filter for concurrent local actions. Enabled by default
     low_pass_filter: bool,
     /// Working directory, relative to the project root.
@@ -444,6 +448,7 @@ impl CommandExecutionRequest {
             timeout: None,
             executor_preference: ExecutorPreference::Default,
             host_sharing_requirements: Arc::new(HostSharingRequirements::default()),
+            local_priority: None,
             low_pass_filter: true,
             working_directory: ProjectRelativePathBuf::default(),
             prefetch_lossy_stderr: false,
@@ -506,6 +511,11 @@ impl CommandExecutionRequest {
         host_sharing_requirements: Arc<HostSharingRequirements>,
     ) -> Self {
         self.host_sharing_requirements = host_sharing_requirements;
+        self
+    }
+
+    pub fn with_local_priority(mut self, local_priority: Option<u64>) -> Self {
+        self.local_priority = local_priority;
         self
     }
 
@@ -602,6 +612,10 @@ impl CommandExecutionRequest {
 
     pub fn host_sharing_requirements(&self) -> &HostSharingRequirements {
         &self.host_sharing_requirements
+    }
+
+    pub fn local_priority(&self) -> Option<u64> {
+        self.local_priority
     }
 
     pub fn low_pass_filter(&self) -> bool {

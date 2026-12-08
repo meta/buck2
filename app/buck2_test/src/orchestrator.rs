@@ -521,6 +521,7 @@ impl<'a> BuckTestOrchestrator<'a> {
         executor_override: Option<ExecutorConfigOverride>,
         required_local_resources: RequiredLocalResources,
         disable_test_execution_caching: bool,
+        local_priority: Option<u64>,
     ) -> Result<ExecutionResult2, ExecuteError> {
         Self::require_alive(self.liveliness_observer.dupe()).await?;
 
@@ -562,6 +563,7 @@ impl<'a> BuckTestOrchestrator<'a> {
                 host_sharing_requirements: host_sharing_requirements.into(),
                 disable_test_execution_caching,
             },
+            local_priority,
             self.liveliness_observer.dupe(),
             &self.internal_runner_config,
         )
@@ -654,6 +656,7 @@ impl<'a> BuckTestOrchestrator<'a> {
     async fn prepare_and_execute_no_dice(
         dice: &mut DiceComputations<'_>,
         key: TestExecutionKey,
+        local_priority: Option<u64>,
         liveliness_observer: Arc<dyn LivelinessObserver>,
         cancellation: &CancellationContext,
         internal_runner_config: &InternalRunnerConfig,
@@ -779,7 +782,8 @@ impl<'a> BuckTestOrchestrator<'a> {
             disable_local_network_isolation,
         )
         .boxed()
-        .await?;
+        .await?
+        .with_local_priority(local_priority);
         let result = Self::execute_request(
             dice,
             cancellation,
@@ -877,9 +881,13 @@ impl Key for TestExecutionKey {
         cancellations
             .with_structured_cancellation(|observer| {
                 async move {
+                    // Cacheable listings stay unprioritized (`None`) so `local_priority` is not
+                    // part of the DICE key; unprioritized requests bypass `PriorityGate` ahead of
+                    // waiting prioritized test runs.
                     BuckTestOrchestrator::prepare_and_execute_no_dice(
                         ctx,
                         self.dupe(),
+                        None,
                         Arc::new(observer),
                         cancellations,
                         &config,
@@ -910,6 +918,7 @@ async fn prepare_and_execute(
     ctx: &mut DiceComputations<'_>,
     cancellation: &CancellationContext,
     key: TestExecutionKey,
+    local_priority: Option<u64>,
     liveliness_observer: Arc<dyn LivelinessObserver>,
     internal_runner_config: &InternalRunnerConfig,
 ) -> Result<ExecuteData, ExecuteError> {
@@ -931,6 +940,7 @@ async fn prepare_and_execute(
         Ok(BuckTestOrchestrator::prepare_and_execute_no_dice(
             ctx,
             key,
+            local_priority,
             liveliness_observer,
             cancellation,
             internal_runner_config,
@@ -973,7 +983,7 @@ impl Display for TestExecutionKey {
             self.stage,
             self.options,
             self.timeout.as_millis(),
-            self.host_sharing_requirements
+            self.host_sharing_requirements,
         )
     }
 }
@@ -1022,6 +1032,7 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
         executor_override: Option<ExecutorConfigOverride>,
         required_local_resources: RequiredLocalResources,
         disable_test_execution_caching: bool,
+        local_priority: Option<u64>,
     ) -> buck2_error::Result<ExecuteResponse> {
         let res = BuckTestOrchestrator::execute2(
             self,
@@ -1035,6 +1046,7 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
             executor_override,
             required_local_resources,
             disable_test_execution_caching,
+            local_priority,
         )
         .await;
 

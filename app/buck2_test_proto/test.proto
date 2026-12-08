@@ -185,6 +185,12 @@ message ExecuteRequest2 {
   ExecutorConfigOverride executor_override = 9;
   repeated LocalResourceType required_local_resources = 10;
   bool disable_test_execution_caching = 11;
+  // When the command waits for local permits, it goes behind waiting commands
+  // with a smaller value (ties keep arrival order). Commands without a priority
+  // — including local build/link actions, cacheable listings, and tests missing
+  // a priority — bypass the priority gate and are prioritized ahead of waiting
+  // prioritized commands.
+  optional uint64 local_priority = 12;
 }
 
 message PrepareForLocalExecutionRequest {

@@ -34,6 +34,7 @@ use buck2_hash::BuckFixedInsertionMap;
 use buck2_interpreter::dice::starlark_provider::DynEvalKindKey;
 use buck2_interpreter::dice::starlark_provider::StarlarkEvalKind;
 use buck2_util::strong_hasher::Blake3StrongHasher;
+use buck2_util::strong_hasher::StrongHash128;
 use cmp_any::PartialEqAny;
 use dupe::Dupe;
 use pagable::Pagable;
@@ -204,10 +205,10 @@ impl BaseDeferredKeyDyn for BxlDynamicKeyData {
         hasher.finish()
     }
 
-    fn strong_hash(&self) -> u64 {
+    fn strong_hash(&self) -> StrongHash128 {
         let mut hasher = Blake3StrongHasher::default();
         strong_hash::StrongHash::strong_hash(self, &mut hasher);
-        hasher.finish()
+        hasher.finalize128()
     }
 
     fn make_hashed_path(

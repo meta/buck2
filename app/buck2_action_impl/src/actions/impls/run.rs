@@ -249,7 +249,9 @@ impl RunActionKey {
     /// output of a different invocation. The owner's hash includes the arguments.
     pub(crate) fn incremental_state_key(&self) -> String {
         match &self.owner {
-            BaseDeferredKey::BxlLabel(bxl) => format!("{} {:016x}", self, bxl.0.strong_hash()),
+            BaseDeferredKey::BxlLabel(bxl) => {
+                format!("{} {:016x}", self, bxl.0.strong_hash().prefix64())
+            }
             _ => self.to_string(),
         }
     }

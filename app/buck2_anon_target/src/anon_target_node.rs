@@ -54,6 +54,7 @@ use buck2_node::attrs::values::SortedAttrValues;
 use buck2_node::rule_type::StarlarkRuleType;
 use buck2_util::strong_hasher::Blake3StrongHasher;
 use buck2_util::strong_hasher::ContentIdentity;
+use buck2_util::strong_hasher::StrongHash128;
 use cmp_any::PartialEqAny;
 use compact_str::CompactString;
 use dupe::Dupe;
@@ -96,7 +97,7 @@ pub(crate) struct AnonTarget {
     /// Variant of the anon target, either bxl or bzl.
     variant: AnonTargetVariant,
     /// The cached content identity - we do have to cache this, it's quite perf sensitive.
-    /// Output paths, `Display` and hashes that include this target use its first 64 bits.
+    /// Output paths and `Display` use its first 64 bits.
     strong_hash: ContentIdentity<AnonTarget>,
     /// Cached hash value
     hash: u64,
@@ -131,7 +132,7 @@ impl Hash for AnonTarget {
 
 impl StrongHash for AnonTarget {
     fn strong_hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.strong_hash64());
+        self.strong_hash.strong_hash128().strong_hash(state);
     }
 }
 
@@ -343,8 +344,8 @@ impl BaseDeferredKeyDyn for AnonTarget {
         self.hash
     }
 
-    fn strong_hash(&self) -> u64 {
-        self.strong_hash64()
+    fn strong_hash(&self) -> StrongHash128 {
+        self.strong_hash.strong_hash128()
     }
 
     fn make_hashed_path(
@@ -550,6 +551,27 @@ mod tests {
             "a key read back through `BaseDeferredKey` should be the interned target"
         );
         Ok(())
+    }
+
+    /// A hash that includes an anon target covers the target's whole identity.
+    #[test]
+    fn test_strong_hash_feeds_the_whole_identity() {
+        use std::hash::Hasher;
+
+        use buck2_util::strong_hasher::Blake3StrongHasher;
+        use strong_hash::StrongHash;
+
+        fn hashed(feed: impl FnOnce(&mut Blake3StrongHasher)) -> u64 {
+            let mut hasher = Blake3StrongHasher::new();
+            feed(&mut hasher);
+            hasher.finish()
+        }
+
+        let target = shadow("root//pkg:lib");
+        let identity = BaseDeferredKeyDyn::strong_hash(&target);
+        let through_target = hashed(|h| StrongHash::strong_hash(&target, h));
+        assert_eq!(through_target, hashed(|h| identity.strong_hash(h)));
+        assert_ne!(through_target, hashed(|h| h.write_u64(identity.prefix64())));
     }
 
     #[test]

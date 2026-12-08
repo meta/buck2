@@ -88,7 +88,7 @@ async fn anon_target_node_info(
     Ok(AnonTargetNodeInfo {
         name: anon.name().to_string(),
         package: anon.name().pkg().to_string(),
-        hash: format!("{:016x}", BaseDeferredKeyDyn::strong_hash(&**anon)),
+        hash: format!("{:016x}", anon.strong_hash64()),
         rule_type: anon.rule_type().to_string(),
         variant: match anon.anon_target_type() {
             AnonTargetVariant::Bzl => "bzl",

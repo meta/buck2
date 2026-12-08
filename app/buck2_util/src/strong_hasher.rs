@@ -50,7 +50,9 @@ impl Blake3StrongHasher {
 
 /// 128-bit truncation of a strong hash. Stored as bytes (alignment 1) so that embedding it in a
 /// struct adds no padding, unlike a `u128` field which is 16-byte aligned.
-#[derive(Copy, Clone, Dupe, Debug, Eq, PartialEq, Allocative, Pagable)]
+#[derive(
+    Copy, Clone, Dupe, Debug, Eq, PartialEq, Ord, PartialOrd, Allocative, Pagable
+)]
 pub struct StrongHash128([u8; 16]);
 
 impl Hash for StrongHash128 {
@@ -114,6 +116,10 @@ impl<T: ?Sized> ContentIdentity<T> {
     /// See [`StrongHash128::prefix64`].
     pub fn prefix64(self) -> u64 {
         self.0.prefix64()
+    }
+
+    pub fn strong_hash128(self) -> StrongHash128 {
+        self.0
     }
 }
 
@@ -257,5 +263,20 @@ mod tests {
         let zero = OnceStrongHash128::new();
         let kept = zero.set(StrongHash128([0; 16]));
         assert_eq!(zero.get(), Some(kept), "a hash of zero bits is still kept");
+    }
+
+    #[test]
+    fn order_agrees_with_the_order_of_the_64_bit_strong_hash() {
+        let hash = |content: &[u8]| {
+            let mut hasher = Blake3StrongHasher::new();
+            hasher.write(content);
+            hasher.finalize128()
+        };
+        let hashes = [hash(b"a"), hash(b"b"), hash(b"c"), hash(b"d")];
+        for a in hashes {
+            for b in hashes {
+                assert_eq!(a.cmp(&b), a.prefix64().cmp(&b.prefix64()));
+            }
+        }
     }
 }

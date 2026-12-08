@@ -14,7 +14,7 @@ use buck2_settings_derive::buck_settings_section;
 /// memory pressure. Linux only.
 // Every key keeps its buckconfig fallback: these are set in repositories, by
 // CI, and in local configs.
-#[buck_settings_section(name = "resource_control", version = 0, scope = daemon)]
+#[buck_settings_section(name = "resource_control", version = 1, scope = daemon)]
 pub struct ResourceControl {
     /// `off`, `if_available` (when systemd can provide a cgroup) or
     /// `required`. Unset defers to `min_version_for_gated_status`.

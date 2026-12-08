@@ -337,6 +337,7 @@ def _write_syms_file(
     objects_args = cmd_args(objects_argsfile, hidden = objects)
 
     script_env = {
+        "LC_ALL": "C",
         "NM": nm,
         "OBJECTS": objects_args,
         "SYMSFILE": symbols_file.as_output(),

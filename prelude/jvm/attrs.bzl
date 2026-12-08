@@ -23,6 +23,18 @@ def _test_env():
         ),
     }
 
+def _flatten_classpath():
+    return {
+        "flatten_classpath": attrs.bool(
+            default = False,
+            doc = """
+    Copy the test classpath into one directory before running the tests. A remote execution worker lays out an
+     action's inputs one directory at a time, so this makes input fetch much cheaper for tests with many jars. Leave it
+     off for tests that identify classpath entries by their path or file name.
+""",
+        ),
+    }
+
 def _resources_arg():
     return {
         "resources": attrs.list(
@@ -348,6 +360,7 @@ def _friend_paths_attr():
 
 jvm_common = struct(
     test_env = _test_env,
+    flatten_classpath = _flatten_classpath,
     friend_paths_attr = _friend_paths_attr,
     resources_arg = _resources_arg,
     remove_classes_arg = _remove_classes_arg,

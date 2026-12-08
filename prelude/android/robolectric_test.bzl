@@ -244,6 +244,7 @@ robolectric_test = prelude_rule(
         | jvm_common.plugins()
         | jvm_common.kotlin_compiler_plugins()
         | jvm_common.classic_java_content_based_paths()
+        | jvm_common.flatten_classpath()
         | re_test_common.test_args()
         | test_common.attributes()
         | buck.licenses_arg()

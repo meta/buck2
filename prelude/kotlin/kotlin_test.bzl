@@ -122,6 +122,7 @@ kotlin_test = prelude_rule(
         | jvm_common.kotlin_compiler_plugins()
         | jvm_common.plugins()
         | jvm_common.test_env()
+        | jvm_common.flatten_classpath()
         | jvm_common.abi_generation_mode()
         | {
             "cxx_library_allowlist": attrs.list(

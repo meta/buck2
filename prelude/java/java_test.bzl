@@ -90,7 +90,7 @@ def build_junit_test(
     packaging_deps = get_all_java_packaging_deps_tset(ctx, java_packaging_infos = [tests_java_packaging_info])
     flat_dir = None
     flat_jar_paths = None
-    if "flatten_test_classpath" in labels and "keep_test_classpath_layout" not in labels:
+    if ctx.attrs.flatten_classpath:
         classpath, flat_dir, flat_jar_paths = _flat_classpath(
             ctx,
             packaging_deps,
@@ -401,6 +401,7 @@ java_test = prelude_rule(
             ),
         }
         | jvm_common.test_env()
+        | jvm_common.flatten_classpath()
         | jvm_common.abi_generation_mode()
         | {
             "deps_query": attrs.option(attrs.query(), default = None),

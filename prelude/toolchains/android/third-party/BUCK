@@ -1006,6 +1006,7 @@ third_party_jar(
     # @oss-disable[end= ]: internal_alias = "fbsource//third-party/java/kotlincd:kotlin-stdlib__toolchain",
     sha1 = kotlin_jar_sha1("kotlin-stdlib"),
     sha256 = kotlin_jar_sha256("kotlin-stdlib"),
+    should_generate_snapshot = True,
     size_bytes = kotlin_jar_size_bytes("kotlin-stdlib"),
     url = kotlin_jar_url("kotlin-stdlib"),
     visibility = ["PUBLIC"],
@@ -1229,7 +1230,7 @@ buck_java_binary(
         ":kotlin-compiler-embeddable",
         ":kotlin-reflect",
         ":kotlin-script-runtime",
-        ":kotlin-stdlib",
+        ":kotlin-stdlib-bootstrap",
         ":kotlinx-coroutines-core-jvm",
         ":trove",
     ],
@@ -1246,7 +1247,7 @@ buck_java_library(
         ":d8",
     ],
     exported_deps = [
-        ":kotlin-stdlib",
+        ":kotlin-stdlib-bootstrap",
         ":kotlinx-metadata-jvm-jar",
     ],
 )

@@ -1,3 +1,4 @@
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load("@prelude//toolchains/android/tools:build_rules.bzl", "buck_java_binary", "buck_kotlin_library", "buck_prebuilt_artifact", "buck_prebuilt_jar")
 load("@prelude//toolchains/android/tools/build_rules:fb_native.bzl", "fb_native")
 load("@prelude//utils:source_listing.bzl", "source_listing")
@@ -37,7 +38,7 @@ buck_java_binary(
 
 fb_native.alias(
     name = "cp_snapshot_generator",
-    actual = ":cp_snapshot_generator_prebuilt",
+    actual = ":cp_snapshot_generator_prebuilt" if is_full_meta_repo() else ":cp_snapshot_generator_binary",
     visibility = ["PUBLIC"],
 )
 

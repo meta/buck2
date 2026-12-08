@@ -92,10 +92,11 @@ def _set_versioned_java_srcs(**kwargs):
     kwargs["srcs"] = versioned_srcs
     return kwargs
 
-def _add_kotlin_deps(**kwargs):
+def _add_kotlin_deps(bootstrap = False, **kwargs):
+    stdlib = "prelude//toolchains/android/third-party:kotlin-stdlib-bootstrap" if bootstrap else "prelude//toolchains/android/third-party:kotlin-stdlib"
     kwargs["deps"] = kwargs.pop("deps", []) + [
         "prelude//toolchains/android/third-party:kotlin-annotations",
-        "prelude//toolchains/android/third-party:kotlin-stdlib",
+        stdlib,
     ]
     return kwargs
 
@@ -104,7 +105,7 @@ def buck_kotlin_library(name, **kwargs):
     kwargs = _set_buck2_java_toolchain(**kwargs)
     kwargs = _set_buck2_kotlin_toolchain(**kwargs)
     kwargs = _set_buck2_dex_toolchain(**kwargs)
-    kwargs = _add_kotlin_deps(**kwargs)
+    kwargs = _add_kotlin_deps(bootstrap = True, **kwargs)
     return fb_native.kotlin_library(name = name, **kwargs)
 
 def buck_java_library(name, **kwargs):
@@ -149,10 +150,12 @@ def _toolchain_prebuilt_jar(name, **kwargs):
 # can't look a download up by its SHA-1, so with a SHA-1 alone every new
 # daemon fetches it from its origin, even when everything built from it is a
 # cache hit.
-def _oss_remote_file_with_wrapper(name, ext, url, sha1, sha256 = None, size_bytes = None, **kwargs):
+def _oss_remote_file_with_wrapper(name, ext, url, sha1, sha256 = None, size_bytes = None, should_generate_snapshot = False, **kwargs):
     remote_file_target_name = name + "_" + ext
     if ext == "jar":
-        _toolchain_prebuilt_jar(name = name, binary_jar = ":" + remote_file_target_name, **kwargs)
+        _toolchain_prebuilt_jar(name = name, binary_jar = ":" + remote_file_target_name, should_generate_snapshot = should_generate_snapshot, **kwargs)
+        if should_generate_snapshot:
+            _toolchain_prebuilt_jar(name = name + "-bootstrap", binary_jar = ":" + remote_file_target_name, should_generate_snapshot = False, **kwargs)
     elif ext == "aar":
         fb_native.android_prebuilt_aar(name = name, aar = ":" + remote_file_target_name, **kwargs)
     elif ext == "exe":
@@ -176,13 +179,18 @@ def _buck_remote_file_with_wrapper(
     # @oss-disable[end= ]: internal_alias,
     sha256 = None,
     size_bytes = None,
+    should_generate_snapshot = False,
     **kwargs,
 ):
     if not is_full_meta_repo():
-        return _oss_remote_file_with_wrapper(name, ext, url, sha1, sha256 = sha256, size_bytes = size_bytes, **kwargs)
+        return _oss_remote_file_with_wrapper(
+            name, ext, url, sha1, sha256 = sha256, size_bytes = size_bytes, should_generate_snapshot = should_generate_snapshot, **kwargs
+        )
     # @oss-disable[end= ]: else:
         # @oss-disable: # deps are managed by Artificer internally - only relevant for OSS builds.
         # @oss-disable[end= ]: kwargs.pop("deps", None)
+        # @oss-disable[end= ]: if should_generate_snapshot:
+            # @oss-disable[end= ]: native.alias(name = name + "-bootstrap", actual = internal_alias, **kwargs)
         # @oss-disable[end= ]: return native.alias(name = name, actual = internal_alias, **kwargs)
         fail() # @oss-enable
 
@@ -193,6 +201,7 @@ def third_party_jar(
     # @oss-disable[end= ]: internal_alias,
     sha256 = None,
     size_bytes = None,
+    should_generate_snapshot = False,
     **kwargs,
 ):
     return _buck_remote_file_with_wrapper(
@@ -203,6 +212,7 @@ def third_party_jar(
         # @oss-disable[end= ]: internal_alias,
         sha256 = sha256,
         size_bytes = size_bytes,
+        should_generate_snapshot = should_generate_snapshot,
         **kwargs,
     )
 

@@ -112,13 +112,39 @@ public class KotlincStep implements IsolatedStep {
 
   private static final String COMPOSE_PLUGIN_PATH_FRAGMENT = "compose-compiler-plugin";
 
-  // Only the Kosabi Gradle plugin may set these k2-jvm-abi-gen options.
+  private static final String KOSABI_JVM_ABI_GEN_GRADLE_PLUGIN_PREFIX =
+      "plugin:com.facebook.k2.jvm.abi.gen.gradle:";
+
+  // Only the Kosabi Gradle plugin may set these k2-jvm-abi-gen options
+  // (registered under com.facebook.k2.jvm.abi.gen.gradle).
   private static final ImmutableSet<String> GRADLE_ONLY_JVM_ABI_GEN_OPTIONS =
-      ImmutableSet.of("inexactTypesFile", "inexactTypesSourceRoots");
+      ImmutableSet.of(
+          "inexactTypesFile",
+          "inexactTypesSourceRoots",
+          "standInSources",
+          "standInIndex",
+          "lazyStandIns",
+          "standInClassesDir",
+          "standInJvmDefault",
+          "standInJvmDefaultPaths",
+          "stubInferredTypeCheck",
+          "unreadableImplicitTypes",
+          "unreadableDeclarations",
+          "stubbedValueClasses",
+          "draft",
+          "unknownReturnValueStatus",
+          "stubsgenDir",
+          "stubsClassDir",
+          "stubsgenSkipJavaImports");
   private static final Pattern GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION =
       Pattern.compile(
-          Pattern.quote("plugin:com.facebook.k2.jvm.abi.gen:")
-              + "(?:inexactTypesFile|inexactTypesSourceRoots)(?:[=,]|$)");
+          "(?:"
+              + Pattern.quote(KOSABI_JVM_ABI_GEN_GRADLE_PLUGIN_PREFIX)
+              + "|"
+              + Pattern.quote("plugin:com.facebook.k2.jvm.abi.gen:")
+              + "(?:"
+              + Joiner.on('|').join(GRADLE_ONLY_JVM_ABI_GEN_OPTIONS)
+              + ")(?:[=,]|$))");
 
   KotlincStep(
       BuildTargetValue invokingRule,
@@ -190,7 +216,10 @@ public class KotlincStep implements IsolatedStep {
     for (String option : kosabiJvmAbiGenOptions) {
       int valueStart = option.indexOf('=');
       String name = valueStart < 0 ? option : option.substring(0, valueStart);
-      if (GRADLE_ONLY_JVM_ABI_GEN_OPTIONS.contains(name)) {
+      if (GRADLE_ONLY_JVM_ABI_GEN_OPTIONS.contains(name)
+          || GRADLE_ONLY_JVM_ABI_GEN_PLUGIN_OPTION
+              .matcher("plugin:com.facebook.k2.jvm.abi.gen:" + option)
+              .find()) {
         throw gradleOnlyJvmAbiGenOption(option);
       }
     }
@@ -203,8 +232,8 @@ public class KotlincStep implements IsolatedStep {
 
   private static IllegalStateException gradleOnlyJvmAbiGenOption(String option) {
     return new IllegalStateException(
-        "inexactTypesFile/inexactTypesSourceRoots are Gradle-only Kosabi options; Buck builds"
-            + " must not set them: "
+        "Gradle-only Kosabi options (plugin com.facebook.k2.jvm.abi.gen.gradle) are not"
+            + " supported in Buck builds: "
             + option);
   }
 

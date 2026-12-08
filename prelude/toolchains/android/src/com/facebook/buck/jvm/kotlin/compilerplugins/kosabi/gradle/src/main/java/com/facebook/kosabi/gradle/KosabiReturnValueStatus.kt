@@ -266,15 +266,16 @@ internal object KosabiReturnValueStatus {
   private val PROBE = ConcurrentHashMap<ProbeKey, ProbeOutcome>()
 
   /**
-   * Whether the abi-gen jar accepts `unknownReturnValueStatus=[value]`: its `CommandLineProcessor`
-   * declares the option and its `processOption` takes the value. A jar that predates the option
-   * fails the first half, a jar that predates the value the second, and an unreadable jar fails to
-   * load: all three answer false, and the caller passes no option instead of failing the build with
-   * `unsupported plugin option`. Any probe failure is conservative for the same reason; results are
-   * memoized per jar stamp, classpath stamp, and value. Failures outside the known absences (a
-   * missing class, member, or option, or a rejected value) are recorded for the info line. The memo
-   * outlives the build but the recorded failure must not: the memoized failure is re-recorded on
-   * every call, so a reused daemon's info line still carries it.
+   * Whether the abi-gen jar accepts `unknownReturnValueStatus=[value]`: its
+   * `K2JvmAbiGradleCommandLineProcessor` declares the option and its `processOption` takes the
+   * value. A jar that predates the option fails the first half, a jar that predates the value the
+   * second, and an unreadable jar fails to load: all three answer false, and the caller passes no
+   * option instead of failing the build with `unsupported plugin option`. Any probe failure is
+   * conservative for the same reason; results are memoized per jar stamp, classpath stamp, and
+   * value. Failures outside the known absences (a missing class, member, or option, or a rejected
+   * value) are recorded for the info line. The memo outlives the build but the recorded failure
+   * must not: the memoized failure is re-recorded on every call, so a reused daemon's info line
+   * still carries it.
    */
   internal fun supports(
       abiGenJar: File,
@@ -287,9 +288,9 @@ internal object KosabiReturnValueStatus {
   }
 
   /**
-   * Whether the abi-gen jar's `CommandLineProcessor` declares [option] and its `processOption`
-   * takes [value] (only the declaration when null), probed and memoized as in [supports]; any
-   * failure answers false, with the unexpected ones in [ProbeOutcome.error].
+   * Whether the abi-gen jar's `K2JvmAbiGradleCommandLineProcessor` declares [option] and its
+   * `processOption` takes [value] (only the declaration when null), probed and memoized as in
+   * [supports]; any failure answers false, with the unexpected ones in [ProbeOutcome.error].
    */
   internal fun accepts(
       abiGenJar: File,
@@ -336,7 +337,13 @@ internal object KosabiReturnValueStatus {
       // for the probe; only the processor and the option types load. (Under process isolation
       // kotlinc runs worker-side while this loader is daemon-side.)
       val cl = CompilerLoaders.get(files)
-      val procClass = Class.forName("com.facebook.K2JvmAbiCommandLineProcessor", true, cl)
+      val procClass =
+          try {
+            Class.forName("com.facebook.K2JvmAbiGradleCommandLineProcessor", true, cl)
+          } catch (e: ClassNotFoundException) {
+            // Pre-split abi-gen jars declared Gradle-only options on K2JvmAbiCommandLineProcessor.
+            Class.forName("com.facebook.K2JvmAbiCommandLineProcessor", true, cl)
+          }
       val proc = procClass.getDeclaredConstructor().newInstance()
       @Suppress("UNCHECKED_CAST")
       val options = procClass.getMethod("getPluginOptions").invoke(proc) as Collection<Any>

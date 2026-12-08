@@ -74,7 +74,7 @@ class KosabiReturnValueStatusTest {
     KosabiReturnValueNotices.clearForTests()
     val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
     JarOutputStream(Files.newOutputStream(jar.toPath())).use { jos ->
-      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiCommandLineProcessor.class"))
+      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiGradleCommandLineProcessor.class"))
       jos.write("not a class".toByteArray())
       jos.closeEntry()
     }
@@ -110,13 +110,34 @@ class KosabiReturnValueStatusTest {
   }
 
   @Test
+  fun preSplitJarFallsBackToCoreProcessorClass(@TempDir tmp: Path) {
+    KosabiReturnValueNotices.clearForTests()
+    // No K2JvmAbiGradleCommandLineProcessor entry: probe falls back to
+    // K2JvmAbiCommandLineProcessor,
+    // surfacing ClassFormatError on the corrupt legacy processor class rather than silently missing
+    // it.
+    val jar = tmp.resolve("pre-split-k2-jvm-abi-gen.jar").toFile()
+    JarOutputStream(Files.newOutputStream(jar.toPath())).use { jos ->
+      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiCommandLineProcessor.class"))
+      jos.write("not a class".toByteArray())
+      jos.closeEntry()
+    }
+    val broken = KosabiReturnValueStatus.accepts(jar, emptyList(), "unreadableDeclarations", null)
+    assertFalse(broken.supported)
+    assertNotNull(broken.error)
+    assertFalse(KosabiReturnValueStatus.supports(jar, emptyList(), "resolved"))
+    assertNotNull(KosabiReturnValueNotices.probeError(jar.absolutePath))
+    KosabiReturnValueNotices.clearForTests()
+  }
+
+  @Test
   fun probeErrorSurvivesDaemonReuse(@TempDir tmp: Path) {
     KosabiReturnValueNotices.clearForTests()
     // A jar whose processor entry is not a class: defining it fails with ClassFormatError,
     // an unexpected probe failure the info line must carry.
     val jar = tmp.resolve("k2-jvm-abi-gen.jar").toFile()
     JarOutputStream(Files.newOutputStream(jar.toPath())).use { jos ->
-      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiCommandLineProcessor.class"))
+      jos.putNextEntry(JarEntry("com/facebook/K2JvmAbiGradleCommandLineProcessor.class"))
       jos.write("not a class".toByteArray())
       jos.closeEntry()
     }

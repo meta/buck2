@@ -50,7 +50,7 @@ object K2JvmAbiConfigurationKeys {
   val UNREADABLE_IMPLICIT_TYPES: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("implicit type inferred from a shadowable call check")
 
-  /** See [K2JvmAbiCommandLineProcessor.STUBBED_VALUE_CLASSES_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.STUBBED_VALUE_CLASSES_OPTION]. */
   val STUBBED_VALUE_CLASSES: CompilerConfigurationKey<Set<String>> =
       CompilerConfigurationKey.create("value classes of modules this compile may have as stubs")
 
@@ -90,7 +90,8 @@ object K2JvmAbiConfigurationKeys {
       CompilerConfigurationKey.create("-jvm-default modes of stand-in sources by path prefix")
 
   /**
-   * `mustUse` or `resolved`, see [K2JvmAbiCommandLineProcessor.UNKNOWN_RETURN_VALUE_STATUS_OPTION].
+   * `mustUse` or `resolved`, see
+   * [K2JvmAbiGradleCommandLineProcessor.UNKNOWN_RETURN_VALUE_STATUS_OPTION].
    */
   val UNKNOWN_RETURN_VALUE_STATUS: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create(
@@ -102,31 +103,31 @@ object K2JvmAbiConfigurationKeys {
           "write a draft ABI instead of failing on missing dependencies",
       )
 
-  /** See [K2JvmAbiCommandLineProcessor.STUBSGEN_DIR_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.STUBSGEN_DIR_OPTION]. */
   val STUBSGEN_DIR: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create(
           "directory of the stub sources that the ABI compile generates",
       )
 
-  /** See [K2JvmAbiCommandLineProcessor.STUBS_CLASS_DIR_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.STUBS_CLASS_DIR_OPTION]. */
   val STUBS_CLASS_DIR: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create(
           "directory of the stub classes that the ABI compile generates",
       )
 
-  /** See [K2JvmAbiCommandLineProcessor.STUBSGEN_SKIP_JAVA_IMPORTS_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.STUBSGEN_SKIP_JAVA_IMPORTS_OPTION]. */
   val STUBSGEN_SKIP_JAVA_IMPORTS: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("in-process stubgen reads Java declarations only")
 
-  /** See [K2JvmAbiCommandLineProcessor.UNREADABLE_DECLARATIONS_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.UNREADABLE_DECLARATIONS_OPTION]. */
   val UNREADABLE_DECLARATIONS: CompilerConfigurationKey<UnreadableDeclarations> =
       CompilerConfigurationKey.create("top-level declarations of unreadable dependencies")
 
-  /** See [K2JvmAbiCommandLineProcessor.INEXACT_TYPES_FILE_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.INEXACT_TYPES_FILE_OPTION]. */
   val INEXACT_TYPES_FILE: CompilerConfigurationKey<String> =
       CompilerConfigurationKey.create("report of declarations whose implicit type may be inexact")
 
-  /** See [K2JvmAbiCommandLineProcessor.INEXACT_TYPES_SOURCE_ROOTS_OPTION]. */
+  /** See [K2JvmAbiGradleCommandLineProcessor.INEXACT_TYPES_SOURCE_ROOTS_OPTION]. */
   val INEXACT_TYPES_SOURCE_ROOTS: CompilerConfigurationKey<List<String>> =
       CompilerConfigurationKey.create(
           "source roots that inexact-types report paths are relative to",

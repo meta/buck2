@@ -304,7 +304,7 @@ every sibling source), or give the module a mode whose classpath carries it (`ch
 so `kosabi.draft=true` and the `wave` levels keep building.
 
 Explicit values pass verbatim: on jars that predate the option they fail at the abi-gen
-step with `unsupported plugin option: com.facebook.k2.jvm.abi.gen:unknownReturnValueStatus`,
+step with `unsupported plugin option: com.facebook.k2.jvm.abi.gen.gradle:unknownReturnValueStatus`,
 and an explicit `resolved` on a jar that predates the value fails with abi-gen's value error.
 The default instead probes the jar and passes nothing to one that does not accept the value
 (with one info line), so older jars keep working. Setting the option through `freeCompilerArgs`

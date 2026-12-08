@@ -450,17 +450,50 @@ public class KotlincStepTest {
   }
 
   private static final String ABI_GEN_OPTION = "plugin:com.facebook.k2.jvm.abi.gen:";
+  private static final String ABI_GEN_GRADLE_OPTION = "plugin:com.facebook.k2.jvm.abi.gen.gradle:";
 
   @Test
-  public void theInexactTypesOptionsOfTheToolchainFailTheStep() {
-    assertGradleOnly(ImmutableList.of("inexactTypesFile=/tmp/inexact.txt"), ImmutableList.of());
+  public void gradleOnlyOptionsOfTheToolchainFailTheStep() {
+    for (String option :
+        ImmutableList.of(
+            "inexactTypesFile=/tmp/inexact.txt",
+            "inexactTypesSourceRoots=/tmp/roots.txt",
+            "standInSources=/tmp/standins.txt",
+            "standInIndex=/tmp/index.txt",
+            "lazyStandIns=true",
+            "standInClassesDir=/tmp/standin-classes",
+            "standInJvmDefault=no-compatibility",
+            "standInJvmDefaultPaths=/tmp/modes.txt",
+            "stubInferredTypeCheck=true",
+            "unreadableImplicitTypes=true",
+            "unreadableDeclarations=/tmp/unreadable.txt",
+            "stubbedValueClasses=/tmp/value-classes.txt",
+            "draft=true",
+            "unknownReturnValueStatus=resolved",
+            "stubsgenDir=/tmp/stubs",
+            "stubsClassDir=/tmp/stubs-classes",
+            "stubsgenSkipJavaImports=true")) {
+      assertGradleOnly(ImmutableList.of(option), ImmutableList.of());
+    }
     assertGradleOnly(
         ImmutableList.of("composableInlineBodies=true", "inexactTypesSourceRoots=/tmp/roots.txt"),
+        ImmutableList.of());
+    assertGradleOnly(
+        ImmutableList.of("composableInlineBodies=true," + ABI_GEN_GRADLE_OPTION + "draft=true"),
         ImmutableList.of());
   }
 
   @Test
-  public void theInexactTypesOptionsOfTheExtraArgumentsFailTheStep() {
+  public void gradleOnlyPluginIdAndOptionsOfTheExtraArgumentsFailTheStep() {
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "inexactTypesFile=/tmp/inexact.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "standInIndex=/tmp/index.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "anyFutureGradleOption=true"));
     assertGradleOnly(
         ImmutableList.of(),
         ImmutableList.of("-P", ABI_GEN_OPTION + "inexactTypesFile=/tmp/inexact.txt"));
@@ -469,12 +502,30 @@ public class KotlincStepTest {
         ImmutableList.of("-P " + ABI_GEN_OPTION + "inexactTypesSourceRoots=/tmp/roots.txt"));
     assertGradleOnly(
         ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_OPTION + "standInSources=/tmp/standins.txt"));
+    assertGradleOnly(ImmutableList.of(), ImmutableList.of("-P", ABI_GEN_OPTION + "draft=true"));
+    assertGradleOnly(
+        ImmutableList.of(), ImmutableList.of("-P", ABI_GEN_OPTION + "stubsgenDir=/tmp/stubs"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of(
+            "-P",
+            ABI_GEN_OPTION
+                + "uncomputedApplierSeverity=error,"
+                + ABI_GEN_GRADLE_OPTION
+                + "standInIndex=/tmp/index.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
         ImmutableList.of(
             "-P",
             ABI_GEN_OPTION
                 + "uncomputedApplierSeverity=error,"
                 + ABI_GEN_OPTION
                 + "inexactTypesFile=/tmp/inexact.txt"));
+    assertGradleOnly(
+        ImmutableList.of(),
+        ImmutableList.of(),
+        ImmutableList.of("-P", ABI_GEN_GRADLE_OPTION + "draft=true"));
   }
 
   @Test
@@ -486,25 +537,40 @@ public class KotlincStepTest {
                 "-P",
                 ABI_GEN_OPTION + "uncomputedApplierSeverity=error",
                 "-P",
-                "plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt"));
+                "plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt",
+                "-P",
+                "plugin:com.example.other:draft=true"),
+            ImmutableList.of());
 
     assertTrue(options.contains(ABI_GEN_OPTION + "composableInlineBodies=true"));
     assertTrue(options.contains(ABI_GEN_OPTION + "uncomputedApplierSeverity=error"));
     assertTrue(options.contains("plugin:com.example.other:inexactTypesFile=/tmp/inexact.txt"));
+    assertTrue(options.contains("plugin:com.example.other:draft=true"));
   }
 
   private static void assertGradleOnly(
       ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> extraArguments) {
+    assertGradleOnly(kosabiJvmAbiGenOptions, extraArguments, ImmutableList.of());
+  }
+
+  private static void assertGradleOnly(
+      ImmutableList<String> kosabiJvmAbiGenOptions,
+      ImmutableList<String> extraArguments,
+      ImmutableList<String> verboseModeOnlyExtraArguments) {
     IllegalStateException error =
         assertThrows(
             IllegalStateException.class,
-            () -> sourceOnlyAbiOptions(kosabiJvmAbiGenOptions, extraArguments));
+            () ->
+                sourceOnlyAbiOptions(
+                    kosabiJvmAbiGenOptions, extraArguments, verboseModeOnlyExtraArguments));
     assertTrue(error.getMessage(), error.getMessage().contains("Gradle-only Kosabi options"));
   }
 
   /** The kotlinc options of a source-only ABI step that runs k2-jvm-abi-gen. */
   private static ImmutableList<String> sourceOnlyAbiOptions(
-      ImmutableList<String> kosabiJvmAbiGenOptions, ImmutableList<String> extraArguments) {
+      ImmutableList<String> kosabiJvmAbiGenOptions,
+      ImmutableList<String> extraArguments,
+      ImmutableList<String> verboseModeOnlyExtraArguments) {
     BuildTargetValue rule = mock(BuildTargetValue.class);
     when(rule.isSourceOnlyAbi()).thenReturn(true);
     IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
@@ -521,7 +587,7 @@ public class KotlincStepTest {
             RelPath.get("reports"),
             mock(Kotlinc.class),
             extraArguments,
-            ImmutableList.of(),
+            verboseModeOnlyExtraArguments,
             mock(CompilerOutputPaths.class),
             false,
             RelPath.get("buck-out"),

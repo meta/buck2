@@ -133,6 +133,77 @@ class KosabiWorkActionTest {
   }
 
   @Test
+  fun gradlePluginIdMatchesJarSplitAndFallsBackForLegacyJars() {
+    val split = jar(
+        "split-plugin-id.jar",
+        mapOf(
+            cli to
+                "com.facebook.K2JvmAbiGradleCommandLineProcessor\n" +
+                    "com.facebook.K2JvmAbiCommandLineProcessor\n",
+        ),
+    )
+    assertEquals(
+        "plugin:com.facebook.k2.jvm.abi.gen.gradle",
+        KosabiWorkAction.gradleAbiGenPlugin(split.toFile()),
+    )
+    val legacy = jar(
+        "legacy-plugin-id.jar",
+        mapOf(cli to "com.facebook.K2JvmAbiCommandLineProcessor\n"),
+    )
+    assertEquals(
+        "plugin:com.facebook.k2.jvm.abi.gen",
+        KosabiWorkAction.gradleAbiGenPlugin(legacy.toFile()),
+    )
+    assertEquals(
+        "plugin:com.facebook.k2.jvm.abi.gen",
+        KosabiWorkAction.gradleAbiGenPlugin(tmpDir.resolve("missing-plugin-id.jar").toFile()),
+    )
+  }
+
+  @Test
+  fun aProcessorFilterMatchesOnlyThatRegisteredProcessor() {
+    val split = jar(
+        "split.jar",
+        mapOf(
+            cli to
+                "com.facebook.K2JvmAbiGradleCommandLineProcessor\n" +
+                    "com.facebook.K2JvmAbiCommandLineProcessor\n",
+            "com/facebook/K2JvmAbiCommandLineProcessor.class" to utf8("outputDir"),
+            "com/facebook/K2JvmAbiGradleCommandLineProcessor\$Companion.class" to
+                utf8("stubsgenDir"),
+        ),
+    )
+    assertTrue(
+        KosabiWorkAction.declaresOption(
+            split.toFile(),
+            "stubsgenDir",
+            "com.facebook.K2JvmAbiGradleCommandLineProcessor",
+        ),
+    )
+    assertFalse(
+        KosabiWorkAction.declaresOption(
+            split.toFile(),
+            "stubsgenDir",
+            "com.facebook.K2JvmAbiCommandLineProcessor",
+        ),
+    )
+    val legacy = jar(
+        "legacy.jar",
+        mapOf(
+            cli to "com.facebook.K2JvmAbiCommandLineProcessor\n",
+            "com/facebook/K2JvmAbiCommandLineProcessor.class" to utf8("stubsgenDir"),
+        ),
+    )
+    assertFalse(
+        KosabiWorkAction.declaresOption(
+            legacy.toFile(),
+            "stubsgenDir",
+            "com.facebook.K2JvmAbiGradleCommandLineProcessor",
+        ),
+    )
+  }
+
+  @Test
   fun aJarWithoutAProcessorOrNoJarSupportsNothing() {
     val j = jar("plain.jar", mapOf("com/facebook/P.class" to utf8("stubsgenDir")))
     assertFalse(KosabiWorkAction.declaresOption(j.toFile(), "stubsgenDir"))

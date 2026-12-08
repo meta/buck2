@@ -161,6 +161,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
   companion object {
     private const val STUBSGEN = "plugin:com.facebook.kotlin.compilerplugins.kosabi.stubsgen_k2"
     private const val ABI_GEN = "plugin:com.facebook.k2.jvm.abi.gen"
+    private const val ABI_GEN_GRADLE = "plugin:com.facebook.k2.jvm.abi.gen.gradle"
+    private const val CORE_PROCESSOR_CLASS = "com.facebook.K2JvmAbiCommandLineProcessor"
+    private const val GRADLE_PROCESSOR_CLASS = "com.facebook.K2JvmAbiGradleCommandLineProcessor"
     private const val FIXED_TIME = 315532800000L // 1980-01-01, reproducible jars
 
     /** The abi-gen option that runs stubgen inside the ABI compile. */
@@ -173,6 +176,38 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         "META-INF/services/org.jetbrains.kotlin.compiler.plugin.CommandLineProcessor"
 
     private val DECLARED = ConcurrentHashMap<String, Boolean>()
+    private val REGISTERED_PROCESSORS = ConcurrentHashMap<String, Set<String>>()
+
+    /**
+     * Plugin option prefix for Gradle-only `k2-jvm-abi-gen` options on [abiGenJar]: the dedicated
+     * `com.facebook.k2.jvm.abi.gen.gradle` plugin ID when the jar registers
+     * [GRADLE_PROCESSOR_CLASS], falling back to `com.facebook.k2.jvm.abi.gen` for pre-split jars.
+     */
+    internal fun gradleAbiGenPlugin(abiGenJar: File): String =
+        if (declaresProcessor(abiGenJar, GRADLE_PROCESSOR_CLASS)) ABI_GEN_GRADLE else ABI_GEN
+
+    internal fun declaresProcessor(jar: File, processorClass: String): Boolean =
+        registeredProcessors(jar).contains(processorClass)
+
+    private fun registeredProcessors(jar: File): Set<String> =
+        REGISTERED_PROCESSORS.computeIfAbsent(
+            "${jar.absolutePath}:${jar.length()}:${jar.lastModified()}",
+        ) {
+          try {
+            ZipFile(jar).use { z ->
+              val service = z.getEntry(CLI_SERVICE) ?: return@computeIfAbsent emptySet()
+              z.getInputStream(service)
+                  .readBytes()
+                  .decodeToString()
+                  .lines()
+                  .map { l -> l.substringBefore('#').trim() }
+                  .filter { c -> c.isNotEmpty() }
+                  .toSet()
+            }
+          } catch (e: IOException) {
+            emptySet()
+          }
+        }
 
     /**
      * Formats abi-gen's `abiValidationMode` plugin option for [value] (`off`, `warn`, or `error`),
@@ -214,21 +249,31 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     }
 
     /**
-     * Whether the `CommandLineProcessor` of compiler plugin [jar] declares the option [name], that
-     * is, whether one of its classes holds [name] as a whole string constant. Read from the jar
-     * without loading it, once per path, size and modification time.
+     * Whether a `CommandLineProcessor` of compiler plugin [jar] (restricted to [processorClass]
+     * when non-null) declares the option [name], that is, whether one of its classes holds [name]
+     * as a whole string constant. Read from the jar without loading it, once per path, size and
+     * modification time.
      */
-    internal fun declaresOption(jar: File, name: String): Boolean =
+    internal fun declaresOption(
+        jar: File,
+        name: String,
+        processorClass: String? = null,
+    ): Boolean =
         DECLARED.computeIfAbsent(
-            "${jar.absolutePath}:${jar.length()}:${jar.lastModified()}:$name",
+            "${jar.absolutePath}:${jar.length()}:${jar.lastModified()}:${processorClass.orEmpty()}:$name",
         ) {
-          readDeclaresOption(jar, name)
+          readDeclaresOption(jar, name, processorClass)
         }
 
-    private fun readDeclaresOption(jar: File, name: String): Boolean {
+    private fun readDeclaresOption(
+        jar: File,
+        name: String,
+        processorClass: String? = null,
+    ): Boolean {
       val utf = name.toByteArray(StandardCharsets.UTF_8)
       // A CONSTANT_Utf8 entry of the constant pool: tag 1, a two-byte length, the bytes.
       val constant = byteArrayOf(1, (utf.size shr 8).toByte(), utf.size.toByte()) + utf
+      val expectedClass = processorClass?.replace('.', '/')
       try {
         ZipFile(jar).use { z ->
           val service = z.getEntry(CLI_SERVICE) ?: return false
@@ -238,7 +283,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
                   .decodeToString()
                   .lines()
                   .map { l -> l.substringBefore('#').trim().replace('.', '/') }
-                  .filter { c -> !c.isEmpty() }
+                  .filter { c -> !c.isEmpty() && (expectedClass == null || c == expectedClass) }
           for (e in Collections.list(z.entries())) {
             val n = e.name
             val own = classes.any { c ->
@@ -855,11 +900,15 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     // In-process: the ABI compile runs stubgen itself, on the sources it parses anyway, and reads
     // the stubs as the separate run's output would be read.
     val abiGenJar = p.abiGenPlugin.get().asFile
+    val hasGradleProcessor = declaresProcessor(abiGenJar, GRADLE_PROCESSOR_CLASS)
+    val abiGenGradle = if (hasGradleProcessor) ABI_GEN_GRADLE else ABI_GEN
+    val gradleProcessorClass =
+        if (hasGradleProcessor) GRADLE_PROCESSOR_CLASS else CORE_PROCESSOR_CLASS
     val inProcess =
         runStubsgen &&
             inProcessStubsgen(
                 p.inProcessStubsgen.getOrElse(""),
-                { declaresOption(abiGenJar, STUBSGEN_DIR) },
+                { declaresOption(abiGenJar, STUBSGEN_DIR, gradleProcessorClass) },
             ) {
               // One warning per jar for every copy of these classes: once per build in the Gradle
               // daemon, which replaces the system properties between builds, and once per worker
@@ -897,7 +946,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val unknownStatus = p.unknownReturnValueStatus.getOrElse("")
     if (!unknownStatus.isEmpty()) {
       abiArgs.add("-P")
-      abiArgs.add("$ABI_GEN:unknownReturnValueStatus=$unknownStatus")
+      abiArgs.add("$abiGenGradle:unknownReturnValueStatus=$unknownStatus")
     }
     abiValidationModeArg(p.abiValidationMode.getOrElse(""))?.let {
       abiArgs.add("-P")
@@ -906,9 +955,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     if (inProcess) {
       steps.append("stubsgen-in-abigen 1\n")
       abiArgs.add("-P")
-      abiArgs.add("$ABI_GEN:$STUBSGEN_DIR=$stubs")
+      abiArgs.add("$abiGenGradle:$STUBSGEN_DIR=$stubs")
       abiArgs.add("-P")
-      abiArgs.add("$ABI_GEN:stubsClassDir=$stubClasses")
+      abiArgs.add("$abiGenGradle:stubsClassDir=$stubClasses")
     }
     if (!p.completeClasspath.get()) {
       val valueClasses = stubbedValueClasses(p.depAliases.files)
@@ -916,7 +965,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         val list = work.resolve("value-classes.txt")
         write(list, valueClasses.joinToString("\n") + "\n")
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:stubbedValueClasses=$list")
+        abiArgs.add("$abiGenGradle:stubbedValueClasses=$list")
       }
     }
     if (precomputedUnreadable != null) {
@@ -927,48 +976,48 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
               (if (precomputedUnreadable.isEmpty()) "" else "\n"),
       )
       abiArgs.add("-P")
-      abiArgs.add("$ABI_GEN:unreadableDeclarations=$unreadable")
+      abiArgs.add("$abiGenGradle:unreadableDeclarations=$unreadable")
     }
     val draft = p.draft.getOrElse(false)
     if (draft && p.draftOption.getOrElse("true").toBoolean()) {
       abiArgs.add("-P")
-      abiArgs.add("$ABI_GEN:draft=true")
+      abiArgs.add("$abiGenGradle:draft=true")
     }
     if (standIns || useLazyIndex) {
       if (useLazyIndex) {
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:standInIndex=$skeletonIndexFile")
+        abiArgs.add("$abiGenGradle:standInIndex=$skeletonIndexFile")
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:stubInferredTypeCheck=true")
+        abiArgs.add("$abiGenGradle:stubInferredTypeCheck=true")
         if (p.unreadableDeclarations.getOrElse(false)) {
           abiArgs.add("-P")
-          abiArgs.add("$ABI_GEN:unreadableImplicitTypes=true")
+          abiArgs.add("$abiGenGradle:unreadableImplicitTypes=true")
         }
       } else {
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:standInSources=$standInList")
+        abiArgs.add("$abiGenGradle:standInSources=$standInList")
       }
       // the -jvm-default mode the stand-ins' own modules compile with (kosabi.standInJvmDefault)
       val siMode = p.standInJvmDefault.getOrElse("no-compatibility")
       if (!siMode.isEmpty()) {
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:standInJvmDefault=$siMode")
+        abiArgs.add("$abiGenGradle:standInJvmDefault=$siMode")
       }
       // `<mode> <path prefix>` lines for stand-ins from modules in another mode
       val siModes = p.standInJvmDefaultPaths.getOrElse("")
       if (!siModes.isEmpty()) {
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:standInJvmDefaultPaths=$siModes")
+        abiArgs.add("$abiGenGradle:standInJvmDefaultPaths=$siModes")
       }
       // Lazy stand-ins emit only the classes something resolves; when javac then misses a Kotlin
       // stand-in class, the ABI is redone with every stand-in resolved (below).
       if (standIns && p.lazyStandIns.getOrElse("true").toBoolean()) {
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:lazyStandIns=true")
+        abiArgs.add("$abiGenGradle:lazyStandIns=true")
       }
       if (!javaSources.isEmpty()) {
         abiArgs.add("-P")
-        abiArgs.add("$ABI_GEN:standInClassesDir=$standInClasses")
+        abiArgs.add("$abiGenGradle:standInClassesDir=$standInClasses")
       }
     }
     abiArgs.add("-d")
@@ -1049,7 +1098,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
           write(work.resolve("steps.txt"), steps.toString())
           return
         }
-        val lazy = abiArgs.indexOf("$ABI_GEN:lazyStandIns=true")
+        val lazy = abiArgs.indexOf("$abiGenGradle:lazyStandIns=true")
         if (!selected || lazy < 0) throw e
         abiArgs.removeAt(lazy)
         abiArgs.removeAt(lazy - 1)

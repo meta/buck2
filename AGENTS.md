@@ -2,18 +2,19 @@
 
 ## Diff summaries
 
-Keep the top of the Phabricator `Summary` field to 150 words or fewer. State
-the problem and how the diff fixes it so the summary stands alone for reviewers
-skimming the diff list, and do not retell the implementation change by change.
-Additional writing below the summary is optional, and most diffs should not
-need it. When you have no extra section, write plain paragraphs with no
-heading.
+Keep the top of the Phabricator `Summary` field to 150 words or fewer. Make the
+problem, any applicable business need or impact, and how the diff addresses
+them clear on their own for reviewers skimming the diff list, rather than
+retelling the implementation change by change. Additional writing below the
+summary is optional, and most diffs should not need it. When you have no extra
+section, write plain paragraphs with no heading.
 
 When you add optional details, format the `Summary` field like this:
 
 ```text
 **Summary:**
-State the problem and how this diff fixes it in 150 words or fewer.
+State the problem, any applicable business need or impact, and how this diff
+addresses them in 150 words or fewer.
 
 ---
 

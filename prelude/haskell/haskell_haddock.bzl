@@ -20,6 +20,9 @@ load(
     "attr_deps",
 )
 load("@prelude//utils:argfile.bzl", "at_argfile")
+load("@prelude//utils:buckconfig.bzl", "read_string")
+
+_HADDOCK_SOURCE_ENTITY = read_string("haskell", "haddock_source_entity", None, root_cell = True)
 
 HaskellHaddockInfo = provider(
     fields = {
@@ -69,7 +72,7 @@ def haskell_haddock_lib(ctx: AnalysisContext, pkgname: str) -> Provider:
 
     cmd.add(ctx.attrs.haddock_flags)
 
-    source_entity = read_root_config("haskell", "haddock_source_entity", None)
+    source_entity = _HADDOCK_SOURCE_ENTITY
     if source_entity:
         cmd.add("--source-entity", source_entity)
 

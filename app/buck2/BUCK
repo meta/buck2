@@ -1,4 +1,5 @@
 load("@fbcode//buck2:buck_rust_binary.bzl", "buck_rust_binary")
+# @oss-disable[end= ]: load("@fbcode//buck2/facebook/aarch64_layout:defs.bzl", "buck2_bin_linker_flags")
 # @oss-disable[end= ]: load("@fbcode_macros//build_defs:platform_utils.bzl", "platform_utils")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 load(":transition.bzl", "buck2_client_transition_alias")
@@ -111,6 +112,7 @@ buck_rust_binary(
         # This config value is set by the upload script, and controls the output of `--internal-version` on windows
         "BUCK2_WIN_INTERNAL_VERSION": read_config("buck", "win_internal_version", ""),
     },
+    # @oss-disable[end= ]: linker_flags = buck2_bin_linker_flags(),
     # @oss-disable[end= ]: pgo = "//buck2/facebook/pgo:pgo",
     rustc_flags = (["--cfg=buck2_memfrag"] if _memfrag else [])
     + select({

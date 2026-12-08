@@ -61,7 +61,6 @@ use buck2_common::argv::Argv;
 use buck2_common::argv::ConfigFlagValue;
 use buck2_common::argv::parse_config_flags;
 use buck2_common::daemon_routing::DaemonRouting;
-use buck2_common::invocation_paths::RESERVED_BUCK_OUT_PREFIX;
 use buck2_common::invocation_paths_result::InvocationPathsResult;
 use buck2_common::invocation_roots::get_invocation_paths_result;
 use buck2_core::buck2_env;
@@ -82,23 +81,16 @@ use clap::FromArgMatches;
 use dupe::Dupe;
 
 use crate::check_user_allowed::check_user_allowed;
+use crate::isolation_dir::check_isolation_dir;
+use crate::isolation_dir::parse_isolation_dir;
 use crate::process_context::ProcessContext;
 
 mod check_user_allowed;
 mod cli_style;
 pub(crate) mod commands;
+mod isolation_dir;
 pub mod panic;
 pub mod process_context;
-
-fn parse_isolation_dir(s: &str) -> buck2_error::Result<FileNameBuf> {
-    if s.starts_with(RESERVED_BUCK_OUT_PREFIX) {
-        return Err(buck2_error::buck2_error!(
-            buck2_error::ErrorTag::Input,
-            "Isolation dir names starting with `{RESERVED_BUCK_OUT_PREFIX}` are reserved for buck2's internal use"
-        ));
-    }
-    FileNameBuf::try_from(s.to_owned()).buck_error_context("isolation dir must be a directory name")
-}
 
 const AGENT_CONTEXT_ARG_ID: &str = "agent_context";
 
@@ -220,7 +212,7 @@ pub(crate) struct Opt {
 }
 
 impl Opt {
-    fn clap_command() -> clap::Command {
+    pub(crate) fn clap_command() -> clap::Command {
         // Clap replaces a global argument's entire value list at subcommand boundaries.
         // Local registrations preserve independently supplied entries for from_clap_matches.
         let command = Self::command();
@@ -238,7 +230,7 @@ impl Opt {
         add_to_subcommands(command, &agent_context)
     }
 
-    fn from_clap_matches(mut matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+    pub(crate) fn from_clap_matches(mut matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let mut opt = Self::from_arg_matches(matches)?;
         while let Some((_, subcommand)) = matches.subcommand() {
             if let Some(entries) = subcommand.get_many::<AgentContextEntries>(AGENT_CONTEXT_ARG_ID)
@@ -425,6 +417,8 @@ impl ParsedArgv {
             }
         }
 
+        check_isolation_dir(&opt.cmd, &opt.common_opts.isolation_dir)?;
+
         Ok(ParsedArgv { opt, argv, matches })
     }
 
@@ -558,6 +552,7 @@ impl CommandKind {
         // want to create threads.
         #[cfg(not(client_only))]
         if let CommandKind::Daemon(cmd) = self {
+            crate::panic::mark_non_client_process();
             process.events_ctx.log_invocation_record = false;
             return cmd
                 .exec(
@@ -681,14 +676,20 @@ impl CommandKind {
             #[cfg(not(client_only))]
             CommandKind::Daemon(..) => unreachable!("Checked earlier"),
             #[cfg(not(client_only))]
-            CommandKind::Forkserver(cmd) => cmd.exec(
-                matches,
-                command_ctx,
-                events_ctx,
-                shared.log_reload_handle.dupe(),
-            ),
+            CommandKind::Forkserver(cmd) => {
+                crate::panic::mark_non_client_process();
+                cmd.exec(
+                    matches,
+                    command_ctx,
+                    events_ctx,
+                    shared.log_reload_handle.dupe(),
+                )
+            }
             #[cfg(not(client_only))]
-            CommandKind::InternalTestRunner(cmd) => cmd.exec(matches, command_ctx, events_ctx),
+            CommandKind::InternalTestRunner(cmd) => {
+                crate::panic::mark_non_client_process();
+                cmd.exec(matches, command_ctx, events_ctx)
+            }
             CommandKind::Aquery(cmd) => command_ctx.exec(cmd, matches, events_ctx),
             CommandKind::Build(cmd) => command_ctx.exec(cmd, matches, events_ctx),
             CommandKind::Bxl(cmd) => command_ctx.exec(cmd, matches, events_ctx),

@@ -10,7 +10,9 @@
 
 use std::path::Path;
 
+use anyhow::Context;
 use buck2_e2e::BuckCommand;
+use buck2_e2e::InvocationRecord;
 use buck2_e2e::prelude::*;
 
 /// The `buck2 <cmd> <args>` command.
@@ -97,4 +99,39 @@ async fn test_ban_cell_override_bxl(buck: &Buck) {
 #[buck_test]
 async fn test_ban_cell_override_uquery(buck: &Buck) {
     test_ban_cell_override(buck, "uquery").await
+}
+
+fn soft_error_categories(record: &InvocationRecord) -> anyhow::Result<Vec<String>> {
+    let Some(soft_errors) = record.get("soft_error_categories") else {
+        return Ok(Vec::new());
+    };
+    soft_errors
+        .as_array()
+        .context("`soft_error_categories` is not a list")?
+        .iter()
+        .map(|e| {
+            e.get("category")
+                .and_then(|category| category.as_str())
+                .map(str::to_owned)
+                .with_context(|| format!("No `category` in {e}"))
+        })
+        .collect()
+}
+
+#[buck_test(allow_soft_errors = true, write_invocation_record = true)]
+async fn test_invalid_isolation_dir_warns_and_logs(buck: &mut Buck) -> anyhow::Result<()> {
+    buck.set_isolation_prefix("test\u{2009}run");
+    let res = buck.build(&[]).await?;
+    assert!(
+        res.stderr.contains("Warning \"invalid_isolation_dir\":"),
+        "expected user-facing warning on stderr, got:\n{}",
+        res.stderr
+    );
+    let record = res.invocation_record()?;
+    let categories = soft_error_categories(&record)?;
+    assert!(
+        categories.contains(&"invalid_isolation_dir".to_owned()),
+        "expected `invalid_isolation_dir` in soft_error_categories, got: {categories:?}"
+    );
+    Ok(())
 }

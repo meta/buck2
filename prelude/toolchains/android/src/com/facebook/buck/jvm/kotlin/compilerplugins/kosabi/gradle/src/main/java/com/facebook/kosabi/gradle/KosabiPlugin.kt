@@ -72,7 +72,14 @@ abstract class KosabiPlugin : Plugin<Project> {
     /** A module's public top-level functions and properties ([TopLevels]). */
     const val KOSABI_TOP_LEVELS = "kosabi-top-levels"
 
+    /** A module's body-stripped Kotlin API skeleton symbol index ([KotlinSkeletons]). */
+    const val KOSABI_SKELETONS = "kosabi-skeletons"
+
     const val UNREADABLE_DECLARATIONS = "kosabi.unreadableDeclarations"
+
+    const val STAND_IN_SELECTION = "kosabi.standInSelection"
+
+    const val SKELETON_STAND_INS = "kosabi.skeletonStandIns"
 
     /** The ABI as a jar, for Kosabi's own tasks: stubsgen reads sibling declarations from jars. */
     const val KOSABI_ABI_JAR = "kosabi-abi-jar"
@@ -1281,12 +1288,31 @@ abstract class KosabiPlugin : Plugin<Project> {
           }
           t.outputDir.set(project.layout.buildDirectory.dir(unit.dir + "/aliases"))
           t.topLevels.set(project.layout.buildDirectory.file(unit.dir + "/top-levels.txt"))
+          t.skeletonsDir.set(project.layout.buildDirectory.dir(unit.dir + "/skeletons"))
+          t.skeletonIndex.set(project.layout.buildDirectory.file(unit.dir + "/skeleton-index.txt"))
           t.rootDir.set(project.rootDir)
           t.listTopLevels.set(
               project.providers
                   .gradleProperty(UNREADABLE_DECLARATIONS)
                   .map { it.toBoolean() }
                   .orElse(true),
+          )
+          t.emitSkeletons.set(
+              project.providers
+                  .gradleProperty(STAND_IN_SELECTION)
+                  .map { it == "lazy" }
+                  .orElse(
+                      project.providers
+                          .gradleProperty(SKELETON_STAND_INS)
+                          .map { it.toBoolean() }
+                          .orElse(false),
+                  ),
+          )
+          t.packSkeletons.set(
+              project.providers
+                  .gradleProperty(STAND_IN_SELECTION)
+                  .map { it == "lazy" }
+                  .orElse(false),
           )
         }
     unit.apiElements.outgoing.variants.maybeCreate("kosabiAliases").let { v ->
@@ -1302,6 +1328,14 @@ abstract class KosabiPlugin : Plugin<Project> {
           getObjects().named(LibraryElements::class.java, KOSABI_TOP_LEVELS),
       )
       v.artifact(aliases.flatMap { it.topLevels }) { a -> a.type = "txt" }
+    }
+    unit.apiElements.outgoing.variants.maybeCreate("kosabiSkeletons").let { v ->
+      v.attributes.attribute(
+          LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+          getObjects().named(LibraryElements::class.java, KOSABI_SKELETONS),
+      )
+      v.artifact(aliases.flatMap { it.skeletonIndex }) { a -> a.type = "txt" }
+      v.artifact(aliases.flatMap { it.skeletonsDir }) { a -> a.type = "directory" }
     }
 
     // flat: Kosabi source-only ABI from sources + external jars (no wait on siblings).
@@ -1480,6 +1514,28 @@ abstract class KosabiPlugin : Plugin<Project> {
                   )
                 }
                 // Only the stubbed siblings need alias summaries: the rest carry their own.
+                v.componentFilter(stubbed)
+                v.isLenient = true
+              }
+              .files
+        }
+    val standInSelection =
+        project.providers.gradleProperty(STAND_IN_SELECTION).orNull?.trim()?.lowercase() ?: ""
+    val skeletonStandIns =
+        project.providers.gradleProperty(SKELETON_STAND_INS).map { it.toBoolean() }.getOrElse(false)
+    val lazyStandInIndex = standInSelection == "lazy"
+    val depSkeletons =
+        if (fullClasspath || (!lazyStandInIndex && !skeletonStandIns)) {
+          project.files()
+        } else {
+          compileClasspath.incoming
+              .artifactView { v ->
+                v.attributes { a ->
+                  a.attribute(
+                      LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE,
+                      getObjects().named(LibraryElements::class.java, KOSABI_SKELETONS),
+                  )
+                }
                 v.componentFilter(stubbed)
                 v.isLenient = true
               }
@@ -1741,6 +1797,8 @@ abstract class KosabiPlugin : Plugin<Project> {
           val defaultPathsFile =
               if (defaultPaths.isEmpty()) null else project.rootProject.file(defaultPaths)
           t.draftOption.set(project.providers.systemProperty("kosabi.draftOption").orElse("true"))
+          t.standInSelection.set("")
+          t.skeletonStandIns.set(false)
           t.inProcessStubsgen.set(
               project.providers
                   .systemProperty("kosabi.inProcessStubsgen")
@@ -1866,6 +1924,9 @@ abstract class KosabiPlugin : Plugin<Project> {
           t.classpath.from(withoutFriendCompiles(project, reducedClasspath, replaced))
           for (a in associated) t.classpath.from(a.flatMap { it.abiJar })
           t.depAliases.from(withoutFriendCompiles(project, depAliases, replaced))
+          t.depSkeletons.from(withoutFriendCompiles(project, depSkeletons, replaced))
+          t.standInSelection.set(standInSelection)
+          t.skeletonStandIns.set(skeletonStandIns)
           val declaration = unit.declarations.singleOrNull()
           if (declaration != null) {
             val compile =
@@ -1916,7 +1977,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           t.unreadableDeclarations.set(unreadableDeclarations)
           t.unreadableDeclarationsExplicit.set(unreadableSetting != null)
           t.topLevels.from(withoutFriendCompiles(project, topLevels, replaced))
-          if (selectedStandIns != null) {
+          if (selectedStandIns != null && !lazyStandInIndex) {
             t.standInList.set(selectedStandIns)
             t.standInFiles.from(project.provider { lines(selectedStandIns) })
             if (unreadableDeclarations) {

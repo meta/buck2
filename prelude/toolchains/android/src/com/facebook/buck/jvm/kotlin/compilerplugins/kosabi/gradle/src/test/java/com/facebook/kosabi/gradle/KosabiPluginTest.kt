@@ -1009,6 +1009,62 @@ class KosabiPluginTest {
   }
 
   @Test
+  fun skeletonsAndSymbolIndexAreEmittedOnlyWhenRequested() {
+    val off = substitutionProject("kosabi.unreadableDeclarations=false\n")
+    val aliasesOff = off.tasks.getByName("kosabiAliases") as KosabiAliasesTask
+    assertFalse(aliasesOff.emitSkeletons.get())
+    val srcOff = off.projectDir.resolve("src/main/kotlin/Off.kt")
+    srcOff.parentFile.mkdirs()
+    srcOff.writeText("package p\nclass Off { fun m(): Int { return 1 } }\n")
+    aliasesOff.sources.from(srcOff)
+    aliasesOff.run()
+    assertEquals("", aliasesOff.skeletonIndex.get().asFile.readText())
+
+    val on =
+        substitutionProject("kosabi.unreadableDeclarations=false\nkosabi.standInSelection=lazy\n")
+    val aliasesOn = on.tasks.getByName("kosabiAliases") as KosabiAliasesTask
+    assertTrue(aliasesOn.emitSkeletons.get())
+    assertNotNull(
+        on.configurations.getByName("apiElements").outgoing.variants.findByName("kosabiSkeletons"),
+    )
+    val srcOn = on.projectDir.resolve("src/main/kotlin/Collections.kt")
+    srcOn.parentFile.mkdirs()
+    srcOn.writeText(
+        "package p\nclass Box { fun heavy(): Int { val x = 1; return x } }\nfun helper(): Int = 1\n",
+    )
+    aliasesOn.sources.from(srcOn)
+    aliasesOn.run()
+    val indexLines = aliasesOn.skeletonIndex.get().asFile.readLines()
+    assertTrue(indexLines.first().startsWith("# sha256 "))
+    val boxLine = indexLines.single { it.startsWith("C\tp\tBox\t") }
+    assertTrue(indexLines.any { it.startsWith("F\tp\thelper\t") })
+    val cols = boxLine.split('\t')
+    assertEquals(srcOn.absolutePath, cols[3])
+    assertEquals(srcOn.absolutePath, cols[4])
+    assertEquals(emptyList<String>(), aliasesOn.skeletonsDir.get().asFile.list()?.toList())
+
+    val unpacked =
+        substitutionProject("kosabi.unreadableDeclarations=false\nkosabi.skeletonStandIns=true\n")
+    val aliasesUnpacked = unpacked.tasks.getByName("kosabiAliases") as KosabiAliasesTask
+    assertTrue(aliasesUnpacked.emitSkeletons.get())
+    assertFalse(aliasesUnpacked.packSkeletons.get())
+    val srcUnpacked = unpacked.projectDir.resolve("src/main/kotlin/Collections.kt")
+    srcUnpacked.parentFile.mkdirs()
+    srcUnpacked.writeText("package p\nclass Box { fun heavy(): Int { val x = 1; return x } }\n")
+    aliasesUnpacked.sources.from(srcUnpacked)
+    aliasesUnpacked.run()
+    val unpackedLine =
+        aliasesUnpacked.skeletonIndex.get().asFile.readLines().single {
+          it.startsWith("C\tp\tBox\t")
+        }
+    val skFile = java.io.File(unpackedLine.split('\t')[3])
+    assertEquals("Collections.kt", skFile.name)
+    val unpackedText = skFile.readText()
+    assertFalse(unpackedText.contains("val x = 1"))
+    assertTrue(unpackedText.contains("{ throw Throwable() }"))
+  }
+
+  @Test
   fun aChainedAbiReadsEverySiblingAndGetsNoUnreadableDeclarations() {
     val p = substitutionProject("kosabi.unreadableDeclarations=true\nkosabi.mode=chained\n")
     val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
@@ -1077,5 +1133,56 @@ class KosabiPluginTest {
   @Test
   fun aSiblingTheModeNamesIsReadAndListsNothing() {
     assertEquals(listOf("loose"), listOwners(siblingsBuild("flat:lib")))
+  }
+
+  @Test
+  fun readSkeletonIndexesMergesSiblingIndexesAndMapsRawPaths() {
+    val idx1 = tmpDir.resolve("idx1.txt")
+    val idx2 = tmpDir.resolve("idx2.txt")
+    Files.writeString(
+        idx1,
+        listOf(
+            "C\tdep.a\tWidget\t/sk/f0000/Widget.kt\t/raw/Widget.kt",
+            "F\tdep.a\tmakeWidget\t/sk/f0000/Widget.kt\t/raw/Widget.kt",
+            "J\tdep.a\tJavaHelper\t/raw/JavaHelper.java",
+        )
+            .joinToString("\n") + "\n",
+    )
+    Files.writeString(
+        idx2,
+        listOf(
+            "P\tdep.b\tCONST_X\t/sk/f0001/Consts.kt\t/raw/Consts.kt",
+            "C\tdep.a\tWidget\t/sk/f0000/Widget.kt\t/raw/Widget.kt",
+        )
+            .joinToString("\n") + "\n",
+    )
+    val merged =
+        KosabiWorkAction.readSkeletonIndexes(setOf(idx1.toFile(), idx2.toFile(), tmpDir.toFile()))
+    assertEquals(4, merged.lines.size)
+    assertEquals("/sk/f0000/Widget.kt", merged.rawToSkeleton["/raw/Widget.kt"])
+    assertEquals("/sk/f0001/Consts.kt", merged.rawToSkeleton["/raw/Consts.kt"])
+    assertEquals(
+        setOf("/raw/Widget.kt", "/raw/Consts.kt", "/raw/JavaHelper.java"),
+        merged.rawPaths,
+    )
+    assertEquals(listOf("/raw/JavaHelper.java"), merged.javaPaths)
+  }
+
+  @Test
+  fun lazySelectionWiresDepSkeletonsAndSupersedesStaticStandInList() {
+    val p = substitutionProject("kosabi.standInSelection=lazy\nkosabi.mode=flatsi\n")
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertEquals("lazy", abi.standInSelection.get())
+    assertFalse(abi.skeletonStandIns.get())
+    assertFalse(abi.standInList.isPresent)
+  }
+
+  @Test
+  fun skeletonStandInsWiresSkeletonFlagAndKeepsStaticStandInList() {
+    val p = substitutionProject("kosabi.skeletonStandIns=true\nkosabi.mode=flatsi\n")
+    val abi = p.tasks.getByName("kosabiAbi") as KosabiAbiTask
+    assertEquals("", abi.standInSelection.get())
+    assertTrue(abi.skeletonStandIns.get())
+    assertTrue(abi.standInList.isPresent)
   }
 }

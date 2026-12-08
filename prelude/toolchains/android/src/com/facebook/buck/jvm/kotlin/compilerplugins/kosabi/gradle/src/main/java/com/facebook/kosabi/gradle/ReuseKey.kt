@@ -38,7 +38,11 @@ internal object ReuseKey {
   private val SIGNATURE = ConcurrentHashMap<Stamp, ByteArray>()
   private val IDENTIFIERS = ConcurrentHashMap<Stamp, Set<String>>()
 
-  fun src(p: KosabiWorkAction.Params, plugin: Class<*>): String {
+  fun src(
+      p: KosabiWorkAction.Params,
+      plugin: Class<*>,
+      precomputedUnreadable: List<String>? = null,
+  ): String {
     val md = SignatureHash.sha256()
     add(md, "kosabi-reuse-v2")
     add(md, "mode=" + p.mode.get())
@@ -61,13 +65,17 @@ internal object ReuseKey {
       add(md, "no-standInJvmDefaultPaths-file")
     }
     add(md, "lazyStandIns=" + p.lazyStandIns.getOrElse(""))
+    add(md, "standInSelection=" + p.standInSelection.getOrElse(""))
+    add(md, "skeletonStandIns=" + p.skeletonStandIns.getOrElse(false))
     add(md, "unknownReturnValueStatus=" + p.unknownReturnValueStatus.getOrElse(""))
     add(md, "abiValidationMode=" + p.abiValidationMode.getOrElse(""))
     if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
       // The entries abi-gen reads, which also depend on which files exist under the root.
       add(md, "unreadableDeclarations")
-      val standIns = KosabiWorkAction.standInSources(p)
-      for (e in KosabiWorkAction.unreadableEntries(p, standIns)) add(md, e)
+      val entries =
+          precomputedUnreadable
+              ?: KosabiWorkAction.unreadableEntries(p, KosabiWorkAction.readableStandInPaths(p))
+      for (e in entries) add(md, e)
     }
     add(md, "args=" + p.compilerArgs.get().joinToString("\u0000"))
     add(md, "jdkHome=" + p.jdkHome.getOrElse(""))
@@ -79,6 +87,11 @@ internal object ReuseKey {
     for (f in p.compilerClasspath.files) tool(md, f)
     add(md, "aliases")
     for (f in sorted(p.depAliases.files)) hashed(md, f, CONTENT) { path -> content(path) }
+    val depSkeletons = p.depSkeletons.files.filter { it.isFile }
+    if (depSkeletons.isNotEmpty()) {
+      add(md, "skeletons")
+      for (f in sorted(depSkeletons)) hashed(md, f, CONTENT) { path -> content(path) }
+    }
     add(md, "kotlin")
     for (f in sorted(p.sources.files)) {
       hashed(md, f, SIGNATURE) { path -> SignatureHash.of(path) }

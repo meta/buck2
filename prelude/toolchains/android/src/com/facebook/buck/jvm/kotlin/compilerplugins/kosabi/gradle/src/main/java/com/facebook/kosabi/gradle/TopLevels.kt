@@ -513,12 +513,24 @@ internal object TopLevels {
       file: Path,
       root: File,
       relativize: (Path, Path) -> Path = { r, p -> r.relativize(p) },
+  ): List<File> = write(sources, texts = null, file = file, root = root, relativize = relativize)
+
+  /** Overload taking pre-read [texts] aligned 1:1 with [sources] to avoid double disk reads. */
+  fun write(
+      sources: Collection<File>,
+      texts: List<String>?,
+      file: Path,
+      root: File,
+      relativize: (Path, Path) -> Path = { r, p -> r.relativize(p) },
   ): List<File> {
     val lines = ArrayList<String>()
     val seen = HashSet<String>()
     val skipped = ArrayList<File>()
     val r = real(root.toPath())
+    var idx = 0
     for (f in sources) {
+      val text = texts?.get(idx)
+      idx++
       if (!f.name.endsWith(".kt")) continue
       val key =
           try {
@@ -528,7 +540,8 @@ internal object TopLevels {
             continue
           }
       if (!seen.add(key)) continue
-      for (d in declarations(Files.readString(f.toPath()))) lines.add(key + "\t" + d)
+      val body = text ?: Files.readString(f.toPath())
+      for (d in declarations(body)) lines.add(key + "\t" + d)
     }
     lines.sort()
     Files.writeString(file, lines.joinToString("\n") + (if (lines.isEmpty()) "" else "\n"))
@@ -547,22 +560,42 @@ internal object TopLevels {
     val listed = HashSet<String>()
     for (f in lists) {
       if (!f.isFile) continue
-      for (l in Files.readAllLines(f.toPath())) {
-        val tab = l.indexOf('\t')
-        if (tab >= 0) listed.add(l.substring(0, tab))
+      Files.newBufferedReader(f.toPath()).use { reader ->
+        while (true) {
+          val l = reader.readLine() ?: break
+          val tab = l.indexOf('\t')
+          if (tab >= 0) listed.add(l.substring(0, tab))
+        }
       }
     }
+    if (listed.isEmpty() || standIns.isEmpty()) return emptySet()
     val r = real(root.toPath())
+    val rPrefix = r.toString() + File.separator
     val out = HashSet<String>()
     for (f in standIns) {
+      if (!f.name.endsWith(".kt")) continue
+      val raw = f.path
+      if (raw.startsWith(rPrefix) && !raw.contains("/..") && !raw.contains("/.")) {
+        val rel = raw.substring(rPrefix.length)
+        if (rel in listed) {
+          out.add(rel)
+          if (out.size == listed.size) break
+          continue
+        }
+      }
       val p = real(f.toPath())
       if (p.startsWith(r)) {
-        out.add(r.relativize(p).toString())
+        val rel = r.relativize(p).toString()
+        if (rel in listed) {
+          out.add(rel)
+          if (out.size == listed.size) break
+        }
       } else {
         // Its own key first: a sibling source linked from outside the root is listed as `../...`.
         val own = r.relativize(p).toString()
         if (own in listed) {
           out.add(own)
+          if (out.size == listed.size) break
           continue
         }
         // Then the longest trailing part that names a file under the root: the file it copies.
@@ -575,6 +608,7 @@ internal object TopLevels {
           }
           if (Files.exists(r.resolve(tail))) break
         }
+        if (out.size == listed.size) break
       }
     }
     return out

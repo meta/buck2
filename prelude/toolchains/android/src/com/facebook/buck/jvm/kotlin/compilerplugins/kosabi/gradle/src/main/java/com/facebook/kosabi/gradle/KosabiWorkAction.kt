@@ -112,6 +112,15 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     /** Sibling typealias summaries (KosabiAliasesTask outputs); flat mode only. */
     val depAliases: ConfigurableFileCollection
 
+    /** Sibling skeleton indexes and body-stripped skeleton directories ([KosabiAliasesTask]). */
+    val depSkeletons: ConfigurableFileCollection
+
+    /** `kosabi.standInSelection` (`lazy` enables FIR-driven lazy skeleton resolution). */
+    val standInSelection: Property<String>
+
+    /** `kosabi.skeletonStandIns` (replaces raw `.kt` stand-ins with body-stripped skeletons). */
+    val skeletonStandIns: Property<Boolean>
+
     /** The `<project path>=<jar>` `kosabi.abiClasspathSubstitutions` entries on the classpath. */
     val substitutions: ListProperty<String>
 
@@ -413,6 +422,182 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
           else -> emptyList()
         }
 
+    internal data class MergedSkeletonIndex(
+        val lines: List<String>,
+        val rawToSkeleton: Map<String, String>,
+        val rawPaths: Set<String>,
+        val javaPaths: List<String>,
+        val javaClassifiers: Map<Pair<String, String>, String>,
+    ) {
+      companion object {
+        val EMPTY =
+            MergedSkeletonIndex(emptyList(), emptyMap(), emptySet(), emptyList(), emptyMap())
+      }
+    }
+
+    /** Reads and merges all sibling `skeleton-index.txt` files from [depSkeletons]. */
+    internal fun readSkeletonIndexes(depSkeletons: Set<File>): MergedSkeletonIndex {
+      if (depSkeletons.isEmpty()) return MergedSkeletonIndex.EMPTY
+      val lines = LinkedHashSet<String>()
+      val rawToSkeleton = LinkedHashMap<String, String>()
+      val rawPaths = LinkedHashSet<String>()
+      val javaPaths = LinkedHashSet<String>()
+      val javaClassifiers = LinkedHashMap<Pair<String, String>, String>()
+      for (file in depSkeletons.sorted()) {
+        if (!file.isFile) continue
+        Files.newBufferedReader(file.toPath()).use { reader ->
+          while (true) {
+            val rawLine = reader.readLine() ?: break
+            val line = rawLine.trim()
+            if (line.isEmpty() || line[0] == '#') continue
+            lines.add(line)
+            val t1 = line.indexOf('\t')
+            if (t1 < 0) continue
+            val t2 = line.indexOf('\t', t1 + 1)
+            if (t2 < 0) continue
+            val t3 = line.indexOf('\t', t2 + 1)
+            if (t3 < 0) continue
+            val kind = line.substring(0, t1)
+            val t4 = line.indexOf('\t', t3 + 1)
+            when (kind) {
+              "C",
+              "F",
+              "P" -> {
+                val skPath = if (t4 < 0) line.substring(t3 + 1) else line.substring(t3 + 1, t4)
+                val rawPath =
+                    if (t4 >= 0 && t4 + 1 < line.length) line.substring(t4 + 1) else skPath
+                rawToSkeleton.putIfAbsent(rawPath, skPath)
+                rawPaths.add(rawPath)
+              }
+              "J" -> {
+                val pkg = line.substring(t1 + 1, t2)
+                val name = line.substring(t2 + 1, t3)
+                val jPath = if (t4 < 0) line.substring(t3 + 1) else line.substring(t3 + 1, t4)
+                javaPaths.add(jPath)
+                rawPaths.add(jPath)
+                javaClassifiers.putIfAbsent(pkg to name, jPath)
+              }
+            }
+          }
+        }
+      }
+      return MergedSkeletonIndex(
+          lines = ArrayList(lines),
+          rawToSkeleton = rawToSkeleton,
+          rawPaths = rawPaths,
+          javaPaths = javaPaths.sorted(),
+          javaClassifiers = javaClassifiers,
+      )
+    }
+
+    private val JAVA_PKG_RE = Regex("^\\s*package\\s+([\\w.]+)\\s*;", RegexOption.MULTILINE)
+    private val JAVA_IMPORT_RE =
+        Regex("^\\s*import\\s+(static\\s+)?([\\w.*]+)\\s*;", RegexOption.MULTILINE)
+    private val JAVA_IDENT_RE = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
+
+    /**
+     * Selects the transitive closure of sibling `.java` files referenced by [ownJavaFiles] for
+     * `javac -sourcepath` in lazy mode (never passed to `kotlinc`).
+     */
+    internal fun selectJavaStandInsForJavac(
+        ownJavaFiles: Collection<File>,
+        javaClassifiers: Map<Pair<String, String>, String>,
+    ): List<String> {
+      if (ownJavaFiles.isEmpty() || javaClassifiers.isEmpty()) return emptyList()
+      val selected = LinkedHashSet<String>()
+      val visited = HashSet<String>()
+      val queue = ArrayDeque<File>()
+      for (f in ownJavaFiles) {
+        if (f.isFile && visited.add(f.absolutePath)) queue.add(f)
+      }
+      fun enqueue(path: String?) {
+        if (path == null) return
+        if (selected.add(path) && visited.add(path)) {
+          val f = File(path)
+          if (f.isFile) queue.add(f)
+        }
+      }
+      val bySimpleName = HashMap<String, MutableList<Pair<String, String>>>()
+      for ((key, path) in javaClassifiers) {
+        bySimpleName.getOrPut(key.second) { ArrayList() }.add(key.first to path)
+      }
+      while (queue.isNotEmpty()) {
+        val f = queue.removeFirst()
+        val text =
+            try {
+              Files.readString(f.toPath())
+            } catch (_: IOException) {
+              continue
+            }
+        val ownPkg = JAVA_PKG_RE.find(text)?.groupValues?.get(1) ?: ""
+        val starPackages = HashSet<String>()
+        starPackages.add(ownPkg)
+        for (m in JAVA_IMPORT_RE.findAll(text)) {
+          val isStatic = m.groupValues[1].isNotEmpty()
+          val target = m.groupValues[2]
+          if (target.endsWith(".*")) {
+            val prefix = target.removeSuffix(".*")
+            if (isStatic) {
+              val dot = prefix.lastIndexOf('.')
+              val pkg = if (dot >= 0) prefix.substring(0, dot) else ""
+              val cls = if (dot >= 0) prefix.substring(dot + 1) else prefix
+              enqueue(javaClassifiers[pkg to cls])
+            } else {
+              starPackages.add(prefix)
+            }
+          } else {
+            val dot = target.lastIndexOf('.')
+            if (dot < 0) continue
+            val parent = target.substring(0, dot)
+            val shortName = target.substring(dot + 1)
+            if (isStatic) {
+              val dot2 = parent.lastIndexOf('.')
+              val pkg = if (dot2 >= 0) parent.substring(0, dot2) else ""
+              val cls = if (dot2 >= 0) parent.substring(dot2 + 1) else parent
+              enqueue(javaClassifiers[pkg to cls])
+            } else {
+              enqueue(javaClassifiers[parent to shortName])
+              // Nested class import `import a.b.Outer.Inner;`
+              val dot2 = parent.lastIndexOf('.')
+              if (dot2 >= 0) {
+                enqueue(javaClassifiers[parent.substring(0, dot2) to parent.substring(dot2 + 1)])
+              }
+            }
+          }
+        }
+        val words = HashSet<String>()
+        for (wm in JAVA_IDENT_RE.findAll(text)) words.add(wm.value)
+        for (pkg in starPackages) {
+          for (w in words) {
+            enqueue(javaClassifiers[pkg to w])
+          }
+        }
+        // Fully qualified references without imports (e.g. protobuf-generated `pkg.ProtoBuf.Foo`).
+        for (w in words) {
+          val candidates = bySimpleName[w] ?: continue
+          for ((pkg, path) in candidates) {
+            if (pkg.isNotEmpty() && text.contains(pkg)) enqueue(path)
+          }
+        }
+      }
+      return selected.sorted()
+    }
+
+    /**
+     * All raw sibling source paths readable by abi-gen (for `unreadableDeclarations` filtering):
+     * explicit stand-ins plus, in `lazy` selection mode, every indexed sibling file.
+     */
+    internal fun readableStandInPaths(p: Params): List<String> {
+      val base = standInSources(p)
+      if (p.completeClasspath.get() || p.standInSelection.getOrElse("") != "lazy") return base
+      val indexed = readSkeletonIndexes(p.depSkeletons.files).rawPaths
+      if (indexed.isEmpty()) return base
+      val out = LinkedHashSet<String>(base.size + indexed.size)
+      out.addAll(base)
+      out.addAll(indexed)
+      return ArrayList(out)
+    }
+
     /**
      * The `unreadableDeclarations` entries abi-gen reads: the siblings' lists minus the stand-ins.
      */
@@ -529,7 +714,25 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     val abiJarPath = p.abiJar.get().asFile.toPath()
     val state = work.resolveSibling(work.fileName.toString() + ".key")
     val reused = work.resolveSibling(work.fileName.toString() + ".reused")
-    val key = ReuseKey.src(p, KosabiWorkAction::class.java)
+    val useLazySelection = !p.completeClasspath.get() && p.standInSelection.getOrElse("") == "lazy"
+    val useSkeletonStandIns =
+        !useLazySelection && !p.completeClasspath.get() && p.skeletonStandIns.getOrElse(false)
+    val mergedSkeletons =
+        if (useLazySelection || useSkeletonStandIns) {
+          readSkeletonIndexes(p.depSkeletons.files)
+        } else {
+          MergedSkeletonIndex.EMPTY
+        }
+    val useLazyIndex = useLazySelection && mergedSkeletons.lines.isNotEmpty()
+    val standInPaths = if (useLazyIndex) emptyList() else standInSources(p)
+    val precomputedUnreadable =
+        if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
+          val readablePaths = if (useLazyIndex) mergedSkeletons.rawPaths else standInPaths
+          unreadableEntries(p, readablePaths)
+        } else {
+          null
+        }
+    val key = ReuseKey.src(p, KosabiWorkAction::class.java, precomputedUnreadable)
     val cpFiles = ArrayList(p.classpath.files)
     val decision =
         if ("false" == System.getenv("KOSABI_REUSE")) {
@@ -575,27 +778,41 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         }
     lap("starimports")
     val fragments = Fragments.of(p, p.sources.files, sources)
-    sources.addAll(
-        DepAliases.write(p.sources.files, p.depAliases.files, work.resolve("aliases")),
-    )
+    if (!useLazyIndex) {
+      sources.addAll(
+          DepAliases.write(p.sources.files, p.depAliases.files, work.resolve("aliases")),
+      )
+    }
     val classpath = KosabiPlugin.path(classpathFiles)
     // Stand-in mode (flat only): every sibling's sources stand in for its ABI; no stubs.
-    var standIns = p.standIns.get() && !p.completeClasspath.get()
+    var standIns = !useLazyIndex && p.standIns.get() && !p.completeClasspath.get()
     // flatsi: stubs as in flat mode, plus a selected list of sibling sources as stand-ins.
-    val selected = p.standInList.isPresent && !p.completeClasspath.get()
+    val selected = !useLazyIndex && p.standInList.isPresent && !p.completeClasspath.get()
     val standInJava = ArrayList<String>()
     val standInKotlin = ArrayList<String>()
     val standInList = work.resolve("stand-ins.txt")
+    val skeletonIndexFile = work.resolve("skeleton-index.txt")
     val standInClasses = work.resolve("stand-in-classes")
     // The stand-ins' declarations are readable: they shadow in this compile as in the full one.
-    val standInPaths = standInSources(p)
-    if (selected) {
-      write(standInList, standInPaths.joinToString("\n") + "\n")
-      for (f in standInPaths) (if (f.endsWith(".java")) standInJava else standInKotlin).add(f)
+    val effectiveStandInPaths =
+        if (useSkeletonStandIns && mergedSkeletons.rawToSkeleton.isNotEmpty()) {
+          standInPaths.map { path ->
+            if (path.endsWith(".kt")) mergedSkeletons.rawToSkeleton[path] ?: path else path
+          }
+        } else {
+          standInPaths
+        }
+    if (useLazyIndex) {
+      write(skeletonIndexFile, mergedSkeletons.lines.joinToString("\n") + "\n")
+    } else if (selected) {
+      write(standInList, effectiveStandInPaths.joinToString("\n") + "\n")
+      for (f in effectiveStandInPaths) {
+        (if (f.endsWith(".java")) standInJava else standInKotlin).add(f)
+      }
       standIns = true
     } else if (standIns) {
-      write(standInList, standInPaths.joinToString("\n") + "\n")
-      for (f in standInPaths) if (f.endsWith(".java")) standInJava.add(f)
+      write(standInList, effectiveStandInPaths.joinToString("\n") + "\n")
+      for (f in effectiveStandInPaths) if (f.endsWith(".java")) standInJava.add(f)
     }
     val javaSources = ArrayList<String>()
     for (f in p.javaSources.files) javaSources.add(f.absolutePath)
@@ -702,10 +919,13 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         abiArgs.add("$ABI_GEN:stubbedValueClasses=$list")
       }
     }
-    if (p.unreadableDeclarations.getOrElse(false) && !p.completeClasspath.get()) {
+    if (precomputedUnreadable != null) {
       val unreadable = work.resolve("unreadable-declarations.txt")
-      val entries = unreadableEntries(p, standInPaths)
-      write(unreadable, entries.joinToString("\n") + (if (entries.isEmpty()) "" else "\n"))
+      write(
+          unreadable,
+          precomputedUnreadable.joinToString("\n") +
+              (if (precomputedUnreadable.isEmpty()) "" else "\n"),
+      )
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:unreadableDeclarations=$unreadable")
     }
@@ -714,9 +934,20 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       abiArgs.add("-P")
       abiArgs.add("$ABI_GEN:draft=true")
     }
-    if (standIns) {
-      abiArgs.add("-P")
-      abiArgs.add("$ABI_GEN:standInSources=$standInList")
+    if (standIns || useLazyIndex) {
+      if (useLazyIndex) {
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:standInIndex=$skeletonIndexFile")
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:stubInferredTypeCheck=true")
+        if (p.unreadableDeclarations.getOrElse(false)) {
+          abiArgs.add("-P")
+          abiArgs.add("$ABI_GEN:unreadableImplicitTypes=true")
+        }
+      } else {
+        abiArgs.add("-P")
+        abiArgs.add("$ABI_GEN:standInSources=$standInList")
+      }
       // the -jvm-default mode the stand-ins' own modules compile with (kosabi.standInJvmDefault)
       val siMode = p.standInJvmDefault.getOrElse("no-compatibility")
       if (!siMode.isEmpty()) {
@@ -731,7 +962,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
       }
       // Lazy stand-ins emit only the classes something resolves; when javac then misses a Kotlin
       // stand-in class, the ABI is redone with every stand-in resolved (below).
-      if (p.lazyStandIns.getOrElse("true").toBoolean()) {
+      if (standIns && p.lazyStandIns.getOrElse("true").toBoolean()) {
         abiArgs.add("-P")
         abiArgs.add("$ABI_GEN:lazyStandIns=true")
       }
@@ -770,16 +1001,25 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     }
     if (!javaSources.isEmpty()) {
       var javaCp = classpath
-      if (standIns && Files.isDirectory(standInClasses)) {
+      if ((standIns || useLazyIndex) && Files.isDirectory(standInClasses)) {
         val j = work.resolve("stand-in-classes.jar")
         jar(standInClasses, j)
         javaCp = if (javaCp.isEmpty()) j.toString() else javaCp + File.pathSeparator + j
       }
+      val javacStandInJava: List<String> =
+          if (useLazyIndex && !javaSources.isEmpty()) {
+            selectJavaStandInsForJavac(p.javaSources.files, mergedSkeletons.javaClassifiers)
+          } else {
+            standInJava
+          }
       var javacStubs: Path = stubsJar
-      if (selected && !standInJava.isEmpty()) {
+      if (
+          (selected || useLazyIndex) &&
+              (!javacStandInJava.isEmpty() || Files.isDirectory(standInClasses))
+      ) {
         // flatsi: the selected Java stand-ins go on the source path; stubs of the classes they or
         // the Kotlin stand-ins declare would shadow them with a guessed shape.
-        val declared = HashSet(StandIns.javaTypes(standInJava))
+        val declared = HashSet(StandIns.javaTypes(javacStandInJava))
         if (Files.isDirectory(standInClasses)) {
           try {
             Files.walk(standInClasses).use { s ->
@@ -797,7 +1037,7 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         filterJar(stubsJar, javacStubs, declared)
       }
       try {
-        javac(p, abi, javaCp, javacStubs, javaSources, standInJava, work)
+        javac(p, abi, javaCp, javacStubs, javaSources, javacStandInJava, work)
       } catch (e: RuntimeException) {
         if (draft) {
           // A draft without the module's Java classes still serves most consumers; the ones that

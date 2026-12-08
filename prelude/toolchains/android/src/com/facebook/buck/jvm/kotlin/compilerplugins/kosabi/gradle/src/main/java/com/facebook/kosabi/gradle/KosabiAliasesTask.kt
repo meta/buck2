@@ -10,7 +10,10 @@
 
 package com.facebook.kosabi.gradle
 
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.util.HexFormat
+import java.util.Locale
 import java.util.TreeSet
 import java.util.regex.Pattern
 import org.gradle.api.DefaultTask
@@ -23,6 +26,7 @@ import org.gradle.api.tasks.IgnoreEmptyDirectories
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
@@ -190,6 +194,28 @@ abstract class KosabiAliasesTask : DefaultTask() {
    */
   @get:Input abstract val listTopLevels: Property<Boolean>
 
+  /**
+   * Body-stripped Kotlin API skeletons (`f0000/<originalName>.kt`), preserving exact filenames so
+   * `*Kt` facade names match the full compile. Written only when [emitSkeletons] is true.
+   */
+  @get:OutputDirectory abstract val skeletonsDir: DirectoryProperty
+
+  /**
+   * Top-level `(kind, package, name) -> skeleton/raw path` symbol index ([KotlinSkeletons]) for
+   * lazy FIR-driven stand-in loading. Empty when [emitSkeletons] is false.
+   */
+  @get:OutputFile abstract val skeletonIndex: RegularFileProperty
+
+  /** Whether to emit body-stripped skeletons and [skeletonIndex]. */
+  @get:Input abstract val emitSkeletons: Property<Boolean>
+
+  /**
+   * Whether to pack stripped skeletons into a single `skeletons.pack` file inside [skeletonsDir]
+   * (`@<packPath>:<offset>:<length>` entries in [skeletonIndex]) instead of writing one `.kt` file
+   * per source. Defaults to true for lazy FIR stand-in loading and false for eager file stand-ins.
+   */
+  @get:Input @get:Optional abstract val packSkeletons: Property<Boolean>
+
   @TaskAction
   fun run() {
     val out = outputDir.get().asFile.toPath()
@@ -198,13 +224,45 @@ abstract class KosabiAliasesTask : DefaultTask() {
     var n = 0
     val files = ArrayList(sources.files)
     files.sort()
+    val java = ArrayList(javaSources.files)
+    java.sort()
+    val hasSkeletonOutputs = skeletonsDir.isPresent && skeletonIndex.isPresent
+    val doEmitSkeletons = hasSkeletonOutputs && emitSkeletons.getOrElse(false)
+    val indexOnly = packSkeletons.getOrElse(true)
+    val md = if (doEmitSkeletons) SignatureHash.sha256() else null
+    val indexEntries =
+        if (doEmitSkeletons) HashSet<String>(files.size * 4 + java.size * 2) else null
     val classifiers = TreeSet<String>()
-    for (f in javaSources.files) {
-      classifiers.addAll(StarImports.javaClassifiers(Files.readString(f.toPath())))
+    val javaEntries = if (doEmitSkeletons) ArrayList<String>(java.size * 2) else null
+    for (jf in java) {
+      val bytes = Files.readAllBytes(jf.toPath())
+      val jText = String(bytes, StandardCharsets.UTF_8)
+      val cls = StarImports.javaClassifiers(jText)
+      classifiers.addAll(cls)
+      if (md != null && javaEntries != null) {
+        md.update(jf.name.toByteArray(StandardCharsets.UTF_8))
+        md.update(0.toByte())
+        md.update(bytes)
+        md.update(0.toByte())
+        javaEntries.addAll(KotlinSkeletons.indexJava(jText, jf.absolutePath, cls))
+      }
     }
-    val texts = files.map { f -> Files.readString(f.toPath()) }
-    for ((f, text) in files.zip(texts)) {
-      classifiers.addAll(StarImports.kotlinClassifiers(text))
+    val texts = ArrayList<String>(files.size)
+    for (f in files) {
+      val bytes = Files.readAllBytes(f.toPath())
+      val text = String(bytes, StandardCharsets.UTF_8)
+      texts.add(text)
+      if (doEmitSkeletons && indexOnly && md != null && indexEntries != null) {
+        // Lazy FIR mode: index top-level symbols and star-import classifiers in a single pass
+        // without retaining raw byte arrays or running a separate classifier regex scan.
+        md.update(f.name.toByteArray(StandardCharsets.UTF_8))
+        md.update(0.toByte())
+        md.update(bytes)
+        md.update(0.toByte())
+        indexEntries.addAll(KotlinSkeletons.indexKotlinTopLevel(text, f.absolutePath, classifiers))
+      } else {
+        classifiers.addAll(StarImports.kotlinClassifiers(text))
+      }
       val aliases = aliases(text)
       if (aliases.isEmpty()) continue
       val pkg = PACKAGE.matcher(text)
@@ -215,7 +273,7 @@ abstract class KosabiAliasesTask : DefaultTask() {
       sb.append('\n')
       for (a in aliases) sb.append(a).append('\n')
       Files.writeString(
-          out.resolve(String.format(java.util.Locale.ROOT, "A%04d_%s", n++, f.name)),
+          out.resolve(String.format(Locale.ROOT, "A%04d_%s", n++, f.name)),
           sb.toString(),
       )
     }
@@ -239,10 +297,8 @@ abstract class KosabiAliasesTask : DefaultTask() {
         out.resolve(CLASSIFIERS),
         classifiers.joinToString("\n") + (if (classifiers.isEmpty()) "" else "\n"),
     )
-    val paths = ArrayList<String>()
+    val paths = ArrayList<String>(files.size + java.size)
     for (f in files) paths.add(f.absolutePath)
-    val java = ArrayList(javaSources.files)
-    java.sort()
     for (f in java) paths.add(f.absolutePath)
     Files.writeString(
         out.resolve(SOURCES),
@@ -251,15 +307,68 @@ abstract class KosabiAliasesTask : DefaultTask() {
     val list = topLevels.get().asFile.toPath()
     if (!listTopLevels.get()) {
       Files.writeString(list, "")
+    } else {
+      val skipped = TopLevels.write(files, texts, list, rootDir.get().asFile)
+      if (skipped.isNotEmpty()) {
+        logger.info(
+            "kosabi: ${skipped.size} source(s) on another file system root than " +
+                "${rootDir.get().asFile} are not in the unreadableDeclarations list, " +
+                "e.g. ${skipped.first()}",
+        )
+      }
+    }
+    if (!hasSkeletonOutputs) return
+    val skDir = skeletonsDir.get().asFile.toPath()
+    val skIdx = skeletonIndex.get().asFile.toPath()
+    KosabiWorkAction.deleteRecursively(skDir)
+    Files.createDirectories(skDir)
+    if (!doEmitSkeletons || md == null || indexEntries == null) {
+      Files.writeString(skIdx, "")
       return
     }
-    val skipped = TopLevels.write(files, list, rootDir.get().asFile)
-    if (skipped.isNotEmpty()) {
-      logger.info(
-          "kosabi: ${skipped.size} source(s) on another file system root than " +
-              "${rootDir.get().asFile} are not in the unreadableDeclarations list, " +
-              "e.g. ${skipped.first()}",
-      )
+    if (!indexOnly) {
+      val seenNames = HashSet<String>(files.size * 2)
+      for (idx in files.indices) {
+        val f = files[idx]
+        val text = texts[idx]
+        val skFile =
+            if (seenNames.add(f.name)) {
+              skDir.resolve(f.name)
+            } else {
+              val sub = skDir.resolve(String.format(Locale.ROOT, "d%04d", idx))
+              sub.resolve(f.name)
+            }
+        val (stripped, entries) =
+            KotlinSkeletons.stripAndIndex(
+                text,
+                skFile.toAbsolutePath().toString(),
+                f.absolutePath,
+                useRawWhenUnchanged = true,
+            )
+        val bytes = stripped.toByteArray(StandardCharsets.UTF_8)
+        if (stripped !== text) {
+          val parent = skFile.parent
+          if (parent != skDir) Files.createDirectories(parent)
+          Files.write(skFile, bytes)
+        }
+        md.update(f.name.toByteArray(StandardCharsets.UTF_8))
+        md.update(0.toByte())
+        md.update(bytes)
+        md.update(0.toByte())
+        indexEntries.addAll(entries)
+      }
     }
+    if (javaEntries != null) {
+      indexEntries.addAll(javaEntries)
+    }
+    val digestLine = "# sha256 " + HexFormat.of().formatHex(md.digest())
+    val body =
+        if (indexEntries.isEmpty()) digestLine + "\n"
+        else {
+          val sorted = ArrayList(indexEntries)
+          sorted.sort()
+          digestLine + "\n" + sorted.joinToString("\n") + "\n"
+        }
+    Files.writeString(skIdx, body)
   }
 }

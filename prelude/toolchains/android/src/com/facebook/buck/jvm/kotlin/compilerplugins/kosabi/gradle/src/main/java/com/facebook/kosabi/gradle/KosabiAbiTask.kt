@@ -68,6 +68,18 @@ abstract class KosabiAbiTask : DefaultTask() {
   @get:PathSensitive(PathSensitivity.RELATIVE)
   abstract val depAliases: ConfigurableFileCollection
 
+  /** Sibling skeleton indexes and body-stripped skeleton directories ([KosabiAliasesTask]). */
+  @get:InputFiles
+  @get:IgnoreEmptyDirectories
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val depSkeletons: ConfigurableFileCollection
+
+  /** `kosabi.standInSelection` (`lazy` enables FIR-driven lazy skeleton resolution). */
+  @get:Input abstract val standInSelection: Property<String>
+
+  /** `kosabi.skeletonStandIns` (replaces raw `.kt` stand-ins with body-stripped skeletons). */
+  @get:Input abstract val skeletonStandIns: Property<Boolean>
+
   /** flatsi: the selected sibling sources that stand in for their ABIs (one path per line). */
   @get:InputFile
   @get:Optional
@@ -470,6 +482,9 @@ abstract class KosabiAbiTask : DefaultTask() {
       p.completeClasspath.set(completeClasspath)
       p.compilerClasspath.from(compilerClasspath)
       p.depAliases.from(depAliases)
+      p.depSkeletons.from(depSkeletons)
+      p.standInSelection.set(standInSelection)
+      p.skeletonStandIns.set(skeletonStandIns)
       p.substitutions.set(substitutions)
       p.compileSubstitutions.set(compileSubstitutions)
       p.fragmentSources.set(fragmentSources)

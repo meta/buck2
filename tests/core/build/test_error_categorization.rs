@@ -952,10 +952,14 @@ async fn test_init_data_timeout(buck: &Buck) -> anyhow::Result<()> {
     let error = record.single_error();
 
     assert_eq!(error["category_key"], "CLIENT_STARTUP_TIMEOUT");
-    golden(
-        &sanitize_daemon_stderr(&res.stderr),
-        "fixtures/test_init_timeout.golden.txt",
-    );
+    // How far the daemon has got with its startup when the client gives up on it depends on
+    // how busy the host is, so what the daemon logged until then is left out.
+    let stderr: String = sanitize_daemon_stderr(&res.stderr)
+        .lines()
+        .filter(|line| !line.contains("INFO daemon_listener:"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    golden(&stderr, "fixtures/test_init_timeout.golden.txt");
     Ok(())
 }
 

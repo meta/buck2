@@ -49,7 +49,8 @@ pub(crate) enum PersistEventLogError {
 }
 
 /// Upload to Manifold the binary event log that another process writes to disk, while it is
-/// written: until that process releases the log's writer lock.
+/// written: until that process releases the log's writer lock. The log is this command's
+/// stdin: the process that starts it opens the log, which can be removed before this starts.
 ///
 /// This command is launched by the buck client to continue log streaming
 /// after client command finishes. It is not intended to be used directly.
@@ -57,7 +58,10 @@ pub(crate) enum PersistEventLogError {
 pub struct PersistEventLogsCommand {
     #[clap(long, help = "Name this log will take in Manifold")]
     manifold_name: String,
-    #[clap(long, help = "Where this log is written to on disk")]
+    #[clap(
+        long,
+        help = "Where this log is written to on disk, which says where its writer lock is"
+    )]
     local_path: String,
     #[clap(
         long,
@@ -101,7 +105,7 @@ impl PersistEventLogsCommand {
 
     async fn read_and_upload(self) -> (buck2_error::Result<()>, buck2_error::Result<()>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let (file, watched) = match open_log_file(&self.local_path).await {
+        let (file, watched) = match log_from_stdin().await {
             Ok(files) => files,
             Err(e) => {
                 return (
@@ -126,7 +130,7 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Reports how much of the log at `local_path` its writer has written, until the writer no
 /// longer writes it. The size is that of `file`, the open log, and not of what is at the path:
-/// a log can be removed as soon as it is written, to make room for newer logs.
+/// a log is removed as soon as it is written, to make room for newer logs.
 async fn watch_task(
     local_path: &str,
     file: File,
@@ -149,16 +153,15 @@ async fn watch_task(
     }
 }
 
-/// Opens the log at `local_path`, to upload it and to watch its size.
-async fn open_log_file(local_path: &str) -> Result<(File, File), buck2_error::Error> {
-    let local_path = AbsPathBuf::new(local_path)?;
-
-    let file = File::open(&local_path).await.with_buck_error_context(|| {
-        format!(
-            "Failed to open event log for reading at `{}`",
-            local_path.display()
-        )
-    })?;
+/// The log, which is this process's stdin, to upload it and to watch its size.
+async fn log_from_stdin() -> Result<(File, File), buck2_error::Error> {
+    let stdin = std::io::stdin();
+    #[cfg(unix)]
+    let log = std::os::fd::AsFd::as_fd(&stdin).try_clone_to_owned();
+    #[cfg(windows)]
+    let log = std::os::windows::io::AsHandle::as_handle(&stdin).try_clone_to_owned();
+    let log = log.buck_error_context("Failed to take the event log from stdin")?;
+    let file = File::from_std(std::fs::File::from(log));
     let watched = file.try_clone().await?;
     Ok((file, watched))
 }

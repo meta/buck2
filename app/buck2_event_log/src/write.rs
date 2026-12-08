@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use buck2_cli_proto::*;
 use buck2_common::argv::SanitizedArgv;
+use buck2_core::soft_error;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
 use buck2_events::BuckEvent;
@@ -289,11 +290,15 @@ impl WriteEventLog {
 }
 
 /// Starts a process that uploads the event log at `path` of the command `trace_id` while its
-/// writer writes it. It reads the file until the writer releases the log's `WriterLock`, and
+/// writer writes it. It reads the log until the writer releases the log's `WriterLock`, and
 /// so does not end with the process that starts it.
 ///
+/// The process is given the log open, as its stdin, and does not open `path`: a log is
+/// removed to make room for newer ones once its writer is done with it, and the writer of a
+/// short command is done before the process has started.
+///
 /// Returns the process, for the caller to report its failure when the command ends. Starts
-/// none if event logs are not uploaded.
+/// none if event logs are not uploaded, or if the log cannot be opened, which is reported.
 pub fn start_event_log_uploader(
     path: &AbsPath,
     trace_id: &TraceId,
@@ -301,6 +306,21 @@ pub fn start_event_log_uploader(
     if !should_upload_log()? {
         return Ok(None);
     }
+    let log = std::fs::File::open(path).with_buck_error_context(|| {
+        format!(
+            "Failed to open the event log at `{}` to upload it",
+            path.display()
+        )
+    });
+    let log = match log {
+        Ok(log) => log,
+        Err(e) => {
+            // The command goes on without the upload, as it does without a log that cannot
+            // be written.
+            soft_error!("event_log_upload_open_failed", e);
+            return Ok(None);
+        }
+    };
     let current_exe = std::env::current_exe().buck_error_context("No current_exe")?;
     let mut command = buck2_util::process::async_background_command(current_exe);
     // @oss-disable: #[cfg(unix)]
@@ -316,7 +336,7 @@ pub fn start_event_log_uploader(
         .args(["--manifold-name", manifold_name])
         .args(["--local-path".as_ref(), path.as_os_str()])
         .args(["--trace-id", &trace_id.to_string()]);
-    command.stdin(Stdio::null()).stdout(Stdio::null());
+    command.stdin(Stdio::from(log)).stdout(Stdio::null());
 
     let block = should_block_on_log_upload()?;
     if block {

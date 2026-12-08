@@ -17,10 +17,8 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 from xml.parsers.expat import ExpatError
 
-# @oss-disable[end= ]: from ..meta_only.codesign_rust.check_adhoc_signature import (
-    # @oss-disable[end= ]: read_signature_info,
-# @oss-disable[end= ]: )
 from .apple_platform import ApplePlatform
+from .check_adhoc_signature import read_signature_info
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -91,8 +89,8 @@ def is_fast_adhoc_codesign_allowed(probe_enabled: bool) -> bool:
             )
             return False
         return True
-    # @oss-disable[end= ]: if probe_enabled:
-        # @oss-disable[end= ]: return True
+    if probe_enabled:
+        return True
     _LOGGER.info(f"Running on {sys.platform}, fast adhoc signing not allowed")
     return False
 
@@ -159,14 +157,14 @@ def _read_signature_info(
     """
     if sys.platform == "darwin":
         return _read_signature_info_macos(path, platform, check_entitlements)
-    # @oss-disable[end= ]: elif sys.platform == "linux":
-        # @oss-disable[end= ]: binary = _find_executable_for_signed_path(path, platform)
-        # @oss-disable[end= ]: if binary is None:
-            # @oss-disable[end= ]: _LOGGER.info(
-                # @oss-disable[end= ]: f"  Could not find an executable for `{path}`, not skipping adhoc signing"
-            # @oss-disable[end= ]: )
-            # @oss-disable[end= ]: return None
-        # @oss-disable[end= ]: return read_signature_info(binary, check_entitlements)
+    elif sys.platform == "linux":
+        binary = _find_executable_for_signed_path(path, platform)
+        if binary is None:
+            _LOGGER.info(
+                f"  Could not find an executable for `{path}`, not skipping adhoc signing"
+            )
+            return None
+        return read_signature_info(binary, check_entitlements)
     return None
 
 

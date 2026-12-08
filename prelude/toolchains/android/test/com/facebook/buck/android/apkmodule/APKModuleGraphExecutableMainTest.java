@@ -153,6 +153,160 @@ public class APKModuleGraphExecutableMainTest {
     }
   }
 
+  @Test
+  public void testMultiWorkerTargetsToJarsAndJsonBatchesWithDirectoryFallback() throws Exception {
+    int numA = 40;
+    int numB = 40;
+    StringBuilder graphJson =
+        new StringBuilder("{\"//app:app\": [\"//lib:a\", \"//lib:b\", \"//lib:common\"]");
+    StringBuilder depsA = new StringBuilder();
+    StringBuilder depsB = new StringBuilder();
+    for (int i = 0; i < numA; i++) {
+      if (i > 0) {
+        depsA.append(", ");
+      }
+      depsA.append("\"//lib:a_").append(i).append("\"");
+    }
+    for (int i = 0; i < numB; i++) {
+      if (i > 0) {
+        depsB.append(", ");
+      }
+      depsB.append("\"//lib:b_").append(i).append("\"");
+    }
+    graphJson.append(", \"//lib:a\": [").append(depsA).append("]");
+    graphJson.append(", \"//lib:b\": [").append(depsB).append("]");
+    graphJson.append(", \"//lib:common\": []");
+    for (int i = 0; i < numA; i++) {
+      graphJson.append(", \"//lib:a_").append(i).append("\": []");
+    }
+    for (int i = 0; i < numB; i++) {
+      graphJson.append(", \"//lib:b_").append(i).append("\": []");
+    }
+    graphJson.append("}");
+    ImmutableList<String> graphArgs = graphArgs(graphJson.toString());
+
+    // Create 80 JARs (> 2 * 32) plus a non-archive classes directory and a missing path so the
+    // multi-worker executor path, mergeFutures, non-archive fallback, and missing-entry skip all
+    // execute.
+    ImmutableList.Builder<String> jarLines = ImmutableList.builder();
+    for (int i = 0; i < numA; i++) {
+      String cls = String.format("com/a/Class%02d", i);
+      jarLines.add("//lib:a_" + i + " " + writeJar("a_" + i + ".jar", cls));
+    }
+    for (int i = 0; i < numB; i++) {
+      String cls = String.format("com/b/Class%02d", i);
+      jarLines.add("//lib:b_" + i + " " + writeJar("b_" + i + ".jar", cls));
+    }
+    Path classesDir = tmp.newFolder("common_classes").toPath();
+    Path dirClass = classesDir.resolve("com/common/FromDir.class");
+    Files.createDirectories(dirClass.getParent());
+    Files.write(dirClass, new byte[0]);
+    jarLines.add("//lib:common " + classesDir);
+    jarLines.add("//lib:common " + tmp.getRoot().toPath().resolve("does_not_exist.jar"));
+
+    Path fromJars =
+        runMain(
+            graphArgs,
+            "multi_from_jars.txt",
+            "--targets-to-jars",
+            writeFile("multi_targets_to_jars.txt", jarLines.build().toArray(new String[0])));
+
+    // Split the same classes across 8 JSON batches (> 2 * 2) to exercise the multi-worker JSON
+    // batch reader as well.
+    ImmutableList.Builder<String> jsonBatchPaths = ImmutableList.builder();
+    for (int batch = 0; batch < 8; batch++) {
+      StringBuilder json = new StringBuilder("{");
+      boolean first = true;
+      for (int j = 0; j < 5; j++) {
+        int idx = batch * 5 + j;
+        if (!first) {
+          json.append(", ");
+        }
+        first = false;
+        json.append("\"//lib:a_")
+            .append(idx)
+            .append("\": [\"")
+            .append(String.format("com/a/Class%02d", idx))
+            .append("\"], \"//lib:b_")
+            .append(idx)
+            .append("\": [\"")
+            .append(String.format("com/b/Class%02d", idx))
+            .append("\"]");
+      }
+      if (batch == 0) {
+        json.append(", \"//lib:common\": [\"com/common/FromDir\"]");
+      }
+      json.append("}");
+      jsonBatchPaths.add(writeFile("multi_batch_" + batch + ".json", json.toString()));
+    }
+    Path fromJsonBatches =
+        runMain(
+            graphArgs,
+            "multi_from_json.txt",
+            "--targets-to-class-names-json",
+            writeFile(
+                "multi_targets_to_class_names_json.txt",
+                jsonBatchPaths.build().toArray(new String[0])));
+
+    List<String> lines = Files.readAllLines(fromJars);
+    assertTrue(lines.contains("    com/common/FromDir"));
+    assertTrue(lines.contains("    com/a/Class00"));
+    assertTrue(lines.contains("    com/a/Class39"));
+    assertTrue(lines.contains("    com/b/Class00"));
+    assertTrue(lines.contains("    com/b/Class39"));
+    assertArrayEquals(Files.readAllBytes(fromJars), Files.readAllBytes(fromJsonBatches));
+  }
+
+  @Test
+  public void testTargetsToJarsFailsOnMalformedLines() throws Exception {
+    ImmutableList<String> graphArgs =
+        graphArgs("{\"//app:app\": [\"//lib:a\", \"//lib:b\"], \"//lib:a\": [], \"//lib:b\": []}");
+    ImmutableMap<String, String> badLines =
+        ImmutableMap.of(
+            "empty_jar_path", "//lib:a ",
+            "missing_jar_path", "//lib:a",
+            "leading_space", " a.jar",
+            "extra_space", "//lib:a a.jar extra");
+    for (Map.Entry<String, String> entry : badLines.entrySet()) {
+      Path output = tmp.getRoot().toPath().resolve("bad_jar_" + entry.getKey() + ".txt");
+      Path log = tmp.getRoot().toPath().resolve("bad_jar_" + entry.getKey() + ".log");
+      int exitCode =
+          runMainForExitCode(
+              graphArgs,
+              output,
+              log,
+              "--targets-to-jars",
+              writeFile("bad_jar_" + entry.getKey() + ".txt.in", entry.getValue()));
+      String message = entry.getKey() + ": " + Files.readString(log);
+      assertEquals(message, 1, exitCode);
+      assertFalse(message, Files.exists(output));
+    }
+  }
+
+  @Test
+  public void testTargetGraphFailsOnDanglingAndNonStringDeps() throws Exception {
+    ImmutableMap<String, String> badGraphs =
+        ImmutableMap.of(
+            "dangling_dep",
+            "{\"//app:app\": [\"//lib:a\", \"//lib:b\", \"//lib:dangling\"],"
+                + " \"//lib:a\": [], \"//lib:b\": []}",
+            "number_dep",
+            "{\"//app:app\": [\"//lib:a\", \"//lib:b\"], \"//lib:a\": [123], \"//lib:b\": []}",
+            "null_dep",
+            "{\"//app:app\": [\"//lib:a\", \"//lib:b\"], \"//lib:a\": [null], \"//lib:b\": []}",
+            "object_dep",
+            "{\"//app:app\": [\"//lib:a\", \"//lib:b\"], \"//lib:a\": [{}], \"//lib:b\": []}");
+    for (Map.Entry<String, String> entry : badGraphs.entrySet()) {
+      ImmutableList<String> graphArgs = graphArgs(entry.getValue());
+      Path output = tmp.getRoot().toPath().resolve("bad_graph_" + entry.getKey() + ".txt");
+      Path log = tmp.getRoot().toPath().resolve("bad_graph_" + entry.getKey() + ".log");
+      int exitCode = runMainForExitCode(graphArgs, output, log);
+      String message = entry.getKey() + ": " + Files.readString(log);
+      assertEquals(message, 1, exitCode);
+      assertFalse(message, Files.exists(output));
+    }
+  }
+
   /**
    * Writes a graph whose modules {@code module_a} and {@code module_b} have seeds {@code //lib:a}
    * and {@code //lib:b}.

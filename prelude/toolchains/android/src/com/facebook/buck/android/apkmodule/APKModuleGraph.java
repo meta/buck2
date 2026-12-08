@@ -30,14 +30,12 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSetMultimap;
 import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.ImmutableSortedSet;
-import com.google.common.collect.Multimap;
-import com.google.common.collect.MultimapBuilder;
 import com.google.common.collect.Ordering;
 import com.google.common.collect.Sets;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -305,15 +303,16 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
               new ClasspathTraversal(ImmutableSet.of(jarFilePath), rootPath, ignoredPaths) {
                 @Override
                 public void visit(FileLike entry) {
-                  if (!entry.getRelativePath().endsWith(".class")) {
+                  String relativePath = entry.getRelativePath();
+                  if (!relativePath.endsWith(".class")) {
                     // ignore everything but class files in the jar.
                     return;
                   }
 
-                  String classpath = entry.getRelativePath().replaceAll("\\.class$", "");
-
-                  if (translatorFunction.apply(classpath) != null) {
-                    builder.put(dexStore, translatorFunction.apply(classpath));
+                  String classpath = relativePath.substring(0, relativePath.length() - 6);
+                  String translated = translatorFunction.apply(classpath);
+                  if (translated != null) {
+                    builder.put(dexStore, translated);
                   }
                 }
               });
@@ -336,7 +335,7 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
     apkModuleGraph.addNode(getRootAPKModule());
 
     if (getSeedConfigMap().isPresent()) {
-      Multimap<BuildTargetType, String> targetToContainingApkModulesMap =
+      Map<BuildTargetType, Set<String>> targetToContainingApkModulesMap =
           mapTargetsToContainingModules();
       generateSharedModules(apkModuleGraph, targetToContainingApkModulesMap, builder);
       // add declared dependencies as well.
@@ -414,108 +413,145 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
    * @return all reachable targets that are not seed targets to the root module
    */
   private ImmutableSet<BuildTargetType> generateRootTargets() {
-    ImmutableSet.Builder<BuildTargetType> rootTargetsBuilder = new ImmutableSet.Builder<>();
-    if (!targetGraph.isEmpty()) {
-      Set<HasBuildTargetAndBuildDeps<BuildTargetType>> rootNodes = new HashSet<>();
-      rootNodes.add(targetGraph.get(target));
-      if (denylistModules.isPresent()) {
-        for (BuildTargetType targetModule : denylistModules.get()) {
-          rootNodes.add(targetGraph.get(targetModule));
-          rootTargetsBuilder.add(targetModule);
+    if (targetGraph.isEmpty()) {
+      return ImmutableSet.of();
+    }
+    Set<BuildTargetType> rootTargets = new HashSet<>();
+    Set<HasBuildTargetAndBuildDeps<BuildTargetType>> visited = new HashSet<>();
+    ArrayDeque<HasBuildTargetAndBuildDeps<BuildTargetType>> queue = new ArrayDeque<>();
+    HasBuildTargetAndBuildDeps<BuildTargetType> rootNode = targetGraph.get(target);
+    if (visited.add(rootNode)) {
+      queue.add(rootNode);
+    }
+    if (denylistModules.isPresent()) {
+      for (BuildTargetType targetModule : denylistModules.get()) {
+        HasBuildTargetAndBuildDeps<BuildTargetType> node = targetGraph.get(targetModule);
+        if (visited.add(node)) {
+          queue.add(node);
+        }
+        rootTargets.add(targetModule);
+      }
+    }
+    Map<BuildTargetType, String> seedTargetMap =
+        getSeedConfigMap().isPresent() ? getSeedTargetMap().get() : null;
+    while (!queue.isEmpty()) {
+      HasBuildTargetAndBuildDeps<BuildTargetType> node = Objects.requireNonNull(queue.poll());
+      for (BuildTargetType depTarget : node.getBuildDeps()) {
+        if (seedTargetMap == null || !seedTargetMap.containsKey(depTarget)) {
+          HasBuildTargetAndBuildDeps<BuildTargetType> depNode = targetGraph.get(depTarget);
+          if (visited.add(depNode)) {
+            queue.add(depNode);
+          }
+          rootTargets.add(depTarget);
         }
       }
-      new AbstractBreadthFirstTraversal<HasBuildTargetAndBuildDeps<BuildTargetType>>(rootNodes) {
-        @Override
-        public Iterable<HasBuildTargetAndBuildDeps<BuildTargetType>> visit(
-            HasBuildTargetAndBuildDeps<BuildTargetType> node) {
-
-          ImmutableSet.Builder<HasBuildTargetAndBuildDeps<BuildTargetType>> depsBuilder =
-              ImmutableSet.builder();
-          for (BuildTargetType depTarget : node.getBuildDeps()) {
-            if (!isSeedTarget(depTarget)) {
-              depsBuilder.add(targetGraph.get(depTarget));
-              rootTargetsBuilder.add(depTarget);
-            }
-          }
-          return depsBuilder.build();
-        }
-      }.start();
     }
-    return rootTargetsBuilder.build();
+    return ImmutableSet.copyOf(rootTargets);
   }
 
   /**
-   * For each seed target, find its reachable targets and mark them in a multimap as being reachable
-   * by that module for later sorting into exclusive and shared targets
+   * For each seed target, find its reachable targets and mark them in a map as being reachable by
+   * that module for later sorting into exclusive and shared targets
    *
-   * @return the Multimap containing targets and the seed modules that contain them
+   * @return the Map containing targets and the seed modules that contain them
    */
-  private Multimap<BuildTargetType, String> mapTargetsToContainingModules() {
+  private Map<BuildTargetType, Set<String>> mapTargetsToContainingModules() {
     final DirectedAcyclicGraph<String> declaredDependencies = getDeclaredDependencyGraph();
     final DirectedAcyclicGraph.Builder<String> moduleGraph = DirectedAcyclicGraph.serialBuilder();
-    Multimap<BuildTargetType, String> targetToContainingApkModuleNameMap =
-        MultimapBuilder.treeKeys().treeSetValues().build();
+    final ImmutableSet<BuildTargetType> rootTargets = rootTargetsSupplier.get();
+    final ImmutableMap<BuildTargetType, String> seedTargetMap = getSeedTargetMap().get();
+    Map<BuildTargetType, Set<String>> targetToContainingApkModuleNameMap = new HashMap<>();
+
     for (Map.Entry<String, ImmutableList<BuildTargetType>> seedConfig :
         getSeedConfigMap().get().entrySet()) {
       final String seedModuleName = seedConfig.getKey();
+      Set<HasBuildTargetAndBuildDeps<BuildTargetType>> visited = new HashSet<>();
+      ArrayDeque<HasBuildTargetAndBuildDeps<BuildTargetType>> queue = new ArrayDeque<>();
+
       for (BuildTargetType seedTarget : seedConfig.getValue()) {
-        final Set<BuildTargetType> seedBuildDeps = targetGraph.get(seedTarget).getBuildDeps();
-        targetToContainingApkModuleNameMap.put(seedTarget, seedModuleName);
-        new AbstractBreadthFirstTraversal<HasBuildTargetAndBuildDeps<BuildTargetType>>(
-            targetGraph.get(seedTarget)) {
-          @Override
-          public ImmutableSet<HasBuildTargetAndBuildDeps<BuildTargetType>> visit(
-              HasBuildTargetAndBuildDeps<BuildTargetType> node) {
-            ImmutableSet.Builder<HasBuildTargetAndBuildDeps<BuildTargetType>> depsBuilder =
-                ImmutableSet.builder();
-            for (final BuildTargetType depTarget : node.getBuildDeps()) {
-              final String depTargetModuleName = getSeedModule(depTarget);
-              if (depTargetModuleName != null) {
-                moduleGraph.addNode(depTargetModuleName);
-              }
-              if (!rootTargetsSupplier.get().contains(depTarget)) {
-                if (isSeedTarget(depTarget)) {
-                  if (depTargetModuleName != null
-                      && depTargetModuleName != seedModuleName
-                      && seedBuildDeps.contains(depTarget)) {
-                    // Mark depTargetModuleName as a dependency of seedModuleName
-                    moduleGraph.addEdge(seedModuleName, depTargetModuleName);
-                  }
-                } else {
-                  depsBuilder.add(targetGraph.get(depTarget));
-                  targetToContainingApkModuleNameMap.put(depTarget, seedModuleName);
-                }
-              }
+        HasBuildTargetAndBuildDeps<BuildTargetType> seedNode = targetGraph.get(seedTarget);
+        targetToContainingApkModuleNameMap
+            .computeIfAbsent(seedTarget, k -> new HashSet<>(4))
+            .add(seedModuleName);
+        for (final BuildTargetType depTarget : seedNode.getBuildDeps()) {
+          final String depTargetModuleName = seedTargetMap.get(depTarget);
+          if (depTargetModuleName != null) {
+            moduleGraph.addNode(depTargetModuleName);
+            if (!rootTargets.contains(depTarget) && !depTargetModuleName.equals(seedModuleName)) {
+              moduleGraph.addEdge(seedModuleName, depTargetModuleName);
             }
-            return depsBuilder.build();
           }
-        }.start();
+        }
+        if (visited.add(seedNode)) {
+          queue.add(seedNode);
+        }
+      }
+
+      while (!queue.isEmpty()) {
+        HasBuildTargetAndBuildDeps<BuildTargetType> node = Objects.requireNonNull(queue.poll());
+        for (final BuildTargetType depTarget : node.getBuildDeps()) {
+          final String depTargetModuleName = seedTargetMap.get(depTarget);
+          if (depTargetModuleName != null) {
+            moduleGraph.addNode(depTargetModuleName);
+          } else if (!rootTargets.contains(depTarget)) {
+            targetToContainingApkModuleNameMap
+                .computeIfAbsent(depTarget, k -> new HashSet<>(4))
+                .add(seedModuleName);
+            HasBuildTargetAndBuildDeps<BuildTargetType> depNode = targetGraph.get(depTarget);
+            if (visited.add(depNode)) {
+              queue.add(depNode);
+            }
+          }
+        }
       }
     }
     undeclaredDependencies.addAll(getUndeclaredDeps(moduleGraph.build(), declaredDependencies));
 
-    // Now to generate the minimal covers of APKModules for each set of APKModules that contain
-    // a buildTarget
-    Multimap<BuildTargetType, String> targetModuleEntriesToRemove =
-        MultimapBuilder.treeKeys().treeSetValues().build();
-    for (BuildTargetType key : targetToContainingApkModuleNameMap.keySet()) {
-      Collection<String> modulesForTarget = targetToContainingApkModuleNameMap.get(key);
-      new AbstractBreadthFirstTraversal<String>(modulesForTarget) {
-        @Override
-        public Iterable<String> visit(String moduleName) throws RuntimeException {
-          Collection<String> dependentModules =
-              declaredDependencies.getIncomingNodesFor(moduleName);
-          for (String dependent : dependentModules) {
-            if (modulesForTarget.contains(dependent)) {
-              targetModuleEntriesToRemove.put(key, dependent);
+    // Precompute transitive dependents for each declared module once, then prune covered modules
+    // per multi-module target in O(k) without allocating per-target BFS objects.
+    Map<String, Set<String>> transitiveDependents = new HashMap<>();
+    for (String moduleName : declaredDependencies.getNodes()) {
+      Set<String> dependents = new HashSet<>();
+      ArrayDeque<String> queue = new ArrayDeque<>();
+      for (String incoming : declaredDependencies.getIncomingNodesFor(moduleName)) {
+        if (dependents.add(incoming)) {
+          queue.add(incoming);
+        }
+      }
+      while (!queue.isEmpty()) {
+        String curr = Objects.requireNonNull(queue.poll());
+        for (String incoming : declaredDependencies.getIncomingNodesFor(curr)) {
+          if (dependents.add(incoming)) {
+            queue.add(incoming);
+          }
+        }
+      }
+      if (!dependents.isEmpty()) {
+        transitiveDependents.put(moduleName, dependents);
+      }
+    }
+
+    if (!transitiveDependents.isEmpty()) {
+      List<String> toRemove = new ArrayList<>();
+      for (Set<String> modulesForTarget : targetToContainingApkModuleNameMap.values()) {
+        if (modulesForTarget.size() <= 1) {
+          continue;
+        }
+        toRemove.clear();
+        for (String moduleName : modulesForTarget) {
+          Set<String> dependents = transitiveDependents.get(moduleName);
+          if (dependents != null) {
+            for (String candidate : modulesForTarget) {
+              if (dependents.contains(candidate)) {
+                toRemove.add(candidate);
+              }
             }
           }
-          return dependentModules;
         }
-      }.start();
-    }
-    for (Map.Entry<BuildTargetType, String> entryToRemove : targetModuleEntriesToRemove.entries()) {
-      targetToContainingApkModuleNameMap.remove(entryToRemove.getKey(), entryToRemove.getValue());
+        if (!toRemove.isEmpty()) {
+          modulesForTarget.removeAll(toRemove);
+        }
+      }
     }
     return targetToContainingApkModuleNameMap;
   }
@@ -563,7 +599,7 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
    */
   private void generateSharedModules(
       MutableDirectedGraph<APKModule> apkModuleGraph,
-      Multimap<BuildTargetType, String> targetToContainingApkModulesMap,
+      Map<BuildTargetType, Set<String>> targetToContainingApkModulesMap,
       Map<APKModule, ImmutableSet.Builder<BuildTargetType>> builder) {
 
     // Sort the module-covers of all targets to determine shared module names.
@@ -589,14 +625,15 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
                 return 0;
               }
             });
-    for (Map.Entry<BuildTargetType, Collection<String>> entry :
-        targetToContainingApkModulesMap.asMap().entrySet()) {
-      TreeSet<String> containingModuleSet = new TreeSet<>(entry.getValue());
-      sortedContainingModuleSets.add(containingModuleSet);
+    Set<Set<String>> uniqueCovers = new HashSet<>();
+    for (Set<String> moduleSet : targetToContainingApkModulesMap.values()) {
+      if (uniqueCovers.add(moduleSet)) {
+        sortedContainingModuleSets.add(new TreeSet<>(moduleSet));
+      }
     }
 
     // build modules based on all entries.
-    Map<ImmutableSet<String>, APKModule> combinedModuleHashToModuleMap = new HashMap<>();
+    Map<Set<String>, APKModule> combinedModuleHashToModuleMap = new HashMap<>();
     final Set<String> hashedSharedModuleSet = new HashSet<>();
     for (TreeSet<String> moduleCover : sortedContainingModuleSets) {
       final List<String> moduleCoverList = new ArrayList<>(moduleCover);
@@ -616,27 +653,16 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
       combinedModuleHashToModuleMap.put(ImmutableSet.copyOf(moduleCover), module);
     }
 
-    // add Targets per module;
-    for (Map.Entry<BuildTargetType, Collection<String>> entry :
-        targetToContainingApkModulesMap.asMap().entrySet()) {
-      ImmutableSet<String> containingModuleSet = ImmutableSet.copyOf(entry.getValue());
-      for (Map.Entry<ImmutableSet<String>, APKModule> existingEntry :
-          combinedModuleHashToModuleMap.entrySet()) {
-        if (existingEntry.getKey().equals(containingModuleSet)) {
-          APKModule key = existingEntry.getValue();
-          if (!builder.containsKey(key)) {
-            builder.put(key, new ImmutableSet.Builder<>());
-          }
-          Objects.requireNonNull(builder.get(key)).add(entry.getKey());
-          break;
-        }
-      }
+    // add Targets per module via O(1) map lookup.
+    for (Map.Entry<BuildTargetType, Set<String>> entry :
+        targetToContainingApkModulesMap.entrySet()) {
+      APKModule key = Objects.requireNonNull(combinedModuleHashToModuleMap.get(entry.getValue()));
+      builder.computeIfAbsent(key, k -> new ImmutableSet.Builder<>()).add(entry.getKey());
     }
 
     // Find the seed modules and add them to the graph
     Map<String, APKModule> seedModules = new HashMap<>();
-    for (Map.Entry<ImmutableSet<String>, APKModule> entry :
-        combinedModuleHashToModuleMap.entrySet()) {
+    for (Map.Entry<Set<String>, APKModule> entry : combinedModuleHashToModuleMap.entrySet()) {
       if (entry.getKey().size() == 1) {
         APKModule seed = entry.getValue();
         apkModuleGraph.addNode(seed);
@@ -646,8 +672,7 @@ public class APKModuleGraph<BuildTargetType extends Comparable<BuildTargetType>>
     }
 
     // Find the shared modules and add them to the graph
-    for (Map.Entry<ImmutableSet<String>, APKModule> entry :
-        combinedModuleHashToModuleMap.entrySet()) {
+    for (Map.Entry<Set<String>, APKModule> entry : combinedModuleHashToModuleMap.entrySet()) {
       if (entry.getKey().size() > 1) {
         APKModule shared = entry.getValue();
         apkModuleGraph.addNode(shared);

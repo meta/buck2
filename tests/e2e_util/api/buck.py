@@ -875,6 +875,7 @@ class Buck(Executable):
             stderr: str,
         ) -> BuckException:
             return BuckException(
+                # pyrefly: ignore [string-as-iterable]
                 cmd_to_run,
                 working_dir,
                 env,

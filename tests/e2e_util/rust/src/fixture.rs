@@ -500,12 +500,6 @@ impl BuckTest {
             "BUCK2_TEST_EXTRA_EXTERNAL_CONFIG".into(),
             extra_config_path.into_os_string(),
         );
-        let settings_home_dir = base_dir.join("settings_home");
-        fs::create_dir(&settings_home_dir)?;
-        env.insert(
-            "BUCK2_TEST_SETTINGS_HOME_DIR".into(),
-            settings_home_dir.into_os_string(),
-        );
 
         let mut buck = Buck::new(
             PathBuf::from(executable),

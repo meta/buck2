@@ -9,26 +9,26 @@
 def _test_impl(ctx: AnalysisContext) -> list[Provider]:
     out = ctx.actions.declare_output("out", has_content_based_path = False)
     ctx.actions.run(
-        ["fbpython", "-c", "import time, sys; time.sleep(999999); open(sys.argv[1],'w')", out.as_output()],
+        [
+            "fbpython",
+            "-c",
+            "import pathlib, socket, sys\nwith socket.create_connection(('127.0.0.1', int(sys.argv[1]))) as gate:\n    gate.recv(1)\npathlib.Path(sys.argv[2]).touch()",
+            ctx.attrs.port,
+            out.as_output(),
+        ],
         category = "test",
         identifier = "id",
+        local_only = True,
     )
-
     return [DefaultInfo(out)]
 
 test = rule(
     impl = _test_impl,
-    attrs = {},
+    attrs = {"port": attrs.string()},
 )
 
 def _short_test_impl(ctx: AnalysisContext) -> list[Provider]:
-    out = ctx.actions.declare_output("out", has_content_based_path = False)
-    ctx.actions.run(
-        ["fbpython", "-c", "import time, sys; time.sleep(0.1); open(sys.argv[1],'w')", out.as_output()],
-        category = "test",
-        identifier = "id",
-    )
-
+    out = ctx.actions.write("out", "done", has_content_based_path = False)
     return [DefaultInfo(out)]
 
 short_test = rule(

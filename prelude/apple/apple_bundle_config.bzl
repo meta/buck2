@@ -6,11 +6,17 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//utils:buckconfig.bzl", "read_bool")
+load("@prelude//utils:buckconfig.bzl", "read_bool", "read_string")
 load(":apple_code_signing_types.bzl", "CodeSignConfiguration")
 
+# Read keys through these helpers, not with `read_root_config()` and constant arguments:
+# buck2 runs such a call when it compiles this file, which makes the key a dependency of
+# every package that loads the prelude, not only of the packages that call the macros.
 def _read_bool(config: str, default: [None, bool] = None) -> [None, bool]:
     return read_bool("apple", config, default = default, required = False, root_cell = True)
+
+def _read_string(config: str) -> [None, str]:
+    return read_string("apple", config, root_cell = True)
 
 def _get_code_signing_configuration() -> str:
     is_dry_run = _read_bool("dry_run_code_signing", False)
@@ -36,13 +42,13 @@ def _get_code_signing_configuration() -> str:
 
 def apple_bundle_config() -> dict[str, typing.Any]:
     return {
-        "_bundling_cache_buster": read_root_config("apple", "bundling_cache_buster", None),
+        "_bundling_cache_buster": _read_string("bundling_cache_buster"),
         "_bundling_log_file_enabled": _read_bool("bundling_log_file_enabled", True),
-        "_bundling_log_file_level": read_root_config("apple", "bundling_log_file_level", None),
+        "_bundling_log_file_level": _read_string("bundling_log_file_level"),
         "_code_signing_configuration": _get_code_signing_configuration(),
-        "_codesign_command_override": read_root_config("apple", "codesign_command_override", None),
-        "_codesign_identities_command_override": read_root_config("apple", "codesign_identities_command_override", None),
-        "_codesign_type": read_root_config("apple", "codesign_type_override", None),
+        "_codesign_command_override": _read_string("codesign_command_override"),
+        "_codesign_identities_command_override": _read_string("codesign_identities_command_override"),
+        "_codesign_type": _read_string("codesign_type_override"),
         "_compile_resources_locally_override": _read_bool("compile_resources_locally_override"),
         "_embed_provisioning_profile_when_adhoc_code_signing": _read_bool("embed_provisioning_profile_when_adhoc_code_signing"),
         "_fast_adhoc_signing_probe_enabled": _read_bool("fast_adhoc_signing_probe_enabled", True),

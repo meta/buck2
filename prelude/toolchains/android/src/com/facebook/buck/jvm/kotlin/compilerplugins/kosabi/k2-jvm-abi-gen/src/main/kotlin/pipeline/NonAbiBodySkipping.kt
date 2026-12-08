@@ -237,9 +237,10 @@ internal class DeferredResolution(
             element: FirElementWithResolveState,
             toPhase: FirResolvePhase,
         ) {
-          if (toPhase < FirResolvePhase.IMPLICIT_TYPES_BODY_RESOLVE && !resolveWholeOnRead) return
+          val wholeOnRead = resolveWholeOnRead && depth == 0
+          if (toPhase < FirResolvePhase.IMPLICIT_TYPES_BODY_RESOLVE && !wholeOnRead) return
           val path = (element as? FirDeclaration)?.let { fileOf[it] } ?: return
-          if (toPhase >= FirResolvePhase.BODY_RESOLVE || resolveWholeOnRead) {
+          if (toPhase >= FirResolvePhase.BODY_RESOLVE || wholeOnRead) {
             resolve(listOf(path))
           } else {
             resolveImplicitTypes(path)
@@ -287,8 +288,26 @@ internal class DeferredResolution(
   /**
    * Once set (before fir2ir), any lazy resolution of a deferred declaration resolves its file
    * whole: fir2ir reads the bodies of the declarations it converts, such as property initializers.
+   * A read made while a deferred file is being resolved, or inside [withoutWholeReads], resolves
+   * only what it asks for: a body resolve reads the signatures of other files, never their bodies,
+   * and resolving another file whole inside one can fail its data-flow analysis.
    */
   var resolveWholeOnRead = false
+
+  /** How many resolutions, or [withoutWholeReads] blocks, are running. */
+  private var depth = 0
+
+  /** Runs [block] with [resolveWholeOnRead] reads resolving only the phase they ask for. */
+  fun <T> withoutWholeReads(block: () -> T): T = nested(block)
+
+  private inline fun <T> nested(block: () -> T): T {
+    depth++
+    try {
+      return block()
+    } finally {
+      depth--
+    }
+  }
 
   /**
    * Runs on each file [resolve] resolves whole once [resolveWholeOnRead] is set (fir2ir reads it).
@@ -323,7 +342,7 @@ internal class DeferredResolution(
     val files = paths.mapNotNull { pendingBodies.remove(it) }
     if (files.isEmpty()) return
     files.forEach { emptyNonAbiBodies(it.declarations) }
-    session.resolveBodies(files, scopeSession, returnTypeCalculator)
+    nested { session.resolveBodies(files, scopeSession, returnTypeCalculator) }
     if (resolveWholeOnRead) files.forEach(onResolvedWhole)
   }
 
@@ -331,12 +350,14 @@ internal class DeferredResolution(
     val processor = phase.createCompilerProcessorByPhase(session, scopeSession)
     processor.beforePhase()
     try {
-      when (processor) {
-        is FirTransformerBasedResolveProcessor ->
-            for (file in files) {
-              withFileAnalysisExceptionWrapping(file) { processor.processFile(file) }
-            }
-        is FirGlobalResolveProcessor -> processor.process(files)
+      nested {
+        when (processor) {
+          is FirTransformerBasedResolveProcessor ->
+              for (file in files) {
+                withFileAnalysisExceptionWrapping(file) { processor.processFile(file) }
+              }
+          is FirGlobalResolveProcessor -> processor.process(files)
+        }
       }
     } finally {
       processor.afterPhase()

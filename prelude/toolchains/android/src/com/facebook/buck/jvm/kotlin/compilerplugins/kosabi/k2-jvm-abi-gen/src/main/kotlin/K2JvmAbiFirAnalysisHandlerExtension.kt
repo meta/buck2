@@ -785,17 +785,20 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     // A mixed module's javac step reads the classes of the Kotlin stand-ins that its Java sources
     // and the Java stand-ins reference (standInClassesDir).
-    val irInput =
-        standIns.forIr(
-            analysisResults,
-            pipeline.inlineBodies.keptStandInPaths,
-            alsoKeptPaths =
-                if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) == null) {
-                  emptySet()
-                } else {
-                  javaReferencedStandIns(analysisResults)
-                },
-        )
+    // forIr reads the member scopes of the stand-in classes left out of IR, not their bodies.
+    val forIr = {
+      standIns.forIr(
+          analysisResults,
+          pipeline.inlineBodies.keptStandInPaths,
+          alsoKeptPaths =
+              if (configuration.get(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR) == null) {
+                emptySet()
+              } else {
+                javaReferencedStandIns(analysisResults)
+              },
+      )
+    }
+    val irInput = deferredStandIns?.withoutWholeReads(forIr) ?: forIr()
     val (moduleFragment, components, pluginContext, irActualizedResult, _, symbolTable) =
         irInput.convertToIrAndActualizeForJvmCompat(
             extensions,

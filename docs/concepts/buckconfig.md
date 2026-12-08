@@ -143,7 +143,7 @@ line; the one exception is a section header, where ` #` (a space followed by
 Buck2 does not define a list syntax; a value is a single string, and each key
 that holds a list splits it in its own way. Most of the keys that Buck2 itself
 reads as lists are comma-separated, and for most of those a space after a comma
-becomes part of the next item: write `BUCK.v2,BUCK`, not `BUCK.v2, BUCK`.
+becomes part of the next item: write `TARGETS,BUCK`, not `TARGETS, BUCK`.
 `[parser] target_platform_detector_spec`, shown above, is separated by
 whitespace instead. Keys read by Starlark code with `read_config` get the whole
 string and split it however they like; the prelude's keys are mostly

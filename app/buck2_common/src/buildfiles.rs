@@ -28,7 +28,7 @@ use crate::legacy_configs::dice::HasLegacyConfigs;
 use crate::legacy_configs::key::BuckconfigKeyRef;
 use crate::legacy_configs::view::LegacyBuckConfigView;
 
-const DEFAULT_BUILDFILES: &[&str] = &["BUCK.v2", "BUCK"];
+const DEFAULT_BUILDFILES: &[&str] = &["BUCK"];
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -196,7 +196,7 @@ mod tests {
             .parse_single_cell_with_file_ops(CellName::testing_new("root"), &mut file_ops)
             .await?;
         assert_eq!(
-            vec!["BUCK.v2", "BUCK"],
+            vec!["BUCK"],
             parse_buildfile_name(&config)?
                 .iter()
                 .map(|f| f.as_str())

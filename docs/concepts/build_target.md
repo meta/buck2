@@ -35,10 +35,10 @@ A fully-qualified build target has three components:
 
 Note that the name of the build file itself—usually BUCK—does _not_ occur in the
 build target. A package has exactly one build file, so it is unnecessary to
-include the name in the target. The names that Buck2 accepts for build files
-are `BUCK.v2` and `BUCK` by default, and each cell can change them with the
-`[buildfile].name` entry of its `.buckconfig`. When a directory has files with
-several of the names, Buck2 reads the one listed first. A fully-qualified build
+include the name in the target. Buck2 accepts the name `BUCK` for build files
+by default, and each cell can list other names in the `[buildfile].name` entry
+of its `.buckconfig`. When a directory has files with several of the names,
+Buck2 reads the one listed first. A fully-qualified build
 target has this form, in which the last part shows the characters that a target
 name can have:
 

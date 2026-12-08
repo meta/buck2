@@ -571,7 +571,7 @@ mod tests {
     fn test_no_build_file_message_default_candidates() {
         let msg = no_build_file_message(candidates_from_config("includes = x"));
         assert!(
-            msg.contains("missing `BUCK` file (also missing alternatives `BUCK.v2`)"),
+            msg.contains("missing `BUCK` file") && !msg.contains("alternatives"),
             "{msg}"
         );
     }

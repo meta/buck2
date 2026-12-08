@@ -80,7 +80,7 @@ identifiers: letters, digits and underscores, not starting with a digit.
 - A cell's build files can have any of the names listed in `buildfile.name` in
   the cell's [buckconfig](glossary.md#buckconfig), separated by commas. When a
   directory has files with several of the names, Buck2 reads the one listed
-  first. Without the setting, the names are `BUCK.v2` and `BUCK`.
+  first. Without the setting, the name is `BUCK`.
 
 ## Cross-referencing (source files & packages)
 

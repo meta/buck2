@@ -582,9 +582,20 @@ def render(r: Resolved, repos: Repos, package: str, deps_file: str) -> str:
             + _deps_attr("exported_deps", labels)
             + ")\n"
         )
-    ext = "aar" if r.packaging == "aar" else "jar"
     repo = repos.repo_of(r.group, r.artifact, r.version)
     coords = f"mvn:{repo}:{r.group}:{r.artifact}"
+    if r.packaging == "apk":
+        binary = f"{r.artifact}-{r.version}.apk"
+        sha1 = _sha1(repos, r, binary)
+        if sha1 is None:
+            raise SystemExit(f"error: no {binary} for {r.group}:{r.artifact}:{r.version}")
+        return (
+            head
+            + "\n# An app, not a library: tests install it, as Gradle's `androidTestUtil` does.\n"
+            + f'remote_file(\n    name = "{r.artifact}",\n    out = "{binary}",\n    sha1 = "{sha1}",\n'
+            + f'    url = "{coords}:apk:{r.version}",\n    visibility = ["PUBLIC"],\n)\n'
+        )
+    ext = "aar" if r.packaging == "aar" else "jar"
     binary, sources = f"{r.artifact}-{r.version}.{ext}", f"{r.artifact}-{r.version}-sources.jar"
     sha1, sources_sha1 = _sha1(repos, r, binary), _sha1(repos, r, sources)
     if sha1 is None:

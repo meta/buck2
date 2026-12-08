@@ -203,6 +203,18 @@ class RenderTest(unittest.TestCase):
         self.assertIn('java_library(\n    name = "kmp",', text)
         self.assertIn('exported_deps = [\n        "//libs/g/kmp-jvm:kmp-jvm",', text)
 
+    def test_apk_is_a_file(self) -> None:
+        r = FakeRepo()
+        r.add("g", "orchestrator", "1", pom("g", "orchestrator", "1", packaging="apk"), ext="apk")
+        text = self.render(r, "g:orchestrator:1")
+        self.assertIn(
+            'remote_file(\n    name = "orchestrator",\n    out = "orchestrator-1.apk",\n'
+            f'    sha1 = "{hashlib.sha1(b"orchestrator-1.apk").hexdigest()}",\n'
+            f'    url = "mvn:{REPO}:g:orchestrator:apk:1",\n    visibility = ["PUBLIC"],\n)\n',
+            text,
+        )
+        self.assertNotIn("prebuilt", text)
+
 
 class PlatformTest(unittest.TestCase):
     def setUp(self) -> None:

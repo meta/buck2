@@ -51,6 +51,8 @@ How it resolves:
   Gradle. The constraints AndroidX publishes (in each POM's `dependencyManagement`) count too, so
   the AndroidX libraries of one family stay on one version.
 - Test, provided and optional dependencies are left out, as are exclusions.
+- An APK, such as `androidx.test:orchestrator`, gets a `remote_file` of the APK named after the
+  artifact, for tests to install, as Gradle's `androidTestUtil` does.
 - Parent POMs, properties, imported BOMs and version ranges are followed.
 - A BOM in the list raises the versions of the libraries it manages anywhere in the graph, but
   never lowers them. It gets no BUCK file of its own.

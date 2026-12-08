@@ -202,6 +202,8 @@ pub struct DiskStateMaterializer<T: IoHandler + Allocative + 'static = DefaultIo
     materialize_final_artifacts: bool,
     /// Whether a reported root's files are made read-only (`buck2.readonly_outputs`).
     readonly_outputs: bool,
+    /// Whether a link's type, file or directory, is fixed when the link is made, as on Windows.
+    typed_links: bool,
     #[allocative(skip)]
     next_request: AtomicU64,
     #[allocative(skip)]
@@ -349,11 +351,27 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             blocking_executor,
             materialize_final_artifacts: configs.materialize_final_artifacts,
             readonly_outputs: configs.readonly_outputs,
+            typed_links: cfg!(windows),
             next_request: AtomicU64::new(0),
             shared,
             cleaner,
             entries_from_sqlite,
         })
+    }
+
+    /// Types links as Windows does, or not, whatever the platform.
+    #[cfg(test)]
+    pub(crate) fn type_links(&mut self, typed: bool) {
+        self.typed_links = typed;
+    }
+
+    /// The types `roots` gives the links of `root`, where links have types.
+    fn link_types(&self, roots: &PlannedRoots, root: &Root) -> LinkTypes {
+        if self.typed_links {
+            roots.link_types(&root.path, &root.entry)
+        } else {
+            LinkTypes::Untyped
+        }
     }
 
     /// Runs `f` on the processor thread with its state, and hands back what it returns.
@@ -451,6 +469,8 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         &self,
         granted: oneshot::Receiver<Granted>,
         root: &Root,
+        roots: Arc<PlannedRoots>,
+        links: LinkTypes,
         classification: ArtifactClassification,
         info: &Arc<CasDownloadInfo>,
         dispatcher: &EventDispatcher,
@@ -473,19 +493,33 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             }
             return Ok(held.into_guard());
         }
-        // A download of this very content that an earlier holder left running is taken over.
-        // Anything else running near the root is cancelled and waited for first: nothing may be
-        // writing there when this one does.
+        // A download of this very content that an earlier holder left running is taken over, if
+        // its link types serve this request's plan. Anything else running near the root is
+        // cancelled and waited for first: nothing may be writing there when this one does.
         let same = held.tasks.iter().position(|task| {
             task.root() == root.path
                 && !task.is_cancelled()
                 && artifact_metadata_matches_entry(task.entry(), &root.entry)
+                && task.links().serves(&links)
         });
         held.settle_except(same).await;
         if held.tasks.is_empty() {
+            // Only keep the request plan in the running download when Windows link creation
+            // actually needs it, so canceled downloads on Unix or link-free roots do not retain
+            // sibling roots in memory.
+            let download_roots = if !self.typed_links {
+                None
+            } else if matches!(&links, LinkTypes::Typed(typed) if !typed.is_empty()) {
+                Some(roots)
+            } else if contains_external_symlink(&root.entry) {
+                Some(Arc::default())
+            } else {
+                None
+            };
             held.tasks.push(Task::spawn(
                 root.path.clone(),
                 root.entry.dupe(),
+                links,
                 download_task(
                     self.io.dupe(),
                     self.blocking_executor.dupe(),
@@ -494,18 +528,20 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
                     self.sender.dupe(),
                     root.path.clone(),
                     root.entry.dupe(),
+                    download_roots,
                     exclusions,
                     info.dupe(),
                     dispatcher.dupe(),
                 ),
             ));
         }
+        let reported_links = held.tasks[0].links().dupe();
         match finished(held.finish().await) {
             Ok(()) => {
                 self.report(
                     held.guard(),
                     root.entry.dupe(),
-                    LinkTypes::Untyped,
+                    reported_links,
                     classification,
                 )
                 .await
@@ -732,14 +768,21 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         let dispatcher = get_dispatcher();
 
         // One request for the inputs and the outputs, then one future per root.
+        let links: Vec<LinkTypes> = plan
+            .roots
+            .as_slice()
+            .iter()
+            .map(|root| self.link_types(&plan.roots, root))
+            .collect();
         let mut wants: Vec<(ProjectRelativePathBuf, Want)> = plan
             .roots
             .as_slice()
             .iter()
-            .map(|root| {
+            .zip(&links)
+            .map(|(root, links)| {
                 (
                     root.path.clone(),
-                    Want::Content(root.entry.dupe(), LinkTypes::Untyped),
+                    Want::Content(root.entry.dupe(), links.dupe()),
                 )
             })
             .collect();
@@ -747,15 +790,20 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         wants.extend(outputs.into_iter().map(|path| (path, Want::Write)));
         let (mut answers, withdraw) = self.acquire(wants)?;
         let outputs = answers.split_off(plan.roots.as_slice().len());
-        let inputs = join_all(
-            plan.roots
-                .as_slice()
-                .iter()
-                .zip(answers)
-                .map(|(root, answer)| {
-                    self.materialize_root(answer, root, classification, &info, &dispatcher)
-                }),
-        );
+        let answers = answers.into_iter().zip(links);
+        let inputs = join_all(plan.roots.as_slice().iter().zip(answers).map(
+            |(root, (answer, links))| {
+                self.materialize_root(
+                    answer,
+                    root,
+                    plan.roots.dupe(),
+                    links,
+                    classification,
+                    &info,
+                    &dispatcher,
+                )
+            },
+        ));
         let outputs = self.take_all(outputs);
         let (inputs, outputs) = futures::join!(inputs, outputs);
         let outputs = outputs?;
@@ -938,6 +986,12 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         }
         // The download of a content root with nothing excluded and no report at its end: what is
         // there goes, and the content comes from a tracked path, the store or the CAS.
+        let single_root = self.typed_links.then(|| {
+            Arc::new(PlannedRoots::new(vec![Root {
+                path: path.clone(),
+                entry: entry.dupe(),
+            }]))
+        });
         download_task(
             self.io.dupe(),
             self.blocking_executor.dupe(),
@@ -946,6 +1000,7 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
             self.sender.dupe(),
             path,
             entry,
+            single_root,
             Vec::new(),
             Arc::new(CasDownloadInfo::new_tracked(re_use_case)),
             get_dispatcher(),
@@ -1327,6 +1382,7 @@ fn download_task<T: IoHandler>(
     sender: Sender,
     root: ProjectRelativePathBuf,
     entry: ArtifactMetadata,
+    roots: Option<Arc<PlannedRoots>>,
     exclusions: Vec<ProjectRelativePathBuf>,
     info: Arc<CasDownloadInfo>,
     dispatcher: EventDispatcher,
@@ -1444,7 +1500,7 @@ fn download_task<T: IoHandler>(
                 root,
                 Arc::new(ArtifactMaterializationMethod::CasDownload { info }),
                 delta,
-                None,
+                roots,
                 dispatcher,
                 cancellations,
             )
@@ -1454,6 +1510,20 @@ fn download_task<T: IoHandler>(
         maybe_proxy_current_span(parent_span, move || with_dispatcher_async(scope, download))
             .boxed()
     }
+}
+
+/// Whether `entry` is, or contains, an external symlink.
+fn contains_external_symlink(entry: &ArtifactMetadata) -> bool {
+    let mut walk = unordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
+    while let Some((_, entry)) = walk.next() {
+        if matches!(
+            entry,
+            DirectoryEntry::Leaf(ActionDirectoryMember::ExternalSymlink(_))
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A file a root needs on disk.

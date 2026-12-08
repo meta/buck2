@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use allocative::Allocative;
+use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_directory::directory::directory::Directory;
 use buck2_directory::directory::directory_iterator::DirectoryIterator;
@@ -83,6 +84,35 @@ impl PlannedRoots {
                 }
                 DirectoryEntry::Leaf(ActionDirectoryMember::ExternalSymlink(_)) => return None,
             }
+        }
+    }
+
+    /// The types this plan gives the symlinks of `entry` at `root`, or `Untyped` when `entry`
+    /// contains no symlinks.
+    pub(crate) fn link_types(
+        &self,
+        root: &ProjectRelativePath,
+        entry: &ArtifactMetadata,
+    ) -> LinkTypes {
+        let mut has_symlink = false;
+        let mut typed = Vec::new();
+        let mut walk = ordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
+        while let Some((path, entry)) = walk.next() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = entry {
+                has_symlink = true;
+                let path = path.get();
+                let at = root.join(&path);
+                if let Some(link_type) =
+                    self.link_type(at.as_forward_relative_path(), link.target())
+                {
+                    typed.push((path, link_type));
+                }
+            }
+        }
+        if has_symlink {
+            LinkTypes::Typed(typed.into())
+        } else {
+            LinkTypes::Untyped
         }
     }
 

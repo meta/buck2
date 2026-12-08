@@ -2778,7 +2778,9 @@ mod tests {
     }
 
     fn pending_task(p: &str) -> Task {
-        Task::spawn(path(p), file("T"), |_| futures::future::pending().boxed())
+        Task::spawn(path(p), file("T"), LinkTypes::Untyped, |_| {
+            futures::future::pending().boxed()
+        })
     }
 
     fn task_roots(tasks: &[Task]) -> Vec<String> {

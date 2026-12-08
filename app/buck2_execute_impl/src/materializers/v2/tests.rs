@@ -33,6 +33,7 @@ use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::directory::ActionImmutableDirectory;
 use buck2_execute::directory::INTERNER;
+use buck2_execute::directory::new_symlink;
 use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsArgs;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsPolicy;
@@ -113,6 +114,23 @@ fn dir(files: &[(&str, &str)]) -> ArtifactValue {
             .fingerprint(DigestConfig::testing_default().as_directory_serializer())
             .shared(&*INTERNER),
     )
+}
+
+/// An exhaustive directory holding `link`, a symlink to `target`.
+fn dir_with_link(target: &str) -> buck2_error::Result<ArtifactValue> {
+    let mut builder = ActionDirectoryBuilder::empty_exhaustive();
+    builder
+        .insert(
+            ForwardRelativePath::unchecked_new("link"),
+            DirectoryEntry::Leaf(new_symlink(target)?),
+        )
+        .unwrap();
+    builder.mark_uniformly_exhaustive();
+    Ok(ArtifactValue::dir(
+        builder
+            .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+            .shared(&*INTERNER),
+    ))
 }
 
 /// `value`, with a dep region: `dep_path` holding `dep`, under a non-exhaustive scaffold from the
@@ -197,6 +215,36 @@ fn make_slow(
         None,
         None,
     )
+}
+
+/// `made`, with links typed as on Windows or not, whatever the platform.
+fn typing_links(
+    made: (
+        Arc<DiskStateMaterializer<StubIoHandler>>,
+        Arc<StubIoHandler>,
+    ),
+    typed_links: bool,
+) -> (
+    Arc<DiskStateMaterializer<StubIoHandler>>,
+    Arc<StubIoHandler>,
+) {
+    let (mut dm, io) = made;
+    Arc::get_mut(&mut dm)
+        .expect("not shared yet")
+        .type_links(typed_links);
+    (dm, io)
+}
+
+/// `make_slow`, with links typed as on Windows or not, whatever the platform.
+fn make_slow_typing_links(
+    fs: &ProjectRoot,
+    slow: &[(&ProjectRelativePathBuf, Duration)],
+    typed_links: bool,
+) -> (
+    Arc<DiskStateMaterializer<StubIoHandler>>,
+    Arc<StubIoHandler>,
+) {
+    typing_links(make_slow(fs, slow), typed_links)
 }
 
 fn make_with_io(
@@ -766,6 +814,191 @@ async fn test_a_dropped_request_hands_its_download_to_the_next() -> buck2_error:
         assert!(dm.has_artifact_at(p).await?);
         drop(second);
         abort(dm);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_a_handed_over_download_restarts_when_the_plans_type_its_links_differently()
+-> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        // `pkg/link` points at `payload`.
+        let (pkg, payload) = (path("buck-out/v2/gen/pkg"), path("buck-out/v2/gen/payload"));
+        let links = dir_with_link("../payload")?;
+        let directory = || dir(&[("child", "C")]);
+        for (typed_links, case, wanted_first, wanted_second, downloads) in [
+            // The first request's directory link suits the second.
+            (
+                true,
+                "a directory, then another",
+                Some(directory()),
+                Some(dir(&[("other", "O")])),
+                1,
+            ),
+            // The first request's directory link would not suit the second.
+            (
+                true,
+                "a directory, then a file",
+                Some(directory()),
+                Some(file("P")),
+                2,
+            ),
+            // The second request leaves the link to the disk, so the first request's typed
+            // download is adopted.
+            (true, "a file, then nothing", Some(file("P")), None, 1),
+            // The first request left the link to the disk, so it does not serve a typed plan.
+            (
+                true,
+                "nothing, then a directory",
+                None,
+                Some(directory()),
+                2,
+            ),
+            // A link without a type suits any target.
+            (
+                false,
+                "a directory, then a file",
+                Some(directory()),
+                Some(file("P")),
+                1,
+            ),
+        ] {
+            let temp = ProjectRootTemp::new()?;
+            let (dm, io) = make_slow_typing_links(temp.path(), &[(&pkg, SLOW)], typed_links);
+
+            let first = tokio::spawn({
+                let dm = dm.dupe();
+                let mut wants = vec![(pkg.clone(), links.dupe())];
+                wants.extend(wanted_first.map(|wanted| (payload.clone(), wanted)));
+                async move { materialize_held(&dm, wants).await }
+            });
+            sleep(A_BIT).await;
+            let second = tokio::spawn({
+                let dm = dm.dupe();
+                let mut wants = vec![(pkg.clone(), links.dupe())];
+                wants.extend(wanted_second.map(|wanted| (payload.clone(), wanted)));
+                async move { materialize_held(&dm, wants).await }
+            });
+            sleep(A_BIT).await;
+            first.abort();
+            let second = second.await.unwrap()?;
+            assert_eq!(
+                io.take_log()
+                    .into_iter()
+                    .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                    .count(),
+                downloads,
+                "`pkg` downloads when the requests want {case} at `payload`, links typed: {typed_links}"
+            );
+            drop(second);
+            // Adopting a typed task under an untyped-target plan must still record the task's
+            // actual link type so a later request with the opposite type re-downloads.
+            if case == "a file, then nothing" {
+                let third = materialize_held(
+                    &dm,
+                    vec![(pkg.clone(), links.dupe()), (payload.clone(), directory())],
+                )
+                .await?;
+                assert_eq!(
+                    io.take_log()
+                        .into_iter()
+                        .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                        .count(),
+                    1,
+                    "adopted file link should re-download when a later request wants a directory"
+                );
+                drop(third);
+            }
+            abort(dm);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_a_finished_download_is_read_only_by_requests_that_type_its_links_alike()
+-> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        // `pkg/link` points at `payload`, which the first request wants as a directory.
+        let (pkg, payload) = (path("buck-out/v2/gen/pkg"), path("buck-out/v2/gen/payload"));
+        let links = dir_with_link("../payload")?;
+        for (typed_links, case, wanted_second, downloads) in [
+            // The first request's directory link suits the second.
+            (true, "another directory", Some(dir(&[("other", "O")])), 1),
+            // The first request's directory link would not suit the second.
+            (true, "a file", Some(file("P")), 2),
+            // The second request leaves the link's type to the disk, so any link suits it.
+            (true, "nothing", None, 1),
+            // A link without a type suits any target.
+            (false, "a file", Some(file("P")), 1),
+        ] {
+            let temp = ProjectRootTemp::new()?;
+            let (dm, io) = make_slow_typing_links(temp.path(), &[], typed_links);
+            for wanted in [Some(dir(&[("child", "C")])), wanted_second] {
+                let mut wants = vec![(pkg.clone(), links.dupe())];
+                wants.extend(wanted.map(|wanted| (payload.clone(), wanted)));
+                drop(materialize_held(&dm, wants).await?);
+            }
+            assert_eq!(
+                io.take_log()
+                    .into_iter()
+                    .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                    .count(),
+                downloads,
+                "`pkg` downloads when the second request wants {case} at `payload`, links typed: {typed_links}"
+            );
+            abort(dm);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn test_a_restart_keeps_the_types_of_a_downloads_links() -> buck2_error::Result<()> {
+    ignore_stack_overflow_checks_for_future(async {
+        // `pkg/link` points at `payload`, which the first daemon's request wants as a directory.
+        let (pkg, payload) = (path("buck-out/v2/gen/pkg"), path("buck-out/v2/gen/payload"));
+        let links = dir_with_link("../payload")?;
+        for (typed_links, case, wanted_second, downloads) in [
+            // The directory link from before the restart suits the second request.
+            (true, "another directory", Some(dir(&[("other", "O")])), 0),
+            // The directory link from before the restart would not suit the second request.
+            (true, "a file", Some(file("P")), 1),
+            // The second request leaves the link's type to the disk, so any link suits it.
+            (true, "nothing", None, 0),
+            // A link without a type suits any target.
+            (false, "a file", Some(file("P")), 0),
+        ] {
+            let temp = ProjectRootTemp::new()?;
+            let fs = temp.path().dupe();
+            let (db, _) = testing_materializer_state_sqlite_db(&fs, versions(), metadata(), None)?;
+            let (dm, _io) = typing_links(make(&fs, Some(db), None), typed_links);
+            let wants = vec![
+                (pkg.clone(), links.dupe()),
+                (payload.clone(), dir(&[("child", "C")])),
+            ];
+            drop(materialize_held(&dm, wants).await?);
+            abort(dm);
+
+            let (db, state) =
+                testing_materializer_state_sqlite_db(&fs, versions(), metadata(), None)?;
+            let (dm, io) = typing_links(make(&fs, Some(db), Some(state?)), typed_links);
+            let mut wants = vec![(pkg.clone(), links.dupe())];
+            wants.extend(wanted_second.map(|wanted| (payload.clone(), wanted)));
+            drop(materialize_held(&dm, wants).await?);
+            assert_eq!(
+                io.take_log()
+                    .into_iter()
+                    .filter(|entry| *entry == (Op::Materialize, pkg.clone()))
+                    .count(),
+                downloads,
+                "`pkg` downloads after a restart when the request wants {case} at `payload`, links typed: {typed_links}"
+            );
+            abort(dm);
+        }
         Ok(())
     })
     .await

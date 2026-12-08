@@ -387,8 +387,14 @@ pub struct BuckCommand<'a> {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
     rel_cwd: Option<PathBuf>,
-    stdin: Option<Vec<u8>>,
+    stdin: Option<Stdin>,
     invocation_record: bool,
+}
+
+/// What a command reads from its stdin.
+enum Stdin {
+    Input(Vec<u8>),
+    File(std::fs::File),
 }
 
 pub(crate) struct Prepared {
@@ -414,7 +420,13 @@ impl<'a> BuckCommand<'a> {
 
     /// Writes `input` to the command's stdin. Without it, stdin is empty.
     pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
-        self.stdin = Some(input.into());
+        self.stdin = Some(Stdin::Input(input.into()));
+        self
+    }
+
+    /// Gives the command the open `file` as its stdin.
+    pub fn stdin_file(mut self, file: std::fs::File) -> Self {
+        self.stdin = Some(Stdin::File(file));
         self
     }
 
@@ -507,17 +519,18 @@ impl<'a> BuckCommand<'a> {
                 .unwrap_or_else(|e| panic!("Could not create `{}`: {e}", parent.display()));
         }
 
+        let (stdin, input) = match self.stdin {
+            None => (Stdio::null(), None),
+            Some(Stdin::Input(input)) => (Stdio::piped(), Some(input)),
+            Some(Stdin::File(file)) => (Stdio::from(file), None),
+        };
         let mut command = tokio::process::Command::new(&prepared.argv[0]);
         command
             .args(&prepared.argv[1..])
             .current_dir(&prepared.cwd)
             .env_clear()
             .envs(&prepared.env)
-            .stdin(if self.stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -527,7 +540,7 @@ impl<'a> BuckCommand<'a> {
                 prepared.argv[0].to_string_lossy()
             )
         });
-        let stdin = self.stdin.map(|input| {
+        let stdin = input.map(|input| {
             let mut pipe = child.stdin.take().expect("stdin is piped");
             tokio::spawn(async move {
                 // buck2 may exit without reading all of it, which is not this command's failure.

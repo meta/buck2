@@ -142,6 +142,8 @@ use crate::materializers::deferred::io_handler::IoHandler;
 use crate::materializers::v2::clean_stale::Cleaner;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::index::DigestIndex;
+use crate::materializers::v2::symlink_targets::PlannedRoots;
+use crate::materializers::v2::symlink_targets::Root;
 use crate::materializers::v2::task::Outcome;
 use crate::materializers::v2::task::Task;
 use crate::materializers::v2::tree::DiskTree;
@@ -717,23 +719,31 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         // One request for the inputs and the outputs, then one future per root.
         let mut wants: Vec<(ProjectRelativePathBuf, Want)> = plan
             .roots
+            .as_slice()
             .iter()
             .map(|root| (root.path.clone(), Want::Content(root.entry.dupe())))
             .collect();
         let has_outputs = !outputs.is_empty();
         wants.extend(outputs.into_iter().map(|path| (path, Want::Write)));
         let (mut answers, withdraw) = self.acquire(wants)?;
-        let outputs = answers.split_off(plan.roots.len());
-        let inputs = join_all(plan.roots.iter().zip(answers).map(|(root, answer)| {
-            self.materialize_root(answer, root, classification, &info, &dispatcher)
-        }));
+        let outputs = answers.split_off(plan.roots.as_slice().len());
+        let inputs = join_all(
+            plan.roots
+                .as_slice()
+                .iter()
+                .zip(answers)
+                .map(|(root, answer)| {
+                    self.materialize_root(answer, root, classification, &info, &dispatcher)
+                }),
+        );
         let outputs = self.take_all(outputs);
         let (inputs, outputs) = futures::join!(inputs, outputs);
         let outputs = outputs?;
         withdraw.disarm();
 
-        let mut lease = Vec::with_capacity(plan.roots.len());
-        let mut failures: Vec<Option<MaterializationError>> = Vec::with_capacity(plan.roots.len());
+        let mut lease = Vec::with_capacity(plan.roots.as_slice().len());
+        let mut failures: Vec<Option<MaterializationError>> =
+            Vec::with_capacity(plan.roots.as_slice().len());
         for result in inputs {
             match result {
                 Ok(guard) => {
@@ -1177,14 +1187,6 @@ impl std::fmt::Display for TrackedDisplay {
 
 impl MaterializerEntry for TrackedDisplay {}
 
-/// One path with the entry that is, or is to be, there. Never a non-exhaustive directory: those
-/// are scaffolding around the roots inside them and are split up front.
-#[derive(Debug)]
-struct Root {
-    path: ProjectRelativePathBuf,
-    entry: ArtifactMetadata,
-}
-
 /// Splits `entry` at `path` into the roots it stands for: itself, unless it is a non-exhaustive
 /// directory, in which case each child in turn. Roots outside buck-out (a dep region rooted in a
 /// source tree) are dropped: nothing there is the materializer's to write.
@@ -1219,7 +1221,7 @@ fn split(
 
 /// A request's pairs as the roots the materializer works on.
 struct RequestPlan {
-    roots: Vec<Root>,
+    roots: Arc<PlannedRoots>,
     /// For each pair of the request, the indices of the roots it needs.
     pair_roots: Vec<Vec<usize>>,
 }
@@ -1275,13 +1277,16 @@ impl RequestPlan {
                 pair_roots[pair].push(root);
             }
         }
-        Self { roots, pair_roots }
+        Self {
+            roots: Arc::new(PlannedRoots::new(roots)),
+            pair_roots,
+        }
     }
 
     /// A plan that asks for nothing, for `pairs` pairs that all succeed.
     fn nothing(pairs: usize) -> Self {
         Self {
-            roots: Vec::new(),
+            roots: Arc::default(),
             pair_roots: vec![Vec::new(); pairs],
         }
     }
@@ -2390,11 +2395,14 @@ impl Processor {
 mod tests {
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_core::fs::project::ProjectRootTemp;
+    use buck2_execute::artifact_utils::ArtifactValueBuilder;
     use buck2_execute::directory::ActionDirectoryBuilder;
     use buck2_execute::directory::ActionDirectoryMember;
+    use buck2_execute::directory::new_symlink;
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
+    use crate::materializers::v2::symlink_targets::LinkType;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())
@@ -2509,9 +2517,100 @@ mod tests {
             ],
             &buck_out,
         );
-        let roots: Vec<&str> = plan.roots.iter().map(|root| root.path.as_str()).collect();
+        let roots: Vec<&str> = plan
+            .roots
+            .as_slice()
+            .iter()
+            .map(|root| root.path.as_str())
+            .collect();
         assert_eq!(roots, vec!["buck-out/d", "buck-out/e"]);
         assert_eq!(plan.pair_roots, vec![vec![0], vec![0], vec![1], vec![]]);
+    }
+
+    #[test]
+    fn test_link_type_follows_chains_to_a_directory() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = temp.path();
+        let outer = path("buck-out/config/outer");
+        let middle = path("buck-out/config/middle");
+        let inner = path("buck-out/config/inner");
+        let target = path("buck-out/content/out");
+        let mut builder = ArtifactValueBuilder::new(fs, DigestConfig::testing_default());
+        builder.add_symlink(&middle, &outer)?;
+        builder.add_symlink(&inner, &middle)?;
+        builder.add_symlinked(
+            &ArtifactValue::new(dir(&[("child", "content")]), None),
+            target.clone(),
+            &inner,
+        )?;
+        let value = builder.build(&outer)?;
+        let plan = RequestPlan::new(&[(outer.clone(), value)], &path("buck-out"));
+
+        // Every hop of the chain infers a directory, without anything on disk.
+        for root in plan.roots.as_slice() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = &root.entry {
+                assert_eq!(
+                    plan.roots
+                        .link_type(root.path.as_forward_relative_path(), link.target()),
+                    Some(LinkType::Directory),
+                    "{}",
+                    root.path
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_link_type_is_a_file_only_where_the_chain_ends_at_a_planned_file()
+    -> buck2_error::Result<()> {
+        let make_link = |p: &str, target: &str| -> buck2_error::Result<_> {
+            Ok((
+                path(p),
+                ArtifactValue::new(DirectoryEntry::Leaf(new_symlink(target)?), None),
+            ))
+        };
+        let plan = RequestPlan::new(
+            &[
+                make_link("buck-out/a", "b")?,
+                make_link("buck-out/b", "a")?,
+                make_link("buck-out/c", "missing")?,
+                make_link("buck-out/d", "payload")?,
+                make_link("buck-out/e", "../../outside")?,
+                make_link("buck-out/f", "d")?,
+                (
+                    path("buck-out/payload"),
+                    ArtifactValue::new(file("x"), None),
+                ),
+            ],
+            &path("buck-out"),
+        );
+        let roots = &plan.roots;
+        // A loop, a missing target and a target outside the plan leave the type to the disk.
+        let expected = [
+            ("buck-out/a", None),
+            ("buck-out/b", None),
+            ("buck-out/c", None),
+            ("buck-out/d", Some(LinkType::File)),
+            ("buck-out/e", None),
+            ("buck-out/f", Some(LinkType::File)),
+        ];
+        for (p, link_type) in expected {
+            let root = roots
+                .as_slice()
+                .iter()
+                .find(|root| root.path.as_str() == p)
+                .expect("every link is a root of the plan");
+            let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(link)) = &root.entry else {
+                panic!("`{p}` is a link");
+            };
+            assert_eq!(
+                roots.link_type(root.path.as_forward_relative_path(), link.target()),
+                link_type,
+                "{p}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

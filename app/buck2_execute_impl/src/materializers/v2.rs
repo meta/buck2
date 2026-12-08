@@ -16,6 +16,7 @@ pub(crate) mod clean_stale;
 pub mod core;
 pub(crate) mod entry;
 pub(crate) mod index;
+pub(crate) mod symlink_targets;
 pub(crate) mod task;
 pub(crate) mod tree;
 

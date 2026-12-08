@@ -274,6 +274,28 @@ impl EvaluationResult {
         }
     }
 
+    /// Whether evaluating the build file again gave the same targets and imports.
+    /// Peak memory is not compared.
+    pub fn same_result(&self, other: &EvaluationResult) -> bool {
+        let EvaluationResult {
+            buildfile_path,
+            imports,
+            targets,
+            starlark_profile,
+            starlark_peak_allocated_bytes: _,
+        } = self;
+        // A profile belongs to one evaluation, so a result that carries one equals no other.
+        // The cost: while a package is profiled, each evaluation of its build file counts as
+        // changed, and so does the first one after, and whatever reads the result is computed
+        // again.
+        if starlark_profile.is_some() || other.starlark_profile.is_some() {
+            return false;
+        }
+        *buildfile_path == other.buildfile_path
+            && *imports == other.imports
+            && targets.same_targets(&other.targets)
+    }
+
     pub fn buildfile_path(&self) -> &Arc<BuildFilePath> {
         &self.buildfile_path
     }

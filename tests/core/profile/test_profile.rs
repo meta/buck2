@@ -354,6 +354,27 @@ async fn test_profile_loading_last_single_target(
     assertions_for_profile_without_frozen_module(command, &file_path, profiler).await
 }
 
+/// Profiling the loading of a package that the daemon has already loaded gives a profile.
+#[buck_test]
+async fn test_profile_loading_of_a_loaded_package(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    buck.targets(&["//simple:"]).await?;
+
+    let file_path = tmp_path.join("profile");
+    let command = buck.profile(&[
+        "loading",
+        "--mode",
+        "statement",
+        "//simple:",
+        "--output",
+        file_path.to_str().unwrap(),
+    ]);
+
+    assert_flame_outputs(command, &file_path, "statement").await
+}
+
 async fn profile_analysis_pattern(
     buck: &Buck,
     tmp_path: &Path,

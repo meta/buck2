@@ -149,8 +149,10 @@ impl Key for InterpreterResultsKey {
     }
 
     fn equality_behavior() -> EqualityBehavior<Self::Value> {
-        // TODO consider if we want to impl eq for this
-        EqualityBehavior::AlwaysUnequal
+        EqualityBehavior::Compare(|x, y| match (x, y) {
+            (Ok(x), Ok(y)) => Arc::ptr_eq(x, y) || x.same_result(y),
+            _ => false,
+        })
     }
 
     fn validity(x: &Self::Value) -> bool {

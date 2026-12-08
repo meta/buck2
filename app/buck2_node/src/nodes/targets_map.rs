@@ -119,6 +119,16 @@ impl TargetsMap {
     pub fn values(&self) -> impl ExactSizeIterator<Item = TargetNodeRef<'_>> {
         self.iter().map(|(_, v)| v)
     }
+
+    /// Whether both maps hold equal targets, declared in the same order.
+    pub fn same_targets(&self, other: &TargetsMap) -> bool {
+        self.map.len() == other.map.len()
+            && self
+                .map
+                .iter()
+                .zip(other.map.iter())
+                .all(|(NameIndexed(a), NameIndexed(b))| a == b)
+    }
 }
 
 /// Collects the targets a build file declares, in declaration order, into a [`TargetsMap`].

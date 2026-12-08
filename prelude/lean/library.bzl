@@ -40,6 +40,7 @@ to the files.
 """
 
 load("@prelude//cxx:archive.bzl", "archive_flags")
+load("@prelude//cxx:compiler.bzl", "get_flags_for_reproducible_build")
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
 load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo")
 load("@prelude//cxx:preprocessor.bzl", "cxx_merge_cpreprocessors")
@@ -398,6 +399,7 @@ def _c_compile_cmd(ctx: AnalysisContext, cxx: CxxToolchainInfo, toolchain: LeanT
         c_compiler.compiler,
         c_compiler.preprocessor_flags,
         c_compiler.compiler_flags,
+        get_flags_for_reproducible_build(ctx.label, c_compiler.compiler_type),
         # The Apple toolchains name the target with `-target`, as the cxx
         # rules do; without it, a cross build from Linux gets Linux objects.
         get_target_sdk_version_flags(ctx),

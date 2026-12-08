@@ -80,7 +80,7 @@ def _sanitize(s: str) -> str:
     return s.replace("/", "_")
 
 # NOTE(agallagher): Does this belong in the native/shared_libraries.bzl?
-def get_shared_library_name(linker_info: LinkerInfo, short_name: str, apply_default_prefix: bool, version: [str, None] = None):
+def get_shared_library_name(linker_info: LinkerInfo, short_name: str, apply_default_prefix: bool, version: str | None = None):
     """
     Generate a platform-specific shared library name based for the given rule.
     """
@@ -94,7 +94,7 @@ def get_shared_library_name(linker_info: LinkerInfo, short_name: str, apply_defa
 
     return full_name
 
-def _parse_ext_macro(name: str) -> [(str, [str, None]), None]:
+def _parse_ext_macro(name: str) -> tuple[str, str | None] | None:
     """
     Parse the `$(ext[ <version>])` macro from a user-specific library name,
     which expands to a platform-specific suffix (e.g. `.so`, `.dylib`).  If an
@@ -144,7 +144,7 @@ def get_default_shared_library_name(linker_info: LinkerInfo, label: Label):
     short_name = "{}_{}".format(_sanitize(label.package), _sanitize(label.name))
     return get_shared_library_name(linker_info, short_name, apply_default_prefix = True)
 
-def get_shared_library_name_linker_flags(linker_type: LinkerType, soname: str, flag_overrides: [SharedLibraryFlagOverrides, None] = None) -> list[str]:
+def get_shared_library_name_linker_flags(linker_type: LinkerType, soname: str, flag_overrides: SharedLibraryFlagOverrides | None = None) -> list[str]:
     """
     Arguments to pass to the linker to set the given soname.
     """
@@ -155,7 +155,7 @@ def get_shared_library_name_linker_flags(linker_type: LinkerType, soname: str, f
 
     return [f.format(soname) for f in shared_library_name_linker_flags_format]
 
-def get_shared_library_flags(linker_type: LinkerType, flag_overrides: [SharedLibraryFlagOverrides, None] = None) -> list[ArgLike]:
+def get_shared_library_flags(linker_type: LinkerType, flag_overrides: SharedLibraryFlagOverrides | None = None) -> list[ArgLike]:
     """
     Arguments to pass to the linker to link a shared library.
     """
@@ -284,7 +284,7 @@ def get_rpath_origin(linker_type: LinkerType) -> str:
 
     fail("Linker type {} not supported".format(linker_type))
 
-def is_pdb_generated(linker_type: LinkerType, linker_flags: list[[str, ResolvedStringWithMacros]]) -> bool:
+def is_pdb_generated(linker_type: LinkerType, linker_flags: list[str | ResolvedStringWithMacros]) -> bool:
     if linker_type != LinkerType("windows"):
         return False
     for flag in reversed(linker_flags):

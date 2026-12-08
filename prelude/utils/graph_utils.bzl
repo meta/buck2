@@ -211,7 +211,7 @@ GraphTraversal = enum(
 )
 
 def depth_first_traversal_by(
-    graph_nodes: [dict[typing.Any, typing.Any], None],
+    graph_nodes: dict[typing.Any, typing.Any] | None,
     roots: typing.Iterable,
     get_nodes_to_traverse_func: typing.Callable,
     traversal: GraphTraversal = GraphTraversal("preorder-right-to-left"),
@@ -260,7 +260,7 @@ def depth_first_traversal_by(
 # To support migration from a tset-based link strategy, we are trying to match buck's internal tset
 # traversal logic here.  Look for implementation of TopologicalTransitiveSetIteratorGen
 def rust_matching_topological_traversal(
-    graph_nodes: [dict[typing.Any, typing.Any], None], roots: typing.Iterable, get_nodes_to_traverse_func: typing.Callable
+    graph_nodes: dict[typing.Any, typing.Any] | None, roots: typing.Iterable, get_nodes_to_traverse_func: typing.Callable
 ) -> list[typing.Any]:
     counts = {}
 

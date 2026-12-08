@@ -32,7 +32,7 @@ SplitDebugLtoInfo = record(
     linker_flags = field(cmd_args),
 )
 
-def get_split_debug_lto_info(actions: AnalysisActions, cxx_toolchain: CxxToolchainInfo, name: str) -> [SplitDebugLtoInfo, None]:
+def get_split_debug_lto_info(actions: AnalysisActions, cxx_toolchain: CxxToolchainInfo, name: str) -> SplitDebugLtoInfo | None:
     linker_info = cxx_toolchain.linker_info
 
     # We only generate these flags for LTO+DWO.

@@ -57,11 +57,7 @@ def kotlincd_toolchain(name, java_binary_for_kotlincd = None, visibility = None)
         # Incremental-build optimisations, on by default as in Meta's production toolchain.
         # Each one has a buckconfig kill switch with the same key Meta uses.
         dep_files = read_root_config("kotlin", "kotlincd_dep_files", "per_class"),
-        # Off by default: Kotlin incremental compilation is correct only when the classpath snapshot
-        # generator bundles the compiler's exact Kotlin version (see `has_matching_snapshot_generator`
-        # in buildtools/snapshot/snapshot_generators.bzl). The open-source generator is a prebuilt jar
-        # from an older release, so it does not.
-        enable_incremental_compilation = _read_bool("kotlin", "enable_incremental_compilation", False),
+        enable_incremental_compilation = _read_bool("kotlin", "enable_incremental_compilation", True),
         jvm_abi_gen_plugin = "prelude//toolchains/android/third-party:jvm-abi-gen" if _read_bool("kotlin", "jvm_abi_gen", True) else None,
         kapt_base64_encoder = "prelude//kotlin/tools/kapt_base64_encoder:kapt_base64_encoder",
         kotlin_stdlib = "prelude//toolchains/android/third-party:kotlin-stdlib",

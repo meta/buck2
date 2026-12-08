@@ -154,6 +154,14 @@ Without the `: String`, the target's source-only ABI action fails with
 The toolchain enables Kosabi by default. `[kotlin] enable_source_only_abi =
 false` turns it off, and then `source_only` targets build class ABIs instead.
 
+## Incremental compilation
+
+Kotlin targets compile incrementally by default: on a rebuild, `kotlinc`
+recompiles only the files affected by source or dependency changes. Set
+`incremental = False` on a target to opt that target out, or
+`[kotlin] enable_incremental_compilation = false` in `.buckconfig` to turn it
+off for the whole project.
+
 ## Building the Kotlin compiler
 
 [`examples/kotlin_compiler`](https://github.com/facebook/buck2/tree/main/examples/kotlin_compiler)

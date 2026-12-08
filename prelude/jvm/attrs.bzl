@@ -6,6 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:is_full_meta_repo.bzl", "is_full_meta_repo")
 load("@prelude//android:min_sdk_version.bzl", "get_min_sdk_version_constraint_value_name", "get_min_sdk_version_range")
 load("@prelude//decls:common.bzl", "AbiGenerationMode")
 
@@ -186,9 +187,9 @@ def _required_for_source_only_abi():
 def _incremental():
     return {
         "incremental": attrs.bool(
-            # `[kotlin] incremental_by_default = true` turns it on for every target that does not
-            # set it (Meta's macros set it per target; open-source builds have no such macro).
-            default = read_root_config("kotlin", "incremental_by_default", "false").lower() == "true",
+            # Meta's macros set `incremental` per target; open-source builds have no such macro,
+            # so default on outside Meta. `[kotlin] incremental_by_default` overrides either side.
+            default = read_root_config("kotlin", "incremental_by_default", "false" if is_full_meta_repo() else "true").lower() == "true",
             doc = """
                 Enables Kotlin incremental compilation.
             """,

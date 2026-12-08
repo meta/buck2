@@ -148,12 +148,25 @@ internal class UnreadableShadowing(private val declarations: UnreadableDeclarati
       function: FirFunction,
       file: FirFile,
       ownDeclarations: Set<FirDeclaration>,
+  ): String? = firstShadowed(file, ownDeclarations) { function.acceptChildren(it) }
+
+  /** As [shadowedCall], for an [expression] and everything in it: an initializer or a body. */
+  fun shadowedRead(
+      expression: FirElement,
+      file: FirFile,
+      ownDeclarations: Set<FirDeclaration>,
+  ): String? = firstShadowed(file, ownDeclarations) { expression.accept(it) }
+
+  private fun firstShadowed(
+      file: FirFile,
+      ownDeclarations: Set<FirDeclaration>,
+      visit: (FirVisitorVoid) -> Unit,
   ): String? {
     val scopes = FileScopes(file)
     // The property reads called through `invoke`, with the number of arguments of the call.
     val invoked = IdentityHashMap<FirElement, Int>()
     var found: String? = null
-    function.acceptChildren(
+    visit(
         object : FirVisitorVoid() {
           override fun visitElement(element: FirElement) {
             if (found != null) return

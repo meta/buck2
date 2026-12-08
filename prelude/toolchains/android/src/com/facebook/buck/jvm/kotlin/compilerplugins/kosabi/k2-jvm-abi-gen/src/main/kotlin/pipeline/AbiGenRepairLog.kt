@@ -124,6 +124,8 @@ data class StubInferredType(
     val declaration: String,
     val stubSymbols: List<String>,
     val position: SourcePosition?,
+    /** A call the type depends on that an unreadable dependency may shadow, described. */
+    val shadowedCall: String? = null,
 )
 
 /**

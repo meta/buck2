@@ -1582,6 +1582,18 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // ABI: `Any` for the common supertype of two stubbed objects, `Unit` for a call to a stubbed
     // function. As for the kept-body check, warn mode reports it as a warning.
     for (inferred in repairLog.stubInferredTypes) {
+      inferred.shadowedCall?.let { call ->
+        messageCollector.report(
+            keptBodySeverity,
+            "Kosabi inferred types: the type of `${inferred.declaration}`" +
+                (inferred.position?.let { " ($it)" } ?: "") +
+                " is inferred from a call this compile may resolve differently: $call. " +
+                "Write the type of `${inferred.declaration}` explicitly. " +
+                "KOSABI_SHADOWED_INFERRED_TYPE declaration=`${inferred.declaration}` " +
+                "fix=`WRITE_TYPE`",
+        )
+      }
+      if (inferred.stubSymbols.isEmpty()) continue
       messageCollector.report(
           keptBodySeverity,
           "Kosabi inferred types: the type of `${inferred.declaration}`" +

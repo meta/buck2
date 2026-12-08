@@ -47,6 +47,9 @@ object K2JvmAbiConfigurationKeys {
   val STUB_INFERRED_TYPE_CHECK: CompilerConfigurationKey<Boolean> =
       CompilerConfigurationKey.create("implicit type inferred from a Kosabi stub check")
 
+  val UNREADABLE_IMPLICIT_TYPES: CompilerConfigurationKey<Boolean> =
+      CompilerConfigurationKey.create("implicit type inferred from a shadowable call check")
+
   /** See [K2JvmAbiCommandLineProcessor.STUBBED_VALUE_CLASSES_OPTION]. */
   val STUBBED_VALUE_CLASSES: CompilerConfigurationKey<Set<String>> =
       CompilerConfigurationKey.create("value classes of modules this compile may have as stubs")

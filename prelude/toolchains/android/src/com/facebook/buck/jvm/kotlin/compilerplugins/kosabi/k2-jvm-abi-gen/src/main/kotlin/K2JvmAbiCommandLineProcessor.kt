@@ -119,6 +119,15 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         false,
     )
 
+    val UNREADABLE_IMPLICIT_TYPES_OPTION: CliOption = CliOption(
+        "unreadableImplicitTypes",
+        "<boolean>",
+        "Fail the source-only ABI when a non-private declaration without a written type infers " +
+            "its type from a call that an `unreadableDeclarations` entry could shadow. Default " +
+            "is false.",
+        false,
+    )
+
     val STUBBED_VALUE_CLASSES_OPTION: CliOption = CliOption(
         "stubbedValueClasses",
         "<path>",
@@ -340,6 +349,7 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         SKIP_NON_ABI_BODIES_OPTION,
         KEPT_BODY_STUB_CHECK_OPTION,
         STUB_INFERRED_TYPE_CHECK_OPTION,
+        UNREADABLE_IMPLICIT_TYPES_OPTION,
         STUBBED_VALUE_CLASSES_OPTION,
         COMPOSABLE_INLINE_BODIES_OPTION,
         SERIALIZATION_LOWERING_OPTION,
@@ -389,6 +399,8 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, value != "false")
       STUB_INFERRED_TYPE_CHECK_OPTION ->
           configuration.put(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, value == "true")
+      UNREADABLE_IMPLICIT_TYPES_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.UNREADABLE_IMPLICIT_TYPES, value == "true")
       STUBBED_VALUE_CLASSES_OPTION ->
           configuration.put(
               K2JvmAbiConfigurationKeys.STUBBED_VALUE_CLASSES,

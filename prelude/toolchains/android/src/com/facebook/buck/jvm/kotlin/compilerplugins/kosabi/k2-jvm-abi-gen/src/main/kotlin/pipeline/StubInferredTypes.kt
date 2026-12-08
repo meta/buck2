@@ -18,11 +18,14 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
+import java.util.Collections
+import java.util.IdentityHashMap
 import org.jetbrains.kotlin.KtPsiSourceElement
 import org.jetbrains.kotlin.KtSourceElement
 import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirElement
 import org.jetbrains.kotlin.fir.FirSession
+import org.jetbrains.kotlin.fir.declarations.FirAnonymousObject
 import org.jetbrains.kotlin.fir.declarations.FirDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirFile
 import org.jetbrains.kotlin.fir.declarations.FirFunction
@@ -30,8 +33,11 @@ import org.jetbrains.kotlin.fir.declarations.FirMemberDeclaration
 import org.jetbrains.kotlin.fir.declarations.FirProperty
 import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.utils.visibility
+import org.jetbrains.kotlin.fir.expressions.FirAnonymousObjectExpression
+import org.jetbrains.kotlin.fir.expressions.FirBlock
 import org.jetbrains.kotlin.fir.expressions.FirExpression
 import org.jetbrains.kotlin.fir.expressions.FirResolvable
+import org.jetbrains.kotlin.fir.expressions.FirReturnExpression
 import org.jetbrains.kotlin.fir.originalForSubstitutionOverride
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.resolve.providers.symbolProvider
@@ -44,6 +50,7 @@ import org.jetbrains.kotlin.fir.types.ConeFlexibleType
 import org.jetbrains.kotlin.fir.types.ConeIntersectionType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
 import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
+import org.jetbrains.kotlin.fir.types.FirResolvedTypeRef
 import org.jetbrains.kotlin.fir.types.coneTypeOrNull
 import org.jetbrains.kotlin.fir.visitors.FirVisitorVoid
 import org.jetbrains.kotlin.load.kotlin.JvmPackagePartSource
@@ -67,19 +74,47 @@ import org.jetbrains.kotlin.psi.KtProperty
 internal fun findStubInferredTypes(
     session: FirSession,
     files: List<FirFile>,
+    standInPaths: Set<String> = emptySet(),
+    checkStubs: Boolean = true,
+    shadowing: UnreadableShadowing? = null,
 ): List<StubInferredType> {
   val stubs = StubClasses(session)
   val nodes = LinkedHashMap<FirCallableSymbol<*>, Node>()
+  val ownDeclarations: MutableSet<FirDeclaration> = Collections.newSetFromMap(IdentityHashMap())
   for (file in files) {
     val ktFile = file.source.psiOrNull() as? KtFile
     if (ktFile != null && ktFile.isStub()) continue
+    val own = file.sourceFile?.path !in standInPaths
+    if (own) ownDeclarations += file.declarations
     val pkg = file.packageDirective.packageFqName.asString()
-    collect(file.declarations, if (pkg.isEmpty()) "" else "$pkg.", true, nodes)
+    collect(file.declarations, if (pkg.isEmpty()) "" else "$pkg.", own, file, nodes)
   }
+  // Only nodes transitively reachable from a reported (own non-private) declaration can affect the
+  // output; walking only that frontier avoids scanning bodies in hundreds of loaded stand-in files.
+  val reachable = LinkedHashSet<Node>()
+  val worklist = ArrayDeque<Node>()
   for (node in nodes.values) {
+    if (node.reported && reachable.add(node)) {
+      worklist.addLast(node)
+    }
+  }
+  while (worklist.isNotEmpty()) {
+    val node = worklist.removeFirst()
     stubReads(node.bodies, stubs, nodes.keys).let {
-      node.reads += it.first
+      if (checkStubs) node.reads += it.first
       node.uses += it.second
+    }
+    if (shadowing != null) {
+      node.shadowed =
+          node.bodies.firstNotNullOfOrNull {
+            shadowing.shadowedRead(it, node.file, ownDeclarations)
+          }
+    }
+    for (used in node.uses) {
+      val usedNode = nodes.getValue(used)
+      if (reachable.add(usedNode)) {
+        worklist.addLast(usedNode)
+      }
     }
   }
   // A declaration without a written type that uses another one gets its type through it, so
@@ -87,7 +122,7 @@ internal fun findStubInferredTypes(
   var changed = true
   while (changed) {
     changed = false
-    for (node in nodes.values) {
+    for (node in reachable) {
       for (used in node.uses) {
         val usedNode = nodes.getValue(used)
         if (usedNode.reads.isEmpty() || usedNode === node) continue
@@ -95,11 +130,17 @@ internal fun findStubInferredTypes(
         if (node.reads.add(via)) changed = true
         if (node.reads.addAll(usedNode.reads)) changed = true
       }
+      for (used in node.uses) {
+        val usedNode = nodes.getValue(used)
+        if (node.shadowed != null || usedNode.shadowed == null || usedNode === node) continue
+        node.shadowed = "${usedNode.shadowed}, in `${usedNode.name}`"
+        changed = true
+      }
     }
   }
-  return nodes.values
-      .filter { it.reported && it.reads.isNotEmpty() }
-      .map { StubInferredType(it.name, it.reads.toList(), it.position) }
+  return reachable
+      .filter { it.reported && (it.reads.isNotEmpty() || it.shadowed != null) }
+      .map { StubInferredType(it.name, it.reads.toList(), it.position, it.shadowed) }
 }
 
 /** A declaration without a written type and what its type is inferred from. */
@@ -108,7 +149,10 @@ private class Node(
     val reported: Boolean,
     val bodies: List<FirElement>,
     val position: SourcePosition?,
+    val file: FirFile,
 ) {
+  /** The first call an unreadable dependency may shadow, described, or null. */
+  var shadowed: String? = null
   val reads = linkedSetOf<String>()
   val uses = linkedSetOf<FirCallableSymbol<*>>()
 }
@@ -141,6 +185,7 @@ private fun collect(
     declarations: List<FirDeclaration>,
     owner: String,
     visible: Boolean,
+    file: FirFile,
     nodes: MutableMap<FirCallableSymbol<*>, Node>,
 ) {
   for (declaration in declarations) {
@@ -150,40 +195,93 @@ private fun collect(
               declaration.declarations,
               declaration.symbol.classId.asSingleFqName().asString() + ".",
               visible && !declaration.isPrivate(),
+              file,
               nodes,
           )
       is FirProperty -> {
-        val psi = declaration.source.psiOrNull() as? KtProperty ?: continue
-        if (psi.typeReference != null) continue
+        val psi = declaration.source.psiOrNull() as? KtProperty
+        if (psi != null) {
+          if (psi.typeReference != null) continue
+        } else if (
+            declaration.returnTypeRef.source?.kind
+                !is org.jetbrains.kotlin.KtFakeSourceElementKind.ImplicitTypeRef
+        ) {
+          continue
+        }
         if (declaration.returnTypeRef.coneTypeOrNull is ConeErrorType) continue
+        val reported = visible && !declaration.isPrivate()
+        val rawBodies = listOfNotNull(
+            declaration.initializer,
+            declaration.delegate,
+            declaration.getter?.body,
+        )
         nodes[declaration.symbol] =
             Node(
                 owner + declaration.name.asString(),
-                visible && !declaration.isPrivate(),
-                listOfNotNull(
-                    declaration.initializer,
-                    declaration.delegate,
-                    declaration.getter?.body,
-                ),
-                psi.position(),
+                reported,
+                inferredTypeSources(reported, rawBodies, declaration.returnTypeRef),
+                psi?.position(),
+                file,
             )
       }
       is FirFunction -> {
-        val psi = declaration.source.psiOrNull() as? KtNamedFunction ?: continue
-        if (psi.typeReference != null || !psi.hasBody() || psi.hasBlockBody()) continue
+        val psi = declaration.source.psiOrNull() as? KtNamedFunction
+        val fnName: String
+        if (psi != null) {
+          if (psi.typeReference != null || !psi.hasBody() || psi.hasBlockBody()) continue
+          fnName = psi.name ?: continue
+        } else {
+          val named =
+              declaration as? org.jetbrains.kotlin.fir.declarations.FirNamedFunction ?: continue
+          if (
+              declaration.returnTypeRef.source?.kind !is
+                  org.jetbrains.kotlin.KtFakeSourceElementKind.ImplicitTypeRef ||
+                  declaration.body == null
+          ) {
+            continue
+          }
+          fnName = named.name.asString()
+        }
         if (declaration.returnTypeRef.coneTypeOrNull is ConeErrorType) continue
+        val reported = visible && !declaration.isPrivate()
+        val rawBodies = listOfNotNull(declaration.body)
         nodes[declaration.symbol] =
             Node(
-                owner + psi.name,
-                visible && !declaration.isPrivate(),
-                listOfNotNull(declaration.body),
-                psi.position(),
+                owner + fnName,
+                reported,
+                inferredTypeSources(reported, rawBodies, declaration.returnTypeRef),
+                psi?.position(),
+                file,
             )
       }
       else -> Unit
     }
   }
 }
+
+/**
+ * For a non-private declaration returning an anonymous object (`= object : Super { ... }`), Kotlin
+ * approximates its public type from the anonymous object's explicit supertypes rather than its
+ * member bodies. Checking only those supertypes (and the resolved return type) avoids false
+ * positives from stub calls inside the object's methods while still flagging stub supertypes.
+ */
+private fun inferredTypeSources(
+    reported: Boolean,
+    rawBodies: List<FirElement>,
+    returnTypeRef: FirElement,
+): List<FirElement> {
+  if (!reported) return rawBodies
+  val anonymousObject = rawBodies.singleOrNull()?.unwrapAnonymousObject() ?: return rawBodies
+  return anonymousObject.superTypeRefs + returnTypeRef
+}
+
+private fun FirElement.unwrapAnonymousObject(): FirAnonymousObject? =
+    when (this) {
+      is FirAnonymousObjectExpression -> anonymousObject
+      is FirReturnExpression -> result.unwrapAnonymousObject()
+      is FirBlock -> statements.singleOrNull()?.unwrapAnonymousObject()
+      else -> null
+    }
 
 private fun FirMemberDeclaration.isPrivate(): Boolean = Visibilities.isPrivate(visibility)
 
@@ -239,6 +337,7 @@ private fun stubReads(
             }
           }
           if (element is FirExpression) element.coneTypeOrNull?.let(::readType)
+          if (element is FirResolvedTypeRef) readType(element.coneType)
           element.acceptChildren(this)
         }
       }

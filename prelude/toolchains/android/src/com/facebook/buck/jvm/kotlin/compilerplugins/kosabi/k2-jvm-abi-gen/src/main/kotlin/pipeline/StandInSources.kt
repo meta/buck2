@@ -55,6 +55,7 @@ import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
 import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.createThisReceiverParameter
 import org.jetbrains.kotlin.ir.util.isInterface
+import org.jetbrains.kotlin.lexer.KtTokens
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
@@ -62,6 +63,9 @@ import org.jetbrains.kotlin.psi.KtClassOrObject
 import org.jetbrains.kotlin.psi.KtDeclaration
 import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
+import org.jetbrains.kotlin.psi.KtNamedFunction
+import org.jetbrains.kotlin.psi.KtObjectDeclaration
+import org.jetbrains.kotlin.psi.KtProperty
 import org.jetbrains.kotlin.resolve.jvm.JvmClassName
 import org.jetbrains.kotlin.util.OperatorNameConventions
 
@@ -118,6 +122,50 @@ internal class StandInSources(
   }
 
   fun isEmpty(): Boolean = files.isEmpty()
+
+  /**
+   * Binary names (`pkg.Outer$Inner` and file facades such as `pkg.FooKt` or `@file:JvmName` /
+   * multifile facades) declared by [files]. Lazy stand-in files that [forIr] leaves out of IR are
+   * not present in `standInOutputs`, yet the dependency's jar provides their classes and facades at
+   * runtime.
+   */
+  fun providedClassNames(): Set<String> {
+    if (files.isEmpty()) return emptySet()
+    val names = HashSet<String>()
+    fun collectClasses(declarations: List<KtDeclaration>, prefix: String, sep: Char) {
+      for (declaration in declarations) {
+        if (declaration is KtClassOrObject) {
+          val simpleName =
+              declaration.name
+                  ?: if (declaration is KtObjectDeclaration && declaration.isCompanion()) {
+                    "Companion"
+                  } else {
+                    continue
+                  }
+          val binary = if (prefix.isEmpty()) simpleName else "$prefix$sep$simpleName"
+          names += binary
+          collectClasses(declaration.declarations, binary, '$')
+        }
+      }
+    }
+    for (file in files) {
+      val pkg = file.packageFqName.asString()
+      collectClasses(file.declarations, pkg, '.')
+      val hasNonPrivateTopLevelCallable =
+          file.declarations.any { decl ->
+            (decl is KtNamedFunction || decl is KtProperty) &&
+                !decl.hasModifier(KtTokens.PRIVATE_KEYWORD)
+          }
+      if (hasNonPrivateTopLevelCallable) {
+        val info = JvmFileClassUtil.getFileClassInfoNoResolve(file)
+        names += info.fileClassFqName.asString()
+        if (info.withJvmMultifileClass) {
+          names += info.facadeClassFqName.asString()
+        }
+      }
+    }
+    return names
+  }
 
   /** Whether every source of [output] is a stand-in source. */
   fun produced(output: OutputFile): Boolean =

@@ -964,7 +964,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             providedClassNames =
                 standInOutputs
                     .filter { it.relativePath.endsWith(".class") }
-                    .mapTo(HashSet()) { it.relativePath.removeSuffix(".class").replace('/', '.') },
+                    .mapTo(HashSet()) { it.relativePath.removeSuffix(".class").replace('/', '.') } +
+                    standIns.providedClassNames(),
             skippedSourcePaths = standIns.paths,
         ),
         keptBodyStubCheck = configuration.get(K2JvmAbiConfigurationKeys.KEPT_BODY_STUB_CHECK, true),
@@ -1797,8 +1798,18 @@ class K2JvmAbiFirAnalysisHandlerExtension(
       files: List<FirFile>,
       configuration: CompilerConfiguration,
   ) {
-    if (!configuration.get(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, false)) return
-    pipeline.repairLog.stubInferredTypes += findStubInferredTypes(session, files)
+    val checkStubs = configuration.get(K2JvmAbiConfigurationKeys.STUB_INFERRED_TYPE_CHECK, false)
+    val shadowing =
+        if (configuration.get(K2JvmAbiConfigurationKeys.UNREADABLE_IMPLICIT_TYPES, false)) {
+          configuration
+              .get(K2JvmAbiConfigurationKeys.UNREADABLE_DECLARATIONS)
+              ?.let(::UnreadableShadowing)
+        } else {
+          null
+        }
+    if (!checkStubs && shadowing == null) return
+    pipeline.repairLog.stubInferredTypes +=
+        findStubInferredTypes(session, files, standIns.paths, checkStubs, shadowing)
   }
 
   // Unconditional once the build lists its siblings' value classes: a stub in place of a value

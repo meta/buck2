@@ -1053,13 +1053,12 @@ impl InvocationRecorder {
 
         let agent_invocation_info = std::mem::take(&mut self.agent_invocation_info);
         let agent_context = agent_invocation_info.agent_context().to_proto();
+        let now = SystemTime::now();
         let record = buck2_data::InvocationRecord {
             command_name: Some(self.command_name.unwrap_or("unknown").to_owned()),
             command_end: self.command_end.take(),
-            command_duration: self.command_duration.take(),
-            client_walltime: duration_since(SystemTime::now(), self.start_time)
-                .try_into()
-                .ok(),
+            command_duration: self.command_duration_at(now),
+            client_walltime: duration_since(now, self.start_time).try_into().ok(),
             wrapper_start_time: buck2_env!(BUCK_WRAPPER_START_TIME_ENV_VAR, type=u64)
                 .ok()
                 .flatten()
@@ -1690,6 +1689,21 @@ impl InvocationRecorder {
             (end_time, build_phase_end.status()),
         ));
         Ok(())
+    }
+
+    /// The daemon's duration of the command, from its `CommandEnd`. A cancelled client exits
+    /// without waiting for `CommandEnd`, so for a cancelled command that started it is the time
+    /// from `CommandStart` until the record is written.
+    fn command_duration_at(&mut self, now: SystemTime) -> Option<prost_types::Duration> {
+        if let Some(duration) = self.command_duration.take() {
+            return Some(duration);
+        }
+        if self.outcome != Some(InvocationOutcome::Cancelled) {
+            return None;
+        }
+        duration_since(now, self.command_start_timestamp?)
+            .try_into()
+            .ok()
     }
 
     fn build_duration_ms(&self) -> Option<u64> {
@@ -2640,6 +2654,54 @@ mod tests {
             Some(buck2_data::BuildStatus::Success)
         );
         assert_eq!(recorder.build_duration_ms(), Some(60_000));
+    }
+
+    #[test]
+    fn test_command_duration_of_cancelled_command() {
+        let mut recorder = recorder_for("build");
+        recorder.command_start_timestamp = Some(at_secs(100));
+        recorder.outcome = Some(InvocationOutcome::Cancelled);
+        assert_eq!(
+            recorder.command_duration_at(at_secs(130)),
+            Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0
+            }),
+            "a cancelled command runs from CommandStart until the record is written"
+        );
+
+        let mut recorder = recorder_for("build");
+        recorder.command_start_timestamp = Some(at_secs(100));
+        recorder.outcome = Some(InvocationOutcome::Failed);
+        assert_eq!(
+            recorder.command_duration_at(at_secs(130)),
+            None,
+            "only cancelled commands get a duration without CommandEnd"
+        );
+
+        let mut recorder = recorder_for("build");
+        recorder.outcome = Some(InvocationOutcome::Cancelled);
+        assert_eq!(
+            recorder.command_duration_at(at_secs(130)),
+            None,
+            "a command cancelled before CommandStart has no duration"
+        );
+
+        let mut recorder = recorder_for("build");
+        recorder.command_start_timestamp = Some(at_secs(100));
+        recorder.outcome = Some(InvocationOutcome::Cancelled);
+        recorder.command_duration = Some(prost_types::Duration {
+            seconds: 7,
+            nanos: 0,
+        });
+        assert_eq!(
+            recorder.command_duration_at(at_secs(130)),
+            Some(prost_types::Duration {
+                seconds: 7,
+                nanos: 0
+            }),
+            "the CommandEnd duration wins when it arrived"
+        );
     }
 
     #[test]

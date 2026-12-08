@@ -53,6 +53,7 @@ pub async fn cas_download(
             Box::new(MaterializeTreeStructure {
                 path: path.to_owned(),
                 entry: value.entry().dupe(),
+                plan: None,
             }),
             cancellations,
         )

@@ -84,6 +84,7 @@ use crate::materializers::deferred::artifact_tree::MaterializationMethodToProto;
 use crate::materializers::deferred::clean_stale::CleanInvalidatedPathRequest;
 use crate::materializers::io::MaterializeTreeStructure;
 use crate::materializers::io::materialize_files;
+use crate::materializers::v2::symlink_targets::PlannedRoots;
 
 #[derive(Allocative)]
 pub struct DefaultIoHandler {
@@ -145,11 +146,14 @@ pub trait IoHandler: Sized + Sync + Send + 'static {
         cancellations: &'a CancellationContext,
     ) -> buck2_error::Result<()>;
 
+    /// Materializes an `entry` at `path`, using the materialization `method`. With a `plan`, the
+    /// handler may resolve symlink types from it instead of from the disk.
     async fn materialize_entry(
         self: &Arc<Self>,
         path: ProjectRelativePathBuf,
         method: Arc<ArtifactMaterializationMethod>,
         entry: ActionDirectoryEntry<ActionSharedDirectory>,
+        plan: Option<Arc<PlannedRoots>>,
         event_dispatcher: EventDispatcher,
         cancellations: &CancellationContext,
     ) -> Result<(), MaterializeEntryError>;
@@ -215,12 +219,13 @@ impl DefaultIoHandler {
         }
     }
     /// Materializes an `entry` at `path`, using the materialization `method`
-    #[instrument(level = "debug", skip(self, stat, cancellations), fields(path = %path, method = %method, entry = %entry))]
+    #[instrument(level = "debug", skip(self, plan, stat, cancellations), fields(path = %path, method = %method, entry = %entry))]
     async fn materialize_entry_span(
         &self,
         path: ProjectRelativePathBuf,
         method: Arc<ArtifactMaterializationMethod>,
         entry: ActionDirectoryEntry<ActionSharedDirectory>,
+        plan: Option<Arc<PlannedRoots>>,
         stat: &mut MaterializationStat,
         cancellations: &CancellationContext,
     ) -> Result<(), MaterializeEntryError> {
@@ -231,6 +236,7 @@ impl DefaultIoHandler {
                 Box::new(MaterializeTreeStructure {
                     path: path.clone(),
                     entry: entry.dupe(),
+                    plan,
                 }),
                 cancellations,
             )
@@ -404,12 +410,13 @@ impl IoHandler for DefaultIoHandler {
     }
 
     /// Materializes an `entry` at `path`, using the materialization `method`
-    #[instrument(level = "debug", skip(self, cancellations), fields(path = %path, method = %method, entry = %entry))]
+    #[instrument(level = "debug", skip(self, plan, cancellations), fields(path = %path, method = %method, entry = %entry))]
     async fn materialize_entry(
         self: &Arc<Self>,
         path: ProjectRelativePathBuf,
         method: Arc<ArtifactMaterializationMethod>,
         entry: ActionDirectoryEntry<ActionSharedDirectory>,
+        plan: Option<Arc<PlannedRoots>>,
         event_dispatcher: EventDispatcher,
         cancellations: &CancellationContext,
     ) -> Result<(), MaterializeEntryError> {
@@ -430,7 +437,14 @@ impl IoHandler for DefaultIoHandler {
                     total_bytes: 0,
                 };
                 let res = self
-                    .materialize_entry_span(path, method.dupe(), entry, &mut stat, cancellations)
+                    .materialize_entry_span(
+                        path,
+                        method.dupe(),
+                        entry,
+                        plan,
+                        &mut stat,
+                        cancellations,
+                    )
                     .await;
                 let error = res.as_ref().err().map(|e| format!("{e:#}"));
 
@@ -613,6 +627,7 @@ impl IoHandler for NoDiskIoHandler {
         _path: ProjectRelativePathBuf,
         _method: Arc<ArtifactMaterializationMethod>,
         _entry: ActionDirectoryEntry<ActionSharedDirectory>,
+        _plan: Option<Arc<PlannedRoots>>,
         _event_dispatcher: EventDispatcher,
         _cancellations: &CancellationContext,
     ) -> Result<(), MaterializeEntryError> {

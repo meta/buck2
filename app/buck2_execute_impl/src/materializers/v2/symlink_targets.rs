@@ -30,7 +30,7 @@ pub(super) struct Root {
 
 /// The disjoint roots of a request, sorted component by component.
 #[derive(Default)]
-pub(super) struct PlannedRoots(Vec<Root>);
+pub struct PlannedRoots(Vec<Root>);
 
 impl PlannedRoots {
     pub(super) fn new(roots: Vec<Root>) -> Self {
@@ -45,8 +45,7 @@ impl PlannedRoots {
     /// links even if no part of it is on disk yet. `None` where the plan does not say what the
     /// chain ends at: the chain leaves the plan, loops, or ends at an external link or at a path
     /// the plan holds nothing at.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
-    pub(super) fn link_type(
+    pub(crate) fn link_type(
         &self,
         path: &ForwardRelativePath,
         target: &RelativePath,
@@ -78,7 +77,6 @@ impl PlannedRoots {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
     fn entry_at(
         &self,
         path: &ForwardRelativePath,
@@ -114,9 +112,8 @@ impl PlannedRoots {
 }
 
 /// The type Windows fixes for a link when the link is made.
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller yet"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LinkType {
+pub(crate) enum LinkType {
     Directory,
     File,
 }

@@ -217,6 +217,7 @@ pub(crate) mod state_machine {
     use crate::materializers::deferred::clean_stale::CleanStaleSchedule;
     use crate::materializers::deferred::command_processor::TestingDeferredMaterializerCommandProcessor;
     use crate::materializers::deferred::extension::ExtensionCommand;
+    use crate::materializers::v2::symlink_targets::PlannedRoots;
     use crate::sqlite::materializer_db::testing_materializer_state_sqlite_db;
 
     #[derive(Debug, Eq, PartialEq, Allocative)]
@@ -447,6 +448,7 @@ pub(crate) mod state_machine {
             path: ProjectRelativePathBuf,
             _method: Arc<ArtifactMaterializationMethod>,
             _entry: ActionDirectoryEntry<ActionSharedDirectory>,
+            _plan: Option<Arc<PlannedRoots>>,
             _event_dispatcher: EventDispatcher,
             _cancellations: &CancellationContext,
         ) -> Result<(), MaterializeEntryError> {

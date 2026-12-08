@@ -1422,6 +1422,7 @@ fn download_task<T: IoHandler>(
                 root,
                 Arc::new(ArtifactMaterializationMethod::CasDownload { info }),
                 delta,
+                None,
                 dispatcher,
                 cancellations,
             )
@@ -2402,6 +2403,7 @@ mod tests {
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
+    use crate::materializers::io::materialize_dirs_and_syms;
     use crate::materializers::v2::symlink_targets::LinkType;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
@@ -2610,6 +2612,79 @@ mod tests {
                 "{p}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_planned_links_take_their_type_from_the_plan() -> buck2_error::Result<()> {
+        let temp = ProjectRootTemp::new()?;
+        let fs = temp.path();
+        let mut builder = ActionDirectoryBuilder::empty_exhaustive();
+        for (p, entry) in [
+            ("out/child", file("content")),
+            ("payload.txt", file("payload")),
+            ("link", DirectoryEntry::Leaf(new_symlink("out")?)),
+            ("middle", DirectoryEntry::Leaf(new_symlink("link")?)),
+            (
+                "file_link",
+                DirectoryEntry::Leaf(new_symlink("payload.txt")?),
+            ),
+        ] {
+            builder
+                .insert(
+                    ForwardRelativePath::unchecked_new(p),
+                    entry.map_dir(|d| d.into_builder()),
+                )
+                .unwrap();
+        }
+        builder.mark_uniformly_exhaustive();
+        let entry: ArtifactMetadata = DirectoryEntry::Dir(
+            builder
+                .fingerprint(DigestConfig::testing_default().as_directory_serializer())
+                .shared(&*INTERNER),
+        );
+        let root = path("buck-out/x");
+        let roots = PlannedRoots::new(vec![Root {
+            path: root.clone(),
+            entry: entry.dupe(),
+        }]);
+        let dest = fs.resolve(&root);
+        let at = |name: &str| dest.join(ForwardRelativePath::unchecked_new(name));
+        // An older directory, which a reader may still hold, is where the plan puts a file.
+        std::fs::create_dir_all(at("payload.txt/old"))?;
+
+        materialize_dirs_and_syms(entry.as_ref(), &dest, Some((fs, &roots)))?;
+
+        // Every link keeps its target, though nothing it points at is on disk yet.
+        for (link, target) in [
+            ("link", "out"),
+            ("middle", "link"),
+            ("file_link", "payload.txt"),
+        ] {
+            assert_eq!(
+                std::fs::read_link(at(link))?.file_name(),
+                std::path::Path::new(target).file_name(),
+                "{link}"
+            );
+        }
+        // Only Windows records a link's type: the plan proves `link` and `middle`, through
+        // `link`, directory links, while `file_link` points at a file, whatever is there now.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            for (link, is_dir) in [("link", true), ("middle", true), ("file_link", false)] {
+                let file_type = std::fs::symlink_metadata(at(link))?.file_type();
+                assert_eq!(file_type.is_symlink_dir(), is_dir, "{link}");
+            }
+        }
+
+        // The directory link resolves once its target downloads, and the file link once its
+        // file replaces the older directory.
+        fs.write_file(path("buck-out/x/out/child"), "content", false)?;
+        assert_eq!(std::fs::read_to_string(at("link/child"))?, "content");
+        std::fs::remove_dir_all(at("payload.txt"))?;
+        fs.write_file(path("buck-out/x/payload.txt"), "payload", false)?;
+        assert_eq!(std::fs::read_to_string(at("file_link"))?, "payload");
         Ok(())
     }
 

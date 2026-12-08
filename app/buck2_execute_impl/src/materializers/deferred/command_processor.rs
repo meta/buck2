@@ -1410,6 +1410,7 @@ impl<T: IoHandler> DeferredMaterializerCommandProcessor<T> {
                                     entry_path,
                                     method,
                                     entry,
+                                    None,
                                     event_dispatcher,
                                     cancellations,
                                 )

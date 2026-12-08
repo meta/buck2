@@ -38,7 +38,6 @@ use crate::nodes::eval_result::EvaluationResult;
 use crate::nodes::frontend::TargetGraphCalculation;
 use crate::nodes::unconfigured::TargetNode;
 use crate::nodes::unconfigured::TargetNodeRef;
-use crate::super_package::SuperPackage;
 
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
@@ -171,7 +170,6 @@ pub struct LoadedPatterns<T: PatternType> {
 
 pub struct PackageLoadedPatterns<T: PatternType> {
     targets: BTreeMap<(TargetName, T), TargetNode>,
-    super_package: SuperPackage,
 }
 
 impl<T: PatternType> PackageLoadedPatterns<T> {
@@ -189,10 +187,6 @@ impl<T: PatternType> PackageLoadedPatterns<T> {
 
     pub fn into_values(self) -> impl Iterator<Item = TargetNode> {
         self.targets.into_values()
-    }
-
-    pub fn super_package(&self) -> &SuperPackage {
-        &self.super_package
     }
 }
 
@@ -311,7 +305,6 @@ fn apply_spec<T: PatternType>(
                     package_with_modifiers,
                     Ok(PackageLoadedPatterns {
                         targets: label_to_node,
-                        super_package: res.super_package().dupe(),
                     }),
                 );
             }

@@ -30,6 +30,7 @@ use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::lookup::ConfiguredTargetNodeLookup;
 use buck2_node::nodes::lookup::TargetNodeLookup;
 use buck2_node::nodes::unconfigured::TargetNode;
+use buck2_node::package_values_calculation::PACKAGE_VALUES_CALCULATION;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
 use dice::DiceTransaction;
 use dupe::Dupe;
@@ -140,8 +141,17 @@ pub(crate) async fn targets_batch(
     let mut stats = Stats::default();
     let mut needs_separator = false;
     for (package_with_modifiers, result) in results.iter() {
-        match result {
-            Ok(res) => {
+        let loaded = match result {
+            Ok(res) if formatter.prints_package_values() => PACKAGE_VALUES_CALCULATION
+                .get()?
+                .package_values(&mut dice.ctx(), package_with_modifiers.package.dupe())
+                .await
+                .map(|package_values| (res, Some(package_values))),
+            Ok(res) => Ok((res, None)),
+            Err(e) => Err(e.dupe()),
+        };
+        match &loaded {
+            Ok((res, package_values)) => {
                 stats.success += 1;
                 for (_, node) in res.iter() {
                     stats.targets += 1;
@@ -158,7 +168,7 @@ pub(crate) async fn targets_batch(
                         TargetInfo {
                             node,
                             target_hash,
-                            super_package: res.super_package(),
+                            package_values: package_values.as_ref(),
                         },
                         &mut buffer,
                     )

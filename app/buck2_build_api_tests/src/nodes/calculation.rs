@@ -26,7 +26,6 @@ use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::buck_mut_insertion_map;
 use buck2_interpreter_for_build::interpreter::calculation::InterpreterResultsKey;
-use buck2_interpreter_for_build::super_package::package_value::SuperPackageValuesImpl;
 use buck2_node::attrs::arena::OwnedCoercedAttr;
 use buck2_node::attrs::attr::Attribute;
 use buck2_node::attrs::attr_type::AttrType;
@@ -50,7 +49,6 @@ use buck2_node::package_visibility::HasPackageVisibilityDefaultIntersection;
 use buck2_node::provider_id_set::ProviderIdSet;
 use buck2_node::rule_type::RuleType;
 use buck2_node::rule_type::StarlarkRuleType;
-use buck2_node::super_package::SuperPackage;
 use buck2_settings::PackageVisibilityDefaultIntersection;
 use buck2_util::arc_str::ArcSlice;
 use dice::UserComputationData;
@@ -130,7 +128,6 @@ async fn test_get_node() -> buck2_error::Result<()> {
             FileNameBuf::unchecked_new("BUCK"),
         )),
         Vec::new(),
-        SuperPackage::empty::<SuperPackageValuesImpl>()?,
         TargetsMap::from_iter([node1.dupe(), node2.dupe()]),
     );
 

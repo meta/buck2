@@ -32,7 +32,6 @@ use crate::attrs::inspect_options::AttrInspectOptions;
 use crate::nodes::targets_map::TargetsMap;
 use crate::nodes::unconfigured::TargetNode;
 use crate::nodes::unconfigured::TargetNodeRef;
-use crate::super_package::SuperPackage;
 
 /// Heuristic to determine if a target is generated or not, used for UI things.
 ///
@@ -252,7 +251,6 @@ pub struct EvaluationResult {
     /// its own cell, so we don't need a full ImportPath here.
     buildfile_path: Arc<BuildFilePath>,
     imports: Vec<ImportPath>,
-    super_package: SuperPackage,
     targets: TargetsMap,
     #[pagable(discard = "None")]
     pub starlark_profile: Option<Arc<dyn StarlarkProfileDataAndStatsDyn>>,
@@ -264,13 +262,11 @@ impl EvaluationResult {
     pub fn new(
         buildfile_path: Arc<BuildFilePath>,
         imports: Vec<ImportPath>,
-        super_package: SuperPackage,
         targets: TargetsMap,
     ) -> Self {
         Self {
             buildfile_path,
             imports,
-            super_package,
             targets,
             // This is populated later when `Evaluator` is finalized.
             starlark_profile: None,
@@ -292,10 +288,6 @@ impl EvaluationResult {
 
     pub fn imports(&self) -> &[ImportPath] {
         &self.imports
-    }
-
-    pub fn super_package(&self) -> &SuperPackage {
-        &self.super_package
     }
 
     pub fn get_target<'a>(&'a self, name: &TargetNameRef) -> Option<TargetNodeRef<'a>> {

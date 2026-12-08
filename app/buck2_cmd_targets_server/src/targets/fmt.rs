@@ -41,7 +41,7 @@ use buck2_node::nodes::attributes::TARGET_HASH;
 use buck2_node::nodes::attributes::TYPE;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::unconfigured::TargetNodeRef;
-use buck2_node::super_package::SuperPackage;
+use buck2_node::package_values_calculation::PackageValues;
 use buck2_util::indent::indent;
 use regex::RegexSet;
 
@@ -52,7 +52,8 @@ use crate::target_hash::BuckTargetHash;
 pub(crate) struct TargetInfo<'a> {
     pub(crate) node: TargetNodeRef<'a>,
     pub(crate) target_hash: Option<BuckTargetHash>,
-    pub(crate) super_package: &'a SuperPackage,
+    /// The values of the target's package, for a formatter that prints them.
+    pub(crate) package_values: Option<&'a PackageValues>,
 }
 
 fn package_error_to_stderr(package: PackageLabel, error: &buck2_error::Error, stderr: &mut String) {
@@ -69,6 +70,10 @@ pub(crate) trait TargetFormatter: Send + Sync {
     fn end(&self, stats: &Stats, buffer: &mut String) {}
     /// Called between each target/imports/package_error
     fn separator(&self, buffer: &mut String) {}
+    /// Whether [`Self::target`] prints the values of each target's package.
+    fn prints_package_values(&self) -> bool {
+        false
+    }
     fn target(&self, target_info: TargetInfo<'_>, buffer: &mut String) {}
     fn imports(
         &self,
@@ -230,6 +235,10 @@ impl TargetFormatter for JsonFormat {
         self.writer.separator(buffer)
     }
 
+    fn prints_package_values(&self) -> bool {
+        self.package_values.is_some()
+    }
+
     fn target(&self, target_info: TargetInfo<'_>, buffer: &mut String) {
         self.writer.entry_start(buffer);
         let mut first = true;
@@ -254,15 +263,13 @@ impl TargetFormatter for JsonFormat {
             QuotedJson::quote_display(target_info.node.label().pkg())
         });
 
-        if let Some(filter) = &self.package_values {
+        if let Some(filter) = &self.package_values
+            && let Some(package_values) = target_info.package_values
+        {
             self.print_attr(buffer, &mut first, PACKAGE_VALUES, || {
                 let package_values = serde_json::Value::Object(
-                    target_info
-                        .super_package
-                        .package_values()
-                        .package_values_json()
-                        // TODO(nga): return error.
-                        .unwrap()
+                    package_values
+                        .package_values
                         .iter()
                         .filter(|(k, _)| filter.is_match(k.as_str()))
                         .map(|(k, v)| (k.as_str().to_owned(), v.clone()))

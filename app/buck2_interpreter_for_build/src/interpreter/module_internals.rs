@@ -40,7 +40,6 @@ impl From<ModuleInternals> for EvaluationResult {
             state,
             imports,
             buildfile_path,
-            super_package,
             attr_coercion_context,
             ..
         } = internals;
@@ -49,7 +48,7 @@ impl From<ModuleInternals> for EvaluationResult {
             State::BeforeTargets(_) => UnsealedTargetsMap::new(),
             State::RecordingTargets(RecordingTargets { targets, .. }) => targets,
         };
-        EvaluationResult::new(buildfile_path, imports, super_package, targets.seal(&arena))
+        EvaluationResult::new(buildfile_path, imports, targets.seal(&arena))
     }
 }
 

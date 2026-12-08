@@ -25,7 +25,6 @@ use buck2_node::cfg_constructor::CfgConstructorModifiers;
 use buck2_node::modifiers::CfgModifiers;
 use buck2_node::nodes::unconfigured::TargetNodeRef;
 use buck2_node::rule_type::RuleType;
-use buck2_node::super_package::SuperPackage;
 use derive_more::Display;
 use dice::CancellationContext;
 use dice::DiceComputations;
@@ -108,7 +107,6 @@ impl CfgConstructorCalculationImpl for CfgConstructorCalculationInstance {
         &self,
         ctx: &mut DiceComputations<'_>,
         target: TargetNodeRef<'_>,
-        super_package: &SuperPackage,
         cfg: ConfigurationData,
         modifiers: CfgConstructorModifiers,
         rule_type: &RuleType,
@@ -188,7 +186,7 @@ impl CfgConstructorCalculationImpl for CfgConstructorCalculationInstance {
             return Ok(cfg);
         };
         let modifier_key = cfg_constructor.key();
-        let package_cfg_modifiers = super_package.cfg_modifiers().duped();
+        let package_cfg_modifiers = target.package_cfg_modifiers().duped();
 
         // metadata["buck.cfg_modifiers"] is no longer supported. Fail loudly so the developer
         // knows the modifier they wrote won't be applied.

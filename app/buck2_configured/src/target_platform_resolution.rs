@@ -24,7 +24,6 @@ use buck2_node::configuration::target_platform_detector::TargetPlatformDetector;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::nodes::unconfigured::RuleKind;
 use buck2_node::nodes::unconfigured::TargetNode;
-use buck2_node::super_package::SuperPackage;
 use buck2_node::target_calculation::CONFIGURED_TARGET_CALCULATION;
 use buck2_node::target_calculation::ConfiguredTargetCalculationImpl;
 use buck2_settings::TargetPlatforms;
@@ -130,14 +129,13 @@ impl ConfiguredTargetCalculationImpl for ConfiguredTargetCalculationInstance {
         target: &TargetLabel,
         global_cfg_options: &GlobalCfgOptions,
     ) -> buck2_error::Result<ConfiguredTargetLabel> {
-        let (node, super_package) = ctx.get_target_node_with_super_package(target).await?;
+        let node = ctx.get_target_node(target).await?;
 
         async fn get_platform_configuration_from_options(
             ctx: &mut DiceComputations<'_>,
             global_cfg_options: &GlobalCfgOptions,
             target: &TargetLabel,
             node: &TargetNode,
-            super_package: &SuperPackage,
         ) -> buck2_error::Result<ConfigurationData> {
             let current_cfg = match global_cfg_options.target_platform.as_ref() {
                 Some(global_target_platform) => {
@@ -154,7 +152,6 @@ impl ConfiguredTargetCalculationImpl for ConfiguredTargetCalculationInstance {
                 .eval_cfg_constructor(
                     ctx,
                     node.as_ref(),
-                    super_package,
                     current_cfg,
                     CfgConstructorModifiers::TargetPlatform(
                         global_cfg_options.cli_modifiers.dupe(),
@@ -168,24 +165,13 @@ impl ConfiguredTargetCalculationImpl for ConfiguredTargetCalculationInstance {
         match node.rule_kind() {
             RuleKind::Configuration => Ok(target.configure(ConfigurationData::unbound())),
             RuleKind::Normal => Ok(target.configure(
-                get_platform_configuration_from_options(
-                    ctx,
-                    global_cfg_options,
-                    target,
-                    &node,
-                    &super_package,
-                )
-                .await?,
+                get_platform_configuration_from_options(ctx, global_cfg_options, target, &node)
+                    .await?,
             )),
             RuleKind::Toolchain => {
-                let cfg = get_platform_configuration_from_options(
-                    ctx,
-                    global_cfg_options,
-                    target,
-                    &node,
-                    &super_package,
-                )
-                .await?;
+                let cfg =
+                    get_platform_configuration_from_options(ctx, global_cfg_options, target, &node)
+                        .await?;
                 let exec_cfg = get_execution_platform_toolchain_dep(
                     ctx,
                     &TargetConfiguredTargetLabel::new_configure(target, cfg.dupe()),

@@ -8,6 +8,8 @@
 
 # @nolint
 
+_SHOULD_LOOP = read_root_config("should", "loop", "")
+
 def spin():
     for i in range(2147483647):
         for j in range(2147483647):
@@ -15,7 +17,7 @@ def spin():
                 pass
 
 def loop_long(kind):
-    if read_root_config("should", "loop", "") == kind:
+    if _SHOULD_LOOP == kind:
         spin()
 
 def _noop(ctx):

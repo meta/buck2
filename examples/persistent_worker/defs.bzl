@@ -7,6 +7,9 @@
 # above-listed licenses.
 
 load("@prelude//utils:argfile.bzl", "at_argfile")
+load("@prelude//utils:buckconfig.bzl", "read_string")
+
+_CACHE_SILO_KEY = read_string("build", "cache_silo_key", "0", root_cell = True, logging = False)
 
 def _worker_impl(ctx: AnalysisContext) -> list[Provider]:
     return [
@@ -40,7 +43,7 @@ def _demo_impl(ctx: AnalysisContext) -> list[Provider]:
             # `--no-remote-cache` does not have the desired effect, because it also causes
             # the action to be omitted from `buck2 log what-ran`, which interferes with the
             # test setup.
-            "CACHE_SILO_KEY": read_root_config("build", "cache_silo_key", "0"),
+            "CACHE_SILO_KEY": _CACHE_SILO_KEY,
         },
         exe = WorkerRunInfo(
             worker = ctx.attrs._worker[WorkerInfo],

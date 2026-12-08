@@ -139,7 +139,10 @@ def find_cycle(graph: dict[typing.Any, list[typing.Any]]) -> list[typing.Any] | 
 
     return None
 
-def post_order_traversal_by(roots: typing.Iterable, get_nodes_to_traverse_func) -> list[typing.Any]:
+def post_order_traversal_by(
+    roots: typing.Iterable,
+    get_nodes_to_traverse_func: typing.Callable[[typing.Any], typing.Iterable],
+) -> list[typing.Any]:
     """
     Returns the post-order sorted list of the nodes in the traversal.
 
@@ -172,7 +175,10 @@ def post_order_traversal_by(roots: typing.Iterable, get_nodes_to_traverse_func) 
             ordered.append(node)
     return ordered
 
-def pre_order_traversal_by(roots: typing.Iterable, get_nodes_to_traverse_func) -> list[typing.Any]:
+def pre_order_traversal_by(
+    roots: typing.Iterable,
+    get_nodes_to_traverse_func: typing.Callable[[typing.Any], typing.Iterable],
+) -> list[typing.Any]:
     """
     Returns a topological sorted list of the nodes from a pre-order traversal.
 
@@ -186,7 +192,7 @@ def depth_first_traversal(graph_nodes: dict[typing.Any, list[typing.Any]], roots
     Like `depth_first_traversal_by` but the nodes are stored in the graph.
     """
 
-    def lookup(x):
+    def lookup(x: typing.Any) -> list[typing.Any]:
         return graph_nodes[x]
 
     return depth_first_traversal_by(graph_nodes, roots, lookup)

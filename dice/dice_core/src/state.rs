@@ -62,18 +62,22 @@ pub enum Lookup<'a, E: Env> {
         revision: Revision,
         attribute: E::Attribute,
     },
-    /// Nothing is known. `candidate` is a certificate the caller may try to re-establish: the
-    /// nearest one on the resolution chain, else any claim's, provided it was stamped with the
-    /// version's ε, since one that was not can never cover the version. `epsilon` is the revision
-    /// of the key's untracked input at the version, for stamping the certificate the caller is
-    /// about to produce, and `untracked` the attribute of its assertion, which is part of the
-    /// derivation of whatever the caller produces.
+    /// Nothing is known. `certs` is every certificate the state retains for the key, each once:
+    /// those the caller may try to re-establish. One stamped with another ε than the version's
+    /// can never cover the version. `epsilon` is the revision of the key's untracked input at the
+    /// version, for stamping the certificate the caller is about to produce, and `untracked` the
+    /// attribute of its assertion, which is part of the derivation of whatever the caller
+    /// produces.
     Unknown {
-        candidate: Option<&'a Arc<Cert<E::Premises>>>,
+        certs: Certs<'a, E>,
         epsilon: EpsilonToken,
         untracked: E::Attribute,
     },
 }
+
+/// The certificates of a key that a lookup offers. The one of the nearest claim on the
+/// version's resolution chain, if there is one, comes first.
+pub type Certs<'a, E> = SmallVec<[&'a Arc<Cert<<E as Env>::Premises>>; 2]>;
 
 impl<'a, E: Env> Lookup<'a, E> {
     pub fn valid_revision(&self) -> Option<Revision> {
@@ -87,10 +91,11 @@ impl<'a, E: Env> Lookup<'a, E> {
         matches!(self, Lookup::Valid { .. })
     }
 
-    pub fn candidate(&self) -> Option<&'a Arc<Cert<E::Premises>>> {
+    /// The certificates offered for re-establishing; none with a `Valid` answer.
+    pub fn certs(&self) -> &[&'a Arc<Cert<E::Premises>>] {
         match self {
-            Lookup::Unknown { candidate, .. } => *candidate,
-            Lookup::Valid { .. } => None,
+            Lookup::Unknown { certs, .. } => certs,
+            Lookup::Valid { .. } => &[],
         }
     }
 }
@@ -155,8 +160,15 @@ impl<E: Env> CoreState<E> {
             },
             Resolved::Unknown { candidate } => {
                 let (epsilon, untracked) = self.untracked(key, v);
+                let mut certs = Certs::<E>::new();
+                certs.extend(candidate);
+                for cert in self.pinned_certs(key) {
+                    if !certs.iter().any(|offered| Arc::ptr_eq(offered, cert)) {
+                        certs.push(cert);
+                    }
+                }
                 Lookup::Unknown {
-                    candidate: candidate.filter(|cert| cert.epsilon == epsilon),
+                    certs,
                     epsilon,
                     untracked,
                 }
@@ -173,16 +185,6 @@ impl<E: Env> CoreState<E> {
                 E::assertion(Version::new(owner, entry.seq), entry.data),
             ),
             None => (EpsilonToken::INITIAL, E::EMPTY),
-        }
-    }
-
-    /// The certificate a lookup of `key` at `v` would offer as its candidate if the untracked
-    /// input's revision were not held against it: for environments whose value layer wants that
-    /// certificate's value regardless, e.g. to compare a fresh compute against it.
-    pub fn nearest_certificate(&self, key: Key, v: Version) -> Option<&Arc<Cert<E::Premises>>> {
-        match self.resolve(key, v) {
-            Resolved::Unknown { candidate } => candidate,
-            Resolved::Claim { .. } | Resolved::Asserted { .. } => None,
         }
     }
 

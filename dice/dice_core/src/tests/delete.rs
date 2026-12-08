@@ -114,12 +114,12 @@ fn deleting_a_parent_preserves_what_its_children_resolve() {
 
     // What each child sees before: `late` the middle branch's claim and its second leaf
     // revision, `early` its first leaf revision and, for the dependent, `Unknown` with the
-    // middle branch's non-covering claim as the candidate.
+    // certificate of the middle branch's non-covering claim offered ahead of the root's.
     assert_eq!(s.valid_at(k(0), v(late, 1)), Some(r(3)));
     assert_eq!(s.valid_at(k(1), v(late, 1)), Some(r(3)));
     assert_eq!(s.valid_at(k(0), v(early, 1)), Some(r(2)));
     assert!(s.is_unknown_at(k(1), v(early, 1)));
-    assert_eq!(s.candidate_at(k(1), v(early, 1)), Some(r(3)));
+    assert_eq!(s.certs_at(k(1), v(early, 1)), [r(3), r(1)]);
 
     assert_eq!(s.delete_checked(middle), vec![k(0), k(1)]);
     assert_eq!(s.parent(early), Some(v(root, 2)));
@@ -130,7 +130,7 @@ fn deleting_a_parent_preserves_what_its_children_resolve() {
     assert_eq!(s.rdeps(late, k(0)), &[k(1)]);
     assert_eq!(s.valid_at(k(0), v(early, 1)), Some(r(2)));
     assert!(s.is_unknown_at(k(1), v(early, 1)));
-    assert_eq!(s.candidate_at(k(1), v(early, 1)), Some(r(3)));
+    assert_eq!(s.certs_at(k(1), v(early, 1)), [r(3), r(1)]);
     assert!(s.is_referenced(k(0), r(2)));
     assert!(s.is_referenced(k(0), r(3)));
     assert!(s.is_referenced(k(1), r(3)));

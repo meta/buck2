@@ -81,7 +81,7 @@ fn an_unsupported_closed_claim_is_shadowed_at_the_child() {
 
     let child = s.fork_checked(v(root, 2));
     assert!(s.is_unknown_at(k(2), v(child, 1)));
-    assert_eq!(s.candidate_at(k(2), v(child, 1)), Some(r(1)));
+    assert_eq!(s.certs_at(k(2), v(child, 1)), [r(1)]);
     assert!(s.is_unknown_at(k(1), v(child, 1)));
     assert!(s.rdeps(child, k(1)).is_empty());
     // Re-establishing d at the child makes k(2) installable there again.
@@ -172,7 +172,7 @@ fn a_closed_claim_whose_premise_holds_another_revision_is_not_inherited() {
 
     let child = s.fork_checked(v(root, 2));
     assert!(s.is_unknown_at(k(2), v(child, 1)));
-    assert_eq!(s.candidate_at(k(2), v(child, 1)), Some(r(1)));
+    assert_eq!(s.certs_at(k(2), v(child, 1)), [r(1)]);
     assert!(s.rdeps(child, k(1)).is_empty());
 }
 

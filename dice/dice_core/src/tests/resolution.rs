@@ -25,18 +25,16 @@ fn unknown_key_is_unknown_with_the_initial_epsilon() {
     let mut s = State::new();
     let root = s.new_root();
     match s.lookup(k(7), v(root, 1)) {
-        Lookup::Unknown {
-            candidate, epsilon, ..
-        } => {
-            assert!(candidate.is_none());
+        Lookup::Unknown { certs, epsilon, .. } => {
+            assert!(certs.is_empty());
             assert_eq!(epsilon, EpsilonToken::INITIAL);
         }
         Lookup::Valid { .. } => panic!("nothing was ever written"),
     }
 }
 
-/// Rule 1: a claim answers exactly over its window; rule 2: outside it, the claim is offered as
-/// the candidate and no ancestor is consulted.
+/// Rule 1: a claim answers exactly over its window; rule 2: outside it, no ancestor is consulted,
+/// and the claim's certificate is offered.
 #[test]
 fn own_claim_answers_over_its_window_only() {
     let (mut s, root, c) = leaf_and_dependent();
@@ -46,7 +44,7 @@ fn own_claim_answers_over_its_window_only() {
     assert_eq!(v3, v(root, 3));
     assert_eq!(s.valid_at(k(1), v(root, 2)), Some(r(1)));
     assert!(s.is_unknown_at(k(1), v3));
-    assert_eq!(s.candidate_at(k(1), v3), Some(c.revision));
+    assert_eq!(s.certs_at(k(1), v3), [c.revision]);
 }
 
 /// Rule 3: a branch without a claim resolves as its parent did at the fork point, at every one
@@ -93,9 +91,9 @@ fn asserted_key_falls_through_to_the_parent_before_its_first_own_assertion() {
     assert!(s.is_unknown_at(k(0), v(root, 1)));
 }
 
-/// With no claim on the resolution chain, the candidate is any claim the key has elsewhere.
+/// A certificate is offered wherever the key is unknown, whichever branch's claim holds it.
 #[test]
-fn candidate_falls_back_to_a_claim_on_another_branch() {
+fn a_certificate_of_another_branch_is_offered() {
     let mut s = State::new();
     let root = s.new_root();
     s.assert_at(root, k(0), r(1));
@@ -105,5 +103,23 @@ fn candidate_falls_back_to_a_claim_on_another_branch() {
     let outcome = s.write_checked(&c);
     assert_eq!(outcome.installed, vec![child]);
     assert!(s.is_unknown_at(k(1), v(root, 2)));
-    assert_eq!(s.candidate_at(k(1), v(root, 2)), Some(r(5)));
+    assert_eq!(s.certs_at(k(1), v(root, 2)), [r(5)]);
+}
+
+/// Every certificate the key has is offered, the one of the version's own branch first: a branch
+/// with a claim of its own that does not cover is offered what the other branches hold as well.
+#[test]
+fn the_certificates_of_every_branch_are_offered() {
+    let (mut s, root, own) = leaf_and_dependent();
+    let other = s.new_root();
+    s.assert_at(other, k(0), r(2));
+    let elsewhere = cert(k(1), r(2), &[(k(0), r(2))], EpsilonToken::INITIAL);
+    assert_eq!(s.write_checked(&elsewhere).installed, vec![other]);
+
+    let v3 = s.assert_at(root, k(0), r(2));
+    assert!(s.is_unknown_at(k(1), v3));
+    assert_eq!(s.certs_at(k(1), v3), [own.revision, elsewhere.revision]);
+    // The other branch's certificate is the one that holds here.
+    assert_eq!(s.write_checked(&elsewhere).installed, vec![root]);
+    assert_eq!(s.valid_at(k(1), v3), Some(r(2)));
 }

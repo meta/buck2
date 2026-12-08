@@ -109,7 +109,8 @@ pub(crate) trait StateExt {
     fn fork_checked(&mut self, from: Version) -> BranchId;
     fn delete_checked(&mut self, b: BranchId) -> Vec<Key>;
     fn valid_at(&self, key: Key, v: Version) -> Option<Revision>;
-    fn candidate_at(&self, key: Key, v: Version) -> Option<Revision>;
+    /// The revisions of the certificates offered for `key` at `v`, in the order offered.
+    fn certs_at(&self, key: Key, v: Version) -> Vec<Revision>;
     fn is_unknown_at(&self, key: Key, v: Version) -> bool;
     /// The attribute of `key`'s derivation at `v`, which must resolve `Valid`.
     fn attribute_at(&self, key: Key, v: Version) -> Option<Stamp>;
@@ -168,8 +169,12 @@ impl StateExt for State {
         self.lookup(key, v).valid_revision()
     }
 
-    fn candidate_at(&self, key: Key, v: Version) -> Option<Revision> {
-        self.lookup(key, v).candidate().map(|c| c.revision)
+    fn certs_at(&self, key: Key, v: Version) -> Vec<Revision> {
+        self.lookup(key, v)
+            .certs()
+            .iter()
+            .map(|c| c.revision)
+            .collect()
     }
 
     fn is_unknown_at(&self, key: Key, v: Version) -> bool {

@@ -41,8 +41,9 @@ pub(crate) enum Resolved<'a, E: Env> {
         owner: BranchId,
         entry: &'a Entry<Revision, E::AssertionData>,
     },
-    /// `Unknown`, with the certificate a caller may try to re-establish: the nearest claim on the
-    /// resolution chain whatever its window, else any claim the key has on another branch.
+    /// `Unknown`, with the certificate most likely to be re-established here: that of the nearest
+    /// claim on the resolution chain whatever its window, else of any claim the key has on
+    /// another branch.
     Unknown {
         candidate: Option<&'a Arc<Cert<E::Premises>>>,
     },

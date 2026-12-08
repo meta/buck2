@@ -16,7 +16,7 @@
 //! justified by the recorded history, and this mode reaches states an honest environment never
 //! produces. The second is an honest environment: injected leaves, computed keys with fixed deps
 //! and a deterministic value function, driven the way dice's worker drives the core (lookup,
-//! re-establish the candidate or compute bottom-up, write). Besides soundness it checks
+//! re-establish an offered certificate or compute bottom-up, write). Besides soundness it checks
 //! from-scratch consistency (§3.4), that a write at a head attaches, and that a commit leaves
 //! keys outside the changed keys' support valid.
 //!
@@ -603,21 +603,22 @@ impl Honest {
             (key.index as usize) >= INJECTED,
             "injected {key:?} is unknown at {v}"
         );
-        let (candidate, epsilon) = match self.run.state.lookup(key, v) {
-            crate::Lookup::Unknown {
-                candidate, epsilon, ..
-            } => (candidate.cloned(), epsilon),
+        let (certs, epsilon) = match self.run.state.lookup(key, v) {
+            crate::Lookup::Unknown { certs, epsilon, .. } => {
+                (certs.into_iter().cloned().collect::<Vec<_>>(), epsilon)
+            }
             crate::Lookup::Valid { .. } => unreachable!(),
         };
-        if let Some(candidate) = candidate
-            && candidate.epsilon == epsilon
-        {
-            let premises: Vec<Premise> = candidate.premises().collect();
+        for cert in certs {
+            if cert.epsilon != epsilon {
+                continue;
+            }
+            let premises: Vec<Premise> = cert.premises().collect();
             let holds = premises.iter().all(|p| self.ensure(p.key, v) == p.revision);
             if holds {
-                self.run.write(&candidate);
-                self.check_attached_if_head(key, v, candidate.revision);
-                return candidate.revision;
+                self.run.write(&cert);
+                self.check_attached_if_head(key, v, cert.revision);
+                return cert.revision;
             }
         }
         let deps = self.deps[key.index as usize].clone();

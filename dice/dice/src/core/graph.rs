@@ -479,24 +479,19 @@ impl VersionedGraph {
                 ),
             },
             Lookup::Unknown {
-                candidate,
+                certs,
                 epsilon,
                 untracked,
-            } => {
-                let (cert, revalidatable) = match candidate {
-                    Some(cert) => (Some(cert), true),
-                    None => (self.core.nearest_certificate(key, v), false),
-                };
-                VersionedGraphResult::Unknown {
-                    candidate: cert.map(|cert| Candidate {
-                        entry: self.stored(key, cert.revision),
-                        cert: cert.dupe(),
-                        revalidatable,
-                    }),
-                    epsilon,
-                    sources: untracked,
-                }
-            }
+            } => VersionedGraphResult::Unknown {
+                // Of the certificates offered, the one of the version's own lineage.
+                candidate: certs.first().map(|cert| Candidate {
+                    entry: self.stored(key, cert.revision),
+                    cert: (*cert).dupe(),
+                    revalidatable: cert.epsilon == epsilon,
+                }),
+                epsilon,
+                sources: untracked,
+            },
         }
     }
 

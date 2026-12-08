@@ -104,6 +104,16 @@ pub mod memory_tracker {
 
         /// Nothing to report: this tracker never samples.
         pub async fn report_daemon_shutdown(&self) {}
+
+        /// Never read: this platform reports no memory pressure.
+        pub async fn memory_pressure_60s_avg(&self) -> Option<f64> {
+            None
+        }
+
+        /// Never read: this platform does not track the memory of actions.
+        pub async fn actions_memory_percent(&self) -> Option<f64> {
+            None
+        }
     }
 
     pub type MemoryTrackerHandle = Arc<MemoryTracker>;

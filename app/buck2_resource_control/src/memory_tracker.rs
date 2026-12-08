@@ -123,6 +123,36 @@ impl MemoryTrackerSharedState {
             .complete(self.daemon_dispatcher.trace_id());
         self.daemon_dispatcher.instant_event_send_now(event).await;
     }
+
+    /// The share of the last minute, in percent, in which every task of buck's processes was
+    /// stalled waiting for memory, as the kernel averages it. `None` if it cannot be read.
+    pub async fn memory_pressure_60s_avg(&self) -> Option<f64> {
+        let pressure = self.cgroup_tree.allprocs().read_memory_pressure().await;
+        Some(pressure.ok()?.full.avg60)
+    }
+
+    /// The share, in percent, of the memory of buck's processes that the actions and the
+    /// forkserver hold, the rest being the daemon's. Memory here is anonymous memory and what
+    /// was moved to swap. `None` if it cannot be read, or if buck's processes hold none.
+    pub async fn actions_memory_percent(&self) -> Option<f64> {
+        let allprocs = self.cgroup_tree.allprocs();
+        let actions = self.cgroup_tree.forkserver_and_actions();
+        let (allprocs_stat, allprocs_swap, actions_stat, actions_swap) = tokio::try_join!(
+            allprocs.read_memory_stat(),
+            allprocs.read_swap_current(),
+            actions.read_memory_stat(),
+            actions.read_swap_current(),
+        )
+        .ok()?;
+        percent_of(
+            actions_stat.anon + actions_swap,
+            allprocs_stat.anon + allprocs_swap,
+        )
+    }
+}
+
+fn percent_of(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| 100.0 * part as f64 / whole as f64)
 }
 
 pub struct MemoryReporter {
@@ -364,6 +394,13 @@ mod tests {
 
     use super::*;
     use crate::buck_cgroup_tree::PreppedBuckCgroups;
+
+    #[test]
+    fn test_percent_of() {
+        assert_eq!(percent_of(1, 4), Some(25.0));
+        assert_eq!(percent_of(0, 4), Some(0.0));
+        assert_eq!(percent_of(0, 0), None, "Nothing to take a share of");
+    }
 
     #[tokio::test]
     async fn test_current_memory_changes_tracked() -> buck2_error::Result<()> {

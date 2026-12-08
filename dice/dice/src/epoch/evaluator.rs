@@ -446,16 +446,18 @@ impl TransactionData {
                 // waits of the cycle's regular keys breaks it all the same, every cycle having
                 // one (the base, for a start). This wait then gets whatever value the base
                 // finishes with. See `Member::fails` in `epoch::cycles`.
-                let base = self
-                    .page_in(ValueDemand {
-                        key: proj.base(),
-                        parent_key: ParentKey::Some(key),
-                    })
-                    .await
-                    .expect(
-                        "dependency checks make a projection's base resident first, and cycle \
+                //
+                // The page-in future is boxed. Stored inline, it would be most of the size of
+                // every worker's future, and very few workers page in a projection's base.
+                let base = Box::pin(self.page_in(ValueDemand {
+                    key: proj.base(),
+                    parent_key: ParentKey::Some(key),
+                }))
+                .await
+                .expect(
+                    "dependency checks make a projection's base resident first, and cycle \
                          detection never fails a projection key's wait",
-                    );
+                );
                 let result = self.evaluate_projection(
                     key,
                     base.value(),

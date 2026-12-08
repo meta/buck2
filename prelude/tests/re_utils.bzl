@@ -7,6 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//tests:remote_test_execution_toolchain.bzl", "RemoteTestExecutionToolchainInfo")
+load("@prelude//utils:buckconfig.bzl", "read_string")
 load("@prelude//utils:expect.bzl", "expect_non_none")
 load("@prelude//utils:type_defs.bzl", "type_utils")
 
@@ -31,15 +32,14 @@ RemoteTestExecutorConfig = record(
 )
 
 _FORCE_RUN_AS_BUNDLE = read_root_config("tpx", "force_run_as_bundle", "False")
+_DISABLE_RE_TESTS = read_string("fbcode", "disable_re_tests", "", root_cell = True)
 
 def _force_local_re_tests() -> bool:
     # Must agree with the `read_bool` of this key in
     # `tools/build_defs/fb_native_wrapper.bzl`, which strips `remote_execution` off
     # test targets: when the two disagree a target keeps its RE props but loses its
-    # executor, or vice versa. `read_bool` itself is not reusable here because its
-    # `read_config` binding is unavailable during analysis, so mirror its coercion —
-    # including rejecting values it cannot coerce rather than guessing.
-    value = read_root_config("fbcode", "disable_re_tests", "")
+    # executor, or vice versa.
+    value = _DISABLE_RE_TESTS
 
     # An empty value means "unset", so that a later config can clear an earlier one.
     if value == "":

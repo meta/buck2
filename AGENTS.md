@@ -15,8 +15,35 @@ When you add optional details, format the `Summary` field like this:
 **Summary:**
 State the problem and how this diff fixes it in 150 words or fewer.
 
+---
+
 **Extra:**
 Put optional details here. This section has no word limit.
+```
+
+For example:
+
+```text
+**Summary:**
+Anon targets carry a 128-bit content hash as their identity, but still feed
+only 64 bits when hashed into another anon target or BXL key. Feed all 128
+bits into outer hashes so nested anon target identities have the same
+collision resistance.
+
+Output paths and displayed hashes stay at 64 bits so existing values do not
+change. Anon targets that reference another anon target or BXL key will get
+a new hash and new output paths once.
+
+---
+
+**Extra:**
+`BaseDeferredKeyDyn::strong_hash` now returns `StrongHash128` instead of a
+truncated 64-bit hash, and `AnonTarget` feeds all 128 bits. `StrongHash128`
+orders by bytes, preserving the existing `BaseDeferredKey` ordering unless
+two keys share their first 64 bits.
+
+Output paths, `Display`, event protos, `buck2 debug anon-targets`, and BXL
+incremental state keys keep using `prefix64()`.
 ```
 
 An automated internal check enforces the 150-word limit on the `Summary` field
@@ -24,14 +51,14 @@ with these exact rules:
 
 - **Word counting:** The check counts every whitespace-separated non-empty
   token before the `**Extra:**` stop line (including prose under any Open
-  source section headers below), so URLs, inline code, bullet dashes, and
-  standalone punctuation each count as one word. A diff fails the check at
-  token 151.
+  source section headers below), so URLs, inline code, bullet dashes, the `---`
+  divider, and standalone punctuation each count as one word. A diff fails the
+  check at token 151.
 - **Stop line:** Only a line starting at column 0 with the literal text
   `**Extra:**` (including the asterisks, on line 2 or later) ends the count.
   Plain `Extra:`, `**Extra**:`, indented `**Extra:**`, Markdown headings
-  (`## Extra`), other labels (`**Details:**`), horizontal rules (`---`), and
-  `**Extra:**` on line 1 do not end the count.
+  (`## Extra`), other labels (`**Details:**`), a standalone `---` divider
+  without `**Extra:**`, and `**Extra:**` on line 1 do not end the count.
 - **Skipped labels:** The check does not count one leading `**Summary:**` (or
   `Summary:`) token or line-start section headers that the OSS exporter strips
   (such as `Internal:` and `Facebook:`).

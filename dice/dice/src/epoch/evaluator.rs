@@ -52,9 +52,8 @@ use crate::epoch::task::dice::PreparedDiceTask;
 use crate::epoch::task::projections::ProjectionTaskCompletionHandle;
 use crate::epoch::task::promise::DicePromise;
 use crate::epoch::worker::DiceTaskWorker;
+use crate::epoch::worker::Evaluated;
 use crate::epoch::worker::WorkerResult;
-use crate::epoch::worker::state::DiceWorkerStateEvaluating;
-use crate::epoch::worker::state::DiceWorkerStateFinishedEvaluating;
 use crate::key::DiceKey;
 use crate::key::DiceKeyErased;
 use crate::key::ParentKey;
@@ -362,9 +361,8 @@ impl TransactionData {
         &self,
         cancellations: &CancellationContext,
         key: DiceKey,
-        state: DiceWorkerStateEvaluating,
         own_sources: InvalidationSources,
-    ) -> WorkerResult<DiceWorkerStateFinishedEvaluating> {
+    ) -> WorkerResult<Evaluated> {
         let key_erased = self.dice.key_index.get(key).dupe();
 
         match key_erased {
@@ -401,7 +399,7 @@ impl TransactionData {
                     recorded_deps.deps_validity
                 };
 
-                state.finished(
+                Evaluated::new(
                     cancellations,
                     KeyEvaluationResult {
                         value: MaybeValidDiceValue::new(value, validity),
@@ -460,7 +458,7 @@ impl TransactionData {
                     base.invalidation_sources(),
                 );
 
-                state.finished(
+                Evaluated::new(
                     cancellations,
                     result,
                     ActivationData::Evaluated(None), // Projection keys can't set this.

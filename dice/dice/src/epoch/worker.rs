@@ -10,10 +10,12 @@
 
 //! The main worker thread for the dice task
 
+use std::sync::Arc as StdArc;
 use std::time::Instant;
 
 use dice_error::cycles::CycleError;
 use dice_futures::cancellation::CancellationContext;
+use dice_futures::cancellation::DisableCancellationGuard;
 use dupe::Dupe;
 use futures::Future;
 use futures::FutureExt;
@@ -22,9 +24,9 @@ use futures::future::BoxFuture;
 use futures::pin_mut;
 use futures::stream;
 use futures::stream::FuturesUnordered;
-use itertools::Either;
 use variant_name::VariantName;
 
+use crate::ActivationTracker;
 use crate::DynKey;
 use crate::api::activation_tracker::ActivationData;
 use crate::api::activation_tracker::PageInPhase;
@@ -38,26 +40,19 @@ use crate::deps::graph::SeriesParallelDeps;
 use crate::deps::iterator::SeriesParallelDepsIteratorItem;
 use crate::epoch::cache::ProjectionValidation;
 use crate::epoch::cycles::ensure_cycle_detector_running;
+use crate::epoch::evaluator::KeyEvaluationResult;
 use crate::epoch::evaluator::TransactionData;
 use crate::epoch::evaluator::ValueDemand;
 use crate::epoch::task::PreviouslyCancelledTask;
 use crate::epoch::task::dice::PreparedDiceTask;
 use crate::epoch::task::dice::spawn_prepared_task;
 use crate::epoch::task::promise::DicePromise;
-use crate::epoch::worker::state::ActivationInfo;
-use crate::epoch::worker::state::DiceWorkerStateAwaitingPrevious;
-use crate::epoch::worker::state::DiceWorkerStateEvaluating;
-use crate::epoch::worker::state::DiceWorkerStateFinishedAndCached;
-use crate::epoch::worker::state::DiceWorkerStateFinishedEvaluating;
-use crate::epoch::worker::state::DiceWorkerStateLookupNode;
 use crate::key::DiceKey;
 use crate::key::DiceKeyErased;
 use crate::key::ParentKey;
 use crate::value::MaybeResident;
 use crate::value::MaybeResidentComputedValue;
 use crate::value::ResidentComputedValue;
-
-pub(crate) mod state;
 
 #[cfg(test)]
 mod tests;
@@ -66,6 +61,71 @@ mod tests;
 pub(crate) struct WorkerCancelled;
 
 pub(crate) type WorkerResult<T> = Result<T, WorkerCancelled>;
+
+/// The value that a worker finishes with, and the proof that cancellation was disabled before
+/// the value was decided. The value is decided when the worker writes it to the core state, or
+/// when the worker takes a value that the core state or an earlier generation of the task
+/// already has.
+pub(crate) struct Finished {
+    value: MaybeResidentComputedValue,
+    _cancellation_disabled: DisableCancellationGuard,
+}
+
+impl Finished {
+    /// Finishes with `value`. Fails if the worker has been cancelled.
+    fn new(
+        value: MaybeResidentComputedValue,
+        cancellation_disabled: Option<DisableCancellationGuard>,
+    ) -> WorkerResult<Self> {
+        Ok(Finished {
+            value,
+            _cancellation_disabled: cancellation_disabled.ok_or(WorkerCancelled)?,
+        })
+    }
+}
+
+/// The result of running a key's computation, and the proof that cancellation was disabled when
+/// the computation returned. The result is written to the core state afterwards.
+pub(crate) struct Evaluated {
+    pub(crate) result: KeyEvaluationResult,
+    pub(crate) activation_data: ActivationData,
+    cancellation_disabled: DisableCancellationGuard,
+}
+
+impl Evaluated {
+    /// Fails if the worker was cancelled while the computation ran.
+    pub(crate) fn new(
+        cancellations: &CancellationContext,
+        result: KeyEvaluationResult,
+        activation_data: ActivationData,
+    ) -> WorkerResult<Self> {
+        Ok(Evaluated {
+            result,
+            activation_data,
+            cancellation_disabled: cancellations
+                .try_disable_cancellation()
+                .ok_or(WorkerCancelled)?,
+        })
+    }
+}
+
+/// The arguments for reporting a key to an `ActivationTracker` when the key has its value.
+struct ActivationInfo {
+    activation_tracker: StdArc<dyn ActivationTracker>,
+    key: DiceKeyErased,
+    deps: Vec<DiceKeyErased>,
+    activation_data: ActivationData,
+}
+
+impl ActivationInfo {
+    fn report(self) {
+        self.activation_tracker.key_activated(
+            DynKey::ref_cast(&self.key),
+            &mut self.deps.iter().map(DynKey::ref_cast),
+            self.activation_data,
+        )
+    }
+}
 
 /// The worker on the spawned dice task
 ///
@@ -127,39 +187,47 @@ impl DiceTaskWorker {
             // cancellations so that we don't cancel the current task before we finish waiting
             // for the previously cancelled task
             let cancellations = handle.cancellation_ctx();
-            let prevent_cancellation = cancellations.enter_critical_section();
-            let state = DiceWorkerStateAwaitingPrevious::new(prevent_cancellation);
+            let awaiting_previous = cancellations.enter_critical_section();
 
             async move {
-                let previous_result = match previously_cancelled_task {
-                    Some(v) => state.await_previous(v).await,
-                    None => Either::Right(state.no_previous_task().await),
+                let previous = match previously_cancelled_task {
+                    Some(previous) => previous.await_termination().await,
+                    None => None,
                 };
 
-                let result = match previous_result {
-                    Either::Left(previous_result) => {
-                        // previous result actually finished
-                        previous_result
+                let result = match previous {
+                    // A cancelled task can still race to completion before its cancellation
+                    // lands. If the previous generation finished with a value, reuse it instead
+                    // of recomputing: every generation of this task computes the same key at the
+                    // same version, so the value is valid regardless of which generation
+                    // produced it. Crucially, reusing it also avoids re-running the computation
+                    // and so a *second* write of the same value into core state — duplicate
+                    // writes aren't necessarily fatal, but they're hard to reason about, so we
+                    // avoid them.
+                    Some(value) => {
+                        Finished::new(value, awaiting_previous.try_disable_cancellation())
                     }
-                    Either::Right(state) => self.do_work(cancellations, state_handle, state).await,
+                    None => {
+                        awaiting_previous.exit_critical_section().await;
+                        self.do_work(cancellations, state_handle).await
+                    }
                 };
 
                 if result.is_ok() {
                     self.eval.version_state.cache().note_task_completed();
                 }
-                handle.finished(result.map(|state| state.value));
+                handle.finished(result.map(|finished| finished.value));
             }
             .boxed()
         })
     }
 
     /// This is the primary flow of how a key is computed or re-computed.
-    pub(crate) async fn do_work(
+    async fn do_work(
         &self,
         cancellations: &CancellationContext,
         state_handle: CoreStateHandle,
-        task_state: DiceWorkerStateLookupNode,
-    ) -> WorkerResult<DiceWorkerStateFinishedAndCached> {
+    ) -> WorkerResult<Finished> {
         let v = self.eval.version_state.get_version();
 
         // handle cancelled/cache hits before sending started events
@@ -169,7 +237,7 @@ impl DiceTaskWorker {
                 .await
             {
                 VersionedGraphResult::Match { value } => {
-                    return task_state.lookup_matches(cancellations, value);
+                    return Finished::new(value, cancellations.try_disable_cancellation());
                 }
                 VersionedGraphResult::Unknown {
                     candidate,
@@ -187,10 +255,8 @@ impl DiceTaskWorker {
 
         let revalidatable = candidate.as_ref().filter(|c| c.revalidatable);
 
-        let (task_state, deps_check_continuables) = match revalidatable {
+        let deps_check_continuables = match revalidatable {
             Some(to_revalidate) => {
-                let task_state = task_state.checking_deps();
-
                 self.eval.check_deps_started(self.k);
 
                 let check_deps_result = {
@@ -211,7 +277,9 @@ impl DiceTaskWorker {
                             check_deps_result.unwrap_no_change_invalidation_sources();
                         invalidation_sources.update(own_sources);
 
-                        let task_state = task_state.deps_match(cancellations)?;
+                        let cancellation_disabled = cancellations
+                            .try_disable_cancellation()
+                            .ok_or(WorkerCancelled)?;
                         let activation_info = self.activation_info(
                             to_revalidate.cert.deps.iter_keys(),
                             ActivationData::Reused,
@@ -225,26 +293,27 @@ impl DiceTaskWorker {
                             )
                             .await;
 
-                        return Ok(task_state.cached(response, activation_info));
+                        if let Some(activation_info) = activation_info {
+                            activation_info.report();
+                        }
+                        return Finished::new(response, Some(cancellation_disabled));
                     }
                     CheckDependenciesResult::NoDeps => {
                         // TODO(cjhopman): Why do we treat nodeps as deps not matching? There seems to be some
                         // implicit meaning to a node having no deps at this point, but it's unclear what that is.
-                        (task_state.deps_not_match(), None)
+                        None
                     }
-                    CheckDependenciesResult::Changed { continuables } => {
-                        (task_state.deps_not_match(), Some(continuables))
-                    }
+                    CheckDependenciesResult::Changed { continuables } => Some(continuables),
                 }
             }
-            None => (task_state.lookup_dirtied(), None),
+            None => None,
         };
 
-        let DiceWorkerStateFinishedEvaluating {
-            state,
-            activation_data,
+        let Evaluated {
             result,
-        } = self.compute(cancellations, task_state, own_sources).await?;
+            activation_data,
+            cancellation_disabled,
+        } = self.compute(cancellations, own_sources).await?;
 
         // explicitly drop this here to make it clear that its important that we hold onto it, it
         // otherwise appears unused, but we don't want to cancel anything that it has started requesting
@@ -304,37 +373,40 @@ impl DiceTaskWorker {
             }
         };
 
-        Ok(state.cached(res.into_computed(), activation_info))
+        if let Some(activation_info) = activation_info {
+            activation_info.report();
+        }
+        Finished::new(res.into_computed(), Some(cancellation_disabled))
     }
 
     async fn compute(
         &self,
         cancellations: &CancellationContext,
-        task_state: DiceWorkerStateEvaluating,
         own_sources: InvalidationSources,
-    ) -> WorkerResult<DiceWorkerStateFinishedEvaluating> {
+    ) -> WorkerResult<Evaluated> {
         self.eval.compute_started(self.k);
         scopeguard::defer! {
             self.eval.compute_finished(self.k);
         };
 
-        self.eval
-            .evaluate(cancellations, self.k, task_state, own_sources)
-            .await
+        self.eval.evaluate(cancellations, self.k, own_sources).await
     }
 
+    /// The report about this key with `deps` for the transaction's activation tracker. `None`
+    /// if the transaction has no activation tracker.
     fn activation_info<'a>(
         &self,
         deps: impl Iterator<Item = DiceKey> + 'a,
-        data: ActivationData,
+        activation_data: ActivationData,
     ) -> Option<ActivationInfo> {
-        ActivationInfo::new(
-            &self.eval.dice.key_index,
-            &self.eval.user_data.activation_tracker,
-            self.k,
-            deps,
-            data,
-        )
+        let activation_tracker = self.eval.user_data.activation_tracker.as_ref()?;
+        let key_index = &self.eval.dice.key_index;
+        Some(ActivationInfo {
+            activation_tracker: activation_tracker.dupe(),
+            key: key_index.get(self.k).dupe(),
+            deps: deps.map(|dep| key_index.get(dep).dupe()).collect(),
+            activation_data,
+        })
     }
 
     /// Restore a paged-out candidate for equality comparison with the newly computed value.

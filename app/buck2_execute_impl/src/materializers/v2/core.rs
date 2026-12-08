@@ -142,6 +142,7 @@ use crate::materializers::deferred::io_handler::IoHandler;
 use crate::materializers::v2::clean_stale::Cleaner;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::index::DigestIndex;
+use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::materializers::v2::symlink_targets::PlannedRoots;
 use crate::materializers::v2::symlink_targets::Root;
 use crate::materializers::v2::task::Outcome;
@@ -267,9 +268,10 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         let mut refused = Vec::new();
         for entry in sqlite_state.into_iter().flatten() {
             // Rows are trusted, as the deferred core trusts its own: what they say is on disk is
-            // tracked as such, and never checked against disk.
+            // tracked as such, and never checked against disk, link types included.
             let tracked = Tracked {
                 entry: DiskEntry::from_action(&entry.metadata),
+                links: entry.links,
                 last_access_time: entry.last_access_time,
                 classification: entry.classification,
             };
@@ -410,6 +412,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         &self,
         guard: &RootGuard,
         entry: ArtifactMetadata,
+        links: LinkTypes,
         classification: ArtifactClassification,
     ) -> buck2_error::Result<()> {
         if self.readonly_outputs {
@@ -424,6 +427,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             hold,
             node: Tracked {
                 entry: DiskEntry::from_action(&entry),
+                links,
                 last_access_time: Timestamp::now(),
                 classification,
             },
@@ -498,9 +502,14 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         }
         match finished(held.finish().await) {
             Ok(()) => {
-                self.report(held.guard(), root.entry.dupe(), classification)
-                    .await
-                    .map_err(failed)?;
+                self.report(
+                    held.guard(),
+                    root.entry.dupe(),
+                    LinkTypes::Untyped,
+                    classification,
+                )
+                .await
+                .map_err(failed)?;
                 Ok(held.into_guard())
             }
             Err(SharedMaterializingError::Error(e)) => Err(failed(e)),
@@ -568,12 +577,18 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
     }
 
     /// Records content this daemon produced at the guard's root, an action's output: the stash
-    /// takes it first, since it is nowhere else, then it is reported as an intermediate output.
-    /// A download is reported through `report` alone: the CAS has it.
+    /// takes it first, since it is nowhere else, then it is reported as an intermediate output,
+    /// its links as the action typed them. A download is reported through `report` alone: the
+    /// CAS has it.
     async fn report_produced(&self, guard: &RootGuard, root: Root) -> buck2_error::Result<()> {
         self.stash(&root).await;
-        self.report(guard, root.entry, ArtifactClassification::IntermediateOnly)
-            .await
+        self.report(
+            guard,
+            root.entry,
+            LinkTypes::Untyped,
+            ArtifactClassification::IntermediateOnly,
+        )
+        .await
     }
 
     /// The roots behind a write lease this materializer handed out.
@@ -2325,6 +2340,7 @@ impl Processor {
                 table.insert_disk_entry(
                     path,
                     &tracked.entry,
+                    &tracked.links,
                     tracked.last_access_time,
                     tracked.classification,
                 )?;

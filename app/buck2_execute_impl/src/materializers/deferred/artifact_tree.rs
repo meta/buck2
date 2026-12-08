@@ -376,6 +376,7 @@ impl ArtifactTree {
                     metadata,
                     last_access_time,
                     classification,
+                    links: _,
                 } = entry;
                 let logical_size_bytes = artifact_metadata_size(&metadata);
                 tree.insert(

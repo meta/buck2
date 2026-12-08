@@ -8,15 +8,24 @@
  * above-listed licenses.
  */
 
+use std::sync::Arc;
+
+use allocative::Allocative;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_directory::directory::directory::Directory;
+use buck2_directory::directory::directory_iterator::DirectoryIterator;
+use buck2_directory::directory::directory_iterator::DirectoryIteratorPathStack;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_directory::directory::find::find;
+use buck2_directory::directory::walk::ordered_entry_walk;
 use buck2_execute::directory::ActionDirectoryMember;
 use buck2_fs::paths::RelativePath;
 use buck2_fs::paths::file_name::FileName;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
+use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
+use dupe::Dupe;
 
 use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
 
@@ -112,8 +121,72 @@ impl PlannedRoots {
 }
 
 /// The type Windows fixes for a link when the link is made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Allocative)]
 pub(crate) enum LinkType {
     Directory,
     File,
+}
+
+/// The types a root's symlinks are made with. Windows alone tells the two apart, and fixes a
+/// link's type when the link is made: there, a link made for a directory does not serve a file,
+/// nor the other way round.
+#[derive(Clone, Dupe, Debug, PartialEq, Eq, Allocative)]
+pub(crate) enum LinkTypes {
+    /// No type chosen for any link, as where links have none.
+    Untyped,
+    /// The types the plan gives the root's symlinks, by path relative to the root, in walk order.
+    /// A symlink the plan gives no type is made as the disk has its target at the time.
+    Typed(Arc<[(ForwardRelativePathBuf, LinkType)]>),
+}
+
+impl LinkTypes {
+    /// The types of the links at or below `path`, by path relative to it.
+    pub(crate) fn below(&self, path: &ForwardRelativePath) -> LinkTypes {
+        match self {
+            Self::Untyped => Self::Untyped,
+            Self::Typed(links) => Self::Typed(
+                links
+                    .iter()
+                    .filter_map(|(link, link_type)| {
+                        Some((link.strip_prefix_opt(path)?.to_buf(), *link_type))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The type of each link that has one, by path relative to the root.
+    pub(crate) fn by_link(&self) -> BuckMutMap<&ForwardRelativePath, LinkType> {
+        match self {
+            Self::Untyped => BuckMutMap::default(),
+            Self::Typed(links) => links
+                .iter()
+                .map(|(link, link_type)| (&**link, *link_type))
+                .collect(),
+        }
+    }
+
+    /// The types of `entry`'s links as `link_type` recorded them, by path relative to `entry`.
+    /// Untyped when none of them has a recorded type: the rows of a root whose links were all
+    /// made as the disk had their targets are those of a root whose links have no types.
+    pub(crate) fn from_recorded(
+        entry: &ArtifactMetadata,
+        link_type: impl Fn(&ForwardRelativePath) -> Option<LinkType>,
+    ) -> LinkTypes {
+        let mut typed = Vec::new();
+        let mut walk = ordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
+        while let Some((path, entry)) = walk.next() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::Symlink(_)) = entry {
+                let path = path.get();
+                if let Some(link_type) = link_type(&path) {
+                    typed.push((path, link_type));
+                }
+            }
+        }
+        if typed.is_empty() {
+            LinkTypes::Untyped
+        } else {
+            LinkTypes::Typed(typed.into())
+        }
+    }
 }

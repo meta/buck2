@@ -61,6 +61,7 @@ use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
 use crate::materializers::v2::children::Children;
 use crate::materializers::v2::entry::DiskEntry;
+use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::materializers::v2::task::Task;
 
 /// One tracked root. Its entry holds plain digests (`entry.rs`): the tree keeps nothing alive in
@@ -68,6 +69,10 @@ use crate::materializers::v2::task::Task;
 #[derive(Clone, Allocative)]
 pub(crate) struct Tracked {
     pub(crate) entry: DiskEntry,
+    /// The types the root's links were made with. Untyped when they were not made from a plan, as
+    /// with an action's outputs, or when the rows a root was loaded from did not record them:
+    /// such links serve wants of any types.
+    pub(crate) links: LinkTypes,
     #[allocative(skip)]
     pub(crate) last_access_time: Timestamp,
     pub(crate) classification: ArtifactClassification,
@@ -85,6 +90,7 @@ impl fmt::Debug for Tracked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Tracked")
             .field("entry", &self.entry)
+            .field("links", &self.links)
             .field("last_access_time", &self.last_access_time)
             .field("classification", &self.classification)
             .finish()
@@ -772,6 +778,7 @@ impl<R> DiskTree<R> {
                     let child_path = root_path.join(name);
                     let child = Tracked {
                         entry: entry.dupe(),
+                        links: root.links.below(name.as_ref()),
                         last_access_time: root.last_access_time,
                         classification: root.classification,
                     };
@@ -1441,11 +1448,13 @@ mod tests {
     use buck2_execute::directory::ActionDirectoryBuilder;
     use buck2_execute::directory::ActionDirectoryMember;
     use buck2_execute::directory::INTERNER;
+    use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
     use buck2_hash::BuckMutMap;
     use futures::FutureExt;
 
     use super::*;
     use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
+    use crate::materializers::v2::symlink_targets::LinkType;
 
     /// The reply handle in these tests is a label the test picks for the request.
     type Tree = DiskTree<u32>;
@@ -1489,6 +1498,7 @@ mod tests {
     fn tracked(entry: ArtifactMetadata) -> Tracked {
         Tracked {
             entry: DiskEntry::from_action(&entry),
+            links: LinkTypes::Untyped,
             last_access_time: Timestamp::UNIX_EPOCH,
             classification: ArtifactClassification::IntermediateOnly,
         }
@@ -1788,6 +1798,60 @@ mod tests {
         assert_eq!(granted.exclusions, vec![path("d/a")]);
         assert_eq!(roots(&h.tree), vec!["d/a", "x"]);
         h.tree.check_invariants();
+    }
+
+    /// Link types by path. The tree compares link types as given, without looking for the links
+    /// in the entries.
+    fn typed(links: &[(&str, LinkType)]) -> LinkTypes {
+        LinkTypes::Typed(
+            links
+                .iter()
+                .map(|(link, link_type)| {
+                    (
+                        ForwardRelativePathBuf::unchecked_new((*link).to_owned()),
+                        *link_type,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// `entry`, tracked with these link types.
+    fn tracked_with(entry: ArtifactMetadata, links: LinkTypes) -> Tracked {
+        Tracked {
+            links,
+            ..tracked(entry)
+        }
+    }
+
+    /// Expanding a tracked directory gives each child the types of the links below it.
+    #[test]
+    fn test_an_expansion_keeps_the_link_types() {
+        let mut h = Harness::new();
+        h.tree.load(
+            path("d"),
+            tracked_with(
+                dir(&[("a", "A"), ("sub/a", "A")]),
+                typed(&[
+                    ("sub/link", LinkType::Directory),
+                    ("sub/x/link", LinkType::File),
+                ]),
+            ),
+        );
+        h.granted(0, "d/new", Want::Write);
+        for (p, links) in [
+            ("d/a", typed(&[])),
+            (
+                "d/sub",
+                typed(&[("link", LinkType::Directory), ("x/link", LinkType::File)]),
+            ),
+        ] {
+            let Lookup::Exact(child) = h.tree.lookup(&path(p)) else {
+                panic!("`{p}` is not a root")
+            };
+            assert_eq!(child.links, links, "`{p}`");
+        }
+        h.finish();
     }
 
     #[test]

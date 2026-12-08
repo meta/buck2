@@ -23,32 +23,48 @@ from .check_adhoc_signature import read_signature_info
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
+def _bundle_plist_and_executable_dir(
+    path: Path, platform: ApplePlatform
+) -> Tuple[Path, Path]:
+    """Returns ``(info_plist_path, executable_dir)`` rooted at ``path`` (not bundle-relative).
+
+    Matches Apple bundle layouts (see ``apple_bundle_destination.bzl``).
+    """
+    if platform.is_desktop():
+        if path.suffix == ".framework":
+            current_version = path / "Versions" / "Current"
+            if current_version.is_dir():
+                return (current_version / "Resources" / "Info.plist", current_version)
+            if (path / "Resources" / "Info.plist").is_file():
+                return (path / "Resources" / "Info.plist", path)
+            return (path / "Info.plist", path)
+        return (path / "Contents" / "Info.plist", path / "Contents" / "MacOS")
+    return (path / "Info.plist", path)
+
+
 def _find_executable_for_signed_path(
     path: Path, platform: ApplePlatform
 ) -> Optional[Path]:
-    extension = path.suffix
-    if extension not in [".app", ".appex", ".framework"]:
-        return path
+    if not path.is_dir():
+        return path if path.is_file() else None
 
-    contents_subdir = "Contents/MacOS" if platform.is_desktop() else ""
-    contents_dir = path / contents_subdir
-
-    # Bundles without a readable CFBundleExecutable (e.g. versioned macOS
-    # frameworks, synthetic test bundles) cannot be proven pre-signed, so
-    # callers fall back to the normal signing path.
-    info_plist_path = path / (
-        "Contents/Info.plist" if platform.is_desktop() else "Info.plist"
-    )
+    # Bundles without a readable CFBundleExecutable (e.g. resource-only
+    # bundles, synthetic test bundles, or versioned frameworks lacking
+    # Versions/Current) cannot be proven pre-signed, so callers fall back
+    # to the normal signing path.
+    info_plist_path, executable_dir = _bundle_plist_and_executable_dir(path, platform)
     try:
         with open(info_plist_path, "rb") as file:
             plist = plistlib.load(file)
-    except (OSError, plistlib.InvalidFileException, ExpatError):
+    except (OSError, plistlib.InvalidFileException, ExpatError, ValueError):
+        return None
+    if not isinstance(plist, dict):
         return None
     executable_name = plist.get("CFBundleExecutable")
-    if not isinstance(executable_name, str):
+    if not isinstance(executable_name, str) or not executable_name:
         return None
 
-    return contents_dir / executable_name
+    return executable_dir / executable_name
 
 
 def _logged_subprocess_run(

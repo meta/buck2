@@ -10,19 +10,18 @@
 
 package com.facebook.buck.android.bundle;
 
-import static java.nio.file.StandardCopyOption.REPLACE_EXISTING;
-
 import com.android.tools.build.bundletool.model.BundleModule;
 import com.facebook.buck.android.apk.sdk.ApkBuilder;
 import com.facebook.buck.android.apk.sdk.ApkCreationException;
 import com.facebook.buck.android.apk.sdk.ApkJarBuilder;
 import com.facebook.buck.android.apk.sdk.DuplicateFileException;
-import com.facebook.buck.android.apk.sdk.FastPackaging;
 import com.facebook.buck.android.apk.sdk.IArchiveBuilder;
 import com.facebook.buck.android.apk.sdk.SealedApkException;
 import com.facebook.infer.annotation.Nullsafe;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -63,44 +62,9 @@ public class AndroidBundleUtils {
       Set<Path> addedSourceFiles,
       Set<String> excludedResources)
       throws ApkCreationException, SealedApkException, DuplicateFileException, IOException {
-    addModule(
-        duplicateFileListener,
-        moduleZipOutputFile,
-        fakeResourceApkFile,
-        packageMetaInfVersionFiles,
-        verboseStream,
-        isBaseModule,
-        resourceApk,
-        dexFiles,
-        assetDirectories,
-        nativeLibraryDirectories,
-        zipFiles,
-        jarFilesThatMayContainResources,
-        addedFiles,
-        addedSourceFiles,
-        excludedResources,
-        null);
-  }
 
-  public static void addModule(
-      DuplicateFileListener duplicateFileListener,
-      File moduleZipOutputFile,
-      File fakeResourceApkFile,
-      boolean packageMetaInfVersionFiles,
-      @Nullable PrintStream verboseStream,
-      boolean isBaseModule,
-      @Nullable Path resourceApk,
-      ImmutableSet<Path> dexFiles,
-      ImmutableMap<Path, String> assetDirectories,
-      ImmutableSet<Path> nativeLibraryDirectories,
-      ImmutableSet<Path> zipFiles,
-      ImmutableSet<Path> jarFilesThatMayContainResources,
-      Set<String> addedFiles,
-      Set<Path> addedSourceFiles,
-      Set<String> excludedResources,
-      @Nullable FastPackaging fastPackaging)
-      throws ApkCreationException, SealedApkException, DuplicateFileException, IOException {
-
+    // Store entries uncompressed in the temporary module zip; bundletool reads it immediately and
+    // writes the final .aab archive.
     ApkBuilder moduleBuilder =
         new ApkBuilder(
             moduleZipOutputFile,
@@ -109,8 +73,7 @@ public class AndroidBundleUtils {
             packageMetaInfVersionFiles,
             verboseStream,
             excludedResources,
-            archivePath -> false,
-            fastPackaging);
+            archivePath -> true);
     addModuleFiles(
         moduleBuilder,
         isBaseModule,
@@ -388,13 +351,24 @@ public class AndroidBundleUtils {
           if (entry.isDirectory()) {
             destination += "/";
           }
-          addFile(
-              builder,
-              convertZipEntryToFile(zipFile, entry).toPath(),
-              destination,
-              addedFiles,
-              addedSourceFiles,
-              duplicateFileListener);
+          if (addedFiles.contains(destination)) {
+            duplicateFileListener.onDuplicateFileAdded(destination);
+            continue;
+          }
+          try (InputStream in = Objects.requireNonNull(zipFile.getInputStream(entry))) {
+            if (entry.isDirectory()) {
+              builder.addStoredStream(
+                  new ByteArrayInputStream(new byte[0]), 0L, 0L, destination, original);
+            } else {
+              Preconditions.checkState(
+                  entry.getSize() >= 0 && entry.getCrc() >= 0,
+                  "ZipFile central directory entry missing size or CRC: %s in %s",
+                  entry.getName(),
+                  original);
+              builder.addStoredStream(in, entry.getSize(), entry.getCrc(), destination, original);
+            }
+          }
+          addedFiles.add(destination);
         }
       }
     }
@@ -479,15 +453,5 @@ public class AndroidBundleUtils {
     }
 
     return location;
-  }
-
-  private static File convertZipEntryToFile(ZipFile zipFile, ZipEntry ze) throws IOException {
-    Path tempFilePath = Files.createTempFile("tempRes", ".txt");
-    File tempFile = tempFilePath.toFile();
-    tempFile.deleteOnExit();
-    try (InputStream in = zipFile.getInputStream(ze)) {
-      Files.copy(Objects.requireNonNull(in), tempFilePath, REPLACE_EXISTING);
-    }
-    return tempFile;
   }
 }

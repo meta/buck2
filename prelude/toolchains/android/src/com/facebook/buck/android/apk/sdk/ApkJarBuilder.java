@@ -229,6 +229,20 @@ public class ApkJarBuilder {
     }
   }
 
+  /**
+   * Writes an entry from {@code input} without compressing it, using precomputed size and CRC-32.
+   */
+  public void writeStoredStream(InputStream input, String jarPath, long size, long crc)
+      throws IOException {
+    CustomZipEntry entry = new CustomZipEntry(jarPath);
+    entry.setTime(DOS_FAKE_TIME);
+    entry.setMethod(ZipEntry.STORED);
+    entry.setSize(size);
+    entry.setCompressedSize(size);
+    entry.setCrc(crc);
+    writeEntry(input, entry, size);
+  }
+
   private long crc32(File inputFile) throws IOException {
     CRC32 crc = new CRC32();
     try (FileInputStream fis = new FileInputStream(inputFile)) {

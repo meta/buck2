@@ -391,6 +391,34 @@ public final class ApkBuilder implements IArchiveBuilder {
   }
 
   /**
+   * Adds an uncompressed entry from {@code input} directly to the archive without writing a
+   * temporary file.
+   */
+  public void addStoredStream(
+      java.io.InputStream input, long size, long crc, String archivePath, File sourceFile)
+      throws ApkCreationException, SealedApkException, DuplicateFileException {
+    if (mIsSealed) {
+      throw new SealedApkException("APK is already sealed");
+    }
+
+    try {
+      verbosePrintln("%1$s => %2$s", sourceFile, archivePath);
+      File duplicate = checkFileForDuplicate(archivePath);
+      if (duplicate != null) {
+        throw new DuplicateFileException(archivePath, duplicate, sourceFile);
+      }
+      mAddedFiles.put(archivePath, sourceFile);
+      mBuilder.writeStoredStream(input, archivePath, size, crc);
+    } catch (DuplicateFileException e) {
+      mBuilder.cleanUp();
+      throw e;
+    } catch (Exception e) {
+      mBuilder.cleanUp();
+      throw new ApkCreationException(e, "Failed to add %s from %s", archivePath, sourceFile);
+    }
+  }
+
+  /**
    * Adds the content from a zip file. All file keep the same path inside the archive.
    *
    * @param zipFile the zip File.

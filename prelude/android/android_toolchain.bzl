@@ -55,6 +55,8 @@ AndroidToolchainInfo = provider(
         "build_info_generator": provider_field(typing.Any, default = None),
         "bundle_apks_builder": provider_field(typing.Any, default = None),
         "bundle_builder": provider_field(typing.Any, default = None),
+        # Compress AAB entries in parallel using `apk_builder_compression_threads` threads.
+        "bundle_builder_fast_packaging": provider_field(bool, default = False),
         "collect_perfetto": provider_field(typing.Any, default = None),
         "combine_native_library_dirs": provider_field(typing.Any, default = None),
         "consolidate_class_names": provider_field(typing.Any, default = None),

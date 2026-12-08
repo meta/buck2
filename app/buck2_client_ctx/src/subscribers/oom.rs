@@ -34,6 +34,10 @@ static OOMD_KILL_RE: LazyLock<Regex> =
 static SYSTEMD_OOMD_KILL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Killed (\S+) due to memory pressure for ").unwrap());
 
+static KERNEL_OOM_GROUP_KILL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"Tasks in (\S+) are going to be killed due to memory\.oom\.group set").unwrap()
+});
+
 /// Monotonic lookback used when the daemon start time is unavailable.
 const DMESG_LOOKBACK: Duration = Duration::from_secs(5 * 60);
 
@@ -45,6 +49,8 @@ pub(crate) enum OomEvidence {
     OomdCgroup { cgroup: String, line: String },
     #[display("systemd-oomd reported killing cgroup `{cgroup}` containing the daemon")]
     SystemdOomdCgroup { cgroup: String, line: String },
+    #[display("the kernel reported killing OOM group `{cgroup}` containing the daemon")]
+    KernelOomGroup { cgroup: String, line: String },
 }
 
 impl OomEvidence {
@@ -52,7 +58,8 @@ impl OomEvidence {
         match self {
             Self::KernelVictim { line, .. }
             | Self::OomdCgroup { line, .. }
-            | Self::SystemdOomdCgroup { line, .. } => line,
+            | Self::SystemdOomdCgroup { line, .. }
+            | Self::KernelOomGroup { line, .. } => line,
         }
     }
 }
@@ -246,6 +253,14 @@ fn find_matching_oom_kill(
                 line: line.to_owned(),
             });
         }
+        if let Some(cgroup) = parse_kernel_oom_group_cgroup(line)
+            && cgroup_matcher.killed_cgroup_contains_daemon(cgroup)
+        {
+            return Some(OomEvidence::KernelOomGroup {
+                cgroup: cgroup.to_owned(),
+                line: line.to_owned(),
+            });
+        }
     }
     None
 }
@@ -380,6 +395,20 @@ fn parse_systemd_oomd_kill_cgroup(line: &str) -> Option<&str> {
     let caps = SYSTEMD_OOMD_KILL_RE.captures(line)?;
     let path = caps.get(1)?.as_str();
     // systemd-oomd paths have a leading `/`, strip it for consistency
+    Some(path.strip_prefix('/').unwrap_or(path))
+}
+
+/// Parse the cgroup the kernel kills as a whole because it has `memory.oom.group` set.
+///
+/// Input format: `[timestamp] Tasks in /<cgroup_path> are going to be killed due to memory.oom.group set`
+/// Returns the cgroup path without leading `/`, e.g. `user/buck2/buck2_daemon.../allprocs`.
+///
+/// The kernel's victim line carries a PID from the root PID namespace, so it never matches the
+/// daemon's PID when the client runs in a PID namespace of its own (Atlas containers and VM
+/// workloads); this line identifies the daemon by cgroup instead.
+fn parse_kernel_oom_group_cgroup(line: &str) -> Option<&str> {
+    let caps = KERNEL_OOM_GROUP_KILL_RE.captures(line)?;
+    let path = caps.get(1)?.as_str();
     Some(path.strip_prefix('/').unwrap_or(path))
 }
 
@@ -561,6 +590,61 @@ mod tests {
                 find_matching_oom_kill(daemon_victim, 1234, None, lower_bound),
                 Some(OomEvidence::KernelVictim { pid: 1234, .. })
             ));
+        }
+    }
+
+    const CONTAINER_DAEMON_CGROUP: &str =
+        "user/buck2/buck2_daemon.full_fbsource.v2.36381906_013e/allprocs/daemon";
+    const CONTAINER_DAEMON_PID_IN_NAMESPACE: i64 = 10648;
+    const CONTAINER_DAEMON_KILL: &str = "\
+<3>[440689.635915] Memory cgroup out of memory: Killed process 3155175 (buck2-daemon) total-vm:9103044kB, anon-rss:885312kB
+<6>[440689.675572] Tasks in /workload.slice/workload-tw.slice/tw.slice/task.service/task/chronos.slice/chronos-faas.C453E792.slice/bumblebee_capsule@faas.C453E792.service/adcb4401/user/buck2/buck2_daemon.full_fbsource.v2.36381906_013e/allprocs are going to be killed due to memory.oom.group set";
+
+    #[test]
+    fn test_kernel_oom_group_matches_daemon_cgroup_across_pid_namespaces() {
+        assert!(matches!(
+            find_matching_oom_kill(
+                CONTAINER_DAEMON_KILL,
+                CONTAINER_DAEMON_PID_IN_NAMESPACE,
+                Some(CONTAINER_DAEMON_CGROUP),
+                Duration::from_secs(440_000)
+            ),
+            Some(OomEvidence::KernelOomGroup { cgroup, .. })
+                if cgroup.ends_with("/adcb4401/user/buck2/buck2_daemon.full_fbsource.v2.36381906_013e/allprocs")
+        ));
+
+        let vm_daemon_cgroup = "workload/user.slice/user-30041.slice/user@30041.service/buck2.slice/buck2_daemon.full_fbsource.v2.dd963a39.scope/allprocs/daemon";
+        let vm_daemon_kill = "\
+<3>[13382.799484] Memory cgroup out of memory: Killed process 4959 (buck2-daemon) total-vm:3905072kB, anon-rss:466724kB
+<6>[13382.799920] Tasks in /workload/user.slice/user-30041.slice/user@30041.service/buck2.slice/buck2_daemon.full_fbsource.v2.dd963a39.scope/allprocs are going to be killed due to memory.oom.group set";
+        assert!(matches!(
+            find_matching_oom_kill(
+                vm_daemon_kill,
+                132937,
+                Some(vm_daemon_cgroup),
+                Duration::from_secs(13_000)
+            ),
+            Some(OomEvidence::KernelOomGroup { cgroup, .. })
+                if cgroup == "workload/user.slice/user-30041.slice/user@30041.service/buck2.slice/buck2_daemon.full_fbsource.v2.dd963a39.scope/allprocs"
+        ));
+    }
+
+    #[test]
+    fn test_kernel_oom_group_must_contain_daemon() {
+        let other_daemon_group = "<6>[440689.675572] Tasks in /workload.slice/workload-tw.slice/tw.slice/task.service/task/chronos.slice/chronos-faas.C453E792.slice/bumblebee_capsule@faas.C453E792.service/adcb4401/user/buck2/buck2_daemon.full_fbsource.v2.11111111_2222/allprocs are going to be killed due to memory.oom.group set";
+        let other_tasklet_group = "<6>[440689.675572] Tasks in /workload.slice/workload-tw.slice/tw.slice/task.service/task/chronos.slice/chronos-faas.12B64F5F.slice/bumblebee_capsule@faas.12B64F5F.service/app.slice/bumblebee.faas.12B64F5F.service are going to be killed due to memory.oom.group set";
+
+        for line in [other_daemon_group, other_tasklet_group] {
+            assert_eq!(
+                None,
+                find_matching_oom_kill(
+                    line,
+                    CONTAINER_DAEMON_PID_IN_NAMESPACE,
+                    Some(CONTAINER_DAEMON_CGROUP),
+                    Duration::from_secs(440_000)
+                ),
+                "an OOM group that does not contain the daemon's cgroup is someone else's kill"
+            );
         }
     }
 }

@@ -215,18 +215,30 @@ def build_bundle(
         jar_files_that_may_contain_resources,
     ])
 
+    fast_packaging = android_toolchain.apk_builder_fast_packaging
     if packaging_options:
         for key, value in packaging_options.items():
             if key == "excluded_resources":
                 bundle_builder_args.add("--excluded-resources", actions.write(name_prefix + "excluded_resources.txt", value, has_content_based_path = False))
             elif key == "fast_packaging":
-                # Consumed by build_apk only; bundles ignore it.
                 if len(value) != 1 or value[0] not in ("true", "false"):
                     fail("packaging_options 'fast_packaging' must be exactly one of 'true' or 'false'")
+                fast_packaging = value[0] == "true"
             else:
                 fail("Only 'excluded_resources' and 'fast_packaging' are supported in packaging_options right now!")
 
-    actions.run(bundle_builder_args, category = "bundle_build", identifier = output_filename)
+    weight = 1
+    if fast_packaging:
+        bundle_builder_args.add(
+            "--fast-packaging",
+            "--compression-threads",
+            str(android_toolchain.apk_builder_compression_threads),
+        )
+
+        # The deflate threads run on as many cores when the action runs locally.
+        weight = android_toolchain.apk_builder_compression_threads
+
+    actions.run(bundle_builder_args, category = "bundle_build", identifier = output_filename, weight = weight)
 
     return output_bundle
 

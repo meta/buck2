@@ -13,6 +13,7 @@ package com.facebook.buck.android.bundle;
 import com.android.tools.build.bundletool.commands.BuildBundleCommand;
 import com.facebook.buck.android.apk.sdk.ApkCreationException;
 import com.facebook.buck.android.apk.sdk.DuplicateFileException;
+import com.facebook.buck.android.apk.sdk.FastPackaging;
 import com.facebook.buck.android.apk.sdk.SealedApkException;
 import com.facebook.buck.util.zip.ZipScrubber;
 import com.facebook.infer.annotation.Nullsafe;
@@ -37,6 +38,8 @@ import org.kohsuke.args4j.Option;
 /** Main entry point for building an Android bundle. */
 @Nullsafe(Nullsafe.Mode.LOCAL)
 public class AndroidBundleBuilderExecutableMain {
+  private static final int MAX_COMPRESSION_THREADS = 16;
+
   @Option(name = "--output-bundle", required = true)
   private String outputBundle;
 
@@ -79,6 +82,16 @@ public class AndroidBundleBuilderExecutableMain {
   @Nullable
   private String excludedResourcesList = null;
 
+  @Option(
+      name = "--fast-packaging",
+      usage = "Deflate module archive entries on --compression-threads threads")
+  private boolean fastPackaging;
+
+  @Option(
+      name = "--compression-threads",
+      usage = "Threads that deflate module archive entries with --fast-packaging")
+  private int compressionThreads = 4;
+
   public static void main(String[] args) throws IOException {
     AndroidBundleBuilderExecutableMain main = new AndroidBundleBuilderExecutableMain();
     CmdLineParser parser = new CmdLineParser(main);
@@ -94,6 +107,18 @@ public class AndroidBundleBuilderExecutableMain {
   }
 
   private void run() throws IOException {
+    if (compressionThreads < 1 || compressionThreads > MAX_COMPRESSION_THREADS) {
+      throw new IllegalArgumentException(
+          String.format(
+              "--compression-threads must be between 1 and %d, but was %d",
+              MAX_COMPRESSION_THREADS, compressionThreads));
+    }
+    @Nullable
+    FastPackaging fastPackagingConfig =
+        fastPackaging
+            ? FastPackaging.withCompressionThreads(
+                Math.min(compressionThreads, Runtime.getRuntime().availableProcessors()))
+            : null;
     ImmutableMap<Path, String> rootModuleAssetDirectories =
         Files.readAllLines(Paths.get(rootModuleAssetDirectoriesList)).stream()
             .map(Paths::get)
@@ -149,7 +174,8 @@ public class AndroidBundleBuilderExecutableMain {
           jarFilesThatMayContainResources,
           perModuleAddedFiles,
           addedSourceFiles,
-          excludedResources);
+          excludedResources,
+          fastPackagingConfig);
     } catch (ApkCreationException | SealedApkException e) {
       throw new RuntimeException(e);
     } catch (DuplicateFileException e) {
@@ -248,7 +274,8 @@ public class AndroidBundleBuilderExecutableMain {
             /* jarFilesThatMayContainResources */ ImmutableSet.of(),
             perModuleAddedFiles,
             addedSourceFiles,
-            excludedResources);
+            excludedResources,
+            fastPackagingConfig);
       } catch (ApkCreationException | SealedApkException e) {
         throw new RuntimeException(e);
       } catch (DuplicateFileException e) {

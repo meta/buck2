@@ -14,6 +14,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
+import com.facebook.buck.android.apk.sdk.FastPackaging;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import java.io.File;
@@ -65,7 +66,31 @@ public class AndroidBundleUtilsTest {
     assertSameEntries(buildModule(best, /* isBaseModule */ false), buildModule(fast, false));
   }
 
+  @Test
+  public void baseModuleFastPackagingIsByteIdenticalToSingleThreaded() throws Exception {
+    byte[] model = vertices(30_000);
+    byte[] arsc = repeated("resource table\n", 2_000);
+    Path apk = writeApk("resources-parity.ap_", Deflater.DEFAULT_COMPRESSION, model, arsc);
+    Path singleThreaded = buildModule(apk, /* isBaseModule */ true, null);
+    Path fast = buildModule(apk, /* isBaseModule */ true, FastPackaging.withCompressionThreads(4));
+    assertArrayEquals(Files.readAllBytes(singleThreaded), Files.readAllBytes(fast));
+  }
+
+  @Test
+  public void featureModuleFastPackagingIsByteIdenticalToSingleThreaded() throws Exception {
+    byte[] model = vertices(30_000);
+    Path apk = writeApk("assets-parity.ap_", Deflater.DEFAULT_COMPRESSION, model, null);
+    Path singleThreaded = buildModule(apk, /* isBaseModule */ false, null);
+    Path fast = buildModule(apk, /* isBaseModule */ false, FastPackaging.withCompressionThreads(4));
+    assertArrayEquals(Files.readAllBytes(singleThreaded), Files.readAllBytes(fast));
+  }
+
   private Path buildModule(Path apk, boolean isBaseModule) throws Exception {
+    return buildModule(apk, isBaseModule, null);
+  }
+
+  private Path buildModule(Path apk, boolean isBaseModule, FastPackaging fastPackaging)
+      throws Exception {
     Path module = tmp.getRoot().toPath().resolve("module-" + System.nanoTime() + ".zip");
     File fakeResourceApk = tmp.newFile();
     AndroidBundleUtils.addModule(
@@ -83,7 +108,8 @@ public class AndroidBundleUtilsTest {
         ImmutableSet.of(),
         new HashSet<>(),
         new HashSet<>(),
-        ImmutableSet.of());
+        ImmutableSet.of(),
+        fastPackaging);
     return module;
   }
 

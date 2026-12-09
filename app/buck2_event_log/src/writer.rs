@@ -30,6 +30,9 @@ use crate::utils::LogMode;
 
 type EventLogWriter = Box<dyn AsyncWrite + Send + Sync + Unpin + 'static>;
 
+/// The level that a zstd event log is compressed at.
+pub(crate) const ZSTD_LEVEL: i32 = 9;
+
 mod counting_reader {
     use super::*;
 
@@ -108,7 +111,7 @@ impl NamedEventLogWriter {
             )) as EventLogWriter,
             Compression::Zstd => Box::new(ZstdEncoder::with_quality(
                 CountingReader::new(file, bytes_written),
-                async_compression::Level::Precise(9),
+                async_compression::Level::Precise(ZSTD_LEVEL),
             )) as EventLogWriter,
         };
         Self {

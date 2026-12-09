@@ -27,7 +27,6 @@ use dupe::Dupe;
 use futures::FutureExt;
 use futures::TryFutureExt;
 use futures::future::BoxFuture;
-use itertools::Either;
 use parking_lot::Mutex;
 use pin_project::pin_project;
 
@@ -37,15 +36,12 @@ use crate::api::computations::DiceComputations;
 use crate::api::computations::DiceComputationsData;
 use crate::api::data::DiceData;
 use crate::api::invalidation_tracking::InvalidationSources;
+use crate::api::invalidation_tracking::SourcesSoFar;
 use crate::api::key::Key;
 use crate::api::projection::ProjectionKey;
 use crate::api::user_data::UserComputationData;
 use crate::core::graph::revision::Revision;
-use crate::deps::LinearDepsTracker;
-use crate::deps::RecordedDeps;
-use crate::deps::RecordingDepsTracker;
-use crate::deps::graph::DepEdge;
-use crate::epoch::branches::BranchEntry;
+use crate::deps::log::DepLog;
 use crate::epoch::branches::LinearRecomputeArena;
 use crate::epoch::branches::ParallelArena;
 use crate::epoch::branches::ParallelBranchFuture;
@@ -69,12 +65,7 @@ pub(crate) struct TransactionCtx {
 impl Clone for TransactionCtx {
     fn clone(&self) -> Self {
         Self {
-            ctx: ComputeCtx {
-                transaction_data: self.ctx.transaction_data.dupe(),
-                parent_key: ParentKey::None,
-                evaluation_data: Mutex::new(EvaluationData::none()),
-                dependency_failed: AtomicBool::new(false),
-            },
+            ctx: ComputeCtx::untracked(self.ctx.transaction_data.dupe()),
             live_version_guard: self.live_version_guard.dupe(),
         }
     }
@@ -88,12 +79,7 @@ impl TransactionCtx {
         live_version_guard: ActiveTransactionGuard,
     ) -> Self {
         Self {
-            ctx: ComputeCtx {
-                transaction_data,
-                parent_key: ParentKey::None,
-                evaluation_data: Mutex::new(EvaluationData::none()),
-                dependency_failed: AtomicBool::new(false),
-            },
+            ctx: ComputeCtx::untracked(transaction_data),
             live_version_guard,
         }
     }
@@ -118,12 +104,7 @@ impl TransactionCtx {
     }
 
     pub(crate) fn as_computations(&self) -> TrackedComputations<'_> {
-        TrackedComputations::Normal {
-            compute: &self.ctx,
-            // Provide a dep tracker here because this type expects to track its deps, but in the
-            // context of a `DiceTransaction` we don't actually need the data
-            dep_trackers: RecordingDepsTracker::new(InvalidationSources::NONE),
-        }
+        TrackedComputations::root(&self.ctx)
     }
 }
 
@@ -147,9 +128,9 @@ impl<'d> TrackedComputations<'d> {
     where
         K: Key,
     {
-        self.ctx_data().compute_opaque(key).map(move |r| {
-            r.map(|opaque| Self::opaque_into_value_impl(self.dep_trackers_holder(), opaque))
-        })
+        self.ctx_data()
+            .compute_opaque(key)
+            .map(move |r| r.map(|opaque| self.opaque_into_value(opaque)))
     }
 
     /// Like [`Self::compute`], but also returns the key allocation DICE
@@ -165,10 +146,7 @@ impl<'d> TrackedComputations<'d> {
         self.ctx_data().compute_opaque(key).map(move |r| {
             r.map(|opaque| {
                 let key = self.ctx_data().canonical_key::<K>(opaque.derive_from_key);
-                (
-                    key,
-                    Self::opaque_into_value_impl(self.dep_trackers_holder(), opaque),
-                )
+                (key, self.opaque_into_value(opaque))
             })
         })
     }
@@ -185,6 +163,49 @@ impl<'d> TrackedComputations<'d> {
         K: Key,
     {
         self.ctx_data().compute_opaque(key)
+    }
+
+    /// The log of the computation and the number of this ctx's branch in it. `None` if the
+    /// computation has no log.
+    fn log(&self) -> Option<(&'d DepLog, u32)> {
+        match self {
+            TrackedComputations::Normal {
+                compute, branch, ..
+            } => {
+                let compute: &'d ComputeCtx = compute;
+                Some((compute.log.as_ref()?, *branch))
+            }
+            TrackedComputations::Linear { shared } => {
+                Some((shared.compute_ctx.log.as_ref()?, shared.branch))
+            }
+        }
+    }
+
+    /// The number of this ctx's branch in the computation's log.
+    pub(crate) fn branch(&self) -> u32 {
+        match self {
+            TrackedComputations::Normal { branch, .. } => *branch,
+            TrackedComputations::Linear { shared } => shared.branch,
+        }
+    }
+
+    /// Records `key` as a dependency of the computation. `revision` is the revision of the
+    /// value that was used, or `None` if the value is transient.
+    fn track(
+        &mut self,
+        key: DiceKey,
+        revision: Option<Revision>,
+        invalidation_sources: InvalidationSources,
+    ) {
+        if let TrackedComputations::Normal { parallel, .. } = self {
+            // The ctx is being used again, so its last parallel compute has ended and the ctxs
+            // of its branches can be freed.
+            *parallel = None;
+        }
+        if let Some((log, branch)) = self.log() {
+            log.tracked(branch, key, revision);
+        }
+        self.ctx_data().sources.update(invalidation_sources);
     }
 
     /// Starts one parallel branch per element, invoking each closure eagerly on a fresh branch
@@ -258,27 +279,13 @@ impl<'d> TrackedComputations<'d> {
     where
         Func: for<'x> FnOnce(LinearRecomputeDiceComputations<'x, 'a>) -> BoxFuture<'x, T>,
     {
-        let (compute_ctx, mut self_dep_trackers) = self.unpack();
         let shared = LinearShared {
-            compute_ctx,
-            dep_trackers: Mutex::new(LinearDepsTracker::new(
-                // TODO(cjhopman): if inspected during the with_linear_recompute, this will be
-                // missing some invalidation sources.
-                InvalidationSources::NONE,
-            )),
+            compute_ctx: self.ctx_data(),
+            branch: self.branch(),
             branch_ctxs: LinearRecomputeArena::new(),
         };
         OwningFuture::new(shared, |shared| {
             func(LinearRecomputeDiceComputations(shared))
-        })
-        .map_taking_data(move |res, shared| {
-            let dep_trackers = shared.dep_trackers.into_inner().collect_deps();
-            let validity = dep_trackers.deps_validity;
-            for edge in dep_trackers.deps.iter_edges() {
-                self_dep_trackers.record(edge, validity, InvalidationSources::NONE)
-            }
-            self_dep_trackers.update_invalidation_sources(dep_trackers.invalidation_sources);
-            res
         })
     }
 
@@ -295,12 +302,16 @@ impl<'d> TrackedComputations<'d> {
             + Send
             + 'static,
     {
-        let (ctx_data, self_dep_trackers) = self.unpack();
+        let ctx_data = self.ctx_data();
         let inner_core_ctx = ComputeCtx {
             transaction_data: ctx_data.transaction_data.dupe(),
             parent_key: ctx_data.parent_key.dupe(),
             evaluation_data: Mutex::new(EvaluationData::none()),
             dependency_failed: AtomicBool::new(false),
+            // The spawned task writes its own log. Its dependencies are copied into this
+            // computation's log when the task has finished.
+            log: ctx_data.log.is_some().then(DepLog::new),
+            sources: SourcesSoFar::new(InvalidationSources::NONE),
         };
 
         let user_data = ctx_data.per_transaction_data();
@@ -310,14 +321,15 @@ impl<'d> TrackedComputations<'d> {
         let task = spawn_dropcancel(
             |cancellation| {
                 async move {
-                    let mut ctx = TrackedComputations::Normal {
-                        compute: &inner_core_ctx,
-                        dep_trackers: RecordingDepsTracker::new(InvalidationSources::NONE),
-                    }
-                    .into();
+                    let mut ctx = TrackedComputations::root(&inner_core_ctx).into();
                     let res = closure(&mut ctx, cancellation).await;
-                    let deps = ctx.0.finalize();
-                    (res, deps, inner_core_ctx.dependency_failed.into_inner())
+                    let deps = inner_core_ctx.log.as_ref().map(DepLog::recorded);
+                    (
+                        res,
+                        deps,
+                        inner_core_ctx.sources.get(),
+                        inner_core_ctx.dependency_failed.into_inner(),
+                    )
                 }
                 .boxed()
             },
@@ -325,29 +337,21 @@ impl<'d> TrackedComputations<'d> {
             spawner_data,
         );
 
-        task.map(move |(res, deps, dependency_failed)| {
+        task.map(move |(res, deps, sources, dependency_failed)| {
             if dependency_failed {
                 ctx_data.record_dependency_failure();
             }
-            let validity = deps.deps_validity;
-            let mut self_dep_trackers = self_dep_trackers;
-            for edge in deps.deps.iter_edges() {
-                self_dep_trackers.record(edge, validity, InvalidationSources::NONE)
+            // The dependencies of the spawned task become dependencies of this ctx, in series.
+            for edge in deps.iter().flat_map(|deps| deps.deps.iter_edges()) {
+                self.track(edge.key, edge.revision, InvalidationSources::NONE);
             }
-            self_dep_trackers.update_invalidation_sources(deps.invalidation_sources);
+            ctx_data.sources.update(sources);
 
             res
         })
     }
 
     pub(crate) fn opaque_into_value<K: Key>(&mut self, opaque: OpaqueValue<'d, K>) -> &'d K::Value {
-        Self::opaque_into_value_impl(self.unpack().1, opaque)
-    }
-
-    fn opaque_into_value_impl<K: Key>(
-        mut deps: DepsTrackerHolder<'_, 'd>,
-        opaque: OpaqueValue<'d, K>,
-    ) -> &'d K::Value {
         let OpaqueValue {
             derive_from_key,
             derive_from,
@@ -356,11 +360,7 @@ impl<'d> TrackedComputations<'d> {
             ..
         } = opaque;
 
-        deps.record(
-            DepEdge::new(derive_from_key, revision),
-            derive_from.validity(),
-            invalidation_sources,
-        );
+        self.track(derive_from_key, revision, invalidation_sources);
 
         derive_from
             .downcast_maybe_transient::<K::Value>()
@@ -368,7 +368,7 @@ impl<'d> TrackedComputations<'d> {
     }
 
     pub(crate) fn get_invalidation_sources(&mut self) -> InvalidationSources {
-        self.dep_trackers_holder().invalidation_sources()
+        self.ctx_data().sources.get()
     }
 
     pub(crate) fn data(&self) -> DiceComputationsData {
@@ -387,7 +387,10 @@ impl<'a> From<TrackedComputations<'a>> for DiceComputations<'a> {
 /// The state shared by all the ctxs of one `with_linear_recompute`.
 pub(crate) struct LinearShared<'d> {
     compute_ctx: &'d ComputeCtx,
-    dep_trackers: Mutex<LinearDepsTracker>,
+    /// The log branch of the ctx that started the linear recompute. All ctxs of the linear
+    /// recompute append their dependencies to this branch, in the order in which they track
+    /// them.
+    branch: u32,
     /// Owns the ctx of any parallel futures created from this one.
     branch_ctxs: LinearRecomputeArena,
 }
@@ -401,8 +404,11 @@ impl LinearShared<'_> {
 /// This is used to create the ctx for each individual parallel compute (from compute_many/compute_join/compute2/etc).
 pub(crate) enum ModernComputeCtxParallelBuilder<'a, 'd> {
     Normal {
-        /// The branches, pre-built by `parallel_builder`; `compute` claims them in order.
-        handout: std::slice::IterMut<'a, BranchEntry<'d>>,
+        /// The ctxs of the branches, which `parallel_builder` created. `compute` hands them
+        /// out in order.
+        handout: std::slice::IterMut<'a, DiceComputations<'d>>,
+        /// The log of the computation, if it has one.
+        log: Option<&'d DepLog>,
     },
     Linear {
         shared: &'d LinearShared<'d>,
@@ -418,16 +424,21 @@ impl<'a, 'd: 'a> ModernComputeCtxParallelBuilder<'a, 'd> {
         Fut: Future,
     {
         match self {
-            ModernComputeCtxParallelBuilder::Normal { handout } => {
-                let entry = handout
+            ModernComputeCtxParallelBuilder::Normal { handout, log } => {
+                let ctx = handout
                     .next()
                     .expect("more branches than the ExactSizeIterator promised");
-                ParallelBranchFuture::launch(entry, func)
+                let branch = log.map(|log| (log, ctx.0.branch()));
+                ParallelBranchFuture::launch(ctx, branch, func)
             }
+            // The ctxs of a linear recompute all append to the branch that started the linear
+            // recompute, so these futures are not branches of the log. If one is dropped, the
+            // dependencies it tracked still count.
             ModernComputeCtxParallelBuilder::Linear { shared } => ParallelBranchFuture::launch(
                 shared
                     .branch_ctxs
                     .alloc(TrackedComputations::Linear { shared }.into()),
+                None,
                 func,
             ),
         }
@@ -453,63 +464,26 @@ impl ModernDiceComputationsData {
 pub(crate) enum TrackedComputations<'a> {
     Normal {
         compute: &'a ComputeCtx,
-        dep_trackers: RecordingDepsTracker<'a>,
+        /// The number of this ctx's branch in the computation's log ([`DepLog`]).
+        branch: u32,
+        /// Owns the ctxs of the branches of this ctx's current parallel compute
+        /// (`ctx.compute_many()` and so on). They are freed the next time this ctx tracks a
+        /// dependency or starts a parallel compute.
+        parallel: Option<ParallelArena<'a>>,
     },
     /// The ctx within a with_linear_recompute.
     Linear { shared: &'a LinearShared<'a> },
 }
 
-impl TrackedComputations<'_> {
-    pub(crate) fn finalize(self) -> RecordedDeps {
-        match self {
-            TrackedComputations::Normal {
-                compute: _,
-                dep_trackers,
-            } => dep_trackers.collect_deps(),
-            _ => unreachable!(),
-        }
-    }
-}
+mini_vec::size_assert::words_of_type!(TrackedComputations<'static>, 3);
 
-/// Write access to whichever dep tracker a ctx records into: A normal ctx's own tracker, or the
-/// mutex-shared one of a linear recompute.
-struct DepsTrackerHolder<'a, 'd>(
-    Either<&'a mut RecordingDepsTracker<'d>, &'a Mutex<LinearDepsTracker>>,
-);
-
-impl<'a, 'd> DepsTrackerHolder<'a, 'd> {
-    fn record(
-        &mut self,
-        edge: DepEdge<Option<Revision>>,
-        validity: crate::value::DiceValidity,
-        invalidation_sources: InvalidationSources,
-    ) {
-        match &mut self.0 {
-            Either::Left(t) => t.record(edge, validity, invalidation_sources),
-            Either::Right(m) => m.lock().record(edge, validity, invalidation_sources),
-        }
-    }
-
-    fn update_invalidation_sources(&mut self, invalidation_sources: InvalidationSources) {
-        match &mut self.0 {
-            Either::Left(t) => t.update_invalidation_sources(invalidation_sources),
-            Either::Right(m) => m.lock().update_invalidation_sources(invalidation_sources),
-        }
-    }
-
-    fn invalidation_sources(&mut self) -> InvalidationSources {
-        match &mut self.0 {
-            Either::Left(t) => t.invalidation_sources(),
-            Either::Right(m) => m.lock().invalidation_sources(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recorded_deps(&mut self) -> crate::HashSet<DiceKey> {
-        use crate::deps::testing::RecordingDepsTrackersExt;
-        match &mut self.0 {
-            Either::Left(t) => t.recorded_deps(),
-            Either::Right(m) => m.lock().recorded_deps(),
+impl<'d> TrackedComputations<'d> {
+    /// The ctx that a computation starts with: branch 0 of its log.
+    pub(crate) fn root(compute: &'d ComputeCtx) -> Self {
+        TrackedComputations::Normal {
+            compute,
+            branch: 0,
+            parallel: None,
         }
     }
 }
@@ -518,20 +492,28 @@ impl<'d> TrackedComputations<'d> {
     fn parallel_builder<'a>(&'a mut self, len: usize) -> ModernComputeCtxParallelBuilder<'a, 'd> {
         match self {
             TrackedComputations::Normal {
-                compute: ctx_data,
-                dep_trackers,
+                compute,
+                branch,
+                parallel,
             } => {
-                let ctx_data = *ctx_data;
-                let invalidation_sources = dep_trackers.invalidation_sources();
-                let group = ParallelArena::new((0..len).map(|_| {
+                let compute: &'d ComputeCtx = compute;
+                let log = compute.log.as_ref();
+                let branches = match log {
+                    Some(log) => log.fork(*branch, len as u32),
+                    // Without a log, the branch numbers are not used.
+                    None => 0..len as u32,
+                };
+                let group = ParallelArena::new(branches.map(|branch| {
                     TrackedComputations::Normal {
-                        compute: ctx_data,
-                        dep_trackers: RecordingDepsTracker::new(invalidation_sources),
+                        compute,
+                        branch,
+                        parallel: None,
                     }
                     .into()
                 }));
                 ModernComputeCtxParallelBuilder::Normal {
-                    handout: dep_trackers.push_parallel(group).handout(),
+                    handout: parallel.insert(group).handout(),
+                    log,
                 }
             }
             TrackedComputations::Linear { shared } => {
@@ -549,43 +531,18 @@ impl<'d> TrackedComputations<'d> {
         }
     }
 
-    fn dep_trackers_holder(&mut self) -> DepsTrackerHolder<'_, 'd> {
-        self.unpack().1
-    }
-
-    fn unpack(&mut self) -> (&'d ComputeCtx, DepsTrackerHolder<'_, 'd>) {
-        match self {
-            TrackedComputations::Normal {
-                compute: ctx_data,
-                dep_trackers,
-            } => (
-                ctx_data,
-                DepsTrackerHolder(Either::Left(&mut *dep_trackers)),
-            ),
-            TrackedComputations::Linear { shared } => (
-                shared.compute_ctx,
-                DepsTrackerHolder(Either::Right(&shared.dep_trackers)),
-            ),
-        }
-    }
-
     /// Compute "projection" based on deriving value
     pub(crate) fn projection<K: Key, P: ProjectionKey<DeriveFromKey = K>>(
         &mut self,
         derive_from: &OpaqueValue<K>,
         key: &P,
     ) -> DiceResult<P::Value> {
-        let (ctx_data, mut dep_trackers) = self.unpack();
-        let (dice_key, res) = ctx_data.project(key, derive_from)?;
+        let (dice_key, res) = self.ctx_data().project(key, derive_from)?;
         // A projection is computed here and then stored, so its value is always resident.
         let value = res
             .resident_value()
             .expect("a projection's value is never paged out");
-        dep_trackers.record(
-            DepEdge::new(dice_key, res.revision()),
-            value.validity(),
-            res.invalidation_sources(),
-        );
+        self.track(dice_key, res.revision(), res.invalidation_sources());
 
         Ok(value
             .downcast_maybe_transient::<P::Value>()
@@ -604,11 +561,6 @@ impl<'d> TrackedComputations<'d> {
     /// each have their own individual data.
     pub(crate) fn per_transaction_data(&self) -> &'d UserComputationData {
         self.ctx_data().per_transaction_data()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn recorded_deps_for_test(&mut self) -> crate::HashSet<DiceKey> {
-        self.unpack().1.recorded_deps()
     }
 
     pub(crate) fn store_evaluation_data<T: Send + Sync + 'static>(
@@ -632,9 +584,27 @@ pub(crate) struct ComputeCtx {
     /// could not be read back. Such a failure reflects storage state rather than the recorded
     /// deps, so a result computed after observing one must not be reused by later transactions.
     pub(crate) dependency_failed: AtomicBool,
+    /// The log of the computation's dependencies. `None` for the ctx of a transaction, whose
+    /// dependencies are not used for anything.
+    pub(crate) log: Option<DepLog>,
+    /// The merged invalidation sources of all dependencies tracked so far, by any ctx of the
+    /// computation.
+    pub(crate) sources: SourcesSoFar,
 }
 
 impl ComputeCtx {
+    /// The ctx of a transaction. Unlike the ctx of a key's computation, it has no log.
+    fn untracked(transaction_data: TransactionData) -> Self {
+        ComputeCtx {
+            transaction_data,
+            parent_key: ParentKey::None,
+            evaluation_data: Mutex::new(EvaluationData::none()),
+            dependency_failed: AtomicBool::new(false),
+            log: None,
+            sources: SourcesSoFar::new(InvalidationSources::NONE),
+        }
+    }
+
     fn record_dependency_failure(&self) {
         self.dependency_failed.store(true, Ordering::Relaxed);
     }

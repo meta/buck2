@@ -27,6 +27,9 @@
 //!
 //! [`DiceComputations::get_invalidation_sources`]: crate::DiceComputations::get_invalidation_sources
 
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+
 use allocative::Allocative;
 use dupe::Dupe;
 
@@ -82,6 +85,23 @@ impl InvalidationSources {
         *self = self.merge(other);
     }
 
+    /// Encodes the normal and the high priority source as one integer each. 0 means that there
+    /// is no source. Among versions of the same branch, a larger integer is a later version.
+    fn packed(self) -> (u64, u64) {
+        (
+            self.normal.map_or(0, VersionNumber::to_u64),
+            self.high.map_or(0, VersionNumber::to_u64),
+        )
+    }
+
+    fn unpacked(normal: u64, high: u64) -> Self {
+        let version = |packed: u64| (packed != 0).then(|| VersionNumber::from_u64(packed));
+        Self {
+            normal: version(normal),
+            high: version(high),
+        }
+    }
+
     /// The most recent change among the sources of normal or high priority.
     pub fn normal_priority(&self) -> Option<VersionNumber> {
         self.normal
@@ -90,6 +110,50 @@ impl InvalidationSources {
     /// The most recent change among the sources of high priority.
     pub fn high_priority(&self) -> Option<VersionNumber> {
         self.high
+    }
+}
+
+/// The invalidation sources of all dependencies that a computation has tracked so far, merged
+/// as [`InvalidationSources::merge`] does. All branches of the computation can add to it at
+/// the same time.
+///
+/// A branch that is dropped keeps what it added here, although its dependencies no longer count
+/// in the computation's log. The sources of the value that the computation writes can therefore
+/// be more recent than those of its dependencies, until its certificate is reissued.
+pub(crate) struct SourcesSoFar {
+    normal: AtomicU64,
+    high: AtomicU64,
+}
+
+impl SourcesSoFar {
+    pub(crate) fn new(sources: InvalidationSources) -> Self {
+        let (normal, high) = sources.packed();
+        SourcesSoFar {
+            normal: AtomicU64::new(normal),
+            high: AtomicU64::new(high),
+        }
+    }
+
+    /// Merges `sources` in. Everything added to one `SourcesSoFar` must come from the same
+    /// version, the one the computation runs at.
+    pub(crate) fn update(&self, sources: InvalidationSources) {
+        fn later(so_far: &AtomicU64, source: u64) {
+            // Most of the time the new source is not later than the current one, and a load
+            // is enough.
+            if source > so_far.load(Ordering::Relaxed) {
+                so_far.fetch_max(source, Ordering::Relaxed);
+            }
+        }
+        let (normal, high) = sources.packed();
+        later(&self.normal, normal);
+        later(&self.high, high);
+    }
+
+    pub(crate) fn get(&self) -> InvalidationSources {
+        InvalidationSources::unpacked(
+            self.normal.load(Ordering::Relaxed),
+            self.high.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -117,5 +181,28 @@ mod tests {
             v(5),
         ));
         assert_eq!(sources.normal_priority(), Some(v(4)));
+    }
+
+    #[test]
+    fn sources_so_far_are_the_merge_of_what_was_added() {
+        let v = VersionNumber::testing_new;
+        let normal = |at| InvalidationSources::source(InvalidationSourcePriority::Normal, at);
+        let high = |at| InvalidationSources::source(InvalidationSourcePriority::High, at);
+
+        let so_far = SourcesSoFar::new(InvalidationSources::NONE);
+        assert_eq!(so_far.get(), InvalidationSources::NONE);
+        let mut merged = InvalidationSources::NONE;
+        for sources in [
+            normal(v(4)),
+            high(v(3)),
+            normal(v(2)),
+            high(v(7)),
+            normal(v(5)),
+        ] {
+            so_far.update(sources);
+            merged.update(sources);
+            assert_eq!(so_far.get(), merged);
+        }
+        assert_eq!(SourcesSoFar::new(merged).get(), merged);
     }
 }

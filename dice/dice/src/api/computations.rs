@@ -623,6 +623,6 @@ fn _assert_dice_compute_future_sizes() {
             async |ctx| ctx.compute(&K(0)).await,
             async |ctx| ctx.compute(&K(1)).await
         ),
-        26
+        28
     );
 }

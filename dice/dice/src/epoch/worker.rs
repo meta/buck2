@@ -495,12 +495,12 @@ impl DiceTaskWorker {
 }
 
 // A task that is being worked on has one allocation of this size and 12 words more, for the
-// worker's future. That is 488 bytes, and jemalloc's size classes there are 448, 512 and 640.
+// worker's future. That is 496 bytes, and jemalloc's size classes there are 448, 512 and 640.
 //
 // This is the size where a panic aborts, which is how the daemon is built. Where a panic
 // unwinds, as in tests, the future is larger.
 #[cfg(panic = "abort")]
-mini_vec::size_assert::words_of_async_fn_future!(DiceTaskWorker::do_work, (_, _), 49);
+mini_vec::size_assert::words_of_async_fn_future!(DiceTaskWorker::do_work, (_, _), 50);
 
 /// Used for checking if dependencies have changed since the previously checked version.
 async fn check_dependencies<'a>(

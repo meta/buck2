@@ -40,7 +40,6 @@ use crate::DiceKeyDyn;
 use crate::EqualityBehavior;
 use crate::api::computations::DiceComputations;
 use crate::api::data::DiceData;
-use crate::api::invalidation_tracking::InvalidationSources;
 use crate::api::key::InvalidationSourcePriority;
 use crate::api::key::Key;
 use crate::api::key::NoValueSerialize;
@@ -48,9 +47,9 @@ use crate::api::key::ValueSerialize;
 use crate::api::user_data::UserComputationData;
 use crate::arc::Arc;
 use crate::core::graph::revision::Revision;
-use crate::deps::RecordingDepsTracker;
 use crate::deps::graph::DepEdge;
 use crate::deps::graph::SeriesParallelDeps;
+use crate::deps::log::DepLog;
 use crate::dice::Dice;
 use crate::epoch::evaluator::TransactionData;
 use crate::epoch::task::PreviouslyCancelledTask;
@@ -63,7 +62,6 @@ use crate::epoch::worker::testing::CheckDependenciesResultExt;
 use crate::key::DiceKey;
 use crate::key::ParentKey;
 use crate::updater::ChangeType;
-use crate::value::DiceValidity;
 use crate::versions::VersionNumber;
 
 #[derive(Allocative, Clone, Dupe, Debug, Display, PartialEq, Eq, Hash, Pagable)]
@@ -892,48 +890,31 @@ async fn test_check_dependencies_can_eagerly_check_all_parallel_deps() -> anyhow
     // No key has been computed yet, so every dep check computes its key, which mints
     // `Revision::FIRST`. Every edge records that revision except key 9's, which records one
     // no key has: only key 9 looks changed.
-    let mut deps = RecordingDepsTracker::new(InvalidationSources::NONE);
-    let record = |deps: &mut RecordingDepsTracker<'_>, k: DiceKey| {
+    let log = DepLog::new();
+    let record = |branch: u32, k: DiceKey| {
         let recorded = if k == keys[9] {
             Revision::testing_new(2)
         } else {
             Revision::FIRST
         };
-        deps.record(
-            DepEdge::new(k, Some(recorded)),
-            DiceValidity::Valid,
-            InvalidationSources::NONE,
-        );
+        log.tracked(branch, k, Some(recorded));
     };
-    record(&mut deps, keys[0]);
-    record(&mut deps, keys[1]);
-    record(&mut deps, keys[2]);
-    {
-        let mut branches = Vec::new();
-        for i in 0..3 {
-            let offset = i * 5;
-            let mut deps = RecordingDepsTracker::new(InvalidationSources::NONE);
-            record(&mut deps, keys[3 + offset]);
-            record(&mut deps, keys[4 + offset]);
-            {
-                let mut inner_branches = Vec::new();
-                let mut inner = RecordingDepsTracker::new(InvalidationSources::NONE);
-                record(&mut inner, keys[5 + offset]);
-                inner_branches.push(inner.collect_deps());
-                let mut inner = RecordingDepsTracker::new(InvalidationSources::NONE);
-                record(&mut inner, keys[6 + offset]);
-                inner_branches.push(inner.collect_deps());
-                deps.insert_parallel_for_test(inner_branches);
-            }
-            record(&mut deps, keys[7 + offset]);
-            branches.push(deps.collect_deps());
-        }
-        deps.insert_parallel_for_test(branches);
+    record(0, keys[0]);
+    record(0, keys[1]);
+    record(0, keys[2]);
+    for (i, branch) in log.fork(0, 3).enumerate() {
+        let offset = i * 5;
+        record(branch, keys[3 + offset]);
+        record(branch, keys[4 + offset]);
+        let inner = log.fork(branch, 2);
+        record(inner.start, keys[5 + offset]);
+        record(inner.start + 1, keys[6 + offset]);
+        record(branch, keys[7 + offset]);
     }
-    record(&mut deps, keys[18]);
-    record(&mut deps, keys[19]);
+    record(0, keys[18]);
+    record(0, keys[19]);
 
-    let deps = deps.collect_deps().deps.certify();
+    let deps = log.recorded().deps.certify();
 
     let check_deps_result = check_dependencies(&eval, ParentKey::None, &deps).await;
 

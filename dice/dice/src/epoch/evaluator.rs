@@ -27,6 +27,7 @@ use crate::DynKey;
 use crate::api::activation_tracker::PageInPhase;
 use crate::api::data::DiceData;
 use crate::api::invalidation_tracking::InvalidationSources;
+use crate::api::invalidation_tracking::SourcesSoFar;
 use crate::api::projection::DiceProjectionComputations;
 use crate::api::storage_type::StorageType;
 use crate::api::user_data::UserComputationData;
@@ -35,9 +36,9 @@ use crate::core::graph::revision::EpsilonToken;
 use crate::core::graph::revision::Revision;
 use crate::core::graph::types::VersionedGraphKey;
 use crate::core::state::CoreStateHandle;
-use crate::deps::RecordingDepsTracker;
 use crate::deps::graph::DepEdge;
 use crate::deps::graph::SeriesParallelDeps;
+use crate::deps::log::DepLog;
 use crate::dice::Dice;
 use crate::epoch::cache::ProjectionValidationCell;
 use crate::epoch::cache::SharedCache;
@@ -380,16 +381,15 @@ impl TransactionData {
                         parent_key: ParentKey::Some(key), // within this key's compute, this key is the parent
                         evaluation_data: Mutex::new(EvaluationData::none()),
                         dependency_failed: AtomicBool::new(false),
+                        log: Some(DepLog::new()),
+                        sources: SourcesSoFar::new(own_sources),
                     };
-                    let mut ctx = TrackedComputations::Normal {
-                        compute: &compute,
-                        dep_trackers: RecordingDepsTracker::new(own_sources),
-                    }
-                    .into();
+                    let mut ctx = TrackedComputations::root(&compute).into();
 
                     let failed_deferred_reads = self.dice.failed_deferred_reads();
                     let value = key_dyn.compute(&mut ctx, cancellations).await;
-                    let recorded_deps = ctx.0.finalize();
+                    let recorded_deps = compute.log.as_ref().expect("set above").recorded();
+                    let invalidation_sources = compute.sources.get();
                     // A dependency that failed to produce a value is not recorded as a dep, so
                     // `deps_validity` cannot reflect its failure.
                     //
@@ -413,7 +413,7 @@ impl TransactionData {
                             value: MaybeValidDiceValue::new(value, validity),
                             deps: recorded_deps.deps,
                             storage: key_dyn.storage_type(),
-                            invalidation_sources: recorded_deps.invalidation_sources,
+                            invalidation_sources,
                         },
                         compute.evaluation_data.into_inner().into_activation_data(),
                     )

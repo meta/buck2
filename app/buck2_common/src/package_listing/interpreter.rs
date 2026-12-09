@@ -580,12 +580,11 @@ mod tests {
     #[test]
     fn test_no_build_file_message_only_v2_candidates() {
         for (section, expected) in [
-            ("name_v2 = BUCK.v2", "missing `BUCK.v2` file"),
+            ("name = BUCK.v2", "missing `BUCK.v2` file"),
             (
-                "name_v2 = TARGETS.v2,BUCK.v2",
+                "name = TARGETS.v2,BUCK.v2",
                 "missing `TARGETS.v2` file (also missing alternatives `BUCK.v2`)",
             ),
-            ("name = BUCK.v2", "missing `BUCK.v2` file"),
         ] {
             let msg = no_build_file_message(candidates_from_config(section));
             assert!(msg.contains(expected), "config `{section}`: {msg}");

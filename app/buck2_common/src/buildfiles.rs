@@ -12,7 +12,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use buck2_core::cells::name::CellName;
-use buck2_core::deprecation;
 use buck2_fs::paths::file_name::FileNameBuf;
 use dice::CancellationContext;
 use dice::DiceComputations;
@@ -30,39 +29,15 @@ use crate::legacy_configs::view::LegacyBuckConfigView;
 
 const DEFAULT_BUILDFILES: &[&str] = &["BUCK"];
 
-#[derive(Debug, buck2_error::Error)]
-#[buck2(tag = Input)]
-enum BuildfileNameError {
-    #[error(
-        "Buckconfig `buildfile.name_v2` is deprecated, set `buildfile.name` to the same value instead"
-    )]
-    NameV2Deprecated,
-}
-
-/// The names a build file of the cell may have, most preferred first: `buildfile.name_v2` if it
-/// is set, else `buildfile.name`, else the default.
+/// The names a build file of the cell may have, most preferred first: `buildfile.name`, else the
+/// default.
 pub fn parse_buildfile_name(
     mut config: impl LegacyBuckConfigView,
 ) -> buck2_error::Result<Vec<FileNameBuf>> {
-    let configured = match config.parse_list::<String>(BuckconfigKeyRef {
+    let mut base = match config.parse_list::<String>(BuckconfigKeyRef {
         section: "buildfile",
-        property: "name_v2",
+        property: "name",
     })? {
-        Some(names) => {
-            deprecation!(
-                "buildfile_name_v_two",
-                BuildfileNameError::NameV2Deprecated.into(),
-                owner: "drollman",
-                started: "2026-11-23",
-            );
-            Some(names)
-        }
-        None => config.parse_list::<String>(BuckconfigKeyRef {
-            section: "buildfile",
-            property: "name",
-        })?,
-    };
-    let mut base = match configured {
         Some(names) => names
             .into_iter()
             .map(FileNameBuf::try_from)
@@ -160,7 +135,6 @@ mod tests {
                             [cells]
                                 root = .
                                 other = other/
-                                third_party = third_party/
                         "#
                 ),
             ),
@@ -173,18 +147,6 @@ mod tests {
                             [buildfile]
                                 name = TARGETS,BUCK
                                 extra_for_test = TARGETS.test
-                        "#
-                ),
-            ),
-            (
-                "third_party/.buckconfig",
-                indoc!(
-                    r#"
-                            [cells]
-                                third_party = .
-                            [buildfile]
-                                name_v2 = OKAY
-                                name = OKAY_v1
                         "#
                 ),
             ),
@@ -208,17 +170,6 @@ mod tests {
             .await?;
         assert_eq!(
             vec!["TARGETS", "BUCK", "TARGETS.test"],
-            parse_buildfile_name(&config)?
-                .iter()
-                .map(|f| f.as_str())
-                .collect::<Vec<_>>(),
-        );
-
-        let config = cells
-            .parse_single_cell_with_file_ops(CellName::testing_new("third_party"), &mut file_ops)
-            .await?;
-        assert_eq!(
-            vec!["OKAY"],
             parse_buildfile_name(&config)?
                 .iter()
                 .map(|f| f.as_str())

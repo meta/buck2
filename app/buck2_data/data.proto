@@ -2045,6 +2045,14 @@ message CommandCriticalStart {
 
   // DICE transaction version number.
   string dice_version = 3;
+  ExternalConfigSelection external_config_selection = 4;
+}
+
+message ExternalConfigSelection {
+  // Includes reuse requested implicitly by the command's settings.
+  bool reuse_requested = 1;
+  // The committed transaction selected previously injected external values.
+  bool reused = 2;
 }
 
 message AuditCommandStart {}
@@ -3948,6 +3956,9 @@ message InvocationRecord {
   // configs are observed in each state (cell, command etc.), it will be set
   // to true.
   optional bool new_configs_used = 84;
+  // Unset when no committed external-config selection was observed.
+  optional bool reuse_current_config_requested = 785;
+  optional bool external_config_reused = 786;
   // Max sustained RE download speed
   optional uint64 re_max_download_speed = 85;
   // Max sustained RE upload speed

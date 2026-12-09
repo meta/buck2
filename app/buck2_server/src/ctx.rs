@@ -767,7 +767,7 @@ impl ServerCommandContext<'_> {
     async fn load_new_configs(
         &self,
         dice_ctx: &mut DiceComputations<'_>,
-    ) -> buck2_error::Result<BuckConfigBasedCells> {
+    ) -> buck2_error::Result<(BuckConfigBasedCells, buck2_data::ExternalConfigSelection)> {
         let new_configs = BuckConfigBasedCells::parse_with_config_args(
             self.base_context.repo().paths.project_root(),
             &self.config_overrides,
@@ -782,7 +782,7 @@ impl ServerCommandContext<'_> {
         .await?;
 
         self.report_traced_config_paths(&new_configs.config_paths)?;
-        if self.reuse_current_config {
+        let (configs, reused) = if self.reuse_current_config {
             if dice_ctx
                 .is_injected_external_buckconfig_data_key_set()
                 .await?
@@ -813,13 +813,16 @@ impl ServerCommandContext<'_> {
                 }
                 // If `--reuse-current-config` is set, use the external config data from the
                 // previous command.
-                Ok(BuckConfigBasedCells {
-                    cell_resolver: new_configs.cell_resolver,
-                    root_config: new_configs.root_config,
-                    config_paths: BuckMutSet::default(),
-                    external_data: (*dice_ctx.get_injected_external_buckconfig_data().await?)
-                        .clone(),
-                })
+                (
+                    BuckConfigBasedCells {
+                        cell_resolver: new_configs.cell_resolver,
+                        root_config: new_configs.root_config,
+                        config_paths: BuckMutSet::default(),
+                        external_data: (*dice_ctx.get_injected_external_buckconfig_data().await?)
+                            .clone(),
+                    },
+                    true,
+                )
             } else {
                 // If there is no previous command but the flag was set, then the flag is ignored,
                 // the command behaves as if there isn't the reuse config flag.
@@ -832,11 +835,18 @@ impl ServerCommandContext<'_> {
                         )
                     );
                 }
-                Ok(new_configs)
+                (new_configs, false)
             }
         } else {
-            Ok(new_configs)
-        }
+            (new_configs, false)
+        };
+        Ok((
+            configs,
+            buck2_data::ExternalConfigSelection {
+                reuse_requested: self.reuse_current_config,
+                reused,
+            },
+        ))
     }
 
     fn report_traced_config_paths(
@@ -890,7 +900,7 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
         early_timings: &mut EarlyCommandTimingBuilder,
     ) -> buck2_error::Result<(DiceTransactionUpdater, UserComputationData, SyncOutcome)> {
         let existing_state = ctx.existing_state().await.clone();
-        let cells_and_configs = self
+        let (cells_and_configs, external_config_selection) = self
             .cmd_ctx
             .load_new_configs(&mut existing_state.ctx())
             .await?;
@@ -1016,7 +1026,10 @@ impl DiceUpdater for DiceCommandUpdater<'_, '_> {
             ctx.global_data().get_directory_generations().start_over();
         }
 
-        let mut user_data = self.make_user_computation_data(&cells_and_configs.root_config)?;
+        let mut user_data = self.make_user_computation_data(
+            &cells_and_configs.root_config,
+            external_config_selection,
+        )?;
         user_data.set_mergebase(mergebase);
 
         Ok((ctx, user_data, outcome))
@@ -1027,6 +1040,7 @@ impl DiceCommandUpdater<'_, '_> {
     fn make_user_computation_data(
         &self,
         root_config: &LegacyBuckConfig,
+        external_config_selection: buck2_data::ExternalConfigSelection,
     ) -> buck2_error::Result<UserComputationData> {
         let invocation_settings = &self.cmd_ctx.buck_settings.invocation;
         // Unset invocation settings fall back to the command's own parse of the root buckconfig.
@@ -1329,15 +1343,22 @@ impl DiceCommandUpdater<'_, '_> {
                 available_parallelism: buck2_util::threads::available_parallelism() as _,
             });
 
-        collect_config_metadata_into(root_config, &mut data);
+        collect_config_metadata_into(root_config, external_config_selection, &mut data);
 
         Ok(data)
     }
 }
 
-struct ConfigMetadataHolder(IntentionallyStdHashMap<String, String>);
+struct ConfigMetadataHolder {
+    metadata: IntentionallyStdHashMap<String, String>,
+    external_config_selection: buck2_data::ExternalConfigSelection,
+}
 
-fn collect_config_metadata_into(config: &LegacyBuckConfig, data: &mut UserComputationData) {
+fn collect_config_metadata_into(
+    config: &LegacyBuckConfig,
+    external_config_selection: buck2_data::ExternalConfigSelection,
+    data: &mut UserComputationData,
+) {
     // Facebook only: metadata collection for Scribe writes
     facebook_only();
 
@@ -1420,7 +1441,10 @@ fn collect_config_metadata_into(config: &LegacyBuckConfig, data: &mut UserComput
         }
     }
 
-    data.data.set(ConfigMetadataHolder(metadata));
+    data.data.set(ConfigMetadataHolder {
+        metadata,
+        external_config_selection,
+    });
 }
 
 impl Drop for ServerCommandContext<'_> {
@@ -1621,11 +1645,14 @@ impl ServerCommandContextTrait for ServerCommandContext<'_> {
     async fn config_metadata(
         &self,
         ctx: &mut DiceComputations<'_>,
-    ) -> buck2_error::Result<IntentionallyStdHashMap<String, String>> {
+    ) -> buck2_error::Result<(
+        IntentionallyStdHashMap<String, String>,
+        buck2_data::ExternalConfigSelection,
+    )> {
         ctx.per_transaction_data()
             .data
             .get::<ConfigMetadataHolder>()
-            .map(|holder| holder.0.clone())
+            .map(|holder| (holder.metadata.clone(), holder.external_config_selection))
             .map_err(|_| buck2_error::internal_error!("Config metadata not set"))
     }
 

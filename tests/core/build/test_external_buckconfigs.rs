@@ -303,6 +303,128 @@ async fn test_previous_command_with_mismatched_config(buck: &Buck) -> anyhow::Re
     Ok(())
 }
 
+#[buck_test(write_invocation_record = true, allow_soft_errors = true)]
+async fn test_external_config_selection(buck: &Buck) -> anyhow::Result<()> {
+    for (args, expected_requested, expected_reused, expected_value, expected_warning) in [
+        (
+            vec![
+                "--reuse-current-config",
+                "-c",
+                "my_section.my_key=no_prior",
+                "--style=json",
+                "my_section.my_key",
+            ],
+            true,
+            false,
+            "no_prior",
+            Some("reuse_current_config_without_previous_command"),
+        ),
+        (
+            vec![
+                "-c",
+                "my_section.my_key=fresh",
+                "-c",
+                r#"scuba.defaults='{"normals":{"external_config_control":"preserved"}}'"#,
+                "--style=json",
+                "my_section.my_key",
+            ],
+            false,
+            false,
+            "fresh",
+            None,
+        ),
+        (
+            vec![
+                "--reuse-current-config",
+                "--style=json",
+                "my_section.my_key",
+            ],
+            true,
+            true,
+            "fresh",
+            None,
+        ),
+        (
+            vec![
+                "--reuse-current-config",
+                "-c",
+                "my_section.my_key=ignored",
+                "--style=json",
+                "my_section.my_key",
+            ],
+            true,
+            true,
+            "fresh",
+            Some("reuse_current_config_overrides_ignored"),
+        ),
+    ] {
+        let result = buck.audit_config(&args).await?;
+        assert_eq!(
+            result
+                .audit_config_json()?
+                .get("my_section.my_key")
+                .and_then(Value::as_str),
+            Some(expected_value),
+        );
+        let record = result.invocation_record()?;
+        let warnings: Vec<&str> = record["soft_error_categories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|warning| warning["category"].as_str())
+            .collect();
+        assert_eq!(warnings, expected_warning.into_iter().collect::<Vec<_>>());
+        assert_eq!(
+            record["reuse_current_config_requested"].as_bool(),
+            Some(expected_requested),
+        );
+        assert_eq!(
+            record["external_config_reused"].as_bool(),
+            Some(expected_reused),
+        );
+        assert!(
+            record["metadata"]["strings"]
+                .get("external_config_source")
+                .is_none()
+        );
+        if !expected_requested {
+            assert_eq!(
+                record["metadata"]["strings"]["external_config_control"].as_str(),
+                Some("preserved"),
+            );
+        }
+        let tags: Vec<&str> = record["tags"]
+            .as_array()
+            .context("Invocation record has no tags")?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|tag| tag.starts_with("external-config-source:"))
+            .collect();
+        assert!(
+            tags.is_empty(),
+            "External config source is metadata, not a tag: {tags:?}"
+        );
+    }
+    Ok(())
+}
+
+#[buck_test(write_invocation_record = true)]
+async fn test_fresh_external_config_can_keep_existing_cell_configs(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    let args = ["//:test", "-c", "my_section.my_key=same"];
+    let first = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(first["new_configs_used"].as_bool(), Some(true));
+    let second = buck.build(&args).await?.invocation_record()?;
+    assert_eq!(second["new_configs_used"].as_bool(), Some(false));
+    assert_eq!(
+        second["reuse_current_config_requested"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(second["external_config_reused"].as_bool(), Some(false));
+    Ok(())
+}
+
 /// A line of `buck2 log external-configs`.
 struct ExternalConfigsLog<'a> {
     descriptor: &'a str,

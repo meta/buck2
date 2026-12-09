@@ -257,6 +257,10 @@ fn collect_output<R: Read>(
 
 /// First argument is an output path to write output data into. The rest is the command to execute.
 pub fn main() -> anyhow::Result<()> {
+    // The spawner may exec this binary by a path whose last component is not its name.
+    // SAFETY: the pointer is to a NUL-terminated string that outlives the call.
+    unsafe { libc::prctl(libc::PR_SET_NAME, c"miniperf".as_ptr()) };
+
     let mut args = env::args_os();
     args.next().context("No argv0")?;
 

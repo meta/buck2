@@ -20,8 +20,12 @@ use std::io::Write;
 use std::ops::Deref;
 #[cfg(unix)]
 use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
@@ -1382,6 +1386,64 @@ pub fn open_file_if_exists<P: AsRef<AbsPath>>(
     }))
 }
 
+/// An executable that this process and the children it forks can run even after its file has
+/// been removed.
+///
+/// On Linux the file is held open and [`PinnedExecutable::program`] names it through
+/// `/proc/self/fd`, a name that means something else in any other process. Elsewhere a removed
+/// file cannot be run, and `program` is the path it was opened at.
+pub struct PinnedExecutable {
+    path: AbsPathBuf,
+    #[cfg(target_os = "linux")]
+    file: File,
+}
+
+impl PinnedExecutable {
+    /// The path the executable was opened at.
+    pub fn path(&self) -> &AbsPath {
+        &self.path
+    }
+
+    /// The program to exec to run the executable.
+    pub fn program(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path.to_path_buf()
+        }
+    }
+}
+
+pub fn pin_executable<P: AsRef<AbsPath>>(path: P) -> Result<PinnedExecutable, IoError> {
+    let path = path.as_ref();
+    #[cfg(target_os = "linux")]
+    {
+        let _guard = IoCounterKey::Read.guard();
+        // `O_PATH` holds the file without the permission to read it, which running it does not
+        // need.
+        let file = with_retries(|| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(path.as_maybe_relativized())
+        })
+        .map_err(|e| IoError::new_with_path("pin_executable", path, e))?;
+        Ok(PinnedExecutable {
+            path: path.to_owned(),
+            file,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(PinnedExecutable {
+            path: path.to_owned(),
+        })
+    }
+}
+
 /// Wrapper for fs_util functions that convert to buck2_error::Result without categorization.
 /// Should only be used in tests.
 pub mod uncategorized {
@@ -2667,6 +2729,27 @@ mod tests {
             buck2_error.tags(),
             &[ErrorTag::IoPermissionDenied, ErrorTag::IoSystem]
         );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_pinned_executable_runs_after_its_file_is_removed() -> buck2_error::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let path = AbsPath::new(tempdir.path())?.join("sh");
+        fs_util::copy(AbsPath::new("/bin/sh")?, &path)?;
+        let pinned = super::pin_executable(&path).categorize_internal()?;
+        fs_util::remove_file(&path)?;
+
+        let exits_with_7 = |program: &Path| {
+            buck2_util::process::background_command(program)
+                .args(["-c", "exit 7"])
+                .status()
+                .is_ok_and(|status| status.code() == Some(7))
+        };
+        assert!(!exits_with_7(path.as_path()));
+        assert!(exits_with_7(&pinned.program()));
+        assert_eq!(pinned.path(), &*path);
         Ok(())
     }
 }

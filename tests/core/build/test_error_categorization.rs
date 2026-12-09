@@ -219,7 +219,7 @@ async fn test_forkserver_state_deleted(buck: &mut Buck) -> anyhow::Result<()> {
     })
     .await
     .context("The forkserver did not write miniperf")?;
-    fs::remove_file(&miniperf)?;
+    fs::remove_dir_all(miniperf.with_file_name("out"))?;
 
     let res = buck
         .build(&[

@@ -121,3 +121,34 @@ fn test_miniperf_forwards_sigterm() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_miniperf_names_itself() -> anyhow::Result<()> {
+    use std::fs::File;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::ExitStatusExt;
+
+    let temp_dir = tempfile::tempdir()?;
+    let path = temp_dir.path().join("out");
+
+    // Exec'd as the forkserver does, by a path whose last component is a number.
+    let exe = File::open(std::env::var_os("MINIPERF").context("$MINIPERF is not set")?)?;
+    // ast-grep-ignore: rust/buck2-no-command-new
+    let mut cmd = Command::new(format!("/proc/self/fd/{}", exe.as_raw_fd()));
+    cmd.arg(&path);
+    cmd.args(["sh", "-c", "test \"$(cat /proc/$PPID/comm)\" = miniperf"]);
+    cmd.status()?.exit_ok()?;
+
+    let out = std::fs::read(&path).context("Failed to read")?;
+    let (out, _) =
+        bincode::serde::decode_from_slice::<MiniperfOutput, _>(&out, bincode::config::legacy())
+            .context("Failed to deserialize")?;
+    let raw = out.raw_exit_code.map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        std::process::ExitStatus::from_raw(raw).code(),
+        Some(0),
+        "miniperf should be named `miniperf` however it was exec'd"
+    );
+
+    Ok(())
+}

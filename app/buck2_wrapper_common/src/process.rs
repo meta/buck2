@@ -54,14 +54,18 @@ pub fn current_exe_for_exec() -> std::io::Result<PathBuf> {
 }
 
 /// Gives this process back the kernel name (`comm`) it had before a launch through
-/// [`current_exe_for_exec`]. The kernel names a process after the basename of the path it was
-/// exec'd by, so one started through `/proc/self/exe` is called `exe`; this renames it after its
+/// [`current_exe_for_exec`] or through a descriptor. The kernel names a process after the
+/// basename of the path it was exec'd by, so one started through `/proc/self/exe` is called `exe`
+/// and one started through `/proc/self/fd` is called by a number; this renames it after its
 /// binary's file name, minus the ` (deleted)` suffix of an unlinked binary. A process with any
 /// other name is left alone.
 pub fn restore_process_name_after_exec() {
     #[cfg(target_os = "linux")]
     {
-        if process_name().as_deref() != Some("exe") {
+        let named_by_exec_path = process_name().is_some_and(|name| {
+            name == "exe" || (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+        if !named_by_exec_path {
             return;
         }
         let Ok(exe) = std::env::current_exe() else {
@@ -134,16 +138,20 @@ mod tests {
     /// `comm` is per thread, and each test runs on a thread of its own.
     #[cfg(target_os = "linux")]
     #[test]
-    fn restore_process_name_after_exec_renames_only_exe() {
-        set_process_name("other");
-        restore_process_name_after_exec();
-        assert_eq!(process_name().as_deref(), Some("other"));
+    fn restore_process_name_after_exec_renames_only_exec_path_names() {
+        for other in ["other", "7z", ""] {
+            set_process_name(other);
+            restore_process_name_after_exec();
+            assert_eq!(process_name().as_deref(), Some(other));
+        }
 
-        set_process_name("exe");
-        restore_process_name_after_exec();
         let exe = std::env::current_exe().unwrap();
         let file_name = exe.file_name().unwrap().to_str().unwrap();
         let expected = &file_name[..file_name.len().min(15)];
-        assert_eq!(process_name().as_deref(), Some(expected));
+        for named_by_exec_path in ["exe", "7", "123"] {
+            set_process_name(named_by_exec_path);
+            restore_process_name_after_exec();
+            assert_eq!(process_name().as_deref(), Some(expected));
+        }
     }
 }

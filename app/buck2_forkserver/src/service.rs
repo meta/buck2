@@ -16,6 +16,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -43,6 +44,7 @@ use buck2_forkserver_proto::forkserver_server::Forkserver;
 use buck2_fs::error::IoResultExt;
 #[cfg(all(fbcode_build, target_os = "linux"))]
 use buck2_fs::fs_util;
+use buck2_fs::fs_util::PinnedExecutable;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
@@ -215,7 +217,8 @@ impl UnixForkserverService {
             // Wraps the user command with miniperf for performance monitoring
             (true, Some(miniperf)) => {
                 miniperf.check_present()?;
-                let mut cmd = background_command(miniperf.miniperf.as_path());
+                let mut cmd = background_command(miniperf.miniperf.program());
+                cmd.arg0(miniperf.miniperf.path().as_path());
                 let output_path = miniperf.allocate_output_path();
                 cmd.arg(output_path.as_path());
                 cmd.arg(&validated_cmd.exe);
@@ -241,7 +244,6 @@ impl UnixForkserverService {
                 cmd.env("DOTSLASH_OFFLINE", "1");
             }
 
-            use std::os::unix::process::CommandExt;
             // Safety: unshare() is async-signal-safe.
             // It only makes a single syscall with no memory allocation.
             unsafe {
@@ -408,8 +410,8 @@ impl Forkserver for UnixForkserverService {
     }
 }
 
-/// Spawning through a deleted miniperf fails with ENOENT, which would otherwise be reported as the
-/// user's executable failing to spawn.
+/// Miniperf fails without its output directory, which would otherwise be reported as the user's
+/// command failing.
 #[derive(buck2_error::Error, Debug)]
 #[buck2(tag = ForkserverStateDeleted)]
 #[error("Forkserver state was deleted while the daemon was running: `{0}` is missing")]
@@ -417,7 +419,7 @@ struct ForkserverStateMissing(String);
 
 struct MiniperfContainer {
     /// The Miniperf binary
-    miniperf: AbsNormPathBuf,
+    miniperf: PinnedExecutable,
 
     /// The directory where Miniperf outputs go.
     output_dir: AbsNormPathBuf,
@@ -458,6 +460,10 @@ impl MiniperfContainer {
                 .with_buck_error_context(|| {
                     format!("Error writing miniperf to `{}`", miniperf.display())
                 })?;
+            // A file that is open for writing cannot be exec'd.
+            drop(miniperf_writer);
+
+            let miniperf = fs_util::pin_executable(&miniperf).categorize_internal()?;
 
             Ok(Some(Self {
                 miniperf,
@@ -467,12 +473,10 @@ impl MiniperfContainer {
     }
 
     fn check_present(&self) -> buck2_error::Result<()> {
-        for path in [&self.miniperf, &self.output_dir] {
-            if std::fs::symlink_metadata(path.as_path())
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err(ForkserverStateMissing(path.display().to_string()).into());
-            }
+        if std::fs::symlink_metadata(self.output_dir.as_path())
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(ForkserverStateMissing(self.output_dir.display().to_string()).into());
         }
         Ok(())
     }
@@ -486,36 +490,29 @@ impl MiniperfContainer {
 
 #[cfg(test)]
 mod tests {
+    use buck2_fs::error::IoResultExt;
+    use buck2_fs::fs_util;
+
     use super::*;
 
-    fn container(dir: &AbsNormPath) -> MiniperfContainer {
-        MiniperfContainer {
-            miniperf: dir.join(ForwardRelativePath::unchecked_new("miniperf")),
+    #[test]
+    fn test_check_present_needs_only_the_output_directory() -> buck2_error::Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let dir = AbsNormPath::new(tempdir.path())?;
+        let file = dir.join(ForwardRelativePath::unchecked_new("miniperf"));
+        std::fs::write(file.as_path(), "")?;
+        let miniperf = MiniperfContainer {
+            miniperf: fs_util::pin_executable(&file).categorize_internal()?,
             output_dir: dir.join(ForwardRelativePath::unchecked_new("out")),
-        }
-    }
-
-    #[test]
-    fn test_check_present_ok_when_state_exists() -> buck2_error::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let dir = AbsNormPath::new(tempdir.path())?;
-        let miniperf = container(dir);
-        std::fs::write(miniperf.miniperf.as_path(), "")?;
+        };
         std::fs::create_dir(miniperf.output_dir.as_path())?;
-        miniperf.check_present()
-    }
 
-    #[test]
-    fn test_check_present_errors_when_state_deleted() -> buck2_error::Result<()> {
-        let tempdir = tempfile::tempdir()?;
-        let dir = AbsNormPath::new(tempdir.path())?;
-        let miniperf = container(dir);
-        std::fs::create_dir(miniperf.output_dir.as_path())?;
+        std::fs::remove_file(file.as_path())?;
+        miniperf.check_present()?;
+
+        std::fs::remove_dir(miniperf.output_dir.as_path())?;
         let error = miniperf.check_present().unwrap_err();
-        assert!(
-            error.to_string().contains("miniperf` is missing"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("out` is missing"), "{error}");
         Ok(())
     }
 }

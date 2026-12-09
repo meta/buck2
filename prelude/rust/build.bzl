@@ -184,8 +184,7 @@ def generate_rustdoc(
     )
 
     subdir = common_args.subdir + "-rustdoc"
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    output = ctx.actions.declare_output(subdir, has_content_based_path = use_cbp)
+    output = ctx.actions.declare_output(subdir, has_content_based_path = True)
 
     plain_env, path_env = process_env(compile_ctx, toolchain_info.rustdoc_env | attr_compile_env(ctx))
     plain_env["RUSTDOC_BUCK_TARGET"] = cmd_args(str(ctx.label.raw_target()))
@@ -219,7 +218,7 @@ def generate_rustdoc(
             exe = compile_ctx.internal_tools_info.rustc_action,
             args = cmd_args(rustdoc_common, toolchain_info.rustdoc, "--rustc-action-separator", rustdoc_args, hidden = toolchain_info.rustdoc),
             argfile_name = "{}.args".format(subdir),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
     else:
         arch_commands = {}
@@ -241,7 +240,7 @@ def generate_rustdoc(
                     name = "{}-{}.args".format(subdir, arch),
                     args = args,
                     allow_args = True,
-                    has_content_based_path = use_cbp,
+                    has_content_based_path = True,
                 ),
             )
         rustdoc_cmd = rust_arch_action(
@@ -288,8 +287,7 @@ def generate_rustdoc_coverage(
     )
 
     file = common_args.subdir + "-rustdoc-coverage"
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    output = ctx.actions.declare_output(file, has_content_based_path = use_cbp)
+    output = ctx.actions.declare_output(file, has_content_based_path = True)
 
     plain_env, path_env = process_env(compile_ctx, attr_compile_env(ctx))
     plain_env["RUSTDOC_BUCK_TARGET"] = cmd_args(str(ctx.label.raw_target()))
@@ -318,7 +316,7 @@ def generate_rustdoc_coverage(
             exe = compile_ctx.internal_tools_info.rustc_action,
             args = cmd_args(rustdoc_common, toolchain_info.rustdoc, "--rustc-action-separator", rustdoc_args),
             argfile_name = "{}.args".format(file),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
     else:
         arch_commands = {}
@@ -335,9 +333,7 @@ def generate_rustdoc_coverage(
             )
             arch_commands[arch] = RustArchCommand(
                 wrapper = compile_ctx.internal_tools_info.rustc_action,
-                wrapper_argfile = at_argfile(
-                    actions = ctx.actions, name = "{}-{}.args".format(file, arch), args = args, allow_args = True, has_content_based_path = use_cbp
-                ),
+                wrapper_argfile = at_argfile(actions = ctx.actions, name = "{}-{}.args".format(file, arch), args = args, allow_args = True, has_content_based_path = True),
             )
         rustdoc_cmd = rust_arch_action(actions = ctx.actions, path = "{}-arch-action".format(file), arch_commands = arch_commands)
 
@@ -528,7 +524,6 @@ def generate_rustdoc_test(
             executable_args.runtime_files,
         ],
     )
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
     if compile_ctx.arch_toolchain_info == None:
         return _long_command(
             ctx = ctx,
@@ -541,7 +536,7 @@ def generate_rustdoc_test(
                 rustdoc_args,
             ),
             argfile_name = "{}.args".format(common_args.subdir),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
 
     arch_commands = {}
@@ -564,7 +559,7 @@ def generate_rustdoc_test(
                 name = "{}-doctest-{}.args".format(common_args.subdir, arch),
                 args = args,
                 allow_args = True,
-                has_content_based_path = use_cbp,
+                has_content_based_path = True,
             ),
         )
     return rust_arch_action(
@@ -736,7 +731,7 @@ def miri_command(
         exe = internal_tools_info.rustc_action,
         args = miri_cmd,
         argfile_name = "{}.args".format(common_args.subdir),
-        has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+        has_content_based_path = True,
     )
 
     # The boundary stays outside the response file (`_long_command` always
@@ -814,8 +809,7 @@ def rust_compile(
         if predeclared_output != None:
             fail("extraction produces no linked output; the caller owns the linked artifact and must produce it via `rust_link_binary`")
 
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    emit_cbp = use_cbp if predeclared_output == None else predeclared_output_has_content_based_path
+    emit_cbp = predeclared_output == None or predeclared_output_has_content_based_path
 
     rustc_cmd = cmd_args(
         # Lints go first to allow other args to override them.
@@ -908,7 +902,7 @@ def rust_compile(
             clippy_conf_dir = ctx.actions.symlinked_dir(
                 common_args.subdir + "-clippy-configuration",
                 {"clippy.toml": clippy_toml},
-                has_content_based_path = use_cbp,
+                has_content_based_path = True,
             )
             emit_op.env["CLIPPY_CONF_DIR"] = clippy_conf_dir
 
@@ -1093,7 +1087,7 @@ def rust_compile(
                 ),
                 filtered_output,
                 compile_ctx.cxx_toolchain_info,
-                has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+                has_content_based_path = True,
             )
         else:
             stripped_output = None
@@ -1579,7 +1573,7 @@ def _compute_common_args(
                 subdir = subdir,
                 dep_link_strategy = params.dep_link_strategy,
                 dep_metadata_kind = dep_metadata_kind,
-                has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+                has_content_based_path = True,
             )
             dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
             if crate_type == CrateType("proc-macro"):
@@ -1598,7 +1592,7 @@ def _compute_common_args(
                     subdir = subdir,
                     dep_link_strategy = params.dep_link_strategy,
                     dep_metadata_kind = dep_metadata_kind,
-                    has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+                    has_content_based_path = True,
                     arch = arch,
                 )
                 arch_dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
@@ -1973,7 +1967,7 @@ def _out_dir_has_content_based_path(
     emit: Emit,
     incremental_enabled: bool,
 ) -> bool:
-    if incremental_enabled or not getattr(ctx.attrs, "use_content_based_paths", False):
+    if incremental_enabled:
         return False
 
     cxx_toolchain_info = compile_ctx.cxx_toolchain_info
@@ -2014,12 +2008,11 @@ def _rustc_emit(
     emit_env = {}
     extra_out = None
     profile_out = None
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
 
     # When a predeclared_output is used (e.g. from rust_binary), all related
     # outputs must match its content-based path setting (False) so that
     # side-effect outputs like PDB are consistent with the binary.
-    emit_cbp = use_cbp if predeclared_output == None else False
+    emit_cbp = predeclared_output == None
 
     if predeclared_output:
         emit_output = predeclared_output
@@ -2224,9 +2217,8 @@ def _rustc_invoke(
 
     # Save diagnostic outputs
     diag = "clippy" if is_clippy else "diag"
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-    diag_json = ctx.actions.declare_output("{}-{}.json".format(prefix, diag), has_content_based_path = use_cbp)
-    diag_txt = ctx.actions.declare_output("{}-{}.txt".format(prefix, diag), has_content_based_path = use_cbp)
+    diag_json = ctx.actions.declare_output("{}-{}.json".format(prefix, diag), has_content_based_path = True)
+    diag_txt = ctx.actions.declare_output("{}-{}.txt".format(prefix, diag), has_content_based_path = True)
 
     compile_cmd = cmd_args(
         cmd_args(diag_json.as_output(), format = "--diag-json={}"),
@@ -2245,7 +2237,7 @@ def _rustc_invoke(
     build_status = None
     if infallible_diagnostics:
         # Build status for fail filter
-        build_status = ctx.actions.declare_output("{}_build_status-{}.json".format(prefix, diag), has_content_based_path = use_cbp)
+        build_status = ctx.actions.declare_output("{}_build_status-{}.json".format(prefix, diag), has_content_based_path = True)
         compile_cmd.add(cmd_args(build_status.as_output(), format = "--failure-filter={}"))
         for out in required_outputs:
             compile_cmd.add("--required-output", out.short_path, out.as_output())
@@ -2261,7 +2253,7 @@ def _rustc_invoke(
             exe = compile_ctx.internal_tools_info.rustc_action,
             args = compile_cmd,
             argfile_name = "{}-{}.args".format(prefix, diag),
-            has_content_based_path = use_cbp,
+            has_content_based_path = True,
         )
     else:
         arch_commands = {}
@@ -2301,7 +2293,7 @@ def _rustc_invoke(
                     name = "{}-{}-{}.args".format(prefix, diag, arch),
                     args = args,
                     allow_args = True,
-                    has_content_based_path = use_cbp,
+                    has_content_based_path = True,
                 ),
             )
         compile_cmd = rust_arch_action(

@@ -83,8 +83,6 @@ def symlinked_srcs(ctx: AnalysisContext) -> Artifact:
     srcs = {src.short_path: src for src in ctx.attrs.srcs}
     srcs.update({k: v for v, k in ctx.attrs.mapped_srcs.items()})
 
-    use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
-
     if "generated" in getattr(ctx.attrs, "labels", []):
         # For generated code targets, we always want to copy files in the [sources]
         # subtarget, never symlink.
@@ -95,7 +93,7 @@ def symlinked_srcs(ctx: AnalysisContext) -> Artifact:
         # VS Code will expand symlinks when doing go-to-definition. In normal source
         # files this takes us back to the correct path, but for generated files the
         # expanded path may not be a well-formed crate layout.
-        return ctx.actions.copied_dir("__srcs", srcs, has_content_based_path = use_cbp)
+        return ctx.actions.copied_dir("__srcs", srcs, has_content_based_path = True)
     else:
         # Decide whether to use symlinked_dir or copied_dir.
         #
@@ -106,12 +104,12 @@ def symlinked_srcs(ctx: AnalysisContext) -> Artifact:
         prefixes = {}
         for src in sorted(srcs.keys(), key = len, reverse = True):
             if src in prefixes:
-                return ctx.actions.copied_dir("__srcs", srcs, has_content_based_path = use_cbp)
+                return ctx.actions.copied_dir("__srcs", srcs, has_content_based_path = True)
             components = src.split("/")
             for i in range(1, len(components)):
                 prefixes["/".join(components[:i])] = None
 
-    if use_cbp and not lazy.is_all(lambda src: src.is_source, srcs.values()):
+    if not lazy.is_all(lambda src: src.is_source, srcs.values()):
         # A symlink to a generated file has the configuration of that file's target in it,
         # and with it so would the content of this directory, which every compile of the
         # crate and of its dependents reads.
@@ -122,7 +120,7 @@ def symlinked_srcs(ctx: AnalysisContext) -> Artifact:
         )
 
     # Otherwise, symlink it.
-    return ctx.actions.symlinked_dir("__srcs", srcs, has_content_based_path = use_cbp)
+    return ctx.actions.symlinked_dir("__srcs", srcs, has_content_based_path = True)
 
 def _rust_filegroup_impl(ctx: AnalysisContext) -> list[Provider]:
     srcs = symlinked_srcs(ctx)
@@ -133,9 +131,5 @@ def _rust_filegroup_impl(ctx: AnalysisContext) -> list[Provider]:
 
 rust_filegroup = rule(
     impl = _rust_filegroup_impl,
-    attrs = srcs_arg()
-    | mapped_srcs_arg()
-    | {
-        "use_content_based_paths": attrs.bool(default = True),
-    },
+    attrs = srcs_arg() | mapped_srcs_arg(),
 )

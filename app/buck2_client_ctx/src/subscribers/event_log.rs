@@ -106,7 +106,7 @@ impl EventSubscriber for EventLog {
             {
                 // Not being able to start the uploader fails the command, where not being
                 // able to write the log does not.
-                self.uploader = start_event_log_uploader(path, &event.trace_id()?)?;
+                self.uploader = start_event_log_uploader(path, &event.trace_id()?, false)?;
             }
             self.log_written(res)?;
         }

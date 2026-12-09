@@ -369,6 +369,7 @@ fn command_event_log<T: StreamingCommand>(
             .buck_settings()
             .map(|settings| settings.invocation.event_log.retained_logs())
             .unwrap_or_else(|_| buck2_settings::EventLog::default().retained_logs()),
+        recompressed_for_upload: false,
     }
 }
 

@@ -357,6 +357,7 @@ impl DaemonEventLogEvents {
                 .join(ForwardRelativePath::unchecked_new("log")),
             command_name: client_ctx.command_name.clone(),
             retained_event_logs: settings.event_log.retained_logs(),
+            recompressed_for_upload: false,
         };
         let written_bytes = Some(self.queue.written_bytes.dupe());
         logs.push(writer(log, client_ctx, request, start_time, written_bytes)?);
@@ -685,6 +686,7 @@ mod tests {
             logdir: dir,
             command_name: "build".to_owned(),
             retained_event_logs: 2,
+            recompressed_for_upload: false,
         };
         let written_bytes = Some(events.queue.written_bytes.dupe());
         let request = DaemonEventLogRequest::default();

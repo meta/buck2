@@ -33,6 +33,10 @@ type EventLogWriter = Box<dyn AsyncWrite + Send + Sync + Unpin + 'static>;
 /// The level that a zstd event log is compressed at.
 pub(crate) const ZSTD_LEVEL: i32 = 9;
 
+/// The level that a log is written at when its uploader compresses it again at `ZSTD_LEVEL`.
+/// Its writer has less to do for each event, and so keeps up with more of them.
+pub(crate) const ZSTD_LEVEL_BEFORE_UPLOAD: i32 = 1;
+
 mod counting_reader {
     use super::*;
 
@@ -100,6 +104,7 @@ impl NamedEventLogWriter {
         file: impl AsyncWrite + std::marker::Send + std::marker::Unpin + std::marker::Sync + 'static,
         bytes_written: Option<Arc<AtomicU64>>,
         event_log_type: EventLogType,
+        zstd_level: i32,
     ) -> Self {
         let file = match path.encoding.compression {
             Compression::None => {
@@ -111,7 +116,7 @@ impl NamedEventLogWriter {
             )) as EventLogWriter,
             Compression::Zstd => Box::new(ZstdEncoder::with_quality(
                 CountingReader::new(file, bytes_written),
-                async_compression::Level::Precise(ZSTD_LEVEL),
+                async_compression::Level::Precise(zstd_level),
             )) as EventLogWriter,
         };
         Self {

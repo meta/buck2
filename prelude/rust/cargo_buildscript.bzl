@@ -106,7 +106,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
             subdir = "any",
             dep_link_strategy = DEFAULT_STATIC_LINK_STRATEGY,
             dep_metadata_kind = MetadataKind("full"),
-            has_content_based_path = False,
+            has_content_based_path = True,
             arch = arch,
             # The build script only probes the compiler with what it is given here.
             sources = False,
@@ -115,7 +115,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         null_path = "nul" if ctx.attrs._exec_os_type[OsLookup].os == Os("windows") else "/dev/null"
         dep_args = cmd_args("--sysroot=" + null_path, "-Zunstable-options", dep_args, relative_to = cwd)
         dep_file_name = "rustc_dep_file" if arch == None else "rustc_dep_file_{}".format(arch)
-        dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = False)
+        dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = True)
         sysroot_args = cmd_args("@", dep_file, delimiter = "", hidden = dep_args)
     elif arch != None:
         sysroot_args = cmd_args(
@@ -136,6 +136,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         # Build scripts pass the toolchain's `rustc_flags` back to this rustc in
         # `CARGO_ENCODED_RUSTFLAGS`, and those flags may need unstable functionality.
         env = {"RUSTC_BOOTSTRAP": "1"} if toolchain_info.nightly_features else {},
+        has_content_based_path = True,
     )
 
     return cmd_args(shim, hidden = shim)

@@ -60,6 +60,11 @@ KotlinToolchainInfo = provider(
         # every compile when that is `None`.
         "kotlincd_small_action_ab_max_srcs": provider_field(int | None, default = None),
         "kotlincd_small_action_ab_target_percent": provider_field(int | None, default = None),
+        # Source archive basenames (e.g. small generated `.src.zip` files) that do not disqualify a compile from
+        # `kotlincd_small_action_jvm_args`. Each allowlisted archive still counts as one source toward
+        # `kotlincd_small_action_max_srcs` regardless of how many files it holds; other `.srcjar`/`.zip`/`.jar`
+        # inputs keep the full JIT.
+        "kotlincd_small_action_allowed_src_archives": provider_field(list[str], default = []),
         # JVM arguments for kotlincd runs outside persistent workers (remote execution) of compiles with at most
         # `kotlincd_small_action_max_srcs` sources: such a JVM lives a few seconds and spends most of its CPU in the JIT.
         "kotlincd_small_action_jvm_args": provider_field(list[str], default = []),

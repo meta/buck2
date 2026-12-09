@@ -624,12 +624,16 @@ def _encode_kotlin_command(
         incremental_metadata_ignored_inputs_tag = incremental_metadata_ignored_inputs_tag,
     )
 
-def _is_small_compile(srcs: list[Artifact], max_srcs: int) -> bool:
+def _is_small_compile(
+    srcs: list[Artifact],
+    max_srcs: int,
+    allowed_src_archives: list[str],
+) -> bool:
     if len(srcs) > max_srcs:
         return False
     for src in srcs:
-        # A source archive can hold any number of files.
-        if src.extension in (".srcjar", ".zip", ".jar"):
+        # A source archive can hold any number of files unless the toolchain marks it small.
+        if src.extension in (".srcjar", ".zip", ".jar") and src.basename not in allowed_src_archives:
             return False
     return True
 
@@ -639,11 +643,12 @@ def _in_jit_ab_arm(qualified_name: str, percent: int) -> bool:
     return hash("kotlincd_jit:" + qualified_name.split("[")[0]) % 100 < percent
 
 def _gets_small_action_jvm_args(qualified_name: str, srcs: list[Artifact], kotlin_toolchain: KotlinToolchainInfo) -> bool:
+    allowed_src_archives = kotlin_toolchain.kotlincd_small_action_allowed_src_archives
     percent = kotlin_toolchain.kotlincd_small_action_ab_target_percent
     if percent != None and _in_jit_ab_arm(qualified_name, percent):
         max_srcs = kotlin_toolchain.kotlincd_small_action_ab_max_srcs
-        return max_srcs == None or _is_small_compile(srcs, max_srcs)
-    return _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs)
+        return max_srcs == None or _is_small_compile(srcs, max_srcs, allowed_src_archives)
+    return _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs, allowed_src_archives)
 
 # buildifier: disable=uninitialized
 # buildifier: disable=unused-variable

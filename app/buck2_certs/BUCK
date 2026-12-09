@@ -8,7 +8,7 @@ rust_library(
     test_deps = [
         # @oss-disable[end= ]: "fbsource//third-party/rust:rcgen",
     ],
-    test_env = {"TEST_CERT_LOCATIONS": "$(source test/testdata)"},
+    test_run_env = {"TEST_CERT_LOCATIONS": "$(source test/testdata)"},
     deps = [
         "fbsource//third-party/rust:rustls",
         "fbsource//third-party/rust:rustls-native-certs",

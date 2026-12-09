@@ -36,6 +36,29 @@ pub fn async_background_command<S: AsRef<OsStr>>(program: S) -> tokio::process::
     background_command(program).into()
 }
 
+/// Lets the child that `command` spawns inherit `fd`, and returns the number it has there. The
+/// descriptor stays close-on-exec in this process, whose other children do not get it.
+///
+/// The command is spawned with fork + exec instead of `posix_spawn`.
+#[cfg(unix)]
+pub fn inherit_across_exec(command: &mut Command, fd: std::os::fd::OwnedFd) -> std::os::fd::RawFd {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    use nix::fcntl::FcntlArg;
+    use nix::fcntl::FdFlag;
+
+    let number = fd.as_raw_fd();
+    // SAFETY: the hook only calls `fcntl`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            nix::fcntl::fcntl(&fd, FcntlArg::F_SETFD(FdFlag::empty()))?;
+            Ok(())
+        });
+    }
+    number
+}
+
 /// The program to exec to run this binary again.
 ///
 /// On Linux this is `/proc/self/exe` itself, which execs the running binary's inode even after

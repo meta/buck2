@@ -8,12 +8,13 @@
  * above-listed licenses.
  */
 
+use std::fs::File;
+use std::io::Seek;
 use std::process::ExitStatus;
 
 use async_trait::async_trait;
 use buck2_error::BuckErrorContext;
 use buck2_error::conversion::from_any_with_tag;
-use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_miniperf_proto::MiniperfOutput;
 
 use crate::CollectedExecutionStats;
@@ -75,19 +76,21 @@ fn default_decode_exit_code(status: ExitStatus) -> i32 {
 }
 
 pub struct MiniperfStatusDecoder {
-    out_path: AbsNormPathBuf,
+    out: File,
 }
 
 impl MiniperfStatusDecoder {
+    /// `out` is the file Miniperf writes its output to. It shares its position with the
+    /// descriptor Miniperf inherited.
     #[allow(dead_code)]
-    pub fn new(out_path: AbsNormPathBuf) -> Self {
-        Self { out_path }
+    pub fn new(out: File) -> Self {
+        Self { out }
     }
 }
 
 #[async_trait]
 impl StatusDecoder for MiniperfStatusDecoder {
-    async fn decode_status(self, status: ExitStatus) -> buck2_error::Result<DecodedStatus> {
+    async fn decode_status(mut self, status: ExitStatus) -> buck2_error::Result<DecodedStatus> {
         if !status.success() {
             return Ok(DecodedStatus::Status {
                 exit_code: default_decode_exit_code(status),
@@ -95,29 +98,18 @@ impl StatusDecoder for MiniperfStatusDecoder {
             });
         }
 
-        let status = tokio::fs::read(&self.out_path)
-            .await
-            .with_buck_error_context(|| {
-                format!(
-                    "Error reading miniperf output at `{}`",
-                    self.out_path.display()
-                )
-            })?;
-
-        tokio::fs::remove_file(&self.out_path)
-            .await
-            .with_buck_error_context(|| {
-                format!("Error removing miniperf output at `{}`", self.out_path)
-            })?;
+        let mut status = Vec::new();
+        self.out
+            .rewind()
+            .and_then(|()| std::io::copy(&mut self.out, &mut status))
+            .buck_error_context("Error reading miniperf output")?;
 
         let (status, _) = bincode::serde::decode_from_slice::<MiniperfOutput, _>(
             &status,
             bincode::config::legacy(),
         )
         .map_err(|e| from_any_with_tag(e, buck2_error::ErrorTag::Tier0))
-        .with_buck_error_context(|| {
-            format!("Invalid miniperf output at `{}`", self.out_path.display())
-        })?;
+        .buck_error_context("Invalid miniperf output")?;
 
         #[cfg_attr(
             not(unix),
@@ -173,15 +165,6 @@ impl StatusDecoder for MiniperfStatusDecoder {
     }
 
     async fn cancel(self) -> buck2_error::Result<()> {
-        let res = tokio::fs::remove_file(&self.out_path).await;
-
-        match res {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(buck2_error::Error::from(e).context(format!(
-                "Error removing miniperf output at `{}`",
-                self.out_path
-            ))),
-        }
+        Ok(())
     }
 }

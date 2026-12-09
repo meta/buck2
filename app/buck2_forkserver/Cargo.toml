@@ -24,13 +24,9 @@ buck2_util.workspace = true
 dupe.workspace = true
 futures.workspace = true
 libc.workspace = true
-rand.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true

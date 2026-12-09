@@ -45,6 +45,8 @@ pub use cleanall::cleanall_stale;
 pub use process::async_background_command;
 pub use process::background_command;
 pub use process::current_exe_for_exec;
+#[cfg(unix)]
+pub use process::inherit_across_exec;
 pub use process::restore_process_name_after_exec;
 pub use process::unblock_sigchld;
 

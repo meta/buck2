@@ -9,11 +9,14 @@
  */
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+use std::io::Write;
 use std::mem::MaybeUninit;
 use std::os::fd::FromRawFd;
 use std::os::fd::IntoRawFd;
+use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
@@ -255,7 +258,24 @@ fn collect_output<R: Read>(
     }
 }
 
-/// First argument is an output path to write output data into. The rest is the command to execute.
+/// Takes over the descriptor that the first argument names, which the spawner left open for the
+/// output data. Closed on exec, so that the wrapped command does not get it.
+fn take_output(arg: &OsStr) -> anyhow::Result<File> {
+    let fd = arg
+        .to_str()
+        .and_then(|fd| fd.parse::<RawFd>().ok())
+        .filter(|fd| *fd >= 0)
+        .with_context(|| format!("Invalid output descriptor `{arg:?}`"))?;
+    // SAFETY: the spawner passed the descriptor for this process to own.
+    let inherited = unsafe { File::from_raw_fd(fd) };
+    // The copy is closed on exec. The inherited descriptor is closed when this returns.
+    inherited
+        .try_clone()
+        .with_context(|| format!("Output descriptor `{fd}` is not usable"))
+}
+
+/// First argument is the number of an open descriptor to write output data into. The rest is the
+/// command to execute.
 pub fn main() -> anyhow::Result<()> {
     // The spawner may exec this binary by a path whose last component is not its name.
     // SAFETY: the pointer is to a NUL-terminated string that outlives the call.
@@ -264,14 +284,7 @@ pub fn main() -> anyhow::Result<()> {
     let mut args = env::args_os();
     args.next().context("No argv0")?;
 
-    // In an ideal world, we would like this to be a pipe. Unfortunately, we can't do that, because
-    // to get a pipe here, we'd have to have it not be CLOEXEC (because we need to exec *this*
-    // binary). However, we're spawned by a server that creates many such processes concurrently,
-    // so that means CLOEXEC must be set when creating the pipe, then unset between fork and exec.
-    // To do this while retaining posix_spawn (which is quite a bit faster than fork + exec), we
-    // need to dup the FD (which clears CLOEXEC), but the Rust wrapper around posix_spawn
-    // (`Command`) does not expose that.
-    let out = args.next().context("No output path")?;
+    let mut out = take_output(&args.next().context("No output descriptor")?)?;
 
     let counters = Counters::open();
 
@@ -286,9 +299,9 @@ pub fn main() -> anyhow::Result<()> {
     let mut buff = SmallVec::<[u8; MiniperfOutput::EXPECTED_CAPACITY]>::new();
 
     bincode::serde::encode_into_std_write(&output, &mut buff, bincode::config::legacy())
-        .with_context(|| format!("Failed to write to `{out:?}`"))?;
+        .context("Failed to encode output")?;
 
-    std::fs::write(&out, &buff).with_context(|| format!("Failed to write to `{out:?}`"))?;
+    out.write_all(&buff).context("Failed to write output")?;
 
     Ok(())
 }

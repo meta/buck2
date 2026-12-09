@@ -10,3 +10,5 @@
 
 pub use buck2_wrapper_common::async_background_command;
 pub use buck2_wrapper_common::background_command;
+#[cfg(unix)]
+pub use buck2_wrapper_common::inherit_across_exec;

@@ -56,6 +56,7 @@ rust_library(
             "fbsource//third-party/rust:tempfile",
             "//buck2/app/buck2_miniperf_proto:buck2_miniperf_proto",
             "//buck2/app/buck2_process_kill:buck2_process_kill",
+            "//buck2/app/buck2_wrapper_common:buck2_wrapper_common",
         ],
     }),
     test_run_env = {

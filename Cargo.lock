@@ -2605,8 +2605,6 @@ dependencies = [
  "futures 0.3.34",
  "libc",
  "nix 0.32.0",
- "rand 0.10.3",
- "tempfile",
  "tokio",
  "tokio-stream",
  "tonic",

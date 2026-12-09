@@ -116,7 +116,9 @@ async fn test_instruction_count_enabled(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test(skip_for_os = ["windows", "darwin"], disable_daemon_cgroup = false, meta_only = "miniperf, which records the execution stats, is only in Meta's Linux build")]
-async fn test_instruction_count_after_miniperf_removed(buck: &mut Buck) -> anyhow::Result<()> {
+async fn test_instruction_count_after_forkserver_state_removed(
+    buck: &mut Buck,
+) -> anyhow::Result<()> {
     // An unshared daemon keeps its forkserver state in its buck-out.
     buck.set_daemon_routing(false)?;
     let helper_bin_flags = helper_bin_flags(buck);
@@ -144,7 +146,8 @@ async fn test_instruction_count_after_miniperf_removed(buck: &mut Buck) -> anyho
 
     build(buck).await?;
     let state = buck.cwd().join("buck-out").join("v2").join("forkserver");
-    std::fs::remove_file(state.join("miniperf"))?;
+    assert!(state.join("miniperf").exists());
+    std::fs::remove_dir_all(&state)?;
 
     let instruction_count = build(buck).await?;
     assert!(instruction_count > 2700000000);

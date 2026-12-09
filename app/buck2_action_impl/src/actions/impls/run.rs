@@ -487,6 +487,7 @@ enum ExecuteResult {
         action_and_blobs: ActionDigestAndBlobs,
         input_files_bytes: u64,
         prepare_command: Duration,
+        request: CommandExecutionRequest,
     },
 }
 
@@ -1401,6 +1402,7 @@ impl RunAction {
             action_and_blobs,
             input_files_bytes: req.paths().input_files_bytes(),
             prepare_command,
+            request: req,
         })
     }
 
@@ -1861,6 +1863,7 @@ impl Action for RunAction {
             action_and_blobs,
             input_files_bytes,
             prepare_command,
+            request,
         ) = match self.execute_inner(ctx, waiting_data).await? {
             ExecuteResult::LocalDepFileHit(outputs, metadata) => {
                 return Ok((outputs, metadata));
@@ -1872,6 +1875,7 @@ impl Action for RunAction {
                 action_and_blobs,
                 input_files_bytes,
                 prepare_command,
+                request,
             } => (
                 result,
                 dep_file_bundle,
@@ -1879,6 +1883,7 @@ impl Action for RunAction {
                 action_and_blobs,
                 input_files_bytes,
                 prepare_command,
+                request,
             ),
         };
 
@@ -1910,6 +1915,7 @@ impl Action for RunAction {
             // build wall time; its in-flight limit has to rise first or it drops most seeding uploads.
             let upload_result = ctx
                 .cache_upload(
+                    &request,
                     &action_and_blobs,
                     &result,
                     re_result.as_mut(),

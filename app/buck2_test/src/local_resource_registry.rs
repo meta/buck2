@@ -590,7 +590,7 @@ mod tests {
             "cell//pkg:owner",
             ConfigurationData::testing_new(),
         );
-        let mut child = background_command("/bin/sleep")
+        let mut child = background_command("sleep")
             .arg("60")
             .spawn()
             .expect("Task-owned child");

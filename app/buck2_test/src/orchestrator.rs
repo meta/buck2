@@ -527,13 +527,34 @@ impl<'a> BuckTestOrchestrator<'a> {
 
         let test_target = self.session.get(test_target)?;
 
+        // Under the disk-state materializer, materialize outputs into a path scoped to this
+        // session's exclusive slot while keeping the deterministic path for execution and caching.
+        // Holding read leases only on session-exclusive paths prevents cross-session AB-BA cycles
+        // when concurrent `buck2 test` sessions run overlapping targets with different outputs.
+        let materializer = self.dice.per_transaction_data().get_materializer();
+        let materialize_root = if materializer.is_disk_state() {
+            Some(
+                resolve_output_root(
+                    &mut self.dice.dupe().ctx(),
+                    &test_target,
+                    &stage,
+                    Some(self.session.slot()),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let lease_root = ProjectRelativePathBuf::from(match &materialize_root {
+            Some(root) => root.clone(),
+            None => {
+                resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage, None).await?
+            }
+        });
         // The runner reads a run's outputs out of process, so their lease lives in the session
         // until the runner comes back to this root; the rerun then takes the root for writing,
         // which the lease it replaces would block.
-        let output_root = ProjectRelativePathBuf::from(
-            resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage).await?,
-        );
-        self.session.release(&output_root);
+        self.session.release(&lease_root);
 
         let fs = self.dice.ctx().get_artifact_fs().await?;
         let pre_create_dirs = Arc::new(pre_create_dirs);
@@ -577,7 +598,12 @@ impl<'a> BuckTestOrchestrator<'a> {
         let remote_storage_config_update_futures = FuturesUnordered::new();
 
         for (test_path, artifact) in outputs {
-            let project_relative_path = fs.buck_out_path_resolver().resolve_test(&test_path);
+            let project_relative_path = match &materialize_root {
+                Some(session_root) => {
+                    ProjectRelativePathBuf::from(session_root.join(test_path.path()))
+                }
+                None => fs.buck_out_path_resolver().resolve_test(&test_path),
+            };
             let output_name = test_path.into_path().into();
             // It's OK to search iteratively here because there will be few entries in `pre_create_dirs`
             let remote_storage_config = pre_create_dirs
@@ -636,7 +662,7 @@ impl<'a> BuckTestOrchestrator<'a> {
         for result in response.results {
             result.buck_error_context("Error materializing test outputs")?;
         }
-        self.session.hold(output_root, response.lease);
+        self.session.hold(lease_root, response.lease);
 
         Ok(ExecutionResult2 {
             status,
@@ -1139,7 +1165,7 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
         // As in `execute2`: the runner reads the inputs out of process, under a lease the
         // session holds until the runner comes back to this root.
         let output_root = ProjectRelativePathBuf::from(
-            resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage).await?,
+            resolve_output_root(&mut self.dice.dupe().ctx(), &test_target, &stage, None).await?,
         );
         self.session.release(&output_root);
 
@@ -1967,7 +1993,7 @@ impl BuckTestOrchestrator<'_> {
         let (cmd, argsfile_inputs) =
             Self::materialize_argsfiles(dice, test_target, cmd, executor_fs.fs()).await?;
 
-        let output_root = resolve_output_root(dice, test_target, stage).await?;
+        let output_root = resolve_output_root(dice, test_target, stage, None).await?;
 
         let mut declared_outputs =
             BuckMutInsertionMap::<BuckOutTestPath, OutputCreationBehavior>::new();
@@ -2755,13 +2781,16 @@ async fn resolve_output_root(
     dice: &mut DiceComputations<'_>,
     test_target: &ConfiguredProvidersLabel,
     stage: &TestStage,
+    session_slot: Option<usize>,
 ) -> Result<ForwardRelativePathBuf, buck2_error::Error> {
     let resolver = dice.get_buck_out_path().await?;
 
     let output_root = match stage {
-        TestStage::Listing { .. } => resolver
-            .resolve_test_discovery(test_target)?
-            .into_forward_relative_path_buf(),
+        TestStage::Listing { .. } => match session_slot {
+            Some(slot) => resolver.resolve_test_session_discovery(slot, test_target)?,
+            None => resolver.resolve_test_discovery(test_target)?,
+        }
+        .into_forward_relative_path_buf(),
         TestStage::Testing {
             testcases,
             variant,
@@ -2773,13 +2802,15 @@ async fn resolve_output_root(
             repeat_count.hash(&mut hasher);
             testcases.hash(&mut hasher);
             let extra_info_hashed = format!("{:016x}", hasher.finish());
+            let extra_path = ForwardRelativePath::unchecked_new(&extra_info_hashed);
 
-            resolver
-                .resolve_test_execution(
-                    test_target,
-                    ForwardRelativePath::unchecked_new(&extra_info_hashed),
-                )?
-                .into_forward_relative_path_buf()
+            match session_slot {
+                Some(slot) => {
+                    resolver.resolve_test_session_execution(slot, test_target, extra_path)?
+                }
+                None => resolver.resolve_test_execution(test_target, extra_path)?,
+            }
+            .into_forward_relative_path_buf()
         }
     };
     Ok(output_root)

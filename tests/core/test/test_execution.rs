@@ -39,6 +39,31 @@ fn find_files(dir: &Path, name: &str, found: &mut Vec<PathBuf>) -> std::io::Resu
     Ok(())
 }
 
+/// Finds files in the output trees the runner reads, not the separate execution trees in v2.
+fn find_runner_outputs(buck: &Buck, name: &str) -> std::io::Result<Vec<PathBuf>> {
+    let test_root = buck.cwd().join("buck-out").join("v2").join("test");
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(test_root)? {
+        let entry = entry?;
+        let dir_name = entry.file_name();
+        let Some(dir_name) = dir_name.to_str() else {
+            continue;
+        };
+        let runner_root = if buck.disk_state_materializer() {
+            matches!(
+                dir_name.strip_prefix('s').and_then(|name| name.split_once('-')),
+                Some((slot, "discovery" | "execution")) if slot.parse::<usize>().is_ok()
+            )
+        } else {
+            matches!(dir_name, "discovery" | "execution")
+        };
+        if runner_root && entry.file_type()?.is_dir() {
+            find_files(&entry.path(), name, &mut paths)?;
+        }
+    }
+    Ok(paths)
+}
+
 #[buck_test(meta_only = "remote execution")]
 async fn test_stable_action_digest_with_deterministic_paths(buck: &Buck) -> anyhow::Result<()> {
     let args = [
@@ -287,13 +312,7 @@ async fn test_outputs_of_a_local_run_are_on_disk(buck: &Buck) -> anyhow::Result<
         "//:writes_output",
     ])
     .await?;
-    let mut paths = Vec::new();
-    find_files(
-        &buck.cwd().join("buck-out").join("v2").join("test"),
-        "written_by_test",
-        &mut paths,
-    )?;
-    let mut written = paths
+    let mut written = find_runner_outputs(buck, "written_by_test")?
         .iter()
         .map(std::fs::read_to_string)
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -306,13 +325,7 @@ const CODING_AGENT_METADATA: &str = "CODING_AGENT_METADATA";
 
 /// Takes the `CODING_AGENT_METADATA` values that local test runs recorded since the last call.
 fn take_recorded_coding_agent_metadata(buck: &Buck) -> anyhow::Result<Vec<String>> {
-    let mut paths = Vec::new();
-    find_files(
-        &buck.cwd().join("buck-out").join("v2").join("test"),
-        "coding_agent_metadata",
-        &mut paths,
-    )?;
-    let mut recorded = paths
+    let mut recorded = find_runner_outputs(buck, "coding_agent_metadata")?
         .iter()
         .map(|path| {
             let value = std::fs::read_to_string(path)?;
@@ -401,12 +414,12 @@ async fn test_test_env_overrides_the_clients_coding_agent_metadata(
     Ok(())
 }
 
-/// Pins the current Materializer v2 AB-BA deadlock when two concurrent `buck2 test` commands on
-/// one daemon run overlapping targets with different outputs. A deterministic barrier runner
-/// completes session 1's `concurrent_a` and session 2's `concurrent_b` (so each `TestSession`
-/// holds its first target's `ReadLease` on the shared deterministic output root) before either
-/// session executes the other target. Under Materializer v2, both sessions then block forever on
-/// each other's held lease; under the deferred materializer, both commands finish cleanly.
+/// Verifies that two concurrent `buck2 test` commands on one daemon targeting overlapping tests
+/// with different outputs both complete cleanly without deadlocking. A deterministic barrier
+/// runner completes session 1's `concurrent_a` and session 2's `concurrent_b` before either
+/// session executes the other target. Under Materializer v2, each `TestSession` materializes its
+/// runner-visible outputs into a session-scoped slot path, preventing cross-session `ReadLease`
+/// AB-BA cycles and keeping each session's outputs isolated from peer runs.
 #[buck_test(env = [("BUCK2_TEST_TPX_USE_TCP", "true")])]
 async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> anyhow::Result<()> {
     let mut buck = buck.clone();
@@ -422,98 +435,58 @@ async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> 
     tokio::fs::create_dir_all(&barrier_dir).await?;
     let barrier_arg = barrier_dir.to_string_lossy().into_owned();
 
-    let cmd1 = buck
-        .test(&[
-            "-c",
-            "test.local_enabled=true",
-            "-c",
-            "test.remote_enabled=false",
-            "//:concurrent_a",
-            "//:concurrent_b",
-            "--",
-            "--first",
-            "concurrent_a",
-            "--second",
-            "concurrent_b",
-            "--role",
-            "1",
-            "--peer-role",
-            "2",
-            "--barrier-dir",
-            &barrier_arg,
-        ])
-        .spawn();
-    let cmd2 = buck
-        .test(&[
-            "-c",
-            "test.local_enabled=true",
-            "-c",
-            "test.remote_enabled=false",
-            "//:concurrent_a",
-            "//:concurrent_b",
-            "--",
-            "--first",
-            "concurrent_b",
-            "--second",
-            "concurrent_a",
-            "--role",
-            "2",
-            "--peer-role",
-            "1",
-            "--barrier-dir",
-            &barrier_arg,
-        ])
-        .spawn();
-
-    // Wait until both sessions confirm their first `execute2` returned (so both hold their first
-    // lease) before checking for the deadlock on the second target.
-    let wait_for_barrier = async {
-        let ready1 = barrier_dir.join("1.ready");
-        let ready2 = barrier_dir.join("2.ready");
-        loop {
-            if tokio::fs::try_exists(&ready1).await? && tokio::fs::try_exists(&ready2).await? {
-                return anyhow::Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-
+    let mut args1 = vec![
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:concurrent_a",
+        "//:concurrent_b",
+        "--",
+        "--first",
+        "concurrent_a",
+        "--second",
+        "concurrent_b",
+        "--role",
+        "1",
+        "--peer-role",
+        "2",
+        "--barrier-dir",
+        &barrier_arg,
+    ];
+    let mut args2 = vec![
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:concurrent_a",
+        "//:concurrent_b",
+        "--",
+        "--first",
+        "concurrent_b",
+        "--second",
+        "concurrent_a",
+        "--role",
+        "2",
+        "--peer-role",
+        "1",
+        "--barrier-dir",
+        &barrier_arg,
+    ];
     if buck.disk_state_materializer() {
-        let mut cmd1_fut = std::pin::pin!(cmd1.wait());
-        let mut cmd2_fut = std::pin::pin!(cmd2.wait());
-
-        tokio::time::timeout(Duration::from_secs(30), async {
-            tokio::select! {
-                res = wait_for_barrier => res,
-                res = &mut cmd1_fut => anyhow::bail!("cmd1 exited before reaching barrier: {res:?}"),
-                res = &mut cmd2_fut => anyhow::bail!("cmd2 exited before reaching barrier: {res:?}"),
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("Timed out waiting for both sessions to reach barrier"))??;
-
-        // Both sessions now hold their first target's lease and are executing their second target.
-        // Under the deadlock, neither command exits.
-        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
-            tokio::select! {
-                res = &mut cmd1_fut => ("cmd1", res),
-                res = &mut cmd2_fut => ("cmd2", res),
-            }
-        })
-        .await;
-
-        assert!(
-            outcome.is_err(),
-            "Expected both concurrent buck2 test commands to deadlock under Materializer v2, but one exited: {outcome:?}"
-        );
-    } else {
-        let (res1, res2) = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::join!(cmd1.wait(), cmd2.wait())
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("Concurrent buck2 test commands timed out"))?;
-        res1?;
-        res2?;
+        args1.push("--verify-first-output-isolated");
+        args2.push("--verify-first-output-isolated");
     }
+
+    let cmd1 = buck.test(&args1).spawn();
+    let cmd2 = buck.test(&args2).spawn();
+
+    let (res1, res2) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(cmd1.wait(), cmd2.wait())
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Concurrent buck2 test commands timed out"))?;
+    res1?;
+    res2?;
     Ok(())
 }

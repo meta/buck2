@@ -231,6 +231,10 @@ impl BuckOutTestPath {
         BuckOutTestPath { base, path }
     }
 
+    pub fn path(&self) -> &ForwardRelativePath {
+        &self.path
+    }
+
     pub fn into_path(self) -> ForwardRelativePathBuf {
         self.path
     }
@@ -388,6 +392,31 @@ impl BuckOutPathResolver {
     ) -> buck2_error::Result<ProjectRelativePathBuf> {
         self.resolve_test_path(
             ForwardRelativePath::unchecked_new("test/execution"),
+            label,
+            Some(extra_path),
+        )
+    }
+
+    /// Resolve a session-scoped test path for test discovery outputs materialized for the runner.
+    pub fn resolve_test_session_discovery(
+        &self,
+        slot: usize,
+        label: &ConfiguredProvidersLabel,
+    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+        let prefix = format!("test/s{slot}-discovery");
+        self.resolve_test_path(ForwardRelativePath::unchecked_new(&prefix), label, None)
+    }
+
+    /// Resolve a session-scoped test path for test execution outputs materialized for the runner.
+    pub fn resolve_test_session_execution(
+        &self,
+        slot: usize,
+        label: &ConfiguredProvidersLabel,
+        extra_path: &ForwardRelativePath,
+    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+        let prefix = format!("test/s{slot}-execution");
+        self.resolve_test_path(
+            ForwardRelativePath::unchecked_new(&prefix),
             label,
             Some(extra_path),
         )
@@ -918,6 +947,34 @@ mod tests {
         let expected_result =
             Regex::new("buck-out/test/execution/foo/[0-9a-f]{16}/extra_info_hash/bar\\+baz")?;
         assert!(expected_result.is_match(result.as_str()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_test_session_paths() -> buck2_error::Result<()> {
+        let path_resolver =
+            BuckOutPathResolver::new(ProjectRelativePathBuf::unchecked_new("buck-out".into()));
+
+        let pkg = PackageLabel::new(
+            CellName::testing_new("foo"),
+            CellRelativePath::unchecked_new("baz-package"),
+        )?;
+        let target = TargetLabel::new(pkg, TargetNameRef::unchecked_new("target-name"));
+        let cfg_target = target.configure(ConfigurationData::testing_new());
+        let providers = ProvidersName::Default.push(ProviderName::new_unchecked("bar/baz".into()));
+        let providers_label = ConfiguredProvidersLabel::new(cfg_target, providers);
+
+        let discovery = path_resolver.resolve_test_session_discovery(0, &providers_label)?;
+        let expected_discovery =
+            Regex::new("buck-out/test/s0-discovery/foo/[0-9a-f]{16}/bar\\+baz")?;
+        assert!(expected_discovery.is_match(discovery.as_str()));
+
+        let extra_path = ForwardRelativePath::unchecked_new("extra_info_hash");
+        let execution =
+            path_resolver.resolve_test_session_execution(2, &providers_label, extra_path)?;
+        let expected_execution =
+            Regex::new("buck-out/test/s2-execution/foo/[0-9a-f]{16}/extra_info_hash/bar\\+baz")?;
+        assert!(expected_execution.is_match(execution.as_str()));
         Ok(())
     }
 }

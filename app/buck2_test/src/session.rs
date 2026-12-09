@@ -9,6 +9,8 @@
  */
 
 use core::fmt;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -22,6 +24,51 @@ use buck2_hash::BuckDashMap;
 use buck2_test_api::data::ConfiguredTargetHandle;
 use dupe::Dupe;
 use pagable::Pagable;
+
+struct SlotPool(Mutex<BTreeSet<usize>>);
+
+impl SlotPool {
+    const fn new() -> Self {
+        Self(Mutex::new(BTreeSet::new()))
+    }
+
+    fn acquire(&self) -> usize {
+        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = (0..=active.len())
+            .find(|candidate| !active.contains(candidate))
+            .expect("0..=active.len() always contains an unused slot");
+        active.insert(slot);
+        slot
+    }
+
+    fn release(&self, slot: usize) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&slot);
+    }
+}
+
+static SESSION_SLOTS: SlotPool = SlotPool::new();
+
+/// Exclusive slot index for a live [`TestSession`], returned to [`SESSION_SLOTS`] on drop.
+struct TestSessionSlot(usize);
+
+impl TestSessionSlot {
+    fn acquire() -> Self {
+        Self(SESSION_SLOTS.acquire())
+    }
+
+    fn index(&self) -> usize {
+        self.0
+    }
+}
+
+impl Drop for TestSessionSlot {
+    fn drop(&mut self) {
+        SESSION_SLOTS.release(self.0);
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, Dupe, Default, Allocative, PartialEq, Hash, Eq, Pagable
@@ -57,6 +104,10 @@ pub struct TestSession {
     /// execution they belong to: a run's outputs, or the inputs of a command the runner executes
     /// itself. Each is held until the runner comes back to its root or the session ends.
     held: BuckDashMap<ProjectRelativePathBuf, ReadLease>,
+    /// Exclusive slot for this session's materialized test outputs under the disk-state
+    /// materializer. Declared after `held` so all `ReadLease`s for this slot are dropped before
+    /// the slot index can be handed to another session.
+    slot: TestSessionSlot,
 }
 
 impl TestSession {
@@ -66,7 +117,13 @@ impl TestSession {
             labels: BuckDashMap::default(),
             options,
             held: BuckDashMap::default(),
+            slot: TestSessionSlot::acquire(),
         }
+    }
+
+    /// Returns the exclusive slot index assigned to this session for its lifetime.
+    pub fn slot(&self) -> usize {
+        self.slot.index()
     }
 
     /// Holds `lease` for the execution at `root`, in place of whatever was held for it.
@@ -104,5 +161,33 @@ impl TestSession {
             .with_internal_error(|| format!("Invalid id provided to TestSession: {id:?}"))?;
 
         Ok(res.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_slot_pool_reuses_smallest_free_slot() {
+        let pool = SlotPool::new();
+        assert_eq!(pool.acquire(), 0);
+        assert_eq!(pool.acquire(), 1);
+        assert_eq!(pool.acquire(), 2);
+
+        pool.release(1);
+        assert_eq!(pool.acquire(), 1);
+
+        pool.release(0);
+        pool.release(2);
+        assert_eq!(pool.acquire(), 0);
+        assert_eq!(pool.acquire(), 2);
+    }
+
+    #[test]
+    fn test_concurrent_sessions_get_distinct_slots() {
+        let s1 = TestSession::new(TestSessionOptions::default());
+        let s2 = TestSession::new(TestSessionOptions::default());
+        assert_ne!(s1.slot(), s2.slot());
     }
 }

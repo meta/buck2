@@ -236,6 +236,12 @@ def _maybe_scrub_binary(ctx, binary_dep: Dependency) -> AppleBundleBinaryOutput:
     if ctx.attrs.selective_debugging == None:
         return AppleBundleBinaryOutput(binary = binary, unstripped_binary = unstripped_binary, debuggable_info = debuggable_info)
 
+    return _select_binary_debug_info(ctx, binary_dep)
+
+def _select_binary_debug_info(ctx, binary_dep: Dependency) -> AppleBundleBinaryOutput:
+    binary = binary_dep[DefaultInfo].default_outputs[0]
+    unstripped_binary = binary_dep.get(UnstrippedLinkOutputInfo).artifact if binary_dep.get(UnstrippedLinkOutputInfo) != None else None
+    debuggable_info = binary_dep.get(AppleDebuggableInfo)
     if debuggable_info:
         if debuggable_info.selective_metadata:
             fail("Binary cannot contain selective metadata, as it only gets scrubbed when embedded in a bundle")

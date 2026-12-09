@@ -54,10 +54,11 @@ AppleSelectiveDebuggingInfo = provider(
         # its dSYM needs instead: the artifacts of the targets whose debug map
         # entries the scrubber keeps in it, and all `.swiftmodule` files, with the
         # selective metadata of that dSYM.
-        # Each node of the `ArtifactTSet` must hold the debug info of a whole
-        # binary, in topological order, like the result of `filter` or an
-        # aggregate of such results: the Swift debug info of the dependencies of a
-        # selected target is only kept from the node that holds the target.
+        # Without a `dsym_binary`, each node of the `ArtifactTSet` must hold the
+        # debug info of a whole binary, in topological order, like the result of
+        # `filter` or an aggregate of such results: the Swift debug info of the
+        # dependencies of a selected target is only kept from the node that holds
+        # the target. With one, it is the debug info of that binary.
         "select_debug_info": provider_field(typing.Callable | None, default = None),
         # Set with a `spec` selection which has include regular expressions,
         # `None` otherwise. The scrubber and the dSYM allowlist tool match them
@@ -294,8 +295,15 @@ def _select_debug_info_impl(
 
     is_any_target_selected = False
     if debug_info_tset._tset:
-        # The infos of a node come from a single binary, in topological order.
-        for infos in debug_info_tset._tset.traverse():
+        if kept_targets_json:
+            # The debug info of one binary (its own `ArtifactTSet`, or the result
+            # of `filter`), in topological order, so that the Swift and Clang
+            # modules of a selected target come after it.
+            nodes = [[info for node_infos in debug_info_tset._tset.traverse(ordering = "topological") for info in node_infos]]
+        else:
+            # The infos of a node come from a single binary, in topological order.
+            nodes = debug_info_tset._tset.traverse()
+        for infos in nodes:
             for info in _select_debug_infos(infos, is_selected):
                 is_any_target_selected = True
                 for artifact in info.artifacts:

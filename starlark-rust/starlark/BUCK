@@ -105,6 +105,11 @@ rust_library(
         ":pagable[enabled]": ["--cfg=starlark_require_heap_names"],
         "DEFAULT": [],
     }),
+    test_compile_env = {
+        # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
+        # This is a hack that allows both `cargo test` and `buck test` to work.
+        "CARGO_MANIFEST_DIR": "$(location :testcases)",
+    },
     test_deps = [
         "fbsource//third-party/rust:tokio",
         # This is a hack to build `:testcases` when invoking a test.
@@ -112,9 +117,8 @@ rust_library(
         # This is likely a bug in `rust_test` rule.
         ":testcases",
     ],
-    test_env = {
-        # Some of our tests include testcase files relative to CARGO_MANIFEST_DIR.
-        # This is a hack that allows both `cargo test` and `buck test` to work.
+    test_run_env = {
+        # The golden test template finds golden files relative to CARGO_MANIFEST_DIR at run time.
         "CARGO_MANIFEST_DIR": "$(location :testcases)",
     },
     deps = [

@@ -23,6 +23,7 @@ use counting_reader::CountingReader;
 use pin_project::pin_project;
 use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
+use tokio::io::BufWriter;
 
 use crate::read::EventLogPathBuf;
 use crate::utils::Compression;
@@ -32,6 +33,11 @@ type EventLogWriter = Box<dyn AsyncWrite + Send + Sync + Unpin + 'static>;
 
 /// The level that a zstd event log is compressed at.
 pub(crate) const ZSTD_LEVEL: i32 = 9;
+
+/// How much of a zstd log is given to its file at once, unless the log is flushed. The
+/// compressor gives it in smaller pieces, and each write to a file is a task for the pool of
+/// blocking threads.
+const FILE_BUFFER_BYTES: usize = 64 << 10;
 
 /// The level that a log is written at when its uploader compresses it again at `ZSTD_LEVEL`.
 /// Its writer has less to do for each event, and so keeps up with more of them.
@@ -115,7 +121,10 @@ impl NamedEventLogWriter {
                 async_compression::Level::Fastest,
             )) as EventLogWriter,
             Compression::Zstd => Box::new(ZstdEncoder::with_quality(
-                CountingReader::new(file, bytes_written),
+                BufWriter::with_capacity(
+                    FILE_BUFFER_BYTES,
+                    CountingReader::new(file, bytes_written),
+                ),
                 async_compression::Level::Precise(zstd_level),
             )) as EventLogWriter,
         };

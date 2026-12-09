@@ -21,7 +21,9 @@ def _check_targets_impl(ctx: bxl.Context) -> list[bxl.EnsuredArtifact]:
 
     artifacts = []
     for a in analysis:
-        o = a.providers()[RustcExtraOutputsInfo]
+        o = a.providers().get(RustcExtraOutputsInfo)
+        if o == None:
+            continue
         # Temporarily disabled due to ICE reports in https://fb.workplace.com/groups/rust.analyzer/posts/1512577186779084
         # and https://github.com/rust-lang/rust/issues/141540
         # if ctx.cli_args.use_clippy:

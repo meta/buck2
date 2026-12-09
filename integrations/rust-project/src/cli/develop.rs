@@ -254,7 +254,12 @@ impl Develop {
                 let project = self.run_inner(targets)?;
 
                 // we have to log before we write the output, because rust-analyzer will kill us after the write
-                crate::scuba::log_develop(start.elapsed(), input.clone(), self.invoked_by_ra);
+                crate::scuba::log_develop(
+                    start.elapsed(),
+                    input.clone(),
+                    self.invoked_by_ra,
+                    project.crates.len(),
+                );
 
                 let out = DiscoverProjectFinished {
                     buildfile,
@@ -270,7 +275,12 @@ impl Develop {
             targets.dedup();
 
             let project = self.run_inner(targets)?;
-            crate::scuba::log_develop(start.elapsed(), input, self.invoked_by_ra);
+            crate::scuba::log_develop(
+                start.elapsed(),
+                input,
+                self.invoked_by_ra,
+                project.crates.len(),
+            );
 
             if cfg.pretty {
                 serde_json::to_writer_pretty(&mut writer, &project)?;

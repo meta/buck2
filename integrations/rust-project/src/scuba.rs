@@ -14,10 +14,16 @@ use std::time::Duration;
 use crate::cli::Input;
 
 #[cfg(fbcode_build)]
-pub(crate) fn log_develop(duration: Duration, input: Input, invoked_by_ra: bool) {
+pub(crate) fn log_develop(
+    duration: Duration,
+    input: Input,
+    invoked_by_ra: bool,
+    crate_count: usize,
+) {
     if !is_ci() {
         let mut sample = new_sample("develop");
         sample.add("duration_ms", duration.as_millis() as i64);
+        sample.add("crate_count", crate_count as i64);
         sample.add("input", format!("{input:?}"));
         sample.add("revision", get_sl_revision());
         sample.add("invoked_by_ra", invoked_by_ra);
@@ -27,7 +33,13 @@ pub(crate) fn log_develop(duration: Duration, input: Input, invoked_by_ra: bool)
 }
 
 #[cfg(not(fbcode_build))]
-pub(crate) fn log_develop(_duration: Duration, _input: Input, _invoked_by_ra: bool) {}
+pub(crate) fn log_develop(
+    _duration: Duration,
+    _input: Input,
+    _invoked_by_ra: bool,
+    _crate_count: usize,
+) {
+}
 
 #[cfg(fbcode_build)]
 pub(crate) fn log_develop_error(error: &anyhow::Error, input: Input, invoked_by_ra: bool) {

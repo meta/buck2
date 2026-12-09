@@ -9,7 +9,6 @@
  */
 
 use std::ops::ControlFlow;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -85,9 +84,6 @@ use buck2_error::ErrorTag;
 use buck2_events::dispatch::console_message;
 use buck2_events::dispatch::instant_event;
 use buck2_events::dispatch::with_dispatcher_async;
-use buck2_fs::error::IoResultExt;
-use buck2_fs::fs_util;
-use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutSet;
 use buck2_interpreter::extra::InterpreterHostPlatform;
@@ -127,10 +123,12 @@ use futures::stream::TryStreamExt;
 use itertools::Itertools;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::binary_dir;
 use crate::downward_api::BuckTestDownwardApi;
 use crate::executor_launcher::ExecutorLaunch;
 use crate::executor_launcher::ExecutorLauncher;
 use crate::executor_launcher::ExecutorOutput;
+use crate::executor_launcher::ExecutorProgram;
 use crate::executor_launcher::OutOfProcessTestExecutor;
 use crate::executor_launcher::TestExecutorClientWrapper;
 use crate::local_resource_registry::HasLocalResourceRegistry;
@@ -481,7 +479,7 @@ async fn test_inner(
             (test_executor, test_executor_args)
         }
         None => {
-            let test_executor = std::env::current_exe()?;
+            let test_executor = ExecutorProgram::at(std::env::current_exe()?);
             let test_executor_args = vec!["internal-test-runner".to_owned()];
             (test_executor, test_executor_args)
         }
@@ -2086,40 +2084,15 @@ fn generate_config_entry_args(
     }
 }
 
-fn post_process_test_executor(s: &str) -> buck2_error::Result<PathBuf> {
+fn post_process_test_executor(s: &str) -> buck2_error::Result<ExecutorProgram> {
     match s.split_once("$BUCK2_BINARY_DIR/") {
-        Some(("", rest)) => {
-            let exe = AbsPathBuf::new(
-                std::env::current_exe().buck_error_context("Cannot get Buck2 executable")?,
-            )?;
-            // On Linux, /proc/self/exe appends " (deleted)" to the path when the
-            // binary has been removed from disk (e.g. after a buck2 upgrade).
-            if exe.as_path().to_string_lossy().ends_with(" (deleted)") {
-                return Err(buck2_error::buck2_error!(
-                    ErrorTag::BuckdExeDeleted,
-                    "The buck2 daemon's binary has been deleted from disk. \
-                     Run `buck2 kill` to restart the daemon with the current binary."
-                ));
-            }
-            let exe = fs_util::canonicalize(&exe)
-                .categorize_tagged(ErrorTag::BuckdExeDeleted)
-                .buck_error_context(
-                    "Failed to canonicalize path to Buck2 executable. Try running `buck2 kill`.",
-                )?;
-
-            let exe = exe.as_abs_path();
-            let exe_dir = exe
-                .parent()
-                .internal_error("Buck2 executable directory has no parent")?;
-
-            Ok(exe_dir.join(rest).to_path_buf())
-        }
+        Some(("", rest)) => binary_dir::program(rest),
         Some(..) => Err(buck2_error::buck2_error!(
             ErrorTag::Environment,
             "Invalid value: {}",
             s
         )),
-        None => Ok(s.into()),
+        None => Ok(ExecutorProgram::at(s.into())),
     }
 }
 

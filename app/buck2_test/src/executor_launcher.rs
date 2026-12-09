@@ -28,6 +28,7 @@ use buck2_hash::BuckMutMap;
 use buck2_test_api::grpc::TestExecutorClient;
 use buck2_test_api::grpc::spawn_orchestrator_server;
 use buck2_test_api::protocol::TestExecutor;
+use buck2_util::process::async_background_command;
 use dupe::Dupe;
 use futures::future::BoxFuture;
 use futures::future::Future;
@@ -36,6 +37,7 @@ use futures::future::try_join3;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::process::Child;
+use tokio::process::Command;
 
 use crate::downward_api::BuckTestDownwardApi;
 use crate::orchestrator::BuckTestOrchestrator;
@@ -162,8 +164,24 @@ pub trait ExecutorLauncher: Send + Sync {
     async fn launch(&self, tpx_args: Vec<String>) -> buck2_error::Result<ExecutorLaunch>;
 }
 
+/// A test executor to run out of process.
+pub(crate) struct ExecutorProgram {
+    /// Where the executor is.
+    pub(crate) path: PathBuf,
+}
+
+impl ExecutorProgram {
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        async_background_command(&self.path)
+    }
+}
+
 pub struct OutOfProcessTestExecutor {
-    pub executable: PathBuf,
+    pub(crate) executable: ExecutorProgram,
     pub args: Vec<String>,
     pub dispatcher: EventDispatcher,
 }
@@ -179,12 +197,8 @@ impl ExecutorLauncher for OutOfProcessTestExecutor {
             #[cfg(unix)]
             {
                 return spawn_orchestrator(
-                    crate::unix::executor::spawn(
-                        self.executable.as_ref(),
-                        self.args.clone(),
-                        tpx_args,
-                    )
-                    .await?,
+                    crate::unix::executor::spawn(&self.executable, self.args.clone(), tpx_args)
+                        .await?,
                     self.dispatcher.dupe(),
                 )
                 .await;
@@ -192,8 +206,7 @@ impl ExecutorLauncher for OutOfProcessTestExecutor {
         }
 
         spawn_orchestrator(
-            crate::tcp::executor::spawn(self.executable.as_ref(), self.args.clone(), tpx_args)
-                .await?,
+            crate::tcp::executor::spawn(&self.executable, self.args.clone(), tpx_args).await?,
             self.dispatcher.dupe(),
         )
         .await

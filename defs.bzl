@@ -47,7 +47,7 @@ def _buck2_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
 
     out = ctx.actions.copied_dir("out", copied_dir, has_content_based_path = False)
 
-    return [DefaultInfo(out, other_outputs = materialisations), RunInfo(cmd_args(out.project("buck2" + binary_extension), hidden = materialisations))]
+    return [DefaultInfo(out, other_outputs = materialisations), RunInfo(cmd_args(out.project("buck2" + binary_extension), hidden = [out] + materialisations))]
 
 _buck2_bundle = rule(
     impl = _buck2_bundle_impl,

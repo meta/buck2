@@ -48,6 +48,12 @@ impl Bucket {
 
     /// Runs `manifold --apikey <apikey> <command> <bucket>/<path>`, echoing its output to stderr.
     pub async fn run(&self, command: &str, path: &str) -> anyhow::Result<Output> {
+        self.run_to(command, path, None).await
+    }
+
+    /// Runs `manifold --apikey <apikey> <command> <bucket>/<path> [<to>]`, echoing its output
+    /// to stderr.
+    async fn run_to(&self, command: &str, path: &str, to: Option<&Path>) -> anyhow::Result<Output> {
         let cli = std::env::var("MANIFOLD_CLI")
             .context("`MANIFOLD_CLI` is not set; the test's `BUCK` sets it")?;
         let mut cli = cli.split_whitespace();
@@ -64,6 +70,9 @@ impl Bucket {
             command,
             &format!("{}/{path}", self.name),
         ]);
+        if let Some(to) = to {
+            process.arg(to);
+        }
         if Path::new(SSL_CERT_FILE).exists() {
             process.env("SSL_CERT_FILE", SSL_CERT_FILE);
         }
@@ -88,6 +97,18 @@ impl Bucket {
         } else {
             anyhow::bail!("`manifold exists {bucket_path}` failed: {}", output.status)
         }
+    }
+
+    /// Downloads `path` in the bucket to the file `to`.
+    pub async fn download(&self, path: &str, to: &Path) -> anyhow::Result<()> {
+        let output = self.run_to("get", path, Some(to)).await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "`manifold get {}/{path}` failed: {}",
+            self.name,
+            output.status
+        );
+        Ok(())
     }
 
     /// The size of `path` in the bucket, as the CLI prints it.

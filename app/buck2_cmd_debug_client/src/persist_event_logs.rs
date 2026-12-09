@@ -23,6 +23,7 @@ use buck2_data::InstantEvent;
 use buck2_data::PersistEventLogSubprocess;
 use buck2_data::instant_event::Data;
 use buck2_error::BuckErrorContext;
+use buck2_event_log::recompress::Recompressor;
 use buck2_event_log::ttl::manifold_event_log_ttl;
 use buck2_event_log::writer_lock::is_writer_finished;
 use buck2_events::BuckEvent;
@@ -34,6 +35,7 @@ use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_wrapper_common::invocation_id::TraceId;
 use tokio::fs::File;
 use tokio::io;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncSeekExt;
 use tokio::time::Duration;
@@ -69,6 +71,11 @@ pub struct PersistEventLogsCommand {
         help = "UUID of invocation that called this subcommand for logging purposes"
     )]
     trace_id: TraceId,
+    #[clap(
+        long,
+        help = "Compress the log again for the upload, at the level that event logs are compressed at"
+    )]
+    recompress: bool,
 }
 
 impl PersistEventLogsCommand {
@@ -119,7 +126,7 @@ impl PersistEventLogsCommand {
             }
         };
         let watch = watch_task(&self.local_path, watched, tx);
-        let upload = upload_task(file, rx, self.manifold_name);
+        let upload = upload_task(file, rx, self.manifold_name, self.recompress);
 
         // Wait for both tasks to finish.
         tokio::join!(watch, upload)
@@ -171,10 +178,11 @@ async fn upload_task(
     file: File,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
     manifold_name: String,
+    recompress: bool,
 ) -> buck2_error::Result<()> {
     let manifold_client = ManifoldClient::new().await?;
     let manifold_path = format!("flat/{manifold_name}");
-    let mut uploader = Uploader::new(file, &manifold_path, &manifold_client)?;
+    let mut uploader = Uploader::new(file, &manifold_path, &manifold_client, recompress)?;
 
     loop {
         tokio::select! {
@@ -199,6 +207,57 @@ async fn upload_task(
     uploader.upload_rest().await
 }
 
+/// What was read from the log's file and is not uploaded, as it is to be uploaded.
+enum Pending {
+    /// The bytes of the file.
+    AsWritten(Vec<u8>),
+    /// The data of the file, compressed again.
+    Recompressed(Recompressor),
+}
+
+impl Pending {
+    /// Takes what `file` has. Returns how many bytes of the file that is.
+    async fn read(&mut self, mut file: impl AsyncRead + Unpin) -> buck2_error::Result<usize> {
+        let read_error = "Error reading chunk";
+        match self {
+            Self::AsWritten(bytes) => file.read_to_end(bytes).await.buck_error_context(read_error),
+            Self::Recompressed(recompressor) => {
+                let mut piece = Vec::new();
+                let len = file
+                    .read_to_end(&mut piece)
+                    .await
+                    .buck_error_context(read_error)?;
+                recompressor.write(&piece).await?;
+                Ok(len)
+            }
+        }
+    }
+
+    /// Has all of what was taken be in `bytes`.
+    async fn flush(&mut self) -> buck2_error::Result<()> {
+        match self {
+            Self::AsWritten(..) => Ok(()),
+            Self::Recompressed(recompressor) => recompressor.flush().await,
+        }
+    }
+
+    /// Has the end of what is uploaded be in `bytes`, once the file has no more.
+    async fn finish(&mut self) -> buck2_error::Result<()> {
+        match self {
+            Self::AsWritten(..) => Ok(()),
+            Self::Recompressed(recompressor) => recompressor.finish().await,
+        }
+    }
+
+    /// What is to upload next, for the uploader to take from.
+    fn bytes(&mut self) -> &mut Vec<u8> {
+        match self {
+            Self::AsWritten(bytes) => bytes,
+            Self::Recompressed(recompressor) => recompressor.output(),
+        }
+    }
+}
+
 /// Provides methods to:
 /// - decide when to upload a chunk of the log file
 /// - do the actual upload, which is mostly managed by `ManifoldChunkedUploader`
@@ -206,8 +265,7 @@ struct Uploader<'a> {
     file: File,
     manifold: ManifoldChunkedUploader<'a>,
     chunk_size: usize,
-    /// What was read from the file and is not uploaded.
-    pending: Vec<u8>,
+    pending: Pending,
     /// How many bytes the file has, and how many of them were read.
     total_bytes: u64,
     read_bytes: u64,
@@ -219,6 +277,7 @@ impl<'a> Uploader<'a> {
         file: File,
         manifold_path: &'a str,
         manifold_client: &'a ManifoldClient,
+        recompress: bool,
     ) -> buck2_error::Result<Self> {
         let manifold = manifold_client.start_chunked_upload(
             manifold::Bucket::EVENT_LOGS,
@@ -230,7 +289,11 @@ impl<'a> Uploader<'a> {
             file,
             manifold,
             chunk_size: usize::try_from(ChunkReader::new()?.chunk_size())?,
-            pending: Vec::new(),
+            pending: if recompress {
+                Pending::Recompressed(Recompressor::new())
+            } else {
+                Pending::AsWritten(Vec::new())
+            },
             total_bytes: 0,
             read_bytes: 0,
             last_upload_attempt: Instant::now(),
@@ -241,7 +304,7 @@ impl<'a> Uploader<'a> {
     /// a chunk is pending.
     async fn fill_chunk(&mut self) -> buck2_error::Result<bool> {
         loop {
-            let pending = self.pending.len();
+            let pending = self.pending.bytes().len();
             if pending >= self.chunk_size {
                 return Ok(true);
             }
@@ -257,11 +320,7 @@ impl<'a> Uploader<'a> {
                 .seek(io::SeekFrom::Start(self.read_bytes))
                 .await
                 .buck_error_context("Failed to seek log file")?;
-            let len = (&mut self.file)
-                .take(wanted)
-                .read_to_end(&mut self.pending)
-                .await
-                .buck_error_context("Error reading chunk")?;
+            let len = self.pending.read((&mut self.file).take(wanted)).await?;
             if len == 0 {
                 // The file is shorter than its size was said to be.
                 return Err(PersistEventLogError::ReadBytesOverflow.into());
@@ -272,8 +331,10 @@ impl<'a> Uploader<'a> {
 
     /// Uploads at most 'chunk size' bytes of what is pending to Manifold.
     async fn upload_chunk(&mut self) -> buck2_error::Result<()> {
-        let chunk_size = self.chunk_size.min(self.pending.len());
-        let chunk: Vec<u8> = self.pending.drain(..chunk_size).collect();
+        let pending = self.pending.bytes();
+        let chunk: Vec<u8> = pending
+            .drain(..self.chunk_size.min(pending.len()))
+            .collect();
         self.last_upload_attempt = Instant::now();
         self.manifold.write(chunk.into()).await
     }
@@ -290,7 +351,8 @@ impl<'a> Uploader<'a> {
     async fn upload_what_there_is(&mut self) -> buck2_error::Result<()> {
         self.last_upload_attempt = Instant::now();
         self.fill_chunk().await?;
-        if !self.pending.is_empty() {
+        self.pending.flush().await?;
+        if !self.pending.bytes().is_empty() {
             self.upload_chunk().await?;
         }
         Ok(())
@@ -299,6 +361,10 @@ impl<'a> Uploader<'a> {
     /// Uploads what is left of the file, which is no longer written.
     async fn upload_rest(&mut self) -> buck2_error::Result<()> {
         self.upload_full_chunks().await?;
+        self.pending.finish().await?;
+        while self.pending.bytes().len() > self.chunk_size {
+            self.upload_chunk().await?;
+        }
         // The last chunk, which can be smaller than the others.
         self.upload_chunk().await
     }

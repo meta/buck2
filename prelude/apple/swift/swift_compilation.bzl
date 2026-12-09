@@ -722,6 +722,13 @@ def compile_swift(
         # The modulemap and headers excluding the Swift header
         clang_debug_artifacts.append(exported_objc_modulemap_pp_info.modulemap_artifact)
 
+    if swift_module_map_artifact and toolchain.provide_swift_debug_info:
+        # The Swift module map names the Clang modules the module was compiled
+        # against, which a debugger needs on disk to evaluate expressions in
+        # it. Not in the Swift debug info, whose artifacts the linker adds to
+        # the Swift AST section.
+        clang_debug_artifacts.append(swift_module_map_artifact)
+
     # Pass up the swiftmodule paths for this module and its exported_deps
     return SwiftCompileResult(
         swift_compilation = SwiftCompilationOutput(

@@ -58,7 +58,7 @@ rust_library(
             "//buck2/app/buck2_process_kill:buck2_process_kill",
         ],
     }),
-    test_env = {
+    test_run_env = {
         "MINIPERF": "$(exe_target :buck2_miniperf)",
         "THREE_BILLION_INSTRUCTIONS": "$(exe_target //buck2/shed/three_billion_instructions:three_billion_instructions-bin)",
     },

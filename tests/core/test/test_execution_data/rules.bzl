@@ -48,6 +48,33 @@ with open(os.path.join(os.environ["OUT_DIR"], "marker"), "w") as f:
 sys.exit(0)
 """
 
+# Creates a relative symlink in the declared execution output directory pointing to a build input
+# outside that output directory.
+script_escaping_symlink = """
+import os, sys
+if '--list' in sys.argv:
+    print('test1\\n')
+    sys.exit(0)
+out_dir = os.path.dirname(os.environ["TEST_INFRA_FAILURE_REPORT_PATH"])
+target = os.path.relpath(os.path.abspath(os.environ["INPUT_FILE"]), os.path.abspath(out_dir))
+os.symlink(target, os.path.join(out_dir, "escaping_link"))
+sys.exit(0)
+"""
+
+# Creates a relative symlink inside the declared execution output directory pointing to a sibling
+# file within the same output directory.
+script_internal_symlink = """
+import os, sys
+if '--list' in sys.argv:
+    print('test1\\n')
+    sys.exit(0)
+out_dir = os.path.dirname(os.environ["TEST_INFRA_FAILURE_REPORT_PATH"])
+with open(os.path.join(out_dir, "real_file"), "w") as f:
+    f.write("ok")
+os.symlink("real_file", os.path.join(out_dir, "internal_link"))
+sys.exit(0)
+"""
+
 def _script(ctx):
     if ctx.attrs.writes_output:
         return script_writing_output
@@ -55,6 +82,10 @@ def _script(ctx):
         return script_recording_coding_agent_metadata
     if ctx.attrs.concurrent_target_name:
         return script_concurrent
+    if ctx.attrs.symlink_output == "escaping":
+        return script_escaping_symlink
+    if ctx.attrs.symlink_output == "internal":
+        return script_internal_symlink
     return script
 
 def _simple_test_impl(ctx):
@@ -70,6 +101,8 @@ def _simple_test_impl(ctx):
         env["CODING_AGENT_METADATA"] = ctx.attrs.coding_agent_metadata
     if ctx.attrs.concurrent_target_name:
         env["TARGET_NAME"] = ctx.attrs.concurrent_target_name
+    if ctx.attrs.symlink_output == "escaping":
+        env["INPUT_FILE"] = out
     return [
         DefaultInfo(out),
         ExternalRunnerTestInfo(
@@ -88,6 +121,7 @@ simple_test = rule(
         "records_coding_agent_metadata": attrs.bool(default = False),
         "seed": attrs.string(default = ""),
         "supports_test_execution_caching": attrs.bool(default = False),
+        "symlink_output": attrs.string(default = ""),
         "writes_output": attrs.bool(default = False),
     },
     impl = _simple_test_impl,

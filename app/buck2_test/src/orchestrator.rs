@@ -168,6 +168,7 @@ use buck2_test_api::data::ExecutorConfigOverride;
 use buck2_test_api::data::ExternalRunnerSpecValue;
 use buck2_test_api::data::LocalExecutionCommand;
 use buck2_test_api::data::Output;
+use buck2_test_api::data::OutputName;
 use buck2_test_api::data::PrepareForLocalExecutionResult;
 use buck2_test_api::data::RequiredLocalResources;
 use buck2_test_api::data::TestResult;
@@ -572,7 +573,7 @@ impl<'a> BuckTestOrchestrator<'a> {
             &mut self.dice.dupe().ctx(),
             self.cancellations,
             TestExecutionKey {
-                test_target,
+                test_target: test_target.dupe(),
                 cmd: Arc::new(cmd),
                 env: Arc::new(env),
                 executor_override: executor_override.map(Arc::new),
@@ -633,6 +634,7 @@ impl<'a> BuckTestOrchestrator<'a> {
                     remote_storage_config_update_futures.push(future);
                 }
                 _ => {
+                    check_test_output_symlink_deps(&test_target, &output_name, &artifact)?;
                     outputs_to_materialize.push((project_relative_path.clone(), artifact.dupe()));
                     let abs_path = fs.fs().resolve(&project_relative_path);
                     output_map.insert(output_name, Output::LocalPath(abs_path));
@@ -3042,6 +3044,26 @@ impl TestExecutor {
             MetaInternalExtraParams::default_arc()
         }
     }
+}
+
+fn check_test_output_symlink_deps(
+    test_target: &ConfiguredProvidersLabel,
+    output_name: &OutputName,
+    artifact: &ArtifactValue,
+) -> buck2_error::Result<()> {
+    if artifact.deps().is_some() {
+        buck2_core::soft_error!(
+            "test_output_escaping_symlink",
+            buck2_error::buck2_error!(
+                ErrorTag::Input,
+                "Test target `{}` produced output `{}` containing a relative symlink that escapes the output directory",
+                test_target,
+                output_name.as_str(),
+            ),
+            task: false,
+        );
+    }
+    Ok(())
 }
 
 /// The exit code reported for a failed execution. Runners read exit code 0 as a pass, and an

@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use buck2_e2e::prelude::*;
+use buck2_e2e::utils::filter_events;
 use buck2_e2e::utils::random_string;
 use buck2_e2e::utils::read_what_ran;
 use serde_json::Value;
@@ -488,5 +489,52 @@ async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> 
     .map_err(|_| anyhow::anyhow!("Concurrent buck2 test commands timed out"))?;
     res1?;
     res2?;
+    Ok(())
+}
+
+/// How many soft errors of `category` the last command reported.
+async fn soft_errors(buck: &Buck, category: &str) -> anyhow::Result<usize> {
+    let errors = filter_events(
+        buck,
+        &["Event", "data", "Instant", "data", "StructuredError"],
+    )
+    .await?;
+    let reported = errors
+        .iter()
+        .filter(|e| e["soft_error_category"]["category"] == category);
+    Ok(reported.count())
+}
+
+#[buck_test(meta_only = "tpx", allow_soft_errors = true, skip_for_os = ["windows"])]
+async fn test_escaping_symlink_in_test_output_reports_soft_error(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    buck.test(&[
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:escaping_symlink_output",
+    ])
+    .await?;
+    assert_eq!(
+        soft_errors(buck, "test_output_escaping_symlink").await?,
+        1,
+        "Expected one soft error for a relative symlink escaping the test output directory"
+    );
+
+    buck.test(&[
+        "-c",
+        "test.local_enabled=true",
+        "-c",
+        "test.remote_enabled=false",
+        "//:internal_symlink_output",
+    ])
+    .await?;
+    assert_eq!(
+        soft_errors(buck, "test_output_escaping_symlink").await?,
+        0,
+        "Expected no soft error for a symlink staying inside the test output directory"
+    );
     Ok(())
 }

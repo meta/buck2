@@ -33,3 +33,13 @@ simple_test(
     name = "concurrent_b",
     concurrent_target_name = "concurrent_b",
 )
+
+simple_test(
+    name = "escaping_symlink_output",
+    symlink_output = "escaping",
+)
+
+simple_test(
+    name = "internal_symlink_output",
+    symlink_output = "internal",
+)

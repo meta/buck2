@@ -13,6 +13,7 @@ use std::time::SystemTime;
 
 use buck2_common::argv::ArgFileKind;
 use buck2_common::argv::ArgFilePath;
+use buck2_common::daemon_routing::DaemonRouting;
 use buck2_common::init::DaemonStartupConfig;
 use buck2_common::invocation_roots::InvocationRoots;
 use buck2_common::invocation_roots::find_invocation_roots;
@@ -35,6 +36,8 @@ use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
+use buck2_fs::paths::file_name::FileName;
+use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_fs::working_dir::AbsWorkingDir;
 use buck2_settings::BuckSettings;
 use buck2_settings::ResolvedSettings;
@@ -92,6 +95,15 @@ impl ImmediateConfigContextData {
     }
 }
 
+/// The invocation's command-line inputs to settings resolution.
+struct SettingArgs {
+    /// One layer per `--setting` flag.
+    layers: Vec<toml::Table>,
+    /// Picks the rollout cache, unless the daemon is shared (see
+    /// [`ImmediateConfigContext::rollout_isolation_dir`]).
+    isolation_dir: FileNameBuf,
+}
+
 pub struct ImmediateConfigContext<'a> {
     // Deliberately use `OnceLock` rather than `Lazy` because `Lazy` forces
     // us to have a shared reference to the underlying `buck2_error::Error` which
@@ -99,9 +111,9 @@ pub struct ImmediateConfigContext<'a> {
     // we don't get the result by a shared reference but instead as local
     // value which can be returned.
     data: OnceLock<ImmediateConfigContextData>,
-    setting_arg_layers: OnceLock<Vec<toml::Table>>,
+    setting_args: OnceLock<SettingArgs>,
     buck_settings: OnceLock<BuckSettings>,
-    // Initialized after setting argument layers are available.
+    // Initialized after setting arguments are available.
     daemon_startup_config: OnceLock<DaemonStartupConfig>,
     cwd: &'a AbsWorkingDir,
     trace: Vec<AbsNormPathBuf>,
@@ -111,7 +123,7 @@ impl<'a> ImmediateConfigContext<'a> {
     pub fn new(cwd: &'a AbsWorkingDir) -> Self {
         Self {
             data: OnceLock::new(),
-            setting_arg_layers: OnceLock::new(),
+            setting_args: OnceLock::new(),
             buck_settings: OnceLock::new(),
             daemon_startup_config: OnceLock::new(),
             cwd,
@@ -130,11 +142,14 @@ impl<'a> ImmediateConfigContext<'a> {
     /// Reads settings for the invocation's repository without loading its build configuration.
     /// All callers must use the invocation's repository root, since the result is cached once.
     pub fn buck_settings(&self, project_root: &ProjectRoot) -> buck2_error::Result<&BuckSettings> {
-        let setting_arg_layers = self.setting_arg_layers.get().ok_or_else(|| {
-            internal_error!("Buck settings read before setting arguments were set")
-        })?;
-        self.buck_settings
-            .get_or_try_init(|| parse_settings(project_root, setting_arg_layers))
+        let setting_args = self.setting_args()?;
+        self.buck_settings.get_or_try_init(|| {
+            parse_settings(
+                project_root,
+                self.rollout_isolation_dir()?,
+                &setting_args.layers,
+            )
+        })
     }
 
     /// Reads settings for the repository that holds the working directory, which is the
@@ -151,10 +166,31 @@ impl<'a> ImmediateConfigContext<'a> {
         &self,
         project_root: &ProjectRoot,
     ) -> buck2_error::Result<ResolvedSettings> {
-        let setting_arg_layers = self.setting_arg_layers.get().ok_or_else(|| {
-            internal_error!("Buck settings read before setting arguments were set")
-        })?;
-        resolve_settings(project_root, setting_arg_layers)
+        let setting_args = self.setting_args()?;
+        resolve_settings(
+            project_root,
+            self.rollout_isolation_dir()?,
+            &setting_args.layers,
+        )
+    }
+
+    /// The isolation dir whose own rollout cache settings read, if any. A daemon shared between
+    /// isolation dirs (unidaemon) serves them all with one startup config, so under shared routing
+    /// settings read only the cache shared by every isolation dir, and rollouts targeting
+    /// isolation dirs don't apply. Without a usable root `.buckconfig` no daemon starts, so the
+    /// routing is taken as unshared.
+    fn rollout_isolation_dir(&self) -> buck2_error::Result<Option<&FileName>> {
+        let setting_args = self.setting_args()?;
+        let shared = self.data().is_ok_and(|data| {
+            DaemonRouting::from_config(&data.root_config).is_ok_and(|routing| routing.is_shared())
+        });
+        Ok((!shared).then_some(&*setting_args.isolation_dir))
+    }
+
+    fn setting_args(&self) -> buck2_error::Result<&SettingArgs> {
+        self.setting_args
+            .get()
+            .ok_or_else(|| internal_error!("Buck settings read before setting arguments were set"))
     }
 
     /// The root `.buckconfig`, which is what the buckconfig fallbacks of
@@ -188,13 +224,19 @@ impl<'a> ImmediateConfigContext<'a> {
             .buck_error_context("Error creating daemon startup config")
     }
 
-    pub fn set_setting_arg_layers(
+    /// Sets the invocation's `--setting` layers and its isolation dir, which picks the rollout
+    /// cache.
+    pub fn set_setting_args(
         &self,
         setting_arg_layers: Vec<toml::Table>,
+        isolation_dir: FileNameBuf,
     ) -> buck2_error::Result<()> {
-        self.setting_arg_layers
-            .set(setting_arg_layers)
-            .map_err(|_| internal_error!("Attempted to set setting argument layers more than once"))
+        self.setting_args
+            .set(SettingArgs {
+                layers: setting_arg_layers,
+                isolation_dir,
+            })
+            .map_err(|_| internal_error!("Attempted to set setting arguments more than once"))
     }
 
     pub fn allow_daemon_start_unsandboxed_via_wrapper(&self) -> buck2_error::Result<bool> {
@@ -305,12 +347,16 @@ mod tests {
 
     use super::*;
 
+    fn default_isolation_dir() -> FileNameBuf {
+        FileNameBuf::unchecked_new("v2")
+    }
+
     fn working_dir(path: &AbsPath) -> buck2_error::Result<AbsWorkingDir> {
         Ok(AbsWorkingDir::unchecked_new(fs_util::canonicalize(path)?))
     }
 
     #[test]
-    fn test_set_setting_arg_layers() -> buck2_error::Result<()> {
+    fn test_set_setting_args() -> buck2_error::Result<()> {
         let tempdir = tempfile::tempdir()?;
         let root = AbsPath::new(tempdir.path())?;
         fs_util::write(root.join(".buckconfig"), "[cells]\nroot = .")?;
@@ -320,18 +366,59 @@ mod tests {
 
         assert!(
             context.buck_settings(&project_root).is_err(),
-            "invocation settings require setting argument layers to be initialized"
+            "invocation settings require setting arguments to be initialized"
         );
         assert!(
             context.daemon_startup_config().is_err(),
-            "daemon startup config must not be available before setting argument layers are set"
+            "daemon startup config must not be available before setting arguments are set"
         );
-        context.set_setting_arg_layers(Vec::new())?;
+        context.set_setting_args(Vec::new(), default_isolation_dir())?;
         assert!(
-            context.set_setting_arg_layers(Vec::new()).is_err(),
-            "setting argument layers must only be set once"
+            context
+                .set_setting_args(Vec::new(), default_isolation_dir())
+                .is_err(),
+            "setting arguments must only be set once"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_shared_daemon_reads_no_isolation_dir_rollout_cache() -> buck2_error::Result<()> {
+        let rollout_isolation_dir = |buckconfig: &str,
+                                     local_buckconfig: &str|
+         -> buck2_error::Result<Option<FileNameBuf>> {
+            let tempdir = tempfile::tempdir()?;
+            let root = AbsPath::new(tempdir.path())?;
+            fs_util::write(root.join(".buckconfig"), buckconfig)?;
+            fs_util::write(root.join(".buckconfig.local"), local_buckconfig)?;
+            fs_util::write(root.join(".buckroot"), "")?;
+            let cwd = working_dir(root)?;
+            let context = ImmediateConfigContext::new(&cwd);
+            context.set_setting_args(Vec::new(), FileNameBuf::unchecked_new("custom"))?;
+            Ok(context.rollout_isolation_dir()?.map(ToOwned::to_owned))
+        };
+        let custom = Some(FileNameBuf::unchecked_new("custom"));
+
+        // Write `share_daemon` in `.buckconfig.local` so host `~/.buckconfig.d/` does not override it.
+        assert_eq!(
+            rollout_isolation_dir("[cells]\nroot = .", "[buck2]\nshare_daemon = false")?,
+            custom
+        );
+        assert_eq!(
+            rollout_isolation_dir("[cells]\nroot = .", "[buck2]\nshare_daemon = true")?,
+            if cfg!(target_os = "linux") {
+                None
+            } else {
+                custom.clone()
+            },
+            "a shared daemon reads only the rollout cache shared by every isolation dir"
+        );
+        assert_eq!(
+            rollout_isolation_dir("invalid buckconfig", "")?,
+            custom,
+            "without a usable root buckconfig, the routing is taken as unshared"
+        );
         Ok(())
     }
 
@@ -344,9 +431,12 @@ mod tests {
         let cwd = working_dir(root)?;
         let project_root = ProjectRoot::new(cwd.path().to_buf())?;
         let context = ImmediateConfigContext::new(&cwd);
-        context.set_setting_arg_layers(vec![toml::from_str(
-            "[log_download]\nlog_url = \"https://command-line/\"",
-        )?])?;
+        context.set_setting_args(
+            vec![toml::from_str(
+                "[log_download]\nlog_url = \"https://command-line/\"",
+            )?],
+            default_isolation_dir(),
+        )?;
 
         assert_eq!(
             context
@@ -384,7 +474,7 @@ mod tests {
         let mut setting_arg_layer = toml::Table::new();
         setting_arg_layer.insert("log_download".to_owned(), toml::Value::Table(log_download));
 
-        context.set_setting_arg_layers(vec![setting_arg_layer])?;
+        context.set_setting_args(vec![setting_arg_layer], default_isolation_dir())?;
         assert_eq!(
             context
                 .daemon_startup_config()?

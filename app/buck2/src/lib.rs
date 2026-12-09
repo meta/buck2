@@ -306,7 +306,10 @@ pub fn exec(process: ProcessContext<'_>) -> ExitResult {
         .drain(..)
         .map(SettingOverride::into_table)
         .collect();
-    immediate_config.set_setting_arg_layers(setting_arg_layers)?;
+    immediate_config.set_setting_args(
+        setting_arg_layers,
+        opt.opt.common_opts.isolation_dir.clone(),
+    )?;
 
     let legacy_client_id = legacy_client_id_from_config_flags(
         parse_config_flags(&opt.argv.expanded_argv)

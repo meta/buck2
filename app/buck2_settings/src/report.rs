@@ -246,6 +246,7 @@ mod tests {
 
     use super::*;
     use crate::buckconfig::NoBuckconfig;
+    use crate::parser::default_isolation_dir;
     use crate::parser::resolve_settings_with_home;
 
     fn resolve(repo_settings: &str, flag: &str) -> buck2_error::Result<ResolvedSettings> {
@@ -257,6 +258,7 @@ mod tests {
         resolve_settings_with_home(
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
+            Some(default_isolation_dir()),
             &[flag],
         )
     }

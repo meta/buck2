@@ -9,6 +9,7 @@
  */
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::sync::Arc;
 
 use buck2_core::buck2_env;
@@ -19,6 +20,7 @@ use buck2_error::BuckErrorContext;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
+use buck2_fs::paths::file_name::FileName;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -32,7 +34,11 @@ use crate::path::DEFAULT_SETTINGS_SOURCES;
 use crate::path::DOT_BUCKSETTINGS;
 use crate::path::SettingsSource as SettingsPathSource;
 #[cfg(fbcode_build)]
+use crate::path::isolation_dir_rollouts_path;
+#[cfg(fbcode_build)]
 use crate::path::rollouts_path;
+#[cfg(fbcode_build)]
+use crate::path::unidaemon_rollouts_path;
 #[cfg(fbcode_build)]
 use crate::rollouts::SelectedRollout;
 #[cfg(fbcode_build)]
@@ -161,14 +167,10 @@ struct SettingsLayer {
 /// The rollout layer and what was left out of it.
 #[derive(Default)]
 struct RolloutLayer {
+    /// The rollout cache read, or the last one tried. `None` when there is none to read.
+    origin: Option<SettingOrigin>,
     layer: Option<SettingsLayer>,
     ignored: Vec<IgnoredSetting>,
-}
-
-#[cfg(fbcode_build)]
-struct LoadedRollout {
-    path: AbsPathBuf,
-    selected: SelectedRollout,
 }
 
 impl SettingsLayer {
@@ -364,9 +366,7 @@ fn parse_layers(
         }
     }
 
-    if let Some(home_dir) = home_dir
-        && let Some(origin) = rollout_origin(home_dir)
-    {
+    if let Some(origin) = rollout.origin {
         base_reports.push(SettingsLayerReport {
             origin,
             applied: rollout.layer.is_some(),
@@ -380,39 +380,113 @@ fn parse_layers(
 }
 
 #[cfg(fbcode_build)]
-fn rollout_origin(home_dir: &AbsPath) -> Option<SettingOrigin> {
-    Some(SettingOrigin::Rollout(rollouts_path(home_dir)))
+fn try_load_rollout(path: &AbsPath) -> buck2_error::Result<Option<SelectedRollout>> {
+    Ok(parse_table(path)?.map(select_rollout_table))
 }
 
-#[cfg(not(fbcode_build))]
-fn rollout_origin(_home_dir: &AbsPath) -> Option<SettingOrigin> {
-    None
+/// Which home-directory rollout cache layout to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HomeRolloutCache {
+    PerIsolationDir,
+    LegacyOnly,
 }
 
+impl HomeRolloutCache {
+    fn from_env() -> Self {
+        Self::from_wrapper_env(
+            std::env::var_os(buck2_wrapper_common::BUCK2_WRAPPER_ENV_VAR).as_deref(),
+            std::env::var_os(buck2_wrapper_common::BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS_ENV_VAR)
+                .as_deref(),
+        )
+    }
+
+    /// A wrapper that sets `BUCK2_WRAPPER=1` without `BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS=1`
+    /// refreshes only `~/.bucksettings.rollouts`, so ignore per-isolation-dir caches left
+    /// behind by a newer wrapper.
+    fn from_wrapper_env(
+        launched_via_wrapper: Option<&OsStr>,
+        isolation_dir_rollouts: Option<&OsStr>,
+    ) -> Self {
+        let via_wrapper = launched_via_wrapper == Some(OsStr::new("1"));
+        let supports_isolation_dir = isolation_dir_rollouts == Some(OsStr::new("1"));
+        if via_wrapper && !supports_isolation_dir {
+            Self::LegacyOnly
+        } else {
+            Self::PerIsolationDir
+        }
+    }
+}
+
+/// Candidate rollout cache paths in priority order for `home_dir`.
 #[cfg(fbcode_build)]
-fn try_load_rollout(home_dir: Option<&AbsPath>) -> buck2_error::Result<Option<LoadedRollout>> {
-    let Some(home_dir) = home_dir else {
-        return Ok(None);
-    };
-    let path = rollouts_path(home_dir);
-    let Some(versioned_settings) = parse_table(&path)? else {
-        return Ok(None);
-    };
-    Ok(Some(LoadedRollout {
-        path,
-        selected: select_rollout_table(versioned_settings),
-    }))
+fn home_rollout_candidates(
+    home_dir: &AbsPath,
+    isolation_dir: Option<&FileName>,
+    cache: HomeRolloutCache,
+) -> Vec<AbsPathBuf> {
+    if cache == HomeRolloutCache::LegacyOnly {
+        return vec![rollouts_path(home_dir)];
+    }
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(isolation_dir) = isolation_dir {
+        candidates.push(isolation_dir_rollouts_path(home_dir, isolation_dir));
+    }
+    candidates.push(unidaemon_rollouts_path(home_dir));
+    candidates.push(rollouts_path(home_dir));
+    candidates
+}
+
+/// Loads the first rollout cache present in `candidates`.
+///
+/// Missing files (`Ok(None)`) fall through to the next candidate; an existing
+/// file (even empty or unreadable) stops the search so a present cache does not
+/// fall back to a broader one. When every candidate is missing, reports the
+/// first candidate as the origin.
+#[cfg(fbcode_build)]
+fn load_first_present_rollout(
+    candidates: &[AbsPathBuf],
+) -> (AbsPathBuf, buck2_error::Result<Option<SelectedRollout>>) {
+    let mut iter = candidates.iter();
+    let first = iter
+        .next()
+        .expect("candidates should contain at least one rollout cache path");
+    for path in std::iter::once(first).chain(iter) {
+        match try_load_rollout(path) {
+            Ok(None) => continue,
+            result => return (path.clone(), result),
+        }
+    }
+    (first.clone(), Ok(None))
 }
 
 /// Loads the rollout layer. Nothing in the cache fails the command: a file
 /// that cannot be read or parsed is skipped whole, and a stanza's unusable
 /// keys are skipped one by one. Both are reported and logged, not shown: the
 /// user cannot do anything about the wrapper's cache.
+///
+/// Without an `isolation_dir` (a daemon shared between isolation dirs), reads
+/// the `unidaemon` cache, falling back to the legacy cache if `unidaemon` is
+/// absent. With an `isolation_dir`, reads that isolation dir's own cache,
+/// falling back to `unidaemon` and then the legacy cache when absent.
 #[cfg(fbcode_build)]
-fn rollout_layer(home_dir: Option<&AbsPath>) -> RolloutLayer {
-    let LoadedRollout { path, selected } = match try_load_rollout(home_dir) {
-        Ok(Some(loaded)) => loaded,
-        Ok(None) => return RolloutLayer::default(),
+fn rollout_layer(
+    home_dir: Option<&AbsPath>,
+    isolation_dir: Option<&FileName>,
+    cache: HomeRolloutCache,
+) -> RolloutLayer {
+    let Some(home_dir) = home_dir else {
+        return RolloutLayer::default();
+    };
+    let (path, loaded) =
+        load_first_present_rollout(&home_rollout_candidates(home_dir, isolation_dir, cache));
+    let selected = match loaded {
+        Ok(Some(selected)) => selected,
+        Ok(None) => {
+            return RolloutLayer {
+                origin: Some(SettingOrigin::Rollout(path)),
+                ..RolloutLayer::default()
+            };
+        }
         Err(error) => {
             let reason = format!("{error:#}");
             soft_error_or_panic!(
@@ -420,6 +494,7 @@ fn rollout_layer(home_dir: Option<&AbsPath>) -> RolloutLayer {
                 error.context("Ignoring the settings rollout cache")
             );
             return RolloutLayer {
+                origin: Some(SettingOrigin::Rollout(path)),
                 layer: None,
                 ignored: vec![IgnoredSetting::layer(reason)],
             };
@@ -446,16 +521,22 @@ fn rollout_layer(home_dir: Option<&AbsPath>) -> RolloutLayer {
             )
         );
     }
-    let layer = (!selected.layer.is_empty())
-        .then(|| SettingsLayer::new(SettingOrigin::Rollout(path), selected.layer));
+    let origin = SettingOrigin::Rollout(path);
+    let layer =
+        (!selected.layer.is_empty()).then(|| SettingsLayer::new(origin.clone(), selected.layer));
     RolloutLayer {
+        origin: Some(origin),
         layer,
         ignored: selected.ignored,
     }
 }
 
 #[cfg(not(fbcode_build))]
-fn rollout_layer(_home_dir: Option<&AbsPath>) -> RolloutLayer {
+fn rollout_layer(
+    _home_dir: Option<&AbsPath>,
+    _isolation_dir: Option<&FileName>,
+    _cache: HomeRolloutCache,
+) -> RolloutLayer {
     RolloutLayer::default()
 }
 
@@ -511,16 +592,21 @@ pub fn resolve_setting_flags(tables: Vec<toml::Table>) -> buck2_error::Result<Bu
     )
 }
 
+/// Resolves the settings of an invocation in `isolation_dir`, which picks the rollout cache.
+/// Without one, reads only the rollout cache shared by every isolation dir, whose rollouts don't
+/// depend on the isolation dir, as a daemon shared between isolation dirs needs.
 pub fn parse_settings(
     project_fs: &ProjectRoot,
+    isolation_dir: Option<&FileName>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<BuckSettings> {
-    Ok(resolve_settings(project_fs, settings_args)?.settings)
+    Ok(resolve_settings(project_fs, isolation_dir, settings_args)?.settings)
 }
 
 /// Like [`parse_settings`], keeping where each value came from.
 pub fn resolve_settings(
     project_fs: &ProjectRoot,
+    isolation_dir: Option<&FileName>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
     let repo_root = project_fs.root().as_abs_path();
@@ -533,24 +619,66 @@ pub fn resolve_settings(
     )?;
     let home_dir = if e2e_defaults { None } else { dirs::home_dir() };
     let home_dir = home_dir.map(AbsPathBuf::new).transpose()?;
-    resolve_settings_with_home(repo_root, home_dir.as_deref(), settings_args)
+    resolve_settings_with_home_and_cache(
+        repo_root,
+        home_dir.as_deref(),
+        isolation_dir,
+        HomeRolloutCache::from_env(),
+        settings_args,
+    )
 }
 
+/// The default isolation dir. For tests.
+#[cfg(test)]
+pub(crate) fn default_isolation_dir() -> &'static FileName {
+    FileName::new(buck2_wrapper_common::DEFAULT_ISOLATION_DIR)
+        .expect("The default isolation dir is a valid file name")
+}
+
+/// Settings of an invocation in the default isolation dir. For tests.
 #[cfg(test)]
 fn parse_settings_with_home(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<BuckSettings> {
-    Ok(resolve_settings_with_home(repo_root, home_dir, settings_args)?.settings)
+    Ok(resolve_settings_with_home(
+        repo_root,
+        home_dir,
+        Some(default_isolation_dir()),
+        settings_args,
+    )?
+    .settings)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_settings_with_home(
     repo_root: &AbsPath,
     home_dir: Option<&AbsPath>,
+    isolation_dir: Option<&FileName>,
     settings_args: &[toml::Table],
 ) -> buck2_error::Result<ResolvedSettings> {
-    let (mut layers, mut reports) = parse_layers(repo_root, home_dir, rollout_layer(home_dir))?;
+    resolve_settings_with_home_and_cache(
+        repo_root,
+        home_dir,
+        isolation_dir,
+        HomeRolloutCache::PerIsolationDir,
+        settings_args,
+    )
+}
+
+fn resolve_settings_with_home_and_cache(
+    repo_root: &AbsPath,
+    home_dir: Option<&AbsPath>,
+    isolation_dir: Option<&FileName>,
+    home_rollout_cache: HomeRolloutCache,
+    settings_args: &[toml::Table],
+) -> buck2_error::Result<ResolvedSettings> {
+    let (mut layers, mut reports) = parse_layers(
+        repo_root,
+        home_dir,
+        rollout_layer(home_dir, isolation_dir, home_rollout_cache),
+    )?;
     for table in settings_args {
         reports.push(SettingsLayerReport {
             origin: SettingOrigin::CommandLine,
@@ -781,6 +909,273 @@ mod tests {
             Ok(())
         }
 
+        /// The `log_url` an invocation in `isolation_dir` resolves, and the rollout cache it
+        /// reports.
+        fn rollout_log_url(
+            home: &ProjectRootTemp,
+            isolation_dir: &str,
+        ) -> buck2_error::Result<(Option<String>, Option<SettingOrigin>)> {
+            resolve_rollout_log_url(
+                home,
+                Some(FileName::new(isolation_dir).expect("The test isolation dir should be valid")),
+            )
+        }
+
+        fn resolve_rollout_log_url(
+            home: &ProjectRootTemp,
+            isolation_dir: Option<&FileName>,
+        ) -> buck2_error::Result<(Option<String>, Option<SettingOrigin>)> {
+            resolve_rollout_log_url_with_cache(
+                home,
+                isolation_dir,
+                HomeRolloutCache::PerIsolationDir,
+            )
+        }
+
+        fn resolve_rollout_log_url_with_cache(
+            home: &ProjectRootTemp,
+            isolation_dir: Option<&FileName>,
+            cache: HomeRolloutCache,
+        ) -> buck2_error::Result<(Option<String>, Option<SettingOrigin>)> {
+            let repo = ProjectRootTemp::new()?;
+            repo.write_file(
+                DOT_BUCKSETTINGS,
+                &format!("[log_download]\nlog_url = \"{REPO_URL}\"\n"),
+            );
+            let resolved = resolve_settings_with_home_and_cache(
+                repo.path().root().as_abs_path(),
+                Some(home.path().root().as_abs_path()),
+                isolation_dir,
+                cache,
+                &[],
+            )?;
+            let origin = resolved
+                .layers
+                .iter()
+                .find(|layer| matches!(layer.origin, SettingOrigin::Rollout(_)))
+                .map(|layer| layer.origin.clone());
+            Ok((
+                resolved
+                    .settings
+                    .daemon
+                    .log_download
+                    .log_url(&mut NoBuckconfig)?,
+                origin,
+            ))
+        }
+
+        fn write_isolation_dir_rollout(home: &ProjectRootTemp, isolation_dir: &str, content: &str) {
+            home.write_file(
+                &buck2_wrapper_common::settings_rollouts_filename(isolation_dir),
+                content,
+            );
+        }
+
+        fn write_unidaemon_rollout(home: &ProjectRootTemp, content: &str) {
+            home.write_file(
+                &buck2_wrapper_common::unidaemon_settings_rollouts_filename(),
+                content,
+            );
+        }
+
+        #[test]
+        fn isolation_dir_without_its_own_rollout_cache_reads_the_shared_one()
+        -> buck2_error::Result<()> {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_isolation_dir_rollout(
+                &home,
+                "custom",
+                &rollout_toml("log_url = \"https://custom/\""),
+            );
+            let home_dir = home.path().root().as_abs_path();
+
+            assert_eq!(
+                rollout_log_url(&home, "custom")?,
+                (
+                    Some("https://custom/".to_owned()),
+                    Some(SettingOrigin::Rollout(
+                        home_dir.join(".buck/bucksettings-rollouts/isolation-dirs/custom")
+                    ))
+                ),
+                "an isolation dir with its own cache reads it"
+            );
+            for isolation_dir in ["v2", "other"] {
+                assert_eq!(
+                    rollout_log_url(&home, isolation_dir)?,
+                    (
+                        Some("https://legacy/".to_owned()),
+                        Some(SettingOrigin::Rollout(rollout_path(&home)))
+                    ),
+                    "`{isolation_dir}` falls back to the legacy cache when both its own and unidaemon are absent"
+                );
+            }
+
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            for isolation_dir in ["v2", "other"] {
+                assert_eq!(
+                    rollout_log_url(&home, isolation_dir)?,
+                    (
+                        Some("https://unidaemon/".to_owned()),
+                        Some(SettingOrigin::Rollout(
+                            home_dir.join(".buck/bucksettings-rollouts/unidaemon")
+                        ))
+                    ),
+                    "`{isolation_dir}` falls back to the unidaemon cache before the legacy one"
+                );
+            }
+
+            write_isolation_dir_rollout(&home, "v2", &rollout_toml("log_url = \"https://v2/\""));
+            assert_eq!(
+                rollout_log_url(&home, "v2")?.0.as_deref(),
+                Some("https://v2/"),
+                "the default isolation dir reads its own cache once it has one"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn isolation_dir_with_its_own_rollout_cache_never_reads_the_shared_one()
+        -> buck2_error::Result<()> {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            write_isolation_dir_rollout(&home, "empty", "");
+            std::fs::create_dir(
+                home.path()
+                    .root()
+                    .as_abs_path()
+                    .join(buck2_wrapper_common::settings_rollouts_filename(
+                        "unreadable",
+                    ))
+                    .as_path(),
+            )
+            .expect("Creating rollout test directory should succeed");
+
+            for isolation_dir in ["empty", "unreadable"] {
+                assert_eq!(
+                    rollout_log_url(&home, isolation_dir)?.0.as_deref(),
+                    Some(REPO_URL),
+                    "`{isolation_dir}` has a cache of its own, so it must not read a shared one"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn without_an_isolation_dir_reads_only_the_shared_rollout_cache() -> buck2_error::Result<()>
+        {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_isolation_dir_rollout(&home, "v2", &rollout_toml("log_url = \"https://v2/\""));
+
+            assert_eq!(
+                rollout_log_url(&home, "v2")?.0.as_deref(),
+                Some("https://v2/")
+            );
+            assert_eq!(
+                resolve_rollout_log_url(&home, None)?,
+                (
+                    Some("https://legacy/".to_owned()),
+                    Some(SettingOrigin::Rollout(rollout_path(&home)))
+                ),
+                "without an isolation dir, a per-isolation-dir cache must not be read"
+            );
+
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            assert_eq!(
+                resolve_rollout_log_url(&home, None)?,
+                (
+                    Some("https://unidaemon/".to_owned()),
+                    Some(SettingOrigin::Rollout(
+                        home.path()
+                            .root()
+                            .as_abs_path()
+                            .join(".buck/bucksettings-rollouts/unidaemon")
+                    ))
+                ),
+                "a shared daemon prefers the unidaemon cache over the legacy one"
+            );
+
+            write_unidaemon_rollout(&home, "");
+            assert_eq!(
+                resolve_rollout_log_url(&home, None)?.0.as_deref(),
+                Some(REPO_URL),
+                "an empty unidaemon cache must not fall back to the legacy one"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn legacy_wrapper_reads_only_the_legacy_rollout_cache() -> buck2_error::Result<()> {
+            let home = ProjectRootTemp::new()?;
+            write_rollout(
+                &home,
+                rollout_toml("log_url = \"https://legacy/\"").as_bytes(),
+            );
+            write_unidaemon_rollout(&home, &rollout_toml("log_url = \"https://unidaemon/\""));
+            write_isolation_dir_rollout(&home, "v2", &rollout_toml("log_url = \"https://v2/\""));
+
+            let legacy_origin = Some(SettingOrigin::Rollout(rollout_path(&home)));
+            for isolation_dir in [Some(default_isolation_dir()), None] {
+                assert_eq!(
+                    resolve_rollout_log_url_with_cache(
+                        &home,
+                        isolation_dir,
+                        HomeRolloutCache::LegacyOnly,
+                    )?,
+                    (Some("https://legacy/".to_owned()), legacy_origin.clone()),
+                    "a rolled-back wrapper must read the legacy cache instead of stale per-dir caches"
+                );
+            }
+
+            std::fs::remove_file(rollout_path(&home).as_path())
+                .expect("Removing the legacy rollout cache should succeed");
+            for isolation_dir in [Some(default_isolation_dir()), None] {
+                assert_eq!(
+                    resolve_rollout_log_url_with_cache(
+                        &home,
+                        isolation_dir,
+                        HomeRolloutCache::LegacyOnly,
+                    )?,
+                    (Some(REPO_URL.to_owned()), legacy_origin.clone()),
+                    "a rolled-back wrapper must not read stale per-dir caches when the legacy cache is absent"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn home_rollout_cache_selects_legacy_only_for_older_wrappers() {
+            let cases = [
+                (None, None, HomeRolloutCache::PerIsolationDir),
+                (None, Some("0"), HomeRolloutCache::PerIsolationDir),
+                (Some("0"), None, HomeRolloutCache::PerIsolationDir),
+                (Some("1"), Some("1"), HomeRolloutCache::PerIsolationDir),
+                (Some("1"), None, HomeRolloutCache::LegacyOnly),
+                (Some("1"), Some("0"), HomeRolloutCache::LegacyOnly),
+            ];
+            for (via_wrapper, isolation_dir_rollouts, expected) in cases {
+                assert_eq!(
+                    HomeRolloutCache::from_wrapper_env(
+                        via_wrapper.map(OsStr::new),
+                        isolation_dir_rollouts.map(OsStr::new),
+                    ),
+                    expected,
+                    "BUCK2_WRAPPER={via_wrapper:?}, BUCK_WRAPPER_ISOLATION_DIR_ROLLOUTS={isolation_dir_rollouts:?}"
+                );
+            }
+        }
+
         #[test]
         fn invalid_rollouts_fall_back_to_repo() -> buck2_error::Result<()> {
             let version = compiled_version("log_download");
@@ -823,6 +1218,7 @@ mod tests {
             let resolved = resolve_settings_with_home(
                 repo.path().root().as_abs_path(),
                 Some(home.path().root().as_abs_path()),
+                Some(default_isolation_dir()),
                 &[],
             )?;
             assert_eq!(
@@ -1060,6 +1456,7 @@ mod tests {
             repo.path().root().as_abs_path(),
             Some(home.path().root().as_abs_path()),
             RolloutLayer {
+                origin: Some(SettingOrigin::Rollout(rollout_path.clone())),
                 layer: Some(SettingsLayer::new(
                     SettingOrigin::Rollout(rollout_path.clone()),
                     table("[test_section]\ntest_value = \"rollout\""),

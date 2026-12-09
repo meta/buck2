@@ -11,7 +11,9 @@
 use buck2_settings_derive::buck_settings_section;
 
 /// The event log of a command: what goes into it and how many are kept.
-#[buck_settings_section(name = "event_log", version = 1, scope = invocation)]
+// Version 2 is the first whose client uploads a log that the daemon writes: a
+// rollout of `written_by_daemon` to an older version loses the upload.
+#[buck_settings_section(name = "event_log", version = 2, scope = invocation)]
 pub struct EventLog {
     /// How many event logs are kept on disk, counting the one about to be
     /// written.

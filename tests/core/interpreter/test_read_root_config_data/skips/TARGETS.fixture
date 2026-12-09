@@ -1,0 +1,3 @@
+load("//:rules.bzl", "root_config_value")
+
+root_config_value(name = "value", reads_config = False)

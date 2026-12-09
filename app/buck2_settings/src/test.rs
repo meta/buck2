@@ -10,6 +10,9 @@
 
 use buck2_settings_derive::buck_settings_section;
 
+/// The `executor` of an internal build that no layer or buckconfig sets one for.
+pub const INTERNAL_DEFAULT_EXECUTOR: &str = "$BUCK2_BINARY_DIR/buck2-tpx";
+
 /// How `buck2 test` runs tests.
 #[buck_settings_section(name = "test", version = 0, scope = invocation)]
 pub struct Test {
@@ -18,7 +21,7 @@ pub struct Test {
     /// into buck2, and so does unset in open source.
     #[setting(
         buckconfig_fallback = "test.v2_test_executor",
-        internal_default = "$BUCK2_BINARY_DIR/buck2-tpx".to_owned(),
+        internal_default = INTERNAL_DEFAULT_EXECUTOR.to_owned(),
         overridable_in(CommandLine, LocalSettings)
     )]
     executor: Option<String>,

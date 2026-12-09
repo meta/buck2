@@ -166,17 +166,26 @@ pub trait ExecutorLauncher: Send + Sync {
 
 /// A test executor to run out of process.
 pub(crate) struct ExecutorProgram {
-    /// Where the executor is.
+    /// Where the executor is, or was when it was resolved. Names it to itself and in messages.
     pub(crate) path: PathBuf,
+    /// The program to exec to run it.
+    pub(crate) program: PathBuf,
 }
 
 impl ExecutorProgram {
     pub(crate) fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            program: path.clone(),
+            path,
+        }
     }
 
     pub(crate) fn command(&self) -> Command {
-        async_background_command(&self.path)
+        #[cfg_attr(not(unix), expect(unused_mut, reason = "only Unix sets `argv[0]`"))]
+        let mut command = async_background_command(&self.program);
+        #[cfg(unix)]
+        command.arg0(&self.path);
+        command
     }
 }
 

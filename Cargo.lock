@@ -3441,6 +3441,7 @@ dependencies = [
  "buck2_settings",
  "buck2_test_api",
  "buck2_util",
+ "buck2_wrapper_common",
  "derive_more 2.1.1",
  "dice",
  "dice_futures",
@@ -3455,6 +3456,7 @@ dependencies = [
  "remote_execution",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

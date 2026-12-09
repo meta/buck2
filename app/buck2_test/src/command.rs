@@ -479,7 +479,10 @@ async fn test_inner(
             (test_executor, test_executor_args)
         }
         None => {
-            let test_executor = ExecutorProgram::at(std::env::current_exe()?);
+            let test_executor = ExecutorProgram {
+                path: std::env::current_exe()?,
+                program: buck2_wrapper_common::current_exe_for_exec()?,
+            };
             let test_executor_args = vec!["internal-test-runner".to_owned()];
             (test_executor, test_executor_args)
         }
@@ -2081,6 +2084,15 @@ fn generate_config_entry_args(
     if !target_platforms.is_empty() {
         test_executor_args.push("--config-entry".to_owned());
         test_executor_args.push(format!("target_platforms={target_platforms}"));
+    }
+}
+
+/// Resolves the executor that the test executor setting `setting` names, if it is in the
+/// directory of the buck2 binary, so that `buck2 test` can run it for the rest of this process
+/// even once its file is removed. Does nothing otherwise.
+pub fn pin_test_executor(setting: &str) {
+    if let Err(e) = post_process_test_executor(setting) {
+        tracing::debug!("Not pinning test executor `{}`: {:#}", setting, e);
     }
 }
 

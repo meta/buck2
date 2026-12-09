@@ -844,6 +844,7 @@ impl BuckdServer {
         certs_validation_background_job(&rt, cert_state.dupe());
         #[cfg(unix)]
         executable_cache::keep_cached_background_job(&rt)?;
+        buck2_test::command::pin_test_executor(buck2_settings::INTERNAL_DEFAULT_EXECUTOR);
         // Keeps the variable in `buck2 help-env` on platforms without the job.
         #[cfg(not(unix))]
         buck2_core::buck2_env_name!("DOTSLASH_ARTIFACT_DIR");

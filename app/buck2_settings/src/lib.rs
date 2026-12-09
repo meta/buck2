@@ -118,6 +118,7 @@ pub use source::Source;
 pub use starlark::Starlark;
 pub use target_compatibility::TargetCompatibility;
 pub use target_platforms::TargetPlatforms;
+pub use test::INTERNAL_DEFAULT_EXECUTOR;
 pub use test::Test;
 pub use write_actions::WriteActionCacheMode;
 pub use write_actions::WriteActions;

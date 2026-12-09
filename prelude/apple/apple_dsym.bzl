@@ -14,6 +14,12 @@ DSYM_SUBTARGET = "dsym"
 DSYM_INFO_SUBTARGET = "dsym-info"
 EXTENDED_DSYM_INFO_SUBTARGET = "extended-dsym-info"
 DWARF_AND_DSYM_SUBTARGET = "dwarf-and-dsym"
+# What debugging a bundle needs: the dSYMs with all the debug info. Missing when
+# selective debugging scrubbed a binary.
+DEBUG_SUBTARGET = "debug"
+# What debugging a bundle with selective debugging and the `dsym_allowlist`
+# strategy needs: the dSYMs with the debug info of the selected targets.
+FOCUSED_DEBUG_SUBTARGET = "focused-debug"
 
 def get_apple_dsym(
     ctx: AnalysisContext,

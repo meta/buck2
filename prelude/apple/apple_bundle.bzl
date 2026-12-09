@@ -107,9 +107,11 @@ load(":apple_bundle_utility.bzl", "get_bundle_min_target_version", "get_default_
 load(":apple_code_signing_types.bzl", "CodeSignConfiguration", "get_code_signing_configuration_attr_value")
 load(
     ":apple_dsym.bzl",
+    "DEBUG_SUBTARGET",
     "DSYM_INFO_SUBTARGET",
     "DSYM_SUBTARGET",
     "EXTENDED_DSYM_INFO_SUBTARGET",
+    "FOCUSED_DEBUG_SUBTARGET",
     "get_apple_dsym",
     "get_apple_dsym_ext",
     "get_apple_dsym_info_json",
@@ -311,6 +313,7 @@ def _maybe_scrub_binary(ctx, binary_dep: Dependency) -> AppleBundleBinaryOutput:
             dsym_allowlist = dsym_allowlist,
             selected_debug_info = selected_debug_info,
             dsym_archives = dsym_archives,
+            full_debuggable_info = binary_dep.get(AppleDebuggableInfo) if dsym_allowlist else None,
         )
     else:
         binary = _scrub_binary(ctx, binary, binary_dep.get(LinkExecutionPreferenceInfo))
@@ -399,6 +402,11 @@ def _get_bundle_binary_dsym_artifacts(ctx: AnalysisContext, binary_output: Apple
         # Calling `dsymutil` on the correctly named binary in the _final bundle_ to yield dsym files
         # with naming convention compatible with Meta infra.
         binary_debuggable_info = binary_output.debuggable_info
+
+        # With the `dsym_allowlist` strategy, the dSYM with all the debug info
+        # takes the identifier and path a bundle without selective debugging
+        # uses, so that both share it, see `_get_full_bundle_binary_dsym_artifacts()`.
+        prefix = "selective_debugging_bundle/" if binary_output.dsym_allowlist else ""
         bundle_binary_dsym_artifact = get_apple_dsym_ext(
             ctx = ctx,
             executable = executable_arg,
@@ -408,13 +416,30 @@ def _get_bundle_binary_dsym_artifacts(ctx: AnalysisContext, binary_output: Apple
                 binary_output.selected_debug_info,
                 binary_output.dsym_archives,
             ),
-            action_identifier = get_bundle_dir_name(ctx),
-            output_path = _get_bundle_dsym_name(ctx),
+            action_identifier = prefix + get_bundle_dir_name(ctx),
+            output_path = prefix + _get_bundle_dsym_name(ctx),
             dsym_allowlist = binary_output.dsym_allowlist,
         )
         return [bundle_binary_dsym_artifact]
     else:
         return binary_output.debuggable_info.dsyms
+
+# Returns the dSYMs of the bundle binary with all the debug info, when the ones
+# `_get_bundle_binary_dsym_artifacts()` returns only have the selected part, else
+# `None`. They are the dSYMs a bundle without selective debugging gets.
+def _get_full_bundle_binary_dsym_artifacts(ctx: AnalysisContext, binary_output: AppleBundleBinaryOutput, executable_arg: ArgLike) -> list[Artifact] | None:
+    full_debuggable_info = binary_output.full_debuggable_info
+    if full_debuggable_info == None:
+        return None
+    return _get_bundle_binary_dsym_artifacts(
+        ctx,
+        AppleBundleBinaryOutput(
+            binary = binary_output.binary,
+            unstripped_binary = binary_output.unstripped_binary,
+            debuggable_info = full_debuggable_info,
+        ),
+        executable_arg,
+    )
 
 def _get_all_agg_debug_info(
     ctx: AnalysisContext, binary_output: AppleBundleBinaryOutput, deps_debuggable_infos: list[AppleDebuggableInfo]
@@ -550,6 +575,24 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
     if dsym_artifacts:
         sub_targets[DSYM_SUBTARGET] = [DefaultInfo(default_outputs = dsym_artifacts)]
 
+    full_binary_dsym_artifacts = _get_full_bundle_binary_dsym_artifacts(ctx, binary_outputs, dsym_input_binary_arg)
+    full_dep_dsym_artifacts = set()
+    for info in deps_debuggable_infos:
+        full_dep_dsym_artifacts.update(info.full_dsyms if info.full_dsyms != None else info.dsyms)
+    full_dep_dsym_artifacts = list(full_dep_dsym_artifacts)
+    full_binary_dsym_artifacts = full_binary_dsym_artifacts if full_binary_dsym_artifacts != None else binary_dsym_artifacts
+
+    # A binary scrubbed for selective debugging (the `scrub_binary` strategy, or
+    # no `AppleDebuggableInfo`) has no dSYM with all the debug info, nor has a
+    # bundle containing it.
+    has_only_selected_dsyms = (ctx.attrs.selective_debugging != None and not binary_outputs.dsym_allowlist) or lazy.is_any(
+        lambda info: info.has_only_selected_dsyms,
+        deps_debuggable_infos,
+    )
+    has_full_dsyms = not has_only_selected_dsyms and (
+        binary_outputs.full_debuggable_info != None or lazy.is_any(lambda info: info.full_dsyms != None, deps_debuggable_infos)
+    )
+
     dsym_json_info = get_apple_dsym_info_json(binary_dsym_artifacts, dep_dsym_artifacts)
     dsym_info = ctx.actions.write_json("dsym-info.json", dsym_json_info.json_object, pretty = True, has_content_based_path = False)
     sub_targets[DSYM_INFO_SUBTARGET] = [
@@ -578,6 +621,25 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
     sub_targets[EXTENDED_DSYM_INFO_SUBTARGET] = [
         DefaultInfo(default_output = extended_dsym_info, other_outputs = extended_dsym_json_info.outputs),
     ]
+
+    # `[debug]` and `[focused-debug]` let a debugger pick all the debug info or
+    # the selected part, whatever the configuration. Their output lists the
+    # dSYMs like `[extended-dsym-info]`.
+    if not has_only_selected_dsyms:
+        full_dsym_json_info = get_apple_dsym_info_json(full_binary_dsym_artifacts, full_dep_dsym_artifacts)
+        sub_targets[DEBUG_SUBTARGET] = [
+            DefaultInfo(
+                default_output = ctx.actions.write_json("debug.json", full_dsym_json_info.json_object, pretty = True, has_content_based_path = False),
+                other_outputs = full_dsym_json_info.outputs,
+            ),
+        ]
+    if binary_outputs.dsym_allowlist:
+        sub_targets[FOCUSED_DEBUG_SUBTARGET] = [
+            DefaultInfo(
+                default_output = ctx.actions.write_json("focused-debug.json", extended_dsym_json_info.json_object, pretty = True, has_content_based_path = False),
+                other_outputs = extended_dsym_json_info.outputs,
+            ),
+        ]
 
     binary_name = get_product_name(ctx)
 
@@ -695,6 +757,8 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
                 debug_info_tset = aggregated_debug_info.debug_info.debug_info_tset,
                 filtered_map = aggregated_debug_info.debug_info.filtered_map,
                 selective_metadata = all_selective_metadata,
+                full_dsyms = full_binary_dsym_artifacts + full_dep_dsym_artifacts if has_full_dsyms else None,
+                has_only_selected_dsyms = has_only_selected_dsyms,
             ),
             InstallInfo(
                 installer = ctx.attrs._apple_toolchain[AppleToolchainInfo].installer,

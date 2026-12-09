@@ -39,6 +39,13 @@ AppleDebuggableInfo = provider(
         "dsyms": provider_field(list[Artifact]),
         # In the case of b above, contains the map of library target to artifacts, else None
         "filtered_map": provider_field([dict[Label, list[Artifact]], None], default = None),
+        # The dSYMs with all the debug info, when `dsyms` only have the debug info
+        # of the selected targets (selective debugging with the `dsym_allowlist`
+        # strategy, which leaves the binaries untouched), else `None`.
+        "full_dsyms": provider_field(list[Artifact] | None, default = None),
+        # A binary of this bundle, or of a bundle it contains, has no dSYM with all
+        # its debug info: selective debugging scrubbed it.
+        "has_only_selected_dsyms": provider_field(bool, default = False),
         "selective_metadata": provider_field(list[AppleSelectiveDebuggableMetadata], default = []),
     },
 )

@@ -1,0 +1,19 @@
+[package]
+name = "buck2_bes"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[dependencies]
+bazel_bep_proto.workspace = true
+buck2_data.workspace = true
+buck2_hash.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -145,9 +145,10 @@ class K2JvmAbiGradleCommandLineProcessor : CommandLineProcessor {
             "this compile sees that it does (a stand-in source of the hidden class's package " +
             "carries `@MustUseReturnValues` or `@IgnorableReturnValue`, or a readable class " +
             "between the override and the hidden member has a member of its own that is " +
-            "`MustUse` or `ExplicitlyIgnorable`), `resolved` writes the `mustUse` status and " +
-            "reports a warning (an error under `abiValidationMode=error`, unless `draft=true`). " +
-            "Default is `mustUse`.",
+            "`MustUse` or `ExplicitlyIgnorable`), `resolved` writes `MustUse`. It reports a " +
+            "warning when set explicitly or when ABI validation is enabled (an error under " +
+            "`abiValidationMode=error`, unless `draft=true`). If omitted, defaults to " +
+            "`resolved` at language version 2.5 and later, and `mustUse` otherwise.",
         false,
     )
 

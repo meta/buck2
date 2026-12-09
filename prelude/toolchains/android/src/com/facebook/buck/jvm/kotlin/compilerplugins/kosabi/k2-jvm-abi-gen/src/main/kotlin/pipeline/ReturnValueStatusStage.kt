@@ -44,6 +44,8 @@ import org.jetbrains.kotlin.load.kotlin.KotlinJvmBinarySourceElement
 import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.name.StandardClassIds
+import org.jetbrains.kotlin.util.OperatorNameConventions
 
 private const val MUST_USE_RETURN_VALUE_STATUS = "MustUse"
 
@@ -105,6 +107,13 @@ const val RETURN_VALUE_STATUS_INJECTED_FAILURES_PROPERTY =
  * is not the default. When the stage cannot look, it writes `MustUse` too. Nothing else in this
  * compile shows the providing module's mode, so `resolved` is laxer than the class ABI where that
  * module enables the checker without such evidence.
+ *
+ * `resolved` is the default where the checker runs in every module without `-Xreturn-value-checker`
+ * (language version 2.5, KT-87312). There every consumer reads these statuses, so `MustUse` over an
+ * unannotated member of a module in the default mode would report a discarded result that the class
+ * ABI does not, and such a member has the status this compile resolves for an override of nothing.
+ * As the default, its fallbacks to `MustUse` are reported only under `abiValidationMode`, as
+ * `mustUse`'s changes are.
  */
 internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : AbiGenStage {
   override val name = "ReturnValueStatus"
@@ -410,7 +419,17 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
       if (symbol.origin != FirDeclarationOrigin.Library) return null
       for (declaration in symbol.fir.declarations) {
         val member = declaration as? FirCallableDeclaration ?: continue
-        if (member.status.isOverride) continue
+        // Metadata has no `override` flag, and an override may inherit its status whatever the
+        // module's mode, as every `hashCode` takes `Any.hashCode`'s. A member read from it is an
+        // override when it has an `Any` member's signature, which a broken supertype chain hides
+        // from the scope, or when it overrides something visible here.
+        if (
+            member.status.isOverride ||
+                member.hasAnyMemberSignature() ||
+                !overriddenMembersCompat(session, scopeSession, member, symbol.fir).isNullOrEmpty()
+        ) {
+          continue
+        }
         val status = returnValueStatusCompat(member) ?: continue
         if (status == UNSPECIFIED_RETURN_VALUE_STATUS) continue
         return "`${symbol.classId.asString()}.${member.symbol.name.asString()}` is `$status` in " +
@@ -565,6 +584,20 @@ internal class ReturnValueStatusStage(private val repairLog: AbiGenRepairLog) : 
   // No consumer sees a member of a private or local class, so its status is not ABI.
   private fun FirMemberDeclaration.isNonApi(): Boolean =
       (status as? FirResolvedDeclarationStatus)?.effectiveVisibility?.privateApi ?: false
+}
+
+/** Whether this is `equals(Any?)`, `hashCode()` or `toString()`, which override `Any`'s. */
+private fun FirCallableDeclaration.hasAnyMemberSignature(): Boolean {
+  val function = this as? FirNamedFunctionCompat ?: return false
+  if (function.receiverParameter != null) return false
+  val parameters = function.valueParameters
+  return when (function.name) {
+    OperatorNameConventions.EQUALS ->
+        parameters.singleOrNull()?.returnTypeRef?.coneTypeOrNull?.classId == StandardClassIds.Any
+    OperatorNameConventions.HASH_CODE,
+    OperatorNameConventions.TO_STRING -> parameters.isEmpty()
+    else -> false
+  }
 }
 
 /** A data class's generated `componentN`. */

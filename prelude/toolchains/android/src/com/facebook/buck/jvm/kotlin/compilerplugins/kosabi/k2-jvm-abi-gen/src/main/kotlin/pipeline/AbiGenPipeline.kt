@@ -1502,6 +1502,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       uncomputedApplierSeverity: String? = null,
       draft: Boolean = false,
       unknownReturnValueStatusResolved: Boolean = false,
+      unknownReturnValueStatusDefaulted: Boolean = false,
   ) {
     // A draft ABI only has to serve signature resolution for consumers whose own ABI is checked
     // again: the findings about types and constants a missing dependency would provide are
@@ -1707,7 +1708,12 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
 
     // Unconditional with `unknownReturnValueStatus=resolved`: every override that kept the
     // `mustUse` status because this compile saw that the hidden member's module has the checker.
-    if (unknownReturnValueStatusResolved) {
+    // Where `resolved` is only the language version's default, these are reported as `mustUse`'s
+    // changes are, under `abiValidationMode`: the status written is the one `mustUse` writes.
+    if (
+        unknownReturnValueStatusResolved &&
+            !(unknownReturnValueStatusDefaulted && policy == AbiRepairPolicy.OFF)
+    ) {
       val resolvedSeverity =
           if (policy == AbiRepairPolicy.ERROR) missingDependency(CompilerMessageSeverity.ERROR)
           else CompilerMessageSeverity.WARNING

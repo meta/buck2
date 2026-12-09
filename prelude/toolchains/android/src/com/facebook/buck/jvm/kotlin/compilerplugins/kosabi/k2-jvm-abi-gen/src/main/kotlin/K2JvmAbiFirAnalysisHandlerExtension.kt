@@ -179,10 +179,15 @@ class K2JvmAbiFirAnalysisHandlerExtension(
   /**
    * Whether an override whose return-value status depends on an unreadable member keeps the status
    * this compile resolved (`unknownReturnValueStatus=resolved`) unless the compile sees that the
-   * hidden member's module has the checker.
+   * hidden member's module has the checker. Without the option, `resolved` where the checker runs
+   * in every module by default, so every consumer reads the status, and `mustUse` elsewhere.
    */
   private fun unknownReturnValueStatusResolved(configuration: CompilerConfiguration): Boolean =
-      configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == "resolved"
+      when (configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS)) {
+        "resolved" -> true
+        "mustUse" -> false
+        else -> returnValueCheckerStableCompat(configuration.languageVersionSettings)
+      }
 
   override fun doKosabiAnalysis(project: Project?, configuration: CompilerConfiguration): Boolean {
     val standInPaths =
@@ -998,6 +1003,8 @@ class K2JvmAbiFirAnalysisHandlerExtension(
             configuration.get(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY),
         draft = configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false),
         unknownReturnValueStatusResolved = unknownReturnValueStatusResolved(configuration),
+        unknownReturnValueStatusDefaulted =
+            configuration.get(K2JvmAbiConfigurationKeys.UNKNOWN_RETURN_VALUE_STATUS) == null,
     )
     if (
         configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false) &&

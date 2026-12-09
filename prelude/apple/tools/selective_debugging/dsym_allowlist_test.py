@@ -97,6 +97,10 @@ class DsymAllowlistTest(unittest.TestCase):
             self._kept(targets_file="focused_targets.json"), [_ARCHIVE_MEMBER]
         )
         self.assertEqual(self._kept(spec_file="focused_spec.json"), [_ARCHIVE_MEMBER])
+        self.assertEqual(
+            self._kept(targets_file="focused_targets_with_spec.json"),
+            [_ARCHIVE_MEMBER],
+        )
 
     def test_focused_object_files(self) -> None:
         self.assertEqual(

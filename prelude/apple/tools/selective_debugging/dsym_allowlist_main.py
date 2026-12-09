@@ -42,7 +42,7 @@ def _parse_args() -> argparse.Namespace:
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
         "--targets-file",
-        help="Path to a json file which contains user-focused Buck targets",
+        help='Path to a json file which contains user-focused Buck targets ({"targets": [...]}) or a spec ({"spec": {...}})',
     )
     group.add_argument(
         "--spec-file",

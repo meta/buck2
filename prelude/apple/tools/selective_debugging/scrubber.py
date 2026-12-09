@@ -31,6 +31,10 @@ NUM_OF_COMPONENTS_IN_BUCK2_OUTPUT_PATH_BEFORE_PROJECT_PATH = 5
 NUM_OF_COMPONENTS_IN_BUCK2_OUTPUT_PATH_BEFORE_PROJECT_PATH_WITH_CONTENT_BASED_PATH = 4
 
 
+# A targets file can carry a spec under this key instead of a list of targets.
+TARGETS_FILE_SPEC_KEY = "spec"
+
+
 def _always_scrub(_: str) -> bool:
     return True
 
@@ -130,9 +134,30 @@ def should_scrub_with_focused_targets_output_paths(
     )
 
 
+def _targets_file_has_spec(json_file_path: str) -> bool:
+    if not os.path.exists(json_file_path):
+        return False
+    with open(json_file_path) as f:
+        content = f.read()
+    if not content:
+        return False
+    data = json.loads(content)
+    if TARGETS_FILE_SPEC_KEY not in data:
+        return False
+    if "targets" in data:
+        raise Exception(
+            f"A targets file can have either `targets` or `{TARGETS_FILE_SPEC_KEY}`, not both: {json_file_path}"
+        )
+    return True
+
+
 def _should_scrub_with_targets_file(
     json_file_path: str, additional_labels: set[str]
 ) -> Callable[[str], bool]:
+    if _targets_file_has_spec(json_file_path):
+        return _should_scrub_with_spec_file(
+            json_file_path, additional_labels, key=TARGETS_FILE_SPEC_KEY
+        )
     focused_targets_output_paths = load_focused_targets_output_paths(
         json_file_path
     ).union(additional_labels)
@@ -142,9 +167,9 @@ def _should_scrub_with_targets_file(
 
 
 def _should_scrub_with_spec_file(
-    json_file_path: str, additional_labels: set[str]
+    json_file_path: str, additional_labels: set[str], key: str | None = None
 ) -> Callable[[str], bool]:
-    spec = Spec(json_file_path)
+    spec = Spec(json_file_path, key)
     return lambda debug_file_path: should_scrub_with_focused_targets_output_paths(
         additional_labels, debug_file_path
     ) and spec.scrub_debug_file_path(debug_file_path)

@@ -97,6 +97,20 @@ class Test(unittest.TestCase):
             ],
         )
 
+    def test_targets_file_with_spec(self):
+        self.assertEqual(
+            _get_focused_and_scrubbed_paths(
+                targets_json_file_path="focused_targets_with_spec.json"
+            ),
+            _get_focused_and_scrubbed_paths(spec_json_file_path="focused_spec.json"),
+        )
+
+    def test_targets_file_with_targets_and_spec_raises(self):
+        with self.assertRaisesRegex(Exception, "not both"):
+            _get_scrubber_results(
+                targets_json_file_path="focused_targets_with_targets_and_spec.json"
+            )
+
     @patch("subprocess.run")
     def test_codesigning(self, subprocess):
         subprocess.return_value = [0, 0]

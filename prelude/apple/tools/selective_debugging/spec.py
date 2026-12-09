@@ -45,6 +45,8 @@ class BuildTargetPatternOutputPathMatcher:
 @dataclass
 class Spec:
     spec_path: str
+    # The key the spec is under in the file, or `None` if it is the whole file.
+    key: str | None = None
     include_build_target_patterns: list[BuildTargetPatternOutputPathMatcher] = field(
         init=False
     )
@@ -57,6 +59,8 @@ class Spec:
     def __post_init__(self) -> None:
         with open(self.spec_path) as f:
             data = json.load(f)
+        if self.key is not None:
+            data = data[self.key]
 
         self.include_build_target_patterns = [
             BuildTargetPatternOutputPathMatcher(entry)

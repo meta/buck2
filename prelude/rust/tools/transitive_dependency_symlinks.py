@@ -59,21 +59,27 @@
 # If the cratename is null, then the artifact is simply symlinked from the basename
 # (e.g., "0/libprovisional.rlib").
 #
-# --out-dir-relative-to-cwd is an optional path to the output directory that is relative to
-#                           the current working directory (cwd) of the tool that consumes this script's output.
-#                           This path is the the output directory path used in -Ldependency.
+# The file "dirs" in the output directory lists the dirs as -Ldependency flags,
+# for rustc to read as "@path/to/out/dirs". It holds the path that the output
+# directory was created at, so the directory cannot be used from anywhere else.
+#
+# --flat puts every symlink in the output directory itself, which is then the
+# one -Ldependency dir, and writes no "dirs". On a collision, the later artifact
+# gets a counter before its extension (e.g., "libthriftgenerated-1.rlib"): rustc
+# takes every file with the crate's "lib<cratename>" prefix and the extension as
+# a candidate for the crate, and picks among them by what is in their metadata.
 
 import argparse
 import json
 import os
 from pathlib import Path
-from typing import IO, NamedTuple, Optional
+from typing import IO, NamedTuple
 
 
 class Args(NamedTuple):
     name: str
     out_dir: Path
-    out_dir_relative_to_cwd: Optional[Path]
+    flat: bool
     artifacts: IO[str]
 
 
@@ -94,9 +100,8 @@ def main():
         required=True,
     )
     parser.add_argument(
-        "--out-dir-relative-to-cwd",
-        type=Path,
-        required=False,
+        "--flat",
+        action="store_true",
     )
     parser.add_argument(
         "--artifacts",
@@ -132,9 +137,20 @@ def main():
         else:
             filename = os.path.basename(artifact)
 
-        if filename in deps_dirs[-1]:
+        if args.flat:
+            stem, extension = os.path.splitext(filename)
+            counter = 0
+            while filename in deps_dirs[0]:
+                counter += 1
+                filename = "{}-{}{}".format(stem, counter, extension)
+        elif filename in deps_dirs[-1]:
             deps_dirs.append({})
         deps_dirs[-1][filename] = artifact
+
+    if args.flat:
+        for filename, artifact in deps_dirs[0].items():
+            symlink_relative(args.out_dir.joinpath(filename), artifact)
+        return
 
     flags = ""
 
@@ -143,18 +159,8 @@ def main():
             directory = args.out_dir.joinpath(str(idx))
             directory.mkdir()
 
-            dependency_path = (
-                args.out_dir_relative_to_cwd.joinpath(str(idx))
-                # The -Ldependency output path gets a relative path if there is one,
-                # because the tools consuming this expect a path relative to cwd.
-                if args.out_dir_relative_to_cwd
-                else directory
-            )
-
-            flags += "-Ldependency={}\n".format(dependency_path)
+            flags += "-Ldependency={}\n".format(directory)
             for filename, artifact in srcs.items():
-                # Create the symlinks in the directory (i.e., not the relative path)
-                # because this script is NOT executing relative to the cwd.
                 symlink_relative(directory.joinpath(filename), artifact)
 
     args.out_dir.joinpath("dirs").write_text(flags)

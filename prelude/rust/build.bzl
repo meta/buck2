@@ -1150,18 +1150,13 @@ def rust_compile(
 # -Ldependency=<dir> for all dependencies, direct and transitive
 # For native dependencies, we use -Clink-arg=@argsfile
 #
-# Second element of returned tuple is an @argsfile containing the -Ldependency=<dir> flags.
-# It is separate from the first element because some commands (e.g., rustc) do NOT support nested @argsfiles.
-#
-# Third element of returned tuple is a mapping from crate names back to target
+# Second element of returned tuple is a mapping from crate names back to target
 # label, needed for applying autofixes for rustc's unused_crate_dependencies
 # lint by tracing Rust crate names in the compiler diagnostic back to which
 # dependency entry in the BUCK file needs to be removed.
 #
 # The `compile_ctx` may be omitted if there are no dependencies with dynamic
 # crate names.
-#
-# cwd: Optional directory the @argsfiles contents will be relative to (e.g., relative -Ldependency paths for rustc).
 def dependency_args(
     ctx: AnalysisContext,
     internal_tools_info: RustInternalToolsInfo,
@@ -1171,13 +1166,13 @@ def dependency_args(
     subdir: str,
     dep_link_strategy: LinkStrategy,
     dep_metadata_kind: MetadataKind,
+    has_content_based_path: bool,
     arch: str | None = None,
-    cwd: Artifact | None = None,
     # Whether the dependencies' sources are inputs along with their artifacts. Compiles need
     # that (https://github.com/rust-lang/rust/issues/153898). Without it, every artifact is
     # an input of its own, which only suits a small graph.
     sources: bool = True,
-) -> (cmd_args, cmd_args, list[(CrateName, Label)]):
+) -> (cmd_args, list[(CrateName, Label)]):
     projection = crate_artifacts_projection(toolchain_info, dep_link_strategy, dep_metadata_kind)
     if sources:
         args = cmd_args(hidden = crate_deps.graph.project_as_args(projection.args))
@@ -1269,19 +1264,21 @@ def dependency_args(
             proc_macros.append(RustArtifact(artifact = arch_info.arch_variants[arch].dylib, crate = arch_info.crate))
 
     prefix = "{}-{}-deps{}".format(subdir, arch, dep_metadata_kind.value)
-    argsfile = symlinked_dirs(
-        ctx,
-        internal_tools_info,
-        transitive_dependency_dirs,
-        prefix,
-        crate_deps.graph,
-        projection,
-        proc_macros,
-        arch,
-        cwd,
+    args.add(
+        symlinked_dirs(
+            ctx,
+            internal_tools_info,
+            transitive_dependency_dirs,
+            prefix,
+            crate_deps.graph,
+            projection,
+            proc_macros,
+            arch,
+            has_content_based_path,
+        )
     )
 
-    return (args, argsfile, crate_targets)
+    return (args, crate_targets)
 
 def symlinked_dirs(
     ctx: AnalysisContext,
@@ -1294,11 +1291,11 @@ def symlinked_dirs(
     projection: CrateArtifactsProjection,
     proc_macros: list[RustArtifact],
     arch: str | None,
-    cwd: Artifact | None,
+    has_content_based_path: bool,
 ) -> cmd_args:
     name = "{}-symlinked_dirs".format(prefix)
 
-    transitive_dependency_dir = ctx.actions.declare_output(name, dir = True, has_content_based_path = False)
+    transitive_dependency_dir = ctx.actions.declare_output(name, dir = True, has_content_based_path = has_content_based_path)
 
     # Pass the list of rlibs to transitive_dependency_symlinks.py through a file
     # because there can be a lot of them. This avoids running out of command
@@ -1310,13 +1307,14 @@ def symlinked_dirs(
             "proc_macros": [(proc_macro.artifact, proc_macro.crate.dynamic) for proc_macro in proc_macros],
         },
         pretty = True,
-        has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
+        has_content_based_path = has_content_based_path,
     )
 
     arguments = [
         internal_tools_info.transitive_dependency_symlinks_tool,
         cmd_args(ctx.label.name, format = "--name={}"),
         cmd_args(transitive_dependency_dir.as_output(), format = "--out-dir={}"),
+        "--flat",
         cmd_args(
             artifacts_json,
             format = "--artifacts={}",
@@ -1330,15 +1328,6 @@ def symlinked_dirs(
         ),
     ]
 
-    if cwd:
-        arguments.append(
-            cmd_args(
-                transitive_dependency_dir.as_output(),
-                format = "--out-dir-relative-to-cwd={}",
-                relative_to = cwd,
-            )
-        )
-
     ctx.actions.run(
         arguments,
         category = "deps",
@@ -1348,9 +1337,8 @@ def symlinked_dirs(
     transitive_dependency_dirs.add(transitive_dependency_dir)
 
     return cmd_args(
-        # Reference the directory Artifact (not the dirs file), so all of its children are included.
         transitive_dependency_dir,
-        format = "@{}/dirs",
+        format = "-Ldependency={}",
         hidden = [proc_macro.artifact for proc_macro in proc_macros],
     )
 
@@ -1589,7 +1577,7 @@ def _compute_common_args(
     if cached_dependency_args == None:
         arch_args = None
         if compile_ctx.arch_toolchain_info == None:
-            dep_args, dep_argsfiles, crate_map = dependency_args(
+            dep_args, crate_map = dependency_args(
                 ctx = ctx,
                 internal_tools_info = compile_ctx.internal_tools_info,
                 transitive_dependency_dirs = compile_ctx.transitive_dependency_dirs,
@@ -1598,9 +1586,9 @@ def _compute_common_args(
                 subdir = subdir,
                 dep_link_strategy = params.dep_link_strategy,
                 dep_metadata_kind = dep_metadata_kind,
+                has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
             )
             dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
-            dep_args.add(dep_argsfiles)
             if crate_type == CrateType("proc-macro"):
                 dep_args.add("--extern=proc_macro")
         else:
@@ -1608,7 +1596,7 @@ def _compute_common_args(
             arch_args = {}
             crate_map = None
             for arch in compile_ctx.arch_toolchain_info.arch_variants:
-                arch_dep_args, arch_dep_argsfiles, arch_crate_map = dependency_args(
+                arch_dep_args, arch_crate_map = dependency_args(
                     ctx = ctx,
                     internal_tools_info = compile_ctx.internal_tools_info,
                     transitive_dependency_dirs = compile_ctx.transitive_dependency_dirs,
@@ -1617,9 +1605,10 @@ def _compute_common_args(
                     subdir = subdir,
                     dep_link_strategy = params.dep_link_strategy,
                     dep_metadata_kind = dep_metadata_kind,
+                    has_content_based_path = getattr(ctx.attrs, "use_content_based_paths", False),
                     arch = arch,
                 )
-                arch_dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs), arch_dep_argsfiles)
+                arch_dep_args.add(cmd_args(hidden = compile_ctx.symlinked_srcs))
                 if crate_type == CrateType("proc-macro"):
                     arch_dep_args.add("--extern=proc_macro")
                 if crate_map != None and crate_map != arch_crate_map:

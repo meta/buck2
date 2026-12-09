@@ -97,7 +97,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         )
         deps = gather_explicit_sysroot_deps(dep_ctx)
         deps = resolve_crate_deps(ctx, resolve_rust_deps_inner(deps))
-        dep_args, dep_argsfiles, _ = dependency_args(
+        dep_args, _ = dependency_args(
             ctx = ctx,
             internal_tools_info = ctx.attrs._rust_internal_tools_toolchain[RustInternalToolsInfo],
             transitive_dependency_dirs = set(),
@@ -106,8 +106,8 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
             subdir = "any",
             dep_link_strategy = DEFAULT_STATIC_LINK_STRATEGY,
             dep_metadata_kind = MetadataKind("full"),
+            has_content_based_path = False,
             arch = arch,
-            cwd = cwd,
             # The build script only probes the compiler with what it is given here.
             sources = False,
         )
@@ -116,11 +116,7 @@ def _make_rustc_shim(ctx: AnalysisContext, cwd: Artifact, arch: str | None = Non
         dep_args = cmd_args("--sysroot=" + null_path, "-Zunstable-options", dep_args, relative_to = cwd)
         dep_file_name = "rustc_dep_file" if arch == None else "rustc_dep_file_{}".format(arch)
         dep_file, _ = ctx.actions.write(dep_file_name, dep_args, allow_args = True, has_content_based_path = False)
-        sysroot_args = cmd_args(
-            cmd_args("@", dep_file, delimiter = "", hidden = dep_args),
-            # add dep_argsfiles as a separate argument because rustc does NOT support nested @argsfiles
-            dep_argsfiles,
-        )
+        sysroot_args = cmd_args("@", dep_file, delimiter = "", hidden = dep_args)
     elif arch != None:
         sysroot_args = cmd_args(
             "--sysroot=",

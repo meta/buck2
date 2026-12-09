@@ -127,8 +127,9 @@ pub(crate) struct DiceTaskWorker {
 enum DiceTaskMode {
     Lookup,
     /// A failed demand already ruled out reuse. Run the normal compute/write path directly,
-    /// with the ε and the sources a lookup would have handed out.
-    Recompute(EpsilonToken, InvalidationSources),
+    /// with the ε and the sources a lookup would have handed out. The payload is boxed because
+    /// few tasks are in this mode, and the worker is part of every task's future.
+    Recompute(Box<(EpsilonToken, InvalidationSources)>),
 }
 
 impl DiceTaskWorker {
@@ -149,7 +150,7 @@ impl DiceTaskWorker {
         Self {
             k,
             eval,
-            mode: DiceTaskMode::Recompute(epsilon, sources),
+            mode: DiceTaskMode::Recompute(Box::new((epsilon, sources))),
         }
     }
 
@@ -164,34 +165,45 @@ impl DiceTaskWorker {
         ensure_cycle_detector_running(&self.eval);
 
         spawn_prepared_task(prepared_task, &*spawner, &spawner_ctx, move |handle| {
-            // NOTE: important to run prevent cancellation eagerly in the sync scope to prevent
-            // cancellations so that we don't cancel the current task before we finish waiting
-            // for the previously cancelled task
             let cancellations = handle.cancellation_ctx();
-            let awaiting_previous = cancellations.enter_critical_section();
+            // The future that waits for a previously cancelled generation of the task is
+            // boxed. Few tasks have such a generation, and what is not boxed takes up space in
+            // the future of every task.
+            let previous = previously_cancelled_task.map(|previous| {
+                // NOTE: important to run prevent cancellation eagerly in the sync scope to
+                // prevent cancellations so that we don't cancel the current task before we
+                // finish waiting for the previously cancelled task
+                let awaiting_previous = cancellations.enter_critical_section();
+                Box::pin(async move {
+                    match previous.await_termination().await {
+                        // A cancelled task can still race to completion before its
+                        // cancellation lands. If the previous generation finished with a value,
+                        // reuse it instead of recomputing: every generation of this task
+                        // computes the same key at the same version, so the value is valid
+                        // regardless of which generation produced it. Crucially, reusing it
+                        // also avoids re-running the computation and so a *second* write of
+                        // the same value into core state — duplicate writes aren't necessarily
+                        // fatal, but they're hard to reason about, so we avoid them.
+                        Some(value) => Some(Finished::new(
+                            value,
+                            awaiting_previous.try_disable_cancellation(),
+                        )),
+                        None => {
+                            awaiting_previous.exit_critical_section().await;
+                            None
+                        }
+                    }
+                })
+            });
 
             async move {
-                let previous = match previously_cancelled_task {
-                    Some(previous) => previous.await_termination().await,
+                let reused = match previous {
+                    Some(previous) => previous.await,
                     None => None,
                 };
-
-                let result = match previous {
-                    // A cancelled task can still race to completion before its cancellation
-                    // lands. If the previous generation finished with a value, reuse it instead
-                    // of recomputing: every generation of this task computes the same key at the
-                    // same version, so the value is valid regardless of which generation
-                    // produced it. Crucially, reusing it also avoids re-running the computation
-                    // and so a *second* write of the same value into core state — duplicate
-                    // writes aren't necessarily fatal, but they're hard to reason about, so we
-                    // avoid them.
-                    Some(value) => {
-                        Finished::new(value, awaiting_previous.try_disable_cancellation())
-                    }
-                    None => {
-                        awaiting_previous.exit_critical_section().await;
-                        self.do_work(cancellations).await
-                    }
+                let result = match reused {
+                    Some(finished) => finished,
+                    None => self.do_work(cancellations).await,
                 };
 
                 if result.is_ok() {
@@ -225,7 +237,7 @@ impl DiceTaskWorker {
             let at = VersionedGraphKey::new(self.eval.version_state.get_version(), self.k);
 
             // handle cancelled/cache hits before sending started events
-            let (candidates, epsilon, own_sources) = match self.mode {
+            let (candidates, epsilon, own_sources) = match &self.mode {
                 DiceTaskMode::Lookup => match state_handle.lookup_key(at).await {
                     VersionedGraphResult::Match { value } => {
                         return Finished::new(value, cancellations.try_disable_cancellation());
@@ -236,7 +248,10 @@ impl DiceTaskWorker {
                         sources,
                     } => (candidates, epsilon, sources),
                 },
-                DiceTaskMode::Recompute(epsilon, sources) => (SmallVec::new(), epsilon, sources),
+                DiceTaskMode::Recompute(handed_out) => {
+                    let (epsilon, sources) = **handed_out;
+                    (SmallVec::new(), epsilon, sources)
+                }
             };
 
             self.eval.started(self.k);
@@ -479,13 +494,13 @@ impl DiceTaskWorker {
     }
 }
 
-// A task that is being worked on has one allocation of this size and 17 words more, for the
-// worker's future. That is 544 bytes, and jemalloc's size classes there are 512, 640 and 768.
+// A task that is being worked on has one allocation of this size and 12 words more, for the
+// worker's future. That is 488 bytes, and jemalloc's size classes there are 448, 512 and 640.
 //
 // This is the size where a panic aborts, which is how the daemon is built. Where a panic
 // unwinds, as in tests, the future is larger.
 #[cfg(panic = "abort")]
-mini_vec::size_assert::words_of_async_fn_future!(DiceTaskWorker::do_work, (_, _), 51);
+mini_vec::size_assert::words_of_async_fn_future!(DiceTaskWorker::do_work, (_, _), 49);
 
 /// Used for checking if dependencies have changed since the previously checked version.
 async fn check_dependencies<'a>(

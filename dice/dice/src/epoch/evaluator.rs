@@ -8,6 +8,7 @@
  * above-listed licenses.
  */
 
+use std::future::Future;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -362,114 +363,117 @@ impl TransactionData {
 
     /// Runs `key`'s computation. `own_sources`, the sources of the key's own dirty in force,
     /// is what the sources of the result start from.
-    pub(crate) async fn evaluate(
-        &self,
-        cancellations: &CancellationContext,
+    #[expect(clippy::manual_async_fn, reason = "Save space")]
+    pub(crate) fn evaluate<'a>(
+        &'a self,
+        cancellations: &'a CancellationContext,
         key: DiceKey,
         own_sources: InvalidationSources,
-    ) -> WorkerResult<Evaluated> {
-        let key_erased = self.dice.key_index.get(key).dupe();
+    ) -> impl Future<Output = WorkerResult<Evaluated>> + 'a {
+        async move {
+            let key_erased = self.dice.key_index.get(key).dupe();
 
-        match key_erased {
-            DiceKeyErased::Key(key_dyn) => {
-                let compute = ComputeCtx {
-                    transaction_data: self.dupe(),
-                    parent_key: ParentKey::Some(key), // within this key's compute, this key is the parent
-                    evaluation_data: Mutex::new(EvaluationData::none()),
-                    dependency_failed: AtomicBool::new(false),
-                };
-                let mut ctx = TrackedComputations::Normal {
-                    compute: &compute,
-                    dep_trackers: RecordingDepsTracker::new(own_sources),
+            match key_erased {
+                DiceKeyErased::Key(key_dyn) => {
+                    let compute = ComputeCtx {
+                        transaction_data: self.dupe(),
+                        parent_key: ParentKey::Some(key), // within this key's compute, this key is the parent
+                        evaluation_data: Mutex::new(EvaluationData::none()),
+                        dependency_failed: AtomicBool::new(false),
+                    };
+                    let mut ctx = TrackedComputations::Normal {
+                        compute: &compute,
+                        dep_trackers: RecordingDepsTracker::new(own_sources),
+                    }
+                    .into();
+
+                    let failed_deferred_reads = self.dice.failed_deferred_reads();
+                    let value = key_dyn.compute(&mut ctx, cancellations).await;
+                    let recorded_deps = ctx.0.finalize();
+                    // A dependency that failed to produce a value is not recorded as a dep, so
+                    // `deps_validity` cannot reflect its failure.
+                    //
+                    // Neither can it reflect a field of a dependency's value that failed to read from
+                    // storage. Nothing ties such a read to the key that made it, and the error the
+                    // read returned may have been replaced before the key returned, so a failure is
+                    // not reused if any read failed while the key was computing. That can include a
+                    // failure that had nothing to do with the read: the next transaction computes
+                    // it again, to the same result.
+                    let read_failed = value.is_failure()
+                        && self.dice.failed_deferred_reads() != failed_deferred_reads;
+                    let validity = if compute.dependency_failed.into_inner() || read_failed {
+                        DiceValidity::Transient
+                    } else {
+                        recorded_deps.deps_validity
+                    };
+
+                    Evaluated::new(
+                        cancellations,
+                        KeyEvaluationResult {
+                            value: MaybeValidDiceValue::new(value, validity),
+                            deps: recorded_deps.deps,
+                            storage: key_dyn.storage_type(),
+                            invalidation_sources: recorded_deps.invalidation_sources,
+                        },
+                        compute.evaluation_data.into_inner().into_activation_data(),
+                    )
                 }
-                .into();
+                DiceKeyErased::Projection(proj) => {
+                    // Ending up here is unusual - it means that we have somehow `bring_up_to_date`d a
+                    // projection key.
+                    //
+                    // You'd hope that that's never possible, but unfortunately it is - it happens in
+                    // dep checks, where we unconditionally `bring_up_to_date` the deps without checking
+                    // what kind of key they are.
+                    //
+                    // Double unfortunately, this is not just a "someone called the wrong function"
+                    // issue. It's load bearing because the normal projection compute path never
+                    // does any check-deps like behavior; when a new task is needed, it recomputes the
+                    // projection instead of consulting the core state for an existing valid value. By
+                    // going through the `bring_up_to_date` path we get normal dep checking.
+                    //
+                    // FIXME(JakobDegen):
+                    //  1. There's supposed to be an invariant that we only evaluate keys once and this
+                    //     transparently sets us up to violate that.
+                    //  2. It's completely unclear why we're ok with this kind of discrepency between
+                    //     the recompute and normal cases.
+                    //  3. This is insanity.
+                    // `check_dependency`, the only caller that brings a projection key up to date,
+                    // does so only once the base's value is resident.
+                    //
+                    // To cycle detection, this task is a node like any other: the dep checks waiting
+                    // on it are the keys blocked on it, and this wait for the base is its one edge
+                    // out, which is why the projection key is the parent of the wait. So it can be
+                    // found in a cycle. When it is, the detector fails the cycle's other waits but
+                    // never this one: there is nothing to do with an error here, and failing the
+                    // waits of the cycle's regular keys breaks it all the same, every cycle having
+                    // one (the base, for a start). This wait then gets whatever value the base
+                    // finishes with. See `Member::fails` in `epoch::cycles`.
+                    //
+                    // The page-in future is boxed. Stored inline, it would be most of the size of
+                    // every worker's future, and very few workers page in a projection's base.
+                    let base = Box::pin(self.page_in(ValueDemand {
+                        key: proj.base(),
+                        parent_key: ParentKey::Some(key),
+                    }))
+                    .await
+                    .expect(
+                        "dependency checks make a projection's base resident first, and cycle \
+                             detection never fails a projection key's wait",
+                    );
+                    let result = self.evaluate_projection(
+                        key,
+                        base.value(),
+                        base.revision(),
+                        base.invalidation_sources(),
+                    );
 
-                let failed_deferred_reads = self.dice.failed_deferred_reads();
-                let value = key_dyn.compute(&mut ctx, cancellations).await;
-                let recorded_deps = ctx.0.finalize();
-                // A dependency that failed to produce a value is not recorded as a dep, so
-                // `deps_validity` cannot reflect its failure.
-                //
-                // Neither can it reflect a field of a dependency's value that failed to read from
-                // storage. Nothing ties such a read to the key that made it, and the error the
-                // read returned may have been replaced before the key returned, so a failure is
-                // not reused if any read failed while the key was computing. That can include a
-                // failure that had nothing to do with the read: the next transaction computes
-                // it again, to the same result.
-                let read_failed = value.is_failure()
-                    && self.dice.failed_deferred_reads() != failed_deferred_reads;
-                let validity = if compute.dependency_failed.into_inner() || read_failed {
-                    DiceValidity::Transient
-                } else {
-                    recorded_deps.deps_validity
-                };
-
-                Evaluated::new(
-                    cancellations,
-                    KeyEvaluationResult {
-                        value: MaybeValidDiceValue::new(value, validity),
-                        deps: recorded_deps.deps,
-                        storage: key_dyn.storage_type(),
-                        invalidation_sources: recorded_deps.invalidation_sources,
-                    },
-                    compute.evaluation_data.into_inner().into_activation_data(),
-                )
-            }
-            DiceKeyErased::Projection(proj) => {
-                // Ending up here is unusual - it means that we have somehow `bring_up_to_date`d a
-                // projection key.
-                //
-                // You'd hope that that's never possible, but unfortunately it is - it happens in
-                // dep checks, where we unconditionally `bring_up_to_date` the deps without checking
-                // what kind of key they are.
-                //
-                // Double unfortunately, this is not just a "someone called the wrong function"
-                // issue. It's load bearing because the normal projection compute path never
-                // does any check-deps like behavior; when a new task is needed, it recomputes the
-                // projection instead of consulting the core state for an existing valid value. By
-                // going through the `bring_up_to_date` path we get normal dep checking.
-                //
-                // FIXME(JakobDegen):
-                //  1. There's supposed to be an invariant that we only evaluate keys once and this
-                //     transparently sets us up to violate that.
-                //  2. It's completely unclear why we're ok with this kind of discrepency between
-                //     the recompute and normal cases.
-                //  3. This is insanity.
-                // `check_dependency`, the only caller that brings a projection key up to date,
-                // does so only once the base's value is resident.
-                //
-                // To cycle detection, this task is a node like any other: the dep checks waiting
-                // on it are the keys blocked on it, and this wait for the base is its one edge
-                // out, which is why the projection key is the parent of the wait. So it can be
-                // found in a cycle. When it is, the detector fails the cycle's other waits but
-                // never this one: there is nothing to do with an error here, and failing the
-                // waits of the cycle's regular keys breaks it all the same, every cycle having
-                // one (the base, for a start). This wait then gets whatever value the base
-                // finishes with. See `Member::fails` in `epoch::cycles`.
-                //
-                // The page-in future is boxed. Stored inline, it would be most of the size of
-                // every worker's future, and very few workers page in a projection's base.
-                let base = Box::pin(self.page_in(ValueDemand {
-                    key: proj.base(),
-                    parent_key: ParentKey::Some(key),
-                }))
-                .await
-                .expect(
-                    "dependency checks make a projection's base resident first, and cycle \
-                         detection never fails a projection key's wait",
-                );
-                let result = self.evaluate_projection(
-                    key,
-                    base.value(),
-                    base.revision(),
-                    base.invalidation_sources(),
-                );
-
-                Evaluated::new(
-                    cancellations,
-                    result,
-                    ActivationData::Evaluated(None), // Projection keys can't set this.
-                )
+                    Evaluated::new(
+                        cancellations,
+                        result,
+                        ActivationData::Evaluated(None), // Projection keys can't set this.
+                    )
+                }
             }
         }
     }

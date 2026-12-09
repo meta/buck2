@@ -6,6 +6,8 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//utils:lazy.bzl", "lazy")
+
 # The sources of one crate, in a directory. A `rust_filegroup` has it for `srcs_filegroup`, and
 # a rule that compiles a crate has it for that crate.
 RustSources = provider(
@@ -108,6 +110,16 @@ def symlinked_srcs(ctx: AnalysisContext) -> Artifact:
             components = src.split("/")
             for i in range(1, len(components)):
                 prefixes["/".join(components[:i])] = None
+
+    if use_cbp and not lazy.is_all(lambda src: src.is_source, srcs.values()):
+        # A symlink to a generated file has the configuration of that file's target in it,
+        # and with it so would the content of this directory, which every compile of the
+        # crate and of its dependents reads.
+        return ctx.actions.assembled_dir(
+            "__srcs",
+            contents = {path: assembled_dir.symlink(src) if src.is_source else assembled_dir.copy(src) for path, src in srcs.items()},
+            has_content_based_path = True,
+        )
 
     # Otherwise, symlink it.
     return ctx.actions.symlinked_dir("__srcs", srcs, has_content_based_path = use_cbp)

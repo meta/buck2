@@ -536,6 +536,9 @@ message InstantEvent {
     ClientSnapshot client_snapshot = 74;
 
     DaemonEventLog daemon_event_log = 72;
+
+    // The critical path of one top-level target of the build.
+    TopLevelTargetCriticalPath top_level_target_critical_path = 75;
   }
 }
 

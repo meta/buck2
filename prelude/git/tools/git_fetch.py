@@ -24,6 +24,10 @@ _FALLBACK_GIT_PATHS = [
     "/usr/local/bin/git",
 ]
 
+# Don't apply the user's git template (init.templateDir). It can install hooks,
+# which would run during the fetch and leave user-specific files in the output.
+_GIT_ENV = {**os.environ, "GIT_TEMPLATE_DIR": ""}
+
 
 def _find_git(explicit: Optional[str] = None) -> str:
     if explicit:
@@ -42,6 +46,7 @@ def run(cmd: List[str], check: bool, retries: int = MAX_RETRIES) -> str:
     try:
         proc = subprocess.run(
             cmd,
+            env=_GIT_ENV,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             encoding="utf-8",
@@ -99,8 +104,11 @@ def main() -> None:
 
     args.work_tree.mkdir(exist_ok=True)
 
-    git_bin = _find_git(args.git)
-    git = [git_bin, f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
+    # Don't run the hooks of the user's core.hooksPath either. Set on the command
+    # line rather than in the repository's config, so that it also covers the
+    # init and submodule clones.
+    git_bin = [_find_git(args.git), "-c", "core.hooksPath=/dev/null"]
+    git = [*git_bin, f"--git-dir={args.git_dir}", f"--work-tree={args.work_tree}"]
     if args.object_format is None:
         object_format_args = []
     else:
@@ -123,7 +131,7 @@ def main() -> None:
 
     if args.update_submodules:
         git_in_worktree = [
-            git_bin,
+            *git_bin,
             f"--git-dir={os.path.abspath(args.git_dir)}",
             # `git submodule` does not accept `--work-tree`, so run it from the worktree.
             "-C",

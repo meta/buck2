@@ -18,6 +18,7 @@ use buck2_common::chunk_reader::ChunkReader;
 use buck2_common::manifold;
 use buck2_common::manifold::ManifoldChunkedUploader;
 use buck2_common::manifold::ManifoldClient;
+use buck2_core::buck2_env;
 use buck2_core::soft_error_or_panic;
 use buck2_data::InstantEvent;
 use buck2_data::PersistEventLogSubprocess;
@@ -90,7 +91,7 @@ impl PersistEventLogsCommand {
         let sink = create_scribe_sink(&ctx)?;
         let trace_id = self.trace_id.clone();
         ctx.with_runtime(|_ctx| async move {
-            let (local_result, remote_result) = self.read_and_upload().await;
+            let (local_result, remote_result, progress) = self.read_and_upload().await;
 
             let (local_error_messages, local_error_category, local_success) =
                 status_from_result(local_result);
@@ -105,13 +106,25 @@ impl PersistEventLogsCommand {
                 remote_error_category,
                 remote_success,
                 metadata: buck2_events::metadata::collect(&DaemonId::null()),
+                read_bytes: Some(progress.read_bytes),
+                uploaded_bytes: Some(progress.uploaded_bytes),
             };
+            if let Ok(Some(path)) = buck2_env!(
+                "BUCK2_TEST_PERSIST_EVENT_LOG_REPORT",
+                applicability = testing
+            ) && let Ok(report) = serde_json::to_string(&event_to_send)
+            {
+                let _ignored = std::fs::write(path, report);
+            }
             dispatch_event_to_scribe(sink.as_ref(), &trace_id, event_to_send).await;
         });
         ExitResult::success()
     }
 
-    async fn read_and_upload(self) -> (buck2_error::Result<()>, buck2_error::Result<()>) {
+    /// Returns what became of reading the log, what became of uploading it, and how far
+    /// both got.
+    async fn read_and_upload(self) -> (buck2_error::Result<()>, buck2_error::Result<()>, Progress) {
+        let mut progress = Progress::default();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let (file, watched) = match log_from_stdin().await {
             Ok(files) => files,
@@ -122,15 +135,24 @@ impl PersistEventLogsCommand {
                         buck2_error::ErrorTag::Tier0,
                         "Not tried"
                     )),
+                    progress,
                 );
             }
         };
         let watch = watch_task(&self.local_path, watched, tx);
-        let upload = upload_task(file, rx, self.manifold_name, self.recompress);
+        let upload = upload_task(file, rx, self.manifold_name, self.recompress, &mut progress);
 
         // Wait for both tasks to finish.
-        tokio::join!(watch, upload)
+        let (local_result, remote_result) = tokio::join!(watch, upload);
+        (local_result, remote_result, progress)
     }
+}
+
+/// How many bytes of the log's file the uploader read, and how many bytes it uploaded.
+#[derive(Default)]
+struct Progress {
+    read_bytes: u64,
+    uploaded_bytes: u64,
 }
 
 /// How often the size of the log is looked at.
@@ -179,11 +201,21 @@ async fn upload_task(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<u64>,
     manifold_name: String,
     recompress: bool,
+    progress: &mut Progress,
 ) -> buck2_error::Result<()> {
     let manifold_client = ManifoldClient::new().await?;
     let manifold_path = format!("flat/{manifold_name}");
     let mut uploader = Uploader::new(file, &manifold_path, &manifold_client, recompress)?;
+    let result = upload_while_written(&mut uploader, &mut rx).await;
+    *progress = uploader.progress();
+    result
+}
 
+/// Uploads the log for as long as `rx` says that more of it is written, and then the rest.
+async fn upload_while_written(
+    uploader: &mut Uploader<'_>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<u64>,
+) -> buck2_error::Result<()> {
     loop {
         tokio::select! {
             res = rx.recv() => {
@@ -367,6 +399,13 @@ impl<'a> Uploader<'a> {
         }
         // The last chunk, which can be smaller than the others.
         self.upload_chunk().await
+    }
+
+    fn progress(&self) -> Progress {
+        Progress {
+            read_bytes: self.read_bytes,
+            uploaded_bytes: self.manifold.position(),
+        }
     }
 
     fn bump_total_bytes(&mut self, n: u64) {

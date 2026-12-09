@@ -4571,6 +4571,11 @@ message PersistEventLogSubprocess {
   optional string remote_error_category = 5;
   bool remote_success = 6;
   map<string, string> metadata = 8;
+  // How many bytes of the log's file the uploader read, and how many bytes it
+  // uploaded. They differ when it compresses the log again for the upload.
+  // Unset by a Buck2 that does not report them.
+  optional uint64 read_bytes = 9;
+  optional uint64 uploaded_bytes = 10;
 }
 
 message StarlarkFailNoStacktrace {

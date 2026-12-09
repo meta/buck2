@@ -33,6 +33,13 @@ prelude.python_bootstrap_binary(
 )
 
 prelude.python_bootstrap_binary(
+    name = "gen_sources_jar",
+    main = "gen_sources_jar.py",
+    visibility = ["PUBLIC"],
+    deps = [":class_to_source_map_lib"],
+)
+
+prelude.python_bootstrap_binary(
     name = "jvm_launcher_runtime",
     main = "jvm_launcher_runtime.py",
     visibility = ["PUBLIC"],
@@ -114,6 +121,7 @@ prelude.python_library(
         "compiler_class_to_source_map.py",
         "fat_jar.py",
         "gen_class_to_source_map.py",
+        "gen_sources_jar.py",
         "list_class_names.py",
         "merge_class_to_source_maps.py",
         "run_postprocessor.py",
@@ -156,6 +164,16 @@ prelude.python_test(
         "class_to_source_map.py",
         "gen_class_to_source_map.py",
         "tests/test_gen_class_to_source_map.py",
+    ],
+    base_module = "",
+)
+
+prelude.python_test(
+    name = "test_gen_sources_jar",
+    srcs = [
+        "class_to_source_map.py",
+        "gen_sources_jar.py",
+        "tests/test_gen_sources_jar.py",
     ],
     base_module = "",
 )

@@ -211,6 +211,7 @@ def _java_toolchain_impl(ctx):
             gen_class_to_source_map = ctx.attrs.gen_class_to_source_map,
             gen_class_to_source_map_include_sourceless_compiled_packages = ctx.attrs.gen_class_to_source_map_include_sourceless_compiled_packages,
             gen_class_to_source_map_debuginfo = None,
+            gen_sources_jar = ctx.attrs.gen_sources_jar,
             fat_jar = ctx.attrs.fat_jar,
             is_bootstrap_toolchain = ctx.attrs.is_bootstrap_toolchain,
             jar = ctx.attrs.jar[RunInfo] if ctx.attrs.jar else None,
@@ -279,6 +280,10 @@ _java_toolchain = rule(
             default = [
                 "androidx.databinding",
             ],
+        ),
+        "gen_sources_jar": attrs.exec_dep(
+            default = "prelude//java/tools:gen_sources_jar",
+            providers = [RunInfo],
         ),
         "is_bootstrap_toolchain": attrs.bool(default = False),
         "jar": attrs.option(attrs.exec_dep(providers = [RunInfo]), default = None),

@@ -97,6 +97,7 @@ members = [
   "app/buck2_error_derive",
   "app/buck2_error_tests",
   "app/buck2_errorformat",
+  "app/buck2_bes",
   "app/buck2_event_forwarding",
   "app/buck2_event_log",
   "app/buck2_event_log_format",
@@ -182,6 +183,9 @@ members = [
   "pagable",
   "pagable_derive",
   "pagable_storage",
+  "remote_execution/oss/bazel_bep_proto",
+  "remote_execution/oss/bes_grpc_proto",
+  "remote_execution/oss/google_grpc_proto",
   "remote_execution/oss/re_grpc",
   "remote_execution/oss/re_grpc_proto",
   "shed/lock_free_hashtable",
@@ -228,6 +232,8 @@ async-stream = "0.3"
 async-trait = "0.1.92"
 backtrace = "0.3"
 base64 = { version = "0.23.1", features = ["alloc"] }
+bazel_bep_proto = { path = "remote_execution/oss/bazel_bep_proto" }
+bes_grpc_proto = { path = "remote_execution/oss/bes_grpc_proto" }
 bincode = { version = "2", features = ["serde"] }
 bit-set = "0.11.1"
 blake3 = { version = "1.8", features = ["mmap", "rayon", "traits-preview"] }
@@ -278,6 +284,7 @@ buck2_env = { path = "app/buck2_env" }
 buck2_error = { path = "app/buck2_error" }
 buck2_error_derive = { path = "app/buck2_error_derive" }
 buck2_errorformat = { path = "app/buck2_errorformat" }
+buck2_bes = { path = "app/buck2_bes" }
 buck2_event_forwarding = { path = "app/buck2_event_forwarding" }
 buck2_event_log = { path = "app/buck2_event_log" }
 buck2_event_log_format = { path = "app/buck2_event_log_format" }
@@ -336,6 +343,7 @@ buck2_wrapper_common = { path = "app/buck2_wrapper_common" }
 bumpalo = { version = "3.20.3", features = ["allocator_api", "collections"] }
 bytes = { version = "1.12.1", features = ["serde"] }
 bytesize = "2.7.0"
+chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
 clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
 clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
 cmp_any = { version = "0.8.1", path = "gazebo/cmp_any" }
@@ -396,6 +404,7 @@ hostname = "0.4.2"
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
+google_grpc_proto = { path = "remote_execution/oss/google_grpc_proto" }
 httparse = "1.7.1"
 httptest = "0.16.4"
 humantime = "2.4.0"

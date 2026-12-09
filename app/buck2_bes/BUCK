@@ -1,0 +1,37 @@
+load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
+
+oncall("build_infra")
+
+rust_library(
+    name = "buck2_bes",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**"],
+    ),
+    test_deps = [
+        "fbsource//third-party/rust:tempfile",
+    ],
+    deps = [
+        "fbsource//third-party/rust:chrono",
+        "fbsource//third-party/rust:crossbeam-channel",
+        "fbsource//third-party/rust:flate2",
+        "fbsource//third-party/rust:futures",
+        "fbsource//third-party/rust:prost",
+        "fbsource//third-party/rust:prost-types",
+        "fbsource//third-party/rust:serde_json",
+        "fbsource//third-party/rust:sha2",
+        "fbsource//third-party/rust:tokio",
+        "fbsource//third-party/rust:tokio-stream",
+        "fbsource//third-party/rust:tonic",
+        "fbsource//third-party/rust:tracing",
+        "fbsource//third-party/rust:uuid",
+        "//buck2/app/buck2_data:buck2_data",
+        "//buck2/app/buck2_error:buck2_error",
+        "//buck2/app/buck2_hash:buck2_hash",
+        "//buck2/app/buck2_wrapper_common:buck2_wrapper_common",
+        "//buck2/remote_execution/oss/bazel_bep_proto:bazel_bep_proto",
+        "//buck2/remote_execution/oss/bes_grpc_proto:bes_grpc_proto",
+        "//buck2/remote_execution/oss/google_grpc_proto:google_grpc_proto",
+        "//common/rust/shed/fbinit:fbinit",
+    ],
+)

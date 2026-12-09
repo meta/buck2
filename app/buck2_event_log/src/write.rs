@@ -417,6 +417,33 @@ impl WriteEventLog {
         self.write_ln(&[event]).await
     }
 
+    /// Writes the events of `records`, which holds them one after the other as a protobuf
+    /// event log does: see `StreamValueForWrite::encode_for_protobuf_log`. A file of
+    /// another format is written the events that `records` decodes to.
+    pub async fn write_encoded_events(&mut self, records: &[u8]) -> buck2_error::Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let LogWriterState::Opened { writers, .. } = &mut self.state else {
+            return Err(internal_error!("Event log is not open"));
+        };
+        let mut decoded = None;
+        for writer in writers {
+            if writer.holds_protobuf_records() {
+                writer.write_all(records).await?;
+                continue;
+            }
+            let events = match &decoded {
+                Some(events) => events,
+                None => decoded.insert(decode_records(records)?),
+            };
+            let events: Vec<_> = events.iter().map(StreamValueForWrite::Event).collect();
+            self.buf.clear();
+            writer.write_events(&mut self.buf, &&events).await?;
+        }
+        Ok(())
+    }
+
     pub async fn flush_files(&mut self) -> buck2_error::Result<()> {
         let writers = match &mut self.state {
             LogWriterState::Opened { writers, .. } => writers,
@@ -429,6 +456,18 @@ impl WriteEventLog {
 
         Ok(())
     }
+}
+
+/// The events of `records`, which holds them as a protobuf event log does.
+fn decode_records(mut records: &[u8]) -> buck2_error::Result<Vec<buck2_data::BuckEvent>> {
+    let mut events = Vec::new();
+    while !records.is_empty() {
+        let progress = CommandProgress::decode_length_delimited(&mut records)?;
+        if let Some(command_progress::Progress::Event(event)) = progress.progress {
+            events.push(*event);
+        }
+    }
+    Ok(events)
 }
 
 impl SerializeForLog for Invocation {
@@ -659,6 +698,38 @@ mod tests {
                 )),
             }),
         )
+    }
+
+    /// A log that is not protobuf holds events that are given as a protobuf log holds
+    /// them just as it holds the events themselves.
+    #[tokio::test]
+    async fn test_encoded_events_in_a_json_log() -> buck2_error::Result<()> {
+        let tmp_dir = TempDir::new()?;
+        let events = [Arc::new(make_event()), Arc::new(make_event())];
+        let mut records = Vec::new();
+        for event in &events {
+            StreamValueForWrite::Event(event.event()).encode_for_protobuf_log(&mut records)?;
+        }
+
+        let mut written = Vec::new();
+        for encoded in [false, true] {
+            let log = EventLogPathBuf {
+                path: AbsPathBuf::try_from(tmp_dir.path().join(format!("log-{encoded}"))).unwrap(),
+                encoding: Encoding::JSON,
+            };
+            let mut write_event_log = WriteEventLog::new_test(log.clone()).await?;
+            if encoded {
+                write_event_log.write_encoded_events(&records).await?;
+            } else {
+                write_event_log.write_events(&events).await?;
+            }
+            write_event_log.exit().await;
+            written.push(std::fs::read_to_string(&log.path)?);
+        }
+
+        assert_eq!(written[0].lines().count(), 2);
+        assert_eq!(written[0], written[1]);
+        Ok(())
     }
 
     #[tokio::test]

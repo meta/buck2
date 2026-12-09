@@ -48,6 +48,8 @@ use buck2_settings::InvocationBuckSettings;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dupe::Dupe;
 use prost::Message;
+use prost::encoding::encode_varint;
+use prost::encoding::encoded_len_varint;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
@@ -67,11 +69,47 @@ const RESULT_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
 /// What waits to be written.
 enum Queued {
-    /// An event or the command's result, and how many bytes it counts for in the queue.
-    Event(Event, usize),
+    /// An event, encoded as the log holds it. The thread that sends an event encodes it:
+    /// the one task that writes a log then only has to compress it.
+    Event(Vec<u8>),
+    /// The command's result, which ends the log.
+    Result(Box<buck2_cli_proto::CommandResult>),
     /// A request to flush the log once what was queued before this is written. It is
     /// answered when that is done.
     Flush(oneshot::Sender<()>),
+}
+
+impl Queued {
+    /// What is queued for `event`. An event log does not hold a partial result.
+    fn new(event: &Event) -> Option<Self> {
+        match event {
+            Event::Buck(event) => Some(Self::Event(encode_record(event.event()))),
+            Event::CommandResult(result) => Some(Self::Result(result.clone())),
+            Event::PartialResult(..) => None,
+        }
+    }
+
+    /// How many bytes this counts for in the queue.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Event(record) => record.len(),
+            Self::Result(..) | Self::Flush(..) => 0,
+        }
+    }
+}
+
+/// `event` as a protobuf event log holds it: a length-delimited `CommandProgress` whose
+/// `event` it is.
+fn encode_record(event: &buck2_data::BuckEvent) -> Vec<u8> {
+    let event_len = event.encoded_len();
+    let progress_len = 1 + encoded_len_varint(event_len as u64) + event_len;
+    let mut record = Vec::with_capacity(encoded_len_varint(progress_len as u64) + progress_len);
+    encode_varint(progress_len as u64, &mut record);
+    // Field 1 of `CommandProgress`, which is `event`, with a length.
+    record.push(0x0a);
+    encode_varint(event_len as u64, &mut record);
+    event.encode_raw(&mut record);
+    record
 }
 
 /// The event logs that the daemon is writing.
@@ -225,25 +263,23 @@ impl DaemonEventLogSender {
     /// in its file by now, which is how the client learns the size of a log it does not
     /// write.
     fn send(&self, event: &mut Event) {
-        let bytes = match event {
-            Event::Buck(event) => event.event().encoded_len(),
-            Event::CommandResult(result) => {
-                result.event_log_size_bytes =
-                    Some(self.queue.written_bytes.load(Ordering::Relaxed));
-                0
-            }
-            Event::PartialResult(..) => return,
-        };
+        if let Event::CommandResult(result) = event {
+            result.event_log_size_bytes = Some(self.queue.written_bytes.load(Ordering::Relaxed));
+        }
         // The log ends at the command's result, and events can follow it.
         if self.events.is_closed() {
             return;
         }
+        let Some(queued) = Queued::new(event) else {
+            return;
+        };
+        let bytes = queued.bytes();
         if self.queue.queued_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes
             > self.large_queue_bytes
         {
             self.queue.large.store(true, Ordering::Relaxed);
         }
-        let _ignored = self.events.send(Queued::Event(event.clone(), bytes));
+        let _ignored = self.events.send(queued);
     }
 }
 
@@ -357,9 +393,9 @@ impl DaemonEventLogEvents {
             return false;
         }
         for queued in &batch[received..] {
-            if let Queued::Event(_, bytes) = queued {
-                self.queue.queued_bytes.fetch_sub(*bytes, Ordering::Relaxed);
-            }
+            self.queue
+                .queued_bytes
+                .fetch_sub(queued.bytes(), Ordering::Relaxed);
         }
         true
     }
@@ -400,7 +436,8 @@ struct Logs {
 /// What is written to each of [`Logs`].
 #[derive(Clone, Copy)]
 enum Write<'a> {
-    Events(&'a [Arc<BuckEvent>]),
+    /// Events, each encoded as `Queued::Event` holds it, one after the other.
+    Events(&'a [u8]),
     Result(&'a buck2_cli_proto::CommandResult),
     Flush,
 }
@@ -419,7 +456,7 @@ impl Logs {
                 continue;
             }
             let written = match write {
-                Write::Events(events) => log.write_events(events).await,
+                Write::Events(events) => log.write_encoded_events(events).await,
                 Write::Result(result) => log.write_result(result).await,
                 Write::Flush => log.flush_files().await,
             };
@@ -485,7 +522,7 @@ impl Writer {
             None,
             shutdown.into(),
         );
-        let event = [Arc::new(event)];
+        let event = encode_record(event.event());
         self.logs.write(Write::Events(&event)).await;
         self.logs.write(Write::Flush).await;
     }
@@ -493,28 +530,28 @@ impl Writer {
     /// Writes `batch` to the log. Returns false once the log holds the command's result.
     async fn write_batch(&mut self, batch: Vec<Queued>) -> bool {
         self.write_shutdown().await;
-        let mut buck_events = Vec::with_capacity(batch.len());
+        let mut events = Vec::with_capacity(batch.iter().map(Queued::bytes).sum());
         for queued in batch {
             match queued {
-                Queued::Event(Event::Buck(event), _) => buck_events.push(Arc::new(event)),
-                Queued::Event(Event::PartialResult(..), _) => {}
-                Queued::Event(Event::CommandResult(result), _) => {
-                    self.logs.write(Write::Events(&buck_events)).await;
+                Queued::Event(record) => events.extend_from_slice(&record),
+                Queued::Result(result) => {
+                    self.logs.write(Write::Events(&events)).await;
                     self.logs.write(Write::Result(&result)).await;
                     return false;
                 }
                 Queued::Flush(flushed) => {
-                    self.write(&mem::take(&mut buck_events), true).await;
+                    self.write(&mem::take(&mut events), true).await;
                     let _ignored = flushed.send(());
                 }
             }
         }
-        self.write(&buck_events, self.shutting_down).await;
+        self.write(&events, self.shutting_down).await;
         true
     }
 
-    /// Writes `events` to the log, and flushes it if `flush`.
-    async fn write(&mut self, events: &[Arc<BuckEvent>], flush: bool) {
+    /// Writes `events`, each encoded as `Queued::Event` holds it, to the log, and flushes
+    /// it if `flush`.
+    async fn write(&mut self, events: &[u8], flush: bool) {
         self.logs.write(Write::Events(events)).await;
         if flush {
             self.logs.write(Write::Flush).await;
@@ -582,6 +619,7 @@ fn report_incomplete(soft_errors: &Arc<SoftErrorContext>, e: buck2_error::Error)
 mod tests {
     use buck2_event_log::read::EventLogPathBuf;
     use buck2_event_log::stream_value::StreamValue;
+    use buck2_event_log::write::StreamValueForWrite;
     use buck2_events::source::ChannelEventSource;
     use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
     use buck2_fs::paths::abs_path::AbsPathBuf;
@@ -675,8 +713,9 @@ mod tests {
         log.clone()
     }
 
-    fn encoded_len(event: &Event) -> usize {
-        event.unpack_buck().unwrap().event().encoded_len()
+    /// How many bytes `event` counts for in a queue.
+    fn queued_bytes(event: &Event) -> usize {
+        Queued::new(event).unwrap().bytes()
     }
 
     /// The sink of a queue that is large with more than `large_queue_events` of
@@ -685,7 +724,7 @@ mod tests {
         large_queue_events: usize,
     ) -> (DaemonEventLogSink, DaemonEventLogEvents, ChannelEventSource) {
         let soft_errors = Arc::new(SoftErrorContext::new("", "").unwrap());
-        let (sender, events) = queue(large_queue_events * encoded_len(&event("a")), soft_errors);
+        let (sender, events) = queue(large_queue_events * queued_bytes(&event("a")), soft_errors);
         let (source, client) = buck2_events::create_source_sink_pair();
         (sender.tee(Arc::new(client)), events, source)
     }
@@ -698,7 +737,17 @@ mod tests {
         received
             .into_iter()
             .filter_map(|queued| match queued {
-                Queued::Event(event, _) => Some(event),
+                Queued::Event(record) => {
+                    let progress =
+                        buck2_cli_proto::CommandProgress::decode_length_delimited(&*record);
+                    match progress.unwrap().progress {
+                        Some(buck2_cli_proto::command_progress::Progress::Event(event)) => {
+                            Some(Event::Buck(event.try_into().unwrap()))
+                        }
+                        progress => panic!("Not an event: {progress:?}"),
+                    }
+                }
+                Queued::Result(result) => Some(Event::CommandResult(result)),
                 Queued::Flush(..) => None,
             })
             .collect()
@@ -713,6 +762,17 @@ mod tests {
         std::iter::from_fn(|| source.try_receive())
             .map(|e| message(&e).to_owned())
             .collect()
+    }
+
+    #[test]
+    fn test_event_is_queued_as_an_event_log_holds_it() -> buck2_error::Result<()> {
+        let event = event("a");
+        let event = event.unpack_buck().unwrap().event();
+        let mut expected = Vec::new();
+        StreamValueForWrite::Event(event).encode_for_protobuf_log(&mut expected)?;
+
+        assert_eq!(encode_record(event), expected);
+        Ok(())
     }
 
     #[tokio::test]
@@ -813,7 +873,7 @@ mod tests {
         let trace_id = TraceId::new();
         let _active = ActiveLog::new(&trace_id);
         let mut writer = open_writer(&dir, &events, &trace_id).await?;
-        let queued = |event| Queued::Event(event, 0);
+        let queued = |event| Queued::new(&event).unwrap();
         let batch = vec![queued(event("a"))];
         writer.write_batch(batch).await;
 
@@ -881,7 +941,7 @@ mod tests {
         let (_sink, events, _client) = sink(10);
         let written_bytes = events.queue.written_bytes.dupe();
         let mut writer = open_writer(&dir, &events, &TraceId::new()).await?;
-        let queued = |event| Queued::Event(event, 0);
+        let queued = |event| Queued::new(&event).unwrap();
         let file_bytes = || log_file(&dir).metadata().unwrap().len();
 
         writer.write(&[], true).await;

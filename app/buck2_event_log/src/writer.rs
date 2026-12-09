@@ -168,7 +168,14 @@ impl NamedEventLogWriter {
         Ok(())
     }
 
-    async fn write_all(&mut self, buf: &[u8]) -> buck2_error::Result<()> {
+    /// Whether the file is a protobuf event log, which holds an event as
+    /// `serialize_to_protobuf_length_delimited` encodes it.
+    pub(crate) fn holds_protobuf_records(&self) -> bool {
+        self.event_log_type == EventLogType::System
+            && matches!(self.path.encoding.mode, LogMode::Protobuf)
+    }
+
+    pub(crate) async fn write_all(&mut self, buf: &[u8]) -> buck2_error::Result<()> {
         match self.file.write_all(buf).await {
             Ok(_) => Ok(()),
             // What read the pipe that the user had the log copied to is gone. The command

@@ -115,7 +115,9 @@ AppleSelectiveDebuggingFilteredDebugInfo = record(
 
 # The type of selective debugging json input to utilze.
 SelectiveDebuggingJsonTypes = [
-    # Use a targets json file containing all targets to include.
+    # Use a targets json file, read at build time, which lists the targets to
+    # include (`{"targets": [...]}`) or contains a spec (`{"spec": {...}}`) with
+    # the keys of a spec json file.
     "targets",
     # Use a spec json file specifying the targets to include
     # and exclude via build target patterns and regular expressions.
@@ -168,16 +170,70 @@ def _generate_metadata_json_object(is_any_selected_target_linked: bool) -> dict[
         "contains_focused_targets": is_any_selected_target_linked,
     }
 
+def _selection_criteria(
+    include_build_target_patterns: list[str],
+    include_regular_expressions: list[str],
+    exclude_build_target_patterns: list[str],
+    exclude_regular_expressions: list[str],
+) -> _SelectionCriteria:
+    return _SelectionCriteria(
+        include_build_target_patterns = [parse_build_target_pattern(pattern) for pattern in include_build_target_patterns],
+        # TODO(nga): fancy is probably not needed here.
+        include_regular_expressions = [regex(expression, fancy = True) for expression in include_regular_expressions],
+        exclude_build_target_patterns = [parse_build_target_pattern(pattern) for pattern in exclude_build_target_patterns],
+        exclude_regular_expressions = [regex(expression, fancy = True) for expression in exclude_regular_expressions],
+        include_path_regular_expressions = [_path_regex(expression) for expression in include_regular_expressions],
+        exclude_path_regular_expressions = [_path_regex(expression) for expression in exclude_regular_expressions],
+    )
+
+# Returns the spec a targets file carries under `spec`, or `None` when it lists
+# `targets`.
+def _targets_file_spec(targets_json: dict[str, typing.Any]) -> dict[str, list[str]] | None:
+    spec = targets_json.get("spec")
+    if spec != None and "targets" in targets_json:
+        fail("A targets file can have either `targets` or `spec`, not both")
+    return spec
+
+# Returns a function which tells whether an `ArtifactInfo` holds the debug info
+# of a target a targets file selects: one of its `targets`, matched by package
+# and name like the scrubber, or a target its `spec` selects, matched as a spec
+# is at analysis time. The function must see the infos of a binary in
+# topological order: a target selected because of its object files is visited
+# before its Swift and Clang module infos, which carry the same label.
+def _targets_file_selector(targets_json: dict[str, typing.Any]) -> typing.Callable[[ArtifactInfo], bool]:
+    spec = _targets_file_spec(targets_json)
+    if spec == None:
+        selected_targets = set([target.split("//")[1] for target in targets_json["targets"]])
+        return lambda info: "{}:{}".format(info.label.package, info.label.name) in selected_targets
+
+    criteria = _selection_criteria(
+        spec["include_build_target_patterns"],
+        spec["include_regular_expressions"],
+        spec["exclude_build_target_patterns"],
+        spec["exclude_regular_expressions"],
+    )
+    path_selected_labels = set()
+
+    def is_selected(info: ArtifactInfo) -> bool:
+        if _is_label_included(info.label, criteria) or info.label in path_selected_labels:
+            return True
+        if _are_debug_map_paths_included(info, criteria):
+            path_selected_labels.add(info.label)
+            return True
+        return False
+
+    return is_selected
+
 # Keeps the artifacts of the selected targets and, once a selected target contains
 # Swift, the Swift debug info of the targets which follow it (i.e. its
 # dependencies, in topological order). This is the selection `filter_debug_info()`
 # makes at analysis time.
-def _select_debug_infos(infos: list[ArtifactInfo], is_label_selected: typing.Callable[[Label], bool]) -> list[ArtifactInfo]:
+def _select_debug_infos(infos: list[ArtifactInfo], is_selected: typing.Callable[[ArtifactInfo], bool]) -> list[ArtifactInfo]:
     selected = []
     selected_targets_contain_swift = False
     for info in infos:
         is_swift_debug_info = ArtifactInfoTag("swift_debug_info") in info.tags
-        if is_label_selected(info.label) or (selected_targets_contain_swift and is_swift_debug_info):
+        if is_selected(info) or (selected_targets_contain_swift and is_swift_debug_info):
             selected.append(info)
             selected_targets_contain_swift = selected_targets_contain_swift or is_swift_debug_info
     return selected
@@ -193,14 +249,13 @@ def _select_debug_info_impl(
 ) -> list[Provider]:
     if kept_targets_json:
         # The targets whose debug map entries the scrubber or the dSYM allowlist
-        # tool keep in the binary, so that the dSYM gets what they keep.
+        # tool keep in the binary, so that the dSYM gets what they keep, archive
+        # members selected by an include regular expression included.
         kept_target_output_paths = set(kept_targets_json.read_json()["output_paths"])
-        is_label_selected = lambda label: "{}/__{}__".format(label.package, label.name) in kept_target_output_paths
+        is_selected = lambda info: "{}/__{}__".format(info.label.package, info.label.name) in kept_target_output_paths
         contains_focused_targets = bool(kept_target_output_paths)
     else:
-        # Like the scrubber, match targets by package and name only.
-        selected_targets = set([target.split("//")[1] for target in targets_json.read_json()["targets"]])
-        is_label_selected = lambda label: "{}:{}".format(label.package, label.name) in selected_targets
+        is_selected = _targets_file_selector(targets_json.read_json())
         contains_focused_targets = None
 
     selected_artifacts = []
@@ -215,7 +270,7 @@ def _select_debug_info_impl(
     if debug_info_tset._tset:
         # The infos of a node come from a single binary, in topological order.
         for infos in debug_info_tset._tset.traverse():
-            for info in _select_debug_infos(infos, is_label_selected):
+            for info in _select_debug_infos(infos, is_selected):
                 is_any_target_selected = True
                 for artifact in info.artifacts:
                     add(artifact)
@@ -294,20 +349,6 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
     json_type = _SelectiveDebuggingJsonType(ctx.attrs.json_type)
     filtering_strategy = _SelectiveDebuggingFilteringStrategy(ctx.attrs.filtering_strategy)
 
-    # process inputs and provide them up the graph with typing
-    include_build_target_patterns = [parse_build_target_pattern(pattern) for pattern in ctx.attrs.include_build_target_patterns]
-    include_regular_expressions = [
-        # TODO(nga): fancy is probably not needed here.
-        regex(expression, fancy = True)
-        for expression in ctx.attrs.include_regular_expressions
-    ]
-    exclude_build_target_patterns = [parse_build_target_pattern(pattern) for pattern in ctx.attrs.exclude_build_target_patterns]
-    exclude_regular_expressions = [
-        # TODO(nga): fancy is probably not needed here.
-        regex(expression, fancy = True)
-        for expression in ctx.attrs.exclude_regular_expressions
-    ]
-
     scrubber = ctx.attrs._apple_tools[AppleToolsInfo].selective_debugging_scrubber
     dsym_allowlist_tool = ctx.attrs._apple_tools[AppleToolsInfo].selective_debugging_dsym_allowlist_tool
 
@@ -333,17 +374,17 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
         fail("Expected json_type to be either `targets` or `spec`.")
     cmd = cmd_args(scrubber, selection_args)
 
-    selection_criteria = _SelectionCriteria(
-        include_build_target_patterns = include_build_target_patterns,
-        include_regular_expressions = include_regular_expressions,
-        exclude_build_target_patterns = exclude_build_target_patterns,
-        exclude_regular_expressions = exclude_regular_expressions,
-        include_path_regular_expressions = [_path_regex(expression) for expression in ctx.attrs.include_regular_expressions],
-        exclude_path_regular_expressions = [_path_regex(expression) for expression in ctx.attrs.exclude_regular_expressions],
+    selection_criteria = _selection_criteria(
+        ctx.attrs.include_build_target_patterns,
+        ctx.attrs.include_regular_expressions,
+        ctx.attrs.exclude_build_target_patterns,
+        ctx.attrs.exclude_regular_expressions,
     )
 
-    def scrub_selected_debug_paths_file(inner_ctx: AnalysisContext, package_names: list[str], output_name: str) -> Artifact:
-        # In the event that _SelectiveDebuggingJsonType was "spec", we expect that `package_names`
+    def scrub_selected_debug_paths_file(inner_ctx: AnalysisContext, filtered_map: dict[Label, list[Artifact]], output_name: str) -> Artifact:
+        package_names = [label.package for label in filtered_map.keys()]
+
+        # In the event that _SelectiveDebuggingJsonType was "spec", we expect that `filtered_map`
         # was already filtered as part of scrubbing the binary in the apple_bundle.
         #
         # See `_maybe_scrub_binary()` in apple_bundle.bzl
@@ -351,14 +392,24 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
             return inner_ctx.actions.write(output_name, sorted(set(package_names)), has_content_based_path = False)
 
         def scrub_selected_debug_paths_action(dynamic_ctx: AnalysisContext, artifacts, outputs):
-            packages = [
-                # "cell//path/to/some/thing:target" -> "path/to/some/thing"
-                target.split("//")[1].split(":")[0]
-                for target in artifacts[targets_json_file].read_json()["targets"]
-            ]
+            targets_json = artifacts[targets_json_file].read_json()
+            if _targets_file_spec(targets_json) == None:
+                packages = [
+                    # "cell//path/to/some/thing:target" -> "path/to/some/thing"
+                    target.split("//")[1].split(":")[0]
+                    for target in targets_json["targets"]
+                ]
+                selected_packages = filter(lambda p: p in packages, package_names)
+            else:
+                is_selected = _targets_file_selector(targets_json)
+                selected_packages = [
+                    label.package
+                    for label, label_artifacts in filtered_map.items()
+                    if is_selected(ArtifactInfo(label = label, artifacts = label_artifacts, tags = []))
+                ]
             dynamic_ctx.actions.write(
                 outputs.values()[0],
-                sorted(set(filter(lambda p: p in packages, package_names))),
+                sorted(set(selected_packages)),
             )
 
         output = inner_ctx.actions.declare_output(output_name, has_content_based_path = False)
@@ -569,7 +620,7 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
             scrub_selected_debug_paths_file = scrub_selected_debug_paths_file,
             generate_dsym_allowlist = generate_dsym_allowlist if filtering_strategy == _SelectiveDebuggingFilteringStrategy("dsym_allowlist") else None,
             select_debug_info = select_debug_info if json_type == _SelectiveDebuggingJsonType("targets") else None,
-            select_dsym_archives = select_dsym_archives if json_type == _SelectiveDebuggingJsonType("spec") and include_regular_expressions else None,
+            select_dsym_archives = select_dsym_archives if json_type == _SelectiveDebuggingJsonType("spec") and ctx.attrs.include_regular_expressions else None,
         ),
         LinkExecutionPreferenceDeterminatorInfo(preference_for_links = preference_for_links),
     ]

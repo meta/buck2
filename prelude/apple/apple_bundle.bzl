@@ -423,19 +423,18 @@ def _get_all_agg_debug_info(
     select_debug_info = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo].select_debug_info if ctx.attrs.selective_debugging else None
     return get_aggregated_debug_info(ctx, all_debug_infos, select_debug_info)
 
-def _maybe_scrub_selected_debug_paths_file(ctx: AnalysisContext, package_names: list[str]) -> Artifact:
+def _maybe_scrub_selected_debug_paths_file(ctx: AnalysisContext, filtered_map: dict[Label, list[Artifact]]) -> Artifact:
     if not ctx.attrs.selective_debugging:
-        return ctx.actions.write(SELECTED_DEBUG_PATH_FILE_NAME, sorted(set(package_names)), has_content_based_path = False)
+        return ctx.actions.write(SELECTED_DEBUG_PATH_FILE_NAME, sorted(set([label.package for label in filtered_map.keys()])), has_content_based_path = False)
 
     selective_debugging_info = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo]
-    return selective_debugging_info.scrub_selected_debug_paths_file(ctx, package_names, SELECTED_DEBUG_PATH_FILE_NAME)
+    return selective_debugging_info.scrub_selected_debug_paths_file(ctx, filtered_map, SELECTED_DEBUG_PATH_FILE_NAME)
 
 def _get_selected_debug_targets_part(ctx: AnalysisContext, agg_debug_info: AggregatedAppleDebugInfo) -> [AppleBundlePart, None]:
     # Only app bundles need this. This file is searched by FBReport via
     # METAGetFocusedDebugPaths() which uses NSBundle URLForResource:
     if ctx.attrs.extension == "app" and agg_debug_info.debug_info.filtered_map:
-        package_names = [label.package for label in agg_debug_info.debug_info.filtered_map.keys()]
-        output = _maybe_scrub_selected_debug_paths_file(ctx, package_names)
+        output = _maybe_scrub_selected_debug_paths_file(ctx, agg_debug_info.debug_info.filtered_map)
         return AppleBundlePart(source = output, destination = AppleBundleDestination("resources"), new_name = SELECTED_DEBUG_PATH_FILE_NAME)
     else:
         return None

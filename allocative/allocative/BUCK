@@ -127,7 +127,7 @@ rust_library(
         "fbsource//third-party/rust:inferno",
         ":testcases",
     ],
-    test_env = {
+    test_run_env = {
         # Test files are relative to `CARGO_MANIFEST_DIR`.
         "CARGO_MANIFEST_DIR": "$(location :testcases)",
     },

@@ -182,6 +182,7 @@ _FBCODE_ONLY_RUST_ATTRS = (
     "skip_autocargo_manifest",
     "strip_mode",
     "test_compatible_with",
+    "test_compile_env",
     "test_contacts",
     "test_deps",
     "test_env",
@@ -219,11 +220,14 @@ def rust_library(
     named_deps = None,
     mapped_srcs = {},
     resources = {},
+    compile_env = None,
     visibility = ["PUBLIC"],
     **kwargs,
 ):
     _unused = (named_deps, visibility)  # @unused
     deps = _fix_deps(deps)
+    if compile_env:
+        kwargs["env"] = compile_env
     mapped_srcs = _maybe_select_map(mapped_srcs, _fix_mapped_srcs)
     resources = _maybe_select_map(resources, _fix_resources)
 
@@ -256,7 +260,7 @@ def rust_binary(name, edition = None, rustc_flags = [], deps = [], resources = {
         **_drop_fbcode_only_rust_attrs(kwargs),
     )
 
-def rust_unittest(name, edition = None, rustc_flags = [], deps = [], resources = {}, env = {}, run_env = {}, visibility = ["PUBLIC"], **kwargs):
+def rust_unittest(name, edition = None, rustc_flags = [], deps = [], resources = {}, env = {}, compile_env = {}, run_env = {}, visibility = ["PUBLIC"], **kwargs):
     deps = _fix_deps(deps)
     resources = _maybe_select_map(resources, _fix_resources)
 
@@ -271,7 +275,7 @@ def rust_unittest(name, edition = None, rustc_flags = [], deps = [], resources =
         rustc_flags = rustc_flags + [_CFG_BUCK_BUILD],
         deps = deps,
         resources = resources,
-        env = _fix_env(env),
+        env = _fix_env(compile_env or env),
         run_env = _fix_env(run_env),
         visibility = visibility,
         **_drop_fbcode_only_rust_attrs(kwargs),

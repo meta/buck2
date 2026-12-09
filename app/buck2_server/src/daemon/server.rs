@@ -148,6 +148,7 @@ use crate::daemon::state::DaemonState;
 use crate::daemon::state::Registrant;
 use crate::file_status::file_status_command;
 use crate::hydration::hydration_command;
+use crate::memory_pressure_restart::wait_for_restart_reason;
 use crate::new_generic::new_generic_command;
 use crate::paging::EvictionGate;
 use crate::paging::cancel_active_page_out;
@@ -436,6 +437,8 @@ pub(crate) struct BuckdServerData {
     start_time: prost_types::Timestamp,
     start_instant: Instant,
     daemon_shutdown: Arc<DaemonShutdown>,
+    /// This daemon runs as a thread inside its only client (`--no-buckd`).
+    in_process: bool,
     daemon_state: Arc<DaemonState>,
     #[allocative(skip)]
     cert_state: CertState,
@@ -882,6 +885,7 @@ impl BuckdServer {
             },
             start_instant: Instant::now(),
             daemon_shutdown,
+            in_process,
             daemon_state: daemon_state.clone(),
             cert_state,
             inactivity_config: inactivity_config.clone(),
@@ -1178,6 +1182,8 @@ impl BuckdServer {
                 )
             });
 
+            let in_process = self.0.in_process;
+            let daemon_age = command_start.duration_since(self.0.start_instant);
             let cancellation = tenant.cancellation.clone();
             let resp = streaming(
                 events,
@@ -1222,7 +1228,47 @@ impl BuckdServer {
                                 total_disk_space_bytes,
                             )?;
 
-                            let res = command.run(&context, dispatch.dupe()).await;
+                            // A restart interrupts this command too, and its client runs it
+                            // again only where commands are restarted.
+                            let restart_reason = async {
+                                if in_process
+                                    || !context.base_context.repo().restart_daemon_on_error
+                                {
+                                    return std::future::pending().await;
+                                }
+                                wait_for_restart_reason(
+                                    &context.buck_settings().daemon.resource_control,
+                                    daemon_age,
+                                    context.base_context.daemon.memory_tracker.as_ref(),
+                                )
+                                .await
+                            };
+                            let res = {
+                                let run = command.run(&context, dispatch.dupe());
+                                futures::pin_mut!(run);
+                                tokio::select! {
+                                    res = &mut run => res,
+                                    reason = restart_reason => {
+                                        // The restart usually takes this command with it
+                                        // before it reaches `finalize`, so the command sends
+                                        // its paging telemetry now, while its client still
+                                        // listens. A command that does finish first sends it
+                                        // again in `finalize`, and its client keeps the later.
+                                        context.emit_paging_summary().await;
+                                        let error = buck2_error!(
+                                            ErrorTag::DaemonRestartMemoryPressure,
+                                            "The buck2 daemon is restarting: {reason}"
+                                        );
+                                        let _reported = tag_error!(
+                                            "daemon_restart_memory_pressure",
+                                            error,
+                                            daemon_restart_requested: true,
+                                            task: false
+                                        );
+                                        run.await
+                                    }
+                                }
+                            };
 
                             // Build failures are reported inside a successful response, so the
                             // command's own result does not say whether a deferred read failed.

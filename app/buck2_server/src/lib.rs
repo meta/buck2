@@ -25,7 +25,6 @@ mod heartbeat_guard;
 mod host_info;
 mod hydration;
 mod jemalloc_stats;
-#[expect(dead_code, reason = "Nothing starts the watch yet")]
 mod memory_pressure_restart;
 mod net_io;
 pub(crate) mod new_generic;

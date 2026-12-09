@@ -120,6 +120,9 @@ enum ErrorTag {
   // The daemon's working directory, its isolation dir unless the daemon is
   // shared, was deleted underneath it, so the daemon needs restarting
   ISOLATION_DIR_DELETED = 525;
+  // The daemon restarted because it was under sustained memory pressure. The
+  // commands the restart interrupted fail with this error.
+  DAEMON_RESTART_MEMORY_PRESSURE = 526;
   // Too large gRPC message.
   GRPC_RESPONSE_MESSAGE_TOO_LARGE = 6;
   // `visibility`, `within_view`.

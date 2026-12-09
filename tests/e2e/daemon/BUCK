@@ -1,4 +1,5 @@
 load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_e2e_test")
+# @oss-disable[end= ]: load("@fbcode_macros//build_defs:python_library.bzl", "python_library")
 
 oncall("build_infra")
 
@@ -11,4 +12,28 @@ buck2_e2e_test(
     test_with_compiled_buck2 = True,
     test_with_deployed_buck2 = False,
     deps = ["//later:lib"],
+)
+
+# @oss-disable[end= ]: python_library(
+    # @oss-disable[end= ]: name = "restart_helpers",
+    # @oss-disable[end= ]: srcs = ["test_restart.py"],
+    # @oss-disable[end= ]: deps = [
+        # @oss-disable[end= ]: "//buck2/tests/e2e_util:utilities",
+        # @oss-disable[end= ]: "//buck2/tests/e2e_util/api:api",
+        # @oss-disable[end= ]: "//later:lib",
+    # @oss-disable[end= ]: ],
+# @oss-disable[end= ]: )
+
+buck2_e2e_test(
+    name = "test_memory_pressure_restart",
+    srcs = ["test_memory_pressure_restart.py"],
+    env = {"TEST_REPO_DATA": "$(location :test_restart_data)/test_restart_data"},
+    require_nano_prelude = True,
+    serialize_test_cases = True,
+    test_with_compiled_buck2 = True,
+    test_with_deployed_buck2 = False,
+    deps = [
+        ":restart_helpers",
+        "//later:lib",
+    ],
 )

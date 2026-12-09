@@ -1470,6 +1470,9 @@ message TargetRuleTypeName {
 message DaemonEventLog {
   // The log's file on the daemon's host.
   string path = 1;
+  // Whether the daemon writes the log at a lower level of compression than a
+  // log is uploaded at, for what uploads the log to compress it again.
+  bool recompressed_for_upload = 2;
 }
 
 // What an invocation record takes from the events that a command emits for

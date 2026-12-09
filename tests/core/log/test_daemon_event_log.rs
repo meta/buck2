@@ -76,6 +76,44 @@ async fn test_daemon_writes_the_event_log(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The size of the window of the zstd stream that the last command's event log is, as its
+/// power of two. A stream has a smaller window the lower the level it is compressed at.
+async fn zstd_window_log(buck: &Buck) -> anyhow::Result<u8> {
+    let path = buck.log(&["path"]).await?;
+    let log = std::fs::read(path.stdout.trim())?;
+    // After the magic number and the frame header descriptor.
+    Ok(10 + (log[5] >> 3))
+}
+
+/// The daemon writes its log at a lower level of compression than the client writes one at,
+/// and says that it does, for the client to have the log compressed again when it is uploaded.
+#[buck_test]
+async fn test_daemon_says_that_its_log_is_recompressed(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&[]).await?;
+    let client_window = zstd_window_log(buck).await?;
+
+    buck.build(&[WRITTEN_BY_DAEMON]).await?;
+    let said = filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "Instant",
+            "data",
+            "DaemonEventLog",
+            "recompressed_for_upload",
+        ],
+    )
+    .await?;
+    assert_eq!(said, [Value::Bool(true)]);
+    let daemon_window = zstd_window_log(buck).await?;
+    assert!(
+        daemon_window < client_window,
+        "the daemon's log has a window of 2^{daemon_window}, the client's of 2^{client_window}"
+    );
+    Ok(())
+}
+
 #[buck_test]
 async fn test_client_writes_the_event_log_unasked(buck: &Buck) -> anyhow::Result<()> {
     buck.build(&[]).await?;

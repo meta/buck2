@@ -55,7 +55,11 @@ impl EventSubscriber for DaemonEventLogUpload {
                 let path = AbsPathBuf::new(&log.path)?;
                 // Kept first: the command waits for the log also if its upload cannot start.
                 self.log = Some(path.clone());
-                self.uploader = start_event_log_uploader(&path, &event.trace_id()?, false)?;
+                self.uploader = start_event_log_uploader(
+                    &path,
+                    &event.trace_id()?,
+                    log.recompressed_for_upload,
+                )?;
             }
         }
         Ok(())
@@ -133,7 +137,7 @@ mod tests {
                 logdir: dir.clone(),
                 command_name: "build".to_owned(),
                 retained_event_logs: 2,
-                recompressed_for_upload: false,
+                recompressed_for_upload: true,
             },
             AbsWorkingDir::unchecked_new(dir),
             Argv {

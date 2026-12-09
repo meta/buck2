@@ -351,13 +351,16 @@ impl DaemonEventLogEvents {
             };
             logs.push(writer(copies, client_ctx, request, start_time, None)?);
         }
+        // The writer is the one task that every event of the command waits for, so it
+        // compresses less, and the client is told to have the log's uploader compress it again.
+        let recompressed_for_upload = true;
         let log = EventLogFiles::Command {
             logdir: paths
                 .buck_out_path()
                 .join(ForwardRelativePath::unchecked_new("log")),
             command_name: client_ctx.command_name.clone(),
             retained_event_logs: settings.event_log.retained_logs(),
-            recompressed_for_upload: false,
+            recompressed_for_upload,
         };
         let written_bytes = Some(self.queue.written_bytes.dupe());
         logs.push(writer(log, client_ctx, request, start_time, written_bytes)?);
@@ -383,7 +386,10 @@ impl DaemonEventLogEvents {
         let writer = Writer::new(Logs::new(logs, &self.soft_errors), &trace_id);
         tokio::spawn(write_events(writer, self, active));
 
-        Ok(buck2_data::DaemonEventLog { path })
+        Ok(buck2_data::DaemonEventLog {
+            path,
+            recompressed_for_upload,
+        })
     }
 
     /// Waits for what is queued and appends it to `batch`. Returns false once no more can be
@@ -686,7 +692,7 @@ mod tests {
             logdir: dir,
             command_name: "build".to_owned(),
             retained_event_logs: 2,
-            recompressed_for_upload: false,
+            recompressed_for_upload: true,
         };
         let written_bytes = Some(events.queue.written_bytes.dupe());
         let request = DaemonEventLogRequest::default();

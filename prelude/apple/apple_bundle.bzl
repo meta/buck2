@@ -30,12 +30,14 @@ load(
     "swift_dynamic_replacement_targets_info",
     "write_swift_dynamic_replacement_targets",
 )
+load("@prelude//apple/swift:swift_toolchain_types.bzl", "SwiftToolchainInfo")
 load("@prelude//apple/user:apple_selected_debug_path_file.bzl", "SELECTED_DEBUG_PATH_FILE_NAME")
 load(
     "@prelude//apple/user:apple_selective_debugging.bzl",
     "AppleSelectedDebugInfo",  # @unused Used as a type
     "AppleSelectedDsymArchives",  # @unused Used as a type
     "AppleSelectiveDebuggingInfo",
+    "get_debug_support_files",
 )
 load("@prelude//apple/validation:required_reasons.bzl", "get_required_reasons_validator_output")
 load("@prelude//apple/validation:swiftmodule_change_analysis.bzl", "get_swiftmodule_change_analysis_output")
@@ -622,22 +624,65 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
         DefaultInfo(default_output = extended_dsym_info, other_outputs = extended_dsym_json_info.outputs),
     ]
 
+    swift_toolchain_info = ctx.attrs._apple_toolchain.get(SwiftToolchainInfo)
+    # The SDKs of the bundle and of the bundles it contains (e.g. a watch app).
+    sdk_debug_info_tset = make_artifact_tset(
+        actions = ctx.actions,
+        children = ([swift_toolchain_info.sdk_debug_info] if swift_toolchain_info and swift_toolchain_info.sdk_debug_info else [])
+        + [info.sdk_debug_info_tset for info in deps_debuggable_infos if info.sdk_debug_info_tset],
+    )
+
     # `[debug]` and `[focused-debug]` let a debugger pick all the debug info or
     # the selected part, whatever the configuration. Their output lists the
-    # dSYMs like `[extended-dsym-info]`.
+    # dSYMs like `[extended-dsym-info]`, and the files to have on disk next to
+    # them (`support_files`, the path of a file listing them).
+    full_binary_debuggable_info = binary_outputs.full_debuggable_info or binary_outputs.debuggable_info
+    full_debug_info_tset = (
+        make_artifact_tset(
+            actions = ctx.actions,
+            label = ctx.label,
+            children = ([full_binary_debuggable_info.debug_info_tset] if full_binary_debuggable_info else [])
+            + [info.full_debug_info_tset if info.full_debug_info_tset != None else info.debug_info_tset for info in deps_debuggable_infos],
+        )
+        if has_full_dsyms
+        else None
+    )
     if not has_only_selected_dsyms:
+        full_support_files = get_debug_support_files(
+            ctx,
+            [full_debug_info_tset or aggregated_debug_info.debug_info.debug_info_tset],
+            sdk_debug_info_tset,
+            "debug_support_files",
+        )
         full_dsym_json_info = get_apple_dsym_info_json(full_binary_dsym_artifacts, full_dep_dsym_artifacts)
         sub_targets[DEBUG_SUBTARGET] = [
             DefaultInfo(
-                default_output = ctx.actions.write_json("debug.json", full_dsym_json_info.json_object, pretty = True, has_content_based_path = False),
-                other_outputs = full_dsym_json_info.outputs,
+                default_output = ctx.actions.write_json(
+                    "debug.json",
+                    full_dsym_json_info.json_object | {"support_files": full_support_files.paths},
+                    pretty = True,
+                    has_content_based_path = False,
+                ),
+                other_outputs = full_dsym_json_info.outputs + [full_support_files.artifacts],
             ),
         ]
     if binary_outputs.dsym_allowlist:
+        focused_support_files = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo].select_support_files(
+            ctx,
+            ([binary_outputs.debuggable_info.debug_info_tset] if binary_outputs.debuggable_info else [])
+            + [info.debug_info_tset for info in deps_debuggable_infos],
+            sdk_debug_info_tset,
+            "focused_debug_support_files",
+        )
         sub_targets[FOCUSED_DEBUG_SUBTARGET] = [
             DefaultInfo(
-                default_output = ctx.actions.write_json("focused-debug.json", extended_dsym_json_info.json_object, pretty = True, has_content_based_path = False),
-                other_outputs = extended_dsym_json_info.outputs,
+                default_output = ctx.actions.write_json(
+                    "focused-debug.json",
+                    extended_dsym_json_info.json_object | {"support_files": focused_support_files.paths},
+                    pretty = True,
+                    has_content_based_path = False,
+                ),
+                other_outputs = extended_dsym_json_info.outputs + [focused_support_files.artifacts],
             ),
         ]
 
@@ -759,6 +804,8 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
                 selective_metadata = all_selective_metadata,
                 full_dsyms = full_binary_dsym_artifacts + full_dep_dsym_artifacts if has_full_dsyms else None,
                 has_only_selected_dsyms = has_only_selected_dsyms,
+                full_debug_info_tset = full_debug_info_tset,
+                sdk_debug_info_tset = sdk_debug_info_tset,
             ),
             InstallInfo(
                 installer = ctx.attrs._apple_toolchain[AppleToolchainInfo].installer,

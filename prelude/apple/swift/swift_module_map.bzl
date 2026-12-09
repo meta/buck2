@@ -14,10 +14,13 @@ load(
 )
 load(":swift_toolchain_types.bzl", "SwiftCompiledModuleTset")
 
+# The suffix of the names of the Swift module maps of a module.
+SWIFT_MODULE_MAP_SUFFIX = ".swift_module_map.json"
+
 def write_swift_module_map_with_deps(ctx: AnalysisContext, module_name: str, all_deps: SwiftCompiledModuleTset) -> (Artifact, ArgLike):
     uses_content_based_paths = get_uses_content_based_paths(ctx)
     artifact = ctx.actions.declare_output(
-        module_name + ".swift_module_map.json",
+        module_name + SWIFT_MODULE_MAP_SUFFIX,
         has_content_based_path = uses_content_based_paths,
     )
     args = ctx.actions.write_json(
@@ -31,7 +34,7 @@ def write_swift_module_map_with_deps(ctx: AnalysisContext, module_name: str, all
     # This happens when there's different execution platforms across
     # `apple_library()` targets. For more info, see `get_swift_interface_anon_targets()`.
     deduplicated_artifact = ctx.actions.declare_output(
-        module_name + ".deduplicated.swift_module_map.json",
+        module_name + ".deduplicated" + SWIFT_MODULE_MAP_SUFFIX,
         has_content_based_path = uses_content_based_paths,
     )
     ctx.actions.run(

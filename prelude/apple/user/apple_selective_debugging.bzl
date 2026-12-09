@@ -13,6 +13,7 @@ load(
     "ArtifactTSet",
 )
 load("@prelude//apple:apple_toolchain_types.bzl", "AppleToolchainInfo", "AppleToolsInfo")
+load("@prelude//apple/swift:swift_module_map.bzl", "SWIFT_MODULE_MAP_SUFFIX")
 load(
     "@prelude//linking:execution_preference.bzl",
     "LinkExecutionPreference",
@@ -71,13 +72,13 @@ AppleSelectiveDebuggingInfo = provider(
         "select_dsym_archives": provider_field(typing.Callable | None, default = None),
         # Takes the context, the `ArtifactTSet`s of the binary of a bundle and of
         # the bundles it contains, the `ArtifactTSet` of the SDKs and an output
-        # name, and returns the `AppleDebugSupportFiles` of the selected targets.
-        # Each `ArtifactTSet` is traversed in topological order, keeping the Swift
-        # and Clang modules after a selected Swift target, like `filter`. The
-        # selection is by label and object path: a target only an include regular
-        # expression on an archive member selects gets no support files, nor do
-        # the Clang modules it needs unless a selected Swift target comes before
-        # them, though the dSYMs have its debug info.
+        # name, and returns the `AppleDebugSupportFiles` of the selected targets:
+        # their own Clang modules and modulemaps, those named by the Swift module
+        # maps of the selected Swift targets, and, for a selected Swift target
+        # without a module map, those of the Swift and Clang modules after it in
+        # topological order, like `filter`. The selection is by label and object
+        # path: a target only an include regular expression on an archive member
+        # selects gets no support files, though the dSYMs have its debug info.
         "select_support_files": provider_field(typing.Callable),
         # Only `[focused-debug]` gets the selected debug info, see the attribute.
         "focused_debug_only": provider_field(bool, default = False),
@@ -223,6 +224,16 @@ def _targets_file_spec(targets_json: dict[str, typing.Any]) -> dict[str, list[st
         fail("A targets file can have either `targets` or `spec`, not both")
     return spec
 
+# Whether a targets file selects every target: a spec without criteria does.
+def _selects_every_target(targets_json: dict[str, typing.Any]) -> bool:
+    spec = _targets_file_spec(targets_json)
+    return spec != None and not (
+        spec["include_build_target_patterns"]
+        or spec["include_regular_expressions"]
+        or spec["exclude_build_target_patterns"]
+        or spec["exclude_regular_expressions"]
+    )
+
 # Returns a function which tells whether an `ArtifactInfo` holds the debug info
 # of a target a targets file selects: one of its `targets`, matched by package
 # and name like the scrubber, or a target its `spec` selects, matched as a spec
@@ -358,23 +369,35 @@ def _select_dsym_archives_impl(
     actions.write_json(metadata, _generate_metadata_json_object(is_any_selected_target_linked or bool(selected_artifacts)), pretty = True)
     return []
 
+def _write_support_files(actions: AnalysisActions, support_artifacts: list[Artifact], artifacts: OutputArtifact, paths: OutputArtifact):
+    support_artifacts = list(set(support_artifacts))
+    entries = {"{}_{}".format(index, artifact.basename): artifact for index, artifact in enumerate(support_artifacts)}
+    entries[_SUPPORT_PATHS_FILE_NAME] = actions.write(paths, support_artifacts)
+    actions.symlinked_dir(artifacts, entries)
+
+def _get_support_artifacts(infos: list[ArtifactInfo]) -> list[Artifact]:
+    return [artifact for info in infos for artifact in info.artifacts if artifact.extension in _SUPPORT_FILE_EXTENSIONS]
+
 def _select_support_files_impl(
     actions: AnalysisActions,
     debug_info_tsets: list[ArtifactTSet],
     sdk_debug_info_tset: ArtifactTSet,
+    selection: dict[str, typing.Any] | None,
     targets_json: ArtifactValue | None,
     artifacts: OutputArtifact,
     paths: OutputArtifact,
 ) -> list[Provider]:
-    is_selected = _targets_file_selector(targets_json.read_json()) if targets_json else None
-    selected_artifacts = []
-    seen = set()
+    selection = targets_json.read_json() if targets_json else selection
+    is_selected = _targets_file_selector(selection) if selection and not _selects_every_target(selection) else None
+    sdk_artifacts = (
+        [artifact for infos in sdk_debug_info_tset._tset.traverse() for info in infos for artifact in info.artifacts] if sdk_debug_info_tset._tset else []
+    )
 
-    def add(artifact: Artifact):
-        if artifact not in seen:
-            seen.add(artifact)
-            selected_artifacts.append(artifact)
-
+    all_support_artifacts = []
+    candidates = []
+    module_maps = []
+    own = []
+    fallback = []
     for debug_info_tset in debug_info_tsets:
         if not debug_info_tset._tset:
             continue
@@ -382,20 +405,85 @@ def _select_support_files_impl(
         # In topological order, as `filter` traverses it, so that the Swift and
         # Clang modules of a selected target come after it.
         infos = [info for node_infos in debug_info_tset._tset.traverse(ordering = "topological") for info in node_infos]
-        for info in _select_debug_infos(infos, is_selected) if is_selected else infos:
-            for artifact in info.artifacts:
-                if artifact.extension in _SUPPORT_FILE_EXTENSIONS:
-                    add(artifact)
-    if sdk_debug_info_tset._tset:
-        for infos in sdk_debug_info_tset._tset.traverse():
-            for info in infos:
-                for artifact in info.artifacts:
-                    add(artifact)
+        if not is_selected:
+            all_support_artifacts.extend(_get_support_artifacts(infos))
+            continue
 
-    entries = {"{}_{}".format(index, artifact.basename): artifact for index, artifact in enumerate(selected_artifacts)}
-    entries[_SUPPORT_PATHS_FILE_NAME] = actions.write(paths, selected_artifacts)
-    actions.symlinked_dir(artifacts, entries)
+        # A selected target needs its own Clang modules (e.g. the underlying
+        # module of a mixed Swift target), and a selected Swift target those of
+        # its Swift module map, which its Clang debug info carries. Without one
+        # (no explicit modules), take those of the Swift and Clang modules after
+        # it, like `[debuginfo]`. The candidates are grouped by info, which
+        # holds a Clang module with the modulemaps it was built from.
+        candidates.extend([group for group in [_get_support_artifacts([info]) for info in infos] if group])
+        swift_labels = set()
+        module_map_labels = set()
+        for info in infos:
+            if not is_selected(info):
+                continue
+            own.extend(_get_support_artifacts([info]))
+            info_module_maps = [artifact for artifact in info.artifacts if artifact.basename.endswith(SWIFT_MODULE_MAP_SUFFIX)]
+            if info_module_maps:
+                module_maps.extend(info_module_maps)
+                module_map_labels.add(info.label)
+            if lazy.is_any(lambda artifact: artifact.extension == ".swiftmodule", info.artifacts):
+                swift_labels.add(info.label)
+        no_module_map_labels = set([label for label in swift_labels if label not in module_map_labels])
+        if no_module_map_labels:
+            fallback.extend(_get_support_artifacts(_select_debug_infos(infos, lambda info: info.label in no_module_map_labels)))
+
+    if not is_selected:
+        _write_support_files(actions, all_support_artifacts + sdk_artifacts, artifacts, paths)
+    elif module_maps:
+        actions.dynamic_output_new(
+            _select_support_files_with_module_maps(
+                artifacts = artifacts,
+                candidates = candidates,
+                extra = own + fallback + sdk_artifacts,
+                module_maps = list(set(module_maps)),
+                paths = paths,
+            ),
+        )
+    else:
+        _write_support_files(actions, own + fallback + sdk_artifacts, artifacts, paths)
     return []
+
+def _select_support_files_with_module_maps_impl(
+    actions: AnalysisActions,
+    candidates: list[list[Artifact]],
+    extra: list[Artifact],
+    module_maps: list[ArtifactValue],
+    artifacts: OutputArtifact,
+    paths: OutputArtifact,
+) -> list[Provider]:
+    pcm_names = set()
+    for module_map in module_maps:
+        for module in module_map.read_json():
+            path = module.get("clangModulePath")
+            if path:
+                pcm_names.add(path.rsplit("/", 1)[-1])
+
+    # Every `.pcm` is named after its module, at the root of the outputs of the
+    # target that builds it, so the name is all that tells them apart. The
+    # modulemaps are matched through the Clang module they were built with:
+    # many have the same name (e.g. `swift-extended.modulemap`).
+    def is_named(artifact: Artifact) -> bool:
+        return artifact.extension == ".pcm" and artifact.basename in pcm_names
+
+    selected = [artifact for group in candidates if lazy.is_any(is_named, group) for artifact in group]
+    _write_support_files(actions, selected + extra, artifacts, paths)
+    return []
+
+_select_support_files_with_module_maps = dynamic_actions(
+    impl = _select_support_files_with_module_maps_impl,
+    attrs = {
+        "artifacts": dynattrs.output(),
+        "candidates": dynattrs.value(list[list[Artifact]]),
+        "extra": dynattrs.value(list[Artifact]),
+        "module_maps": dynattrs.list(dynattrs.artifact_value()),
+        "paths": dynattrs.output(),
+    },
+)
 
 _select_support_files = dynamic_actions(
     impl = _select_support_files_impl,
@@ -404,13 +492,15 @@ _select_support_files = dynamic_actions(
         "debug_info_tsets": dynattrs.value(list[ArtifactTSet]),
         "paths": dynattrs.output(),
         "sdk_debug_info_tset": dynattrs.value(ArtifactTSet),
+        "selection": dynattrs.value(dict[str, typing.Any] | None),
         "targets_json": dynattrs.option(dynattrs.artifact_value()),
     },
 )
 
 # Returns the files a debugger reads from disk next to the dSYMs of the debug
-# info in `debug_info_tsets`, one per binary or contained bundle. With
-# `targets_json_file`, only those of the targets it selects, see
+# info in `debug_info_tsets`, one per binary or contained bundle. With a
+# selection (`targets_json_file`, or the content of a targets file as
+# `selection`), only those of the targets it selects, see
 # `_targets_file_selector()`. `sdk_debug_info_tset` holds the SDKs.
 def get_debug_support_files(
     ctx: AnalysisContext,
@@ -418,6 +508,7 @@ def get_debug_support_files(
     sdk_debug_info_tset: ArtifactTSet,
     output_name: str,
     targets_json_file: Artifact | None = None,
+    selection: dict[str, typing.Any] | None = None,
 ) -> AppleDebugSupportFiles:
     artifacts = ctx.actions.declare_output(output_name, dir = True, has_content_based_path = False)
     paths = ctx.actions.declare_output(output_name + ".paths", has_content_based_path = False)
@@ -427,6 +518,7 @@ def get_debug_support_files(
             debug_info_tsets = debug_info_tsets,
             paths = paths.as_output(),
             sdk_debug_info_tset = sdk_debug_info_tset,
+            selection = selection,
             targets_json = targets_json_file,
         ),
     )
@@ -467,6 +559,7 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
     dsym_allowlist_tool = ctx.attrs._apple_tools[AppleToolsInfo].selective_debugging_dsym_allowlist_tool
 
     targets_json_file = None
+    spec_selection = None
     selection_args = cmd_args()
     if json_type == _SelectiveDebuggingJsonType("targets"):
         targets_json_file = ctx.attrs.targets_json_file or ctx.actions.write_json("targets.json", {"targets": []}, has_content_based_path = False)
@@ -481,6 +574,7 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
             "include_build_target_patterns": ctx.attrs.include_build_target_patterns,
             "include_regular_expressions": ctx.attrs.include_regular_expressions,
         }
+        spec_selection = json_data
         spec_file = ctx.actions.write_json("selective_debugging_spec.json", json_data, has_content_based_path = False)
         selection_args.add("--spec-file")
         selection_args.add(spec_file)
@@ -735,13 +829,15 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
             generate_dsym_allowlist = generate_dsym_allowlist if filtering_strategy == _SelectiveDebuggingFilteringStrategy("dsym_allowlist") else None,
             select_debug_info = select_debug_info if json_type == _SelectiveDebuggingJsonType("targets") else None,
             select_dsym_archives = select_dsym_archives if json_type == _SelectiveDebuggingJsonType("spec") and ctx.attrs.include_regular_expressions else None,
-            # With a spec, the debug info was filtered at analysis time.
+            # With a spec, the debug info was filtered at analysis time; the
+            # criteria select again within it.
             select_support_files = lambda inner_ctx, debug_info_tsets, sdk_debug_info_tset, output_name: get_debug_support_files(
                 inner_ctx,
                 debug_info_tsets,
                 sdk_debug_info_tset,
                 output_name,
-                targets_json_file if json_type == _SelectiveDebuggingJsonType("targets") else None,
+                targets_json_file = targets_json_file if json_type == _SelectiveDebuggingJsonType("targets") else None,
+                selection = {"spec": spec_selection} if json_type == _SelectiveDebuggingJsonType("spec") else None,
             ),
             focused_debug_only = ctx.attrs.focused_debug_only,
         ),

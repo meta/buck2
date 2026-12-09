@@ -384,7 +384,7 @@ ksp = { id = "com.google.devtools.ksp", version = "2.1.0-1.0.29" }
             out = Path(d)
             stale = out / "g" / "old" / "BUCK"
             stale.parent.mkdir(parents=True)
-            stale.write_text(m.HEADER.format(deps="x"))
+            stale.write_text(m.HEADER.format(deps="x", out="libs", package="//libs"))
             mine = out / "hand" / "BUCK"
             mine.parent.mkdir(parents=True)
             mine.write_text("# written by hand\n")

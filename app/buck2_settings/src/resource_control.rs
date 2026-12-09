@@ -12,8 +12,8 @@ use buck2_settings_derive::buck_settings_section;
 
 /// The cgroups the daemon and its actions run in, and what happens under
 /// memory pressure. Linux only.
-// Every key keeps its buckconfig fallback: these are set in repositories, by
-// CI, and in local configs.
+// Every key that had a buckconfig keeps it as a fallback: these are set in
+// repositories, by CI, and in local configs.
 #[buck_settings_section(name = "resource_control", version = 1, scope = daemon)]
 pub struct ResourceControl {
     /// `off`, `if_available` (when systemd can provide a cgroup) or
@@ -129,4 +129,97 @@ pub struct ResourceControl {
         overridable_in(CommandLine, LocalSettings)
     )]
     version_gated_default_status: Option<String>,
+    /// Whether the daemon is replaced when memory pressure reaches
+    /// `memory_pressure_restart_percent`, whatever the command is doing. Only
+    /// where `restart_max_actions_memory_percent` allows it, once the command
+    /// has run for `memory_pressure_restart_min_command_secs`, and never for
+    /// a command that started before the daemon was
+    /// `memory_pressure_restart_min_daemon_age_secs` old.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    restart_on_memory_pressure: Option<bool>,
+    /// The least memory pressure: the percentage of the last 60 seconds in
+    /// which every task of the daemon and its actions was stalled waiting for
+    /// memory.
+    #[setting(
+        internal_default = 50,
+        oss_default = 50,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    memory_pressure_restart_percent: Option<u64>,
+    /// How long, in seconds, a command has to have run for
+    /// `restart_on_memory_pressure` to apply to it. The pressure is an average
+    /// over the last 60 seconds: earlier in a command, it is mostly the
+    /// pressure from before the command started.
+    #[setting(
+        internal_default = 60,
+        oss_default = 60,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    memory_pressure_restart_min_command_secs: Option<u64>,
+    /// How old, in seconds, the daemon has to be when a command starts for
+    /// `restart_on_memory_pressure` to apply to that command. A command that
+    /// is run again after a restart starts on a new daemon, and fails if that
+    /// one restarts too.
+    #[setting(
+        internal_default = 600,
+        oss_default = 600,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    memory_pressure_restart_min_daemon_age_secs: Option<u64>,
+    /// The daemon is replaced for memory pressure only while its actions hold
+    /// under this percentage of the memory of the daemon and its actions
+    /// together, counting what is in swap. A restart frees the daemon's
+    /// memory, and the commands it interrupts run their actions again. A
+    /// share that cannot be read counts as 100, which only a limit above 100
+    /// lets through.
+    #[setting(
+        internal_default = 20,
+        oss_default = 20,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    restart_max_actions_memory_percent: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::BuckSettings;
+    use crate::parser::resolve_setting_flags;
+    use crate::parser::table;
+
+    #[test]
+    fn test_memory_pressure_restart_settings() -> buck2_error::Result<()> {
+        let resource_control = BuckSettings::empty().daemon.resource_control;
+        assert!(resource_control.restart_on_memory_pressure());
+        assert_eq!(resource_control.memory_pressure_restart_percent(), 50);
+        assert_eq!(
+            resource_control.memory_pressure_restart_min_command_secs(),
+            60
+        );
+        assert_eq!(
+            resource_control.memory_pressure_restart_min_daemon_age_secs(),
+            600
+        );
+        assert_eq!(resource_control.restart_max_actions_memory_percent(), 20);
+
+        let settings = resolve_setting_flags(vec![table(
+            "[resource_control]\nrestart_on_memory_pressure = false\nmemory_pressure_restart_percent = 70\nmemory_pressure_restart_min_command_secs = 9\nmemory_pressure_restart_min_daemon_age_secs = 5\nrestart_max_actions_memory_percent = 100",
+        )])?;
+        let resource_control = &settings.daemon.resource_control;
+        assert!(!resource_control.restart_on_memory_pressure());
+        assert_eq!(resource_control.memory_pressure_restart_percent(), 70);
+        assert_eq!(
+            resource_control.memory_pressure_restart_min_command_secs(),
+            9
+        );
+        assert_eq!(
+            resource_control.memory_pressure_restart_min_daemon_age_secs(),
+            5
+        );
+        assert_eq!(resource_control.restart_max_actions_memory_percent(), 100);
+        Ok(())
+    }
 }

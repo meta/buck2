@@ -10,6 +10,7 @@
 
 use std::borrow::Cow;
 use std::slice;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use allocative::Allocative;
@@ -38,7 +39,7 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::InputProperties;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::buck2_env;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::soft_error;
 use buck2_error::BuckErrorOptionContext;
@@ -405,8 +406,9 @@ impl Action for WriteAction {
         &self.output
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("write")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("write"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {

@@ -11,6 +11,7 @@
 use std::borrow::Cow;
 use std::slice;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -28,7 +29,7 @@ use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::FileMetadata;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_common::io::trace::TracingIoProvider;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::soft_error;
 use buck2_data::cas_artifact_stage::Phase;
@@ -589,8 +590,9 @@ impl Action for CasArtifactAction {
         &self.output
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("cas_artifact")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("cas_artifact"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {

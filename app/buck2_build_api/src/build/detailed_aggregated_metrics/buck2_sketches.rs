@@ -482,7 +482,6 @@ mod tests {
     use buck2_artifact::artifact::build_artifact::BuildArtifact;
     use buck2_common::file_ops::metadata::FileMetadata;
     use buck2_core::category::Category;
-    use buck2_core::category::CategoryRef;
     use buck2_core::configuration::data::ConfigurationData;
     use buck2_core::deferred::key::DeferredHolderKey;
     use buck2_core::execution_types::executor_config::CommandExecutorConfig;
@@ -572,7 +571,7 @@ mod tests {
             Self {
                 inputs: BoxSliceSet::from(inputs),
                 outputs: BoxSliceSet::from(outputs),
-                category: Category::new("test".to_owned()).unwrap(),
+                category: Category::new("test").unwrap(),
                 identifier,
                 count_inputs_calls: false,
             }
@@ -601,8 +600,8 @@ mod tests {
             &self.outputs.as_slice()[0]
         }
 
-        fn category(&self) -> CategoryRef<'_> {
-            self.category.as_ref()
+        fn category(&self) -> Category {
+            self.category
         }
 
         fn identifier(&self) -> Option<&str> {

@@ -9,6 +9,7 @@
  */
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -24,7 +25,7 @@ use buck2_build_api::actions::execute::action_executor::ActionExecutionMetadata;
 use buck2_build_api::actions::execute::action_executor::ActionOutputs;
 use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_signals::env::WaitingData;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_error::BuckErrorOptionContext;
 use buck2_execute::artifact_utils::ArtifactValueBuilder;
@@ -151,8 +152,9 @@ impl Action for CopyAction {
         self.output()
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("copy")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> = LazyLock::new(|| Category::builtin("copy"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {

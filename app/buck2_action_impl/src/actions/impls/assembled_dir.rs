@@ -9,6 +9,7 @@
  */
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -26,7 +27,7 @@ use buck2_build_api::artifact_groups::ArtifactGroup;
 use buck2_build_api::interpreter::rule_defs::artifact::associated::AssociatedArtifacts;
 use buck2_build_api::interpreter::rule_defs::artifact::starlark_artifact_like::StarlarkArtifactView;
 use buck2_build_signals::env::WaitingData;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
@@ -85,10 +86,14 @@ pub(crate) enum DirActionCategory {
 }
 
 impl DirActionCategory {
-    fn as_str(self) -> &'static str {
+    fn category(self) -> Category {
+        static SYMLINKED_DIR: LazyLock<Category> =
+            LazyLock::new(|| Category::builtin("symlinked_dir"));
+        static ASSEMBLED_DIR: LazyLock<Category> =
+            LazyLock::new(|| Category::builtin("assembled_dir"));
         match self {
-            DirActionCategory::SymlinkedDir => "symlinked_dir",
-            DirActionCategory::AssembledDir => "assembled_dir",
+            DirActionCategory::SymlinkedDir => *SYMLINKED_DIR,
+            DirActionCategory::AssembledDir => *ASSEMBLED_DIR,
         }
     }
 }
@@ -281,8 +286,8 @@ impl Action for AssembledDirAction {
         self.output()
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new(self.category.as_str())
+    fn category(&self) -> Category {
+        self.category.category()
     }
 
     fn identifier(&self) -> Option<&str> {

@@ -9,6 +9,7 @@
  */
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use allocative::Allocative;
@@ -29,7 +30,7 @@ use buck2_build_api::interpreter::rule_defs::cmd_args::WriteToFileMacroVisitor;
 use buck2_build_api::interpreter::rule_defs::resolved_macro::ResolvedMacro;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_error::BuckErrorOptionContext;
@@ -163,8 +164,10 @@ impl Action for WriteMacrosToFileAction {
         &self.outputs[0]
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new("write_macros_to_file")
+    fn category(&self) -> Category {
+        static CATEGORY: LazyLock<Category> =
+            LazyLock::new(|| Category::builtin("write_macros_to_file"));
+        *CATEGORY
     }
 
     fn identifier(&self) -> Option<&str> {

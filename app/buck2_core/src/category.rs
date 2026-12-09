@@ -44,7 +44,14 @@ use strong_hash::StrongHash;
 )]
 struct CategoryData(String);
 
-interner!(CATEGORY_INTERNER, BuckHasher, CategoryData, String);
+interner!(
+    CATEGORY_INTERNER,
+    BuckHasher,
+    CategoryData,
+    String,
+    str,
+    CategoryStrRef
+);
 
 /// A category, representing a family of actions.
 #[derive(
@@ -61,23 +68,26 @@ interner!(CATEGORY_INTERNER, BuckHasher, CategoryData, String);
 )]
 pub struct Category(Intern<CategoryData>);
 
-// TODO(dcssiva): remove CategoryRef because Category has a cheap Copy
-#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq, Hash, derive_more::Display)]
-pub struct CategoryRef<'a>(&'a str);
-
 impl Category {
-    pub fn new(s: String) -> buck2_error::Result<Self> {
-        CategoryRef::new(&s)?;
-        Ok(Category(CATEGORY_INTERNER.intern(s)))
+    pub fn new(s: &str) -> buck2_error::Result<Self> {
+        static CATEGORY_REGEX: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new("^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$").unwrap());
+
+        if !CATEGORY_REGEX.is_match(s) {
+            return Err(CategoryParseError::NotSnakeCase(s.to_owned()).into());
+        }
+        Ok(Category(CATEGORY_INTERNER.intern(CategoryStrRef(s))))
+    }
+
+    /// A category buck2 itself names, such as `copy`. Panics on a name that
+    /// is not snake case: that is a bug in buck2, not user input.
+    pub fn builtin(s: &'static str) -> Self {
+        Self::new(s).unwrap_or_else(|e| panic!("{e:#}"))
     }
 
     /// Returns a string representation of this category.
     pub fn as_str(&self) -> &str {
         self.0.0.as_str()
-    }
-
-    pub fn as_ref(&self) -> CategoryRef<'_> {
-        CategoryRef(self.0.0.as_str())
     }
 }
 
@@ -96,31 +106,6 @@ impl<'de> PagableDeserialize<'de> for Category {
     }
 }
 
-impl<'a> CategoryRef<'a> {
-    pub fn unchecked_new(s: &'a str) -> Self {
-        CategoryRef(s)
-    }
-
-    pub fn as_str(self) -> &'a str {
-        self.0
-    }
-
-    pub fn new(s: &'a str) -> buck2_error::Result<Self> {
-        static CATEGORY_REGEX: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new("^[a-z][a-z0-9]*(_[a-z][a-z0-9]*)*$").unwrap());
-
-        if !CATEGORY_REGEX.is_match(s) {
-            Err(CategoryParseError::NotSnakeCase(s.to_owned()).into())
-        } else {
-            Ok(CategoryRef(s))
-        }
-    }
-
-    pub fn to_owned(self) -> Category {
-        Category(CATEGORY_INTERNER.intern(self.0.to_owned()))
-    }
-}
-
 #[derive(Debug, buck2_error::Error)]
 #[buck2(input)]
 enum CategoryParseError {
@@ -132,21 +117,21 @@ enum CategoryParseError {
 
 #[cfg(test)]
 mod tests {
-    use super::CategoryRef;
+    use super::Category;
 
     #[test]
     fn valid_categories() {
-        CategoryRef::new("valid_category").unwrap();
-        CategoryRef::new("valid_category_with_numbers10").unwrap();
-        CategoryRef::new("singleword").unwrap();
+        Category::new("valid_category").unwrap();
+        Category::new("valid_category_with_numbers10").unwrap();
+        Category::new("singleword").unwrap();
     }
 
     #[test]
     fn invalid_categories() {
-        CategoryRef::new("_leading_underscore").unwrap_err();
-        CategoryRef::new("NotSnakeCase").unwrap_err();
-        CategoryRef::new("Not_Snake_Case").unwrap_err();
-        CategoryRef::new("contains_4_number").unwrap_err();
-        CategoryRef::new("trailing_underscore_").unwrap_err();
+        Category::new("_leading_underscore").unwrap_err();
+        Category::new("NotSnakeCase").unwrap_err();
+        Category::new("Not_Snake_Case").unwrap_err();
+        Category::new("contains_4_number").unwrap_err();
+        Category::new("trailing_underscore_").unwrap_err();
     }
 }

@@ -57,7 +57,7 @@ use buck2_common::file_ops::testing::TestFileOps;
 use buck2_common::http::SetHttpClient;
 use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::dice::inject_legacy_config_for_test;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::cells::CellResolver;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::cells::cell_root_path::CellRootPathBuf;
@@ -291,7 +291,7 @@ async fn test_get_action_for_artifact() -> buck2_error::Result<()> {
             buck_mut_insertion_set![],
             buck_mut_insertion_set![build_artifact.dupe()],
             vec![],
-            CategoryRef::new("fake_action").unwrap().to_owned(),
+            Category::new("fake_action").unwrap(),
             None,
         )),
     );
@@ -329,7 +329,7 @@ async fn test_build_action() -> buck2_error::Result<()> {
             buck_mut_insertion_set![],
             buck_mut_insertion_set![build_artifact.dupe()],
             vec!["foo".to_owned(), "cmd".to_owned()],
-            CategoryRef::new("fake_action").unwrap().to_owned(),
+            Category::new("fake_action").unwrap(),
             None,
         )),
     );
@@ -380,7 +380,7 @@ async fn test_build_artifact() -> buck2_error::Result<()> {
             buck_mut_insertion_set![],
             buck_mut_insertion_set![build_artifact.dupe()],
             vec!["bar".to_owned(), "cmd".to_owned()],
-            CategoryRef::new("fake_action").unwrap().to_owned(),
+            Category::new("fake_action").unwrap(),
             None,
         )),
     );
@@ -428,7 +428,7 @@ async fn test_ensure_artifact_build_artifact() -> buck2_error::Result<()> {
             buck_mut_insertion_set![],
             buck_mut_insertion_set![build_artifact.dupe()],
             vec!["ensure".to_owned(), "cmd".to_owned()],
-            CategoryRef::new("fake_action").unwrap().to_owned(),
+            Category::new("fake_action").unwrap(),
             None,
         )),
     );

@@ -31,7 +31,7 @@ use buck2_build_api::interpreter::rule_defs::command_executor_config::parse_meta
 use buck2_build_api::interpreter::rule_defs::context::AnalysisActions;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::run_info::RunInfo;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::worker_run_info::WorkerRunInfo;
-use buck2_core::category::CategoryRef;
+use buck2_core::category::Category;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::execution_types::executor_config::ReGangWorker;
 use buck2_core::execution_types::executor_config::RemoteExecutorDependency;
@@ -598,6 +598,8 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             })
             .collect::<buck2_error::Result<Vec<_>>>()?;
 
+        let action_category = Category::new(category.as_str())?;
+
         let starlark_values = heap.alloc(StarlarkRunActionValues {
             exe: heap.alloc_representation(starlark_exe),
             args: heap.alloc_representation(starlark_args),
@@ -605,10 +607,6 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
             env,
             worker: starlark_worker,
             remote_worker: starlark_remote_worker,
-            category: {
-                CategoryRef::new(category.as_str())?;
-                category
-            },
             identifier: identifier.into_option(),
             outputs_for_error_handler: MiniBoxSlice::from(outputs_for_error_handler),
         });
@@ -662,6 +660,7 @@ pub(crate) static RUN_METHODS: MemberTable<AnalysisActions> = {
         }
 
         let action = UnregisteredRunAction {
+            category: action_category,
             executor_preference,
             always_print_stderr,
             weight,

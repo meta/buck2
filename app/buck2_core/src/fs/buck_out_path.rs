@@ -25,7 +25,7 @@ use itertools::Itertools;
 use pagable::Pagable;
 use strong_hash::StrongHash;
 
-use crate::category::CategoryRef;
+use crate::category::Category;
 use crate::cells::external::ExternalCellOrigin;
 use crate::cells::paths::CellRelativePath;
 use crate::content_hash::ContentBasedPathHash;
@@ -153,7 +153,7 @@ impl BuckOutScratchPath {
     /// really hard to normalise anything the user supplies.
     pub fn new(
         owner: BaseDeferredKey,
-        category: CategoryRef,
+        category: Category,
         identifier: Option<&str>,
         action_key: ForwardRelativePathBuf,
         uses_content_hash: bool,
@@ -504,7 +504,7 @@ mod tests {
     use regex::Regex;
     use strong_hash::StrongHash;
 
-    use crate::category::CategoryRef;
+    use crate::category::Category;
     use crate::cells::CellResolver;
     use crate::cells::cell_root_path::CellRootPathBuf;
     use crate::cells::name::CellName;
@@ -701,7 +701,7 @@ mod tests {
         let resolved_scratch_path = path_resolver.resolve_scratch(
             &BuckOutScratchPath::new(
                 owner,
-                CategoryRef::new("category").unwrap(),
+                Category::new("category").unwrap(),
                 Some(&String::from("blah.file")),
                 ForwardRelativePathBuf::new("1_2".to_owned()).unwrap(),
                 false,
@@ -789,7 +789,7 @@ mod tests {
         let resolved_scratch_path = path_resolver.resolve_scratch(
             &BuckOutScratchPath::new(
                 owner,
-                CategoryRef::new("category").unwrap(),
+                Category::new("category").unwrap(),
                 Some(&String::from(
                     "xxx_some_crazy_long_file_name_that_causes_it_to_be_hashed_xxx.txt",
                 )),
@@ -821,7 +821,7 @@ mod tests {
         .unwrap();
         let target = TargetLabel::new(pkg, TargetNameRef::unchecked_new("target-name"));
         let cfg_target = target.configure(ConfigurationData::testing_new());
-        let category = CategoryRef::new("category").unwrap();
+        let category = Category::new("category").unwrap();
 
         // We expect these all to be valid paths, avoiding weird things we throw in
         BuckOutScratchPath::new(
@@ -881,7 +881,7 @@ mod tests {
                 .resolve_scratch(
                     &BuckOutScratchPath::new(
                         BaseDeferredKey::TargetLabel(cfg_target.dupe()),
-                        CategoryRef::new("category").unwrap(),
+                        Category::new("category").unwrap(),
                         Some(id),
                         ForwardRelativePathBuf::new(s.to_owned()).unwrap(),
                         false,

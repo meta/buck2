@@ -3169,7 +3169,7 @@ mod tests {
             ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new());
         let key = |identifier: &Arc<str>| LogicalActionKey::Configured {
             target: target.unconfigured().dupe(),
-            category: Category::new("test".to_owned()).expect("test category should be valid"),
+            category: Category::new("test").expect("test category should be valid"),
             identifier: Some(identifier.dupe()),
         };
         let identifier: Arc<str> = Arc::from("src/lib.rs");
@@ -3523,7 +3523,7 @@ mod tests {
         );
         LogicalKeyHash::of(&LogicalActionKey::Configured {
             target: target.unconfigured().dupe(),
-            category: Category::new("test".to_owned()).expect("test category should be valid"),
+            category: Category::new("test").expect("test category should be valid"),
             identifier: None,
         })
     }

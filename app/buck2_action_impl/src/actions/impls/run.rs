@@ -59,7 +59,6 @@ use buck2_build_signals::env::WaitingCategory;
 use buck2_build_signals::env::WaitingData;
 use buck2_common::io::trace::TracingIoProvider;
 use buck2_core::category::Category;
-use buck2_core::category::CategoryRef;
 use buck2_core::configuration::pair::Configuration;
 use buck2_core::content_hash::ContentBasedPathHash;
 use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
@@ -238,7 +237,7 @@ impl RunActionKey {
     pub(crate) fn from_action_execution_target(target: ActionExecutionTarget<'_>) -> Self {
         Self {
             owner: target.owner().dupe(),
-            category: target.category().to_owned(),
+            category: target.category(),
             identifier: target.identifier().map(Arc::from),
         }
     }
@@ -306,6 +305,7 @@ pub(crate) fn new_executor_preference(
 
 #[derive(Debug, Allocative, Pagable)]
 pub(crate) struct UnregisteredRunAction {
+    pub(crate) category: Category,
     pub(crate) executor_preference: ExecutorPreference,
     pub(crate) always_print_stderr: bool,
     pub(crate) weight: WeightClass,
@@ -352,7 +352,6 @@ pub(crate) struct StarlarkRunActionValues<'v> {
     pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
-    pub(crate) category: StringValue<'v>,
     pub(crate) identifier: Option<StringValue<'v>>,
     pub(crate) outputs_for_error_handler: MiniBoxSlice<ValueTyped<'v, StarlarkOutputArtifact<'v>>>,
 }
@@ -373,7 +372,6 @@ pub(crate) struct FrozenStarlarkRunActionValues<'v> {
     pub(crate) env: ValueOf<'v, StarlarkDict<'v, StarlarkStr, StarlarkCmdArgsLike>>,
     pub(crate) worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
     pub(crate) remote_worker: Option<ValueTyped<'v, WorkerInfo<'v>>>,
-    pub(crate) category: StringValue<'v>,
     pub(crate) identifier: Option<StringValue<'v>>,
     pub(crate) outputs_for_error_handler:
         MiniBoxSlice<ValueTyped<'v, FrozenStarlarkOutputArtifact<'v>>>,
@@ -410,7 +408,6 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             env,
             worker,
             remote_worker,
-            category,
             identifier,
             outputs_for_error_handler,
         } = self;
@@ -422,7 +419,6 @@ impl<'v> Freeze<'v> for StarlarkRunActionValues<'v> {
             env: Freeze::freeze(env, freezer)?,
             worker: Freeze::freeze(worker, freezer)?,
             remote_worker: Freeze::freeze(remote_worker, freezer)?,
-            category: category.freeze(freezer)?,
             identifier: identifier.map(|i| i.freeze(freezer)).transpose()?,
             outputs_for_error_handler: Freeze::freeze(outputs_for_error_handler, freezer)?,
         })
@@ -1706,8 +1702,8 @@ impl Action for RunAction {
         &self.outputs.as_slice()[0]
     }
 
-    fn category(&self) -> CategoryRef<'_> {
-        CategoryRef::unchecked_new(self.values().category.as_str())
+    fn category(&self) -> Category {
+        self.inner.category
     }
 
     fn identifier(&self) -> Option<&str> {

@@ -57,6 +57,7 @@ buck_java_library(
 buck_java_binary(
     name = "merge_android_resources_binary",
     main_class = "com.facebook.buck.android.resources.MergeAndroidResourcesExecutableMain",
+    short_lived = True,
     visibility = [
         "PUBLIC",
     ],
@@ -85,6 +86,7 @@ buck_java_library(
 buck_java_binary(
     name = "merge_assets_binary",
     main_class = "com.facebook.buck.android.resources.MergeAssetsExecutableMain",
+    short_lived = True,
     visibility = [
         "PUBLIC",
     ],

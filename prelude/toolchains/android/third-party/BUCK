@@ -1207,6 +1207,7 @@ third_party_jar(
 buck_java_binary(
     name = "classic_kotlin-compiler-binary",
     main_class = "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":classic_kotlin-compiler-embeddable",
@@ -1223,6 +1224,7 @@ buck_java_binary(
 buck_java_binary(
     name = "kotlin-compiler-binary",
     main_class = "org.jetbrains.kotlin.cli.jvm.K2JVMCompiler",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":guava-jar",

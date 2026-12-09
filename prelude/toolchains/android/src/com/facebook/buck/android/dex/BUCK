@@ -79,13 +79,12 @@ buck_java_binary(
         "config//os/constraints:windows": [
             # Cap heap size to prevent JVM ergonomic sizing from requesting
             # a 2GB mmap that exceeds the Windows paging file limit.
+            # SerialGC is supplied by `short_lived = True`.
             "-Xmx256m",
-            # Use SerialGC to minimize native memory overhead — G1GC's region
-            # reservations compound the paging file pressure on Windows.
-            "-XX:+UseSerialGC",
         ],
     }),
     main_class = "com.facebook.buck.android.dex.D8ExecutableMain",
+    short_lived = True,
     visibility = [
         "PUBLIC",
     ],

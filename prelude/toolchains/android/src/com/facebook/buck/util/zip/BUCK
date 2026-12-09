@@ -98,6 +98,7 @@ buck_prebuilt_artifact(
 buck_java_binary(
     name = "zip_scrubber_main",
     main_class = "com.facebook.buck.util.zip.ZipScrubber",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [":zip_scrubber_lib"],
 )
@@ -148,6 +149,7 @@ buck_prebuilt_artifact(
 buck_java_binary(
     name = "jar_builder_main",
     main_class = "com.facebook.buck.util.zip.JarBuilderMain",
+    short_lived = True,
     deps = [
         ":jar_builder_main_lib",
     ],

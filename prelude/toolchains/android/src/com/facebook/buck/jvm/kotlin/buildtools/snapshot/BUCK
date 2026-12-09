@@ -30,6 +30,7 @@ buck_kotlin_library(
 buck_java_binary(
     name = "cp_snapshot_generator_binary",
     main_class = "com.facebook.buck.jvm.kotlin.buildtools.snapshot.Main",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":cp_snapshot_generator_lib",

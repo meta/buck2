@@ -33,6 +33,7 @@ buck_java_library(
 buck_java_binary(
     name = "desugar_classpath_view_binary",
     main_class = "com.facebook.buck.android.dex.desugarclasspath.DesugarClasspathViewExecutableMain",
+    short_lived = True,
     visibility = ["PUBLIC"],
     deps = [
         ":desugar_classpath_view",

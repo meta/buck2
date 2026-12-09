@@ -60,6 +60,7 @@ fb_native.alias(
 buck_java_binary(
     name = "api-stubber-main",
     main_class = "com.facebook.buck.jvm.java.abi.ApiStubber",
+    short_lived = True,
     deps = [
         ":lib-api-stubber",
     ],

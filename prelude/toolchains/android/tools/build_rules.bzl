@@ -120,20 +120,26 @@ def buck_java_library(name, **kwargs):
 # Kotlin compiler fills on a large module and then fails with `Out of space in CodeCache`.
 SHORT_LIVED_JVM_ARGS = ["-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-XX:ReservedCodeCacheSize=240m"]
 
-def buck_java_binary(name, **kwargs):
+def buck_java_binary(name, short_lived = False, **kwargs):
+    """java_binary wrapper for Android/JVM toolchain tools.
+
+    Set `short_lived = True` only for short-lived per-target tools invoked many times in parallel
+    (such as d8, manifest/resource/config generators, zip utilities, and one-shot compilers) so
+    serial GC and C1 avoid per-core GC and C2 threads. Leave `short_lived = False` for long-lived,
+    multi-threaded, or whole-app tools (multi-dex, APK/bundle builders, dex compression, resource
+    filters, R8/L8, installers, and persistent workers).
+    """
     kwargs = _add_labels(**kwargs)
     kwargs = _set_buck2_java_toolchain(**kwargs)
-    java_args = kwargs["java_args_for_run_info"] if "java_args_for_run_info" in kwargs else []
 
     # Directs the VM to refrain from setting the file descriptor limit to the default maximum.
     # https://stackoverflow.com/a/16535804/5208808
-    java_args += ["-XX:-MaxFDLimit", "-Xss2m"]
+    default_java_args = ["-XX:-MaxFDLimit", "-Xss2m"]
+    if short_lived:
+        default_java_args = default_java_args + SHORT_LIVED_JVM_ARGS
 
-    # Each run of these tools is a short-lived JVM, many at a time (d8 runs once per library):
-    # the serial collector and the C1 compiler spare them the GC and C2 threads that a JVM
-    # otherwise starts per core. The persistent workers do not use these arguments.
-    java_args += SHORT_LIVED_JVM_ARGS
-    kwargs["java_args_for_run_info"] = java_args
+    caller_java_args = kwargs.get("java_args_for_run_info")
+    kwargs["java_args_for_run_info"] = default_java_args + caller_java_args if caller_java_args != None else default_java_args
     return fb_native.java_binary(name = name, **kwargs)
 
 def _toolchain_prebuilt_jar(name, **kwargs):

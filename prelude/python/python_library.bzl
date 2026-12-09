@@ -343,6 +343,19 @@ def _src_types(srcs: dict[str, Artifact], type_stubs: dict[str, Artifact]) -> di
 
     return src_types
 
+def _has_lifeguard_sources(srcs: dict[str, typing.Any]) -> bool:
+    # Mirrors Lifeguard's `resolve_source_map`: the backing file's extension makes it a
+    # `.py` or a `.pyi`, the destination names the module, and only the `.pyi` of a
+    # thrift-py3 `.types` module counts. Without either the cache is always empty.
+    for dest, src in srcs.items():
+        if src.extension == ".py":
+            return True
+        if src.extension == ".pyi":
+            module = dest.removesuffix(".pyi").removesuffix(".py").removesuffix("/__init__")
+            if module.endswith("/types"):
+                return True
+    return False
+
 def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
     # Versioned params should be intercepted and converted away via the stub.
     expect(not ctx.attrs.versioned_srcs)
@@ -398,8 +411,8 @@ def python_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     lazy_imports_analyzer = get_lazy_imports_analyzer(ctx)
     lazy_imports_cache_output = None
-    if lazy_imports_analyzer != None:
-        # Declared for every library; the action only runs when an incrementally analyzed binary reads it.
+    if lazy_imports_analyzer != None and _has_lifeguard_sources(qualified_srcs):
+        # The action only runs when an incrementally analyzed binary reads the cache.
         lazy_imports_cache_output = ctx.actions.declare_output("safer_lazy_imports/library-cache.bin")
 
     library_info = create_python_library_info(

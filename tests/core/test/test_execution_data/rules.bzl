@@ -37,11 +37,24 @@ with open(os.path.join(os.path.dirname(report), "coding_agent_metadata"), "w") a
 sys.exit(0)
 """
 
+# Writes role-distinct output into the declared `OUT_DIR` directory so concurrent test sessions
+# produce different content for the same target.
+script_concurrent = """
+import os, sys
+role = os.environ["ROLE"]
+target = os.environ["TARGET_NAME"]
+with open(os.path.join(os.environ["OUT_DIR"], "marker"), "w") as f:
+    f.write(f"{role}:{target}")
+sys.exit(0)
+"""
+
 def _script(ctx):
     if ctx.attrs.writes_output:
         return script_writing_output
     if ctx.attrs.records_coding_agent_metadata:
         return script_recording_coding_agent_metadata
+    if ctx.attrs.concurrent_target_name:
+        return script_concurrent
     return script
 
 def _simple_test_impl(ctx):
@@ -55,6 +68,8 @@ def _simple_test_impl(ctx):
         env["SEED"] = ctx.attrs.seed
     if ctx.attrs.coding_agent_metadata:
         env["CODING_AGENT_METADATA"] = ctx.attrs.coding_agent_metadata
+    if ctx.attrs.concurrent_target_name:
+        env["TARGET_NAME"] = ctx.attrs.concurrent_target_name
     return [
         DefaultInfo(out),
         ExternalRunnerTestInfo(
@@ -69,6 +84,7 @@ def _simple_test_impl(ctx):
 simple_test = rule(
     attrs = {
         "coding_agent_metadata": attrs.string(default = ""),
+        "concurrent_target_name": attrs.string(default = ""),
         "records_coding_agent_metadata": attrs.bool(default = False),
         "seed": attrs.string(default = ""),
         "supports_test_execution_caching": attrs.bool(default = False),

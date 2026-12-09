@@ -10,6 +10,7 @@
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use buck2_e2e::prelude::*;
 use buck2_e2e::utils::random_string;
@@ -397,5 +398,122 @@ async fn test_test_env_overrides_the_clients_coding_agent_metadata(
     .env(CODING_AGENT_METADATA, "id=agent,session_id=first")
     .await?;
     assert_eq!(take_recorded_coding_agent_metadata(buck)?, ["id=rule"]);
+    Ok(())
+}
+
+/// Pins the current Materializer v2 AB-BA deadlock when two concurrent `buck2 test` commands on
+/// one daemon run overlapping targets with different outputs. A deterministic barrier runner
+/// completes session 1's `concurrent_a` and session 2's `concurrent_b` (so each `TestSession`
+/// holds its first target's `ReadLease` on the shared deterministic output root) before either
+/// session executes the other target. Under Materializer v2, both sessions then block forever on
+/// each other's held lease; under the deferred materializer, both commands finish cleanly.
+#[buck_test(env = [("BUCK2_TEST_TPX_USE_TCP", "true")])]
+async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> anyhow::Result<()> {
+    let mut buck = buck.clone();
+    let runner = std::env::var("TEST_BARRIER_RUNNER")
+        .map_err(|e| anyhow::anyhow!("`TEST_BARRIER_RUNNER` is not set: {e}"))?;
+    let runner = std::env::current_dir()?.join(runner);
+    buck.set_env("BUCK2_TPX", runner);
+
+    // Start the daemon and build both targets before launching the two concurrent test commands.
+    buck.build(&["//:concurrent_a", "//:concurrent_b"]).await?;
+
+    let barrier_dir = buck.cwd().join("barrier");
+    tokio::fs::create_dir_all(&barrier_dir).await?;
+    let barrier_arg = barrier_dir.to_string_lossy().into_owned();
+
+    let cmd1 = buck
+        .test(&[
+            "-c",
+            "test.local_enabled=true",
+            "-c",
+            "test.remote_enabled=false",
+            "//:concurrent_a",
+            "//:concurrent_b",
+            "--",
+            "--first",
+            "concurrent_a",
+            "--second",
+            "concurrent_b",
+            "--role",
+            "1",
+            "--peer-role",
+            "2",
+            "--barrier-dir",
+            &barrier_arg,
+        ])
+        .spawn();
+    let cmd2 = buck
+        .test(&[
+            "-c",
+            "test.local_enabled=true",
+            "-c",
+            "test.remote_enabled=false",
+            "//:concurrent_a",
+            "//:concurrent_b",
+            "--",
+            "--first",
+            "concurrent_b",
+            "--second",
+            "concurrent_a",
+            "--role",
+            "2",
+            "--peer-role",
+            "1",
+            "--barrier-dir",
+            &barrier_arg,
+        ])
+        .spawn();
+
+    // Wait until both sessions confirm their first `execute2` returned (so both hold their first
+    // lease) before checking for the deadlock on the second target.
+    let wait_for_barrier = async {
+        let ready1 = barrier_dir.join("1.ready");
+        let ready2 = barrier_dir.join("2.ready");
+        loop {
+            if tokio::fs::try_exists(&ready1).await? && tokio::fs::try_exists(&ready2).await? {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    if buck.disk_state_materializer() {
+        let mut cmd1_fut = std::pin::pin!(cmd1.wait());
+        let mut cmd2_fut = std::pin::pin!(cmd2.wait());
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                res = wait_for_barrier => res,
+                res = &mut cmd1_fut => anyhow::bail!("cmd1 exited before reaching barrier: {res:?}"),
+                res = &mut cmd2_fut => anyhow::bail!("cmd2 exited before reaching barrier: {res:?}"),
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for both sessions to reach barrier"))??;
+
+        // Both sessions now hold their first target's lease and are executing their second target.
+        // Under the deadlock, neither command exits.
+        let outcome = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::select! {
+                res = &mut cmd1_fut => ("cmd1", res),
+                res = &mut cmd2_fut => ("cmd2", res),
+            }
+        })
+        .await;
+
+        assert!(
+            outcome.is_err(),
+            "Expected both concurrent buck2 test commands to deadlock under Materializer v2, but one exited: {outcome:?}"
+        );
+    } else {
+        let (res1, res2) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(cmd1.wait(), cmd2.wait())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Concurrent buck2 test commands timed out"))?;
+        res1?;
+        res2?;
+    }
     Ok(())
 }

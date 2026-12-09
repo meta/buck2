@@ -1,3 +1,4 @@
+load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 
 oncall("build_infra")
@@ -48,5 +49,23 @@ rust_library(
         "fbsource//third-party/rust:proc-macro2",
         "fbsource//third-party/rust:quote",
         "fbsource//third-party/rust:syn",
+    ],
+)
+
+rust_binary(
+    name = "barrier_test_runner",
+    srcs = ["bin/barrier_test_runner.rs"],
+    autocargo = {"ignore_rule": True},
+    crate_root = "bin/barrier_test_runner.rs",
+    visibility = ["PUBLIC"],
+    deps = [
+        "fbsource//third-party/rust:async-trait",
+        "fbsource//third-party/rust:futures",
+        "fbsource//third-party/rust:tokio",
+        "//buck2/app/buck2_error:buck2_error",
+        "//buck2/app/buck2_grpc:buck2_grpc",
+        "//buck2/app/buck2_hash:buck2_hash",
+        "//buck2/app/buck2_test_api:buck2_test_api",
+        "//buck2/host_sharing:host_sharing",
     ],
 )

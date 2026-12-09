@@ -8,6 +8,11 @@ buck2_core_tests(
     },
     materializer_variants = ["test_execution"],
     target_extra_attrs = {
+        "test_execution": {
+            "env": {
+                "TEST_BARRIER_RUNNER": "$(location fbcode//buck2/tests/e2e_util/rust:barrier_test_runner)",
+            },
+        },
         "test_test_name_whitespace": {
             "deps": ["fbsource//third-party/rust:regex"],
         },

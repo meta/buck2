@@ -23,3 +23,13 @@ simple_test(
     coding_agent_metadata = "id=rule",
     records_coding_agent_metadata = True,
 )
+
+simple_test(
+    name = "concurrent_a",
+    concurrent_target_name = "concurrent_a",
+)
+
+simple_test(
+    name = "concurrent_b",
+    concurrent_target_name = "concurrent_b",
+)

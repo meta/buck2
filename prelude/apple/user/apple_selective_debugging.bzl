@@ -79,6 +79,8 @@ AppleSelectiveDebuggingInfo = provider(
         # the Clang modules it needs unless a selected Swift target comes before
         # them, though the dSYMs have its debug info.
         "select_support_files": provider_field(typing.Callable),
+        # Only `[focused-debug]` gets the selected debug info, see the attribute.
+        "focused_debug_only": provider_field(bool, default = False),
     },
 )
 
@@ -456,6 +458,10 @@ _select_debug_info = dynamic_actions(
 def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
     json_type = _SelectiveDebuggingJsonType(ctx.attrs.json_type)
     filtering_strategy = _SelectiveDebuggingFilteringStrategy(ctx.attrs.filtering_strategy)
+    if ctx.attrs.focused_debug_only and (
+        filtering_strategy != _SelectiveDebuggingFilteringStrategy("dsym_allowlist") or json_type != _SelectiveDebuggingJsonType("targets")
+    ):
+        fail("`focused_debug_only` requires the `dsym_allowlist` filtering strategy and the `targets` json type.")
 
     scrubber = ctx.attrs._apple_tools[AppleToolsInfo].selective_debugging_scrubber
     dsym_allowlist_tool = ctx.attrs._apple_tools[AppleToolsInfo].selective_debugging_dsym_allowlist_tool
@@ -737,6 +743,7 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
                 output_name,
                 targets_json_file if json_type == _SelectiveDebuggingJsonType("targets") else None,
             ),
+            focused_debug_only = ctx.attrs.focused_debug_only,
         ),
         LinkExecutionPreferenceDeterminatorInfo(preference_for_links = preference_for_links),
     ]

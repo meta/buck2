@@ -176,10 +176,20 @@ _AppleBundleBinaryParts = record(
     sub_targets = field(dict[str, list[DefaultInfo]]),
 )
 
+# The selective debugging that applies to the bundle's outputs: `None` without
+# selective debugging, or when it only applies to `[focused-debug]`.
+def _get_selective_debugging_info(ctx: AnalysisContext) -> AppleSelectiveDebuggingInfo | None:
+    if ctx.attrs.selective_debugging == None:
+        return None
+    selective_debugging_info = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo]
+    return None if selective_debugging_info.focused_debug_only else selective_debugging_info
+
 def _get_binary(ctx: AnalysisContext) -> AppleBundleBinaryOutput:
     binary_deps = get_flattened_binary_deps(ctx.attrs.binary)
     if len(binary_deps) > 1:
-        if ctx.attrs.selective_debugging != None:
+        # Universal binaries get no focused dSYM: `[focused-debug]` lists their
+        # full one.
+        if _get_selective_debugging_info(ctx) != None:
             fail("Selective debugging is not supported for universal binaries.")
         return create_universal_binary(
             ctx = ctx,
@@ -236,7 +246,46 @@ def _maybe_scrub_binary(ctx, binary_dep: Dependency) -> AppleBundleBinaryOutput:
     if ctx.attrs.selective_debugging == None:
         return AppleBundleBinaryOutput(binary = binary, unstripped_binary = unstripped_binary, debuggable_info = debuggable_info)
 
+    selective_debugging_info = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo]
+    if selective_debugging_info.focused_debug_only:
+        return AppleBundleBinaryOutput(
+            binary = binary,
+            unstripped_binary = unstripped_binary,
+            debuggable_info = debuggable_info,
+            focused = _get_focused_binary_output(ctx, binary_dep, selective_debugging_info) if debuggable_info else None,
+        )
     return _select_binary_debug_info(ctx, binary_dep)
+
+# The `AppleBundleBinaryOutput` of `[focused-debug]`, with selective debugging
+# that only applies to it. The selection only happens at build time (`targets`
+# json type), so the debug info is not filtered nor flattened at analysis time.
+def _get_focused_binary_output(ctx, binary_dep: Dependency, selective_debugging_info: AppleSelectiveDebuggingInfo) -> AppleBundleBinaryOutput:
+    binary = binary_dep[DefaultInfo].default_outputs[0]
+    unstripped_binary = binary_dep.get(UnstrippedLinkOutputInfo).artifact if binary_dep.get(UnstrippedLinkOutputInfo) != None else None
+    debug_info_tset = binary_dep[AppleDebuggableInfo].debug_info_tset
+    debug_binary = unstripped_binary if unstripped_binary else binary
+    binary_execution_preference_info = binary_dep.get(LinkExecutionPreferenceInfo)
+    dsym_allowlist = _generate_dsym_allowlist(ctx, debug_binary, binary_execution_preference_info, [])
+    selected_debug_info = selective_debugging_info.select_debug_info(
+        ctx,
+        debug_info_tset,
+        "selected_debug_info/{}".format(debug_binary.short_path),
+        dsym_binary = debug_binary,
+        dsym_binary_execution_preference = binary_execution_preference_info.preference if binary_execution_preference_info else LinkExecutionPreference("any"),
+    )
+    dsym_artifact = _get_binary_dsym(ctx, binary, _get_dsym_debug_info(ctx, debug_info_tset, selected_debug_info, None), dsym_allowlist)
+    return AppleBundleBinaryOutput(
+        binary = binary,
+        unstripped_binary = unstripped_binary,
+        debuggable_info = AppleDebuggableInfo(
+            dsyms = [dsym_artifact],
+            binaries = [debug_binary],
+            debug_info_tset = debug_info_tset,
+            selective_metadata = [AppleSelectiveDebuggableMetadata(dsym = dsym_artifact, metadata = selected_debug_info.metadata)],
+        ),
+        dsym_allowlist = dsym_allowlist,
+        selected_debug_info = selected_debug_info,
+    )
 
 def _select_binary_debug_info(ctx, binary_dep: Dependency) -> AppleBundleBinaryOutput:
     binary = binary_dep[DefaultInfo].default_outputs[0]
@@ -386,7 +435,7 @@ def _get_dsym_input_binary_arg(ctx: AnalysisContext, binary_output: AppleBundleB
     # The default binary has already been scrubbed if needed, only the unstripped one is left.
     unstripped_binary = binary_output.unstripped_binary
     if unstripped_binary:
-        if ctx.attrs.selective_debugging != None and binary_output.dsym_allowlist == None:
+        if _get_selective_debugging_info(ctx) != None and binary_output.dsym_allowlist == None:
             unstripped_binary = _scrub_binary(
                 ctx, unstripped_binary, get_default_binary_dep(ctx.attrs.binary).get(LinkExecutionPreferenceInfo), identifier = "unstripped"
             )
@@ -453,14 +502,15 @@ def _get_all_agg_debug_info(
     ctx: AnalysisContext, binary_output: AppleBundleBinaryOutput, deps_debuggable_infos: list[AppleDebuggableInfo]
 ) -> AggregatedAppleDebugInfo:
     all_debug_infos = deps_debuggable_infos + ([binary_output.debuggable_info] if binary_output.debuggable_info else [])
-    select_debug_info = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo].select_debug_info if ctx.attrs.selective_debugging else None
+    selective_debugging_info = _get_selective_debugging_info(ctx)
+    select_debug_info = selective_debugging_info.select_debug_info if selective_debugging_info else None
     return get_aggregated_debug_info(ctx, all_debug_infos, select_debug_info)
 
 def _maybe_scrub_selected_debug_paths_file(ctx: AnalysisContext, filtered_map: dict[Label, list[Artifact]]) -> Artifact:
-    if not ctx.attrs.selective_debugging:
+    selective_debugging_info = _get_selective_debugging_info(ctx)
+    if not selective_debugging_info:
         return ctx.actions.write(SELECTED_DEBUG_PATH_FILE_NAME, sorted(set([label.package for label in filtered_map.keys()])), has_content_based_path = False)
 
-    selective_debugging_info = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo]
     return selective_debugging_info.scrub_selected_debug_paths_file(ctx, filtered_map, SELECTED_DEBUG_PATH_FILE_NAME)
 
 def _get_selected_debug_targets_part(ctx: AnalysisContext, agg_debug_info: AggregatedAppleDebugInfo) -> [AppleBundlePart, None]:
@@ -593,7 +643,7 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
     # A binary scrubbed for selective debugging (the `scrub_binary` strategy, or
     # no `AppleDebuggableInfo`) has no dSYM with all the debug info, nor has a
     # bundle containing it.
-    has_only_selected_dsyms = (ctx.attrs.selective_debugging != None and not binary_outputs.dsym_allowlist) or lazy.is_any(
+    has_only_selected_dsyms = (_get_selective_debugging_info(ctx) != None and not binary_outputs.dsym_allowlist) or lazy.is_any(
         lambda info: info.has_only_selected_dsyms,
         deps_debuggable_infos,
     )
@@ -672,10 +722,43 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
                 other_outputs = full_dsym_json_info.outputs + [full_support_files.artifacts],
             ),
         ]
-    if binary_outputs.dsym_allowlist:
+    # With `focused_debug_only`, only `[focused-debug]` gets the selected debug
+    # info, so it builds its own dSYMs. Else, the binary's dSYMs have it already
+    # (with selective debugging).
+    focused_dsym_json_info = None
+    focused_dsyms = None
+    focused_selective_metadata = None
+    focused_debug_only = ctx.attrs.selective_debugging != None and ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo].focused_debug_only
+    # A bundle without `focused_debug_only` passes on the focused dSYMs of the
+    # bundles it contains, so that the bundles containing it list them.
+    if focused_debug_only or lazy.is_any(lambda info: info.focused_dsyms != None, deps_debuggable_infos):
+        # A binary without focused dSYMs (a universal binary, one without debug
+        # info, or one of a bundle without `focused_debug_only`) lists those of
+        # `[dsym-info]`, with the focused ones of the bundles it contains.
+        if binary_outputs.focused:
+            focused_binary_dsym_artifacts = _get_bundle_binary_dsym_artifacts(ctx, binary_outputs.focused, dsym_input_binary_arg)
+            focused_selective_metadata = [
+                AppleSelectiveDebuggableMetadata(dsym = binary_dsym, metadata = binary_outputs.focused.debuggable_info.selective_metadata[0].metadata)
+                for binary_dsym in focused_binary_dsym_artifacts
+            ]
+        else:
+            focused_binary_dsym_artifacts = binary_dsym_artifacts
+            focused_selective_metadata = list(binary_selective_metadata)
+        focused_dep_dsym_artifacts = set()
+        for info in deps_debuggable_infos:
+            focused_dep_dsym_artifacts.update(info.focused_dsyms if info.focused_dsyms != None else info.dsyms)
+            focused_selective_metadata.extend(info.focused_selective_metadata if info.focused_selective_metadata != None else info.selective_metadata)
+        focused_dep_dsym_artifacts = list(focused_dep_dsym_artifacts)
+        focused_dsyms = focused_binary_dsym_artifacts + focused_dep_dsym_artifacts
+        if focused_debug_only or binary_outputs.dsym_allowlist:
+            focused_dsym_json_info = get_apple_dsym_info_json(focused_binary_dsym_artifacts, focused_dep_dsym_artifacts, focused_selective_metadata)
+    if focused_dsym_json_info == None and binary_outputs.dsym_allowlist:
+        focused_dsym_json_info = extended_dsym_json_info
+    if focused_dsym_json_info:
+        focused_binary_outputs = binary_outputs.focused or binary_outputs
         focused_support_files = ctx.attrs.selective_debugging[AppleSelectiveDebuggingInfo].select_support_files(
             ctx,
-            ([binary_outputs.debuggable_info.debug_info_tset] if binary_outputs.debuggable_info else [])
+            ([focused_binary_outputs.debuggable_info.debug_info_tset] if focused_binary_outputs.debuggable_info else [])
             + [info.debug_info_tset for info in deps_debuggable_infos],
             sdk_debug_info_tset,
             "focused_debug_support_files",
@@ -684,11 +767,11 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
             DefaultInfo(
                 default_output = ctx.actions.write_json(
                     "focused-debug.json",
-                    extended_dsym_json_info.json_object | {"support_files": focused_support_files.paths},
+                    focused_dsym_json_info.json_object | {"support_files": focused_support_files.paths},
                     pretty = True,
                     has_content_based_path = False,
                 ),
-                other_outputs = extended_dsym_json_info.outputs + [focused_support_files.artifacts],
+                other_outputs = focused_dsym_json_info.outputs + [focused_support_files.artifacts],
             ),
         ]
 
@@ -812,6 +895,8 @@ def apple_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
                 has_only_selected_dsyms = has_only_selected_dsyms,
                 full_debug_info_tset = full_debug_info_tset,
                 sdk_debug_info_tset = sdk_debug_info_tset,
+                focused_dsyms = focused_dsyms,
+                focused_selective_metadata = focused_selective_metadata,
             ),
             InstallInfo(
                 installer = ctx.attrs._apple_toolchain[AppleToolchainInfo].installer,

@@ -136,6 +136,9 @@ AppleBundleBinaryOutput = record(
     # all its debug info, as without selective debugging: `debuggable_info` only
     # has the selected part.
     full_debuggable_info = field([AppleDebuggableInfo, None], None),
+    # With selective debugging that only applies to `[focused-debug]`, the
+    # `AppleBundleBinaryOutput` of the binary with the selected debug info.
+    focused = field(typing.Any, None),
 )
 
 AppleBundleTypeDefault = AppleBundleType("default")

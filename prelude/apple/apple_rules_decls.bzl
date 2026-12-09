@@ -1761,6 +1761,14 @@ apple_selective_debugging = prelude_rule(
                   without debug info to select from (no `AppleDebuggableInfo`) are still scrubbed.
             """,
         ),
+        "focused_debug_only": attrs.bool(
+            default = False,
+            doc = """
+                Only `[focused-debug]` gets the debug info of the selected targets: the other
+                outputs of bundles are the same as without selective debugging. Requires the
+                `dsym_allowlist` filtering strategy and the `targets` json type.
+            """,
+        ),
         "include_build_target_patterns": attrs.list(attrs.string(), default = []),
         "include_regular_expressions": attrs.list(attrs.string(), default = []),
         "json_type": attrs.enum(SelectiveDebuggingJsonTypes),

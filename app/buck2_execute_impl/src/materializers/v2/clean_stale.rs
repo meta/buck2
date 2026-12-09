@@ -68,6 +68,7 @@ use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::UnmaterializationEligibility;
 use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibilityReason;
 use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibleArtifact;
+use crate::materializers::deferred::clean_stale::ARTIFACT_DIRS;
 use crate::materializers::deferred::clean_stale::AdaptiveRounds;
 use crate::materializers::deferred::clean_stale::CleanDiskSpace;
 use crate::materializers::deferred::clean_stale::CleanFailure;
@@ -101,9 +102,6 @@ use crate::materializers::v2::tree::DiskTree;
 use crate::materializers::v2::tree::Expect;
 use crate::materializers::v2::tree::Lookup;
 use crate::materializers::v2::tree::Tracked;
-
-/// The directories under buck-out that hold artifacts; the scan covers these and nothing else.
-const ARTIFACT_DIRS: &[&str] = &["gen", "gen-anon", "gen-bxl", "art", "art-anon", "art-bxl"];
 
 /// How many paths one message to the processor takes for cleaning.
 const TAKE_BATCH: usize = 512;

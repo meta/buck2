@@ -90,6 +90,12 @@ use crate::sqlite::materializer_db::MaterializerStateSqliteDb;
 
 pub const DEFAULT_CLEAN_STALE_TTL_DAYS: u64 = 7;
 
+/// Directories under buck-out that hold artifacts; the clean-stale scan covers these and nothing
+/// else.
+pub(crate) const ARTIFACT_DIRS: &[&str] = &[
+    "gen", "gen-anon", "gen-bxl", "art", "art-anon", "art-bxl", "test",
+];
+
 #[derive(Debug, Clone)]
 pub struct CleanStaleArtifactsCommand {
     pub keep_since_time: Timestamp,
@@ -744,7 +750,7 @@ impl CleanStaleArtifactsCommand {
 
         let mut artifact_dirs = Vec::new();
         let mut scan_error: Option<PendingCleanFailure> = None;
-        for dir_name in &["gen", "gen-anon", "gen-bxl", "art", "art-anon", "art-bxl"] {
+        for dir_name in ARTIFACT_DIRS {
             let dir_path = io
                 .buck_out_path()
                 .join(ProjectRelativePathBuf::unchecked_new(dir_name.to_string()));

@@ -605,6 +605,14 @@ impl<'a> ServerCommandContext<'a> {
             .get_re_connection()
     }
 
+    /// Emits the paging telemetry of a command that may not reach [`Self::finalize`].
+    #[expect(dead_code, reason = "Nothing ends a command early yet")]
+    pub(crate) async fn emit_paging_summary(&self) {
+        self.paging_manager
+            .emit_summary(&self.base_context.events)
+            .await;
+    }
+
     // Called at the end of the command to perform any necessary final actions or cleanup.
     pub(crate) async fn finalize(
         mut self,

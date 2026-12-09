@@ -133,7 +133,7 @@ impl PagingManager {
     fn summary(
         &self,
         counts: &PagableNodeCounts,
-        page_out_started: buck2_data::PageOutStarted,
+        page_out_started: Option<buck2_data::PageOutStarted>,
         dice_page_in_by_key_type: IntentionallyStdHashMap<
             String,
             buck2_data::DicePageInKeyTypeStats,
@@ -155,7 +155,7 @@ impl PagingManager {
             resident_node_count: Some(counts.resident as u64),
             paged_out_node_count: Some(counts.paged_out as u64),
             candidate_node_count: Some(counts.candidates as u64),
-            page_out_started: Some(page_out_started as i32),
+            page_out_started: page_out_started.map(|started| started as i32),
             paging_data_keys_out: delta.map(|d| d.data_keys_out),
             paging_data_key_bytes_out: delta.map(|d| d.bytes_out),
             paging_data_keys_in: delta.map(|d| d.data_keys_in),
@@ -243,7 +243,25 @@ impl PagingManager {
                 counts.backed_bytes,
             ));
         }
-        dispatcher.instant_event(self.summary(&counts, page_out_started, page_in_by_key_type));
+        dispatcher.instant_event(self.summary(
+            &counts,
+            Some(page_out_started),
+            page_in_by_key_type,
+        ));
+    }
+
+    /// Emits this command's paging telemetry so far, with no idle page-out considered, for a
+    /// command that may not reach its end.
+    pub(crate) async fn emit_summary(&self, dispatcher: &EventDispatcher) {
+        let counts = self
+            .tenant
+            .dice_manager
+            .unsafe_dice()
+            .pagable_node_counts()
+            .await;
+        let page_in_by_key_type =
+            compute_page_in_delta(&self.page_in_baseline, &page_in_proto_map(&self.tenant));
+        dispatcher.instant_event(self.summary(&counts, None, page_in_by_key_type));
     }
 }
 

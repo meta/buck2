@@ -361,6 +361,7 @@ fn main() -> io::Result<()> {
         .boxed("InstantEvent.data.resource_control_event")
         .boxed("InstantEvent.data.snapshot")
         .boxed("StructuredError.error")
+        .boxed("DaemonShutdown.restart_error")
         .extern_path(".buck.host_sharing", "::buck2_host_sharing_proto")
         .compile(proto_files, &includes)
 }

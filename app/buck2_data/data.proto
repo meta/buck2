@@ -1013,15 +1013,14 @@ message StructuredError {
   bool action_cache_is_corrupted = 10;
   reserved 11;
   // The error the soft error reported, if it has
-  // `daemon_in_memory_state_is_corrupted` or `daemon_restart_requested`. A
-  // command that was sent it, and that the daemon then shutting down
-  // interrupts, fails with it.
+  // `daemon_in_memory_state_is_corrupted`. A command that was sent it, and
+  // that the daemon then shutting down interrupts, fails with it.
   //
   // We should consider setting this on every soft error, and using it to
   // replace `payload`, `location`, the flags above, etc.
   ErrorReport error = 12;
-  // The daemon is to be replaced now. A daemon that can restart itself sends
-  // this to every running command and shuts down.
+  // The daemon is to be replaced now. A daemon that can restart itself shuts
+  // down with `DaemonShutdown.restart_error`.
   bool daemon_restart_requested = 13;
 }
 
@@ -4587,6 +4586,10 @@ message DaemonShutdown {
   // Tags the errors of the commands this shutdown interrupts, in place of
   // INTERRUPTED_BY_DAEMON_SHUTDOWN.
   optional buck.data.error.ErrorTag error_tag = 5;
+  // The error a daemon that shuts down to be replaced does so for. The client
+  // of a command that this shutdown interrupts runs it again on a new daemon;
+  // a command that is not run again fails with this error.
+  ErrorReport restart_error = 6;
 }
 
 message ConsolePreferences {

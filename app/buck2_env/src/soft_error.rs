@@ -299,8 +299,8 @@ pub struct StructuredErrorOptions {
     pub daemon_in_memory_state_is_corrupted: bool,
     pub daemon_materializer_state_is_corrupted: bool,
     pub action_cache_is_corrupted: bool,
-    /// Replace the daemon now: every running command is sent the report, and the daemon shuts
-    /// down. An in-process daemon is not shut down.
+    /// Replace the daemon now: it shuts down, and the clients of its running commands run them
+    /// again. An in-process daemon is not shut down.
     pub daemon_restart_requested: bool,
     // By default, we only get a handful of traces per error category in Logview.
     // This key, if specified, enables logging one trace per unique key using

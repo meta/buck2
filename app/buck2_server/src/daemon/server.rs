@@ -462,18 +462,23 @@ const SHUTDOWN_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
 /// here: its client is the only one that could start another.
 static DAEMON_SHUTDOWN: Mutex<Weak<DaemonShutdown>> = Mutex::new(Weak::new());
 
-/// Shuts the daemon down for `error`, for its clients to start another. An in-process daemon
-/// is left running.
+/// Shuts the daemon down for `error`, for its clients to start another and run their commands
+/// again. An in-process daemon is left running.
 pub fn restart_daemon(error: &buck2_error::Error) {
     let Some(daemon_shutdown) = DAEMON_SHUTDOWN.lock().upgrade() else {
         return;
     };
-    let shutdown = buck2_data::DaemonShutdown {
+    daemon_shutdown.start_shutdown(restart_shutdown(error), Some(RESTART_TIMEOUT));
+}
+
+/// What a daemon that restarts for `error` tells its commands as it shuts down.
+fn restart_shutdown(error: &buck2_error::Error) -> buck2_data::DaemonShutdown {
+    buck2_data::DaemonShutdown {
         reason: format!("{error:#}"),
         callers: Vec::new(),
         error_tag: None,
-    };
-    daemon_shutdown.start_shutdown(shutdown, Some(RESTART_TIMEOUT));
+        restart_error: Some(Box::new(error.into())),
+    }
 }
 
 /// The BuckdServer implements the DaemonApi.
@@ -540,6 +545,7 @@ impl BuckdServer {
                 reason: "The final tenant was evicted".to_owned(),
                 callers: Vec::new(),
                 error_tag: None,
+                restart_error: None,
             },
             None,
         );
@@ -1799,6 +1805,7 @@ impl DaemonApi for BuckdServer {
                 reason: req.reason,
                 callers: req.callers,
                 error_tag: None,
+                restart_error: None,
             };
 
             if self.0.daemon_state.data().routing().is_shared() {
@@ -3041,6 +3048,7 @@ async fn inactivity_timeout(
         reason,
         callers: Vec::new(),
         error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
+        restart_error: None,
     })
 }
 
@@ -3309,6 +3317,20 @@ mod tests {
     use super::*;
     use crate::active_commands::ActiveCommandDropGuard;
     use crate::active_commands::REGISTRY_TEST_LOCK;
+
+    #[test]
+    fn test_restart_shuts_the_daemon_down_with_the_error_it_restarts_for() {
+        let tag = ErrorTag::DaemonRestartMemoryPressure;
+        let shutdown = restart_shutdown(&buck2_error!(tag, "memory pressure was 60%"));
+        assert_eq!(shutdown.reason, "memory pressure was 60%");
+        let error = shutdown.restart_error.expect("A restart reports its error");
+        // The report can append a backtrace when backtraces are enabled.
+        assert_eq!(
+            error.message.lines().next(),
+            Some("memory pressure was 60%")
+        );
+        assert!(error.tags.contains(&(tag as i32)), "{error:?}");
+    }
 
     /// These tests drive the shutdown signal to completion inside the test binary, under
     /// `tokio::time::pause`. A watchdog would sleep against the wall clock the paused deadline has

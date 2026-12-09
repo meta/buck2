@@ -9,7 +9,7 @@
  */
 
 //! Restarting a command in the same process, after its first attempt failed on corrupted
-//! daemon state.
+//! daemon state or was interrupted by its daemon restarting.
 
 use buck2_core::buck2_env;
 use buck2_error::ExitCode;
@@ -38,7 +38,7 @@ pub struct Restarter {
     /// `[buck2] restarter`, as the daemon reports it.
     restarter_is_enabled: bool,
     /// Whether a soft error reported the daemon's in-memory state as corrupted, or the daemon
-    /// as restarting.
+    /// shut down to be replaced.
     daemon_in_memory_state_is_corrupted: bool,
     /// The error that the first such soft error reported, if it carried one.
     triggering_error: Option<Box<buck2_data::ErrorReport>>,
@@ -72,13 +72,17 @@ impl Restarter {
             buck2_data::instant_event::Data::StructuredError(err)
                 if err.soft_error_category.is_some() =>
             {
-                self.daemon_in_memory_state_is_corrupted |=
-                    err.daemon_in_memory_state_is_corrupted || err.daemon_restart_requested;
+                self.daemon_in_memory_state_is_corrupted |= err.daemon_in_memory_state_is_corrupted;
                 if self.triggering_error.is_none() {
                     self.triggering_error = err.error.clone();
                 }
                 self.daemon_materializer_state_is_corrupted |=
                     err.daemon_materializer_state_is_corrupted;
+            }
+            buck2_data::instant_event::Data::DaemonShutdown(shutdown)
+                if shutdown.restart_error.is_some() =>
+            {
+                self.daemon_in_memory_state_is_corrupted = true;
             }
             _ => {}
         }
@@ -271,16 +275,33 @@ mod tests {
 
     #[test]
     fn test_restarts_a_failed_command_away_from_a_restarting_daemon() {
-        let restarting = buck2_data::StructuredError {
+        let shut_down = |restart_error| {
+            let shutdown = buck2_data::DaemonShutdown {
+                restart_error,
+                ..Default::default()
+            };
+            [observed(true, false, false), vec![shutdown.into()]].concat()
+        };
+        assert_eq!(
+            should_restart(false, shut_down(Some(Box::default())), failed()),
+            rejects(true, false)
+        );
+        assert_eq!(
+            should_restart(false, shut_down(None), failed()),
+            None,
+            "A daemon that shuts down for anything else is not to be replaced"
+        );
+    }
+
+    #[test]
+    fn test_ignores_a_restart_that_only_a_soft_error_reports() {
+        let requested = buck2_data::StructuredError {
             soft_error_category: Some(buck2_data::SoftError::default()),
             daemon_restart_requested: true,
             ..Default::default()
         };
-        let events = [observed(true, false, false), vec![restarting.into()]].concat();
-        assert_eq!(
-            should_restart(false, events, failed()),
-            rejects(true, false)
-        );
+        let events = [observed(true, false, false), vec![requested.into()]].concat();
+        assert_eq!(should_restart(false, events, failed()), None);
     }
 
     #[test]

@@ -348,21 +348,25 @@ impl<'a> DaemonEventsCtx<'a> {
                 // certain) the daemon shutdown is the cause for us to simply claim it is.
                 tracing::debug!("Original unpack_stream error was: {:#}", e);
 
-                // A daemon that reported its state as corrupted is shut down to be replaced.
-                // The command fails with the error it reported.
+                // A daemon that reported its state as corrupted is shut down to be replaced, and
+                // so is one that restarts. The command fails with the error the daemon reported.
                 let triggering_error = match &self.inner.restart_state {
                     RestartState::Watching(restarter) => restarter.triggering_error(),
                     RestartState::NoRestart | RestartState::Restarted(_) => None,
                 };
-                return Err(match triggering_error {
-                    Some(error) => error.clone().into(),
-                    None if shutdown.error_tag
-                        == Some(ErrorTag::DaemonInactivityTimeout as i32) =>
-                    {
-                        BuckdCommunicationError::DaemonInactivityTimeout(shutdown.reason).into()
-                    }
-                    None => BuckdCommunicationError::InterruptedByDaemonShutdown(shutdown).into(),
-                });
+                return Err(
+                    match triggering_error.or(shutdown.restart_error.as_deref()) {
+                        Some(error) => error.clone().into(),
+                        None if shutdown.error_tag
+                            == Some(ErrorTag::DaemonInactivityTimeout as i32) =>
+                        {
+                            BuckdCommunicationError::DaemonInactivityTimeout(shutdown.reason).into()
+                        }
+                        None => {
+                            BuckdCommunicationError::InterruptedByDaemonShutdown(shutdown).into()
+                        }
+                    },
+                );
             }
             (Err(e), None) => return Err(e),
         };
@@ -1016,6 +1020,7 @@ mod tests {
             reason: "killed".to_owned(),
             callers: Vec::new(),
             error_tag: None,
+            restart_error: None,
         };
         let reported = buck2_error!(ErrorTag::TestOnly, "the forkserver is gone");
         let corrupted = buck2_data::StructuredError {
@@ -1040,11 +1045,22 @@ mod tests {
 
         let idle = buck2_data::DaemonShutdown {
             error_tag: Some(ErrorTag::DaemonInactivityTimeout as i32),
-            ..shutdown
+            ..shutdown.clone()
         };
         let error = interrupted_after(vec![idle.into()]);
         assert!(
             error.has_tag(ErrorTag::DaemonInactivityTimeout),
+            "{error:?}"
+        );
+
+        let restarting = buck2_data::DaemonShutdown {
+            restart_error: Some(Box::new((&reported).into())),
+            ..shutdown
+        };
+        let error = interrupted_after(vec![restarting.into()]);
+        assert!(error.has_tag(ErrorTag::TestOnly), "{error:?}");
+        assert!(
+            !error.has_tag(ErrorTag::InterruptedByDaemonShutdown),
             "{error:?}"
         );
     }

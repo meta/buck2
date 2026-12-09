@@ -210,19 +210,8 @@ mod imp {
                 is_deprecation: matches!(&options.kind, SoftErrorKind::Deprecation { .. }),
             }),
         );
-        if options.daemon_in_memory_state_is_corrupted || options.daemon_restart_requested {
+        if options.daemon_in_memory_state_is_corrupted {
             event.error = Some(Box::new(err.into()));
-        }
-
-        // Every command hears that the daemon is restarting, not only the one that reports it:
-        // each one's client runs it again on the new daemon.
-        #[cfg(not(client_only))]
-        if options.daemon_restart_requested {
-            if !buck2_server::active_commands::broadcast_instant_event(&event) {
-                write_to_scribe(fb, event);
-            }
-            buck2_server::daemon::server::restart_daemon(err);
-            return;
         }
 
         // The report goes out once. A command's event stream reaches Scribe on its own; only a
@@ -263,6 +252,11 @@ mod imp {
 
         if !delivered {
             write_to_scribe(fb, event);
+        }
+
+        #[cfg(not(client_only))]
+        if options.daemon_restart_requested {
+            buck2_server::daemon::server::restart_daemon(err);
         }
     }
 

@@ -1236,9 +1236,12 @@ impl BuckdServer {
                                 {
                                     return std::future::pending().await;
                                 }
+                                let settings = &context.buck_settings().daemon;
                                 wait_for_restart_reason(
-                                    &context.buck_settings().daemon.resource_control,
+                                    &settings.resource_control,
+                                    &settings.hydration,
                                     daemon_age,
+                                    context.base_context.tenant.dice_manager.unsafe_dice(),
                                     context.base_context.daemon.memory_tracker.as_ref(),
                                 )
                                 .await

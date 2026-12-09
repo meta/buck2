@@ -170,12 +170,12 @@ pub struct ResourceControl {
         overridable_in(CommandLine, LocalSettings)
     )]
     memory_pressure_restart_min_daemon_age_secs: Option<u64>,
-    /// The daemon is replaced for memory pressure only while its actions hold
-    /// under this percentage of the memory of the daemon and its actions
-    /// together, counting what is in swap. A restart frees the daemon's
-    /// memory, and the commands it interrupts run their actions again. A
-    /// share that cannot be read counts as 100, which only a limit above 100
-    /// lets through.
+    /// The daemon is replaced for memory pressure, or for
+    /// `hydration.restart_on_page_in`, only while its actions hold under this
+    /// percentage of the memory of the daemon and its actions together,
+    /// counting what is in swap. A restart frees the daemon's memory, and the
+    /// commands it interrupts run their actions again. A share that cannot be
+    /// read counts as 100, which only a limit above 100 lets through.
     #[setting(
         internal_default = 20,
         oss_default = 20,

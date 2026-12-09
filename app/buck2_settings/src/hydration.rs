@@ -61,6 +61,41 @@ pub struct Hydration {
         overridable_in(CommandLine, LocalSettings)
     )]
     page_on_remote_volume: Option<bool>,
+    /// Whether the daemon is replaced when a command pages values in slowly while memory is
+    /// under pressure: when `page_in_restart_deser_secs`, `page_in_restart_mb_per_sec` and
+    /// `page_in_restart_pressure_percent` are all reached. Only where
+    /// `resource_control.restart_max_actions_memory_percent` allows it.
+    #[setting(
+        internal_default = true,
+        oss_default = true,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    restart_on_page_in: Option<bool>,
+    /// The least time, in seconds, spent deserializing the values paged in during the
+    /// command, summed over the values.
+    #[setting(
+        internal_default = 30,
+        oss_default = 30,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    page_in_restart_deser_secs: Option<u64>,
+    /// The memory, in MiB, that the values paged in took up once rebuilt, per second of
+    /// deserializing. The daemon is replaced only when page-in stays under it.
+    #[setting(
+        internal_default = 2,
+        oss_default = 2,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    page_in_restart_mb_per_sec: Option<u64>,
+    /// The least memory pressure: the percentage of the last 60 seconds in which every task
+    /// of buck's processes was stalled waiting for memory. 0 replaces the daemon whatever
+    /// the pressure.
+    #[setting(
+        internal_default = 20,
+        oss_default = 20,
+        overridable_in(CommandLine, LocalSettings)
+    )]
+    page_in_restart_pressure_percent: Option<u64>,
     /// Whether values read back from disk (registered actions, analysis
     /// results and, in Meta-internal builds, Starlark fields) are decoded
     /// when they are first used, instead of all at once.
@@ -168,6 +203,25 @@ mod tests {
     use crate::BuckSettings;
     use crate::parser::resolve_setting_flags;
     use crate::parser::table;
+
+    #[test]
+    fn test_page_in_restart_settings() -> buck2_error::Result<()> {
+        let hydration = BuckSettings::empty().daemon.hydration;
+        assert!(hydration.restart_on_page_in());
+        assert_eq!(hydration.page_in_restart_deser_secs(), 30);
+        assert_eq!(hydration.page_in_restart_mb_per_sec(), 2);
+        assert_eq!(hydration.page_in_restart_pressure_percent(), 20);
+
+        let settings = resolve_setting_flags(vec![table(
+            "[hydration]\nrestart_on_page_in = false\npage_in_restart_deser_secs = 5\npage_in_restart_mb_per_sec = 7\npage_in_restart_pressure_percent = 40",
+        )])?;
+        let hydration = &settings.daemon.hydration;
+        assert!(!hydration.restart_on_page_in());
+        assert_eq!(hydration.page_in_restart_deser_secs(), 5);
+        assert_eq!(hydration.page_in_restart_mb_per_sec(), 7);
+        assert_eq!(hydration.page_in_restart_pressure_percent(), 40);
+        Ok(())
+    }
 
     #[test]
     fn test_default_hydration_settings() {

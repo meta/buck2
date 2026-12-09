@@ -186,7 +186,7 @@ def generate_rustdoc(
     use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
     output = ctx.actions.declare_output(subdir, has_content_based_path = use_cbp)
 
-    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustdoc_env | ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustdoc_env | attr_compile_env(ctx))
     plain_env["RUSTDOC_BUCK_TARGET"] = cmd_args(str(ctx.label.raw_target()))
 
     # The toolchain's `rustdoc_flags` may rely on unstable functionality, e.g.
@@ -290,7 +290,7 @@ def generate_rustdoc_coverage(
     use_cbp = getattr(ctx.attrs, "use_content_based_paths", False)
     output = ctx.actions.declare_output(file, has_content_based_path = use_cbp)
 
-    plain_env, path_env = process_env(compile_ctx, ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, attr_compile_env(ctx))
     plain_env["RUSTDOC_BUCK_TARGET"] = cmd_args(str(ctx.label.raw_target()))
 
     if toolchain_info.rust_target_path != None:
@@ -469,7 +469,7 @@ def generate_rustdoc_test(
     else:
         runtool = ["--test-runtool=/usr/bin/env"]
 
-    plain_env, path_env = process_env(compile_ctx, ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, attr_compile_env(ctx))
     doc_plain_env, doc_path_env = process_env(compile_ctx, ctx.attrs.doc_env)
     for k, v in doc_plain_env.items():
         path_env.pop(k, None)
@@ -661,7 +661,7 @@ def miri_command(
 
     # Compile-time env processed like normal rustc actions, so `env!` matches.
     # The wrapper sets it on the driver process, absolutizing paths.
-    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustc_env | ctx.attrs.env)
+    plain_env, path_env = process_env(compile_ctx, toolchain_info.rustc_env | attr_compile_env(ctx))
     if toolchain_info.nightly_features and "RUSTC_BOOTSTRAP" not in plain_env:
         plain_env["RUSTC_BOOTSTRAP"] = cmd_args("1")
     if toolchain_info.rust_target_path != None:
@@ -2376,6 +2376,13 @@ def _env_value_needs_escape(value: str) -> bool:
             return True
     return False
 
+def attr_compile_env(ctx: AnalysisContext) -> dict[str, typing.Any]:
+    """The target's environment variables for rustc and rustdoc.
+
+    This is `env`, plus `compile_env` on a rule that has it (`rust_test`).
+    """
+    return ctx.attrs.env | getattr(ctx.attrs, "compile_env", {})
+
 def process_env(
     compile_ctx: CompileContext, env: dict[str, str | ResolvedStringWithMacros | Artifact], escape_for_rustc_action: bool = True
 ) -> (dict[str, cmd_args | str | ResolvedStringWithMacros], dict[str, cmd_args]):
@@ -2456,7 +2463,7 @@ def _dist_thinlto_enabled(ctx: AnalysisContext, compile_ctx: CompileContext) -> 
 def _base_rustc_env(ctx: AnalysisContext, compile_ctx: CompileContext) -> (dict[str, cmd_args | str], dict[str, cmd_args]):
     cached = compile_ctx.processed_env.get("rustc")
     if cached == None:
-        cached = process_env(compile_ctx, compile_ctx.toolchain_info.rustc_env | ctx.attrs.env)
+        cached = process_env(compile_ctx, compile_ctx.toolchain_info.rustc_env | attr_compile_env(ctx))
         compile_ctx.processed_env["rustc"] = cached
 
     # Fresh dicts for the caller to extend with emit-specific values.

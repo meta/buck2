@@ -7,7 +7,7 @@
 # above-listed licenses.
 
 load("@prelude//rust:attrs.bzl", "RustAnalyzerTargetKind")
-load("@prelude//rust:build.bzl", "crate_root", "process_env")
+load("@prelude//rust:build.bzl", "attr_compile_env", "crate_root", "process_env")
 load(
     "@prelude//rust:context.bzl",
     "CompileContext",  # @unused Used as a type
@@ -101,7 +101,7 @@ def _compute_transitive_target_set(ctx: AnalysisContext, first_order_deps: list[
 
 def _compute_env(ctx: AnalysisContext, compile_ctx: CompileContext) -> dict[str, cmd_args | str | ResolvedStringWithMacros]:
     # Disable rustc_action processing, as rust-project will handle windows + any escaping necessary.
-    plain_env, path_env = process_env(compile_ctx, ctx.attrs.env, False)
+    plain_env, path_env = process_env(compile_ctx, attr_compile_env(ctx), False)
     return plain_env | path_env
 
 def _compute_rustc_flags(ctx: AnalysisContext, compile_ctx: CompileContext) -> cmd_args:

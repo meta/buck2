@@ -154,7 +154,7 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
         for dep in _get_attr_no_select(target, "deps") or []:
             deps.append(dep.raw_target())
 
-        raw_env = _get_attr_no_select(target, "env") or {}
+        raw_env = (_get_attr_no_select(target, "env") or {}) | (_get_attr_no_select(target, "compile_env") or {})
         env = {k: cmd_args(v, delimiter = "") for k, v in raw_env.items()}
 
         # `short_path` is relative to the package.

@@ -1054,6 +1054,8 @@ def rust_binary_impl(ctx: AnalysisContext) -> list[Provider]:
     return native.providers + [native.default_info, RunInfo(args = native.args)]
 
 def rust_test_impl(ctx: AnalysisContext) -> list[Provider]:
+    if ctx.attrs.env and ctx.attrs.compile_env:
+        fail("Cannot combine `env` with `compile_env`: set variables that rustc needs in `compile_env` and variables that the test needs in `run_env`")
     compile_ctx = compile_context(ctx, binary = True)
     toolchain_info = compile_ctx.toolchain_info
 
@@ -1261,6 +1263,7 @@ rust_test = prelude_rule(
         | rust_common.default_roots_arg()
         | rust_common.run_env_arg()
         | rust_common.build_and_run_env_arg()
+        | rust_common.compile_env_arg()
         | rust_binary_attrs_group(prefix = "")
         | rust_common_attributes(is_binary = True)
         | rust_analyzer_target_kind("test")

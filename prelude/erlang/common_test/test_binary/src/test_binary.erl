@@ -178,7 +178,7 @@ listing(Args) ->
     #{test_info_file := TestInfoFile, output_dir := OutputDir} = Args,
     TestInfo = test_info:load_from_file(TestInfoFile),
     Listing = get_listing(TestInfo, OutputDir),
-    listing_interfacer:produce_json_file(OutputDir, Listing).
+    listing_interfacer:produce_json_file(OutputDir, Listing, TestInfo#test_info.suite_source_path).
 
 -spec running(Args) -> ok when
     Args :: run_args().

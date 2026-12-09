@@ -112,8 +112,9 @@ test_listing_providers(Config) ->
 test_listing_preserves_order(Config) ->
     TestNames = test_names(),
     OutputDir = proplists:get_value(priv_dir, Config),
+    SuiteSourcePath = ~"test/fixtures/provider_listing_SUITE.erl",
     Providers = [{listing_provider, provider_args(TestNames, lists:reverse(TestNames), "reversed")}],
-    run_test_binary(Providers, OutputDir, ["list", "--output-dir", OutputDir]),
+    run_test_binary(Providers, OutputDir, ["list", "--output-dir", OutputDir], SuiteSourcePath),
     {ok, Result} = file:read_file(filename:join(OutputDir, "result")),
     ListedTests = [json:decode(Line) || Line <- binary:split(Result, <<"\n">>, [global, trim_all])],
     ?assertEqual(
@@ -121,6 +122,7 @@ test_listing_preserves_order(Config) ->
             #{
                 <<"testcase">> => TestName,
                 <<"filter">> => TestName,
+                <<"filename">> => SuiteSourcePath,
                 <<"breakpoint">> => #{
                     <<"type">> => <<"function">>, <<"functionName">> => <<"provider_listing_SUITE:test_pass/1">>
                 }
@@ -153,6 +155,14 @@ provider_args(Expected, Filtered, OutputFile) ->
     OutputDir :: file:filename(),
     Args :: [string()].
 run_test_binary(Providers, OutputDir, Args) ->
+    run_test_binary(Providers, OutputDir, Args, undefined).
+
+-spec run_test_binary(Providers, OutputDir, Args, SuiteSourcePath) -> ok when
+    Providers :: [{module(), listing_provider:args()}],
+    OutputDir :: file:filename(),
+    Args :: [string()],
+    SuiteSourcePath :: binary() | undefined.
+run_test_binary(Providers, OutputDir, Args, SuiteSourcePath) ->
     {ok, [[_ProgName | ErlFlags]]} = init:get_argument(progname),
     % progname is only the launcher's basename on OTP 29+, so resolve erl from the running installation
     ErlExec = filename:join([code:root_dir(), "bin", "erl"]),
@@ -161,6 +171,7 @@ run_test_binary(Providers, OutputDir, Args) ->
     ok = test_info:write_to_file(TestInfoFile, #test_info{
         dependencies = CodePaths,
         test_suite = common_util:unicode_characters_to_binary(filename:absname(code:which(provider_listing_SUITE))),
+        suite_source_path = SuiteSourcePath,
         config_files = [],
         providers = Providers,
         ct_opts = [],

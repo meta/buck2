@@ -10,22 +10,23 @@
 
 -compile(warn_missing_spec_all).
 
--export([produce_json_file/2]).
+-export([produce_json_file/3]).
 
 -include_lib("common/include/tpx_records.hrl").
 
 -import(common_util, [unicode_characters_to_binary/1]).
 
--spec produce_json_file(OutputDir, TestCase) -> ok when
+-spec produce_json_file(OutputDir, TestCase, SuiteSourcePath) -> ok when
     OutputDir :: file:filename_all(),
-    TestCase :: #test_spec_test_case{}.
-produce_json_file(OutputDir, TestCase) ->
+    TestCase :: #test_spec_test_case{},
+    SuiteSourcePath :: binary() | undefined.
+produce_json_file(OutputDir, TestCase, SuiteSourcePath) ->
     Filename = filename:join(OutputDir, ~"result"),
     {ok, Fd} = file:open(Filename, [write, raw, binary]),
     try
         lists:foreach(
             fun(TestInfo) ->
-                TestInfoJson = test_info_to_json_line(TestInfo),
+                TestInfoJson = test_info_to_json_line(TestInfo, SuiteSourcePath),
                 ok = file:write(Fd, [TestInfoJson, ~"\n"])
             end,
             TestCase#test_spec_test_case.testcases
@@ -34,15 +35,19 @@ produce_json_file(OutputDir, TestCase) ->
         file:close(Fd)
     end.
 
--spec test_info_to_json_line(TestInfo) -> iodata() when
-    TestInfo :: #test_spec_test_info{}.
-test_info_to_json_line(TestInfo) ->
+-spec test_info_to_json_line(TestInfo, SuiteSourcePath) -> iodata() when
+    TestInfo :: #test_spec_test_info{},
+    SuiteSourcePath :: binary() | undefined.
+test_info_to_json_line(TestInfo, SuiteSourcePath) ->
     {M, F, A} = TestInfo#test_spec_test_info.breakpoint,
     BreakpointFun = unicode_characters_to_binary(io_lib:format(~"~s:~s/~p", [M, F, A])),
-
-    % NB. json:encode() guarantees the output is in one line
-    json:encode(#{
+    Entry = #{
         testcase => TestInfo#test_spec_test_info.name,
         filter => TestInfo#test_spec_test_info.filter,
         breakpoint => #{type => function, functionName => BreakpointFun}
-    }).
+    },
+    % NB. json:encode() guarantees the output is in one line
+    case SuiteSourcePath of
+        undefined -> json:encode(Entry);
+        _ -> json:encode(Entry#{filename => SuiteSourcePath})
+    end.

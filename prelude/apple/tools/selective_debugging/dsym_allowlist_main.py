@@ -16,14 +16,13 @@ import sys
 from .dsym_allowlist import (
     kept_debug_file_paths,
     kept_target_output_paths,
-    linked_target_output_paths,
     write_dsymutil_allowlist,
 )
 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Writes a `dsymutil --allow` file listing the debug map entries of an executable/dylib that the scrubber would keep, or the targets in its debug map. The input is not modified."
+        description="Writes a `dsymutil --allow` file listing the debug map entries of an executable/dylib that the scrubber would keep, or the targets of those entries. The input is not modified."
     )
     parser.add_argument(
         "--input",
@@ -31,10 +30,6 @@ def _parse_args() -> argparse.Namespace:
         help="Path to the input which is an executable/dylib file.",
     )
     parser.add_argument("--output", help="Path to the YAML file to write.")
-    parser.add_argument(
-        "--linked-targets-output",
-        help="Instead of the YAML file, write a JSON file with the output directories of the targets in the debug map of the input.",
-    )
     parser.add_argument(
         "--kept-targets-output",
         help="Instead of the YAML file, write a JSON file with the output directories of the targets whose debug map entries the scrubber would keep.",
@@ -53,16 +48,7 @@ def _parse_args() -> argparse.Namespace:
         help="A JSON file with additional targets that must be preserved by the scrubber.",
     )
     args = parser.parse_args()
-    if args.linked_targets_output is not None:
-        if (
-            args.output
-            or args.targets_file
-            or args.spec_file
-            or args.persisted_targets_file
-            or args.kept_targets_output
-        ):
-            parser.error("--linked-targets-output takes only --input")
-    elif args.kept_targets_output is not None:
+    if args.kept_targets_output is not None:
         if args.output or args.persisted_targets_file:
             parser.error(
                 "--kept-targets-output takes only --input and one of --targets-file or --spec-file"
@@ -73,7 +59,7 @@ def _parse_args() -> argparse.Namespace:
             )
     elif args.output is None or (args.targets_file is None and args.spec_file is None):
         parser.error(
-            "--output and one of --targets-file or --spec-file are required without --linked-targets-output or --kept-targets-output"
+            "--output and one of --targets-file or --spec-file are required without --kept-targets-output"
         )
     return args
 
@@ -81,11 +67,6 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     try:
-        if args.linked_targets_output:
-            _write_output_paths(
-                linked_target_output_paths(args.input), args.linked_targets_output
-            )
-            return
         if args.kept_targets_output:
             _write_output_paths(
                 kept_target_output_paths(

@@ -51,8 +51,9 @@ AppleSelectiveDebuggingInfo = provider(
         # an output name, returns an `AppleSelectedDebugInfo` with the artifacts
         # of the selected targets, using the same selection as `filter`. With a
         # `dsym_binary` (and its link execution preference), returns the inputs
-        # its dSYM needs instead: the artifacts of the selected targets linked into
-        # it, and all `.swiftmodule` files.
+        # its dSYM needs instead: the artifacts of the targets whose debug map
+        # entries the scrubber keeps in it, and all `.swiftmodule` files, with the
+        # selective metadata of that dSYM.
         # Each node of the `ArtifactTSet` must hold the debug info of a whole
         # binary, in topological order, like the result of `filter` or an
         # aggregate of such results: the Swift debug info of the dependencies of a
@@ -90,6 +91,11 @@ AppleSelectedDebugInfo = record(
     # `artifacts`, so materializing it also materializes them. An action needs
     # `artifacts` itself as an input to get them.
     paths = field(Artifact),
+    # Selective metadata saying whether any target is selected. With a
+    # `dsym_binary`, whether the scrubber keeps any of its debug map entries: it
+    # replaces the `metadata` of `AppleSelectiveDebuggingFilteredDebugInfo`, which
+    # is `None` with a targets file.
+    metadata = field(Artifact),
 )
 
 _SELECTED_PATHS_FILE_NAME = "debuginfo.artifacts"
@@ -100,7 +106,9 @@ AppleSelectiveDebuggingFilteredDebugInfo = record(
     # Contains only artifacts for _selected_ targets, excluding any others
     selected_target_infos = field(list[ArtifactInfo]),
     swift_modules_labels = field(list[Label]),
-    metadata = field(Artifact),
+    # `None` when the selection is only known at build time (`targets` json
+    # type): `select_debug_info()` provides it then.
+    metadata = field(Artifact | None),
     # Whether `metadata` says that a selected target is linked.
     is_any_selected_target_linked = field(bool, False),
 )
@@ -177,22 +185,23 @@ def _select_debug_infos(infos: list[ArtifactInfo], is_label_selected: typing.Cal
 def _select_debug_info_impl(
     actions: AnalysisActions,
     debug_info_tset: ArtifactTSet,
-    linked_targets_json: ArtifactValue | None,
+    kept_targets_json: ArtifactValue | None,
     targets_json: ArtifactValue,
     artifacts: OutputArtifact,
+    metadata: OutputArtifact,
     paths: OutputArtifact,
 ) -> list[Provider]:
-    # Like the scrubber, match targets by package and name only.
-    selected_targets = set()
-    for target in targets_json.read_json()["targets"]:
-        selected_targets.add(target.split("//")[1])
-
-    linked_target_output_paths = set(linked_targets_json.read_json()["output_paths"]) if linked_targets_json else None
-
-    def is_label_selected(label: Label) -> bool:
-        if "{}:{}".format(label.package, label.name) not in selected_targets:
-            return False
-        return linked_target_output_paths == None or "{}/__{}__".format(label.package, label.name) in linked_target_output_paths
+    if kept_targets_json:
+        # The targets whose debug map entries the scrubber or the dSYM allowlist
+        # tool keep in the binary, so that the dSYM gets what they keep.
+        kept_target_output_paths = set(kept_targets_json.read_json()["output_paths"])
+        is_label_selected = lambda label: "{}/__{}__".format(label.package, label.name) in kept_target_output_paths
+        contains_focused_targets = bool(kept_target_output_paths)
+    else:
+        # Like the scrubber, match targets by package and name only.
+        selected_targets = set([target.split("//")[1] for target in targets_json.read_json()["targets"]])
+        is_label_selected = lambda label: "{}:{}".format(label.package, label.name) in selected_targets
+        contains_focused_targets = None
 
     selected_artifacts = []
     seen = set()
@@ -202,13 +211,15 @@ def _select_debug_info_impl(
             seen.add(artifact)
             selected_artifacts.append(artifact)
 
+    is_any_target_selected = False
     if debug_info_tset._tset:
         # The infos of a node come from a single binary, in topological order.
         for infos in debug_info_tset._tset.traverse():
             for info in _select_debug_infos(infos, is_label_selected):
+                is_any_target_selected = True
                 for artifact in info.artifacts:
                     add(artifact)
-            if linked_targets_json:
+            if kept_targets_json:
                 # `dsymutil` copies the Swift modules of all the linked targets
                 # (the `N_AST` entries of the binary) into the dSYM, whichever
                 # objects it links the debug info of.
@@ -221,6 +232,11 @@ def _select_debug_info_impl(
     entries = {"{}_{}".format(index, artifact.basename): artifact for index, artifact in enumerate(selected_artifacts)}
     entries[_SELECTED_PATHS_FILE_NAME] = actions.write(paths, selected_artifacts)
     actions.symlinked_dir(artifacts, entries)
+    actions.write_json(
+        metadata,
+        _generate_metadata_json_object(is_any_target_selected if contains_focused_targets == None else contains_focused_targets),
+        pretty = True,
+    )
     return []
 
 def _select_dsym_archives_impl(
@@ -267,7 +283,8 @@ _select_debug_info = dynamic_actions(
     attrs = {
         "artifacts": dynattrs.output(),
         "debug_info_tset": dynattrs.value(ArtifactTSet),
-        "linked_targets_json": dynattrs.option(dynattrs.artifact_value()),
+        "kept_targets_json": dynattrs.option(dynattrs.artifact_value()),
+        "metadata": dynattrs.output(),
         "paths": dynattrs.output(),
         "targets_json": dynattrs.artifact_value(),
     },
@@ -361,13 +378,13 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
         dsym_binary: Artifact | None = None,
         dsym_binary_execution_preference: LinkExecutionPreference = LinkExecutionPreference("any"),
     ) -> AppleSelectedDebugInfo:
-        linked_targets_json = None
+        kept_targets_json = None
         if dsym_binary:
-            linked_targets_json = inner_ctx.actions.declare_output(output_name + ".linked_targets.json", has_content_based_path = False)
+            kept_targets_json = inner_ctx.actions.declare_output(output_name + ".kept_targets.json", has_content_based_path = False)
             action_execution_properties = get_action_execution_attributes(dsym_binary_execution_preference)
             inner_ctx.actions.run(
-                cmd_args(dsym_allowlist_tool, "--input", dsym_binary, "--linked-targets-output", linked_targets_json.as_output()),
-                category = "selective_debugging_linked_targets",
+                cmd_args(dsym_allowlist_tool, selection_args, "--input", dsym_binary, "--kept-targets-output", kept_targets_json.as_output()),
+                category = "selective_debugging_kept_targets",
                 identifier = output_name,
                 prefer_local = action_execution_properties.prefer_local,
                 prefer_remote = action_execution_properties.prefer_remote,
@@ -375,17 +392,19 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
                 force_full_hybrid_if_capable = action_execution_properties.full_hybrid,
             )
         artifacts = inner_ctx.actions.declare_output(output_name, dir = True, has_content_based_path = False)
+        metadata = inner_ctx.actions.declare_output(output_name + ".selective_metadata.json", has_content_based_path = False)
         paths = inner_ctx.actions.declare_output(output_name + ".paths", has_content_based_path = False)
         inner_ctx.actions.dynamic_output_new(
             _select_debug_info(
                 artifacts = artifacts.as_output(),
                 debug_info_tset = debug_info_tset,
-                linked_targets_json = linked_targets_json,
+                kept_targets_json = kept_targets_json,
+                metadata = metadata.as_output(),
                 paths = paths.as_output(),
                 targets_json = targets_json_file,
             )
         )
-        return AppleSelectedDebugInfo(artifacts = artifacts, paths = artifacts.project(_SELECTED_PATHS_FILE_NAME))
+        return AppleSelectedDebugInfo(artifacts = artifacts, paths = artifacts.project(_SELECTED_PATHS_FILE_NAME), metadata = metadata)
 
     def select_dsym_archives(
         inner_ctx: AnalysisContext,
@@ -454,7 +473,6 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
     def filter_debug_info(inner_ctx: AnalysisContext, debug_info: TransitiveSetIterator) -> AppleSelectiveDebuggingFilteredDebugInfo:
         artifact_infos = []
         selected_target_infos = []
-        linked_targets = set()
         is_any_selected_target_linked = False
         is_using_spec = json_type == _SelectiveDebuggingJsonType("spec")
         selected_targets_contain_swift = False
@@ -471,27 +489,9 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
                     path_selected_labels.add(info.label)
                     is_selected = True
 
-                is_any_selected_target_linked_when_using_spec = is_using_spec and is_any_selected_target_linked
-                if not is_any_selected_target_linked_when_using_spec:
-                    # When using spec mode and there's already a selected target, there's no need
-                    # to continue the search whether a selected target is linked - we know at least
-                    # one is already linked. So, the if statement acts as a short-circuit for perf
-                    # reasons to avoid unnecessary work.
-                    #
-                    # In targets mode (i.e., non-spec mode), the full list of `linked_targets` must
-                    # be computed, as that value is used behind a dynamic output, so it's not possible
-                    # terminate the search early (as we cannot determine whether a selected target is linked
-                    # as the list of selected targets is stored in the targets JSON file, which is not available
-                    # at analysis time, only avail behind a dynamic output).
-                    debug_artifact_contains_object_code = lazy.is_any(
-                        lambda debug_artifact: debug_artifact.extension in _OBJECT_FILE_EXTENSIONS, info.artifacts
-                    )
-                    if debug_artifact_contains_object_code:
-                        if is_using_spec and is_selected:
-                            is_any_selected_target_linked = True
-                        if not is_using_spec:
-                            # `linked_targets` only used in targets mode, avoid costs in all other modes
-                            linked_targets.add(info.label)
+                # Once a selected target is known to be linked, there is no need to look further.
+                if is_using_spec and is_selected and not is_any_selected_target_linked:
+                    is_any_selected_target_linked = lazy.is_any(lambda debug_artifact: debug_artifact.extension in _OBJECT_FILE_EXTENSIONS, info.artifacts)
 
                 if is_selected:
                     # `selected_target_infos` should only include targets explicitly selected by the user,
@@ -503,44 +503,14 @@ def apple_selective_debugging_impl(ctx: AnalysisContext) -> list[Provider]:
                     artifact_infos.append(info)
                     selected_targets_contain_swift = selected_targets_contain_swift or ArtifactInfoTag("swift_debug_info") in info.tags
 
-        if json_type == _SelectiveDebuggingJsonType("spec"):
+        metadata_output = None
+        if is_using_spec:
             metadata_output = inner_ctx.actions.write_json(
                 "selective_metadata_with_spec.json",
                 _generate_metadata_json_object(is_any_selected_target_linked),
                 pretty = True,
                 has_content_based_path = False,
             )
-        elif json_type == _SelectiveDebuggingJsonType("targets"):
-
-            def generate_metadata_output(dynamic_ctx: AnalysisContext, artifacts, outputs):
-                targets = artifacts[targets_json_file].read_json()["targets"]
-                is_any_selected_target_linked_inner = False
-                for target in targets:
-                    cell, package_with_target_name = target.split("//")
-                    package, target_name = package_with_target_name.split(":")
-
-                    is_any_selected_target_linked_inner = lazy.is_any(
-                        lambda linked_target: linked_target.cell == cell and linked_target.package == package and linked_target.name == target_name,
-                        linked_targets,
-                    )
-                    if is_any_selected_target_linked_inner:
-                        break
-
-                dynamic_ctx.actions.write_json(
-                    outputs.values()[0],
-                    _generate_metadata_json_object(is_any_selected_target_linked_inner),
-                    pretty = True,
-                )
-
-            metadata_output = inner_ctx.actions.declare_output("selective_metadata_with_targets_file.json", has_content_based_path = False)
-            inner_ctx.actions.dynamic_output(
-                dynamic = [targets_json_file],
-                inputs = [],
-                outputs = [metadata_output.as_output()],
-                f = generate_metadata_output,
-            )
-        else:
-            fail("Unexpected type: {}".format(json_type))
 
         return AppleSelectiveDebuggingFilteredDebugInfo(
             infos = artifact_infos,

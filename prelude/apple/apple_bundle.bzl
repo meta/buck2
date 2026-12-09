@@ -298,7 +298,9 @@ def _maybe_scrub_binary(ctx, binary_dep: Dependency) -> AppleBundleBinaryOutput:
             selective_metadata = [
                 AppleSelectiveDebuggableMetadata(
                     dsym = dsym_artifact,
-                    metadata = dsym_archives.metadata if dsym_archives else filtered_debug_info.metadata,
+                    metadata = dsym_archives.metadata
+                    if dsym_archives
+                    else (selected_debug_info.metadata if selected_debug_info else filtered_debug_info.metadata),
                 ),
             ],
         )

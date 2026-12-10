@@ -1,3 +1,4 @@
+load("@fbsource//tools/build_defs:rust_binary.bzl", "rust_binary")
 load("@fbsource//tools/build_defs:rust_library.bzl", "rust_library")
 
 oncall("build_infra")
@@ -8,5 +9,15 @@ rust_library(
     deps = [
         "fbsource//third-party/rust:base64",
         "//buck2/shed/setsketch:setsketch",
+    ],
+)
+
+rust_binary(
+    name = "sketch_size",
+    srcs = ["bin/sketch_size.rs"],
+    crate_root = "bin/sketch_size.rs",
+    deps = [
+        "fbsource//third-party/rust:anyhow",
+        ":buck2_sketches",
     ],
 )

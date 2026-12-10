@@ -20,7 +20,6 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::LazyLock;
 
-use base64::Engine;
 use rand::RngExt as _;
 use rand_distr::Exp1;
 use rand_distr::StandardUniform;
@@ -59,6 +58,11 @@ impl SetSketchParams {
 
     pub fn recommended() -> &'static Self {
         &RECOMMENDED_PARAMS
+    }
+
+    /// The number of registers in a sketch with these parameters.
+    pub fn num_registers(&self) -> usize {
+        self.m
     }
 
     pub fn rel_cardinality_factor(&self) -> f64 {
@@ -203,72 +207,6 @@ impl SetSketch {
         CONF_INTERVALS[p_a][p_i]
     }
 
-    /// Decode a base64-encoded sketch string into a `SetSketch`.
-    ///
-    /// The string is expected to be a base64-encoded sequence of native-endian
-    /// `u16` register values. Both padded and unpadded base64 are accepted.
-    pub fn from_base64(base64_str: &str) -> Result<Self, SetSketchDecodeError> {
-        let params = SetSketchParams::recommended();
-        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(base64_str.trim())
-            .map_err(SetSketchDecodeError::Base64)?;
-
-        if bytes.len() % 2 != 0 {
-            return Err(SetSketchDecodeError::OddByteCount(bytes.len()));
-        }
-
-        let registers: Vec<I> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| I::from_ne_bytes(*chunk))
-            .collect();
-
-        if registers.len() != params.m {
-            return Err(SetSketchDecodeError::WrongRegisterCount {
-                expected: params.m,
-                actual: registers.len(),
-            });
-        }
-
-        Ok(Self {
-            params,
-            k_vec: registers,
-        })
-    }
-
-    /// Decode a versioned, base64-encoded sketch string into a `SetSketch`.
-    ///
-    /// The input format is `"<version>:<base64_data>"` (e.g. `"v1:AAAA..."`).  The version
-    /// prefix is returned alongside the decoded sketch so callers can act on it if needed.
-    pub fn from_base64_versioned(
-        versioned_str: &str,
-    ) -> Result<(&str, Self), SetSketchDecodeError> {
-        let (version, base64_str) = versioned_str
-            .split_once(':')
-            .ok_or(SetSketchDecodeError::MissingVersionPrefix)?;
-        let sketch = Self::from_base64(base64_str)?;
-        Ok((version, sketch))
-    }
-
-    /// Like [`from_base64_versioned`](Self::from_base64_versioned), but discards the version
-    /// prefix and returns only the decoded sketch.
-    pub fn decode_base64_versioned(versioned_str: &str) -> Result<Self, SetSketchDecodeError> {
-        let (_version, sketch) = Self::from_base64_versioned(versioned_str)?;
-        Ok(sketch)
-    }
-
-    /// Decode a base64-encoded sketch that may or may not have a version prefix.
-    ///
-    /// If the string contains a `':'`, the portion before it is treated as a version prefix
-    /// and stripped.  Otherwise the entire string is decoded as raw base64.
-    pub fn from_base64_maybe_versioned(s: &str) -> Result<Self, SetSketchDecodeError> {
-        match s.split_once(':') {
-            Some((_version, base64_str)) => Self::from_base64(base64_str),
-            None => Self::from_base64(s),
-        }
-    }
-
     /// Convenience constructor that pairs [`from_registers`](Self::from_registers) with
     /// [`SetSketchParams::recommended`].
     pub fn from_recommended_registers(registers: Vec<I>) -> Self {
@@ -280,38 +218,6 @@ impl SetSketch {
         self.cardinality() as i64
     }
 }
-
-/// Errors that can occur when decoding a `SetSketch` from base64.
-#[derive(Debug)]
-pub enum SetSketchDecodeError {
-    Base64(base64::DecodeError),
-    OddByteCount(usize),
-    WrongRegisterCount { expected: usize, actual: usize },
-    MissingVersionPrefix,
-}
-
-impl std::fmt::Display for SetSketchDecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Base64(e) => write!(f, "base64 decode error: {}", e),
-            Self::OddByteCount(n) => {
-                write!(f, "invalid sketch data: byte count {} must be even", n)
-            }
-            Self::WrongRegisterCount { expected, actual } => {
-                write!(
-                    f,
-                    "wrong number of registers: expected {}, got {}",
-                    expected, actual
-                )
-            }
-            Self::MissingVersionPrefix => {
-                write!(f, "expected versioned format \"<version>:<base64_data>\"")
-            }
-        }
-    }
-}
-
-impl std::error::Error for SetSketchDecodeError {}
 
 /// For a set of Bernoulli samples with `s` successes and `f` failures, returns a confidence
 /// interval for the underlying Bernoulli parameter.

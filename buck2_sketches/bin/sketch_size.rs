@@ -13,7 +13,7 @@ use std::io::BufRead;
 
 use anyhow::Context;
 use anyhow::bail;
-use setsketch::SetSketch;
+use buck2_sketches::Sketch;
 
 fn main() -> anyhow::Result<()> {
     let stdin = io::stdin();
@@ -24,12 +24,11 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Decode all sketches
-    let mut sketches: Vec<SetSketch> = Vec::new();
+    let mut sketches: Vec<Sketch> = Vec::new();
     for line in &lines {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            let sketch = SetSketch::from_base64_maybe_versioned(trimmed)
-                .context("Failed to decode sketch")?;
+            let sketch = Sketch::from_base64(trimmed).context("Failed to decode sketch")?;
             sketches.push(sketch);
         }
     }
@@ -46,7 +45,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Compute and print cardinality
-    let cardinality = merged.cardinality();
+    let cardinality = merged.inner().cardinality();
     println!("{}", cardinality);
 
     Ok(())

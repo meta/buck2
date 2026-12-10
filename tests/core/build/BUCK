@@ -18,7 +18,7 @@ buck2_core_tests(
         },
         "test_memory_sketches": {
             "env": {
-                "SKETCH_SIZE_BIN": "$(location fbcode//buck2/shed/setsketch:sketch_size)",
+                "SKETCH_SIZE_BIN": "$(location fbcode//buck2/buck2_sketches:sketch_size)",
             },
         },
         "test_paranoid": {

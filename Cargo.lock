@@ -3367,6 +3367,7 @@ dependencies = [
 name = "buck2_sketches"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "base64 0.23.1",
  "setsketch",
 ]
@@ -9962,8 +9963,6 @@ dependencies = [
 name = "setsketch"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "base64 0.23.1",
  "fnv",
  "rand 0.10.3",
  "rand_distr",

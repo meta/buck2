@@ -8,8 +8,9 @@
  * above-listed licenses.
  */
 
+use base64::Engine;
 use setsketch::SetSketch;
-use setsketch::SetSketchDecodeError;
+use setsketch::SetSketchParams;
 
 /// A [`SetSketch`] built with the recommended parameters.
 #[derive(Clone, Debug, Default)]
@@ -25,8 +26,40 @@ impl Sketch {
     }
 
     /// Decode from a base64 string that may or may not have a version prefix.
-    pub fn from_base64(encoded: &str) -> Result<Self, SetSketchDecodeError> {
-        SetSketch::from_base64_maybe_versioned(encoded).map(Self)
+    pub fn from_base64(encoded: &str) -> Result<Self, SketchDecodeError> {
+        match encoded.split_once(':') {
+            Some((_version, data)) => Self::from_unversioned_base64(data),
+            None => Self::from_unversioned_base64(encoded),
+        }
+    }
+
+    /// Decodes base64 of the registers as native-endian `u16`s. Both padded and unpadded base64
+    /// are accepted.
+    fn from_unversioned_base64(data: &str) -> Result<Self, SketchDecodeError> {
+        let params = SetSketchParams::recommended();
+        let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+            .decode(data.trim())
+            .map_err(SketchDecodeError::Base64)?;
+
+        if bytes.len() % 2 != 0 {
+            return Err(SketchDecodeError::OddByteCount(bytes.len()));
+        }
+
+        let registers: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_ne_bytes(*chunk))
+            .collect();
+
+        if registers.len() != params.num_registers() {
+            return Err(SketchDecodeError::WrongRegisterCount {
+                expected: params.num_registers(),
+                actual: registers.len(),
+            });
+        }
+
+        Ok(Self(SetSketch::from_registers(params, registers)))
     }
 
     /// Create from raw register bytes (8192 bytes = 4096 × u16).
@@ -85,8 +118,11 @@ impl Sketch {
     }
 
     /// Decode from a base64 string with a required version prefix (e.g. `"V1:..."`).
-    pub fn decode_base64_versioned(encoded: &str) -> Result<Self, SetSketchDecodeError> {
-        SetSketch::decode_base64_versioned(encoded).map(Self)
+    pub fn decode_base64_versioned(encoded: &str) -> Result<Self, SketchDecodeError> {
+        let (_version, data) = encoded
+            .split_once(':')
+            .ok_or(SketchDecodeError::MissingVersionPrefix)?;
+        Self::from_unversioned_base64(data)
     }
 
     /// Encode to a versioned base64 string (e.g. `"V1:<base64_data>"`).
@@ -106,3 +142,35 @@ impl Sketch {
         String::from_utf8(res).unwrap()
     }
 }
+
+/// Errors that can occur when decoding a [`Sketch`] from base64.
+#[derive(Debug)]
+pub enum SketchDecodeError {
+    Base64(base64::DecodeError),
+    OddByteCount(usize),
+    WrongRegisterCount { expected: usize, actual: usize },
+    MissingVersionPrefix,
+}
+
+impl std::fmt::Display for SketchDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Base64(e) => write!(f, "base64 decode error: {}", e),
+            Self::OddByteCount(n) => {
+                write!(f, "invalid sketch data: byte count {} must be even", n)
+            }
+            Self::WrongRegisterCount { expected, actual } => {
+                write!(
+                    f,
+                    "wrong number of registers: expected {}, got {}",
+                    expected, actual
+                )
+            }
+            Self::MissingVersionPrefix => {
+                write!(f, "expected versioned format \"<version>:<base64_data>\"")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SketchDecodeError {}

@@ -3138,14 +3138,20 @@ def _bolt_libraries(
     bolted_libraries_by_platform = {}
     pre_bolt_libraries_by_platform = {}
 
+    for key in bolt_args:
+        scope, colon, _ = key.partition(":")
+        if colon and scope not in CPU_FILTER_TO_ABI_DIRECTORY:
+            fail("native_library_bolt_args key `{}` names an unknown platform `{}`".format(key, scope))
+
     for platform, shared_libraries in libraries_by_platform.items():
         cxx_toolchain = ctx.attrs._cxx_toolchain[platform][CxxToolchainInfo]
         bolted_libraries = bolted_libraries_by_platform.setdefault(platform, {})
         pre_bolt_libraries = pre_bolt_libraries_by_platform.setdefault(platform, {})
+        platform_bolt_args = merge_linker_args_for_platform(bolt_args, platform)
 
         for soname, _ in shared_libraries.items():
             original_shared_library = shared_libraries[soname]
-            if not soname in bolt_args:
+            if not soname in platform_bolt_args:
                 bolted_libraries[soname] = original_shared_library
                 continue
 
@@ -3185,7 +3191,7 @@ def _bolt_libraries(
                 cxx_toolchain = cxx_toolchain,
                 prebolt_lib = original_shared_library,
                 output_path = output_path,
-                bolt_args = bolt_args[soname],
+                bolt_args = platform_bolt_args[soname],
                 native_cmd_entries = native_cmd_entries,
                 platform = platform,
             )

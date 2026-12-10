@@ -801,6 +801,13 @@ pub fn replay_path_cancellable(
     ReplayScratch::new(w.len()).path(dag, w, cancelled)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many passes over a whole graph this thread's replays have made, for the tests
+    /// of what is worked out without one.
+    pub(crate) static REPLAYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Reused across a cascade: the DAG's edges are borrowed, never copied,
 /// and each replay overwrites these two O(V) buffers in place.
 pub(crate) struct ReplayScratch {
@@ -822,6 +829,8 @@ impl ReplayScratch {
         w: &[i64],
         cancelled: &impl Fn() -> bool,
     ) -> Option<Replay> {
+        #[cfg(test)]
+        REPLAYS.with(|replays| replays.set(replays.get() + 1));
         let mut cp = 0;
         let mut t1 = 0i64;
         for (i, &weight) in w.iter().enumerate() {
@@ -871,6 +880,8 @@ impl ReplayScratch {
         w: &[i64],
         cancelled: &impl Fn() -> bool,
     ) -> Option<(i64, Vec<u32>)> {
+        #[cfg(test)]
+        REPLAYS.with(|replays| replays.set(replays.get() + 1));
         self.best_pred.resize(w.len(), u32::MAX);
         let mut cp = 0i64;
         let mut end = None;

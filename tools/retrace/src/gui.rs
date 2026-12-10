@@ -679,6 +679,43 @@ fn combined_top_savings(b: &dag::DagBundle, savings: &HashMap<usize, i64>) -> Op
     Some((sum, s.base_cp_us - s.cp_us))
 }
 
+/// What each step of the critical path would save if it alone took no time, by the step's
+/// act index: the Savings column. One pass over the graph finds them all, where a replay
+/// for each step is a pass for each. `None` once `cancelled` says so.
+fn step_savings(b: &dag::DagBundle, cancelled: &impl Fn() -> bool) -> Option<HashMap<usize, i64>> {
+    let ranked = sim::cp_rank_topk_cancellable(b, usize::MAX, cancelled)?;
+    Some(
+        ranked
+            .rows
+            .iter()
+            .filter(|row| row.act != u32::MAX)
+            .map(|row| (row.act as usize, row.save_elim_us))
+            .collect(),
+    )
+}
+
+/// What the savings worker sends: each step's saving, then the pair behind
+/// [`Ready::cp_savings_combined`], then that it is done. It sends nothing once `cancelled`
+/// says so, and stops once nobody listens.
+fn send_step_savings(
+    b: &dag::DagBundle,
+    tx: &mpsc::Sender<CpSavingsMsg>,
+    cancelled: &impl Fn() -> bool,
+) {
+    let Some(all) = step_savings(b, cancelled) else {
+        return;
+    };
+    for (&act, &saved) in &all {
+        if tx.send(CpSavingsMsg::One(act, saved)).is_err() {
+            return;
+        }
+    }
+    if let Some((sum, together)) = combined_top_savings(b, &all) {
+        drop(tx.send(CpSavingsMsg::Combined(sum, together)));
+    }
+    tx.send(CpSavingsMsg::Complete).ok();
+}
+
 /// One result from the savings worker.
 pub enum CpSavingsMsg {
     /// (act index, wall saved if that step alone were free)
@@ -1634,10 +1671,9 @@ impl Ready {
         self.respawn_cp_sim();
     }
 
-    /// Fill the CP walker's "savings if eliminated" column: one full
-    /// replay per CP step. Small graphs compute inline — instant, and
-    /// deterministic for the snapshot fixture; big graphs go to a
-    /// worker thread streaming results as they land.
+    /// Fill the CP walker's "savings if eliminated" column, and the pair for the
+    /// caption under it. Small graphs compute inline — instant, and deterministic
+    /// for the snapshot fixture; big graphs go to a worker thread.
     pub fn ensure_cp_savings(&mut self) {
         // A worker that failed is not restarted on every frame; reopening the trace tries again.
         if !self.cp_savings.is_empty()
@@ -1650,27 +1686,17 @@ impl Ready {
             return;
         };
         let b = b.clone();
-        // inline only when the whole sweep is small: each step costs a
-        // full O(V+E) replay, and node count alone does not bound the
-        // number of steps (a long serial chain froze the UI here)
+        // inline only when a pass over the graph is short: the column is one pass and
+        // the caption's replay another, however many steps the path has
         if b.dag
-            .cp_path
+            .weight_us
             .len()
-            .saturating_add(1)
-            .saturating_mul(b.dag.weight_us.len().saturating_add(b.dag.preds.len()))
+            .saturating_add(b.dag.preds.len())
+            .saturating_mul(2)
             <= 5_000_000
         {
-            let dag = &b.dag;
-            let mut w = dag.weight_us.clone();
-            let base_cp = sim::replay(dag, &w).cp_us;
-            for &node in &dag.cp_path {
-                let act = dag.act_of_node[node as usize];
-                if act == u32::MAX {
-                    continue;
-                }
-                let s = sim::savings_at(dag, &mut w, base_cp, node, 0);
-                self.cp_savings.insert(act as usize, s);
-            }
+            self.cp_savings =
+                step_savings(&b, &|| false).expect("an uncancelled ranking completes");
             self.cp_savings_combined = combined_top_savings(&b, &self.cp_savings);
             return;
         }
@@ -1678,35 +1704,7 @@ impl Ready {
         self.cp_savings_rx = Some(rx);
         let started = std::thread::Builder::new()
             .name("retrace-cp-savings".into())
-            .spawn(move || {
-                let canceled = || cancel.load(Ordering::Relaxed);
-                let dag = &b.dag;
-                let mut w = dag.weight_us.clone();
-                let mut scratch = sim::ReplayScratch::new(w.len());
-                let Some(base) = scratch.replay(dag, &w, &canceled) else {
-                    return;
-                };
-                let base_cp = base.cp_us;
-                let mut all: HashMap<usize, i64> = HashMap::new();
-                for &node in &dag.cp_path {
-                    let act = dag.act_of_node[node as usize];
-                    if act == u32::MAX {
-                        continue;
-                    }
-                    let Some(s) = scratch.savings_at(dag, &mut w, base_cp, node, 0, &canceled)
-                    else {
-                        return;
-                    };
-                    all.insert(act as usize, s);
-                    if tx.send(CpSavingsMsg::One(act as usize, s)).is_err() {
-                        return;
-                    }
-                }
-                if let Some(c) = combined_top_savings(&b, &all) {
-                    drop(tx.send(CpSavingsMsg::Combined(c.0, c.1)));
-                }
-                tx.send(CpSavingsMsg::Complete).ok();
-            });
+            .spawn(move || send_step_savings(&b, &tx, &|| cancel.load(Ordering::Relaxed)));
         if let Err(e) = started {
             self.cp_savings_rx = None;
             self.cp_savings_error = Some(format!("cannot start savings worker: {e}"));
@@ -4301,6 +4299,95 @@ mod tests {
         }
         assert_eq!(app.cp_sim.as_ref().unwrap().cp_us, 300);
         assert_eq!(app.cp_margins, vec![Some(100), Some(50), Some(30)]);
+    }
+
+    /// A path of forty steps, with a way around every third one that takes three less.
+    fn path_with_ways_around() -> dag::DagBundle {
+        let (mut weights, mut preds) = (Vec::new(), Vec::<Vec<u32>>::new());
+        let (mut last, mut around) = (None, None);
+        for step in 0..40i64 {
+            let weight = 10 + step * 7 % 11;
+            let before: Vec<u32> = last.into_iter().collect();
+            weights.push(weight);
+            preds.push(before.iter().copied().chain(around.take()).collect());
+            last = Some(weights.len() as u32 - 1);
+            if step % 3 == 1 {
+                weights.push(weight - 3);
+                preds.push(before);
+                around = Some(weights.len() as u32 - 1);
+            }
+        }
+        dag::bundle_of_nodes(&weights, &preds, &vec![false; weights.len()])
+    }
+
+    /// The Savings column takes no replay of the graph for each step of the path: on the
+    /// largest builds those replays took a minute and more. The one replay is the caption's.
+    #[test]
+    fn the_savings_column_is_filled_without_a_replay_for_each_step() {
+        let b = Arc::new(path_with_ways_around());
+        assert_eq!(b.dag.cp_path.len(), 40);
+        let mut w = b.dag.weight_us.clone();
+        let by_replays: HashMap<usize, i64> = b
+            .dag
+            .cp_path
+            .iter()
+            .map(|&node| {
+                let act = b.dag.act_of_node[node as usize] as usize;
+                (act, sim::savings_at(&b.dag, &mut w, b.dag.cp, node, 0))
+            })
+            .collect();
+        // a step with a way around it saves what the way around is shorter by
+        assert_eq!(by_replays.values().filter(|&&saved| saved == 3).count(), 13);
+        assert!(by_replays.values().any(|&saved| saved > 3));
+        let caption = combined_top_savings(&b, &by_replays);
+        assert!(caption.is_some());
+        let replays = || sim::REPLAYS.with(std::cell::Cell::get);
+
+        // in the window, for a graph as small as this one
+        let (mut app, _source) = analysis_app();
+        app.gstate = GState::Ready {
+            g: Arc::new(GraphSummary {
+                meta: Default::default(),
+                n_rows: 53,
+                n_edges: 65,
+                n_joins: 0,
+                chain: None,
+            }),
+            dag: Some(b.clone()),
+            quality: Box::new(quality::Quality::assess(&app.tr, None, None)),
+        };
+        let before = replays();
+        app.ensure_cp_savings();
+        assert_eq!(replays() - before, 1, "the caption's replay and no other");
+        assert!(app.cp_savings_rx.is_none());
+        assert_eq!(app.cp_savings, by_replays);
+        assert_eq!(app.cp_savings_combined, caption);
+
+        // and as the worker of a larger graph sends them
+        let (tx, rx) = mpsc::channel();
+        let before = replays();
+        send_step_savings(&b, &tx, &|| false);
+        assert_eq!(replays() - before, 1, "the caption's replay and no other");
+        drop(tx);
+        let (mut steps, mut after_them) = (HashMap::new(), Vec::new());
+        for message in rx {
+            match message {
+                CpSavingsMsg::One(act, saved) => {
+                    assert!(after_them.is_empty(), "a step came after the caption");
+                    steps.insert(act, saved);
+                }
+                CpSavingsMsg::Combined(sum, together) => after_them.push(Some((sum, together))),
+                CpSavingsMsg::Complete => after_them.push(None),
+            }
+        }
+        assert_eq!(steps, by_replays);
+        assert_eq!(after_them, [caption, None]);
+
+        // a worker that nobody waits for any more sends nothing
+        let (tx, rx) = mpsc::channel();
+        send_step_savings(&b, &tx, &|| true);
+        drop(tx);
+        assert!(rx.try_iter().next().is_none());
     }
 
     /// A build that is open stays open. Typing a path that does not

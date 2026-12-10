@@ -326,7 +326,6 @@ def python_executable_attrs() -> dict[str, Attr]:
                 default = False
             ),  # TODO(dcssiva) Delete this when we change the default analysis method to use anon targets
             "use_lifeguard_incremental": attrs.bool(default = False),
-            "use_oss_python": attrs.bool(default = False),
             "use_rust_make_par": attrs.bool(default = False),  # TODO(rishiarora) Delete this when we change the default build style
             "use_rust_make_par_optimizations": attrs.bool(default = False),
             "_build_info": BUILD_INFO_ATTR,

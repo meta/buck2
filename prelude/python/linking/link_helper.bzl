@@ -74,7 +74,6 @@ cxx_implicit_attrs = {
 
 python_implicit_attrs = {
     "static_extension_finder": attrs.source(default = "prelude//python/tools:static_extension_finder.py"),
-    "use_oss_python": attrs.bool(default = False),
 }
 
 def _process_native_linking_rule_impl(ctx):

@@ -351,7 +351,7 @@ def _compute_cxx_executable_info(
 ) -> (CxxExecutableOutput, Artifact | None):
     cxx_executable_srcs = [
         CxxSrcWithFlags(file = ctx.attrs.cxx_main, flags = []),
-        CxxSrcWithFlags(file = ctx.attrs.static_extension_utils, flags = ["-DOSS_PYTHON=1"] if ctx.attrs.use_oss_python else []),
+        CxxSrcWithFlags(file = ctx.attrs.static_extension_utils, flags = []),
         CxxSrcWithFlags(file = static_extension_info_out, flags = []),
     ]
 

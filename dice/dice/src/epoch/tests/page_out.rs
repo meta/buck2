@@ -3595,6 +3595,9 @@ enum StagedCommits {
     /// Once the page-out is cancelled or flushes, so that only the end of the page-out,
     /// never a periodic evictor tick, sees the frontier.
     AtEnd,
+    /// Once the store is flushed, in the time a cancelled page-out gives it or at the end
+    /// of the page-out: the rows are queued until then.
+    ByFlush,
 }
 
 /// Rows stored by any `StagedCommitStorage`; a `PageOutCancel` is a plain
@@ -3649,6 +3652,14 @@ impl StagedCommitStorage {
             ..Self::new(inner, committed_before)
         }
     }
+
+    /// Every row commits, and none before a flush.
+    fn committed_by_flush(inner: Arc<dyn PagableStorage>) -> Self {
+        Self {
+            commits: StagedCommits::ByFlush,
+            ..Self::new(inner, u64::MAX)
+        }
+    }
 }
 
 #[async_trait]
@@ -3690,6 +3701,7 @@ impl PagableStorage for StagedCommitStorage {
         let visible = match self.commits {
             StagedCommits::Always => true,
             StagedCommits::AtEnd => staged_page_out_cancelled() || flushed,
+            StagedCommits::ByFlush => flushed,
         };
         CommitFrontier::new(vec![if visible { self.committed_before } else { 0 }])
     }
@@ -3701,6 +3713,10 @@ impl PagableStorage for StagedCommitStorage {
     fn flush(&self) -> anyhow::Result<()> {
         self.flushed.store(true, Ordering::SeqCst);
         self.inner.flush()
+    }
+
+    fn flush_within(&self, _timeout: Duration) {
+        self.flushed.store(true, Ordering::SeqCst);
     }
 
     fn release_memory(&self) {
@@ -4005,6 +4021,91 @@ async fn cancelled_page_out_retains_durable_root_backing() -> anyhow::Result<()>
         "both root and nested arc must roundtrip, not recompute"
     );
     assert_eq!(dice.storage_io_metrics().unwrap().data_keys_out, writes);
+    Ok(())
+}
+
+/// Computes `PagableKey`s, each a row of its own: more of them than a page-out writes before
+/// it notices that it is cancelled.
+async fn compute_one_row_values(dice: &Arc<Dice>, root: BranchId) -> anyhow::Result<usize> {
+    let values = 4 * std::thread::available_parallelism()?.get();
+    let tx = dice.updater(root).commit().await;
+    for i in 0..values {
+        tx.compute(&PagableKey(i as u32)).await?;
+    }
+    drop(tx);
+    dice.wait_for_idle().await;
+    Ok(values)
+}
+
+/// A cancelled page-out gives the store a moment to commit the rows it has queued, and
+/// pages out the values they are the rows of, so that the next page-out does not write them
+/// again.
+#[tokio::test]
+async fn cancelled_page_out_commits_the_rows_it_queued() -> anyhow::Result<()> {
+    let _serial = PAGE_OUT_RACE_TEST_LOCK.lock().await;
+    let backing = InMemoryPagableStorage::new();
+    let storage = Arc::new(StagedCommitStorage::committed_by_flush(backing.handle()));
+    let (dice, root) = make_dice_with(
+        DiceStorage::new(storage.clone()),
+        PageOutPolicy::OncePerValue,
+        EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+    )
+    .await;
+    let values = compute_one_row_values(&dice, root).await?;
+
+    dice.page_out_cancellable(cancel_once_both_rows_are_stored, Vec::new())
+        .await?;
+
+    assert!(staged_page_out_cancelled());
+    let written = storage.stored.lock().expect("stored keys lock").len();
+    let counts = dice.pagable_node_counts().await;
+    assert_eq!(
+        (counts.backed, counts.candidates),
+        (written, values - written),
+        "the values written are backed"
+    );
+    assert!(counts.candidates > 0, "the page-out stopped early");
+    assert_eq!(rows_discarded(&dice), 0);
+    Ok(())
+}
+
+/// How many times [`cancelled_after_some_checks`] has been asked.
+static CANCEL_CHECKS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many checks [`cancelled_after_some_checks`] answers before the page-out is cancelled.
+static CHECKS_BEFORE_CANCEL: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+fn cancelled_after_some_checks() -> bool {
+    CANCEL_CHECKS.fetch_add(1, Ordering::SeqCst) >= CHECKS_BEFORE_CANCEL.load(Ordering::SeqCst)
+}
+
+/// The same with the store a daemon has, which commits a row when a buffer fills or at a
+/// flush: a page-out that is cancelled when it has written little has every row queued.
+#[tokio::test]
+async fn cancelled_page_out_commits_what_the_sqlite_store_has_queued() -> anyhow::Result<()> {
+    let _serial = PAGE_OUT_RACE_TEST_LOCK.lock().await;
+    let tmp = tempdir()?;
+    let (dice, root) = make_dice_with(
+        DiceStorage::open(tmp.path(), PagableStorageBackend::Sqlite)?,
+        PageOutPolicy::OncePerValue,
+        EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
+    )
+    .await;
+    let values = compute_one_row_values(&dice, root).await?;
+
+    // A value takes a few checks, so this is part of the way through them.
+    CANCEL_CHECKS.store(0, Ordering::SeqCst);
+    CHECKS_BEFORE_CANCEL.store(values, Ordering::SeqCst);
+    dice.page_out_cancellable(cancelled_after_some_checks, Vec::new())
+        .await?;
+
+    let counts = dice.pagable_node_counts().await;
+    assert!(counts.candidates > 0, "the page-out stopped early");
+    assert!(
+        counts.backed > 0,
+        "the rows that the store committed in time back their values"
+    );
+    assert_eq!(counts.backed + counts.candidates, values);
     Ok(())
 }
 

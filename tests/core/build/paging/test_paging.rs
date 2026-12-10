@@ -1153,7 +1153,7 @@ async fn test_page_out_on_idle(buck: &Buck) -> anyhow::Result<()> {
 // daemon's first idle page-out waits at one of its cancellation checks until a command
 // cancels it. The check is past the ones made while values are handed to the workers, so
 // the page-out has written rows by then. Rows are committed 8 at a time, so that when the
-// page-out is cancelled some of what it wrote is committed and some is queued, and dropped.
+// page-out is cancelled some of what it wrote is committed and some is still queued.
 #[buck_test(
     data_dir = "paging",
     write_invocation_record = true,

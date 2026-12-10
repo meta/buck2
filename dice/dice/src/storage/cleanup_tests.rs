@@ -14,6 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use allocative::Allocative;
 use async_trait::async_trait;
@@ -174,6 +175,10 @@ impl PagableStorage for CacheRetainingStorage {
 
     fn flush(&self) -> anyhow::Result<()> {
         self.inner.flush()
+    }
+
+    fn flush_within(&self, timeout: Duration) {
+        self.inner.flush_within(timeout)
     }
 
     fn release_memory(&self) {

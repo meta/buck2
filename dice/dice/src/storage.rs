@@ -415,7 +415,8 @@ pub struct PageOutTimes {
     /// The task that pages out, while the workers run, the values whose rows have committed
     /// has finished its last round.
     pub evictor_stopped: Option<Instant>,
-    /// Of a cancelled page-out only: the store is told to drop the rows it has not written.
+    /// Of a cancelled page-out only: the store has had [`CANCELLED_FLUSH_TIME`] to write the
+    /// rows queued, and is told to drop those it has not written.
     pub rows_dropped: Option<Instant>,
     /// Of a cancelled page-out only: the values whose rows had committed by then are paged
     /// out, and their arcs bound.
@@ -597,8 +598,9 @@ impl DiceStorage {
     /// For entries without, the value is serialized via the key's `ValueSerialize`.
     ///
     /// Stops before the next row once `cancelled` returns true, leaving the remaining
-    /// keys paged in (a valid state). Pass an always-`false` flag for an
-    /// uninterruptible page-out.
+    /// keys paged in (a valid state). The rows queued by then are committed if the store
+    /// writes them within [`CANCELLED_FLUSH_TIME`], and dropped if not. Pass an
+    /// always-`false` flag for an uninterruptible page-out.
     ///
     /// Returns when its steps ended: none of them, with nothing to write.
     pub(crate) async fn page_out(
@@ -715,6 +717,10 @@ impl DiceStorage {
         }
         times.evictor_stopped = Some(Instant::now());
         if cancelled() {
+            // The store first has a moment to write what is queued: a row that is dropped
+            // is written again by the next page-out, with the value it is a row of, and a
+            // page-out cancelled before a buffer filled has every row it wrote queued.
+            self.storage.flush_within(CANCELLED_FLUSH_TIME);
             // Rows committed by now may already back evicted values, so the
             // arcs those rows hold are bound, and the values they cover
             // committed, before anything is dropped; an arc can reach the
@@ -1170,6 +1176,11 @@ impl DiceStorage {
 /// are more workers than that, to limit peak RSS.
 pub(crate) const PAGE_OUT_KEYS_IN_FLIGHT: usize = 32768;
 
+/// How long a cancelled page-out lets the store go on writing the rows it has queued before it
+/// drops the rest. The command that cancelled it cannot read a shard that is being written, so
+/// it has the store to itself this much later.
+const CANCELLED_FLUSH_TIME: Duration = Duration::from_secs(2);
+
 /// How many keys and roots a page-out worker is given at a time, of `items` in all: an equal
 /// share of them, or of [`PAGE_OUT_KEYS_IN_FLIGHT`] when there are more than that.
 fn page_out_batch_size(items: usize, workers: usize) -> usize {
@@ -1508,6 +1519,10 @@ impl PagableStorage for MeteredPagableStorage {
 
     fn flush(&self) -> anyhow::Result<()> {
         self.inner.flush()
+    }
+
+    fn flush_within(&self, timeout: Duration) {
+        self.inner.flush_within(timeout)
     }
 
     fn release_memory(&self) {

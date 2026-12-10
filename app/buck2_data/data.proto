@@ -355,8 +355,8 @@ message PageOutSummary {
   /// The task that pages out, while the workers run, the values whose rows
   /// have committed had finished its last round.
   optional uint64 evictor_stopped_at_ms = 53;
-  /// Of a cancelled page-out only: the store was told to drop the rows it
-  /// had not written.
+  /// Of a cancelled page-out only: the store had had a moment to write the
+  /// rows still queued, and was told to drop those it had not written.
   optional uint64 rows_dropped_at_ms = 54;
   /// Of a cancelled page-out only: the values whose rows had committed by
   /// then were paged out, and their arcs bound to their rows.

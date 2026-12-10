@@ -735,7 +735,7 @@ pub struct StorageIoSnapshot {
     pub bytes_in: u64,
     /// Of `data_keys_out`, the rows written for values that the page-out writing them did
     /// not go on to page out, because it was cancelled or failed first. The next page-out
-    /// of such a value writes its rows again.
+    /// of such a value serializes them again, and writes those that had not committed.
     pub data_keys_discarded: u64,
 }
 

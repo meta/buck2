@@ -50,7 +50,6 @@ use crate::artifact_groups::ArtifactGroupValues;
 use crate::artifact_groups::calculation::ArtifactGroupCalculation;
 use crate::build::BuildProviderType;
 use crate::build::graph_properties::ConfiguredGraphPropertiesValues;
-use crate::build::sketch_impl::DEFAULT_SKETCH_VERSION;
 use crate::build::sketch_impl::MergeableGraphSketch;
 use crate::build::sketch_impl::Sketcher;
 use crate::build::sketch_impl::VersionedSketcher;
@@ -69,7 +68,7 @@ pub fn compute_action_graph_sketch<'a>(
     root_artifacts: impl IntoIterator<Item = &'a ArtifactGroup>,
     state: &buck2_hash::BuckMutMap<DeferredHolderKey, OwnedDeferredHolder>,
 ) -> buck2_error::Result<(bool, MergeableGraphSketch<ActionKey>)> {
-    let mut sketcher = DEFAULT_SKETCH_VERSION.create_sketcher();
+    let mut sketcher = VersionedSketcher::new();
     let complete = compute_action_graph_sketch_impl(root_artifacts, state, &mut sketcher)?;
     Ok((complete, sketcher.into_mergeable_graph_sketch()))
 }
@@ -98,7 +97,7 @@ pub fn compute_configured_graph_sketch(
     compute_sketch: bool,
 ) -> ConfiguredGraphPropertiesValues {
     let mut sketcher: Option<VersionedSketcher<ConfiguredTargetLabel>> =
-        compute_sketch.then(|| DEFAULT_SKETCH_VERSION.create_sketcher());
+        compute_sketch.then(VersionedSketcher::new);
     let size = compute_configured_graph_sketch_impl(&node, &mut sketcher);
     ConfiguredGraphPropertiesValues {
         configured_graph_size: size as _,
@@ -167,10 +166,8 @@ pub(crate) fn compute_artifact_path_sketches(
     }
     let builder = builder.finalize()?;
 
-    let mut size_sketcher =
-        sketch_size.then(|| DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf>());
-    let mut count_sketcher =
-        sketch_count.then(|| DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf>());
+    let mut size_sketcher = sketch_size.then(VersionedSketcher::<ProjectRelativePathBuf>::new);
+    let mut count_sketcher = sketch_count.then(VersionedSketcher::<ProjectRelativePathBuf>::new);
 
     compute_artifact_path_sketches_impl(&builder, size_sketcher.as_mut(), count_sketcher.as_mut());
 
@@ -348,7 +345,7 @@ impl Key for LoadGraphPropertiesKey {
             .require_compatible()?;
 
         let packages = collect_transitive_packages(configured_node);
-        let mut sketcher = DEFAULT_SKETCH_VERSION.create_sketcher();
+        let mut sketcher = VersionedSketcher::new();
 
         let pkg_results = ctx
             .try_compute_join(packages.iter(), async |ctx, pkg| {
@@ -423,8 +420,8 @@ fn gather_heap_graph_sketch(
     compute_retained: bool,
     compute_peak: bool,
 ) -> AnalysisHeapSketches {
-    let mut retained_sketcher = compute_retained.then(|| DEFAULT_SKETCH_VERSION.create_sketcher());
-    let mut peak_sketcher = compute_peak.then(|| DEFAULT_SKETCH_VERSION.create_sketcher());
+    let mut retained_sketcher = compute_retained.then(VersionedSketcher::new);
+    let mut peak_sketcher = compute_peak.then(VersionedSketcher::new);
 
     let mut visited = BuckMutSet::default();
     visited.insert(root);

@@ -8,10 +8,16 @@
  * above-listed licenses.
  */
 
-//! [`Sketch`]: a [`SetSketch`](setsketch::SetSketch) together with the encodings that buck2 writes
-//! sketches in.
+//! Sketches as buck2 computes them and hands them to other systems.
+//!
+//! [`setsketch`] implements the sketching algorithm, which leaves open the parameters of a sketch
+//! and how items are hashed into it. Sketches can only be merged or compared when they agree on
+//! all of that, so a [`SketchVersion`] names one such set of choices. A [`Sketch`] knows the
+//! version it was computed with, and the version is part of every encoding of it.
 
 mod sketch;
+mod version;
 
 pub use sketch::Sketch;
 pub use sketch::SketchDecodeError;
+pub use version::SketchVersion;

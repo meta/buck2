@@ -87,7 +87,6 @@ use crate::build::detailed_aggregated_metrics::types::ArtifactPathSketchResult;
 use crate::build::detailed_aggregated_metrics::types::DetailedAggregatedMetrics;
 use crate::build::detailed_aggregated_metrics::types::TopLevelTargetAggregatedData;
 use crate::build::graph_properties::GraphPropertiesOptions;
-use crate::build::sketch_impl::DEFAULT_SKETCH_VERSION;
 use crate::build::sketch_impl::VersionedSketcher;
 use crate::bxl::types::BxlFunctionLabel;
 
@@ -387,7 +386,7 @@ impl<'a> BuildReportCollector<'a> {
             truncate_error_content,
             graph_properties_opts,
             total_configured_graph_sketch: if graph_properties_opts.total_configured_graph_sketch {
-                Some(DEFAULT_SKETCH_VERSION.create_sketcher())
+                Some(VersionedSketcher::new())
             } else {
                 None
             },

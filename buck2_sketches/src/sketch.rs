@@ -10,28 +10,65 @@
 
 use base64::Engine;
 use setsketch::SetSketch;
-use setsketch::SetSketchParams;
 
-/// A [`SetSketch`] built with the recommended parameters.
-#[derive(Clone, Debug, Default)]
-pub struct Sketch(SetSketch);
+use crate::version::SketchVersion;
+
+/// A sketch, together with the [`SketchVersion`] it was computed with.
+#[derive(Clone, Debug)]
+pub struct Sketch {
+    version: SketchVersion,
+    sketch: SetSketch,
+}
+
+impl Default for Sketch {
+    /// An empty sketch of the latest version.
+    fn default() -> Self {
+        let version = SketchVersion::LATEST;
+        Self {
+            version,
+            sketch: SetSketch::new(version.params()),
+        }
+    }
+}
 
 impl Sketch {
-    pub fn from_inner(sketch: SetSketch) -> Self {
-        Self(sketch)
+    /// `sketch` must have been computed the way `version` prescribes.
+    pub fn from_inner(version: SketchVersion, sketch: SetSketch) -> Self {
+        Self { version, sketch }
     }
 
     pub fn inner(&self) -> &SetSketch {
-        &self.0
+        &self.sketch
+    }
+
+    pub fn version(&self) -> SketchVersion {
+        self.version
+    }
+
+    pub fn from_registers(
+        version: SketchVersion,
+        registers: Vec<u16>,
+    ) -> Result<Self, SketchDecodeError> {
+        let params = version.params();
+        if registers.len() != params.num_registers() {
+            return Err(SketchDecodeError::WrongRegisterCount {
+                expected: params.num_registers(),
+                actual: registers.len(),
+            });
+        }
+        Ok(Self {
+            version,
+            sketch: SetSketch::from_registers(params, registers),
+        })
     }
 
     /// Decodes what [`to_base64`](Self::to_base64) encodes. Both padded and unpadded base64 are
     /// accepted.
     pub fn from_base64(encoded: &str) -> Result<Self, SketchDecodeError> {
-        let (_version, data) = encoded
+        let (version, data) = encoded
             .split_once(':')
             .ok_or(SketchDecodeError::MissingVersionPrefix)?;
-        let params = SetSketchParams::recommended();
+        let version: SketchVersion = version.parse()?;
         let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
             .decode(data.trim())
             .map_err(SketchDecodeError::Base64)?;
@@ -47,18 +84,11 @@ impl Sketch {
             .map(|chunk| u16::from_ne_bytes(*chunk))
             .collect();
 
-        if registers.len() != params.num_registers() {
-            return Err(SketchDecodeError::WrongRegisterCount {
-                expected: params.num_registers(),
-                actual: registers.len(),
-            });
-        }
-
-        Ok(Self(SetSketch::from_registers(params, registers)))
+        Self::from_registers(version, registers)
     }
 
     /// Create from raw register bytes (8192 bytes = 4096 × u16).
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+    pub fn from_bytes(version: SketchVersion, bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() != 8192 {
             return Err(format!("Expected 8192 bytes, got {}", bytes.len()));
         }
@@ -68,12 +98,12 @@ impl Sketch {
             .iter()
             .map(|chunk| u16::from_ne_bytes(*chunk))
             .collect();
-        Ok(Self::from_recommended_registers(registers))
+        Self::from_registers(version, registers).map_err(|e| e.to_string())
     }
 
     /// Serialize to raw register bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.0
+        self.sketch
             .get_registers()
             .iter()
             .copied()
@@ -81,42 +111,49 @@ impl Sketch {
             .collect()
     }
 
+    /// Sketches of different versions cannot be combined. That cannot come up while there is a
+    /// single version; this match is here so that adding a second one does not compile until it
+    /// is decided what combining sketches does then.
+    fn comparable<'a>(&self, other: &'a Self) -> &'a SetSketch {
+        match (self.version, other.version) {
+            (SketchVersion::V1, SketchVersion::V1) => &other.sketch,
+        }
+    }
+
     /// Merge another sketch into this one in place.
     pub fn merge(&mut self, other: &Self) {
-        self.0.merge(&other.0);
+        let other = self.comparable(other);
+        self.sketch.merge(other);
     }
 
     /// Return a new sketch that is the union of `self` and `other`, consuming `self`.
-    pub fn union(self, other: &Self) -> Self {
-        Self(self.0.union(&other.0))
+    pub fn union(mut self, other: &Self) -> Self {
+        self.merge(other);
+        self
     }
 
     /// Estimated overlap between two sketches.
     pub fn absolute_overlap(&self, other: &Self) -> f64 {
-        self.0.absolute_overlap(&other.0)
+        self.sketch.absolute_overlap(self.comparable(other))
     }
 
     /// Confidence interval for the proportion of elements in this sketch
     /// not found in `other`.
     pub fn approx_proportion_not_included(&self, other: &Self) -> (f64, f64) {
-        self.0.approx_proportion_not_included(&other.0)
+        self.sketch
+            .approx_proportion_not_included(self.comparable(other))
     }
 
     /// Returns the cardinality estimate as an `i64`, truncating toward zero.
     pub fn get_size_approx(&self) -> i64 {
-        self.0.get_size_approx()
+        self.sketch.get_size_approx()
     }
 
-    /// Construct from raw u16 registers using recommended parameters.
-    pub fn from_recommended_registers(registers: Vec<u16>) -> Self {
-        Self(SetSketch::from_recommended_registers(registers))
-    }
-
-    /// Encodes the sketch as a version, a `:`, and the base64 of the registers as native-endian
-    /// `u16`s, e.g. `"V1:AAAA..."`.
+    /// Encodes the sketch as its version, a `:`, and the base64 of the registers as
+    /// native-endian `u16`s, e.g. `"V1:AAAA..."`.
     pub fn to_base64(&self) -> String {
-        let registers = self.0.get_registers();
-        let mut res = b"V1:".to_vec();
+        let registers = self.sketch.get_registers();
+        let mut res = format!("{}:", self.version).into_bytes();
         let mut enc = base64::write::EncoderWriter::new(
             &mut res,
             &base64::engine::general_purpose::STANDARD_NO_PAD,
@@ -131,13 +168,14 @@ impl Sketch {
     }
 }
 
-/// Errors that can occur when decoding a [`Sketch`] from base64.
+/// Errors that can occur when decoding a [`Sketch`].
 #[derive(Debug)]
 pub enum SketchDecodeError {
     Base64(base64::DecodeError),
     OddByteCount(usize),
     WrongRegisterCount { expected: usize, actual: usize },
     MissingVersionPrefix,
+    UnknownVersion(String),
 }
 
 impl std::fmt::Display for SketchDecodeError {
@@ -157,8 +195,58 @@ impl std::fmt::Display for SketchDecodeError {
             Self::MissingVersionPrefix => {
                 write!(f, "expected versioned format \"<version>:<base64_data>\"")
             }
+            Self::UnknownVersion(version) => {
+                write!(f, "unknown sketch version `{}`", version)
+            }
         }
     }
 }
 
 impl std::error::Error for SketchDecodeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sketch() -> Sketch {
+        Sketch::from_registers(SketchVersion::V1, (0..4096).collect()).unwrap()
+    }
+
+    #[test]
+    fn test_base64_round_trips() {
+        let sketch = sketch();
+        let encoded = sketch.to_base64();
+        assert!(encoded.starts_with("V1:"));
+        let decoded = Sketch::from_base64(&encoded).unwrap();
+        assert_eq!(decoded.version(), SketchVersion::V1);
+        assert_eq!(
+            decoded.inner().get_registers(),
+            sketch.inner().get_registers()
+        );
+    }
+
+    #[test]
+    fn test_decoding_requires_a_known_version() {
+        let encoded = sketch().to_base64();
+        let data = encoded.strip_prefix("V1:").unwrap();
+        assert!(matches!(
+            Sketch::from_base64(data),
+            Err(SketchDecodeError::MissingVersionPrefix)
+        ));
+        assert!(matches!(
+            Sketch::from_base64(&format!("V2:{data}")),
+            Err(SketchDecodeError::UnknownVersion(version)) if version == "V2"
+        ));
+    }
+
+    #[test]
+    fn test_register_count_is_checked() {
+        assert!(matches!(
+            Sketch::from_registers(SketchVersion::V1, vec![0; 4095]),
+            Err(SketchDecodeError::WrongRegisterCount {
+                expected: 4096,
+                actual: 4095
+            })
+        ));
+    }
+}

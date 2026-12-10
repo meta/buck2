@@ -207,12 +207,6 @@ impl SetSketch {
         CONF_INTERVALS[p_a][p_i]
     }
 
-    /// Convenience constructor that pairs [`from_registers`](Self::from_registers) with
-    /// [`SetSketchParams::recommended`].
-    pub fn from_recommended_registers(registers: Vec<I>) -> Self {
-        Self::from_registers(SetSketchParams::recommended(), registers)
-    }
-
     /// Returns the cardinality estimate as an `i64`, truncating toward zero.
     pub fn get_size_approx(&self) -> i64 {
         self.cardinality() as i64

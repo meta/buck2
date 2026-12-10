@@ -2789,16 +2789,21 @@ inline fun <T> reflectiveOrNull(block: () -> T): T? =
       null
     }
 
+internal class KeptInlineBodyDependencies(
+    val privateFileMembers: Set<IrDeclaration>,
+    val copyCallsWithOmittedArguments: Set<IrSimpleFunction>,
+)
+
 /**
- * The private top-level functions and properties that [keptBodies] (with their parameter defaults)
- * call or read. The backend reaches them through synthetic `access$` accessors that it generates in
- * the file facade, and it moves only the declarations still in their file into the facade, so the
- * IR stripper keeps these, with stub bodies; a private class member needs no such exemption.
+ * Declarations the backend needs to lower kept inline bodies and their parameter defaults. Keep
+ * reached private file members for synthetic accessors, and restore data-class copy defaults only
+ * where an omitted argument requires the backend to emit a default bridge.
  */
-internal fun privateFileMembersReachedFrom(
+internal fun dependenciesOfKeptInlineBodies(
     keptBodies: Collection<IrSimpleFunction>,
-): Set<IrDeclaration> {
+): KeptInlineBodyDependencies {
   val reached: MutableSet<IrDeclaration> = Collections.newSetFromMap(IdentityHashMap())
+  val copyCalls: MutableSet<IrSimpleFunction> = Collections.newSetFromMap(IdentityHashMap())
   fun add(declaration: IrDeclaration?) {
     if (
         declaration is IrDeclarationWithVisibility &&
@@ -2813,12 +2818,23 @@ internal fun privateFileMembersReachedFrom(
         override fun visitElement(element: IrElement) {
           // An unbound owner (a fake override, which 2.4 binds lazily) is never a top-level one.
           when (element) {
-            is IrCall ->
-                runCatching {
-                      element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
-                    }
+            is IrCall -> {
+              val callee = runCatching { element.symbol.owner }.getOrNull()
+              if (callee != null) {
+                runCatching { callee.correspondingPropertySymbol?.owner ?: callee }
                     .getOrNull()
                     ?.let(::add)
+                if (
+                    callee.origin == IrDeclarationOrigin.GENERATED_DATA_CLASS_MEMBER &&
+                        callee.name.asString() == "copy" &&
+                        callee.compatValueParameters.indices.any {
+                          element.getValueArgumentCompat(it) == null
+                        }
+                ) {
+                  copyCalls += callee
+                }
+              }
+            }
             is IrFieldAccessExpression ->
                 runCatching {
                       element.symbol.owner.let { it.correspondingPropertySymbol?.owner ?: it }
@@ -2833,5 +2849,5 @@ internal fun privateFileMembersReachedFrom(
     function.body?.accept(visitor, null)
     function.compatValueParameters.forEach { it.defaultValue?.accept(visitor, null) }
   }
-  return reached
+  return KeptInlineBodyDependencies(reached, copyCalls)
 }

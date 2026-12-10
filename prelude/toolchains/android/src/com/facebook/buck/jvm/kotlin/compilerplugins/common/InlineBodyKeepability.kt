@@ -48,6 +48,7 @@ import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirResolvedDeclarationStatus
 import org.jetbrains.kotlin.fir.declarations.FirTypeAlias
 import org.jetbrains.kotlin.fir.declarations.FirValueParameter
+import org.jetbrains.kotlin.fir.declarations.primaryConstructorIfAny
 import org.jetbrains.kotlin.fir.declarations.utils.effectiveVisibility
 import org.jetbrains.kotlin.fir.declarations.utils.isConst
 import org.jetbrains.kotlin.fir.declarations.utils.isExpect
@@ -1791,7 +1792,16 @@ class InlineBodyKeepability(
           reason?.let(::reject)
           return
         }
-        is FirAnonymousObject -> return reject("it declares an anonymous object")
+        is FirAnonymousObject -> {
+          if (hasDelegateField(element)) {
+            return reject("it declares an anonymous object with supertype delegation")
+          }
+          if (!named) scan.localClasses++
+          element.primaryConstructorIfAny(session)?.fir?.delegatedConstructor?.argumentList?.let {
+            visit(it, named)
+          }
+          return
+        }
         is FirCallableReferenceAccess -> return reject("it has a callable reference")
         is FirRegularClass -> return reject("it declares a local class")
         is FirProperty -> {
@@ -1822,6 +1832,12 @@ class InlineBodyKeepability(
     function.body?.let { visit(it, named = false) }
     return scan
   }
+
+  @OptIn(DirectDeclarationsAccess::class)
+  private fun hasDelegateField(obj: FirAnonymousObject): Boolean =
+      obj.declarations.any {
+        it is FirField && it.origin == FirDeclarationOrigin.Synthetic.DelegateField
+      }
 
   /**
    * Why the lifted-function number of [lambda], which is not inlined, cannot be predicted, or null

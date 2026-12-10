@@ -281,7 +281,7 @@ internal class NonAbiDeclarationsStrippingIrExtension(
             repairLog,
             keptInlineBodies,
             mustKeepPrivateClassNames,
-            privateFileMembersReachedFrom(keptInlineBodies),
+            dependenciesOfKeptInlineBodies(keptInlineBodies),
         ),
         null,
     )
@@ -296,7 +296,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
     private val mustKeepPrivateClassNames: Set<String>,
-    private val privateFileMembersReachedFromKeptBodies: Set<IrDeclaration>,
+    private val inlineBodyDependencies: KeptInlineBodyDependencies,
 ) : IrElementTransformerVoidCompat() {
 
   override fun visitFile(declaration: IrFile): IrFile {
@@ -728,7 +728,7 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       }
 
       // A kept inline body reaches it through a synthetic accessor in the file facade.
-      if (declaration in privateFileMembersReachedFromKeptBodies) return@removeAll false
+      if (declaration in inlineBodyDependencies.privateFileMembers) return@removeAll false
 
       // A private inline function whose body a kept inline body inlines: the backend compiles it
       // from its place in the class.
@@ -867,6 +867,21 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       }
       // handles default values in functions like fun foo(x: Int = Something.SomeValue)
       regenerateDefaultParameterValues(declaration)
+      val parentClass = declaration.parent as? IrClass
+      if (
+          declaration in inlineBodyDependencies.copyCallsWithOmittedArguments &&
+              parentClass?.isData == true &&
+              declaration.valueParameters.any { it.defaultValue == null } &&
+              parentClass.declarations.none {
+                it is IrSimpleFunction && it.name.asString() == "copy\$default"
+              }
+      ) {
+        declaration.valueParameters.forEach { parameter ->
+          if (parameter.defaultValue == null) {
+            generateDefaultExpressionBody(parameter.type)?.let { parameter.defaultValue = it }
+          }
+        }
+      }
     } else if (declaration.body?.containsErrorExpression() == true) {
       // Synthetic dispatchers -- most commonly the `<fn>$default` overload generated for a
       // function/data-class member with default parameters -- keep a when/IrErrorExpression

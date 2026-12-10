@@ -121,6 +121,12 @@ pub fn collect(daemon: &DaemonId) -> IntentionallyStdHashMap<String, String> {
     if let Some(limit) = buck2_util::system_stats::container_memory_limit_bytes() {
         map.insert("container_memory_limit_bytes".to_owned(), limit.to_string());
     }
+    if let Some(limit) = buck2_util::system_stats::container_memory_hard_limit_bytes() {
+        map.insert(
+            "container_memory_hard_limit_bytes".to_owned(),
+            limit.to_string(),
+        );
+    }
 
     if let Ok(ci_identifiers) = ci_identifiers() {
         for (ci_name, ci_value) in ci_identifiers {

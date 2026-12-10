@@ -1164,6 +1164,7 @@ impl InvocationRecorder {
                 .and_then(duration_as_millis),
             system_total_memory_bytes: self.system_info.system_total_memory_bytes,
             container_memory_limit_bytes: self.system_info.container_memory_limit_bytes,
+            container_memory_hard_limit_bytes: self.system_info.container_memory_hard_limit_bytes,
             fog_template: self.system_info.fog_template.clone(),
             fog_volume_type: buck2_data::FogVolumeType::from_template(
                 self.system_info.fog_template.as_deref(),
@@ -2938,6 +2939,26 @@ mod tests {
 
         let record = record_after_system_info(buck2_data::SystemInfo::default()).await;
         assert_eq!(record.fog_template, None);
+    }
+
+    #[tokio::test]
+    async fn test_container_memory_limits_are_copied_from_system_info() {
+        let record = record_after_system_info(buck2_data::SystemInfo {
+            container_memory_limit_bytes: Some(32 << 30),
+            container_memory_hard_limit_bytes: Some(80 << 30),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(record.container_memory_limit_bytes, Some(32 << 30));
+        assert_eq!(record.container_memory_hard_limit_bytes, Some(80 << 30));
+
+        // A launcher that publishes only the request leaves the hard limit absent.
+        let record = record_after_system_info(buck2_data::SystemInfo {
+            container_memory_limit_bytes: Some(32 << 30),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(record.container_memory_hard_limit_bytes, None);
     }
 
     #[tokio::test]

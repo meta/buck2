@@ -3883,6 +3883,8 @@ message InvocationRecord {
   optional uint64 system_total_memory_bytes = 46;
   // See `SystemInfo.container_memory_limit_bytes`.
   optional uint64 container_memory_limit_bytes = 776;
+  // See `SystemInfo.container_memory_hard_limit_bytes`.
+  optional uint64 container_memory_hard_limit_bytes = 790;
   // See `SystemInfo.fog_template`.
   optional string fog_template = 780;
   // VM root disk backing inferred from the Fog template name, not a probe of
@@ -4788,6 +4790,11 @@ message SystemInfo {
   // provisioned from, e.g. `dev7_xlarge_2tb_rv`. Absent off Meta devservers,
   // and on a devserver that does not say.
   optional string fog_template = 16;
+  // The memory limit at which the container the daemon runs in is killed, as
+  // published by the container's launcher. `container_memory_limit_bytes` is
+  // the container's request, which the launcher may let it exceed. Absent
+  // outside such containers, and where the launcher does not publish it.
+  optional uint64 container_memory_hard_limit_bytes = 17;
 }
 
 message CpuCounter {

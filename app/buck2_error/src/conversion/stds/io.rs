@@ -20,10 +20,6 @@ const ERROR_INTERNAL_ERROR: i32 = 1359;
 const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
 const ERROR_NO_SYSTEM_RESOURCES: i32 = 1450;
 
-// https://github.com/apple/darwin-xnu/blob/main/bsd/sys/errno.h#L200
-// "Stale NFS file handle (os error 70)"
-const ERROR_STALE_NFS_HANDLE: i32 = 70;
-
 pub(crate) fn io_error_kind_to_error_tag(kind: io::ErrorKind) -> ErrorTag {
     match kind {
         io::ErrorKind::NotFound => ErrorTag::IoNotFound,
@@ -37,6 +33,7 @@ pub(crate) fn io_error_kind_to_error_tag(kind: io::ErrorKind) -> ErrorTag {
         io::ErrorKind::QuotaExceeded => ErrorTag::IoStorageFull,
         io::ErrorKind::ConnectionAborted => ErrorTag::IoConnectionAborted,
         io::ErrorKind::ReadOnlyFilesystem => ErrorTag::IoReadOnlyFilesystem,
+        io::ErrorKind::StaleNetworkFileHandle => ErrorTag::IoStaleNfsHandle,
         _ => ErrorTag::IoSystem,
     }
 }
@@ -63,11 +60,6 @@ fn raw_os_error_tag(code: i32) -> Option<ErrorTag> {
             ERROR_INTERNAL_ERROR => Some(ErrorTag::IoWindowsInternalError),
             ERROR_PRIVILEGE_NOT_HELD => Some(ErrorTag::IoWindowsPrivilegeNotHeld),
             ERROR_NO_SYSTEM_RESOURCES => Some(ErrorTag::IoWindowsNoSystemResources),
-            _ => None,
-        }
-    } else if cfg!(target_os = "macos") {
-        match code {
-            ERROR_STALE_NFS_HANDLE => Some(ErrorTag::IoStaleNfsHandle),
             _ => None,
         }
     } else {
@@ -109,6 +101,14 @@ mod tests {
         let err: crate::Error = io::Error::from_raw_os_error(libc::EDQUOT).into();
         let err = err.tag([ErrorTag::DaemonConnect]);
         assert_eq!(err.category_key(), "IO_STORAGE_FULL");
+        assert_eq!(err.get_tier(), Some(Tier::Environment));
+    }
+
+    #[test]
+    fn test_stale_file_handle_is_stale_nfs_handle() {
+        let err: crate::Error = io::Error::from_raw_os_error(libc::ESTALE).into();
+        let err = err.tag([ErrorTag::DaemonConnect]);
+        assert_eq!(err.category_key(), "IO_STALE_NFS_HANDLE");
         assert_eq!(err.get_tier(), Some(Tier::Environment));
     }
 }

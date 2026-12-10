@@ -282,6 +282,8 @@ private val IMPORT =
         Pattern.MULTILINE,
     )
 
+private val IDENT = Pattern.compile("\\b[A-Za-z_$][\\w$]*\\b")
+
 /**
  * Drops single-type and static imports whose name the stripped code no longer mentions: javac
  * resolves every import of a file it reads, and imports used only by the removed bodies would
@@ -289,9 +291,7 @@ private val IMPORT =
  */
 internal fun pruneImports(text: String): String {
   val used = HashSet<String>()
-  val id =
-      Pattern.compile("\\b[A-Za-z_$][\\w$]*\\b")
-          .matcher(StarImports.mask(IMPORT.matcher(text).replaceAll("")))
+  val id = IDENT.matcher(StarImports.mask(IMPORT.matcher(text).replaceAll("")))
   while (id.find()) used.add(id.group())
   val m = IMPORT.matcher(text)
   val sb = StringBuilder()

@@ -49,7 +49,9 @@ internal object KosabiCompileWorkers {
   /** The flags of every server JVM, as Gradle's worker processes had them. */
   internal val SERVER_FLAGS = listOf(
       "-XX:CompressedClassSpaceSize=1g",
+      "-XX:ReservedCodeCacheSize=768m",
       "-XX:+UseParallelGC",
+      "-XX:ParallelGCThreads=8",
       "-Dkotlin.environment.keepalive=true",
   )
 

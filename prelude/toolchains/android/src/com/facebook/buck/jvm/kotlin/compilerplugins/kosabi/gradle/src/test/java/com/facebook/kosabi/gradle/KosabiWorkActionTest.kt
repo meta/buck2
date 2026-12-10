@@ -236,6 +236,124 @@ class KosabiWorkActionTest {
   }
 
   @Test
+  fun decideAndRecordReuseSkipHashingWhenDisabledAndHashBeforeCompileWhenEnabled() {
+    val state = tmpDir.resolve("work.key")
+    val abiJar = tmpDir.resolve("abi.jar")
+    var keyComputes = 0
+    var decideCalls = 0
+    var recordedKey: String? = null
+
+    // KOSABI_REUSE=false: neither decideReuse nor recordReuse computes a key or records state.
+    val (kDisabled, dDisabled) =
+        KosabiWorkAction.decideReuse(
+            reuseDisabled = true,
+            state = state,
+            abiJar = abiJar,
+            computeKey = {
+              keyComputes++
+              "k1"
+            },
+            decide = {
+              decideCalls++
+              AbiReuse.Decision(true, "reused")
+            },
+        )
+    assertEquals(null, kDisabled)
+    assertFalse(dDisabled.reuse)
+    assertEquals("disabled", dDisabled.why)
+    KosabiWorkAction.recordReuse(
+        reuseDisabled = true,
+        existingKey = kDisabled,
+        record = { recordedKey = it },
+    )
+    assertEquals(0, keyComputes)
+    assertEquals(0, decideCalls)
+    assertEquals(null, recordedKey)
+
+    // Clean build (abi.jar missing) with reuse enabled: decideReuse computes the key BEFORE
+    // compilation (avoiding TOCTOU stale reuse on mid-build edits) while skipping AbiReuse.decide,
+    // and recordReuse records that exact pre-compile key without rehashing.
+    val (kClean, dClean) =
+        KosabiWorkAction.decideReuse(
+            reuseDisabled = false,
+            state = state,
+            abiJar = abiJar,
+            computeKey = {
+              keyComputes++
+              "k-clean-precompile"
+            },
+            decide = {
+              decideCalls++
+              AbiReuse.Decision(true, "reused")
+            },
+        )
+    assertEquals("k-clean-precompile", kClean)
+    assertFalse(dClean.reuse)
+    assertEquals("no ABI jar", dClean.why)
+    assertEquals(1, keyComputes)
+    assertEquals(0, decideCalls)
+    KosabiWorkAction.recordReuse(
+        reuseDisabled = false,
+        existingKey = kClean,
+        record = { recordedKey = it },
+    )
+    assertEquals(1, keyComputes)
+    assertEquals("k-clean-precompile", recordedKey)
+
+    // Missing state file with existing abi.jar: computes pre-compile key and skips decide.
+    Files.writeString(abiJar, "jar")
+    val (kNoState, dNoState) =
+        KosabiWorkAction.decideReuse(
+            reuseDisabled = false,
+            state = state,
+            abiJar = abiJar,
+            computeKey = {
+              keyComputes++
+              "k-nostate-precompile"
+            },
+            decide = {
+              decideCalls++
+              AbiReuse.Decision(true, "reused")
+            },
+        )
+    assertEquals("k-nostate-precompile", kNoState)
+    assertFalse(dNoState.reuse)
+    assertEquals("no state", dNoState.why)
+    assertEquals(2, keyComputes)
+    assertEquals(0, decideCalls)
+
+    // Incremental build (both abi.jar and state exist): decideReuse computes key once and
+    // recordReuse reuses it without hashing a second time.
+    Files.writeString(state, "src old\n")
+    val (kInc, dInc) =
+        KosabiWorkAction.decideReuse(
+            reuseDisabled = false,
+            state = state,
+            abiJar = abiJar,
+            computeKey = {
+              keyComputes++
+              "k-inc"
+            },
+            decide = { key ->
+              decideCalls++
+              AbiReuse.Decision(false, "changed:$key")
+            },
+        )
+    assertEquals("k-inc", kInc)
+    assertFalse(dInc.reuse)
+    assertEquals("changed:k-inc", dInc.why)
+    assertEquals(3, keyComputes)
+    assertEquals(1, decideCalls)
+    KosabiWorkAction.recordReuse(
+        reuseDisabled = false,
+        existingKey = kInc,
+        record = { recordedKey = it },
+    )
+    assertEquals(3, keyComputes)
+    assertEquals("k-inc", recordedKey)
+  }
+
+  @Test
   fun abiValidationModeArgChecksAndFormats() {
     assertEquals(null, KosabiWorkAction.abiValidationModeArg(""))
     assertEquals(

@@ -39,6 +39,16 @@ class KosabiCompileWorkersTest {
   @TempDir lateinit var tmpDir: Path
 
   @Test
+  fun serverFlagsBoundCodeCacheAndParallelGcThreads() {
+    val cmd = KosabiCompileWorkers.pool(1, "256m").command
+    assertTrue(
+        cmd.contains("-XX:ReservedCodeCacheSize=768m"),
+        "missing ReservedCodeCacheSize: $cmd",
+    )
+    assertTrue(cmd.contains("-XX:ParallelGCThreads=8"), "missing ParallelGCThreads: $cmd")
+  }
+
+  @Test
   fun protocolCarriesStringsLongerThanWriteUtfAllows() {
     val long = "x".repeat(200_000)
     val bytes = ByteArrayOutputStream()

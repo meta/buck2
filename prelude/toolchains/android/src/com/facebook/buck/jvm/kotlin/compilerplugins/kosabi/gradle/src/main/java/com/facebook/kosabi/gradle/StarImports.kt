@@ -59,10 +59,12 @@ internal object StarImports {
   private val IDENT = Pattern.compile("\\b[A-Za-z_][\\w]*\\b")
 
   /** Top-level classes a Kotlin source declares that other files can import: `pkg\tName` lines. */
-  fun kotlinClassifiers(text: String): List<String> {
+  fun kotlinClassifiers(text: String): List<String> = kotlinClassifiers(text, mask(text))
+
+  internal fun kotlinClassifiers(text: String, masked: String): List<String> {
     val out = ArrayList<String>()
     val pkg = pkg(text)
-    val m = KOTLIN_DECL.matcher(mask(text))
+    val m = KOTLIN_DECL.matcher(masked)
     while (m.find()) {
       if (!m.group(1).contains("private")) out.add("$pkg\t${m.group(2)}")
     }
@@ -109,19 +111,24 @@ internal object StarImports {
       }
       val mine = HashMap<String, MutableSet<String>>()
       val texts = HashMap<File, String>()
+      val maskedTexts = HashMap<File, String>()
       for (f in own) {
         val text = Files.readString(f.toPath())
+        val masked = mask(text)
         texts[f] = text
-        for (l in kotlinClassifiers(text)) {
+        maskedTexts[f] = masked
+        for (l in kotlinClassifiers(text, masked)) {
           val t = l.indexOf('\t')
           mine.getOrPut(l.substring(0, t)) { HashSet() }.add(l.substring(t + 1))
         }
       }
-      val cp = ClasspathIndex(classpath)
+      var cp: ClasspathIndex? = null
+      val cpProvider = { cp ?: ClasspathIndex(classpath).also { cp = it } }
       var n = 0
       for (f in own) {
         val text = texts[f]!!
-        val rewritten = rewriteOne(text, siblings, mine, cp)
+        val masked = maskedTexts[f]!!
+        val rewritten = rewriteOne(text, siblings, mine, cpProvider, masked)
         if (rewritten == null) {
           result.add(f.absolutePath)
           continue
@@ -143,8 +150,16 @@ internal object StarImports {
       siblings: Map<String, Set<String>>,
       mine: Map<String, Set<String>>,
       cp: ClasspathIndex,
+  ): String? = rewriteOne(text, siblings, mine, { cp }, mask(text))
+
+  internal fun rewriteOne(
+      text: String,
+      siblings: Map<String, Set<String>>,
+      mine: Map<String, Set<String>>,
+      cpProvider: () -> ClasspathIndex,
+      masked: String,
   ): String? {
-    val masked = mask(text)
+    if (!masked.contains(".*")) return null
     val pkg = pkg(text)
     val explicit = HashSet<String>()
     val stars = ArrayList<String>()
@@ -161,28 +176,39 @@ internal object StarImports {
         )
       }
     }
-    if (stars.isEmpty()) return null
+    if (stars.isEmpty() || stars.none { siblings.containsKey(it) }) return null
     val used = HashSet<String>()
     val id = IDENT.matcher(masked)
     while (id.find()) used.add(id.group())
+    var cp: ClasspathIndex? = null
     val add = HashMap<Int, MutableSet<String>>()
-    for (name in TreeSet(used)) {
+    for (name in used) {
       if (explicit.contains(name)) continue
-      if (has(siblings, pkg, name) || has(mine, pkg, name) || cp.has(pkg, name)) continue
       var provider = -1
-      var providers = 0
-      var fromSibling = false
+      var siblingProviders = 0
       for (i in stars.indices) {
-        val s = stars[i]
-        val sib = has(siblings, s, name)
-        if (sib || has(mine, s, name) || cp.has(s, name)) {
-          providers++
+        if (has(siblings, stars[i], name)) {
+          siblingProviders++
           provider = i
-          fromSibling = sib && !has(mine, s, name)
+          if (siblingProviders > 1) break
         }
       }
-      if (providers == 1 && fromSibling) {
-        add.getOrPut(provider) { LinkedHashSet() }.add(stars[provider] + "." + name)
+      if (siblingProviders != 1) continue
+      if (has(mine, stars[provider], name)) continue
+      if (has(siblings, pkg, name) || has(mine, pkg, name)) continue
+      val index = cp ?: cpProvider().also { cp = it }
+      if (index.has(pkg, name)) continue
+      var otherProvider = false
+      for (i in stars.indices) {
+        if (i == provider) continue
+        val s = stars[i]
+        if (has(mine, s, name) || index.has(s, name)) {
+          otherProvider = true
+          break
+        }
+      }
+      if (!otherProvider) {
+        add.getOrPut(provider) { TreeSet() }.add(stars[provider] + "." + name)
       }
     }
     if (add.isEmpty()) return null
@@ -239,7 +265,7 @@ internal object StarImports {
   }
 
   /** Which classpath packages hold a top-level class of a given name (jar entries, JDK modules). */
-  internal class ClasspathIndex(classpath: Collection<File>) {
+  internal open class ClasspathIndex(classpath: Collection<File>) {
     /** Jar entry sets, per path, size and modification time, for the daemon's lifetime. */
     private companion object {
       private val JARS = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
@@ -285,11 +311,26 @@ internal object StarImports {
       return out
     }
 
-    fun has(pkg: String, name: String): Boolean {
+    open fun has(pkg: String, name: String): Boolean {
       val key = (if (pkg.isEmpty()) "" else pkg.replace('.', '/') + "/") + name
       // The JDK's own packages (java.*, javax.*, jdk.*, org.w3c.*, ...) come from its modules.
       return entries.contains(key) ||
-          ClassLoader.getPlatformClassLoader().getResource("$key.class") != null
+          (isPlatformPackage(pkg) &&
+              ClassLoader.getPlatformClassLoader().getResource("$key.class") != null)
     }
   }
+
+  internal fun isPlatformPackage(pkg: String): Boolean =
+      pkg.startsWith("java.") ||
+          pkg.startsWith("javax.") ||
+          pkg.startsWith("jdk.") ||
+          pkg.startsWith("org.w3c.") ||
+          pkg.startsWith("org.xml.") ||
+          pkg.startsWith("org.ietf.") ||
+          pkg.startsWith("org.omg.") ||
+          pkg.startsWith("org.jcp.") ||
+          pkg.startsWith("com.sun.") ||
+          pkg.startsWith("sun.") ||
+          pkg == "netscape.javascript" ||
+          pkg.startsWith("netscape.javascript.")
 }

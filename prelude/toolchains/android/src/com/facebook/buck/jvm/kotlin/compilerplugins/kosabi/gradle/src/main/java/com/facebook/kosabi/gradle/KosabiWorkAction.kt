@@ -225,6 +225,31 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
               )
         }
 
+    internal fun decideReuse(
+        reuseDisabled: Boolean,
+        state: Path,
+        abiJar: Path,
+        computeKey: () -> String,
+        decide: (String) -> AbiReuse.Decision,
+    ): Pair<String?, AbiReuse.Decision> {
+      if (reuseDisabled) return null to AbiReuse.Decision(false, "disabled")
+      // Hash inputs before compiling so recordReuse never stamps a jar built from earlier bytes
+      // with a key computed after a mid-build source edit.
+      val key = computeKey()
+      if (!Files.exists(abiJar)) return key to AbiReuse.Decision(false, "no ABI jar")
+      if (!Files.exists(state)) return key to AbiReuse.Decision(false, "no state")
+      return key to decide(key)
+    }
+
+    internal fun recordReuse(
+        reuseDisabled: Boolean,
+        existingKey: String?,
+        record: (String) -> Unit,
+    ) {
+      if (reuseDisabled || existingKey == null) return
+      record(existingKey)
+    }
+
     /**
      * Whether stubgen runs inside the ABI compile, for the `kosabi.inProcessStubsgen` [value]. Only
      * an abi-gen jar that [supports] the option can; an explicit `true` on one that does not
@@ -777,18 +802,17 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
         } else {
           null
         }
-    val key = ReuseKey.src(p, KosabiWorkAction::class.java, precomputedUnreadable)
     val cpFiles = ArrayList(p.classpath.files)
-    val decision =
-        if ("false" == System.getenv("KOSABI_REUSE")) {
-          AbiReuse.Decision(false, "disabled")
-        } else {
-          AbiReuse.decide(state, abiJarPath, key, cpFiles, p)
+    val reuseDisabled = "false" == System.getenv("KOSABI_REUSE")
+    val computeKey = { ReuseKey.src(p, KosabiWorkAction::class.java, precomputedUnreadable) }
+    val (key, decision) =
+        decideReuse(reuseDisabled, state, abiJarPath, computeKey) { computedKey ->
+          AbiReuse.decide(state, abiJarPath, computedKey, cpFiles, p)
         }
     lap("key")
     if (decision.reuse) {
       // Nothing the ABI reads changed: the last ABI jar stands, and dependents stay up to date.
-      AbiReuse.record(state, key, cpFiles)
+      AbiReuse.record(state, key!!, cpFiles)
       write(reused, decision.why)
       val abiDir = p.abiDir.get().asFile.toPath()
       if (!Files.isDirectory(abiDir) || isEmpty(abiDir)) unjar(abiJarPath, abiDir)
@@ -1143,7 +1167,9 @@ abstract class KosabiWorkAction : WorkAction<KosabiWorkAction.Params> {
     move(abi, p.abiDir.get().asFile.toPath())
     lap("abidir")
     steps.append("end ").append(System.currentTimeMillis()).append('\n')
-    AbiReuse.record(state, key, cpFiles)
+    recordReuse(reuseDisabled, key) { recordKey ->
+      AbiReuse.record(state, recordKey, cpFiles)
+    }
     lap("record")
     write(work.resolve("steps.txt"), steps.toString())
   }

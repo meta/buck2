@@ -124,7 +124,7 @@ is_proc_translated = "0.1.1"
 itertools = "0.15.0"
 jemallocator = { package = "tikv-jemallocator", version = "0.8.0" }
 jiff = { version = "1.0.2", features = ["serde", "tzdb-bundle-always"] }
-libc = "0.2.186"
+libc = "0.2.191"
 libfuzzer-sys = "0.4.13"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }
 linkme = "0.3.37"
@@ -176,9 +176,9 @@ rand = "0.10.3"
 rand_chacha = "0.10"
 rand_distr = "0.6"
 rand_xoshiro = "0.8.1"
-rayon = "1.11.0"
+rayon = "1.12.0"
 ref-cast = "1.0.27"
-regex = "1.13.1"
+regex = "1.13.2"
 relative-path = { version = "2.0.3", features = ["serde"] }
 ring = "0.17.14"
 ruff_formatter = "0.0.23"
@@ -244,7 +244,7 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-layer = "0.3.3"
 tower-lsp-server = "0.22.1"
 tower-service = "0.3.3"
-tracing = { version = "0.1.41", features = ["attributes", "valuable"] }
+tracing = { version = "0.1.44", features = ["attributes", "valuable"] }
 tracing-core = { version = "0.1.33", features = ["valuable"] }
 tracing-subscriber = { version = "0.3.23", features = ["chrono", "env-filter", "json", "local-time", "parking_lot", "registry"] }
 triomphe = { version = "0.1.17", features = ["arc-swap"] }

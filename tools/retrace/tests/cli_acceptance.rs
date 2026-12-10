@@ -572,6 +572,70 @@ fn corrupt_graph_explicit_refuses_and_discovered_degrades() {
 }
 
 #[test]
+fn the_graph_beside_a_trace_speaks_once_the_trace_is_read_and_not_before() {
+    // The two files are read at the same time. What the graph's read has to say still comes
+    // after the trace is settled, and not at all where the trace is refused.
+    let dir = std::env::temp_dir().join(format!("retrace-accept-pair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let torn_graph = format!(
+        "{}{{\"t\":\"torn",
+        std::fs::read_to_string(fixture("smoke-graph.jsonl")).unwrap()
+    );
+    let notice = "skipped 1 line(s) that are not JSON (0 inside the file, 1 in a torn tail)";
+
+    let t = dir.join("good-trace.json");
+    std::fs::copy(fixture("smoke-trace.json"), &t).unwrap();
+    std::fs::write(dir.join("good-graph.json"), &torn_graph).unwrap();
+    for mode in ["--summary", "--stats", "--json=overview"] {
+        let o = run(&[t.to_str().unwrap(), mode]);
+        assert_eq!(o.status.code(), Some(0), "{mode}: {}", stderr(&o));
+        assert_eq!(
+            stderr(&o).matches(notice).count(),
+            1,
+            "{mode}: {}",
+            stderr(&o)
+        );
+    }
+    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    assert!(
+        stdout(&o).contains("4 nodes (1 joins) | 4 edges"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stdout(&o).contains("1 torn line(s)"), "{}", stdout(&o));
+
+    // a graph where the trace should be: refused, with not a word about the graph beside it
+    let t = dir.join("bad-trace.json");
+    std::fs::write(&t, &torn_graph).unwrap();
+    std::fs::write(dir.join("bad-graph.json"), &torn_graph).unwrap();
+    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("--graph="), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
+    assert_eq!(stderr(&o).lines().count(), 1, "{}", stderr(&o));
+
+    // several runs and no selection: refused once the trace is read, graph unheard
+    let t = dir.join("runs-trace.json");
+    std::fs::write(
+        &t,
+        concat!(
+            "[\n",
+            r#"{"ph":"X","name":"a","ts":0,"dur":1,"args":{"run":"r1"}},"#,
+            "\n",
+            r#"{"ph":"X","name":"b","ts":1,"dur":1,"args":{"run":"r2"}}"#,
+            "\n]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("runs-graph.json"), &torn_graph).unwrap();
+    let o = run(&[t.to_str().unwrap(), "--summary"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("--run="), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("skipped"), "{}", stderr(&o));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn run_selection_contract_at_the_cli() {
     // two appended runs: no selector refuses listing candidates; either
     // an id or a 1-based ordinal selects

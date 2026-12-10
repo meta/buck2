@@ -30,14 +30,14 @@
 //! completeness (dangling refs stop being proof of corruption) but is not
 //! a refusal.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::ops::RangeInclusive;
 
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_event_log::stream_value::StreamValue;
 use futures::StreamExt as _;
+use fxhash::FxHashMap;
+use fxhash::FxHashSet;
 
 use super::compact::InstantKind;
 use super::compact::instant_kind;
@@ -149,8 +149,7 @@ pub struct LastCmd {
 /// One finished ActionExecution span, PROJECTED at scan time to
 /// exactly what the emitters read.  Holding the intact prost payloads
 /// instead cost ~8x the wire size in allocator shape alone — 11.2 GiB
-/// on a 767k-action capture whose start+end payloads total 1.4 GB
-/// (coord L-122 §B.3).
+/// on a 767k-action capture whose start+end payloads total 1.4 GB.
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct ActionRec {
     pub sid: u64,
@@ -447,17 +446,17 @@ pub struct Scan {
     /// A real capture has tens of each against millions of actions.
     pub cfg_names: Vec<String>,
     pub category_names: Vec<String>,
-    pub stages: HashMap<u64, Vec<StageRec>>,
+    pub stages: FxHashMap<u64, Vec<StageRec>>,
     pub phases: Vec<PhaseRec>,
     pub snapshots: Vec<SnapRec>,
-    pub tset_defs: HashMap<u64, TsetDef>,
-    pub structures: HashMap<u128, StructureDef>,
+    pub tset_defs: FxHashMap<u64, TsetDef>,
+    pub structures: FxHashMap<u128, StructureDef>,
     /// Explicit identity evidence, flattened after scanning. Never guessed
     /// from display names, owners, or opaque index suffixes.
-    pub aliases: HashMap<u128, AliasDef>,
+    pub aliases: FxHashMap<u128, AliasDef>,
     /// The key digest of each reused-action id, from the structures and
     /// aliases that define them.
-    pub reused_keys: HashMap<u64, u128>,
+    pub reused_keys: FxHashMap<u64, u128>,
     /// Aliases as carried, by key digest, until `resolve_reused_ids`
     /// resolves what they stand for into `aliases`.
     pub pending_aliases: Vec<(u128, buck2_data::action_graph_alias::Canonical)>,
@@ -481,7 +480,7 @@ pub struct Scan {
     pub command_end_outcome: Option<bool>,
     pub integrity: crate::types::CaptureIntegrity,
     pub actions_cancelled: u64,
-    pub ambiguous_spans: HashSet<u64>,
+    pub ambiguous_spans: FxHashSet<u64>,
     /// From the client Result record's BuildResponse, if present.
     pub build_errors: Option<usize>,
     pub build_targets: Vec<String>,
@@ -679,7 +678,7 @@ const DENSE_PARENT_MAX_GAP: usize = 4_096;
 struct DenseParentIndex {
     base: Option<u64>,
     dense: Vec<u64>,
-    sparse: HashMap<u64, u64>,
+    sparse: FxHashMap<u64, u64>,
     max_entries: usize,
     max_gap: usize,
 }
@@ -690,7 +689,7 @@ impl DenseParentIndex {
         Self {
             base: None,
             dense: Vec::new(),
-            sparse: HashMap::new(),
+            sparse: FxHashMap::default(),
             max_entries,
             max_gap,
         }
@@ -1020,13 +1019,13 @@ async fn scan_input_with_details_cancellable(
         actions: Vec::new(),
         cfg_names: Vec::new(),
         category_names: Vec::new(),
-        stages: HashMap::new(),
+        stages: FxHashMap::default(),
         phases: Vec::new(),
         snapshots: Vec::new(),
-        tset_defs: HashMap::new(),
-        structures: HashMap::new(),
-        aliases: HashMap::new(),
-        reused_keys: HashMap::new(),
+        tset_defs: FxHashMap::default(),
+        structures: FxHashMap::default(),
+        aliases: FxHashMap::default(),
+        reused_keys: FxHashMap::default(),
         pending_aliases: Vec::new(),
         pending_lambda_inputs: Vec::new(),
         concurrent_commands: Vec::new(),
@@ -1044,7 +1043,7 @@ async fn scan_input_with_details_cancellable(
         command_end_outcome: None,
         integrity: Default::default(),
         actions_cancelled: 0,
-        ambiguous_spans: HashSet::new(),
+        ambiguous_spans: FxHashSet::default(),
         build_errors: None,
         build_targets: Vec::new(),
         target_patterns: Vec::new(),
@@ -1065,10 +1064,11 @@ async fn scan_input_with_details_cancellable(
     // starts of interesting spans keep (ts, payload) until their end.
     let mut interners = Interners::default();
     let mut parent = DenseParentIndex::new(DENSE_PARENT_MAX_ENTRIES, DENSE_PARENT_MAX_GAP);
-    let mut act_start: HashMap<u64, LiveActionStart> = HashMap::new();
-    let mut stage_start: HashMap<u64, (i64, StageStartKind)> = HashMap::new();
-    let mut phase_start: HashMap<u64, PhaseStart> = HashMap::new();
-    let mut command_observations: HashMap<u64, Vec<crate::execution::DetailRef>> = HashMap::new();
+    let mut act_start: FxHashMap<u64, LiveActionStart> = FxHashMap::default();
+    let mut stage_start: FxHashMap<u64, (i64, StageStartKind)> = FxHashMap::default();
+    let mut phase_start: FxHashMap<u64, PhaseStart> = FxHashMap::default();
+    let mut command_observations: FxHashMap<u64, Vec<crate::execution::DetailRef>> =
+        FxHashMap::default();
     let mut records: u64 = 0;
 
     'scan: while let Some(batch) = input.next_batch().await {
@@ -1720,8 +1720,8 @@ async fn scan_input_with_details_cancellable(
 }
 
 fn validate_graph_identity(scan: &mut Scan) {
-    let mut producers = HashMap::new();
-    let mut keys = HashMap::new();
+    let mut producers = FxHashMap::default();
+    let mut keys = FxHashMap::default();
     for (i, action) in scan.actions.iter().enumerate() {
         if action.sid == 0 {
             scan.integrity.invalid_span_ids += 1;
@@ -1843,7 +1843,7 @@ fn validate_graph_identity(scan: &mut Scan) {
 
 /// Adds what dynamic outputs' lambdas read to the dependencies of the actions they created, which
 /// could not start before it was built. Reused ids stay per-command ids for `resolve_reused_ids`.
-fn merge_lambda_inputs(scan: &mut Scan, producers: &HashMap<u64, usize>) {
+fn merge_lambda_inputs(scan: &mut Scan, producers: &FxHashMap<u64, usize>) {
     for (sid, inputs) in std::mem::take(&mut scan.pending_lambda_inputs) {
         // A span that two different actions claim stands for neither, and is not in the graph.
         if scan.ambiguous_spans.contains(&sid) {
@@ -1865,7 +1865,7 @@ fn merge_lambda_inputs(scan: &mut Scan, producers: &HashMap<u64, usize>) {
 /// Swaps the per-command reused ids the scan held for the key digests of the
 /// definitions that name them, and resolves what each alias stands for. An id
 /// nothing defines gets a digest that matches no key, so it stays dangling.
-fn resolve_reused_ids(scan: &mut Scan, producers: &HashMap<u64, usize>) {
+fn resolve_reused_ids(scan: &mut Scan, producers: &FxHashMap<u64, usize>) {
     let reused_keys = std::mem::take(&mut scan.reused_keys);
     let digest = |id: u64| {
         reused_keys
@@ -1919,11 +1919,11 @@ fn undefined_reused(id: u64) -> u128 {
 /// long alias chain linear and avoids recursion on untrusted event-log data.
 /// A cycle and aliases feeding it remain unresolved, never arbitrarily joined.
 fn flatten_aliases(
-    aliases: &mut HashMap<u128, AliasDef>,
+    aliases: &mut FxHashMap<u128, AliasDef>,
     integrity: &mut crate::types::CaptureIntegrity,
 ) {
-    let mut resolved: HashMap<u128, Option<u128>> = HashMap::new();
-    let mut visiting = HashSet::new();
+    let mut resolved: FxHashMap<u128, Option<u128>> = FxHashMap::default();
+    let mut visiting = FxHashSet::default();
     for &start in aliases.keys() {
         if resolved.contains_key(&start) {
             continue;
@@ -2060,7 +2060,7 @@ fn names_of(start: &buck2_data::ActionExecutionStart) -> (String, u32, String) {
 /// each distinct value and the records keep 4-byte indices.
 #[derive(Default)]
 struct Interner {
-    ids: HashMap<String, u32>,
+    ids: FxHashMap<String, u32>,
     names: Vec<String>,
 }
 
@@ -2480,9 +2480,9 @@ fn cancelled_stage(
 /// enclosing ActionExecution and file the stage under it; a stage
 /// with no live action ancestor is dropped.
 fn attribute_stage<T>(
-    stages: &mut HashMap<u64, Vec<StageRec>>,
+    stages: &mut FxHashMap<u64, Vec<StageRec>>,
     parent: &DenseParentIndex,
-    act_start: &HashMap<u64, T>,
+    act_start: &FxHashMap<u64, T>,
     sid: u64,
     rec: StageRec,
 ) {
@@ -2493,7 +2493,7 @@ fn attribute_stage<T>(
 
 fn enclosing_action<T>(
     parent: &DenseParentIndex,
-    act_start: &HashMap<u64, T>,
+    act_start: &FxHashMap<u64, T>,
     sid: u64,
 ) -> Option<u64> {
     let mut cur = sid;
@@ -3671,7 +3671,7 @@ mod tests {
 
     #[test]
     fn alias_resolution_is_iterative_and_does_not_choose_a_cycle_member() {
-        let mut aliases: HashMap<_, _> = (0u128..10_000)
+        let mut aliases: FxHashMap<_, _> = (0u128..10_000)
             .map(|key| (key, AliasDef { canonical: key + 1 }))
             .collect();
         let mut integrity = crate::types::CaptureIntegrity::default();
@@ -4810,7 +4810,7 @@ mod tests {
     #[test]
     fn dense_parent_index_matches_hash_for_mixed_out_of_order_updates() {
         let mut dense = DenseParentIndex::new(128, 4);
-        let mut hash = HashMap::new();
+        let mut hash = FxHashMap::default();
         let mut seed = 0x938f_5072_13aa_29c1_u64;
         for step in 0..2_048_u64 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -4845,7 +4845,7 @@ mod tests {
                 .iter()
                 .map(|&id| (id, (0, buck2_data::ActionExecutionStart::default())))
                 .collect();
-            let mut stages = HashMap::new();
+            let mut stages = FxHashMap::default();
             attribute_stage(
                 &mut stages,
                 parent,
@@ -4870,7 +4870,7 @@ mod tests {
         }
         // Independent reference retaining the original Option-valued hash
         // lookup and walk, rather than sharing the dense lookup implementation.
-        fn hash_owner(parent: &HashMap<u64, u64>, sid: u64, live: &[u64]) -> Option<u64> {
+        fn hash_owner(parent: &FxHashMap<u64, u64>, sid: u64, live: &[u64]) -> Option<u64> {
             let mut cur = sid;
             for _ in 0..PARENT_HOP_CAP {
                 let &p = parent.get(&cur)?;
@@ -4886,7 +4886,7 @@ mod tests {
         }
         fn check(
             dense: &DenseParentIndex,
-            hash: &HashMap<u64, u64>,
+            hash: &FxHashMap<u64, u64>,
             sid: u64,
             live: &[u64],
             expected: Option<u64>,
@@ -4895,7 +4895,7 @@ mod tests {
             assert_eq!(owner(dense, sid, live), expected);
         }
         let mut dense = DenseParentIndex::new(128, 4);
-        let mut hash = HashMap::new();
+        let mut hash = FxHashMap::default();
         // Deliberately insert descendants before their parents, then grow
         // across one sparse link and explicitly migrate another.
         for (sid, parent) in [

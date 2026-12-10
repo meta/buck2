@@ -18,14 +18,14 @@
 //! use compact separators, and per-record key order is alphabetical —
 //! all shapes the readers are order- and whitespace-insensitive to.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::io::BufRead as _;
 use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
 
 use buck2_data::local_command::EnvironmentRule;
+use fxhash::FxHashMap;
+use fxhash::FxHashSet;
 use serde_json::Value;
 use serde_json::json;
 use sha1::Digest as _;
@@ -274,14 +274,14 @@ fn insert_nonzero(map: &mut serde_json::Map<String, Value>, key: &str, v: i64) {
 /// A malformed or overflowing contribution invalidates that field's total,
 /// not unrelated measurements. `None` is sticky: later valid values cannot
 /// turn a partial total back into an apparently complete measurement.
-fn add_counter(sums: &mut HashMap<&'static str, Option<i64>>, key: &'static str, value: u64) {
+fn add_counter(sums: &mut FxHashMap<&'static str, Option<i64>>, key: &'static str, value: u64) {
     let total = sums.entry(key).or_insert(Some(0));
     *total = total.and_then(|sum| sum.checked_add(i64::try_from(value).ok()?));
 }
 
 fn emit_counters(
     out: &mut serde_json::Map<String, Value>,
-    sums: HashMap<&'static str, Option<i64>>,
+    sums: FxHashMap<&'static str, Option<i64>>,
     keep_zero: bool,
     invalid: &mut Vec<&'static str>,
 ) {
@@ -300,9 +300,8 @@ fn emit_counters(
 /// lane assigned by the packer.  The event OBJECT is not built until
 /// the moment it is written — 767k live `serde_json::Map`s cost 6 GiB
 /// on a real capture, and reordering a parallel vector of them is how
-/// the graph once mislabeled every row (coord L-122 §A/§B.4).  Lanes
-/// live in this side table indexed by emission entry, so nothing ever
-/// reorders per-action state.
+/// the graph once mislabeled every row.  Lanes live in this side table
+/// indexed by emission entry, so nothing ever reorders per-action state.
 struct EvSlot {
     ts: i64,
     dur: i64,
@@ -1905,8 +1904,8 @@ fn action_event(
     // happened).
     let mut invalid_counter_fields = Vec::new();
     {
-        let mut sums = HashMap::new();
-        let mut keeps = HashMap::new();
+        let mut sums = FxHashMap::default();
+        let mut keeps = FxHashMap::default();
         for s in stages {
             let Some(StageDetails::Upload(ru)) = &s.details else {
                 continue;
@@ -1939,7 +1938,7 @@ fn action_event(
     }
     if let Some(s) = stage_us(stages, &["ReSubmit"]) {
         re.insert("submit_us".to_owned(), json!(s));
-        let mut sums = HashMap::new();
+        let mut sums = FxHashMap::default();
         let mut permits_min: Option<u64> = None;
         for st in stages {
             let Some(StageDetails::Submit(rs)) = &st.details else {
@@ -2161,7 +2160,7 @@ fn link_reported_path(
     let Some(path) = profile.critical_path.as_mut() else {
         return;
     };
-    let position: HashMap<u64, u32> = order
+    let position: FxHashMap<u64, u32> = order
         .iter()
         .enumerate()
         .filter(|(_, k)| slots[**k].recipe)
@@ -2420,8 +2419,8 @@ struct GraphCtx<'a> {
     /// the log is known to be short of the whole capture
     gap_reason: Option<&'a str>,
     dep_capture: &'a Value,
-    by_sid: &'a HashMap<u64, usize>,
-    key_to_idx: &'a HashMap<u128, u32>,
+    by_sid: &'a FxHashMap<u64, usize>,
+    key_to_idx: &'a FxHashMap<u128, u32>,
     names: &'a [&'a str],
 }
 
@@ -2518,9 +2517,9 @@ fn emit_with_options_and_execution(
     // and no finished name exists yet — the trace builds each name as
     // it writes it, and the 3.9M-entry table the graph needs is not
     // materialised until the records themselves have been freed.
-    let mut name_count: HashMap<&str, u32> = HashMap::new();
-    let mut by_sid: HashMap<u64, usize> = HashMap::new();
-    let mut key_to_idx: HashMap<u128, u32> = HashMap::new();
+    let mut name_count: FxHashMap<&str, u32> = FxHashMap::default();
+    let mut by_sid: FxHashMap<u64, usize> = FxHashMap::default();
+    let mut key_to_idx: FxHashMap<u128, u32> = FxHashMap::default();
     let mut dup_ordinal: Vec<u32> = Vec::with_capacity(scan.actions.len());
     for (i, a) in scan.actions.iter().enumerate() {
         let n = name_count.entry(a.short()).or_insert(0);
@@ -2659,7 +2658,7 @@ fn emit_with_options_and_execution(
         sargs.insert("file_watcher".to_owned(), json!(scan.file_watcher));
     }
     if !scan.file_changes.is_empty() {
-        let mut seen = HashSet::new();
+        let mut seen = FxHashSet::default();
         let uniq: Vec<&String> = scan
             .file_changes
             .iter()
@@ -2824,7 +2823,7 @@ fn emit_with_options_and_execution(
         drop(slots);
         drop(order);
         drop(counters);
-        scan.stages = HashMap::new();
+        scan.stages = FxHashMap::default();
         scan.phases = Vec::new();
         scan.snapshots = Vec::new();
         // The graph's node names are materialised here, in the same
@@ -3303,9 +3302,9 @@ fn write_cached_graph_row<'a>(
 fn write_full_graph(
     ctx: &GraphCtx<'_>,
     deps_of: Vec<DepRec>,
-    mut tset_defs: HashMap<u64, TsetDef>,
-    mut structures: HashMap<u128, crate::ingest::scan::StructureDef>,
-    aliases: HashMap<u128, crate::ingest::scan::AliasDef>,
+    mut tset_defs: FxHashMap<u64, TsetDef>,
+    mut structures: FxHashMap<u128, crate::ingest::scan::StructureDef>,
+    aliases: FxHashMap<u128, crate::ingest::scan::AliasDef>,
     path: &Path,
     warnings: &mut Vec<String>,
     parallel: Option<ParallelEmit>,
@@ -3318,9 +3317,9 @@ fn write_full_graph(
     //
     // Ids are then mapped to dense `kid`s, because child references
     // repeat them millions of times on a real capture and an edge must
-    // cost 4 B (coord L-122 §B.1).  A referenced-but-undefined id gets
-    // a kid too, so it can be counted as dangling below.
-    fn kid_of(id: u64, kid_id: &mut Vec<u64>, id_key: &mut HashMap<u64, u32>) -> u32 {
+    // cost 4 B.  A referenced-but-undefined id gets a kid too, so it can
+    // be counted as dangling below.
+    fn kid_of(id: u64, kid_id: &mut Vec<u64>, id_key: &mut FxHashMap<u64, u32>) -> u32 {
         *id_key.entry(id).or_insert_with(|| {
             let kid = u32::try_from(kid_id.len()).expect("fewer than 4G distinct tset ids");
             kid_id.push(id);
@@ -3329,10 +3328,10 @@ fn write_full_graph(
     }
     // kid -> wire id; `id_key` is the inverse.
     let mut kid_id: Vec<u64> = Vec::new();
-    let mut id_key: HashMap<u64, u32> = HashMap::new();
+    let mut id_key: FxHashMap<u64, u32> = FxHashMap::default();
 
     // Both walks go through a sorted id list, never the map itself:
-    // HashMap iteration order would leak into the kid assignment, the
+    // FxHashMap iteration order would leak into the kid assignment, the
     // join-row worklist and ultimately the bytes of graph.json, and the
     // artifact must hash identically run to run (it is how a rewrite of
     // this function is proven to have moved nothing).
@@ -3350,7 +3349,7 @@ fn write_full_graph(
     // A separate pass, not a continuation of the one above: a child
     // may carry a higher id than its parent, and a defined child must
     // keep the kid its own definition was given.
-    let mut defs: HashMap<u32, JoinDef> = HashMap::new();
+    let mut defs: FxHashMap<u32, JoinDef> = FxHashMap::default();
     for id in &def_ids {
         let def = tset_defs
             .remove(id)
@@ -3386,7 +3385,8 @@ fn write_full_graph(
         .collect();
     structure_keys.sort_unstable();
     let mut structure_inputs_omitted = Vec::with_capacity(structure_keys.len());
-    let mut structure_kids = HashMap::with_capacity(structure_keys.len());
+    let mut structure_kids =
+        FxHashMap::with_capacity_and_hasher(structure_keys.len(), Default::default());
     for (index, key) in structure_keys.iter().enumerate() {
         let kid = u32::try_from(
             defined_count
@@ -3413,14 +3413,14 @@ fn write_full_graph(
     }
     drop(structures);
 
-    let mut tset_name: HashMap<u32, String> = HashMap::new();
+    let mut tset_name: FxHashMap<u32, String> = FxHashMap::default();
     let mut named_order: Vec<u32> = Vec::new();
     fn tname(
         kid: u32,
         kid_id: &[u64],
         defined_count: usize,
         structure_keys: &[u128],
-        tset_name: &mut HashMap<u32, String>,
+        tset_name: &mut FxHashMap<u32, String>,
         named_order: &mut Vec<u32>,
     ) -> bool {
         if tset_name.contains_key(&kid) {
@@ -3472,7 +3472,7 @@ fn write_full_graph(
                 && !structure_kids.contains_key(&alias.canonical)
         })
         .count();
-    let mut undefined: HashSet<u32> = HashSet::new();
+    let mut undefined: FxHashSet<u32> = FxHashSet::default();
 
     // Keep every explicitly emitted canonical structure, not just bridges
     // reached from this command's executed actions. A no-touch command has
@@ -3500,7 +3500,7 @@ fn write_full_graph(
         }
     }
 
-    let mut seen_deps = HashSet::new();
+    let mut seen_deps = FxHashSet::default();
     // Consumed, not borrowed: each record's three channels are freed
     // as its row is built, so the resolved ids replace the raw ones
     // instead of stacking on top of them.
@@ -3564,9 +3564,9 @@ fn write_full_graph(
             .remove(&kid)
             .expect("each named definition is visited once");
         let mut deps: Vec<u32> = Vec::new();
-        let mut seen_sids: HashSet<u64> = HashSet::new();
-        let mut seen_keys: HashSet<u128> = HashSet::new();
-        let mut seen_children: HashSet<u32> = HashSet::new();
+        let mut seen_sids: FxHashSet<u64> = FxHashSet::default();
+        let mut seen_keys: FxHashSet<u128> = FxHashSet::default();
+        let mut seen_children: FxHashSet<u32> = FxHashSet::default();
         for s in &m.own_sids {
             if !seen_sids.insert(*s) {
                 continue;
@@ -3799,8 +3799,8 @@ mod parallel_emit_tests {
             std::process::id(),
         ));
         std::fs::create_dir_all(&dir).expect("should create graph test directory");
-        let by_sid = HashMap::from([(10, 0), (11, 1)]);
-        let key_to_idx = HashMap::from([(100, 0)]);
+        let by_sid = FxHashMap::from_iter([(10, 0), (11, 1)]);
+        let key_to_idx = FxHashMap::from_iter([(100, 0)]);
         let ctx = GraphCtx {
             root: "/repo",
             trace_id: "fixture",
@@ -3842,7 +3842,7 @@ mod parallel_emit_tests {
                         tsets: if duplicates { vec![7, 7] } else { vec![7] },
                     },
                 ];
-                let defs = HashMap::from([
+                let defs = FxHashMap::from_iter([
                     (
                         7,
                         TsetDef {
@@ -3863,14 +3863,14 @@ mod parallel_emit_tests {
                     ),
                 ]);
                 let aliases =
-                    HashMap::from([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
+                    FxHashMap::from_iter([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
                 let staged = Staged::beside(dir.join("graph.json"));
                 let mut warnings = Vec::new();
                 let (nodes, edges, _) = write_full_graph(
                     &ctx,
                     deps,
                     defs,
-                    HashMap::new(),
+                    FxHashMap::default(),
                     aliases,
                     &staged.write_to,
                     &mut warnings,
@@ -3885,6 +3885,215 @@ mod parallel_emit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_graph_is_the_same_bytes_whatever_order_its_tables_hold_their_entries_in() {
+        // The tables that a graph is written from are hash tables, and the order in which
+        // a hash table gives its entries depends on its hash and its size. None of that
+        // may reach the file: the same entries, put into tables of another size in another
+        // order, write the same bytes.
+        let dir =
+            std::env::temp_dir().join(format!("retrace-graph-table-order-{}", std::process::id(),));
+        std::fs::create_dir_all(&dir).expect("should create graph test directory");
+        let actions = 40u64;
+        let names: Vec<String> = (0..actions).map(|i| format!("action {i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let tsets: Vec<(u64, TsetDef)> = (0..300u64)
+            .map(|i| {
+                let def = TsetDef {
+                    own_keys: vec![1_000 + u128::from(i % actions)],
+                    own_span_ids: vec![500 + (i * 7) % actions],
+                    child_ids: if i % 3 == 0 {
+                        vec![]
+                    } else {
+                        vec![i - 1, i / 2]
+                    },
+                    contents_omitted: false,
+                };
+                // ids spread widely, so that tables of different sizes order them apart
+                (i * 0x9e37_79b9 + 17, def)
+            })
+            .collect();
+        let tset_id = |i: u64| i * 0x9e37_79b9 + 17;
+        let tsets: Vec<(u64, TsetDef)> = tsets
+            .into_iter()
+            .map(|(id, mut def)| {
+                for child in &mut def.child_ids {
+                    *child = tset_id(*child);
+                }
+                (id, def)
+            })
+            .collect();
+        let aliases: Vec<(u128, crate::ingest::scan::AliasDef)> = (0..actions)
+            .map(|i| {
+                let canonical = 1_000 + u128::from(i);
+                (
+                    5_000 + u128::from(i) * 0x1_0000_0001,
+                    crate::ingest::scan::AliasDef { canonical },
+                )
+            })
+            .collect();
+        // Reused actions that the command did not run. Each has a row of its own, and is
+        // numbered by the place of its key among them all: in the order of their table,
+        // were the keys not sorted first.
+        let structure_key = |i: u64| 9_000 + u128::from(i) * 0x1_0000_0001;
+        let structures: Vec<(u128, crate::ingest::scan::StructureDef)> = (0..60u64)
+            .map(|i| {
+                let def = crate::ingest::scan::StructureDef {
+                    deps: TsetDef {
+                        own_keys: vec![1_000 + u128::from(i % actions)],
+                        own_span_ids: vec![500 + (i * 3) % actions],
+                        child_ids: vec![tset_id((i * 13) % 300)],
+                        contents_omitted: false,
+                    },
+                    inputs_omitted: i % 4 == 0,
+                };
+                (structure_key(i), def)
+            })
+            .collect();
+        // With no action, a capture of structure alone gives every set a row: the
+        // rows then come in the order of the sets' own table, were it not sorted first.
+        let structure_alone = json!({"structure": {}});
+        let no_capture = json!({});
+        let write = |reversed: bool,
+                     room: usize,
+                     parallel: Option<ParallelEmit>,
+                     with_actions: bool|
+         -> Vec<u8> {
+            fn table<K: std::hash::Hash + Eq, V>(
+                mut entries: Vec<(K, V)>,
+                reversed: bool,
+                room: usize,
+            ) -> FxHashMap<K, V> {
+                if reversed {
+                    entries.reverse();
+                }
+                let mut table = FxHashMap::with_capacity_and_hasher(room, Default::default());
+                table.extend(entries);
+                table
+            }
+            let actions = if with_actions { actions } else { 0 };
+            let names = &names[..actions as usize];
+            let by_sid = table(
+                (0..actions).map(|i| (500 + i, i as usize)).collect(),
+                reversed,
+                room,
+            );
+            let key_to_idx = table(
+                (0..actions)
+                    .map(|i| (1_000 + u128::from(i), i as u32))
+                    .collect(),
+                reversed,
+                room,
+            );
+            let ctx = GraphCtx {
+                root: "/repo",
+                trace_id: "fixture",
+                capture: "test-capture",
+                goals: &[],
+                gap_reason: None,
+                dep_capture: if with_actions {
+                    &no_capture
+                } else {
+                    &structure_alone
+                },
+                by_sid: &by_sid,
+                key_to_idx: &key_to_idx,
+                names,
+            };
+            let deps = (0..actions)
+                .map(|i| DepRec {
+                    span_ids: if i == 0 { vec![] } else { vec![500 + i - 1] },
+                    keys: vec![
+                        5_000 + u128::from((i * 3) % actions) * 0x1_0000_0001,
+                        structure_key((i * 7) % 60),
+                    ],
+                    tsets: vec![tset_id((i * 11) % 300), tset_id((i * 5) % 300)],
+                })
+                .collect();
+            let tset_defs = table(
+                tsets
+                    .iter()
+                    .map(|(id, def)| {
+                        let def = TsetDef {
+                            own_keys: def.own_keys.clone(),
+                            own_span_ids: def.own_span_ids.clone(),
+                            child_ids: def.child_ids.clone(),
+                            contents_omitted: def.contents_omitted,
+                        };
+                        (*id, def)
+                    })
+                    .collect(),
+                reversed,
+                room,
+            );
+            let aliases = table(
+                aliases
+                    .iter()
+                    .map(|(key, alias)| {
+                        let canonical = alias.canonical;
+                        (*key, crate::ingest::scan::AliasDef { canonical })
+                    })
+                    .collect(),
+                reversed,
+                room,
+            );
+            let structures = table(
+                structures
+                    .iter()
+                    .map(|(key, def)| {
+                        let def = crate::ingest::scan::StructureDef {
+                            deps: TsetDef {
+                                own_keys: def.deps.own_keys.clone(),
+                                own_span_ids: def.deps.own_span_ids.clone(),
+                                child_ids: def.deps.child_ids.clone(),
+                                contents_omitted: def.deps.contents_omitted,
+                            },
+                            inputs_omitted: def.inputs_omitted,
+                        };
+                        (*key, def)
+                    })
+                    .collect(),
+                reversed,
+                room,
+            );
+            let staged = Staged::beside(dir.join("graph.json"));
+            let mut warnings = Vec::new();
+            write_full_graph(
+                &ctx,
+                deps,
+                tset_defs,
+                structures,
+                aliases,
+                &staged.write_to,
+                &mut warnings,
+                parallel,
+            )
+            .expect("graph should emit");
+            std::fs::read(&staged.write_to).expect("should read graph")
+        };
+        for with_actions in [true, false] {
+            let expected = write(false, 0, None, with_actions);
+            assert!(expected.len() > 10_000);
+            for (reversed, room) in [(true, 0), (false, 1 << 14), (true, 1 << 11)] {
+                for parallel in [None, Some(options(3, 5, 256))] {
+                    assert!(
+                        write(reversed, room, parallel, with_actions) == expected,
+                        "reversed {reversed}, room {room}, parallel {}, actions {with_actions}",
+                        parallel.is_some()
+                    );
+                }
+            }
+            // every reused action has its row
+            let text = String::from_utf8(expected).expect("should write a graph of text");
+            let rows_of_reused_actions = text
+                .lines()
+                .filter(|row| row.contains("\"t\":\"structure:"))
+                .count();
+            assert_eq!(rows_of_reused_actions, structures.len());
+        }
+        std::fs::remove_dir(&dir).expect("should remove the graph test directory, left empty");
     }
 
     #[test]

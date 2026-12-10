@@ -4662,8 +4662,9 @@ mod tests {
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
     /// `help` prints to the terminal, `colors` and `looks` name colours and
-    /// draw nothing, `picture` writes an image file, and `offscreen` draws
-    /// what the others put out and words nothing of its own for the window.
+    /// draw nothing, `picture` writes an image file, `offscreen` draws
+    /// what the others put out and words nothing of its own for the window,
+    /// and `pair` reads files for the output modes that have no window.
     const NO_DRAWN_TEXT: &[&str] = &[
         "build_id",
         "colors",
@@ -4674,6 +4675,7 @@ mod tests {
         "interrupt",
         "looks",
         "offscreen",
+        "pair",
         "picture",
     ];
 

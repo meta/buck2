@@ -34,6 +34,7 @@ pub mod humanize;
 pub mod ingest;
 pub mod interrupt;
 pub mod lanes;
+pub mod pair;
 mod parallelism;
 pub mod parse;
 pub mod picture;

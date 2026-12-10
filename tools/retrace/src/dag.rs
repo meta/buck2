@@ -191,8 +191,10 @@ struct Prep<'a> {
     /// event position -> target key (graph id, or a locally allocated
     /// id past `g.n_targets()` for names the graph never mentions)
     ekey: Vec<u32>,
-    /// target key -> name (graph targets first, then event-only names)
-    keyname: Vec<&'a str>,
+    /// how many target keys there are: the graph's targets, then the event-only names
+    keys: usize,
+    /// the event-only names, by their key less `g.n_targets()`
+    event_only: Vec<&'a str>,
     dur: Vec<i64>,
     n_matched: usize,
     n_named_only: usize,
@@ -235,16 +237,17 @@ fn prepare<'a>(tr: &'a Trace, g: &'a Graph, run_sel: Option<&str>) -> Option<Pre
         return None;
     }
 
+    let name_of = |i: u32| &tr.names[tr.acts[ord[i as usize] as usize].name as usize];
+    let in_graph = graph_ids(g, &sel, &name_of);
     let mut ekey: Vec<u32> = vec![u32::MAX; ord.len()];
-    let mut keyname: Vec<&str> = g.targets.iter().map(|s| &**s).collect();
+    let mut event_only: Vec<&str> = Vec::new();
     let mut n_matched = 0usize;
     let mut n_named_only = 0usize;
     {
         let mut next = u32::try_from(g.n_targets()).ok()?;
         let mut extra: FxHashMap<&str, u32> = FxHashMap::default();
-        for &i in &sel {
-            let name = &tr.names[tr.acts[ord[i as usize] as usize].name as usize];
-            ekey[i as usize] = match g.id(name) {
+        for (&i, id) in sel.iter().zip(in_graph) {
+            ekey[i as usize] = match id {
                 // the interner holds dependency-only names too; only a
                 // defining row covers the action
                 Some(id) if g.merged_has(id) => {
@@ -255,19 +258,22 @@ fn prepare<'a>(tr: &'a Trace, g: &'a Graph, run_sel: Option<&str>) -> Option<Pre
                     n_named_only += 1;
                     id
                 }
-                None => match extra.get(name.as_str()) {
-                    Some(&id) => id,
-                    None => {
-                        // Reserve u32::MAX for the missing-key sentinel above.
-                        if next == u32::MAX {
-                            return None;
+                None => {
+                    let name = name_of(i).as_str();
+                    match extra.get(name) {
+                        Some(&id) => id,
+                        None => {
+                            // Reserve u32::MAX for the missing-key sentinel above.
+                            if next == u32::MAX {
+                                return None;
+                            }
+                            extra.insert(name, next);
+                            event_only.push(name);
+                            next += 1;
+                            next - 1
                         }
-                        extra.insert(name.as_str(), next);
-                        keyname.push(name.as_str());
-                        next += 1;
-                        next - 1
                     }
-                },
+                }
             };
         }
     }
@@ -276,11 +282,77 @@ fn prepare<'a>(tr: &'a Trace, g: &'a Graph, run_sel: Option<&str>) -> Option<Pre
         events,
         sel,
         ekey,
-        keyname,
+        keys: g.n_targets() + event_only.len(),
+        event_only,
         dur,
         n_matched,
         n_named_only,
         n_unattributed,
+    })
+}
+
+impl Prep<'_> {
+    /// The name of a target key: a graph target's, or an event-only name.
+    fn key_name<'a>(&'a self, g: &'a Graph, key: u32) -> &'a str {
+        match g.targets.get(key as usize) {
+            Some(name) => name,
+            None => self
+                .event_only
+                .get(key as usize - g.n_targets())
+                .copied()
+                .unwrap_or(""),
+        }
+    }
+}
+
+/// Fewer events than this are looked up by the caller alone.
+const LOOKUPS_WORTH_A_THREAD: usize = 1 << 16;
+
+/// The graph's ID for the name of each event of `sel`, in the order of `sel`. The lookups
+/// are independent of one another and of their order, so several threads share them.
+fn graph_ids<'a>(
+    g: &Graph,
+    sel: &[u32],
+    name_of: &(impl Fn(u32) -> &'a String + Sync),
+) -> Vec<Option<u32>> {
+    let threads = crate::parallelism::stitch_threads().min(sel.len() / LOOKUPS_WORTH_A_THREAD);
+    graph_ids_shared(g, sel, name_of, threads)
+}
+
+/// [`graph_ids`] by `threads` threads, the caller among them.
+fn graph_ids_shared<'a>(
+    g: &Graph,
+    sel: &[u32],
+    name_of: &(impl Fn(u32) -> &'a String + Sync),
+    threads: usize,
+) -> Vec<Option<u32>> {
+    let look_up =
+        |events: &[u32]| -> Vec<Option<u32>> { events.iter().map(|&i| g.id(name_of(i))).collect() };
+    if threads < 2 || sel.is_empty() {
+        return look_up(sel);
+    }
+    let share = sel.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut shares = sel.chunks(share);
+        let first = shares.next().unwrap_or_default();
+        let others: Vec<_> = shares
+            .map(|events| {
+                let spawned = std::thread::Builder::new()
+                    .name("retrace-stitch".to_owned())
+                    .spawn_scoped(scope, move || look_up(events));
+                (events, spawned)
+            })
+            .collect();
+        let mut ids = look_up(first);
+        ids.reserve(sel.len() - first.len());
+        for (events, spawned) in others {
+            // a share whose thread did not start, or did not end well, is looked up here
+            match spawned.ok().and_then(|thread| thread.join().ok()) {
+                Some(found) => ids.extend(found),
+                None => ids.extend(look_up(events)),
+            }
+        }
+        ids
     })
 }
 
@@ -315,6 +387,57 @@ impl Out {
         self.pred_off.push(self.preds.len() as u32);
         self.node_ev.push(e);
         (self.w.len() - 1) as u32
+    }
+}
+
+/// No event: the end of a key's list, or a key that no selected event has.
+const NO_EVENT: u32 = u32::MAX;
+
+/// The selected events of each target key, in trace order.
+struct Built {
+    /// the key's first event, by key
+    first: Vec<u32>,
+    /// the next event of the same key, by event position
+    next: Vec<u32>,
+    /// the keys that have events, in the order of their first event
+    border: Vec<u32>,
+}
+
+impl Built {
+    fn new(p: &Prep<'_>) -> Self {
+        let mut first = vec![NO_EVENT; p.keys];
+        let mut next = vec![NO_EVENT; p.ekey.len()];
+        // from the last event back, so that every list ends up in trace order
+        for &e in p.sel.iter().rev() {
+            let key = p.ekey[e as usize] as usize;
+            next[e as usize] = first[key];
+            first[key] = e;
+        }
+        let border = p
+            .sel
+            .iter()
+            .filter(|&&e| first[p.ekey[e as usize] as usize] == e)
+            .map(|&e| p.ekey[e as usize])
+            .collect();
+        Self {
+            first,
+            next,
+            border,
+        }
+    }
+
+    #[inline]
+    fn has(&self, key: u32) -> bool {
+        self.first.get(key as usize).is_some_and(|&e| e != NO_EVENT)
+    }
+
+    /// The key's events, in trace order.
+    fn events(&self, key: u32) -> impl Iterator<Item = u32> + '_ {
+        let event = |e: u32| (e != NO_EVENT).then_some(e);
+        std::iter::successors(
+            self.first.get(key as usize).copied().and_then(event),
+            move |&e| event(self.next[e as usize]),
+        )
     }
 }
 
@@ -443,36 +566,37 @@ fn build_full_with_cancel<W: WalkTables>(
     if cancelled() {
         return None;
     }
+    // Room for every node and edge the walk can make, asked for once: a list that grows
+    // as it is filled is copied each time, and the old copy lingers. Each key gives at most
+    // one node more than it has events, and no more edges than the graph declares for it;
+    // an event after a key's first has one edge, and the exit node one for each key.
+    let most_nodes = p.keys.saturating_add(p.sel.len()).saturating_add(1);
+    let most_edges = g
+        .n_edges
+        .saturating_add(p.sel.len())
+        .saturating_add(p.sel.len());
     let mut out = Out::default();
+    out.w.reserve(most_nodes);
+    out.node_ev.reserve(most_nodes);
+    out.pred_off.reserve(most_nodes.saturating_add(1));
+    out.preds.reserve(most_edges);
     out.pred_off.push(0);
 
-    // built: target key -> its events (positions), in trace order.
-    let mut built: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    let mut border: Vec<u32> = Vec::with_capacity(p.sel.len());
-    for &e in &p.sel {
-        if e.is_multiple_of(4096) && cancelled() {
-            return None;
-        }
-        let k = p.ekey[e as usize];
-        match built.entry(k) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(vec![e]);
-                border.push(k);
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().push(e),
-        }
+    let built = Built::new(&p);
+    if cancelled() {
+        return None;
     }
 
     let has = |t: u32| -> bool { g.merged_has(t) };
     let deps = |t: u32| -> &[u32] { g.merged_deps(t) };
-    let name = |k: u32| -> &str { p.keyname.get(k as usize).copied().unwrap_or("") };
+    let name = |k: u32| -> &str { p.key_name(g, k) };
 
-    let mut walk = W::new(p.keyname.len());
+    let mut walk = W::new(p.keys);
     let mut n_cycle_edges = 0u64;
     let mut cycle_samples: Vec<String> = Vec::new();
     let mut visited = 0usize;
     // Iterative DFS with resumable dep iterators.
-    for &rootk in &border {
+    for &rootk in &built.border {
         if walk.state(rootk) != 0 {
             continue;
         }
@@ -489,7 +613,7 @@ fn build_full_with_cancel<W: WalkTables>(
             while cur < dl.len() {
                 let d = dl[cur];
                 cur += 1;
-                if walk.state(d) == 0 && (has(d) || built.contains_key(&d)) {
+                if walk.state(d) == 0 && (has(d) || built.has(d)) {
                     descend = Some(d);
                     break;
                 }
@@ -522,58 +646,78 @@ fn build_full_with_cancel<W: WalkTables>(
                     _ => {}
                 }
             }
-            match built.get(&t) {
-                None => {
-                    // declared but ran in no traced action (tset join, or
-                    // satisfied by an earlier command): free pass-through
-                    if !dn.is_empty() {
-                        let id = if dn.len() == 1 {
-                            dn[0]
-                        } else {
-                            out.node(0, &dn, None)
-                        };
-                        walk.set_completion(t, id);
-                    }
+            if built.has(t) {
+                let mut previous = None;
+                for e in built.events(t) {
+                    // Serial repeated actions need one predecessor, not a
+                    // fresh heap allocation for every event.
+                    let predecessor = [previous.unwrap_or(0)];
+                    let dependencies = if previous.is_some() {
+                        &predecessor[..]
+                    } else {
+                        &dn[..]
+                    };
+                    previous = Some(out.node(p.dur[e as usize], dependencies, Some(e as usize)));
                 }
-                Some(es) => {
-                    let mut previous = None;
-                    for &e in es {
-                        // Serial repeated actions need one predecessor, not a
-                        // fresh heap allocation for every event.
-                        let predecessor = [previous.unwrap_or(0)];
-                        let dependencies = if previous.is_some() {
-                            &predecessor[..]
-                        } else {
-                            &dn[..]
-                        };
-                        previous =
-                            Some(out.node(p.dur[e as usize], dependencies, Some(e as usize)));
-                    }
-                    if let Some(id) = previous {
-                        walk.set_completion(t, id);
-                    }
+                if let Some(id) = previous {
+                    walk.set_completion(t, id);
                 }
+            } else if !dn.is_empty() {
+                // declared but ran in no traced action (tset join, or
+                // satisfied by an earlier command): free pass-through
+                let id = if dn.len() == 1 {
+                    dn[0]
+                } else {
+                    out.node(0, &dn, None)
+                };
+                walk.set_completion(t, id);
             }
             walk.set_state(t, DONE);
             stack.pop();
         }
     }
     // Exit node joins every BUILT target's completion.
-    let ex: Vec<u32> = border.iter().filter_map(|&t| walk.completion(t)).collect();
+    let ex: Vec<u32> = built
+        .border
+        .iter()
+        .filter_map(|&t| walk.completion(t))
+        .collect();
     out.node(0, &ex, None);
 
     if cancelled() {
         return None;
     }
-    let dag = finish(&mut out, &p.ord);
+    // The walk's own tables are done with. Measuring the paths asks for as much memory
+    // again, and gets it from what these give back.
+    drop(ex);
+    drop(walk);
+    drop(built);
+    let Prep {
+        ord,
+        events,
+        sel,
+        ekey,
+        keys: _,
+        event_only,
+        dur,
+        n_matched,
+        n_named_only,
+        n_unattributed,
+    } = p;
+    let n_events = sel.len();
+    drop(sel);
+    drop(ekey);
+    drop(event_only);
+    drop(dur);
+    let dag = finish(&mut out, &ord);
     if cancelled() {
         return None;
     }
     let stats = DagStats {
-        n_events: p.sel.len(),
-        n_matched: p.n_matched,
-        n_named_only: p.n_named_only,
-        n_unattributed: p.n_unattributed,
+        n_events,
+        n_matched,
+        n_named_only,
+        n_unattributed,
         n_cycle_edges,
         cycle_samples,
     };
@@ -581,7 +725,7 @@ fn build_full_with_cancel<W: WalkTables>(
         DagBundle {
             dag,
             node_ev: out.node_ev,
-            events: p.events,
+            events,
         },
         stats,
     ))
@@ -616,7 +760,7 @@ pub fn cp_chain(tr: &Trace, g: &Graph, run_sel: Option<&str>) -> Option<(CpChain
 
     let has = |t: u32| -> bool { g.merged_has(t) };
     let deps = |t: u32| -> &[u32] { g.merged_deps(t) };
-    let name = |k: u32| -> &str { p.keyname.get(k as usize).copied().unwrap_or("") };
+    let name = |k: u32| -> &str { p.key_name(g, k) };
 
     let mut tail: FxHashMap<u32, (i64, Option<u32>)> = FxHashMap::default();
     let mut state: FxHashMap<u32, u8> = FxHashMap::default();
@@ -715,15 +859,46 @@ pub fn cp_chain(tr: &Trace, g: &Graph, run_sel: Option<&str>) -> Option<(CpChain
     ))
 }
 
-fn finish(out: &mut Out, ord: &[u32]) -> Dag {
-    let n = out.w.len();
+/// The successor lists of a predecessor CSR: `succs[succ_off[i]..succ_off[i + 1]]` holds the
+/// nodes that have `i` among their predecessors, in ascending order.
+fn transpose(pred_off: &[u32], preds: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let n = pred_off.len().saturating_sub(1);
+    let mut succ_off = vec![0u32; n + 1];
+    for &d in preds {
+        if (d as usize) < n {
+            succ_off[d as usize + 1] += 1;
+        }
+    }
+    for i in 0..n {
+        succ_off[i + 1] += succ_off[i];
+    }
+    let mut succs = vec![0u32; preds.len()];
+    let mut cur: Vec<u32> = succ_off[..n].to_vec();
+    for i in 0..n {
+        for &d in &preds[pred_off[i] as usize..pred_off[i + 1] as usize] {
+            // defensive: node() only ever emits ids < i, but never panic
+            if let Some(slot) = cur.get_mut(d as usize) {
+                succs[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+    }
+    (succ_off, succs)
+}
+
+/// The longest path ending at each node and starting at each node, both inclusive of the
+/// node's weight; the critical path's length; and its nodes in build order.
+fn longest_paths(
+    w: &[i64],
+    pred_off: &[u32],
+    preds: &[u32],
+) -> (Vec<i64>, Vec<i64>, i64, Vec<u32>) {
+    let n = w.len();
     let mut longest = vec![0i64; n];
     let mut bestp = vec![u32::MAX; n];
-    // self-referential pass (reads longest[j] for j < i while writing
-    // longest[i]); an iterator form would fight the borrow checker
-    #[allow(clippy::needless_range_loop)]
-    for i in 0..n {
-        let ps = &out.preds[out.pred_off[i] as usize..out.pred_off[i + 1] as usize];
+    // self-referential pass: reads longest[j] for j < i while writing longest[i]
+    for (i, &weight) in w.iter().enumerate() {
+        let ps = &preds[pred_off[i] as usize..pred_off[i + 1] as usize];
         let mut m = 0i64;
         let mut bp = u32::MAX;
         if let Some(&f) = ps.first() {
@@ -736,7 +911,7 @@ fn finish(out: &mut Out, ord: &[u32]) -> Dag {
                 }
             }
         }
-        longest[i] = out.w[i] + m;
+        longest[i] = weight + m;
         bestp[i] = bp;
     }
     let mut cp = 0i64;
@@ -763,15 +938,34 @@ fn finish(out: &mut Out, ord: &[u32]) -> Dag {
     // longest path STARTING at each node (inclusive): reverse pass over
     // the same topological order (preds only reference lower ids, so by
     // the time i is visited descending, down[i] is final)
-    let mut down: Vec<i64> = out.w.clone();
+    let mut down: Vec<i64> = w.to_vec();
     for i in (0..n).rev() {
-        for &j in &out.preds[out.pred_off[i] as usize..out.pred_off[i + 1] as usize] {
-            let cand = down[i] + out.w[j as usize];
+        for &j in &preds[pred_off[i] as usize..pred_off[i + 1] as usize] {
+            let cand = down[i] + w[j as usize];
             if cand > down[j as usize] {
                 down[j as usize] = cand;
             }
         }
     }
+    (longest, down, cp, cp_path)
+}
+
+fn finish(out: &mut Out, ord: &[u32]) -> Dag {
+    // The successor lists and the longest paths are both read off the predecessor lists and
+    // need nothing of each other, so another thread makes the one while this one makes the
+    // other.
+    let ((longest, down, cp, mut cp_path), (succ_off, succs)) = std::thread::scope(|scope| {
+        let (pred_off, preds) = (&out.pred_off, &out.preds);
+        let transposing = std::thread::Builder::new()
+            .name("retrace-stitch".to_owned())
+            .spawn_scoped(scope, move || transpose(pred_off, preds));
+        let paths = longest_paths(&out.w, pred_off, preds);
+        let transposed = transposing
+            .ok()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_else(|| transpose(pred_off, preds));
+        (paths, transposed)
+    });
 
     let act_of_node: Vec<u32> = out
         .node_ev
@@ -782,30 +976,6 @@ fn finish(out: &mut Out, ord: &[u32]) -> Dag {
         })
         .collect();
     cp_path.retain(|&i| act_of_node[i as usize] != u32::MAX);
-
-    // transpose pred -> succ
-    let mut succ_off = vec![0u32; n + 1];
-    for &d in &out.preds {
-        if (d as usize) < n {
-            succ_off[d as usize + 1] += 1;
-        }
-    }
-    for i in 0..n {
-        succ_off[i + 1] += succ_off[i];
-    }
-    let mut succs = vec![0u32; out.preds.len()];
-    {
-        let mut cur: Vec<u32> = succ_off[..n].to_vec();
-        for i in 0..n {
-            for &d in &out.preds[out.pred_off[i] as usize..out.pred_off[i + 1] as usize] {
-                // defensive: node() only ever emits ids < i, but never panic
-                if let Some(slot) = cur.get_mut(d as usize) {
-                    succs[*slot as usize] = i as u32;
-                    *slot += 1;
-                }
-            }
-        }
-    }
 
     let t1 = out.w.iter().sum();
     // `down` remains an independent allocation. Only the three arrays whose
@@ -1123,6 +1293,133 @@ mod tests {
         assert_eq!(b.dag.t1, 30);
         std::fs::remove_file(&p).ok();
         std::fs::remove_file(&gp).ok();
+    }
+
+    /// Six actions of three names, out of name order, and a graph that knows two of them.
+    /// `test` names the files, so that two tests that run in one process, as they do under
+    /// cargo, do not write and remove each other's.
+    fn repeated(test: &str) -> (Trace, Graph) {
+        let row = |name: &str, ts: u32| {
+            format!(r#"{{"ph":"X","cat":"recipe","name":"{name}","ts":{ts},"dur":1,"args":{{}}}}"#)
+        };
+        let rows = [
+            row("a", 0),
+            row("b", 5),
+            row("a", 10),
+            row("only in the trace", 12),
+            row("b", 20),
+            row("a", 30),
+        ];
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let (tr, gp) = pair(
+            test,
+            &rows,
+            &[
+                r#"{"t":"b","d":["never ran"]}"#,
+                r#"{"t":"a","d":["b"]}"#,
+                r#"{"t":"never ran","d":[]}"#,
+            ],
+        );
+        let g = load_graph(&gp).expect("should load the graph of the repeated actions");
+        std::fs::remove_file(&gp).ok();
+        (tr, g)
+    }
+
+    #[test]
+    fn the_events_of_a_key_are_in_trace_order_and_the_keys_in_the_order_of_their_first_event() {
+        let (tr, g) = repeated("repeated-events-of-a-key");
+        let p = prepare(&tr, &g, None).expect("should prepare the repeated actions");
+        let built = Built::new(&p);
+        let (a, b) = (g.id("a").unwrap(), g.id("b").unwrap());
+        let only_in_trace = g.n_targets() as u32;
+        assert_eq!(p.keys, g.n_targets() + 1);
+        assert_eq!(built.border, [a, b, only_in_trace]);
+        assert_eq!(built.events(a).collect::<Vec<_>>(), [0, 2, 5]);
+        assert_eq!(built.events(b).collect::<Vec<_>>(), [1, 4]);
+        assert_eq!(built.events(only_in_trace).collect::<Vec<_>>(), [3]);
+        assert!(built.has(a) && built.has(b) && built.has(only_in_trace));
+        // a graph target that no action ran, and a key that is no key at all
+        let never_ran = g.id("never ran").unwrap();
+        assert!(!built.has(never_ran) && !built.has(only_in_trace + 1));
+        assert_eq!(built.events(never_ran).count(), 0);
+        assert_eq!(built.events(only_in_trace + 1).count(), 0);
+        assert_eq!(p.key_name(&g, a), "a");
+        assert_eq!(p.key_name(&g, only_in_trace), "only in the trace");
+        assert_eq!(p.key_name(&g, only_in_trace + 1), "");
+
+        // the lists, built the plain way: each key's events as they come
+        let mut plain: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for &e in &p.sel {
+            plain.entry(p.ekey[e as usize]).or_default().push(e);
+        }
+        assert_eq!(plain.len(), built.border.len());
+        for (key, events) in plain {
+            assert_eq!(built.events(key).collect::<Vec<_>>(), events);
+        }
+
+        // and the stitched nodes chain the repeats in that order: b, b, a, a, a
+        let (bundle, stats) = build_full(&tr, &g, None).expect("should stitch the repeats");
+        assert_eq!(stats.n_events, 6);
+        assert_eq!(
+            bundle.node_ev[..5],
+            [Some(1), Some(4), Some(0), Some(2), Some(5)]
+        );
+        assert_dense_parity(&tr, &g, None);
+    }
+
+    #[test]
+    fn names_are_looked_up_alike_by_one_thread_and_by_several() {
+        let (tr, g) = repeated("repeated-names-looked-up");
+        let p = prepare(&tr, &g, None).expect("should prepare the repeated actions");
+        let name_of = |i: u32| &tr.names[tr.acts[p.ord[i as usize] as usize].name as usize];
+        let (a, b) = (g.id("a"), g.id("b"));
+        let alone = graph_ids_shared(&g, &p.sel, &name_of, 1);
+        assert_eq!(alone, [a, b, a, None, b, a]);
+        for threads in [0, 2, 3, 4, 5, 6, 7, 64] {
+            assert_eq!(
+                graph_ids_shared(&g, &p.sel, &name_of, threads),
+                alone,
+                "threads {threads}"
+            );
+        }
+        assert!(graph_ids_shared(&g, &[], &name_of, 4).is_empty());
+        assert_eq!(graph_ids(&g, &p.sel, &name_of), alone);
+    }
+
+    #[test]
+    fn successor_lists_are_the_predecessor_lists_turned_round() {
+        // node i depends on up to three lower nodes, some of them twice
+        let n = 500u32;
+        let mut pred_off = vec![0u32];
+        let mut preds = Vec::new();
+        for i in 0..n {
+            for k in 0..(i % 4).min(i) {
+                preds.push((i * 7 + k * 13) % i);
+            }
+            if i % 9 == 8 {
+                preds.push(i - 1);
+                preds.push(i - 1);
+            }
+            pred_off.push(preds.len() as u32);
+        }
+        let (succ_off, succs) = transpose(&pred_off, &preds);
+        let mut plain: Vec<Vec<u32>> = vec![Vec::new(); n as usize];
+        for i in 0..n as usize {
+            for &d in &preds[pred_off[i] as usize..pred_off[i + 1] as usize] {
+                plain[d as usize].push(i as u32);
+            }
+        }
+        assert_eq!(succ_off.len(), n as usize + 1);
+        assert_eq!(succs.len(), preds.len());
+        for (i, expected) in plain.iter().enumerate() {
+            assert_eq!(
+                &succs[succ_off[i] as usize..succ_off[i + 1] as usize],
+                expected.as_slice(),
+                "node {i}"
+            );
+        }
+        assert_eq!(transpose(&[0], &[]), (vec![0], vec![]));
+        assert_eq!(transpose(&[], &[]), (vec![0], vec![]));
     }
 
     /// A trace/graph pair written to temp files; `graph_rows` go under

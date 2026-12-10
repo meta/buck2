@@ -295,17 +295,26 @@ Ingestion parallelizes full protobuf decoding, independent action projection,
 and ordered JSON serialization with bounded queues. The viewer can parse its
 trace and graph concurrently, then preserves the usual run/pairing checks
 before constructing the critical path. Graph-file generation checks guard
-against adopting a sidecar that changed during speculative loading. The cache
-format and capture-quality rules are unchanged.
+against adopting a sidecar that changed during speculative loading. `--summary`,
+`--stats` and `--json` parse the two files concurrently too, and print what
+they print reading the trace first. The cache format and capture-quality rules
+are unchanged.
 
 Worker counts adapt to available cores. The normal ceilings are four native
-decoders, eight trace serializers, four graph serializers/parsers, and sixteen
-trace-JSON parsers. These pools do not all run at once. Overlapping trace/graph
-loading shares one budget, including its coordinating callers; small CPU
-allocations and small inputs use serial/inline paths. `--threads=N` is an upper
-bound for trace-JSON parsing, also capped by hardware and the overlapping-load
-budget. `0` means automatic and `1` parses inline. It is not a native-ingest or
-process-wide thread-limit flag; `retrace ingest` does not accept it.
+decoders, eight trace serializers, four graph serializers, sixteen graph
+parsers, and sixteen trace-JSON parsers. These pools do not all run at once.
+Overlapping trace/graph loading shares one budget, including its coordinating
+callers; small CPU allocations and small inputs use serial/inline paths. With
+fewer than four cores the two files are read one after the other. `--summary`,
+`--stats` and `--json` also read them one after the other on four or five
+cores when the graph file is under half of the trace's size: read at once,
+the trace would have a single thread there. Once both files are read,
+joining a large trace to its graph uses up to eight threads, and then one
+beside the caller; they are not part of the loading budget. `--threads=N` is
+an upper bound for trace-JSON parsing, also capped by hardware and the
+overlapping-load budget. `0` means automatic and `1` parses inline. It is not
+a native-ingest or process-wide thread-limit flag; `retrace ingest` does not
+accept it.
 
 Queues have byte/record flush targets and fixed live slots, not a hard RSS
 limit: the retained graph, allocator overhead and accepted oversized records

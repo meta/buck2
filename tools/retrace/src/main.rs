@@ -701,17 +701,6 @@ fn main() {
         }
     };
 
-    let mut tr = match parse::parse_opts(&path, &opts) {
-        Ok(tr) => tr,
-        // {:#} renders the whole context chain on one line
-        Err(e) => refuse(&format!("{e:#}")),
-    };
-    let run_sel = args.iter().find_map(|a| a.strip_prefix("--run="));
-    let run_id = match parse::select_trace_run(&tr, run_sel) {
-        Ok(run) => run,
-        Err(e) => refuse(&format!("{e:#}")),
-    };
-
     let explicit = args
         .iter()
         .find_map(|a| a.strip_prefix("--graph=").map(|s| s.to_owned()));
@@ -721,39 +710,50 @@ fn main() {
             .then(|| graph::sibling_graph_path(&path))
             .flatten()
     });
-    let g = match &gp {
+    // The graph is read for the trace, and beside it where that is sooner. It is taken, and
+    // says what it has to say, only once the trace and the run are settled.
+    let run_sel = args.iter().find_map(|a| a.strip_prefix("--run="));
+    let (settled, graph_read) = retrace::pair::read(
+        &path,
+        &opts,
+        run_sel,
+        gp.as_deref(),
+        graph::GraphLoadOpts {
+            max_input_bytes: opts.max_input_bytes,
+            repair_cycles: args.iter().any(|a| a == "--repair-cycles"),
+            ..Default::default()
+        },
+    );
+    let (mut tr, run_id) = match settled {
+        Ok(settled) => settled,
+        // {:#} renders the whole context chain on one line
+        Err(e) => refuse(&format!("{e:#}")),
+    };
+
+    let g = match graph_read.map(retrace::pair::GraphRead::into_graph) {
         // an AUTO-DISCOVERED sidecar must not take down analyses that
         // never asked for a graph; an explicitly named one is the
         // user's input and refuses loudly (docs/contract.md). The pair
         // check follows the same policy.
-        Some(p) => match graph::load_graph_opts(
-            p,
-            &graph::GraphLoadOpts {
-                max_input_bytes: opts.max_input_bytes,
-                repair_cycles: args.iter().any(|a| a == "--repair-cycles"),
-                ..Default::default()
-            },
-        ) {
-            Ok(g) => {
-                let pairing = graph::check_trace_pair(&tr, run_id.as_deref(), &g.meta);
-                match pairing {
-                    Ok(()) => Some(g),
-                    Err(e) if discovered => {
-                        eprintln!("warning: ignoring the graph beside this trace: {e:#}");
-                        tr.health.graph_warning =
-                            Some(format!("auto-discovered graph rejected: {e:#}"));
-                        None
-                    }
-                    Err(e) => refuse(&format!("{e:#}")),
+        Some(Ok(g)) => {
+            let pairing = graph::check_trace_pair(&tr, run_id.as_deref(), &g.meta);
+            match pairing {
+                Ok(()) => Some(g),
+                Err(e) if discovered => {
+                    eprintln!("warning: ignoring the graph beside this trace: {e:#}");
+                    tr.health.graph_warning =
+                        Some(format!("auto-discovered graph rejected: {e:#}"));
+                    None
                 }
+                Err(e) => refuse(&format!("{e:#}")),
             }
-            Err(e) if discovered => {
-                eprintln!("warning: ignoring auto-discovered graph sidecar: {e:#}");
-                tr.health.graph_warning = Some(format!("auto-discovered graph rejected: {e:#}"));
-                None
-            }
-            Err(e) => refuse(&format!("{e:#}")),
-        },
+        }
+        Some(Err(e)) if discovered => {
+            eprintln!("warning: ignoring auto-discovered graph sidecar: {e:#}");
+            tr.health.graph_warning = Some(format!("auto-discovered graph rejected: {e:#}"));
+            None
+        }
+        Some(Err(e)) => refuse(&format!("{e:#}")),
         None => None,
     };
 

@@ -37,6 +37,10 @@ use crate::types::*;
 /// Default input cap. Above the validated multi-GB captures while still
 /// catching an obviously wrong input; `--max-input-bytes` moves or removes it.
 pub const DEFAULT_MAX_INPUT_BYTES: u64 = 32 << 30;
+/// The bytes of one batch that each decode thread gets. Every thread's share has to fit a
+/// batch's lines, and the whole batch is read before any of it is decoded, so a larger share
+/// only holds more of the file in memory at once.
+const BATCH_BYTES_PER_THREAD: usize = 8 << 20;
 /// Guard malformed measurements once, before arithmetic and display indexing.
 /// One year for a single action is well beyond a usable build capture.
 pub const MAX_DURATION_US: i64 = 366 * 24 * 60 * 60 * 1_000_000;
@@ -895,18 +899,19 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // Bound the input buffer independently of the capture's size. Parsed
     // actions survive each batch; borrowed source bytes do not. A single
     // oversized record may extend a batch, and is still checked by its reader.
-    let batch_bytes = threads.clamp(1, 16) * (32 << 20);
+    let batch_bytes = threads.clamp(1, 16) * BATCH_BYTES_PER_THREAD;
     let mut input = std::io::BufReader::with_capacity(1 << 20, source.reader());
     let mut chunks = Vec::new();
     let mut profiles = Profiles::default();
     let mut offset = 0usize;
     let mut profile_bytes = 0usize;
     let mut profile_count = 0usize;
+    // One buffer for every batch. It grows as the first batch is read, so a two-line trace
+    // asks for no more than it holds; the batches after it are read into the same memory.
+    let mut data = Vec::new();
     loop {
         check()?;
-        // Grown as it is read: reserving the whole batch up front zero-fills up to 512 MiB
-        // on a many-core machine, even for a two-line trace.
-        let mut data = Vec::new();
+        data.clear();
         input
             .by_ref()
             .take(batch_bytes as u64)
@@ -1019,6 +1024,7 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // joined. Lazy detail reads use TraceSource, not this temporary Vec.
     // Full parse wall time includes this release; the internal decode and
     // index stopwatches intentionally do not include its intervening cost.
+    drop(data);
 
     // ---- order-preserving merge ----
     let t1 = Instant::now();
@@ -1793,6 +1799,51 @@ mod tests {
                 parsed.validate_source().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_trace_of_several_batches_is_read_once_and_in_order() {
+        // More than two batches for one thread, and the last one short: every batch is read
+        // into the memory of the one before it.
+        let rows = 5 * BATCH_BYTES_PER_THREAD / 2 / 100;
+        let mut text = String::with_capacity(rows * 110);
+        text.push_str("[\n");
+        for row in 0..rows {
+            text.push_str(&format!(
+                "{{\"ph\":\"X\",\"name\":\"action {row:>48}\",\"ts\":{},\"dur\":1,\"args\":{{\"run\":\"r\"}}}},\n",
+                1_000_000 + row
+            ));
+        }
+        text.push_str("{}\n]\n");
+        assert!(text.len() > 2 * BATCH_BYTES_PER_THREAD);
+        let path = crate::temp_path("several-batches-trace.json");
+        std::fs::write(&path, &text).expect("should write a trace of several batches");
+        for threads in [1, 3] {
+            let trace = parse_opts_with_threads(
+                path.to_str().expect("should name the trace"),
+                &LoadOpts::default(),
+                threads,
+            )
+            .expect("should parse a trace of several batches");
+            assert_eq!(trace.acts.len(), rows, "threads {threads}");
+            assert_eq!(trace.health.dropped, 0);
+            assert_eq!(trace.span, rows as i64);
+            let mut in_file_order: Vec<&Act> = trace.acts.iter().collect();
+            in_file_order.sort_unstable_by_key(|act| act.seq);
+            for (row, act) in in_file_order.iter().enumerate() {
+                assert_eq!(act.seq as usize, row);
+                assert_eq!(act.ts, row as i64);
+                assert_eq!(
+                    trace.names[act.name as usize],
+                    format!("action {row:>48}"),
+                    "threads {threads}"
+                );
+                // the row's own bytes are where the trace says they are
+                let at = act.off as usize;
+                assert!(text[at..at + act.len as usize].contains(&format!("action {row:>48}")));
+            }
+        }
+        std::fs::remove_file(path).expect("should remove the trace of several batches");
     }
 
     #[test]

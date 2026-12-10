@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use allocative::Allocative;
 use buck2_sketches::Sketch;
-use buck2_sketches::TypedSketch;
 use buck2_util::strong_hasher::Blake3StrongHasher;
 use derivative::Derivative;
 use dupe::Dupe;

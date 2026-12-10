@@ -14,4 +14,3 @@
 mod sketch;
 
 pub use sketch::Sketch;
-pub use sketch::TypedSketch;

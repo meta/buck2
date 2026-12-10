@@ -648,14 +648,22 @@ _AnonLinkInfoPlaceholder = provider(
     }
 )
 
+def _anon_link_output_is_content_based(cxx_toolchain: CxxToolchainInfo) -> bool:
+    return bool(cxx_toolchain.cxx_compiler_info.supports_content_based_paths)
+
 def _anon_link_impl(ctx):
     (output, result_type, opts) = deserialize_anon_attrs(ctx.actions, ctx.label, ctx.attrs)
 
-    link_result = _cxx_link(
+    # The anon key changes with any link attribute, even one that leaves the
+    # linked bytes unchanged; a content-based output keeps those links at the
+    # same path, so the binaries and tests that stage them see no change.
+    content_based = _anon_link_output_is_content_based(get_cxx_toolchain_info(ctx))
+    link_result = cxx_link_into(
         ctx = ctx,
-        output = output,
+        output = ctx.actions.declare_output(output, has_content_based_path = content_based),
         result_type = result_type,
         opts = opts,
+        output_has_content_based_path = content_based,
     )
 
     dwp_placeholder = ctx.actions.write("placeholder_dwp", "", has_content_based_path = False)
@@ -715,7 +723,10 @@ def _anon_cxx_link(
     if generates_split_debug(cxx_toolchain):
         split_debug_output = anon_link_target.artifact("split_debug_output")
 
-    output = ctx.actions.assert_short_path(anon_link_target.artifact("output"), short_path = output)
+    output_artifact = anon_link_target.artifact("output")
+    if _anon_link_output_is_content_based(cxx_toolchain):
+        output_artifact = ctx.actions.assert_has_content_based_path(output_artifact)
+    output = ctx.actions.assert_short_path(output_artifact, short_path = output)
 
     external_debug_info = link_external_debug_info(
         ctx = ctx,

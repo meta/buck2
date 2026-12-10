@@ -756,7 +756,7 @@ pub(super) fn rewrite(
 /// encoder dependency. Omit the final empty block to exercise truncated EOF
 /// after every record has been delivered by the real decompressor.
 #[cfg(test)]
-pub(super) fn zstd_copy(path: &Path, complete: bool) -> PathBuf {
+pub(crate) fn zstd_copy(path: &Path, complete: bool) -> PathBuf {
     let input = std::fs::read(path).unwrap();
     // Frame magic, single-segment descriptor and four-byte content size.
     let mut output = vec![0x28, 0xb5, 0x2f, 0xfd, 0xa0];

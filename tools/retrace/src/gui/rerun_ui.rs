@@ -22,8 +22,11 @@ use super::GState;
 use super::Ready;
 use super::Worker;
 use super::command_ui::profile_run;
+use super::driver;
 use super::looks;
 use super::widgets;
+use crate::drive::Outside;
+use crate::drive::Refused;
 use crate::rerun;
 
 pub const TITLE: &str = "Run again with the graph recorded";
@@ -66,6 +69,8 @@ enum Start {
     Went(rerun::Started),
     /// Why it did not.
     Failed(String),
+    /// Nothing was started: a program that drives the window pressed the button.
+    Refused(Refused),
 }
 
 impl State {
@@ -253,10 +258,19 @@ fn run_elsewhere(
             ui.colored_label(looks::failure(ui), format!("It did not start: {why}"));
             ui.weak("It may have started all the same: look before you try again.");
         }
+        Some(Start::Refused(refused)) => {
+            ui.colored_label(looks::caution(ui), refused.to_string());
+        }
         None => {}
     }
     if !went && ui.button(runner.label).clicked() {
-        state.start(runner, again.clone());
+        // Starting a run is a person's to ask for.
+        match driver::may(ui.ctx(), Outside::StartRun) {
+            Ok(()) => state.start(runner, again.clone()),
+            Err(refused) => {
+                state.started[usize::from(state.fresh)] = Some(Start::Refused(refused));
+            }
+        }
     }
 }
 

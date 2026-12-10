@@ -36,11 +36,14 @@ use std::time::SystemTime;
 
 use super::Ready;
 use super::Worker;
+use super::driver;
 use super::looks;
 use super::widgets;
 use crate::analyses;
 use crate::command_line;
 use crate::config;
+use crate::drive::Outside;
+use crate::drive::Refused;
 use crate::humanize;
 use crate::ingest;
 use crate::remote;
@@ -219,7 +222,7 @@ pub fn menu(app: &mut Ready, ui: &mut egui::Ui) {
         .on_disabled_hover_text(DIALOG_UP)
         .clicked()
     {
-        start_pick(app);
+        start_pick(app, ui.ctx());
         ui.close();
     }
 
@@ -481,6 +484,14 @@ const SEARCHED_BY: &str = "A search finds the commands anyone ran in the last we
 /// What the list says of its commands where there is no record of commands to ask.
 const THIS_CHECKOUT: &str = "commands run in this checkout";
 
+/// What the list says when the record of commands was not asked for it: why not, and how a
+/// person gets the commands that it leaves out.
+fn only_this_machine(unasked: Refused) -> String {
+    format!(
+        "{unasked} This list has this machine's commands only: Refresh it yourself for the rest."
+    )
+}
+
 /// What the list says of what a search of everyone's commands found: how many commands, who
 /// the words were taken to name, and how a person is named when nothing says so otherwise.
 fn found_says(found: &remote::Found, days: u32) -> String {
@@ -548,6 +559,9 @@ struct RecentList {
     /// Commands that have no log on this machine. `None` where there is no record of commands
     /// to ask for them.
     elsewhere: Option<Elsewhere>,
+    /// Why the record of commands was not asked for this list, when there is one and a program
+    /// that drives the window had the list read. The list is then of this machine's logs only.
+    unasked: Option<Refused>,
 }
 
 impl RecentList {
@@ -573,6 +587,7 @@ impl RecentList {
                 mine: Asked::start(source, remote::Query::mine()),
                 search: None,
             }),
+            unasked: None,
         }
     }
 
@@ -1526,9 +1541,12 @@ impl Clock {
 /// runs it, and the window has a build on screen that should keep
 /// repainting — including while someone browses for two minutes and then
 /// cancels.
-fn start_pick(app: &mut Ready) {
+fn start_pick(app: &mut Ready, ctx: &egui::Context) {
     let start = Path::new(&app.tr.path).parent().map(Path::to_owned);
-    app.open.picking = Some(spawn_picker(start));
+    match spawn_picker(ctx, start) {
+        Ok(picking) => app.open.picking = Some(picking),
+        Err(refused) => app.toast = Some((refused.to_string(), Instant::now())),
+    }
 }
 
 /// The last part of the names of the files the dialog offers first: event logs as buck2 names
@@ -1585,8 +1603,13 @@ fn neither(file: &Path) -> String {
 }
 
 /// Runs the file dialog on its own thread, starting in `start` if given. The receiver yields
-/// the picked file, or `None` if the dialog was cancelled.
-fn spawn_picker(start: Option<PathBuf>) -> mpsc::Receiver<Option<PathBuf>> {
+/// the picked file, or `None` if the dialog was cancelled. A window in the hands of a program
+/// that drives it shows no dialog: that is a person's to ask for.
+fn spawn_picker(
+    ctx: &egui::Context,
+    start: Option<PathBuf>,
+) -> Result<mpsc::Receiver<Option<PathBuf>>, Refused> {
+    driver::may(ctx, Outside::ChooseFile)?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut d = rfd::FileDialog::new()
@@ -1598,7 +1621,20 @@ fn spawn_picker(start: Option<PathBuf>) -> mpsc::Receiver<Option<PathBuf>> {
         }
         drop(tx.send(d.pick_file()));
     });
-    rx
+    Ok(rx)
+}
+
+/// Shows the file dialog for a chooser, from its start page or from beside its box: `picking`
+/// is then the dialog, or `refused` why none is shown.
+fn pick(
+    ctx: &egui::Context,
+    picking: &mut Option<mpsc::Receiver<Option<PathBuf>>>,
+    refused: &mut Option<Refused>,
+) {
+    match spawn_picker(ctx, None) {
+        Ok(dialog) => *picking = Some(dialog),
+        Err(why) => *refused = Some(why),
+    }
 }
 
 /// The outcome of a finished file dialog: `Some(Some(path))` for a pick, `Some(None)` for a
@@ -1693,6 +1729,9 @@ pub struct Chooser {
     /// Read the first time the chooser is drawn and again after each Open or Refresh, so that
     /// coming back to it lists the logs written since.
     recent: Option<RecentList>,
+    /// Whether the list was last forgotten while the window was in the hands of a program
+    /// that drives it: see [`Chooser::forget`].
+    forgotten_for_a_program: bool,
     /// What is typed in the box.
     pub(super) text: String,
     /// The file dialog the chooser has up. When a command opens, the dialog goes with the
@@ -1715,6 +1754,9 @@ pub struct Chooser {
     /// The record of commands to ask for the commands that have no log on this machine, for a
     /// chooser that a test draws. `None` asks the record this build has, if it has one.
     elsewhere: Option<remote::Source>,
+    /// What the chooser last would not do because a program that drives the window asked for
+    /// it: a search of everyone's commands, or a file dialog.
+    refused: Option<Refused>,
 }
 
 impl Chooser {
@@ -1738,6 +1780,18 @@ impl Chooser {
         }
     }
 
+    /// Forgets the list, so that it is read again when the chooser is next drawn.
+    ///
+    /// That can be long after: an Open forgets it, and the chooser is drawn again once the
+    /// command has failed to load. A list that is forgotten while the window is in the hands
+    /// of a program that drives it is read again without asking the record of commands,
+    /// whenever that is: asking it then would be what the program's press led to. It is
+    /// asked again once a person has the list forgotten, as Refresh does.
+    fn forget(&mut self, ctx: &egui::Context) {
+        self.recent = None;
+        self.forgotten_for_a_program = driver::in_hands(ctx);
+    }
+
     /// The same chooser, asking `source` for the commands that have no log on this machine.
     pub fn asking(mut self, source: remote::Source) -> Self {
         self.elsewhere = Some(source);
@@ -1754,13 +1808,31 @@ impl Chooser {
 
 /// The commands to list, read the first time they are asked for: see [`Chooser::recent`].
 /// `given` is the record of commands a test has the chooser ask.
+///
+/// Asking the record is a person's to cause. A list that is read while the window is in the
+/// hands of a program that drives it is of this machine's logs, and says so. So is one that
+/// is read `for_a_program`: it was forgotten in a program's hands, whoever has the window now.
 fn listed<'a>(
+    ctx: &egui::Context,
     recent: &'a mut Option<RecentList>,
     given: Option<remote::Source>,
     root: &Path,
+    for_a_program: bool,
 ) -> &'a mut RecentList {
-    // the record is looked for here, when the list is read: not on every frame
-    recent.get_or_insert_with(|| RecentList::read(root, given.or_else(remote::source)))
+    recent.get_or_insert_with(|| {
+        // the record is looked for here, when the list is read: not on every frame
+        let record = given.or_else(remote::source);
+        let asked = record.map(|record| {
+            if for_a_program {
+                Err(Refused(Outside::AskRecord))
+            } else {
+                driver::may(ctx, Outside::AskRecord).map(|()| record)
+            }
+        });
+        let mut list = RecentList::read(root, asked.and_then(Result::ok));
+        list.unasked = asked.and_then(Result::err);
+        list
+    })
 }
 
 /// Takes in what the chooser's file dialog ended with, if it is done: what to load, or what
@@ -1888,7 +1960,14 @@ fn start_page(chooser: &mut Chooser, root: &Path, ui: &mut egui::Ui) -> Option<R
     ui.weak(START_SAYS);
     ui.add_space(8.0);
     let clock = chooser.clock.clone().unwrap_or_else(Clock::system);
-    let list = listed(&mut chooser.recent, chooser.elsewhere, root);
+    let for_a_program = chooser.forgotten_for_a_program;
+    let list = listed(
+        ui.ctx(),
+        &mut chooser.recent,
+        chooser.elsewhere,
+        root,
+        for_a_program,
+    );
     let latest = latest(list, &clock);
     let no_latest = no_latest(list);
     if let Some(retold_in) = latest.as_ref().and_then(|latest| latest.retold_in) {
@@ -1917,7 +1996,7 @@ fn start_page(chooser: &mut Chooser, root: &Path, ui: &mut egui::Ui) -> Option<R
         if !free {
             file.on_hover_text(DIALOG_UP);
         } else if file.clicked() {
-            chooser.picking = Some(spawn_picker(None));
+            pick(ui.ctx(), &mut chooser.picking, &mut chooser.refused);
         }
         if widgets::tile(ui, TOUR.0, TOUR.1, true, width).clicked() {
             super::help_menu::show_start(ui.ctx());
@@ -1989,7 +2068,7 @@ pub fn empty_screen(
         if req.is_some() {
             // as after any Open: coming back to the list reads it again. Not before the list
             // is drawn, which would read it again now.
-            chooser.recent = None;
+            chooser.forget(&ctx);
         }
     });
     super::help_menu::window(&ctx, config::native_popups(), None);
@@ -2118,7 +2197,14 @@ fn show_chooser(
         // nothing else wakes the window when the dialog's thread finishes
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
-    let list = listed(&mut chooser.recent, chooser.elsewhere, root);
+    let for_a_program = chooser.forgotten_for_a_program;
+    let list = listed(
+        ui.ctx(),
+        &mut chooser.recent,
+        chooser.elsewhere,
+        root,
+        for_a_program,
+    );
     list.poll(ui.ctx());
     let clock = chooser.clock.clone().unwrap_or_else(Clock::system);
     let sort = chooser.sort;
@@ -2167,8 +2253,14 @@ fn show_chooser(
             if does == Enter::Search
                 && let Some(elsewhere) = &mut list.elsewhere
             {
-                let everyone = remote::Query::everyone(typed);
-                elsewhere.search = Some(Asked::start(elsewhere.source, everyone));
+                match driver::may(ui.ctx(), Outside::AskRecord) {
+                    Ok(()) => {
+                        let everyone = remote::Query::everyone(typed);
+                        elsewhere.search = Some(Asked::start(elsewhere.source, everyone));
+                        chooser.refused = None;
+                    }
+                    Err(refused) => chooser.refused = Some(refused),
+                }
             }
             if entered && req.is_none() {
                 // Enter takes the keyboard from the box, and whoever searches goes on typing
@@ -2180,7 +2272,7 @@ fn show_chooser(
                     .on_hover_text(A_FILE_OPENS)
                     .clicked()
             {
-                chooser.picking = Some(spawn_picker(None));
+                pick(ui.ctx(), &mut chooser.picking, &mut chooser.refused);
             }
             found
         })
@@ -2191,6 +2283,9 @@ fn show_chooser(
     if found.rows.iter().any(|(_, row)| row.ages) {
         // nothing else draws the window again as the minutes go by
         ui.ctx().request_repaint_after(Duration::from_secs(20));
+    }
+    if let Some(refused) = &chooser.refused {
+        ui.weak(refused.to_string());
     }
     // what the text leaves in the list, whatever the filters on the headings make of it
     let listable = found.rows.len() + found.left_out;
@@ -2229,6 +2324,9 @@ fn show_chooser(
             }
             None => {}
         }
+        if let Some(unasked) = &list.unasked {
+            ui.weak(only_this_machine(*unasked));
+        }
     });
     match nothing_listed {
         Some(why) => {
@@ -2244,7 +2342,7 @@ fn show_chooser(
         },
     }
     if refresh || req.is_some() {
-        chooser.recent = None;
+        chooser.forget(ui.ctx());
     }
     req
 }
@@ -2289,7 +2387,7 @@ pub fn chooser_window(app: &mut Ready, ctx: &egui::Context) {
 /// What the text in the box names outright, if anything: a Command ID or a link to one, an event
 /// log, or the path of a file to load as a trace. Text that names none of these only narrows the
 /// list. A file's bare name is not a path: see [`bare_file`].
-fn typed_request(text: &str, root: &Path) -> Option<Request> {
+pub(super) fn typed_request(text: &str, root: &Path) -> Option<Request> {
     if let Some(source) = ingest::classify_source(text) {
         return Some(Request::Ingest(source, root.to_owned()));
     }
@@ -2550,6 +2648,7 @@ mod tests {
             reading: None,
             checkout: None,
             elsewhere: None,
+            unasked: None,
         }
     }
 
@@ -3743,6 +3842,114 @@ mod tests {
         let list = RecentList::read(&nowhere, None);
         std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(list.logs.err().as_deref(), Some(NO_CHECKOUT));
+    }
+
+    /// The start page and the chooser both have the list read here: read while the window is
+    /// in a program's hands, it is of this machine's logs and says so, whichever asked.
+    #[test]
+    fn a_list_that_is_read_in_a_programs_hands_asks_no_record() {
+        use crate::gui::driver::Driver;
+
+        let nowhere = crate::temp_path("no-checkout-here");
+        let record: remote::Source = |_, _| Ok(remote::Found::default());
+        let ctx = egui::Context::default();
+        let driver = Driver::holding(&ctx);
+
+        let mut recent = None;
+        let list = listed(&ctx, &mut recent, Some(record), &nowhere, false);
+        assert_eq!(list.unasked, Some(Refused(Outside::AskRecord)));
+        assert!(list.elsewhere.is_none(), "the record was not asked");
+
+        // Read again out of the program's hands, as a person's Refresh has it read.
+        driver.let_go();
+        let mut recent = None;
+        let list = listed(&ctx, &mut recent, Some(record), &nowhere, false);
+        assert_eq!(list.unasked, None);
+        assert!(list.elsewhere.is_some(), "the record is asked for a person");
+    }
+
+    /// An Open forgets the list, and the list is read again when the chooser is next drawn:
+    /// once the command has failed to load, which can be long after the press that opened
+    /// it. A list that a program's press had forgotten is read again without the record all
+    /// the same, though the window is the person's again by then.
+    #[test]
+    fn a_list_that_is_forgotten_in_a_programs_hands_is_read_again_without_the_record() {
+        use crate::gui::driver::Driver;
+
+        let nowhere = crate::temp_path("forgotten-here");
+        let record: remote::Source = |_, _| Ok(remote::Found::default());
+        let ctx = egui::Context::default();
+        let mut chooser = Chooser {
+            // a Command ID: what Enter opens outright
+            text: "0f0e0d0c-0b0a-4000-8000-00000000000a".to_owned(),
+            focus: true,
+            ..Chooser::default().asking(record)
+        };
+        let frame = |chooser: &mut Chooser, events: Vec<egui::Event>| {
+            let mut req = None;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                req = empty_screen(chooser, None, &nowhere, ui);
+            });
+            out.textures_delta.clear();
+            req
+        };
+        let asked = |chooser: &Chooser| {
+            let list = chooser.recent.as_ref().expect("the list is read");
+            (list.elsewhere.is_some(), list.unasked)
+        };
+
+        // The person's own window reads the list: the record is asked.
+        assert!(frame(&mut chooser, Vec::new()).is_none());
+        assert_eq!(asked(&chooser), (true, None));
+
+        // A program's Enter in the box opens what the box names, and the list is forgotten.
+        let driver = Driver::holding(&ctx);
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let opened = frame(&mut chooser, vec![enter]);
+        assert!(
+            opened.is_some(),
+            "Enter opens the command that the box names"
+        );
+        assert!(chooser.recent.is_none(), "the list is forgotten");
+
+        // The command fails to load, however long that takes. The window is the person's
+        // again, and draws the list again.
+        driver.let_go();
+        assert!(frame(&mut chooser, Vec::new()).is_none());
+        assert_eq!(
+            asked(&chooser),
+            (false, Some(Refused(Outside::AskRecord))),
+            "the record is not asked for what a program's press led to"
+        );
+
+        // Once the person has the list forgotten, as Refresh does, the record is asked.
+        chooser.forget(&ctx);
+        assert!(frame(&mut chooser, Vec::new()).is_none());
+        assert_eq!(asked(&chooser), (true, None));
+    }
+
+    /// The start page's tile and the button beside the box both ask for the file dialog
+    /// here: in a program's hands none is shown, and the chooser keeps why.
+    #[test]
+    fn no_file_dialog_is_shown_for_a_chooser_in_a_programs_hands() {
+        use crate::gui::driver::Driver;
+
+        let ctx = egui::Context::default();
+        let _driver = Driver::holding(&ctx);
+        let mut chooser = Chooser::default();
+        pick(&ctx, &mut chooser.picking, &mut chooser.refused);
+        assert!(chooser.picking.is_none(), "no dialog is up");
+        assert_eq!(chooser.refused, Some(Refused(Outside::ChooseFile)));
     }
 
     #[test]

@@ -14,10 +14,12 @@
 
 use std::path::PathBuf;
 
+use super::driver;
 use super::widgets;
 use crate::config;
 use crate::config::Scheme;
 use crate::config::Settings;
+use crate::drive::Outside;
 use crate::prefs;
 use crate::prefs::Prefs;
 
@@ -332,7 +334,14 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
             .clicked()
             && let (Some(file), Ok(before), Ok(wanted)) = (&file, &shown.before, &wanted)
         {
-            match prefs::save(file, before, wanted) {
+            // A save writes a file, and changes what this retrace does from then on: the
+            // limit of the cache is one of the settings. That is a person's to ask for.
+            let saved = driver::may(ui.ctx(), Outside::ChangeSettings)
+                .map_err(|refused| refused.to_string())
+                .and_then(|()| {
+                    prefs::save(file, before, wanted).map_err(|not_saved| not_saved.says())
+                });
+            match saved {
                 Ok(settings) => {
                     // what the file now says, which is more than was asked where the file
                     // was changed by hand meanwhile
@@ -348,7 +357,7 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
                     shown.show(&now);
                     shown.saved = Some(Ok(()));
                 }
-                Err(not_saved) => shown.saved = Some(Err(not_saved.says())),
+                Err(why) => shown.saved = Some(Err(why)),
             }
         }
         if ui

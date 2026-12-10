@@ -720,6 +720,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let plot_left = full.left() + gutter;
             app.canvas_x0 = plot_left;
             app.canvas_w = width;
+            app.canvas_y0 = full.top() + head_h;
             app.canvas_h = view_h;
             if width == 0.0 || view_h == 0.0 {
                 return;

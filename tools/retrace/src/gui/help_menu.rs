@@ -25,6 +25,8 @@ use super::markdown::Block;
 use super::widgets;
 use crate::build_id;
 use crate::config;
+use crate::drive::Outside;
+use crate::drive::Refused;
 use crate::ingest;
 use crate::report;
 
@@ -38,7 +40,7 @@ const README: &str = include_str!("../../README.md");
 /// The documents under `docs/` that help someone use retrace, each by where it is in
 /// retrace's source tree, as [`README_FILE`] is. The first is the page to start with and the
 /// rest are reference.
-const DOCS: [(&str, &str); 5] = [
+const DOCS: [(&str, &str); 6] = [
     (
         "docs/getting-started.md",
         include_str!("../../docs/getting-started.md"),
@@ -50,6 +52,8 @@ const DOCS: [(&str, &str); 5] = [
         "docs/integrations.md",
         include_str!("../../docs/integrations.md"),
     ),
+    // the same text as `retrace ctl help` prints
+    ("docs/driving.md", crate::drive::MANUAL),
 ];
 
 /// The README's section for people who change retrace. It is not a help page.
@@ -257,8 +261,11 @@ impl Topic {
     }
 }
 
-/// Where the lines of a report that were copied since the page that starts a report was
-/// chosen are kept. That is all the page keeps: the command it names is the one on screen,
+/// What became of a copy of a report's lines: the lines that were copied, or why none were.
+type Copied = Result<String, Refused>;
+
+/// Where it is kept what became of a copy of a report's lines since the page that starts a
+/// report was chosen. That is all the page keeps: the command it names is the one on screen,
 /// and "Copied." is said only of the lines that it shows.
 fn copied_id() -> egui::Id {
     egui::Id::new("report a problem")
@@ -534,14 +541,12 @@ fn about(ui: &mut egui::Ui, fresh: bool) {
 /// name it. `fresh` is whether the page has just been chosen, which is when it starts over.
 fn report_page(ui: &mut egui::Ui, fresh: bool, command: Option<&str>) {
     if fresh {
-        ui.data_mut(|data| data.remove_temp::<String>(copied_id()));
+        ui.data_mut(|data| data.remove_temp::<Option<Copied>>(copied_id()));
     }
     let known = build(ui);
     let identified = known.is_some();
     let lines = report::template(&version(known.as_deref()), command);
-    let copied = ui
-        .data(|data| data.get_temp::<String>(copied_id()))
-        .is_some_and(|copied| copied == lines);
+    let copied: Option<Copied> = ui.data(|data| data.get_temp(copied_id())).flatten();
     let place = report::place();
     let start = report::start();
     let (shown, leads_to) = match start {
@@ -559,13 +564,25 @@ fn report_page(ui: &mut egui::Ui, fresh: bool, command: Option<&str>) {
     ui.horizontal_wrapped(|ui| {
         let copy = egui::Button::new("Copy these lines");
         if ui.add_enabled(identified, copy).clicked() {
-            ui.ctx().copy_text(lines.clone());
-            ui.data_mut(|data| data.insert_temp(copied_id(), lines.clone()));
+            // Asked here, and not left to what takes a program's copies away afterwards: this
+            // page says whether it copied.
+            let copied: Copied = super::driver::may(ui.ctx(), Outside::Copy).map(|()| {
+                ui.ctx().copy_text(lines.clone());
+                lines.clone()
+            });
+            ui.data_mut(|data| data.insert_temp(copied_id(), Some(copied)));
         }
-        if copied {
-            ui.weak("Copied.");
-        } else if !identified {
-            ui.weak(format!("They can be copied {NOT_YET}."));
+        match copied {
+            Some(Ok(copied)) if copied == lines => {
+                ui.weak("Copied.");
+            }
+            Some(Err(refused)) => {
+                ui.weak(refused.to_string());
+            }
+            _ if !identified => {
+                ui.weak(format!("They can be copied {NOT_YET}."));
+            }
+            _ => {}
         }
     });
     ui.horizontal_wrapped(|ui| {
@@ -666,6 +683,7 @@ mod tests {
                 "Loading concurrency",
                 "Sequential critical-path experiments",
                 "Timeline navigation",
+                "A window that a program can drive",
                 "Window title and version",
                 "Settings",
             ],
@@ -678,6 +696,7 @@ mod tests {
                 "The honesty contract",
                 "Commands and output in action details",
                 "Integration boundaries",
+                "Driving the window from a program",
             ]
         );
         assert!(

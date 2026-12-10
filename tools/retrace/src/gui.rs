@@ -19,12 +19,14 @@ pub mod cascade;
 pub mod colors;
 pub mod command_ui;
 pub mod detail_ui;
+pub mod driver;
 pub mod execution_ui;
 pub mod help_menu;
 pub mod keys;
 mod load_pipeline;
 pub mod looks;
 pub mod markdown;
+pub mod offscreen;
 pub mod open;
 pub mod panels;
 pub mod prefs_ui;
@@ -839,6 +841,10 @@ pub struct Ready {
     /// window's own rect is off by both.
     pub canvas_x0: f32,
     pub canvas_w: f32,
+    /// The top of the plot, under the ruler and the strip of actions in flight, recorded the
+    /// same way: whatever points at an action on the timeline has to know where its lane is
+    /// drawn.
+    pub canvas_y0: f32,
     /// The plot's painted height, recorded the same way and for the same
     /// reason: the overview's brush has to bracket the lanes on screen,
     /// and how many those are is `canvas_h / row_h`.
@@ -1087,6 +1093,7 @@ impl Ready {
             // corrected by the first painted frame
             canvas_x0: canvas::GUTTER_W,
             canvas_w: canvas::DEFAULT_CANVAS_W,
+            canvas_y0: 0.0,
             canvas_h: canvas::DEFAULT_CANVAS_H,
             gstate,
             graph_explicit,
@@ -1879,6 +1886,8 @@ impl App {
                     out: ingest_out.clone().unwrap_or_else(ingest::default_out_dir),
                     phases: ingest_phases,
                     graph: graph_path.clone(),
+                    // whoever started the window named what it opens on
+                    by_program: false,
                 };
                 spawn_load(request, None, load)
             }
@@ -1904,7 +1913,10 @@ impl App {
     /// nothing to leave off it. Until then the previous build rides along
     /// in `prev`, because a load that fails must not be the thing that
     /// discards it.
-    fn begin(&mut self, req: open::Request) -> State {
+    ///
+    /// `by_program` is whether the load begins while the window is in the hands of a program
+    /// that drives it. Such a load fetches nothing: see [`LoadRequest::by_program`].
+    fn begin(&mut self, req: open::Request, by_program: bool) -> State {
         let reload = matches!((&req, &self.state), (open::Request::Trace(path), State::Ready(r)) if path == std::path::Path::new(&r.tr.path));
         let request = LoadRequest {
             source: req,
@@ -1920,6 +1932,7 @@ impl App {
             } else {
                 None
             },
+            by_program,
         };
         spawn_load(request, self.take_ready(), load)
     }
@@ -1997,6 +2010,15 @@ struct LoadRequest {
     out: std::path::PathBuf,
     phases: bool,
     graph: Option<String>,
+    /// The load began while the window was in the hands of a program that drives it. A
+    /// program may cause nothing that acts outside the window, however long after its press
+    /// the load gets to it: such a load fetches no log that is not on this machine.
+    ///
+    /// It does bring the local cache back under its limit once the command is in it, as a
+    /// person's load does: the commands used least recently are removed to make room. So a
+    /// program that opens large logs can have the person's other commands removed from the
+    /// cache.
+    by_program: bool,
 }
 
 /// The first command and later Open requests use the same nonblocking path.
@@ -2050,6 +2072,17 @@ fn load(
     cancel: &AtomicBool,
     converting: &AtomicBool,
 ) -> anyhow::Result<LoadedTrace> {
+    load_trimming(request, cancel, converting, ingest::store::keep_under)
+}
+
+/// [`load`], with `keep_under` as what brings the local cache back under its limit once a
+/// command has been opened into it.
+fn load_trimming(
+    request: LoadRequest,
+    cancel: &AtomicBool,
+    converting: &AtomicBool,
+    keep_under: impl FnOnce(u64, &std::path::Path) -> Option<ingest::store::Removed>,
+) -> anyhow::Result<LoadedTrace> {
     let mut warnings = Vec::new();
     let mut opened_into_cache = false;
     // The command is held from here on, so that no retrace removes it while it loads.
@@ -2060,8 +2093,19 @@ fn load(
             (p, viewing)
         }
         open::Request::Ingest(src, from) => {
-            let output =
-                ingest::run_cached_cancellable(&src, &request.out, &from, request.phases, cancel)?;
+            let fetch = if request.by_program {
+                ingest::Fetch::LocalOnly
+            } else {
+                ingest::Fetch::Allowed
+            };
+            let output = ingest::run_cached_cancellable(
+                &src,
+                &request.out,
+                &from,
+                request.phases,
+                fetch,
+                cancel,
+            )?;
             for status in &output.status_lines {
                 eprintln!("{status}");
             }
@@ -2071,11 +2115,13 @@ fn load(
             (output.trace_path, output.viewing)
         }
     };
-    // Opening a command into the cache is when the cache is brought back under its limit.
+    // Opening a command into the cache is when the cache is brought back under its limit,
+    // whoever opened it. The limit is the person's, and what a program opens fills the disk
+    // as what a person opens does.
     let mut toast = None;
     if opened_into_cache
         && let Some(limit) = config::cache_limit()
-        && let Some(removed) = ingest::store::keep_under(limit, &path)
+        && let Some(removed) = keep_under(limit, &path)
     {
         toast = Some(ingest::store::trimmed_note(removed, limit));
     }
@@ -2100,6 +2146,47 @@ fn load(
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+
+    /// A window that is covered by another window or minimized is not drawn: `ui`
+    /// is not called for it, and this is. A program is answered from here then, and a
+    /// picture that it asks for is drawn from here.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if driver::unseen(ctx)
+            && let Some(driver) = driver::of(ctx)
+        {
+            driver.serve_unseen(ctx, self);
+        }
+    }
+}
+
+impl App {
+    /// One frame of the window. A window that a program can drive serves the program before it
+    /// draws, says above everything else that it can be driven, and draws the program's notes
+    /// over the rest.
+    fn frame(&mut self, ui: &mut egui::Ui) {
+        if let Some(driver) = driver::of(ui.ctx()) {
+            driver.serve(ui.ctx(), self);
+        }
+        self.drawn(ui);
+    }
+
+    /// What a frame draws. A window that a program can drive says so above everything
+    /// else, and has the program's notes over the rest.
+    fn drawn(&mut self, ui: &mut egui::Ui) {
+        let driver = driver::of(ui.ctx());
+        if let Some(driver) = &driver {
+            driver.banner(ui);
+        }
+        self.window(ui);
+        if let Some(driver) = &driver {
+            driver.notes(ui.ctx(), self);
+        }
+    }
+
+    /// Draws the window for the state it is in, and acts on what was asked of it.
+    fn window(&mut self, ui: &mut egui::Ui) {
         // collected inside the match and acted on after it, because
         // acting on it replaces the very state the match borrows
         let mut open_req = None;
@@ -2210,7 +2297,7 @@ impl eframe::App for App {
             }
         }
         if let Some(req) = open_req {
-            self.state = self.begin(req);
+            self.state = self.begin(req, driver::in_hands(ui.ctx()));
             ui.ctx().request_repaint();
         }
     }
@@ -2750,9 +2837,20 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
             });
             ui.menu_button("View", |ui| {
                 {
-                    let mut embedded = !app.native_popups;
+                    // A program that drives the window is told of what is inside it, so
+                    // every popup of a window that can be driven is.
+                    let driven = driver::can_be_driven(ctx);
+                    let mut embedded = driven || !app.native_popups;
                     if ui
-                        .checkbox(&mut embedded, "Popups inside main window")
+                        .add_enabled(
+                            !driven,
+                            egui::Checkbox::new(&mut embedded, "Popups inside main window"),
+                        )
+                        .on_disabled_hover_text(
+                            "A program can drive this window, and it sees only what is inside \
+                             the window: so every popup is, until \u{201c}Stop it\u{201d} is \
+                             pressed in the strip above.",
+                        )
                         .changed()
                     {
                         app.native_popups = !embedded;
@@ -3021,6 +3119,13 @@ fn command_id_of<'a>(tr: &'a Trace, run_id: Option<&'a str>) -> Option<&'a str> 
     id.filter(|id| !id.is_empty())
 }
 
+impl Ready {
+    /// What the title bar says while this command is on screen.
+    pub fn title(&self) -> String {
+        title(Some(&capture_name(&self.tr, self.run_id.as_deref())))
+    }
+}
+
 /// The titlebar text: the program's name, then what names the `capture` on screen. A window
 /// with no command in it has none.
 fn title(capture: Option<&str>) -> String {
@@ -3088,14 +3193,50 @@ pub fn run_request(
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // What eframe makes the window's renderer with, for what draws a picture with it.
+    let made_with = eframe::egui_wgpu::RendererOptions {
+        msaa_samples: native.multisampling.into(),
+        depth_stencil_format: eframe::egui_wgpu::depth_format_from_bits(
+            native.depth_buffer,
+            native.stencil_buffer,
+        ),
+        dithering: native.dithering,
+        ..Default::default()
+    };
+    // The driver of a window that a program can drive, kept to stop listening once the window
+    // has closed: the process exits without dropping what holds the socket.
+    let driven = Arc::new(std::sync::OnceLock::new());
+    let created = driven.clone();
+    let titled = title.clone();
     let result = eframe::run_native(
         &title,
         native,
         Box::new(move |cc| {
             set_up(&cc.egui_ctx);
+            if crate::drive::control_asked() {
+                created.get_or_init(|| {
+                    let driver = driver::start(&cc.egui_ctx, &titled);
+                    // The renderer that paints the window also draws it for a program that
+                    // asks for a picture, in view or not.
+                    match &cc.wgpu_render_state {
+                        Some(renderer) => driver.draws_with(offscreen::WithRenderer {
+                            renderer: renderer.clone(),
+                            made_with,
+                            ground: eframe::App::clear_color(
+                                &app,
+                                &cc.egui_ctx.global_style().visuals,
+                            ),
+                        }),
+                        None => driver,
+                    }
+                });
+            }
             Ok(Box::new(app))
         }),
     );
+    if let Some(driver) = driven.get() {
+        driver.close();
+    }
     // The process exits without unwinding the workers that would stop these.
     crate::interrupt::stop_children();
     // `eframe::Error` is not guaranteed Send+Sync, so it is formatted
@@ -3277,6 +3418,7 @@ mod tests {
             out: "chosen-cache".into(),
             phases: true,
             graph: Some("chosen-graph.json".into()),
+            by_program: false,
         };
         let state = spawn_load(request, None, move |request, cancel, converting| {
             assert!(matches!(
@@ -3349,7 +3491,7 @@ mod tests {
             panic!("the previous command must be restored")
         };
         let path = std::path::PathBuf::from(&ready.tr.path);
-        let reload = app.begin(open::Request::Trace(path));
+        let reload = app.begin(open::Request::Trace(path), false);
         let State::Loading {
             run_sel,
             graph_path,
@@ -3365,9 +3507,10 @@ mod tests {
     #[test]
     fn failed_new_open_preserves_previous_reload_selectors() {
         let mut app = app_with_reload_selectors();
-        let pending = app.begin(open::Request::Trace(crate::temp_path(
-            "missing-next-trace.json",
-        )));
+        let pending = app.begin(
+            open::Request::Trace(crate::temp_path("missing-next-trace.json")),
+            false,
+        );
         let State::Loading {
             rx,
             run_sel,
@@ -3388,9 +3531,10 @@ mod tests {
     #[test]
     fn canceled_new_open_preserves_previous_reload_selectors() {
         let mut app = app_with_reload_selectors();
-        let pending = app.begin(open::Request::Trace(crate::temp_path(
-            "cancel-next-trace.json",
-        )));
+        let pending = app.begin(
+            open::Request::Trace(crate::temp_path("cancel-next-trace.json")),
+            false,
+        );
         let State::Loading { prev, .. } = pending else {
             panic!("new Open must start asynchronously")
         };
@@ -3496,6 +3640,228 @@ mod tests {
             matches!(&app.state, State::Ready(r) if r.command_view.actions.is_some()),
             "a guessed command with actions should open as before"
         );
+    }
+
+    /// A program has a command opened: the window answers once the command is on screen. A
+    /// command that would have to be fetched is not opened, and the one on screen stays.
+    #[test]
+    fn a_program_opens_a_command_and_none_that_has_to_be_fetched() {
+        use crate::drive::Outside;
+        use crate::drive::Refused;
+        use crate::drive::Reply;
+        use crate::drive::Request;
+
+        let dir = crate::temp_path("driven-open");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let driver = driver::Driver::install(&ctx);
+        let mut app = App {
+            state: State::Ready(Box::new(one_bar_app(10))),
+            run_sel: None,
+            graph_path: None,
+            opts: parse::LoadOpts {
+                threads: 1,
+                ..Default::default()
+            },
+            ingest_out: Some(dir.join("cache")),
+            ingest_phases: false,
+            empty: open::Chooser::default(),
+        };
+        let mut ask = |request: Request| -> Reply {
+            let answer = driver.submit(request);
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| app.frame(ui));
+                out.textures_delta.clear();
+                if let Ok(reply) = answer.try_recv() {
+                    return reply;
+                }
+                assert!(Instant::now() < deadline, "the window did not answer");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        let trace = crate::testdata("smoke-trace.json");
+        let reply = ask(Request::Open {
+            what: trace.clone(),
+        });
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(reply.result["showing"], "command");
+        assert_eq!(reply.result["command"]["id"], "aaaa-bbbb");
+        assert_eq!(reply.result["command"]["trace"], trace.as_str());
+
+        let reply = ask(Request::Open {
+            what: "what names nothing".to_owned(),
+        });
+        let why = reply.error.expect("nothing is opened");
+        assert!(
+            why.starts_with("what names nothing names nothing to open"),
+            "{why}"
+        );
+
+        // a Command ID that has no log on this machine
+        let reply = ask(Request::Open {
+            what: "0f0e0d0c-0b0a-4000-8000-00000000000a".to_owned(),
+        });
+        let why = reply.error.expect("the command is not opened");
+        assert!(
+            why.ends_with(&Refused(Outside::FetchLog).to_string()),
+            "{why}"
+        );
+        let reply = ask(Request::State);
+        assert_eq!(
+            reply.result["command"]["id"], "aaaa-bbbb",
+            "the command that was on screen is still there"
+        );
+
+        // A window with no command in it opens one for a program in the same way.
+        let mut empty = App {
+            state: State::Empty(None),
+            run_sel: None,
+            graph_path: None,
+            opts: parse::LoadOpts {
+                threads: 1,
+                ..Default::default()
+            },
+            ingest_out: Some(dir.join("cache")),
+            ingest_phases: false,
+            empty: open::Chooser::default(),
+        };
+        driver::Driven::open(&mut empty, "0f0e0d0c-0b0a-4000-8000-00000000000a").unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        // no further than the answer: the screen of a window with no command lists this
+        // checkout's commands
+        while matches!(empty.state, State::Loading { .. }) {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| empty.frame(ui));
+            out.textures_delta.clear();
+            assert!(Instant::now() < deadline, "the load did not end");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let why = driver::Driven::open_failure(&empty).expect("the command is not opened");
+        assert!(
+            why.ends_with(&Refused(Outside::FetchLog).to_string()),
+            "{why}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A program may cause nothing that acts outside the window, however long after its press
+    /// the load gets to it: a load that began in a program's hands fetches no log. It does
+    /// bring the cache back under its limit, as every open into the cache does: the limit is
+    /// the person's.
+    #[test]
+    fn a_load_that_a_program_began_fetches_no_log_and_keeps_the_cache_under_its_limit() {
+        use crate::drive::Outside;
+        use crate::drive::Refused;
+        use crate::ingest::testlog;
+
+        let dir = crate::temp_path("by-program");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let request = |id: &str, by_program| LoadRequest {
+            // the directory is in no checkout: the command has no log to be found there
+            source: open::Request::Ingest(ingest::Source::TraceId(id.to_owned()), dir.clone()),
+            run_sel: None,
+            opts: parse::LoadOpts {
+                threads: 1,
+                ..Default::default()
+            },
+            out: cache.clone(),
+            phases: false,
+            graph: None,
+            by_program,
+        };
+        let (cancel, converting) = (AtomicBool::new(false), AtomicBool::new(true));
+        let fetches = || ingest::FETCHES.with(std::cell::Cell::get);
+        let trimmed = std::cell::Cell::new(0);
+        let trim = |_: u64, _: &std::path::Path| {
+            trimmed.set(trimmed.get() + 1);
+            None
+        };
+        let why = |loaded: anyhow::Result<LoadedTrace>| match loaded {
+            Ok(_) => panic!("a command with no log on this machine should not open"),
+            Err(error) => format!("{error:#}"),
+        };
+
+        // A Command ID that has no log on this machine.
+        let elsewhere = "0f0e0d0c-0b0a-4000-8000-00000000000a";
+        let refused = Refused(Outside::FetchLog).to_string();
+        let error = why(load_trimming(
+            request(elsewhere, true),
+            &cancel,
+            &converting,
+            trim,
+        ));
+        assert!(error.ends_with(&refused), "{error}");
+        assert_eq!(fetches(), 0, "nothing is fetched for a program");
+        let error = why(load_trimming(
+            request(elsewhere, false),
+            &cancel,
+            &converting,
+            trim,
+        ));
+        assert!(!error.contains(&refused), "{error}");
+        assert_eq!(fetches(), 1, "for a person, the log is fetched");
+
+        // What an earlier fetch left in the cache is on this machine: a program has it opened.
+        let log = testlog::zstd_copy(&testlog::demo_log(&dir, Some(1), true, true), true);
+        std::fs::copy(&log, cache.join(format!("{}.pb.zst", testlog::RUN_ID))).unwrap();
+        let loaded = load_trimming(request(testlog::RUN_ID, true), &cancel, &converting, trim);
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+        assert_eq!(fetches(), 1, "it is opened without a fetch");
+        assert_eq!(
+            trimmed.get(),
+            1,
+            "and the cache is brought back under its limit"
+        );
+
+        // As it is for a person.
+        let loaded = load_trimming(request(testlog::RUN_ID, false), &cancel, &converting, trim);
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+        assert_eq!(trimmed.get(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A window that is covered by another window or minimized is not drawn, and a program
+    /// is answered all the same. A window that is drawn answers as it is drawn, and not here.
+    #[test]
+    fn a_window_that_is_not_drawn_answers_a_program() {
+        use crate::drive::Request;
+        use crate::gui::driver::Driver;
+
+        let ctx = egui::Context::default();
+        let driver = Driver::install(&ctx);
+        let mut app = App::initial(None, None, &parse::LoadOpts::default(), None, None, false);
+        let mut frame = eframe::Frame::_new_kittest();
+        // As eframe has it for such a window: no frame is drawn, and the window is told
+        // what the window system says of it.
+        let mut told = |covered: bool| {
+            let window = egui::ViewportInfo {
+                minimized: Some(false),
+                occluded: Some(covered),
+                ..Default::default()
+            };
+            let input = egui::RawInput {
+                viewports: std::iter::once((egui::ViewportId::ROOT, window)).collect(),
+                ..Default::default()
+            };
+            drop(ctx.run_logic(&input, |ctx| {
+                eframe::App::logic(&mut app, ctx, &mut frame);
+            }));
+        };
+
+        let asked = driver.submit(Request::Hello);
+        told(false);
+        assert!(
+            asked.try_recv().is_err(),
+            "a window that is drawn answers as it is drawn"
+        );
+        told(true);
+        let reply = asked
+            .try_recv()
+            .expect("a window that is not drawn answers");
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(reply.result["program"], "retrace");
     }
 
     #[test]
@@ -4285,16 +4651,20 @@ mod tests {
     /// JSON unescaping with `\u{fffd}` and `\u{000c}`, `ingest` writes
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
-    /// `help` prints to the terminal, and `colors` names colours and draws nothing.
+    /// `help` prints to the terminal, `colors` and `looks` name colours and
+    /// draw nothing, `picture` writes an image file, and `offscreen` draws
+    /// what the others put out and words nothing of its own for the window.
     const NO_DRAWN_TEXT: &[&str] = &[
         "build_id",
         "colors",
         "config",
         "graph",
-        "looks",
         "help",
         "ingest",
         "interrupt",
+        "looks",
+        "offscreen",
+        "picture",
     ];
 
     /// Every source that produces text the window draws. A symbol is
@@ -4310,6 +4680,9 @@ mod tests {
         ("gui/cascade.rs", include_str!("gui/cascade.rs")),
         ("gui/command_ui.rs", include_str!("gui/command_ui.rs")),
         ("gui/detail_ui.rs", include_str!("gui/detail_ui.rs")),
+        // what a program was refused is said in the strip, and what it last did
+        ("drive.rs", include_str!("drive.rs")),
+        ("gui/driver.rs", include_str!("gui/driver.rs")),
         ("gui/execution_ui.rs", include_str!("gui/execution_ui.rs")),
         ("gui/help_menu.rs", include_str!("gui/help_menu.rs")),
         ("gui/keys.rs", include_str!("gui/keys.rs")),
@@ -4329,6 +4702,7 @@ mod tests {
             "docs/integrations.md",
             include_str!("../docs/integrations.md"),
         ),
+        ("docs/driving.md", include_str!("../docs/driving.md")),
         ("docs/stages.md", include_str!("../docs/stages.md")),
         ("gui/reported_path.rs", include_str!("gui/reported_path.rs")),
         ("gui/rerun_ui.rs", include_str!("gui/rerun_ui.rs")),

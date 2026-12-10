@@ -183,6 +183,12 @@ rows or unfinished run records: artifact health is checked independently.
   validation refusal publishes no new trace, graph or execution store; existing
   final artifacts remain intact. Publication I/O failures have the narrower
   guarantees described above.
+- `retrace ctl`, which asks a window that a program can drive, has two more:
+  `1` when what was asked was not done, and `3` when it was done and the window
+  refused something on the way. What was not done is said on stdout, on a line
+  that starts with `not done:`, whether the window did not do it or
+  `retrace ctl` found no window to ask.
+  [Driving the window from a program](driving.md) says what a window refuses.
 
 ## Accounting rules
 

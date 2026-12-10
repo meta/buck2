@@ -175,6 +175,11 @@ pub fn toast(shown: f32) -> (Color32, Color32) {
     )
 }
 
+/// A note that a program left in a window that it drives: the ground of its words, and the
+/// frame around what it is about. Not the color of the strip across such a window's top,
+/// which is the window's own to speak in.
+pub const NOTE: Color32 = Color32::from_rgb(0x1f, 0x5f, 0xbf);
+
 /// A color that is kept as three bytes beside what it stands for.
 pub fn rgb([red, green, blue]: [u8; 3]) -> Color32 {
     Color32::from_rgb(red, green, blue)

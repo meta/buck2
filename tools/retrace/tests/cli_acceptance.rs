@@ -1414,3 +1414,383 @@ fn a_closed_stdout_exits_successfully_without_panicking() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(!stderr(&output).contains("panicked"));
 }
+
+/// `retrace ctl` end to end, against a window that answers by rote: the binary finds the
+/// window's socket, asks what its command line says, prints the answer, and exits by it.
+/// What is not done is said in one way, whether the window says so or `retrace ctl` finds
+/// it itself: `not done:` on standard output, or the JSON of such an answer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn ctl_asks_the_window_and_exits_by_what_it_answered() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+
+    use retrace::drive;
+    use retrace::drive::Reply;
+    use retrace::drive::Request;
+
+    // Short on purpose: the path of a socket has to fit in about a hundred bytes.
+    let dir = std::env::temp_dir().join(format!("rc-{}-ctl", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let refused = drive::Refused(drive::Outside::Copy).to_string();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let would_not = refused.clone();
+    // Three pixels by two: red, green, blue over white, gray, black.
+    #[rustfmt::skip]
+    let picture = retrace::picture::Picture::new(3, 2, vec![
+        255, 0, 0,       0, 255, 0,       0, 0, 255,
+        255, 255, 255,   128, 128, 128,   0, 0, 0,
+    ])
+    .unwrap();
+    let shown = picture.clone();
+    let listening = drive::socket::listen_in(&dir, move |request, _| {
+        let shots = heard
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|earlier| **earlier == Request::Shot)
+            .count();
+        heard.lock().unwrap().push(request.clone());
+        match request {
+            // the fifth time and the sixth, as a window that has no picture to give answers
+            Request::Shot if shots == 4 || shots == 5 => Reply::failed("the window is covered"),
+            // then twice as a window that would not do something on the way
+            Request::Shot if shots >= 6 => Reply {
+                refused: vec![would_not.clone()],
+                ..drive::Shot::reply(&shown)
+            },
+            Request::Shot => drive::Shot::reply(&shown),
+            Request::Hello => Reply::with(serde_json::json!({
+                "program": "retrace",
+                "protocol": drive::PROTOCOL,
+                "pid": std::process::id(),
+                "title": "retrace: a window by rote",
+            })),
+            Request::Look { .. } => Reply::with(serde_json::json!({
+                "windows": [{
+                    "title": "retrace: a window by rote",
+                    "main": true,
+                    "size": [800.0, 600.0],
+                    "parts": [{
+                        "ref": 4,
+                        "depth": 0,
+                        "role": "button",
+                        "text": "Critical path",
+                        "rect": [10.0, 20.0, 80.0, 18.0],
+                        "pressable": true,
+                    }],
+                }],
+                "left_out": 0,
+            })),
+            Request::Click { target, .. } if target.text.as_deref() == Some("Copy command") => {
+                Reply {
+                    refused: vec![would_not.clone()],
+                    ..Reply::said("pressed button \u{201c}Copy command\u{201d}")
+                }
+            }
+            Request::Click { .. } => Reply::said("pressed button \u{201c}Critical path\u{201d}"),
+            Request::Select { action } => Reply::failed(format!(
+                "no action has \u{201c}{action}\u{201d} in its name"
+            )),
+            Request::State => Reply::with(serde_json::json!({ "showing": "nothing" })),
+            _ => Reply::done(),
+        }
+    })
+    .unwrap();
+    let ctl = |args: &[&str]| {
+        let args = [&["ctl"], args].concat();
+        run_env(
+            &args,
+            &[(drive::socket::DIRECTORY_VARIABLE, dir.to_str().unwrap())],
+        )
+    };
+    let last_asked = || asked.lock().unwrap().last().cloned().unwrap();
+    let pid = std::process::id();
+
+    let listed = ctl(&["windows"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+    assert_eq!(
+        stdout(&listed),
+        format!("{pid}  retrace: a window by rote\n")
+    );
+
+    let pressed = ctl(&["click", "Critical path"]);
+    assert_eq!(pressed.status.code(), Some(0), "{}", stderr(&pressed));
+    assert_eq!(
+        stdout(&pressed),
+        "pressed button \u{201c}Critical path\u{201d}\n"
+    );
+    assert_eq!(
+        last_asked(),
+        Request::Click {
+            target: drive::Target::from_word("Critical path").unwrap(),
+            how: drive::Press::Part,
+        }
+    );
+
+    // Done, and the window would not do something on the way: that has an exit code of its own.
+    let copied = ctl(&["click", "--in=Details", "Copy command"]);
+    assert_eq!(copied.status.code(), Some(3), "{}", stderr(&copied));
+    assert_eq!(
+        stdout(&copied),
+        format!("pressed button \u{201c}Copy command\u{201d}\nrefused: {refused}\n")
+    );
+    assert!(matches!(
+        last_asked(),
+        Request::Click { target, .. } if target.within.as_deref() == Some("Details")
+    ));
+
+    let selected = ctl(&["select", "clang"]);
+    assert_eq!(selected.status.code(), Some(1));
+    assert_eq!(
+        stdout(&selected),
+        "not done: no action has \u{201c}clang\u{201d} in its name\n"
+    );
+
+    let looked = ctl(&["look"]);
+    assert_eq!(looked.status.code(), Some(0), "{}", stderr(&looked));
+    let outline = stdout(&looked);
+    assert!(
+        outline.contains("@4 button \u{201c}Critical path\u{201d}"),
+        "{outline}"
+    );
+
+    // The answer as it came, for a program to read.
+    let state = ctl(&["--json", "state"]);
+    assert_eq!(state.status.code(), Some(0));
+    let reply: Reply = serde_json::from_str(stdout(&state).trim()).unwrap();
+    assert_eq!(reply.result["showing"], "nothing");
+
+    // A window is named by its process. The only one there is needs no naming.
+    let named = ctl(&[&format!("--window={pid}"), "state"]);
+    assert_eq!(named.status.code(), Some(0), "{}", stderr(&named));
+    let no_such = "no window of process 1 can be driven: 'retrace ctl windows' lists the ones \
+                   that can";
+    let other = ctl(&["--window=1", "state"]);
+    assert_eq!(other.status.code(), Some(1));
+    assert_eq!(stdout(&other), format!("not done: {no_such}\n"));
+    let other = ctl(&["--json", "--window=1", "state"]);
+    assert_eq!(other.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&other).trim()).unwrap();
+    assert_eq!(reply, Reply::failed(no_such));
+
+    // Two windows, and none is named. The second listens and never answers: it is a window
+    // all the same.
+    let silent_socket = dir.join(format!("{}.sock", u32::MAX));
+    let silent = std::os::unix::net::UnixListener::bind(&silent_socket).unwrap();
+    let several = ctl(&["state"]);
+    assert_eq!(several.status.code(), Some(1));
+    assert_eq!(
+        stdout(&several),
+        format!(
+            "not done: 2 windows can be driven: name one with --window=PID\n  \
+             {pid}  retrace: a window by rote\n  \
+             {}  (does not answer: it is busy, or it is stopped)\n",
+            u32::MAX
+        )
+    );
+    drop(silent);
+    std::fs::remove_file(&silent_socket).unwrap();
+
+    // What follows `ctl` is for the window, whatever it looks like to retrace itself.
+    let typed = ctl(&["type", "--", "--help"]);
+    assert_eq!(typed.status.code(), Some(0), "{}", stderr(&typed));
+    assert!(matches!(last_asked(), Request::Type { text, .. } if text == "--help"));
+
+    // A file is named from where the program runs: the window is told where that is.
+    let trace = fixture("smoke-trace.json");
+    let (folder, name) = trace.rsplit_once('/').unwrap();
+    let opened = Command::new(std::path::absolute(bin()).unwrap())
+        .args(["ctl", "open", name])
+        .env(drive::socket::DIRECTORY_VARIABLE, &dir)
+        .current_dir(folder)
+        .output()
+        .expect("binary runs");
+    assert_eq!(opened.status.code(), Some(0), "{}", stderr(&opened));
+    match last_asked() {
+        Request::Open { what } => {
+            assert!(std::path::Path::new(&what).is_absolute(), "{what}");
+            assert!(what.ends_with(name), "{what}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // What names no file is passed on as it is: a Command ID, say.
+    ctl(&["open", "0f0e0d0c-0b0a-4000-8000-00000000000a"]);
+    assert_eq!(
+        last_asked(),
+        Request::Open {
+            what: "0f0e0d0c-0b0a-4000-8000-00000000000a".to_owned()
+        }
+    );
+
+    // A picture of the window: the window hands it over, and this program writes the file.
+    let out = std::env::temp_dir().join(format!("rc-{pid}-shot"));
+    drop(std::fs::remove_dir_all(&out));
+    std::fs::create_dir(&out).unwrap();
+    let file = out.join("window.png");
+    let shot = ctl(&["shot", file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(0), "{}", stderr(&shot));
+    assert_eq!(
+        stdout(&shot),
+        format!("wrote {}: a picture of the window, 3x2\n", file.display())
+    );
+    assert_eq!(last_asked(), Request::Shot);
+    assert_eq!(std::fs::read(&file).unwrap(), picture.png());
+
+    let other_file = out.join("again.png");
+    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(0), "{}", stderr(&shot));
+    let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert_eq!(
+        said,
+        serde_json::json!({
+            "ok": true,
+            "result": { "file": other_file, "width": 3, "height": 2 },
+        })
+    );
+    assert_eq!(std::fs::read(&other_file).unwrap(), picture.png());
+
+    // A file that cannot be written is said, with its name, as what is not done is said.
+    let nowhere = out.join("no-such-folder").join("window.png");
+    let not_written = format!(
+        "the picture was not written to {}: ",
+        nowhere.to_str().unwrap()
+    );
+    let shot = ctl(&["shot", nowhere.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    assert!(
+        stdout(&shot).starts_with(&format!("not done: {not_written}")),
+        "{}",
+        stdout(&shot)
+    );
+    let shot = ctl(&["--json", "shot", nowhere.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert!(!reply.ok);
+    let why = reply.error.as_deref().unwrap_or_default();
+    assert!(why.starts_with(&not_written), "{why}");
+
+    // A window that gives no picture: said as the window said it, and no file is written.
+    let none = out.join("none.png");
+    let shot = ctl(&["shot", none.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    assert_eq!(stdout(&shot), "not done: the window is covered\n");
+    assert!(!none.exists());
+    // For a program to read, it is the answer as it came, as for any other request.
+    let shot = ctl(&["--json", "shot", none.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert_eq!(reply, Reply::failed("the window is covered"));
+    assert!(!none.exists());
+
+    // A picture, and the window would not do something on the way: what was refused is
+    // said, and the exit code is that of any other request that was done so.
+    //
+    // The picture takes the place of the file that was there. It is written beside it and
+    // moved over it, not written into it: under a second name of its own, the file that was
+    // there is as it was. Nothing is left beside the files.
+    std::fs::write(&file, "what was there").unwrap();
+    let second_name = out.join("before.png");
+    std::fs::hard_link(&file, &second_name).unwrap();
+    let shot = ctl(&["shot", file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(3), "{}", stderr(&shot));
+    assert_eq!(
+        stdout(&shot),
+        format!(
+            "wrote {}: a picture of the window, 3x2\nrefused: {refused}\n",
+            file.display()
+        )
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), picture.png());
+    assert_eq!(std::fs::read(&second_name).unwrap(), b"what was there");
+    let shot = ctl(&["--json", "shot", other_file.to_str().unwrap()]);
+    assert_eq!(shot.status.code(), Some(3), "{}", stderr(&shot));
+    let said: serde_json::Value = serde_json::from_str(stdout(&shot).trim()).unwrap();
+    assert_eq!(
+        said,
+        serde_json::json!({
+            "ok": true,
+            "result": { "file": other_file, "width": 3, "height": 2 },
+            "refused": [refused],
+        })
+    );
+    let mut written: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    written.sort();
+    assert_eq!(written, ["again.png", "before.png", "window.png"]);
+    drop(std::fs::remove_dir_all(&out));
+
+    let unknown = ctl(&["frobnicate"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        stderr(&unknown).contains("frobnicate is not a command of retrace ctl")
+            && stderr(&unknown).contains(drive::CTL_USAGE),
+        "{}",
+        stderr(&unknown)
+    );
+
+    // An option that is not one is a mistake, with or without a command: it is said, and no
+    // manual is printed.
+    let mistyped = ctl(&["--jsno"]);
+    assert_eq!(mistyped.status.code(), Some(2));
+    assert_eq!(stdout(&mistyped), "");
+    assert!(
+        stderr(&mistyped).contains("--jsno is not an option of retrace ctl")
+            && stderr(&mistyped).contains(drive::CTL_USAGE),
+        "{}",
+        stderr(&mistyped)
+    );
+
+    // The manual needs no window.
+    let before = asked.lock().unwrap().len();
+    for args in [&["help"][..], &[]] {
+        let manual = ctl(args);
+        assert_eq!(manual.status.code(), Some(0));
+        assert_eq!(stdout(&manual), drive::MANUAL);
+    }
+    assert_eq!(asked.lock().unwrap().len(), before);
+
+    // With no window to ask, it says where it looked for one, and how to start one.
+    drop(listening);
+    let no_window = drive::no_window(&dir);
+    assert!(
+        no_window.ends_with("Start one with: retrace --control [LOG | COMMAND ID]")
+            && no_window.contains(dir.to_str().unwrap()),
+        "{no_window}"
+    );
+    let nobody = ctl(&["state"]);
+    assert_eq!(nobody.status.code(), Some(1));
+    assert_eq!(stdout(&nobody), format!("not done: {no_window}\n"));
+    let nobody = ctl(&["--json", "shot", "window.png"]);
+    assert_eq!(nobody.status.code(), Some(1));
+    let reply: Reply = serde_json::from_str(stdout(&nobody).trim()).unwrap();
+    assert_eq!(reply, Reply::failed(no_window.as_str()));
+    // A list of no windows is a list: nothing is listed, and why is said beside it.
+    let listed = ctl(&["windows"]);
+    assert_eq!(listed.status.code(), Some(0));
+    assert_eq!(stdout(&listed), "");
+    assert!(stderr(&listed).contains(&no_window), "{}", stderr(&listed));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--control` is for the window: with an output that opens none, it is a mistake.
+#[test]
+fn control_is_refused_where_no_window_opens() {
+    let trace = fixture("smoke-trace.json");
+    let output = run(&[&trace, "--control", "--summary"]);
+    assert_eq!(output.status.code(), Some(2));
+    // where no window can be driven at all, that is what it says
+    let why = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        "--control is for the window"
+    } else {
+        "a window can be driven on Linux and macOS only"
+    };
+    assert!(stderr(&output).contains(why), "{}", stderr(&output));
+    let help = stdout(&run(&["--help"]));
+    assert!(help.contains("--control") && help.contains("retrace ctl help"));
+}

@@ -91,6 +91,178 @@ fn open_empty_window() -> ! {
     std::process::exit(0);
 }
 
+/// `retrace ctl …`: asks a window that a program can drive for one thing, and prints what it
+/// answers. It exits with 0 when that was done, with 1 when it was not, with 3 when it was done
+/// and the window would not do something on the way because a program asked, and with 2 when
+/// the command line was not understood.
+///
+/// What was not done is said in one way, whoever found that it could not be: the window, or
+/// this program before or after it asked. See [`ctl_print`].
+fn ctl_main(args: &[String]) -> ! {
+    use retrace::drive::Ctl;
+
+    let ctl = retrace::drive::ctl_from_args(args).unwrap_or_else(|why| {
+        eprintln!("retrace ctl: {why}\n{}", retrace::drive::CTL_USAGE);
+        std::process::exit(2);
+    });
+    let code = match ctl {
+        Ctl::Manual => {
+            print!("{}", retrace::drive::MANUAL);
+            0
+        }
+        Ctl::Windows => ctl_windows(),
+        Ctl::Ask {
+            window,
+            json,
+            request,
+        } => ctl_ask(window, json, request),
+        Ctl::Shot { window, json, file } => ctl_shot(window, json, &file),
+    };
+    std::process::exit(code);
+}
+
+/// Prints `reply` as `retrace ctl` prints an answer: as one line of JSON when that was asked
+/// for, and else as `said`, the words for it.
+fn ctl_print(json: bool, reply: &retrace::drive::Reply, said: &str) {
+    if json {
+        match serde_json::to_string(reply) {
+            Ok(line) => println!("{line}"),
+            Err(why) => refuse(&format!("the reply cannot be printed: {why}")),
+        }
+    } else {
+        print!("{said}");
+    }
+}
+
+/// Says that what was asked was not done, and `why`, as it is said when a window answers
+/// so: a line that starts with `not done:`, or the JSON of such an answer. This is for what
+/// `retrace ctl` finds itself: there is no window to ask, the window did not answer, or a
+/// file cannot be written. Returns the exit code of what was not done.
+fn ctl_not_done(json: bool, why: &str) -> i32 {
+    let reply = retrace::drive::Reply::failed(why);
+    // which request it was does not change how a failure is put into words
+    let said = retrace::drive::rendered(&retrace::drive::Request::Hello, &reply);
+    ctl_print(json, &reply, &said);
+    1
+}
+
+/// Prints the windows that can be driven, each with the process to name it by.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ctl_windows() -> i32 {
+    use retrace::drive::socket;
+
+    let found = socket::directory().and_then(|dir| Ok((socket::windows()?, dir)));
+    match found {
+        Ok((windows, dir)) => {
+            // No window is listed, and that is the answer. Why none is found is said beside
+            // it, for whoever reads along.
+            if windows.is_empty() {
+                eprintln!("{}", retrace::drive::no_window(&dir));
+            }
+            for window in windows {
+                println!("{}", window.listed());
+            }
+            0
+        }
+        Err(why) => ctl_not_done(false, &format!("{why:#}")),
+    }
+}
+
+/// Asks the window of process `window`, or the only one there is, for `request`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ctl_ask(window: Option<u32>, json: bool, request: retrace::drive::Request) -> i32 {
+    use retrace::drive::Request;
+    use retrace::drive::socket;
+
+    // A file is named from where this program runs, and the window may run somewhere else.
+    let request = match request {
+        Request::Open { what } => Request::Open {
+            what: match std::path::absolute(&what) {
+                Ok(path) if path.exists() => path.to_string_lossy().into_owned(),
+                _ => what,
+            },
+        },
+        other => other,
+    };
+    let asked = socket::window(window)
+        .and_then(|window| socket::ask(&window.path, &request, request.patience()));
+    let reply = match asked {
+        Ok(reply) => reply,
+        Err(why) => return ctl_not_done(json, &format!("{why:#}")),
+    };
+    ctl_print(json, &reply, &retrace::drive::rendered(&request, &reply));
+    match (reply.ok, reply.refused.is_empty()) {
+        (false, _) => 1,
+        (true, true) => 0,
+        (true, false) => 3,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ctl_windows() -> i32 {
+    ctl_not_done(false, retrace::drive::UNAVAILABLE)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ctl_ask(_: Option<u32>, json: bool, _: retrace::drive::Request) -> i32 {
+    ctl_not_done(json, retrace::drive::UNAVAILABLE)
+}
+
+/// Asks the window of process `window`, or the only one there is, for a picture of itself,
+/// and writes it to `file`. The window hands the picture over and writes nothing: the file is
+/// written here, by the program that asked for it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ctl_shot(window: Option<u32>, json: bool, file: &std::path::Path) -> i32 {
+    use retrace::drive::Reply;
+    use retrace::drive::Request;
+    use retrace::drive::Shot;
+    use retrace::drive::socket;
+
+    let request = Request::Shot;
+    let asked = socket::window(window)
+        .and_then(|window| socket::ask(&window.path, &request, request.patience()));
+    let reply = match asked {
+        Ok(reply) => reply,
+        Err(why) => return ctl_not_done(json, &format!("{why:#}")),
+    };
+    // What the window answered is printed as for any other request. All but the picture:
+    // that is for the file.
+    if !reply.ok {
+        ctl_print(json, &reply, &retrace::drive::rendered(&request, &reply));
+        return 1;
+    }
+    let Some(shot) = Shot::of(&reply) else {
+        return ctl_not_done(json, "the window's answer had no picture in it");
+    };
+    if let Err(why) = retrace::picture::put_in(file, &shot.png) {
+        let why = format!("the picture was not written to {}: {why}", file.display());
+        return ctl_not_done(json, &why);
+    }
+    let refused = reply
+        .refused
+        .iter()
+        .map(|refused| format!("refused: {refused}"));
+    let said: String = std::iter::once(shot.said(file))
+        .chain(refused)
+        .map(|line| line + "\n")
+        .collect();
+    let written = Reply {
+        result: serde_json::json!({
+            "file": file.display().to_string(),
+            "width": shot.width,
+            "height": shot.height,
+        }),
+        ..reply
+    };
+    ctl_print(json, &written, &said);
+    if written.refused.is_empty() { 0 } else { 3 }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn ctl_shot(_: Option<u32>, json: bool, _: &std::path::Path) -> i32 {
+    ctl_not_done(json, retrace::drive::UNAVAILABLE)
+}
+
 /// `retrace ingest …`: headless export, converter-style status lines
 /// on stdout.
 fn ingest_main(args: &[String]) -> ! {
@@ -253,6 +425,10 @@ fn main() {
                 .unwrap_or_else(|_| refuse("arguments must be valid UTF-8"))
         })
         .collect();
+    // `retrace ctl` reads its own words: what follows it is for a window, whatever it looks like.
+    if args.first().map(String::as_str) == Some("ctl") {
+        ctl_main(&args[1..]);
+    }
     if args.iter().any(|a| a == "--help") {
         print_help(true, true);
         std::process::exit(0);
@@ -277,10 +453,23 @@ fn main() {
     if args.first().map(String::as_str) == Some("ingest") {
         ingest_main(&args[1..]);
     }
+    let control = args.iter().any(|a| a == "--control");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        if control {
+            refuse(&format!("--control: {}", retrace::drive::UNAVAILABLE));
+        }
+    }
     let path = match validate_args(&args, &retrace::help::known_flags()) {
         Some(p) => p.clone(),
         None if args.iter().any(|a| a == "--last") => String::new(),
         None if args.is_empty() && can_open_window() => open_empty_window(),
+        // A window for a program to drive opens wherever it is asked for: what starts it is a
+        // program as a rule, at no terminal.
+        None if control && args.len() == 1 => {
+            retrace::drive::ask_for_control();
+            open_empty_window()
+        }
         None => usage_error(),
     };
     // A positional that names a log (or a build id, or --last) gets
@@ -375,6 +564,9 @@ fn main() {
     if has("--bench") && (json_want.is_some() || has("--stats")) {
         refuse("--bench adds timing to the summary; it cannot accompany --json or --stats");
     }
+    if control && headless {
+        refuse("--control is for the window; it cannot accompany --json, --stats or --summary");
+    }
     if !headless
         && args.iter().any(|a| {
             [
@@ -466,6 +658,9 @@ fn main() {
             ),
             None => retrace::gui::open::Request::Trace(path.into()),
         };
+        if control {
+            retrace::drive::ask_for_control();
+        }
         if let Err(e) = retrace::gui::run_request(
             Some(request),
             run_sel,

@@ -69,6 +69,19 @@ const USAGE: &[&str] = &[
     "retrace [OPTIONS] <INPUT>",
     "retrace [OPTIONS] --last",
     "retrace ingest [--out=<DIR>] [--phases] <INPUT|--last>",
+    "retrace ctl [--window=<PID>] [--json] <COMMAND> [ARGS]",
+];
+
+/// The subcommands, each with what it is for.
+const COMMANDS: &[(&str, &str)] = &[
+    (
+        "ingest",
+        "Convert an event log into retrace's files without opening the window",
+    ),
+    (
+        "ctl",
+        "Look at a window that was started with --control, and drive it: see 'retrace ctl help'",
+    ),
 ];
 
 const INPUT_DETAILS: &str = "A buck2 event log (.pb.zst, .pb.gz, .pb, .proto, .json-lines[.zst|.gz]), a \
@@ -148,6 +161,20 @@ pub const SECTIONS: &[Section] = &[
                  inline. Converting an event log sizes its own pools. [default: 0]",
             ),
         ],
+    },
+    Section {
+        heading: "Window Options",
+        note: None,
+        opts: &[with_details(
+            switch(
+                "--control",
+                "Let a program on this machine look at the window and drive it",
+            ),
+            "Let a program that runs as you on this machine look at the window and drive it, \
+             with `retrace ctl`. The window says that it can be driven, and has a button that \
+             stops it. A program can do nothing through it that acts outside the window. \
+             `retrace ctl help` prints the manual.",
+        )],
     },
     Section {
         heading: "Analysis Options",
@@ -324,11 +351,19 @@ pub fn render(long: bool, styled: bool) -> String {
     }
 
     let _ = writeln!(out, "\n{}", style.heading("Commands:"));
-    let _ = writeln!(
-        out,
-        "  {}  Convert an event log into retrace's files without opening the window",
-        style.literal("ingest")
-    );
+    let widest = COMMANDS
+        .iter()
+        .map(|(name, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    for (name, what) in COMMANDS {
+        let _ = writeln!(
+            out,
+            "  {}{}  {what}",
+            style.literal(name),
+            " ".repeat(widest - name.len())
+        );
+    }
 
     let _ = writeln!(out, "\n{}", style.heading("Arguments:"));
     if long {

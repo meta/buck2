@@ -9,7 +9,7 @@
  */
 
 //! The window's own source, for the tests that hold all of it to a rule: where a color may
-//! be written out, and what may make a window.
+//! be written out, what may make a window, and what acts outside the window.
 
 /// Every file of the window, by its name under `src/`: `gui.rs` and what is under `gui/`.
 pub(crate) const WINDOW: &[(&str, &str)] = &[
@@ -20,10 +20,12 @@ pub(crate) const WINDOW: &[(&str, &str)] = &[
     ("gui/colors.rs", include_str!("colors.rs")),
     ("gui/command_ui.rs", include_str!("command_ui.rs")),
     ("gui/detail_ui.rs", include_str!("detail_ui.rs")),
+    ("gui/driver.rs", include_str!("driver.rs")),
     ("gui/execution_ui.rs", include_str!("execution_ui.rs")),
     ("gui/help_menu.rs", include_str!("help_menu.rs")),
     ("gui/keys.rs", include_str!("keys.rs")),
     ("gui/looks.rs", include_str!("looks.rs")),
+    ("gui/offscreen.rs", include_str!("offscreen.rs")),
     ("gui/load_pipeline.rs", include_str!("load_pipeline.rs")),
     ("gui/markdown.rs", include_str!("markdown.rs")),
     ("gui/open.rs", include_str!("open.rs")),

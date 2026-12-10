@@ -237,7 +237,11 @@ pub fn popup(
         let v = i.viewport();
         (v.inner_rect, v.fullscreen.unwrap_or(false))
     });
-    let native = native && !root_fullscreen;
+    // A window that a program can drive draws its popups inside itself too: the program is
+    // told of what is inside the window, and of nothing else. Once no program can, they are
+    // windows of their own again.
+    let driven = super::driver::can_be_driven(ctx);
+    let native = native && !root_fullscreen && !driven;
     let gen_id = egui::Id::new(("popup_gen", key));
     let generation: u64 = ctx.data(|d| d.get_temp(gen_id).unwrap_or(0));
     let placed_id = egui::Id::new(("popup_placed", key, generation));
@@ -304,6 +308,14 @@ pub fn popup(
             .open(open)
             .default_width(size[0])
             .vscroll(true);
+        // The popups a program opens are for someone to look at: each first appears clear of
+        // the menu bar and of the one before it, as the native ones do.
+        let window = if driven {
+            let whole = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ZERO);
+            window.default_pos(cascade_pos(ctx, key, Some(whole)))
+        } else {
+            window
+        };
         // Keep the detail lanes, overview footer, CP controls, a help
         // page's first screen and the button that starts a run visible on
         // first open in embedded/fullscreen mode as in native mode.
@@ -973,6 +985,14 @@ mod tests {
                 "The box that Find types into, which lies over the timeline while it is used, \
                  and the message that goes away by itself. Neither has a title bar or a place \
                  among the windows.",
+            ),
+            (
+                "gui/driver.rs",
+                "Area::new(",
+                2,
+                "The strip that says a program can drive the window, and a note that a program \
+                 leaves. Both lie over whatever the window shows, popups included, and neither \
+                 is a window: the strip stays where it is, and a press takes a note away.",
             ),
             (
                 "gui/open.rs",

@@ -22,12 +22,14 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use super::Ready;
+use super::driver;
 use super::open::Request;
 use super::open::typed_root;
 use super::widgets;
 use crate::analyses;
 use crate::command_line;
 use crate::config;
+use crate::drive::Outside;
 use crate::humanize;
 use crate::ingest::Source;
 use crate::ingest::store;
@@ -248,12 +250,22 @@ impl CacheView {
         rows
     }
 
-    fn apply(&mut self, act: Act) {
+    fn apply(&mut self, act: Act, ctx: &egui::Context) {
         self.asking_all = false;
         match act {
             Act::AskAll => self.asking_all = true,
             Act::Cancel => {}
-            Act::Do(job) => self.start(job),
+            Act::Do(job) => {
+                // Listing removes nothing. Removing is a person's to ask for: a window in the
+                // hands of a program that drives it removes nothing.
+                if !matches!(job, Job::List)
+                    && let Err(refused) = driver::may(ctx, Outside::Remove)
+                {
+                    self.note = Some(refused.to_string());
+                    return;
+                }
+                self.start(job);
+            }
         }
     }
 }
@@ -520,7 +532,7 @@ fn show(
         };
     }
     if let Some(act) = act {
-        view.apply(act);
+        view.apply(act, ui.ctx());
         // the next frame is the one that shows the job as under way, and looks for its result
         ui.ctx().request_repaint();
     }

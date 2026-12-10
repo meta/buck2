@@ -40,8 +40,15 @@ use std::time::Instant;
 use egui_kittest::kittest::NodeT as _;
 use egui_kittest::kittest::Queryable as _;
 use retrace::analyses::fmt_when_utc;
+use retrace::drive;
+use retrace::drive::Outside;
+use retrace::drive::Refused;
+use retrace::drive::Request;
 use retrace::execution;
 use retrace::gui;
+use retrace::gui::driver::Driven;
+use retrace::gui::driver::Driver;
+use retrace::gui::offscreen::Draws as _;
 use retrace::parse;
 use retrace::testdata;
 
@@ -1578,9 +1585,11 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
         "Overview",
         "Input",
         "Timeline navigation",
+        "A window that a program can drive",
         "Settings",
         "The stage taxonomy",
         "The honesty contract",
+        "Driving the window from a program",
         "Report a problem\u{2026}",
         "About retrace",
     ]
@@ -7318,5 +7327,3768 @@ fn the_local_cache_popup_does_not_stand_still_while_the_cache_is_busy() {
         !h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
             .accesskit_node()
             .is_disabled()
+    );
+}
+
+// ---- a window that a program can drive ----
+
+/// A window over `app` that a program can drive, drawn as the real one is: the driver serves
+/// the program first, then come its strip, the window itself, and the program's notes.
+fn driven(app: gui::Ready) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    // a quarter of a second to a frame and a pixel to a point, as the other windows of these
+    // tests have
+    driven_on(app, 0.25, 1.0)
+}
+
+/// [`driven`], with `frame` seconds from each frame to the next, on a screen that draws
+/// `pixels` to a point. At a sixtieth of a second, something that fades in is seen to: a
+/// quarter of a second is longer than a fade.
+fn driven_on(
+    app: gui::Ready,
+    frame: f32,
+    pixels: f32,
+) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    driven_with(app, frame, pixels, None)
+}
+
+/// [`driven_on`], for a window that draws pictures of itself. Its driver is given the
+/// renderer that the harness paints with, as the driver of a real window is given the one
+/// that paints the window.
+fn driven_drawing(
+    app: gui::Ready,
+    frame: f32,
+    pixels: f32,
+) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    let renderer = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    driven_with(app, frame, pixels, Some(renderer))
+}
+
+fn driven_with(
+    app: gui::Ready,
+    frame: f32,
+    pixels: f32,
+    renderer: Option<eframe::egui_wgpu::RenderState>,
+) -> (egui_kittest::Harness<'static, gui::Ready>, Driver) {
+    let mut builder = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1450.0, 900.0))
+        .with_pixels_per_point(pixels)
+        .with_options(snapshot_options())
+        .with_step_dt(frame)
+        // a second, as with the frames of a quarter of one
+        .with_max_steps((1.0 / frame).ceil() as u64);
+    if let Some(renderer) = &renderer {
+        let paints = egui_kittest::wgpu::WgpuTestRenderer::from_render_state(renderer.clone());
+        builder = builder.renderer(paints);
+    }
+    let mut h = builder.build_ui_state(
+        |ui, app| {
+            let driver = Driver::install(ui.ctx());
+            driver.serve(ui.ctx(), app);
+            driver.banner(ui);
+            gui::update_ready(app, ui);
+            driver.notes(ui.ctx(), app);
+        },
+        app,
+    );
+    gui::set_up(&h.ctx);
+    // A window that opens with a list to read has a worker thread read it, and asks for
+    // frames until that is done, however long a busy machine takes over it.
+    settle(&mut h);
+    // told its title as the real window is: what the title bar says of the command on screen
+    let driver = gui::driver::of(&h.ctx)
+        .expect("the window should have a driver")
+        .titled(&h.state().title())
+        // What the strip says once "Stop it" was pressed is looked at by these tests, however
+        // long a slow machine takes to get to the looking. The test of the strip's going
+        // says how long it stays.
+        .strip_stays(Duration::from_secs(3600))
+        // So is what the window does while it is in a program's hands, and what its strip
+        // says then. A test that has the person act once the window is theirs again says
+        // that it is.
+        .hands_off(Duration::from_secs(3600));
+    let driver = match renderer {
+        // the harness paints the window over nothing
+        Some(renderer) => driver.draws_with(gui::offscreen::WithRenderer {
+            renderer,
+            made_with: eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+            ground: [0.0; 4],
+        }),
+        None => driver,
+    };
+    (h, driver)
+}
+
+/// Asks the window for `request` as a program does, and draws frames until it answers.
+fn ask(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let answer = driver.submit(request);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        h.step();
+        if let Ok(reply) = answer.try_recv() {
+            return reply;
+        }
+    }
+    panic!("the window did not answer");
+}
+
+/// Asks the window for `request`, which it is to carry out.
+fn done(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let reply = ask(h, driver, request.clone());
+    assert!(reply.ok, "{request:?} was not done: {reply:?}");
+    reply
+}
+
+/// Asks the window for `request`, which it is not to carry out. Returns why it did not.
+fn not_done(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> String {
+    let reply = ask(h, driver, request.clone());
+    assert!(!reply.ok, "{request:?} was done: {reply:?}");
+    reply.error.expect("a request that is not done says why")
+}
+
+/// What `look` answers with when it is asked for everything.
+fn look(h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver) -> Vec<drive::Part> {
+    looking(h, driver, None, None)
+}
+
+/// The parts `look` answers with, inside the popup `within` and with `find` in their words.
+fn looking(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    within: Option<&str>,
+    find: Option<&str>,
+) -> Vec<drive::Part> {
+    let request = Request::Look {
+        within: within.map(str::to_owned),
+        find: find.map(str::to_owned),
+        all: false,
+        max: None,
+    };
+    let mut seen = done(h, driver, request)
+        .look()
+        .expect("the answer to a look is the parts of the window");
+    assert_eq!(seen.left_out, 0);
+    seen.windows.remove(0).parts
+}
+
+/// The part of `parts` of the kind `role` that says `text`.
+fn part<'a>(parts: &'a [drive::Part], role: &str, text: &str) -> &'a drive::Part {
+    parts
+        .iter()
+        .find(|part| part.role == role && part.text == text)
+        .unwrap_or_else(|| panic!("no {role} says {text}: {parts:#?}"))
+}
+
+/// A press of the part that says `text`, as the part itself takes one.
+fn press(text: &str) -> Request {
+    Request::Click {
+        target: words(text),
+        how: drive::Press::Part,
+    }
+}
+
+/// The part that says `text`.
+fn words(text: &str) -> drive::Target {
+    drive::Target {
+        text: Some(text.to_owned()),
+        ..drive::Target::default()
+    }
+}
+
+/// The part that `look` gave the number `reference`.
+fn numbered(reference: u32) -> drive::Target {
+    drive::Target {
+        reference: Some(reference),
+        ..drive::Target::default()
+    }
+}
+
+/// Where the middle of the bar of action `index` is on the timeline.
+fn middle_of_bar(app: &gui::Ready, index: usize) -> [f32; 2] {
+    let action = app.tr.acts[index];
+    let middle = action.ts as f64 + action.dur as f64 / 2.0;
+    [
+        app.canvas_x0 + ((middle - app.t_left) / app.upp) as f32,
+        app.canvas_y0 + (action.lane as f32 + 0.5) * app.row_h - app.scroll,
+    ]
+}
+
+/// The action of the smoke fixture whose name has `text` in it.
+fn action_named(app: &gui::Ready, text: &str) -> usize {
+    app.tr
+        .acts
+        .iter()
+        .position(|action| app.tr.names[action.name as usize].contains(text))
+        .unwrap_or_else(|| panic!("the fixture has no action named {text}"))
+}
+
+/// `look` tells a program what is in the window: the bar across its top, and an open popup as
+/// a window with its parts inside it.
+#[test]
+fn look_lists_the_bar_and_an_open_popup_with_its_parts() {
+    let (mut h, driver) = driven(ready());
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: None,
+        },
+    );
+    let seen = reply.look().expect("a look answers with the window");
+    assert_eq!(
+        seen.windows.len(),
+        1,
+        "every popup is inside the one window"
+    );
+    assert!(seen.windows[0].main);
+    assert_eq!(seen.windows[0].size, [1450.0, 900.0]);
+    let parts = &seen.windows[0].parts;
+    let on_the_bar = [
+        "Open",
+        "Analysis",
+        "View",
+        "Critical path",
+        "Build timeline",
+        "Help",
+    ];
+    let buttons: Vec<&str> = parts
+        .iter()
+        .filter(|part| part.role == "button" && part.depth == 0 && part.pressable)
+        .map(|part| part.text.as_str())
+        .filter(|text| on_the_bar.contains(text))
+        .collect();
+    assert_eq!(buttons, on_the_bar, "the bar's buttons, in its order");
+    assert!(
+        !parts.iter().any(|part| part.role == "window"),
+        "no popup is open"
+    );
+    let references: std::collections::BTreeSet<u32> =
+        parts.iter().map(|part| part.reference).collect();
+    assert_eq!(
+        references.len(),
+        parts.len(),
+        "every part has a number of its own"
+    );
+    assert!(!references.contains(&0));
+    let in_the_window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1450.0, 900.0));
+    let open = part(parts, "button", "Open");
+    let [left, top, width, height] = open.rect;
+    assert!(
+        width > 10.0
+            && height > 10.0
+            && in_the_window.contains(egui::pos2(left + width, top + height)),
+        "a part says where it is: {open:?}"
+    );
+
+    h.state_mut().panels.cp = true;
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+    let parts = look(&mut h, &driver);
+    let window = parts
+        .iter()
+        .position(|part| part.role == "window" && part.text == "Critical Path")
+        .expect("an open popup is a window among the parts");
+    let steps = parts
+        .iter()
+        .position(|part| part.role == "label" && part.text.starts_with("2 steps"))
+        .expect("what the popup says is among the parts");
+    assert!(steps > window && parts[steps].depth > parts[window].depth);
+    assert_eq!(
+        parts
+            .iter()
+            .filter(|part| {
+                part.text.starts_with("2 steps")
+                    || part
+                        .holds
+                        .as_deref()
+                        .is_some_and(|holds| holds.starts_with("2 steps"))
+            })
+            .count(),
+        1,
+        "a label is one part, however many runs of text it is drawn in"
+    );
+
+    // Only the popup with a title, whatever the title's case.
+    let inside = looking(&mut h, &driver, Some("critical path"), None);
+    assert_eq!(
+        (
+            inside[0].role.as_str(),
+            inside[0].text.as_str(),
+            inside[0].depth
+        ),
+        ("window", "Critical Path", 0)
+    );
+    assert!(inside[1..].iter().all(|part| part.depth >= 1));
+    assert!(inside.iter().any(|part| part.text.starts_with("2 steps")));
+    assert!(!inside.iter().any(|part| part.text == "Analysis"));
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: Some("Build overview".to_owned()),
+            find: None,
+            all: false,
+            max: None,
+        },
+    );
+    assert_eq!(
+        why,
+        "no popup is titled \u{201c}Build overview\u{201d}: the ones that are open are \
+         \u{201c}Critical Path\u{201d}"
+    );
+
+    // Only the parts that have some text in their words, whatever its case.
+    let found = looking(&mut h, &driver, None, Some("STEPS"));
+    assert!(!found.is_empty());
+    assert!(
+        found
+            .iter()
+            .all(|part| part.text.to_lowercase().contains("steps") && part.depth == 0),
+        "{found:#?}"
+    );
+
+    // No more parts than asked for, with how many were left out.
+    let all = parts.len();
+    let few = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: Some(3),
+        },
+    )
+    .look()
+    .expect("a look answers with the window");
+    assert_eq!((few.windows[0].parts.len(), few.left_out), (3, all - 3));
+
+    // And with what only holds parts together.
+    let everything = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: true,
+            max: Some(10_000),
+        },
+    )
+    .look()
+    .expect("a look answers with the window");
+    let everything = &everything.windows[0].parts;
+    assert!(everything.len() > all);
+    assert!(everything.iter().any(|part| part.role == "group"));
+}
+
+/// The number `look` gives a part names it in later requests, for as long as it is the same
+/// part.
+#[test]
+fn a_reference_presses_the_same_part_later_and_fails_once_the_part_is_another() {
+    let (mut h, driver) = driven(ready());
+    let parts = look(&mut h, &driver);
+    let critical_path = part(&parts, "button", "Critical path").reference;
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: numbered(critical_path),
+            how: drive::Press::Part,
+        },
+    );
+    assert!(h.state().panels.cp);
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+
+    let parts = look(&mut h, &driver);
+    assert_eq!(
+        part(&parts, "button", "Critical path").reference,
+        critical_path,
+        "a part keeps its number from one look to the next"
+    );
+    let simulate = part(&parts, "button", "Simulate: admission waits removed").reference;
+    h.state_mut().panels.cp = false;
+    h.run();
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: numbered(critical_path),
+            how: drive::Press::Part,
+        },
+    );
+    assert!(
+        h.state().panels.cp,
+        "the number presses the same button later"
+    );
+
+    // The part is gone with its popup.
+    h.state_mut().panels.cp = false;
+    h.run();
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: numbered(simulate),
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        why,
+        format!(
+            "@{simulate} was button \u{201c}Simulate: admission waits removed\u{201d}, and is \
+             no longer there: look again"
+        )
+    );
+
+    // Another part is where the part was.
+    h.state_mut().find_open = true;
+    h.run();
+    let parts = look(&mut h, &driver);
+    let says = "type to match action names; N / Shift+N cycle matches";
+    let hint = part(&parts, "label", says).reference;
+    h.state_mut().filter = "no action is called this".to_owned();
+    h.state_mut().apply_filter();
+    h.run();
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: numbered(hint),
+        },
+    );
+    assert_eq!(
+        why,
+        format!(
+            "@{hint} was label \u{201c}{says}\u{201d}, and is now label \u{201c}no \
+             matches\u{201d}: look again"
+        )
+    );
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: numbered(100_000),
+        },
+    );
+    assert_eq!(
+        why,
+        "@100000 is not a reference that look has given: look first"
+    );
+}
+
+/// Words that two parts say name neither of them: the window presses nothing on a guess.
+#[test]
+fn words_that_fit_two_parts_name_neither_until_they_are_told_apart() {
+    let (mut h, driver) = driven(ready());
+    h.state_mut().panels.cp = true;
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+    // the button on the bar and the title of the popup it opens say the same
+    let why = not_done(&mut h, &driver, press("critical path"));
+    assert!(
+        why.starts_with("2 parts say \u{201c}critical path\u{201d}: @"),
+        "{why}"
+    );
+    assert!(
+        why.contains(" button \u{201c}Critical path\u{201d}, @")
+            && why.contains(" window \u{201c}Critical Path\u{201d}. Name one by its reference"),
+        "{why}"
+    );
+    // the numbers it lists are the parts' own
+    let parts = look(&mut h, &driver);
+    let button = part(&parts, "button", "Critical path").reference;
+    assert!(why.contains(&format!("@{button} button")), "{why}");
+
+    // Its kind tells the button from the popup, whatever the case of the kind.
+    let by_kind = drive::Target {
+        role: Some("Button".to_owned()),
+        ..words("critical path")
+    };
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: by_kind,
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    // And so does its place among the parts that fit, counted from 0.
+    for (nth, named) in [
+        (0, "button \u{201c}Critical path\u{201d}"),
+        (1, "window \u{201c}Critical Path\u{201d}"),
+    ] {
+        let one = drive::Target {
+            nth: Some(nth),
+            ..words("critical path")
+        };
+        let reply = done(&mut h, &driver, Request::Hover { target: one });
+        assert_eq!(
+            reply.says(),
+            Some(format!("pointed the mouse at {named}").as_str())
+        );
+    }
+
+    h.state_mut().panels.command = false;
+    let first = drive::Target {
+        nth: Some(0),
+        ..words("build timeline")
+    };
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: first,
+            how: drive::Press::Part,
+        },
+    );
+    assert!(
+        h.state().panels.command,
+        "its place among them tells it apart"
+    );
+    let beyond = drive::Target {
+        nth: Some(7),
+        ..words("critical path")
+    };
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: beyond,
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        why,
+        "2 parts say \u{201c}critical path\u{201d}, numbered from 0: there is no number 7"
+    );
+
+    // Words that are a part of what one part says name it, when no part says just that.
+    h.state_mut().panels.overview = false;
+    done(&mut h, &driver, press("Analysis"));
+    let reply = done(&mut h, &driver, press("build over"));
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Build Overview\u{201d}")
+    );
+    assert!(h.state().panels.overview);
+
+    let why = not_done(&mut h, &driver, press("a part that is not there"));
+    assert_eq!(
+        why,
+        "no part says \u{201c}a part that is not there\u{201d}: look for what the window has"
+    );
+    let knob = drive::Target {
+        role: Some("knob".to_owned()),
+        ..words("Open")
+    };
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: knob,
+            how: drive::Press::Part,
+        },
+    );
+    assert!(
+        why.starts_with("knob is not a kind of part: the kinds are button, label, link, "),
+        "{why}"
+    );
+}
+
+/// A program's press does what a person's does: on a button, with the pointer, and at a place
+/// on the timeline.
+#[test]
+fn a_press_does_what_a_persons_press_does() {
+    let (mut h, driver) = driven(ready());
+    assert!(!h.state().panels.cp);
+    let reply = done(&mut h, &driver, press("Critical path"));
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    assert!(reply.went_through(), "{reply:?}");
+    assert!(
+        h.state().panels.cp,
+        "the press opens the Critical Path window"
+    );
+    h.state_mut().panels.cp = false;
+    // a worker thread works out what each step would save, however long that takes it
+    settle(&mut h);
+
+    // With the pointer, at the middle of the part.
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: words("Build timeline"),
+            how: drive::Press::Pointer,
+        },
+    );
+    assert!(h.state().panels.command);
+    h.state_mut().panels.command = false;
+    h.run();
+
+    // A menu opens, and what it holds can then be pressed.
+    done(&mut h, &driver, press("Analysis"));
+    let why = not_done(&mut h, &driver, press("Retried actions (0)"));
+    assert_eq!(
+        why,
+        "button \u{201c}Retried actions (0)\u{201d} is disabled: it takes no press now"
+    );
+    done(&mut h, &driver, press("Longest actions"));
+    assert!(h.state().panels.longest);
+    h.state_mut().panels.longest = false;
+    h.run();
+
+    // A place on the timeline: the bar of an action.
+    let link = action_named(h.state(), "cxx_link");
+    let at = middle_of_bar(h.state(), link);
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: drive::Target {
+                at: Some(at),
+                ..drive::Target::default()
+            },
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some(format!("pressed the place {},{}", at[0], at[1]).as_str())
+    );
+    assert_eq!(h.state().selected, Some(link));
+    h.state_mut().detail = None;
+    h.run();
+
+    // The second button opens the timeline's menu there.
+    assert!(h.state().ctx_menu.is_none());
+    done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: drive::Target {
+                at: Some(at),
+                ..drive::Target::default()
+            },
+            how: drive::Press::Right,
+        },
+    );
+    assert!(
+        matches!(h.state().ctx_menu, Some((action, _)) if action == link),
+        "a press of the second button opens the menu of the action there"
+    );
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: drive::Target {
+                at: Some([5000.0, 40.0]),
+                ..drive::Target::default()
+            },
+            how: drive::Press::Part,
+        },
+    );
+    assert_eq!(
+        why,
+        "the place 5000,40 is not inside the window: there is nothing to press at 5000,40"
+    );
+}
+
+/// Text goes into the box that is named, or into the one that has the keyboard, as typing does.
+#[test]
+fn typing_into_the_find_box_filters_the_actions() {
+    let (mut h, driver) = driven(ready());
+    let typing =
+        |text: &str, target: Option<drive::Target>, keep: bool, enter: bool| Request::Type {
+            target,
+            text: text.to_owned(),
+            keep,
+            enter,
+        };
+    let why = not_done(&mut h, &driver, typing("link", None, false, false));
+    assert_eq!(
+        why,
+        "no text box has the keyboard: name the one to type into with --into"
+    );
+
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "cmd+f".to_owned(),
+        },
+    );
+    assert!(h.state().find_open, "the key opens the Find box");
+    let reply = done(&mut h, &driver, typing("LINK", None, false, false));
+    assert_eq!(
+        reply.says(),
+        Some(
+            "typed \u{201c}LINK\u{201d} into text box \u{201c}substring, or a digest \
+             prefix\u{201d}"
+        )
+    );
+    assert_eq!(h.state().filter, "LINK");
+    let link = action_named(h.state(), "cxx_link");
+    assert_eq!(h.state().match_list, [link], "the text filters the actions");
+
+    // What is typed takes the place of what the box holds.
+    let find_box = words("substring, or a digest prefix");
+    done(
+        &mut h,
+        &driver,
+        typing("rustc", Some(find_box.clone()), false, false),
+    );
+    assert_eq!(h.state().filter, "rustc");
+    // Or it is added to it.
+    done(
+        &mut h,
+        &driver,
+        typing(" emit", Some(find_box.clone()), true, false),
+    );
+    assert_eq!(h.state().filter, "rustc emit");
+    let parts = look(&mut h, &driver);
+    let held = parts
+        .iter()
+        .find(|part| part.role == "text box")
+        .expect("the Find box is a part");
+    assert_eq!(held.holds.as_deref(), Some("rustc emit"));
+    assert_eq!(held.hint.as_deref(), Some("substring, or a digest prefix"));
+    assert!(held.is.contains(&"has the keyboard".to_owned()), "{held:?}");
+
+    // Enter after the text does what Enter does in the box: it goes to the first match.
+    done(
+        &mut h,
+        &driver,
+        typing("genrule", Some(find_box), false, true),
+    );
+    let genrule = action_named(h.state(), "genrule");
+    assert_eq!(h.state().selected, Some(genrule));
+    assert!(!h.state().find_open);
+
+    let button = drive::Target {
+        role: Some("button".to_owned()),
+        ..words("Critical path")
+    };
+    let why = not_done(&mut h, &driver, typing("x", Some(button), false, false));
+    assert_eq!(
+        why,
+        "button \u{201c}Critical path\u{201d} is not a text box: text is typed into one"
+    );
+}
+
+/// A key does what the key does at the window, with the keys that are held while it is
+/// pressed.
+#[test]
+fn a_key_closes_the_popups() {
+    let mut app = ready();
+    app.panels.cp = true;
+    app.panels.command = true;
+    let (mut h, driver) = driven(app);
+    let key = |keys: &str| Request::Key {
+        keys: keys.to_owned(),
+    };
+    // Escape alone closes none of them.
+    done(&mut h, &driver, key("escape"));
+    assert!(h.state().panels.cp && h.state().panels.command);
+    let reply = done(&mut h, &driver, key("Shift+Escape"));
+    assert_eq!(reply.says(), Some("pressed Shift+Escape"));
+    assert!(!h.state().panels.cp && !h.state().panels.command);
+    assert!(
+        !h.ctx.input(|input| input.modifiers.shift),
+        "the key that was held is let go once the request is done"
+    );
+
+    // Several keys, one after another.
+    done(&mut h, &driver, press("Critical path"));
+    done(&mut h, &driver, key("shift+esc ?"));
+    assert!(!h.state().panels.cp, "the first key closes the popups");
+    assert!(
+        h.state().panels.help,
+        "and the second opens the page of keys"
+    );
+
+    assert_eq!(
+        not_done(&mut h, &driver, key("hyper+f")),
+        "hyper is not a key to hold: those are cmd, ctrl, shift and alt"
+    );
+    let why = not_done(&mut h, &driver, key("cmd+anykey"));
+    assert!(why.starts_with("anykey is not a key: "), "{why}");
+}
+
+/// The timeline is drawn, so it has no parts to press: an action is selected by its name, and
+/// a stretch of time is shown by its two ends.
+#[test]
+fn select_and_show_move_the_timeline() {
+    let (mut h, driver) = driven(ready());
+    let link = action_named(h.state(), "cxx_link");
+    let name = h.state().tr.names[h.state().tr.acts[link].name as usize].clone();
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "CXX_LINK".to_owned(),
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some(format!("selected {name}, which starts at 0.000 s and takes 0.001 s").as_str())
+    );
+    assert_eq!(h.state().selected, Some(link));
+    assert!(
+        h.state().detail.is_some(),
+        "its details open, as on a click"
+    );
+    let state = done(&mut h, &driver, Request::State);
+    assert_eq!(
+        state.result["selected"]["action"].as_str(),
+        Some(name.as_str())
+    );
+    assert_eq!(state.result["selected"]["seconds"].as_f64(), Some(0.0008));
+    assert_eq!(state.result["showing"].as_str(), Some("command"));
+    assert_eq!(state.result["command"]["id"].as_str(), Some("aaaa-bbbb"));
+    assert_eq!(state.result["command"]["actions"].as_u64(), Some(3));
+    assert_eq!(state.result["at_rest"].as_bool(), Some(true));
+    assert_eq!(
+        state.result["windows"][0].as_str(),
+        Some(name.as_str()),
+        "the popups that are open are told by their titles: {state:?}"
+    );
+
+    // The whole name is taken before a part of one.
+    let genrule = action_named(h.state(), "genrule");
+    let whole = h.state().tr.names[h.state().tr.acts[genrule].name as usize].clone();
+    done(&mut h, &driver, Request::Select { action: whole });
+    assert_eq!(h.state().selected, Some(genrule));
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "(".to_owned(),
+        },
+    );
+    assert!(
+        why.starts_with("3 actions have \u{201c}(\u{201d} in their names, among them ")
+            && why.ends_with(": give more of the name"),
+        "{why}"
+    );
+    assert_eq!(
+        h.state().selected,
+        Some(genrule),
+        "nothing else is selected"
+    );
+    assert_eq!(
+        not_done(
+            &mut h,
+            &driver,
+            Request::Select {
+                action: "clang".to_owned(),
+            },
+        ),
+        "no action has \u{201c}clang\u{201d} in its name"
+    );
+
+    done(
+        &mut h,
+        &driver,
+        Request::Show {
+            from: 0.0002,
+            to: 0.0005,
+        },
+    );
+    let app = h.state();
+    assert!((app.t_left - 200.0).abs() < 1e-6, "{}", app.t_left);
+    assert!(
+        (app.upp - 300.0 / f64::from(app.canvas_w)).abs() < 1e-9,
+        "{} over {}",
+        app.upp,
+        app.canvas_w
+    );
+    let state = done(&mut h, &driver, Request::State);
+    let in_view = &state.result["in_view"];
+    assert!((in_view["from_s"].as_f64().unwrap() - 0.0002).abs() < 1e-9);
+    assert!((in_view["to_s"].as_f64().unwrap() - 0.0005).abs() < 1e-9);
+
+    let why = not_done(&mut h, &driver, Request::Show { from: 5.0, to: 1.0 });
+    assert_eq!(
+        why,
+        "show wants two times in seconds from the start, the earlier one first: not 5 and 1"
+    );
+}
+
+/// The words the window drew over everything else in its last frame, each with where it is.
+fn drawn_over(h: &egui_kittest::Harness<'_, gui::Ready>) -> Vec<(String, egui::Rect)> {
+    fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+            )),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &h.output().shapes {
+        texts(&clipped.shape, &mut out);
+    }
+    out
+}
+
+/// The frames a program's notes put around things in the window's last frame: the rectangles
+/// that are drawn two points thick and not filled.
+fn frames(h: &egui_kittest::Harness<'_, gui::Ready>) -> Vec<egui::Rect> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect)
+                if rect.stroke.width == 2.0 && rect.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A program shows the person at the window what to look at: a frame around it, and a note
+/// beside it.
+#[test]
+fn point_draws_a_note_and_unpoint_removes_it() {
+    let (mut h, driver) = driven(ready());
+    let note = "Start here: the longest chain of actions.";
+    let noted = |h: &egui_kittest::Harness<'_, gui::Ready>, note: &str| {
+        drawn_over(h)
+            .into_iter()
+            .find(|(text, _)| text == note)
+            .map(|(_, at)| at)
+    };
+    assert!(noted(&h, note).is_none());
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: note.to_owned(),
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some("left a note at button \u{201c}Critical path\u{201d}")
+    );
+    h.run();
+    let parts = look(&mut h, &driver);
+    let [left, top, width, height] = part(&parts, "button", "Critical path").rect;
+    let button = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+    let card = noted(&h, note).expect("the note is drawn");
+    assert!(
+        card.top() > button.bottom()
+            && card.top() < button.bottom() + 40.0
+            && (card.left() - button.left()).abs() < 20.0,
+        "the note is under what it is about: {card:?} and {button:?}"
+    );
+    assert!(
+        frames(&h)
+            .iter()
+            .any(|frame| frame.contains_rect(button) && frame.width() < button.width() + 12.0),
+        "a frame is drawn around the button: {:?} around {button:?}",
+        frames(&h)
+    );
+    // It is drawn in every frame, for as long as the part is there.
+    h.run();
+    assert!(noted(&h, note).is_some());
+    let state = done(&mut h, &driver, Request::State);
+    assert_eq!(
+        state.result["notes"][0]["at"].as_str(),
+        Some("button \u{201c}Critical path\u{201d}")
+    );
+    assert_eq!(state.result["notes"][0]["note"].as_str(), Some(note));
+
+    // A second note at the same part takes the place of the first.
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: "Then this.".to_owned(),
+        },
+    );
+    h.run();
+    assert!(noted(&h, note).is_none() && noted(&h, "Then this.").is_some());
+
+    // The selected action on the timeline, and a place.
+    let selection = drive::Target {
+        selection: true,
+        ..drive::Target::default()
+    };
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: selection.clone(),
+            note: "This one.".to_owned(),
+        },
+    );
+    assert!(why.starts_with("no action is selected"), "{why}");
+    done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "cxx_link".to_owned(),
+        },
+    );
+    h.state_mut().detail = None;
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: selection,
+            note: "This one.".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                at: Some([700.0, 600.0]),
+                ..drive::Target::default()
+            },
+            note: "And here.".to_owned(),
+        },
+    );
+    h.run();
+    let link = action_named(h.state(), "cxx_link");
+    let [x, y] = middle_of_bar(h.state(), link);
+    assert!(
+        frames(&h)
+            .iter()
+            .any(|frame| frame.contains(egui::pos2(x, y)) && frame.height() < 40.0),
+        "a frame is drawn around the selected action's bar at {x},{y}: {:?}",
+        frames(&h)
+    );
+    assert!(noted(&h, "This one.").is_some() && noted(&h, "And here.").is_some());
+
+    // A note goes when what it is at goes.
+    h.state_mut().clear_selection();
+    h.run();
+    assert!(noted(&h, "This one.").is_none());
+    assert!(noted(&h, "And here.").is_some() && noted(&h, "Then this.").is_some());
+
+    let reply = done(&mut h, &driver, Request::Unpoint);
+    assert_eq!(reply.says(), Some("took 2 notes away"));
+    h.run();
+    assert!(noted(&h, "And here.").is_none() && noted(&h, "Then this.").is_none());
+    let state = done(&mut h, &driver, Request::State);
+    assert!(state.result["notes"].as_array().unwrap().is_empty());
+}
+
+/// A program waits for the window instead of guessing how long something takes.
+#[test]
+fn wait_answers_when_the_text_shows_and_fails_when_the_time_is_up() {
+    let (mut h, driver) = driven(ready());
+    let wait = |text: Option<&str>, gone: Option<&str>, seconds: f64| Request::Wait {
+        text: text.map(str::to_owned),
+        gone: gone.map(str::to_owned),
+        seconds: Some(seconds),
+    };
+    // What is on screen already is not waited for.
+    let reply = done(&mut h, &driver, wait(Some("build TIMELINE"), None, 30.0));
+    assert_eq!(
+        reply.says(),
+        Some("\u{201c}build TIMELINE\u{201d} is on screen")
+    );
+    let reply = done(&mut h, &driver, wait(None, None, 30.0));
+    assert_eq!(reply.says(), Some("the window is at rest"));
+
+    // What comes later is.
+    let answer = driver.submit(wait(Some("dependency-model duration"), None, 30.0));
+    h.run_steps(3);
+    assert!(answer.try_recv().is_err(), "the text is not on screen yet");
+    h.state_mut().panels.cp = true;
+    h.run_steps(3);
+    let reply = answer.try_recv().expect("the text is on screen now");
+    assert!(reply.ok, "{reply:?}");
+
+    // And what goes.
+    let answer = driver.submit(wait(None, Some("dependency-model duration"), 30.0));
+    h.run_steps(3);
+    assert!(answer.try_recv().is_err(), "the text is still on screen");
+    h.state_mut().panels.cp = false;
+    h.run_steps(3);
+    let reply = answer.try_recv().expect("the text is gone now");
+    assert_eq!(
+        reply.says(),
+        Some("\u{201c}dependency-model duration\u{201d} is gone")
+    );
+
+    let why = not_done(&mut h, &driver, wait(Some("no such words"), None, 0.05));
+    assert_eq!(
+        why,
+        "the time is up: \u{201c}no such words\u{201d} is not on screen"
+    );
+    let why = not_done(&mut h, &driver, wait(None, Some("Build timeline"), 0.05));
+    assert_eq!(
+        why,
+        "the time is up: \u{201c}Build timeline\u{201d} is still on screen"
+    );
+}
+
+/// A press that the window could not get to in time is not made when it gets to it: nothing
+/// happens to a window long after a program asked for it.
+#[test]
+fn a_request_that_expired_is_not_carried_out() {
+    let (mut h, driver) = driven(ready());
+    // no time at all is up by the frame that would have taken it up
+    let late = driver.submit_within(press("Critical path"), Duration::ZERO);
+    h.run_steps(6);
+    assert!(!h.state().panels.cp, "the press was not made");
+    assert!(
+        late.try_recv().is_err(),
+        "nobody waits for an answer to it any more"
+    );
+    // The window goes on to what is asked next.
+    done(&mut h, &driver, press("Critical path"));
+    assert!(h.state().panels.cp);
+
+    // A request that is under way as its time runs out is given up, and says so.
+    let slow = driver.submit_within(
+        Request::Wait {
+            text: Some("words that never show".to_owned()),
+            gone: None,
+            seconds: Some(100.0),
+        },
+        Duration::from_millis(500),
+    );
+    h.step();
+    assert!(slow.try_recv().is_err(), "it is under way");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reply = loop {
+        h.step();
+        if let Ok(reply) = slow.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the window did not answer");
+    };
+    assert_eq!(
+        reply.error.as_deref(),
+        Some("it took too long: the window may have stopped drawing")
+    );
+}
+
+/// `--double` presses twice within one frame, and the window takes that for a double click.
+/// On the bar of what the critical path is made of, a double click brings all of the bar
+/// back into view, and one click does not.
+#[test]
+fn two_presses_in_one_frame_are_a_double_click() {
+    let mut app = ready_over("chain");
+    app.panels.cp = true;
+    let (mut h, driver) = driven(app);
+    let bar = "Counter composition of the critical path";
+    let pressed = |how: drive::Press| Request::Click {
+        target: words(bar),
+        how,
+    };
+    // a part of the bar is in view, as after the wheel was turned over it
+    let a_part = Some(1_000.0);
+    h.state_mut().cp_shares_view.vw = a_part;
+    h.run();
+
+    let reply = done(&mut h, &driver, pressed(drive::Press::Part));
+    assert_eq!(
+        reply.says(),
+        Some(format!("pressed part \u{201c}{bar}\u{201d} with the pointer").as_str())
+    );
+    assert_eq!(
+        h.state().cp_shares_view.vw,
+        a_part,
+        "one click fits nothing"
+    );
+
+    let reply = done(&mut h, &driver, pressed(drive::Press::Double));
+    assert_eq!(
+        reply.says(),
+        Some(format!("pressed part \u{201c}{bar}\u{201d} twice with the pointer").as_str())
+    );
+    assert_eq!(
+        h.state().cp_shares_view.vw,
+        None,
+        "a double click brings the whole bar back into view"
+    );
+}
+
+/// One request is carried out at a time, in the order they were asked in.
+#[test]
+fn requests_are_carried_out_one_at_a_time_in_order() {
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    let asked = driver.submit(Request::State);
+    let mut answers = Vec::new();
+    for _ in 0..40 {
+        h.step();
+        if let Ok(reply) = pressed.try_recv() {
+            answers.push(("press", reply));
+        }
+        if let Ok(reply) = asked.try_recv() {
+            answers.push(("state", reply));
+        }
+    }
+    let order: Vec<&str> = answers.iter().map(|(asked, _)| *asked).collect();
+    assert_eq!(order, ["press", "state"]);
+    assert_eq!(
+        answers[1].1.result["windows"][0].as_str(),
+        Some("Critical Path"),
+        "what was asked second is answered once the first is done"
+    );
+}
+
+/// A window says which window it is: `retrace ctl windows` lists what this answers with.
+#[test]
+fn a_window_says_which_it_is() {
+    let (mut h, driver) = driven(ready());
+    let hello = done(&mut h, &driver, Request::Hello).result;
+    assert_eq!(hello["program"].as_str(), Some("retrace"));
+    assert_eq!(hello["protocol"].as_u64(), Some(u64::from(drive::PROTOCOL)));
+    assert_eq!(hello["pid"].as_u64(), Some(u64::from(std::process::id())));
+    // what the title bar says of the command on screen, as the window was told it
+    let title = h.state().title();
+    assert!(
+        title.starts_with("retrace \u{2014} aaaa-bbbb \u{2014} "),
+        "{title}"
+    );
+    assert_eq!(hello["title"].as_str(), Some(title.as_str()));
+    assert_eq!(hello["showing"].as_str(), Some("command"));
+
+    // The window is told another title, as it is when another command is opened in it.
+    let another = "retrace \u{2014} another command";
+    h.ctx
+        .send_viewport_cmd(egui::ViewportCommand::Title(another.to_owned()));
+    h.run();
+    let hello = done(&mut h, &driver, Request::Hello).result;
+    assert_eq!(hello["title"].as_str(), Some(another));
+    let seen = done(
+        &mut h,
+        &driver,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: Some(1),
+        },
+    )
+    .look()
+    .expect("a look answers with the window");
+    assert_eq!(seen.windows[0].title, another);
+
+    // The build is read in the background from the first time a program asks which window
+    // this is, and is in the answer once it is known.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let hello = done(&mut h, &driver, Request::Hello).result;
+        if hello["version"].is_string() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the build was never known: {hello:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A program is told of what is inside the window, so every popup of a window that can be
+/// driven is drawn inside it, whatever the settings say.
+#[test]
+fn popups_are_inside_the_window_while_it_can_be_driven() {
+    let mut app = ready();
+    app.native_popups = true;
+    app.panels.cp = true;
+    let (mut h, driver) = driven(app);
+    let parts = look(&mut h, &driver);
+    let [left, top, ..] = part(&parts, "window", "Critical Path").rect;
+    assert!(
+        parts.iter().any(|part| part.text.starts_with("2 steps")),
+        "the popup's parts are parts of the window"
+    );
+    // It first appears clear of the menu bar, for whoever is being shown around.
+    let [.., bar_top, _, bar_height] = part(&parts, "button", "Critical path").rect;
+    assert!(
+        top > bar_top + bar_height && (left - 80.0).abs() < 4.0 && (top - 80.0).abs() < 4.0,
+        "the popup is at {left},{top}"
+    );
+    // The View menu says so, and cannot be told otherwise.
+    done(&mut h, &driver, press("View"));
+    let parts = look(&mut h, &driver);
+    let inside = part(&parts, "checkbox", "Popups inside main window");
+    assert_eq!(inside.is, ["disabled", "checked"]);
+    assert!(h.state().native_popups, "the setting itself is left alone");
+    // What the last frame made a window of its own for: nothing.
+    let own_windows = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.ctx
+            .data(|data| data.get_temp::<Vec<egui::ViewportId>>(egui::Id::new("open_popups_prev")))
+            .unwrap_or_default()
+            .len()
+    };
+    assert_eq!(own_windows(&h), 0);
+
+    // Once "Stop it" was pressed, the popup is a window of its own again, as the setting
+    // has it, and the View menu can be told otherwise.
+    use egui::accesskit::Role;
+    h.get_by_role_and_label(Role::Button, "Stop it").click();
+    h.run();
+    assert_eq!(own_windows(&h), 1);
+    if h.query_by_role_and_label(Role::CheckBox, "Popups inside main window")
+        .is_none()
+    {
+        h.get_by_role_and_label(Role::Button, "View").click();
+        h.run();
+    }
+    let inside = h.get_by_role_and_label(Role::CheckBox, "Popups inside main window");
+    assert!(!inside.accesskit_node().is_disabled());
+    assert_eq!(
+        inside.accesskit_node().toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+}
+
+// ---- what a program may not cause ----
+
+/// Everything retrace does that acts outside its window.
+const OUTSIDE: [Outside; 9] = [
+    Outside::AskRecord,
+    Outside::FetchLog,
+    Outside::LookUp,
+    Outside::StartRun,
+    Outside::Remove,
+    Outside::ChooseFile,
+    Outside::Copy,
+    Outside::OpenLink,
+    Outside::ChangeSettings,
+];
+
+/// What the window says when it does not do `outside`.
+fn refusal(outside: Outside) -> String {
+    Refused(outside).to_string()
+}
+
+/// What the window's last frame handed the system to copy or to open.
+fn handed_over<'a>(h: &'a egui_kittest::Harness<'_, gui::Ready>) -> &'a [egui::OutputCommand] {
+    &h.output().platform_output.commands
+}
+
+/// Asks the window for `request` as [`ask`] does, and checks in every frame on the way that
+/// the window hands the system nothing to copy or to open.
+fn ask_handing_nothing_over(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let answer = driver.submit(request);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        h.step();
+        assert_eq!(handed_over(h), [], "a program caused this");
+        if let Ok(reply) = answer.try_recv() {
+            return reply;
+        }
+    }
+    panic!("the window did not answer");
+}
+
+/// Nothing that acts outside the window happens while the window is in a program's hands:
+/// while it carries out a request that acts on it, and for a moment after. A request that only
+/// looks puts it in nobody's hands.
+#[test]
+fn what_acts_outside_the_window_is_refused_while_the_window_is_in_a_programs_hands() {
+    let (mut h, driver) = driven(ready());
+    let may = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        OUTSIDE.map(|outside| gui::driver::may(&h.ctx, outside))
+    };
+    let allowed = OUTSIDE.map(|_| Ok(()));
+    let refused = OUTSIDE.map(|outside| Err(Refused(outside)));
+    assert_eq!(may(&h), allowed, "no program has acted on the window");
+    assert!(!gui::driver::in_hands(&h.ctx));
+
+    // A program that looks, waits or leaves a note has not acted on the window.
+    let place = drive::Target {
+        at: Some([700.0, 500.0]),
+        ..drive::Target::default()
+    };
+    for request in [
+        Request::Hello,
+        Request::State,
+        Request::Look {
+            within: None,
+            find: None,
+            all: false,
+            max: None,
+        },
+        Request::Wait {
+            text: None,
+            gone: None,
+            seconds: None,
+        },
+        Request::Point {
+            target: place.clone(),
+            note: "a note".to_owned(),
+        },
+        Request::Unpoint,
+    ] {
+        done(&mut h, &driver, request.clone());
+        assert_eq!(may(&h), allowed, "{request:?}");
+    }
+
+    // One that presses has, and the window stays in its hands for a moment after.
+    done(&mut h, &driver, press("Critical path"));
+    assert!(gui::driver::in_hands(&h.ctx));
+    assert_eq!(may(&h), refused);
+    // That moment over, the window is the person's again.
+    let driver = driver.hands_off(Duration::ZERO);
+    assert!(!gui::driver::in_hands(&h.ctx));
+    assert_eq!(may(&h), allowed);
+
+    // While a request that acts is carried out the window is in the program's hands, however
+    // short the moment after. What was refused on the way is in the answer, each kind once.
+    let answer = driver.submit(press("Build timeline"));
+    h.step();
+    assert!(answer.try_recv().is_err(), "the press is under way");
+    assert_eq!(may(&h), refused);
+    assert_eq!(may(&h), refused);
+    let reply = loop {
+        h.step();
+        if let Ok(reply) = answer.try_recv() {
+            break reply;
+        }
+    };
+    assert!(reply.ok && !reply.went_through());
+    assert_eq!(reply.refused, OUTSIDE.map(refusal));
+    assert_eq!(may(&h), allowed);
+    let reply = done(&mut h, &driver, press("Build timeline"));
+    assert!(
+        reply.went_through(),
+        "what was refused before is not in a later answer: {reply:?}"
+    );
+
+    // Every kind of request that acts on the window puts it in a program's hands, whether or
+    // not the window could do what was asked.
+    for request in [
+        press("Critical path"),
+        Request::Hover {
+            target: place.clone(),
+        },
+        Request::Type {
+            target: None,
+            text: "text".to_owned(),
+            keep: false,
+            enter: false,
+        },
+        Request::Key {
+            keys: "f9".to_owned(),
+        },
+        Request::Open {
+            what: "what names nothing".to_owned(),
+        },
+        Request::Select {
+            action: "cxx_link".to_owned(),
+        },
+        Request::Show {
+            from: 0.0002,
+            to: 0.0005,
+        },
+    ] {
+        // a window that nothing has acted on, which stays in a program's hands for an hour
+        // once something has
+        let (mut h, driver) = driven(ready());
+        let driver = driver.hands_off(Duration::from_secs(3600));
+        assert_eq!(may(&h), allowed, "before {request:?}");
+        ask(&mut h, &driver, request.clone());
+        assert_eq!(may(&h), refused, "after {request:?}");
+    }
+}
+
+/// Resting the pointer on a part brings up what the window has to say about it. The answer
+/// comes once that is on screen, so that a look right after it lists it.
+#[test]
+fn hover_rests_the_pointer_until_the_window_says_more_about_the_part() {
+    let (mut h, driver) = driven(ready());
+    let says = "Startup, analysis, actions and installation on one recorded clock";
+    assert!(h.query_by_label(says).is_none());
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+    );
+    assert_eq!(
+        reply.says(),
+        Some("pointed the mouse at button \u{201c}Build timeline\u{201d}")
+    );
+    // on screen as the answer comes, with no frame drawn since
+    h.get_by_label(says);
+    let found = looking(&mut h, &driver, None, Some("recorded clock"));
+    assert_eq!(found.len(), 1, "{found:?}");
+
+    // The pointer stays for as long as the program only looks. It goes when the program next
+    // acts, and what the window said about the part goes with it: nothing is left on screen
+    // for as long as the person leaves the mouse alone.
+    let a_key = || Request::Key {
+        keys: "f9".to_owned(),
+    };
+    let pointer =
+        |h: &egui_kittest::Harness<'_, gui::Ready>| h.ctx.input(|input| input.pointer.latest_pos());
+    done(&mut h, &driver, Request::State);
+    h.run();
+    h.get_by_label(says);
+    assert!(pointer(&h).is_some());
+    done(&mut h, &driver, a_key());
+    h.run();
+    assert!(
+        h.query_by_label(says).is_none(),
+        "what the window said about the part is gone"
+    );
+    assert_eq!(pointer(&h), None);
+
+    // A pointer that the person has moved since is the person's: it stays where it is.
+    done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+    );
+    let theirs = egui::pos2(700.0, 500.0);
+    h.hover_at(theirs);
+    h.run();
+    done(&mut h, &driver, a_key());
+    h.run();
+    assert_eq!(pointer(&h), Some(theirs));
+
+    // A request that is answered within the frame it is asked in takes the pointer away
+    // too: the window asks for the frame that does it, with nothing else to draw it for.
+    // The strip has nothing to say later either: the window is not in the program's hands
+    // for a moment after.
+    let driver = driver.hands_off(Duration::ZERO);
+    done(
+        &mut h,
+        &driver,
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+    );
+    settle(&mut h);
+    h.get_by_label(says);
+    assert!(!h.ctx.has_requested_repaint(), "the window is at rest");
+    done(&mut h, &driver, Request::Show { from: 1.0, to: 2.0 });
+    assert!(
+        h.ctx.has_requested_repaint(),
+        "the window draws again, to take the pointer away"
+    );
+    settle(&mut h);
+    assert!(h.query_by_label(says).is_none());
+    assert_eq!(pointer(&h), None);
+}
+
+/// What the made-up way to run a command says of a run that it started.
+fn a_made_up_run() -> retrace::rerun::Started {
+    retrace::rerun::Started {
+        says: "A machine is running it.".to_owned(),
+        link: Some("https://example.com/runs/1".to_owned()),
+    }
+}
+
+/// The build of the tests of running a command again, with the window that runs it open and a
+/// made-up way to run it. That way counts nothing: tests can run in one process, and the
+/// count that [`made_up_runner`] keeps is then that of every test that starts a run with it.
+fn ready_to_run_again() -> gui::Ready {
+    ready_to_run_again_by(retrace::rerun::Runner {
+        start: |_, _, _| Ok(a_made_up_run()),
+        ..made_up_runner()
+    })
+}
+
+/// The build of [`ready_to_run_again`], with `runner` as its way to run the command.
+fn ready_to_run_again_by(runner: retrace::rerun::Runner) -> gui::Ready {
+    let mut app = ready_without_a_graph(&["buck2", "build", "root//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    app
+}
+
+/// Starting a run is a person's to ask for: a program's press of the button starts nothing.
+#[test]
+fn a_program_starts_no_run() {
+    // the runs that this test's own way to run the command was asked to start
+    static STARTED: AtomicU64 = AtomicU64::new(0);
+    let counted = retrace::rerun::Runner {
+        start: |_, _, _| {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            Ok(a_made_up_run())
+        },
+        ..made_up_runner()
+    };
+    let (mut h, driver) = driven(ready_to_run_again_by(counted));
+    let driver = driver.hands_off(Duration::ZERO);
+    let start = "Run it on a machine of its own";
+
+    let reply = done(&mut h, &driver, press(start));
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::StartRun)]);
+    assert_eq!(STARTED.load(Ordering::SeqCst), 0, "nothing was started");
+    h.get_by_label(&refusal(Outside::StartRun));
+    assert!(h.query_by_label("A machine is running it.").is_none());
+    assert!(
+        h.query_by_label_contains("It may have started all the same")
+            .is_none(),
+        "it did not start, and the window does not say that it may have"
+    );
+
+    // The person at the window presses the same button.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, start)
+        .click();
+    settle(&mut h);
+    assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+    h.get_by_label("A machine is running it.");
+}
+
+/// Whatever leads to it, a window in a program's hands hands the system nothing to copy and
+/// no link to open. A person's own press does both.
+#[test]
+fn a_copy_and_a_link_are_taken_out_of_what_the_window_hands_the_system() {
+    let (mut h, driver) = driven(ready_to_run_again());
+    let driver = driver.hands_off(Duration::ZERO);
+    // a run that a person started has a link to follow
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    let link = "https://example.com/runs/1";
+
+    let reply = ask_handing_nothing_over(&mut h, &driver, press(gui::rerun_ui::COPY));
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+    assert_eq!(
+        h.state().toast.as_ref().map(|(said, _)| said.clone()),
+        Some(refusal(Outside::Copy)),
+        "the window says so where it says what it has just done"
+    );
+    let a_link = drive::Target {
+        role: Some("link".to_owned()),
+        ..words(link)
+    };
+    let reply = ask_handing_nothing_over(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: a_link,
+            how: drive::Press::Part,
+        },
+    );
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::OpenLink)]);
+
+    // The person at the window presses the same two.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
+        .click();
+    h.step();
+    assert!(
+        matches!(handed_over(&h), [egui::OutputCommand::CopyText(script)] if script.contains("buck2")),
+        "{:?}",
+        handed_over(&h)
+    );
+    h.get_by_label(link).click();
+    h.step();
+    assert!(
+        matches!(handed_over(&h), [egui::OutputCommand::OpenUrl(opened)] if opened.url == link),
+        "{:?}",
+        handed_over(&h)
+    );
+}
+
+/// While the window is in a program's hands, the person at it is refused too: the window
+/// cannot tell their press from what a program's press led to. The strip says what was
+/// refused, and to do it again in a moment. A moment later it is done.
+#[test]
+fn the_person_is_refused_in_a_programs_hands_and_is_told_to_do_it_again() {
+    let (mut h, driver) = driven(ready_to_run_again());
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "f9".to_owned(),
+        },
+    );
+    assert!(gui::driver::in_hands(&h.ctx));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
+        .click();
+    h.step();
+    assert_eq!(handed_over(&h), [], "nothing is copied");
+    // the strip says so from the next frame on
+    h.step();
+    h.get_by_label(&format!(
+        "{} If that was you, do it again in a moment.",
+        refusal(Outside::Copy)
+    ));
+
+    let driver = driver.hands_off(Duration::ZERO);
+    assert!(!gui::driver::in_hands(&h.ctx));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY)
+        .click();
+    h.step();
+    assert!(
+        matches!(handed_over(&h), [egui::OutputCommand::CopyText(script)] if script.contains("buck2")),
+        "{:?}",
+        handed_over(&h)
+    );
+    drop(driver);
+}
+
+/// Removing from the local cache is a person's to ask for: a program's presses in the Local
+/// cache popup remove nothing.
+#[test]
+fn a_program_removes_nothing_from_the_local_cache() {
+    let cache = DemoCache::new();
+    let mut app = ready();
+    app.open.cache_dir = Some(cache.dir.clone());
+    app.open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    let (mut h, driver) = driven(app);
+    let driver = driver.hands_off(Duration::ZERO);
+    settle(&mut h);
+    h.get_by_label("12.2 MiB in 3 commands");
+    let all_there = |cache: &DemoCache| {
+        cache.has(CACHED_BUILD) && cache.has(CACHED_TEST) && cache.has(CACHED_OLD)
+    };
+
+    let reply = done(&mut h, &driver, press(&format!("Remove {CACHED_OLD}")));
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::Remove)]);
+    assert!(all_there(&cache), "nothing was removed");
+    h.get_by_label(&refusal(Outside::Remove));
+
+    // Asking whether to remove everything removes nothing yet. Saying yes would.
+    let reply = done(&mut h, &driver, press("Remove all\u{2026}"));
+    assert!(reply.went_through(), "{reply:?}");
+    let reply = done(&mut h, &driver, press("Remove them"));
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::Remove)]);
+    assert!(all_there(&cache), "nothing was removed");
+    h.get_by_label("12.2 MiB in 3 commands");
+
+    // A program may have the cache listed again: that removes nothing.
+    let reply = done(&mut h, &driver, press("Refresh"));
+    settle(&mut h);
+    assert!(reply.went_through(), "{reply:?}");
+
+    // The person at the window presses Remove.
+    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_OLD));
+    assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
+}
+
+/// A file dialog is the system's, not the window's: a program's press of Trace file… in the
+/// Open menu shows none.
+#[test]
+fn a_program_is_shown_no_file_dialog_from_the_open_menu() {
+    let (mut h, driver) = driven(ready());
+    done(&mut h, &driver, press("Open"));
+    let reply = done(&mut h, &driver, press("Trace file\u{2026}"));
+    assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
+    assert!(h.state().open.picking.is_none(), "no dialog is up");
+    assert_eq!(
+        h.state().toast.as_ref().map(|(said, _)| said.clone()),
+        Some(refusal(Outside::ChooseFile))
+    );
+}
+
+/// A build that came from `checkout`: the list of commands over it is of that checkout.
+fn ready_from(checkout: &DemoCheckout) -> gui::Ready {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .path = checkout
+        .root
+        .join("demo-trace.json")
+        .to_string_lossy()
+        .into_owned();
+    app
+}
+
+/// Nor does the list of commands show a program a file dialog.
+#[test]
+fn a_program_is_shown_no_file_dialog_from_the_list_of_commands() {
+    let checkout = DemoCheckout::new();
+    let mut app = ready_from(&checkout);
+    app.open.chooser = Some(gui::open::Chooser::at_utc(demo_now()));
+    let (mut h, driver) = driven(app);
+    settle(&mut h);
+    let in_the_list = drive::Target {
+        within: Some("Commands".to_owned()),
+        ..words("Log or trace file\u{2026}")
+    };
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Click {
+            target: in_the_list,
+            how: drive::Press::Part,
+        },
+    );
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
+    h.get_by_label(&refusal(Outside::ChooseFile));
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Log or trace file\u{2026}")
+            .accesskit_node()
+            .is_disabled(),
+        "no dialog is up: the button is not waiting for one"
+    );
+}
+
+/// Saving the Preferences writes the settings file and changes what retrace does from then
+/// on, the limit of its cache among it: a program's press of Save does neither.
+#[test]
+fn a_program_saves_no_preferences() {
+    let as_it_was = "[appearance]\nrow_height = 20.0\n";
+    let settings = SettingsFile::new(Some(as_it_was));
+    let (mut h, driver) = driven(ready());
+    let driver = driver.hands_off(Duration::ZERO);
+    settings.used_in(&h.ctx);
+    let put_in_use = settings_put_in_use().len();
+    done(&mut h, &driver, press("View"));
+    done(&mut h, &driver, press(gui::prefs_ui::ITEM));
+    // A program may change what the window shows: that changes nothing yet.
+    let reply = done(&mut h, &driver, press(IN_FLIGHT_STRIP));
+    assert!(reply.went_through(), "{reply:?}");
+
+    let reply = done(&mut h, &driver, press("Save"));
+    h.run();
+    assert_eq!(reply.refused, [refusal(Outside::ChangeSettings)]);
+    assert_eq!(
+        std::fs::read_to_string(&settings.file).unwrap(),
+        as_it_was,
+        "the settings file is as it was"
+    );
+    assert_eq!(
+        settings_put_in_use().len(),
+        put_in_use,
+        "no settings were put in use"
+    );
+    h.get_by_label(&refusal(Outside::ChangeSettings));
+    assert!(h.query_by_label("Saved, and in use from now on.").is_none());
+
+    // The person at the window presses Save.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Save")
+        .click();
+    h.run();
+    let saved = std::fs::read_to_string(&settings.file).unwrap();
+    assert!(saved.contains("concurrency_strip = false"), "{saved}");
+    assert_eq!(settings_put_in_use().len(), put_in_use + 1);
+    h.get_by_label("Saved, and in use from now on.");
+}
+
+/// The page that starts a report of a problem says that it copied only when it did: a
+/// program's press of its button copies nothing, and the page says why.
+#[test]
+fn a_program_copies_nothing_from_the_page_that_starts_a_report() {
+    let (mut h, driver) = driven(ready_over("chain"));
+    // the lines are copied once the page knows which build this is
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    let driver = driver.hands_off(Duration::ZERO);
+    done(&mut h, &driver, press(gui::help_menu::REPORT));
+    let reply = ask_handing_nothing_over(&mut h, &driver, press("Copy these lines"));
+    h.run();
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+    h.get_by_label(&refusal(Outside::Copy));
+    assert!(
+        h.query_by_label("Copied.").is_none(),
+        "the page does not say that it copied"
+    );
+
+    // The person at the window presses the same button.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Copy these lines")
+        .click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: aaaa-bbbb\n"), "{copied}");
+    h.run();
+    h.get_by_label("Copied.");
+    assert!(h.query_by_label(&refusal(Outside::Copy)).is_none());
+}
+
+/// Saving what an action ran shows a file dialog and writes a file, and copying it writes the
+/// clipboard: neither is done for a program.
+#[test]
+fn a_program_saves_and_copies_nothing_of_what_an_action_ran() {
+    let fixture = ExecutionFixture::create();
+    let (mut h, driver) = driven(fixture.ready());
+    let reply = done(&mut h, &driver, press("Save\u{2026}"));
+    assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
+    h.get_by_label(&refusal(Outside::ChooseFile));
+    assert!(h.query_by_label("Save in progress\u{2026}").is_none());
+
+    let reply = ask_handing_nothing_over(&mut h, &driver, press("Copy command"));
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+    assert_eq!(
+        h.state().toast.as_ref().map(|(said, _)| said.clone()),
+        Some(refusal(Outside::Copy)),
+        "the window does not say that it copied"
+    );
+}
+
+/// Asking the record of commands reaches another machine, so it is a person's to cause: a
+/// list of commands that a program had read is of this machine's logs, and a program's Enter
+/// in its box searches nothing.
+#[test]
+fn a_program_has_the_record_of_commands_asked_nothing() {
+    let checkout = DemoCheckout::new();
+    let (mut h, driver) = driven(ready_from(&checkout));
+    // one of the machines that the made-up record says its commands ran on
+    let elsewhere = "laptop: /data/checkout";
+    let only_here = format!(
+        "{} This list has this machine's commands only: Refresh it yourself for the rest.",
+        refusal(Outside::AskRecord)
+    );
+
+    // The list is read for the first time a moment after a program's press of a key.
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "f9".to_owned(),
+        },
+    );
+    h.state_mut().open.chooser =
+        Some(gui::open::Chooser::at_utc(demo_now()).asking(made_up_record));
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label_contains(elsewhere).is_none(),
+        "the record was not asked"
+    );
+    h.get_by_label("commands run in this checkout");
+    h.get_by_label(&only_here);
+
+    // The person at the window has it read again.
+    let driver = driver.hands_off(Duration::ZERO);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+        .click();
+    settle(&mut h);
+    h.get_by_label_contains(elsewhere);
+    assert!(h.query_by_label(&only_here).is_none());
+
+    // A program's Enter in the box searches nobody's commands.
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: Some(words(
+                "search commands, or paste a Command ID, a link or a path",
+            )),
+            text: "elsewhere".to_owned(),
+            keep: false,
+            enter: true,
+        },
+    );
+    settle(&mut h);
+    assert_eq!(reply.refused, [refusal(Outside::AskRecord)]);
+    h.get_by_label(&refusal(Outside::AskRecord));
+    assert!(
+        h.query_by_label_contains("of everyone's commands of the last")
+            .is_none(),
+        "nothing was searched"
+    );
+    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+
+    // The person's own Enter does.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("1 of everyone's commands of the last 7 days");
+    assert!(h.query_by_label(&refusal(Outside::AskRecord)).is_none());
+}
+
+/// The words that the strip of a window that can be driven has for no program yet.
+const CAN_BE_DRIVEN: &str = "A program that you run on this machine can drive this window.";
+
+/// What the strip says once "Stop it" was pressed.
+const NO_LONGER_DRIVEN: &str = "Programs can no longer drive this window.";
+
+/// Where the strip's "Stop it" button is.
+fn stop_it(h: &egui_kittest::Harness<'_, gui::Ready>) -> egui::Rect {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect()
+}
+
+/// A place in the window, as a request names one.
+fn place(x: f32, y: f32) -> drive::Target {
+    drive::Target {
+        at: Some([x, y]),
+        ..drive::Target::default()
+    }
+}
+
+/// The strip is the window's own, and so is its "Stop it". Whatever a program sends, however
+/// long and with whatever line breaks in it, the button is where it was, in the window, and
+/// is pressed. The strip says what a program last did only of a request that the window took
+/// up, and says what the program sent short, on one line and as the program's.
+#[test]
+fn stop_it_stays_where_it_is_and_the_strip_says_nothing_as_a_program_wrote_it() {
+    let (mut h, driver) = driven(ready());
+    let driver = driver.hands_off(Duration::ZERO);
+    let stop = stop_it(&h);
+    let bar = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .rect()
+    };
+    let under_the_strip = bar(&h);
+    h.get_by_label(CAN_BE_DRIVEN);
+
+    // Keys that are no keys, with the strip's own words among them: the window does not
+    // take the request up, and the strip says nothing of it.
+    let no_keys = format!("{}\n{NO_LONGER_DRIVEN}\n", "x".repeat(50_000));
+    let why = not_done(&mut h, &driver, Request::Key { keys: no_keys });
+    assert!(why.contains("is not a key"));
+    h.run();
+    h.get_by_label(CAN_BE_DRIVEN);
+    assert!(h.query_by_label_contains(NO_LONGER_DRIVEN).is_none());
+    assert_eq!(stop_it(&h), stop);
+
+    // A number of three hundred digits is said in a few.
+    done(
+        &mut h,
+        &driver,
+        Request::Show {
+            from: 0.0,
+            to: 1e300,
+        },
+    );
+    h.run();
+    h.get_by_label("A program drove this window. Last: it showed 0 s to 1000000000 s.");
+    assert_eq!(stop_it(&h), stop);
+
+    // A request that the window does take up: a great many keys, a line to each. It is
+    // under way for as long as it takes to press them all.
+    let under_way = driver.submit(Request::Key {
+        keys: "f13\n".repeat(16_000),
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label(&format!(
+        "A program is driving this window. Last: it pressed \u{201c}{}\u{2026}\u{201d}.",
+        "f13 ".repeat(10)
+    ));
+    assert_eq!(stop_it(&h), stop, "the button is where it was");
+    assert!(
+        h.ctx.viewport_rect().contains_rect(stop),
+        "and that is in the window: {stop:?}"
+    );
+    assert_eq!(
+        bar(&h),
+        under_the_strip,
+        "the strip is as tall as it was, on one line"
+    );
+
+    // The person presses it.
+    h.hover_at(stop.center());
+    h.step();
+    h.drag_at(stop.center());
+    h.step();
+    h.drop_at(stop.center());
+    h.run();
+    h.get_by_label(NO_LONGER_DRIVEN);
+    assert!(!gui::driver::can_be_driven(&h.ctx));
+    let reply = under_way
+        .try_recv()
+        .expect("what was under way is answered");
+    assert!(!reply.ok, "{reply:?}");
+}
+
+/// A program's pointer does not spoil the person's own press. With a button of the mouse
+/// down on "Stop it", a pointer that a program moved away would make the press no click,
+/// and a program that kept asking would keep the person from stopping it. Nothing of a
+/// program's goes in while the person's button is down.
+#[test]
+fn a_program_does_not_spoil_the_persons_press_on_stop_it() {
+    // Sixty frames a second: the button is down for a few of them, which is a click. Down
+    // for a second, it would be none.
+    let (mut h, driver) = driven_on(ready(), 1.0 / 60.0, 1.0);
+    let stop = stop_it(&h).center();
+    h.hover_at(stop);
+    h.run();
+    h.drag_at(stop);
+    h.step();
+
+    // The button is down. A program points the mouse at the middle of the window.
+    let hover = driver.submit(Request::Hover {
+        target: place(700.0, 600.0),
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(hover.try_recv().is_err(), "the program's request waits");
+
+    h.drop_at(stop);
+    h.run();
+    h.get_by_label(NO_LONGER_DRIVEN);
+    assert!(!gui::driver::can_be_driven(&h.ctx));
+    let reply = hover.try_recv().expect("answered as it was stopped");
+    assert_eq!(
+        reply.error.as_deref(),
+        Some("\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more")
+    );
+}
+
+/// The parts that `look` says have the keyboard, by their kinds.
+fn have_the_keyboard(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+) -> Vec<String> {
+    look(h, driver)
+        .into_iter()
+        .filter(|part| part.is.contains(&"has the keyboard".to_owned()))
+        .map(|part| part.role)
+        .collect()
+}
+
+/// What a program gave the keyboard to does not keep it once the window is out of the
+/// program's hands: the person's next Space or Enter would press it as the person's own.
+/// A text box keeps it, for what is typed next.
+#[test]
+fn a_button_that_a_program_gave_the_keyboard_to_does_not_keep_it() {
+    let (mut h, driver) = driven(ready());
+    // In the program's hands for as long as this test takes, however slow the machine.
+    let driver = driver.hands_off(Duration::from_secs(3600));
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "tab".to_owned(),
+        },
+    );
+    h.run();
+    let held = have_the_keyboard(&mut h, &driver);
+    assert_eq!(held.len(), 1, "Tab gave the keyboard to a part: {held:?}");
+    assert_ne!(held, ["text box"]);
+
+    // The window is the person's again.
+    let driver = driver.hands_off(Duration::ZERO);
+    h.run();
+    let held = have_the_keyboard(&mut h, &driver);
+    assert!(held.is_empty(), "no part has the keyboard: {held:?}");
+
+    // A text box keeps it: the program's next request types into it.
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "cmd+f".to_owned(),
+        },
+    );
+    h.run();
+    h.run();
+    assert_eq!(have_the_keyboard(&mut h, &driver), ["text box"]);
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: None,
+            text: "link".to_owned(),
+            keep: false,
+            enter: false,
+        },
+    );
+    assert!(
+        reply
+            .says()
+            .is_some_and(|said| said.starts_with("typed \u{201c}link\u{201d} into text box")),
+        "{reply:?}"
+    );
+}
+
+/// The ground that `words` are drawn on in the window's last frame: what the smallest
+/// filled rectangle around them is filled with.
+fn ground_under(h: &egui_kittest::Harness<'_, gui::Ready>, words: egui::Rect) -> egui::Color32 {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(rect)
+                if rect.fill != egui::Color32::TRANSPARENT && rect.rect.contains_rect(words) =>
+            {
+                Some((rect.rect.area(), rect.fill))
+            }
+            _ => None,
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, fill)| fill)
+        .expect("the words are on a ground")
+}
+
+/// A note is a program's, and looks it. It begins with words of the window's own that say
+/// so, and it is not in the color of the strip, which is the window's own to speak in. A
+/// place outside the window is no place for a note: its card would be drawn in the window
+/// with nothing to show what it is about.
+#[test]
+fn a_note_says_that_a_program_wrote_it_and_does_not_look_like_the_strip() {
+    let (mut h, driver) = driven(ready());
+    for (x, y) in [(-50.0, -50.0), (5000.0, 40.0), (700.0, 900.5)] {
+        let why = not_done(
+            &mut h,
+            &driver,
+            Request::Point {
+                target: place(x, y),
+                note: NO_LONGER_DRIVEN.to_owned(),
+            },
+        );
+        assert_eq!(
+            why,
+            format!(
+                "the place {x},{y} is not inside the window: a note is left at something \
+                 that is in it"
+            )
+        );
+    }
+    h.run();
+    h.get_by_label(CAN_BE_DRIVEN);
+    let state = done(&mut h, &driver, Request::State);
+    assert!(state.result["notes"].as_array().unwrap().is_empty());
+
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: place(700.0, 600.0),
+            note: NO_LONGER_DRIVEN.to_owned(),
+        },
+    );
+    h.run();
+    let drawn = drawn_over(&h);
+    let at = |text: &str| {
+        drawn
+            .iter()
+            .find(|(drawn, _)| drawn == text)
+            .map(|(_, at)| *at)
+            .unwrap_or_else(|| panic!("{text} is not drawn"))
+    };
+    let from = at("Note from the program:");
+    let words = at(NO_LONGER_DRIVEN);
+    assert!(
+        from.bottom() <= words.top() + 2.0 && (from.left() - words.left()).abs() < 0.5,
+        "the window's words are first, over the program's: {from:?} and {words:?}"
+    );
+    let note = ground_under(&h, from.union(words));
+    let strip_says = h
+        .get_by_label_contains("A program drove this window. Last: it left a note at ")
+        .rect();
+    let strip = ground_under(&h, strip_says);
+    assert_ne!(note, strip, "a note is not in the strip's color");
+    // nor is the ring that it puts around the place
+    let ring = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) if circle.stroke.width == 2.0 => Some(circle.stroke.color),
+            _ => None,
+        })
+        .expect("a ring is drawn around the place");
+    assert_ne!(ring, strip);
+}
+
+/// A note at the selected action is at that action. Once another action is selected, the
+/// note goes: it does not move to the bar that is selected next, to say of it what was said
+/// of the first.
+#[test]
+fn a_note_at_the_selection_stays_with_the_action_it_was_left_at() {
+    let (mut h, driver) = driven(ready());
+    let note = "The slowest step.";
+    let noted = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        drawn_over(h).into_iter().any(|(text, _)| text == note)
+    };
+    let select = |action: &str| Request::Select {
+        action: action.to_owned(),
+    };
+    done(&mut h, &driver, select("cxx_link"));
+    h.state_mut().detail = None;
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                selection: true,
+                ..drive::Target::default()
+            },
+            note: note.to_owned(),
+        },
+    );
+    h.run();
+    assert!(noted(&h));
+    // It stays for as long as that action is the selection.
+    h.run();
+    assert!(noted(&h));
+
+    // The person selects another action.
+    let other = action_named(h.state(), "genrule");
+    h.state_mut().select(other);
+    h.state_mut().detail = None;
+    h.run();
+    assert_eq!(h.state().selected, Some(other));
+    assert!(!noted(&h), "the note is not at the action selected next");
+    let state = done(&mut h, &driver, Request::State);
+    assert!(
+        state.result["notes"].as_array().unwrap().is_empty(),
+        "the note is gone: {state:?}"
+    );
+
+    // It does not come back with the action that it was left at.
+    done(&mut h, &driver, select("cxx_link"));
+    h.state_mut().detail = None;
+    h.run();
+    assert!(!noted(&h));
+}
+
+/// Notes at two parts that are called the same are two notes: neither takes the place of
+/// the other. A second note at the same part does take the place of the first.
+#[test]
+fn notes_at_two_parts_that_are_called_the_same_do_not_replace_each_other() {
+    let (mut h, driver) = driven(ready());
+    let parts = look(&mut h, &driver);
+    let unnamed: Vec<u32> = parts
+        .iter()
+        .filter(|part| part.role == "part" && part.text.is_empty())
+        .map(|part| part.reference)
+        .collect();
+    assert!(
+        unnamed.len() >= 2,
+        "the window has parts that are called the same: {parts:#?}"
+    );
+    let point = |reference: u32, note: &str| Request::Point {
+        target: numbered(reference),
+        note: note.to_owned(),
+    };
+    for (reference, note) in [(unnamed[0], "the first"), (unnamed[1], "the second")] {
+        let reply = done(&mut h, &driver, point(reference, note));
+        assert_eq!(reply.says(), Some("left a note at part"));
+    }
+    h.run();
+    let notes = |h: &mut egui_kittest::Harness<'_, gui::Ready>| -> Vec<String> {
+        let state = done(h, &driver, Request::State);
+        state.result["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note["note"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(notes(&mut h), ["the first", "the second"]);
+
+    done(&mut h, &driver, point(unnamed[0], "the first, again"));
+    h.run();
+    assert_eq!(notes(&mut h), ["the second", "the first, again"]);
+}
+
+// ---- the strip, the socket, and opening ----
+
+/// Once "Stop it" was pressed the strip says so for a while and then goes, and the window
+/// is the person's alone again. The strip stays for as long as a program's notes are in the
+/// window: its button is what takes them all away.
+#[test]
+fn the_strip_goes_once_stop_it_was_pressed_and_the_notes_are_gone() {
+    use egui::accesskit::Role;
+    const NO_LONGER: &str = "Programs can no longer drive this window.";
+    let (mut h, driver) = driven(ready());
+    // no waiting here: the strip has said it for long enough as soon as it has said it
+    let driver = driver.strip_stays(Duration::ZERO);
+    let top_of_the_bar = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(Role::Button, "Open").rect().top()
+    };
+    let under_the_strip = top_of_the_bar(&h);
+    assert!(gui::driver::can_be_driven(&h.ctx));
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Help"),
+            note: "a note".to_owned(),
+        },
+    );
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Stop it").click();
+    h.run();
+    assert!(!gui::driver::can_be_driven(&h.ctx));
+
+    // The note is still in the window, and so is the strip, with the button that removes it.
+    h.get_by_label(NO_LONGER);
+    assert_eq!(top_of_the_bar(&h), under_the_strip);
+    h.get_by_role_and_label(Role::Button, REMOVE_NOTES).click();
+    h.run();
+    assert!(h.query_by_label(NO_LONGER).is_none(), "the strip has gone");
+    assert!(h.query_by_label(REMOVE_NOTES).is_none());
+    assert!(
+        top_of_the_bar(&h) < under_the_strip,
+        "the window has the strip's place back"
+    );
+
+    // While the strip still says it, the window asks to be drawn again by the time the strip
+    // is to go: nothing else draws a window that nobody touches.
+    let (mut h, driver) = driven(ready());
+    let stays = Duration::from_secs(60);
+    let _driver = driver.strip_stays(stays);
+    h.get_by_role_and_label(Role::Button, "Stop it").click();
+    h.run();
+    h.get_by_label(NO_LONGER);
+    let again = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(
+        again <= stays,
+        "the window is drawn again in {again:?}, and the strip goes in {stays:?}"
+    );
+}
+
+/// The strip above everything says that a program can drive the window, what a program last
+/// did and what the window would not do for it. "Stop it" ends the driving for good.
+#[test]
+fn the_strip_says_what_a_program_last_did_and_stop_it_ends_it() {
+    let (mut h, driver) = driven(ready_to_run_again());
+    h.get_by_label("A program that you run on this machine can drive this window.");
+    let strip = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect();
+    let bar = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .rect();
+    assert!(
+        strip.bottom() <= bar.top(),
+        "the strip is above everything else in the window: {strip:?} and {bar:?}"
+    );
+
+    done(&mut h, &driver, press("Build timeline"));
+    h.run();
+    h.get_by_label(
+        "A program is driving this window. Last: it pressed \u{201c}Build timeline\u{201d}.",
+    );
+    // Once the window is out of the program's hands, the strip speaks of it in the past.
+    let driver = driver.hands_off(Duration::ZERO);
+    h.run();
+    h.get_by_label("A program drove this window. Last: it pressed \u{201c}Build timeline\u{201d}.");
+    h.state_mut().panels.command = false;
+
+    // What the window would not do is said for a while, in place of what was last done.
+    done(&mut h, &driver, press("Run it on a machine of its own"));
+    h.run();
+    h.get_by_label(&format!(
+        "{} If that was you, do it again in a moment.",
+        refusal(Outside::StartRun)
+    ));
+
+    // A note can be removed at the window.
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Help"),
+            note: "a note".to_owned(),
+        },
+    );
+    h.run();
+    // The button says whose notes, and the pointer resting on it says what a note is.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES)
+        .hover();
+    h.run();
+    h.get_by_label_contains("every note that the program left in this window");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES)
+        .click();
+    h.run();
+    let state = done(&mut h, &driver, Request::State);
+    assert!(state.result["notes"].as_array().unwrap().is_empty());
+    assert!(h.query_by_label(REMOVE_NOTES).is_none());
+
+    // One request is under way and one waits behind it as the person presses Stop it.
+    let under_way = driver.submit(Request::Wait {
+        text: Some("words that never show".to_owned()),
+        gone: None,
+        seconds: Some(100.0),
+    });
+    h.step();
+    let waiting = driver.submit(press("Build timeline"));
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .click();
+    h.run();
+    let stopped = Some(
+        "\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more"
+            .to_owned(),
+    );
+    assert_eq!(under_way.try_recv().unwrap().error, stopped);
+    assert_eq!(waiting.try_recv().unwrap().error, stopped);
+    assert!(!h.state().panels.command, "what waited was not carried out");
+    h.get_by_label("Programs can no longer drive this window.");
+    assert!(h.query_by_label("Stop it").is_none());
+
+    // From then on a request is answered at once, and nothing is done.
+    let late = driver.submit(press("Build timeline"));
+    assert_eq!(late.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.command);
+    // The window is nobody's but the person's.
+    assert!(!gui::driver::in_hands(&h.ctx));
+}
+
+/// What the strip's button that takes a program's notes away says.
+const REMOVE_NOTES: &str = "Remove the program's notes";
+
+/// Puts the window in a program's hands, as it is when a program that has acted on it
+/// goes on to look at it. Its strip then says the same while a picture is drawn as it does
+/// once the picture is handed over: that a program is driving the window.
+fn in_a_programs_hands(h: &mut egui_kittest::Harness<'_, gui::Ready>, driver: &Driver) {
+    let a_key = Request::Key {
+        keys: "f9".to_owned(),
+    };
+    done(h, driver, a_key);
+    assert!(gui::driver::in_hands(&h.ctx));
+}
+
+/// A program is handed a picture of the window: what the person at it sees, the strip and
+/// the program's notes included, at the size of the window in points.
+///
+/// A note fades in, as a popup does. The picture is asked for as soon as the note is left,
+/// in a window that draws sixty frames a second, and shows the note as it is once it is all
+/// there.
+#[test]
+fn a_program_is_handed_a_picture_of_the_window() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, driver) = driven_drawing(ready_over("tour"), 1.0 / 60.0, 1.0);
+    // As a real window has it. The windows of these tests otherwise draw at once what fades
+    // in: the harness gives them no time for it.
+    h.ctx.all_styles_mut(|style| style.animation_time = 0.2);
+    in_a_programs_hands(&mut h, &driver);
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: "The whole chain of steps is in here.".to_owned(),
+        },
+    );
+    let reply = done(&mut h, &driver, Request::Shot);
+    let shot = drive::Shot::of(&reply).expect("the answer has the picture");
+    assert_eq!((shot.width, shot.height), (1450, 900));
+    assert!(shot.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(
+        shot.png.len() < 1450 * 900 * 3 / 8,
+        "packed to under an eighth of its colors: {} bytes",
+        shot.png.len()
+    );
+
+    // It is the picture that the window draws.
+    settle(&mut h);
+    let drawn = h.render().expect("the scene is drawn");
+    let rgb = drawn
+        .pixels()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let drawn =
+        retrace::picture::Picture::new(drawn.width() as usize, drawn.height() as usize, rgb)
+            .expect("the window has a size");
+    assert!(
+        shot.png == drawn.png(),
+        "the picture is not the window as it is drawn"
+    );
+    // The strip says what the program last did, as for anything else it asks.
+    h.get_by_label("A program is driving this window. Last: it took a picture of the window.");
+    assert!(reply.refused.is_empty());
+}
+
+/// A screen that draws two pixels to a point draws the window at twice its size. The picture
+/// that a program is handed is at the window's size in points, so that a place in it is the
+/// same place in the window: what `look` says is at 100,40 is at 100,40 in the picture.
+#[test]
+fn the_picture_of_a_window_is_at_its_size_in_points_whatever_the_screen() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, driver) = driven_drawing(ready_over("tour"), 0.25, 2.0);
+    in_a_programs_hands(&mut h, &driver);
+    let reply = done(&mut h, &driver, Request::Shot);
+    let shot = drive::Shot::of(&reply).expect("the answer has the picture");
+    assert_eq!((shot.width, shot.height), (1450, 900));
+
+    settle(&mut h);
+    let drawn = h.render().expect("the scene is drawn");
+    assert_eq!((drawn.width(), drawn.height()), (2900, 1800));
+    let rgb = drawn
+        .pixels()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let drawn = retrace::picture::Picture::new(2900, 1800, rgb).expect("the window has a size");
+    let at_its_size = drawn.scaled_to(1450, 900);
+    assert!(
+        shot.png == at_its_size.png(),
+        "the picture is not the window as it is drawn, at half the size"
+    );
+
+    // One place that `look` gives, in points: the strip's button. In the picture its edges
+    // are where `look` says they are. Outside them is the strip, in the color that the
+    // strip is drawn in, and inside them is the button, which is another color.
+    let parts = looking(&mut h, &driver, None, Some("Stop it"));
+    let [left, top, width, height] = part(&parts, "button", "Stop it").rect;
+    let down = (top + height / 2.0).round() as usize;
+    let color_at = |across: f32| {
+        at_its_size
+            .color_at(across.round() as usize, down)
+            .expect("the place is in the picture")
+    };
+    let strip = retrace::config::ui_color(retrace::config::UI_CAUTION);
+    let strip = [strip.r(), strip.g(), strip.b()];
+    assert_eq!(color_at(left - 3.0), strip, "left of the button");
+    assert_eq!(color_at(left + width + 3.0), strip, "right of the button");
+    let button = color_at(left + 2.0);
+    assert_ne!(button, strip, "inside the button's left edge");
+    assert_eq!(
+        color_at(left + width - 2.0),
+        button,
+        "inside the button's right edge"
+    );
+}
+
+/// What draws the window's pictures draws its ground where the window draws nothing, says
+/// why there is no picture where there can be none, and lets go of the textures that it is
+/// told a pass has done with.
+#[test]
+fn what_draws_a_picture_says_why_there_is_none() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let renderer = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+    );
+    let draws = gui::offscreen::WithRenderer {
+        renderer: renderer.clone(),
+        made_with: eframe::egui_wgpu::RendererOptions::PREDICTABLE,
+        ground: [1.0, 0.0, 0.0, 1.0],
+    };
+    let ctx = egui::Context::default();
+    // a pass of a window of this size, which draws nothing
+    let pass = |size: egui::Vec2| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |_| {})
+    };
+    let has = |texture: egui::TextureId| renderer.renderer.read().texture(&texture).is_some();
+
+    let mut output = pass(egui::vec2(40.0, 30.0));
+    let picture = draws.picture(&ctx, &output).expect("drawn");
+    let red = retrace::picture::Picture::new(40, 30, [255, 0, 0].repeat(40 * 30))
+        .expect("a picture of a size");
+    assert!(picture.png() == red.png(), "the ground, all over");
+
+    // Part of a texture that the renderer was never handed whole: no picture, and the
+    // window goes on.
+    let never_whole = egui::TextureId::User(77);
+    let dot = || egui::ColorImage::filled([1, 1], egui::Color32::RED);
+    let part = egui::epaint::ImageDelta::partial([0, 0], dot(), Default::default());
+    output
+        .textures_delta
+        .set
+        .insert(never_whole, std::iter::once(part).collect());
+    let why = draws.picture(&ctx, &output).expect_err("no picture");
+    assert!(why.contains("does not have all"), "{why}");
+    assert!(!has(never_whole));
+
+    // Handed whole, it is the renderer's, until the renderer is told that a pass has done
+    // with it.
+    let whole = egui::epaint::ImageDelta::full(dot(), Default::default());
+    output
+        .textures_delta
+        .set
+        .insert(never_whole, std::iter::once(whole).collect());
+    draws.picture(&ctx, &output).expect("drawn");
+    assert!(has(never_whole));
+    draws.free(&[never_whole]);
+    assert!(!has(never_whole));
+    output.textures_delta.clear();
+
+    // A window of no size has no picture.
+    let mut nothing = pass(egui::Vec2::ZERO);
+    let why = draws.picture(&ctx, &nothing).expect_err("no picture");
+    assert!(why.contains("no size"), "{why}");
+    nothing.textures_delta.clear();
+}
+
+/// The window of a harness, for a pass that the driver runs. The harness draws its windows
+/// inside a frame of its own, 8 points in from the edge, and a part is told from the others
+/// by where in the window's making it was made. A pass of the driver's is given the same
+/// frame here, so that it draws what the harness draws. A real window has no such frame:
+/// what runs it hands it the root of the pass, as the driver does.
+struct InHarness<'a>(&'a mut gui::Ready);
+
+impl Driven for InHarness<'_> {
+    fn state(&self) -> serde_json::Value {
+        Driven::state(&*self.0)
+    }
+
+    fn at_rest(&self) -> bool {
+        Driven::at_rest(&*self.0)
+    }
+
+    fn open(&mut self, what: &str) -> Result<String, String> {
+        Driven::open(&mut *self.0, what)
+    }
+
+    fn open_failure(&self) -> Option<String> {
+        Driven::open_failure(&*self.0)
+    }
+
+    fn select(&mut self, action: &str) -> Result<String, String> {
+        Driven::select(&mut *self.0, action)
+    }
+
+    fn show(&mut self, from: f64, to: f64) -> Result<String, String> {
+        Driven::show(&mut *self.0, from, to)
+    }
+
+    fn selection(&self) -> Option<egui::Rect> {
+        Driven::selection(&*self.0)
+    }
+
+    fn say(&mut self, said: String) {
+        Driven::say(&mut *self.0, said);
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui) {
+        ui.scope_builder(egui::UiBuilder::new(), |ui| {
+            egui::Frame::central_panel(ui.style())
+                .outer_margin(8.0)
+                .inner_margin(0.0)
+                .show(ui, |ui| Driven::draw(&mut *self.0, ui));
+        });
+    }
+}
+
+/// A window that is covered by another window is not drawn, and is asked for no frame. A
+/// program is handed a picture of it all the same: the window draws itself for it, with
+/// what the program did while it was out of view. The picture is what the window shows
+/// once it is in view again.
+#[test]
+fn a_window_that_is_not_in_view_draws_a_picture_of_itself() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, driver) = driven_drawing(ready_over("tour"), 0.25, 1.0);
+    cover(&mut h, true);
+    assert!(gui::driver::unseen(&h.ctx));
+    // Letters that the window has not written before: its fonts grow in a pass that the
+    // harness, which paints the window, never sees.
+    let note = "\u{a7}\u{b6} \u{c5}\u{d8}\u{e6}: the whole chain of steps is in here.";
+    let left = ask_unseen(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: note.to_owned(),
+        },
+    );
+    assert!(left.ok, "{left:?}");
+    // An action is selected, and its popup comes up while the window is out of view. A
+    // popup takes a few passes to find its size: it has had them by the pass that the
+    // picture is of.
+    let selected = ask_unseen(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "symlink tree".to_owned(),
+        },
+    );
+    assert!(selected.ok, "{selected:?}");
+
+    let answer = driver.submit(Request::Shot);
+    let ctx = h.ctx.clone();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reply = loop {
+        driver.serve_unseen(&ctx, &mut InHarness(h.state_mut()));
+        if let Ok(reply) = answer.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the window did not answer");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let shot = drive::Shot::of(&reply).unwrap_or_else(|| panic!("no picture: {reply:?}"));
+    assert_eq!((shot.width, shot.height), (1450, 900));
+
+    // In view again, the window shows what the picture has: the note and the popup are in
+    // both.
+    cover(&mut h, false);
+    settle(&mut h);
+    h.get_by_label(&format!("Note: {note}"));
+    assert!(
+        h.query_all_by_label("root//cli:buck2 (symlink tree)")
+            .next()
+            .is_some(),
+        "the popup of the action that was selected"
+    );
+    let drawn = h.render().expect("the scene is drawn");
+    let rgb = drawn
+        .pixels()
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect();
+    let drawn = retrace::picture::Picture::new(1450, 900, rgb).expect("the window has a size");
+    assert!(
+        shot.png == drawn.png(),
+        "the picture is not the window as it is drawn once it is in view"
+    );
+    // And it is not the window as it was before the program did any of that.
+    let before = {
+        let (mut h, driver) = driven_drawing(ready_over("tour"), 0.25, 1.0);
+        let reply = done(&mut h, &driver, Request::Shot);
+        drive::Shot::of(&reply).expect("the answer has the picture")
+    };
+    assert!(
+        shot.png != before.png,
+        "the note and the popup are in the picture"
+    );
+}
+
+/// A graphics card that is asked for what it does not do ends the program. What draws the
+/// window's pictures does not ask it: of a window that is larger than the card draws, and
+/// with a renderer that is not made as a picture is drawn, there is no picture, and why is
+/// said. The window goes on.
+#[test]
+fn what_draws_a_picture_asks_the_card_for_nothing_that_the_card_refuses() {
+    use eframe::egui_wgpu;
+
+    if !pictures_are_compared() {
+        return;
+    }
+    let made_with = egui_wgpu::RendererOptions::PREDICTABLE;
+    let renderer = egui_kittest::wgpu::create_render_state(
+        egui_kittest::wgpu::default_wgpu_setup(),
+        made_with,
+    );
+    let ctx = egui::Context::default();
+    // a pass of a window of this size, which has a few words in it
+    let pass = |size: egui::Vec2| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            ui.label("a window of a few words");
+        })
+    };
+    let draws = gui::offscreen::WithRenderer {
+        renderer: renderer.clone(),
+        made_with,
+        ground: [1.0, 0.0, 0.0, 1.0],
+    };
+    let mut small = pass(egui::vec2(40.0, 30.0));
+    let picture = draws.picture(&ctx, &small).expect("drawn");
+    assert_eq!((picture.width(), picture.height()), (40, 30));
+
+    // The renderer of a window that is drawn with four samples to a pixel.
+    let four = egui_wgpu::RendererOptions {
+        msaa_samples: 4,
+        ..made_with
+    };
+    let for_four = egui_wgpu::Renderer::new(&renderer.device, renderer.target_format, four);
+    let mut other = renderer.clone();
+    other.renderer = std::sync::Arc::new(egui::mutex::RwLock::new(for_four));
+    let with_four = gui::offscreen::WithRenderer {
+        renderer: other,
+        made_with: four,
+        ground: [1.0, 0.0, 0.0, 1.0],
+    };
+    let why = with_four.picture(&ctx, &small).expect_err("no picture");
+    assert!(why.contains("4 samples to a pixel"), "{why}");
+    small.textures_delta.clear();
+
+    // One pixel wider than the card draws.
+    let longest = renderer.device.limits().max_texture_dimension_2d;
+    let mut wide = pass(egui::vec2(longest as f32 + 1.0, 30.0));
+    let why = draws.picture(&ctx, &wide).expect_err("no picture");
+    assert!(
+        why.starts_with(&format!("the window is {} by 30 pixels", longest + 1)),
+        "{why}"
+    );
+    wide.textures_delta.clear();
+
+    // The card draws what it is asked for after that.
+    let mut small = pass(egui::vec2(40.0, 30.0));
+    let picture = draws.picture(&ctx, &small).expect("drawn");
+    assert_eq!((picture.width(), picture.height()), (40, 30));
+    small.textures_delta.clear();
+}
+
+/// Has the window system say whether the window of `h` is covered by another window.
+fn cover(h: &mut egui_kittest::Harness<'_, gui::Ready>, covered: bool) {
+    let window = h
+        .input_mut()
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default();
+    window.minimized = Some(false);
+    window.occluded = Some(covered);
+    h.step();
+}
+
+/// Asks the window for `request` while it is not drawn. As eframe has it then: no frame is
+/// drawn, and the window is told to answer.
+fn ask_unseen(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+    request: Request,
+) -> drive::Reply {
+    let answer = driver.submit(request);
+    let ctx = h.ctx.clone();
+    driver.serve_unseen(&ctx, h.state_mut());
+    answer
+        .try_recv()
+        .expect("a window that is not drawn answers at once")
+}
+
+/// A window that is covered by another window, or minimized, is not drawn: no frame takes a
+/// press in. A program is not left to wait for one. What takes no frame is answered as ever,
+/// and the rest is answered at once with why it is not done.
+#[test]
+fn a_window_that_is_not_drawn_answers_what_takes_no_frame_and_says_why_not_the_rest() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    let unseen = Some(gui::driver::UNSEEN.to_owned());
+    cover(&mut h, true);
+    assert!(gui::driver::unseen(&h.ctx));
+
+    // What the window has open, and what it last drew.
+    let state = ask_unseen(&mut h, &driver, Request::State);
+    assert!(state.ok, "{state:?}");
+    assert_eq!(state.result["hidden"], true);
+    let look = Request::Look {
+        within: None,
+        find: None,
+        all: false,
+        max: None,
+    };
+    let seen = ask_unseen(&mut h, &driver, look).look().expect("a look");
+    assert!(seen.unseen);
+    assert!(
+        seen.windows[0]
+            .parts
+            .iter()
+            .any(|part| part.text == "Critical path"),
+        "what it last drew: {seen:?}"
+    );
+    let hello = ask_unseen(&mut h, &driver, Request::Hello);
+    assert!(hello.ok, "{hello:?}");
+
+    // An action is selected, a stretch of the command is shown and a note is left. Each is
+    // there once the window is drawn again.
+    let select = Request::Select {
+        action: "symlink tree".to_owned(),
+    };
+    let reply = ask_unseen(&mut h, &driver, select);
+    assert!(reply.ok, "{reply:?}");
+    assert!(h.state().selected.is_some());
+    let reply = ask_unseen(
+        &mut h,
+        &driver,
+        Request::Show {
+            from: 5.0,
+            to: 5.85,
+        },
+    );
+    assert!(reply.ok, "{reply:?}");
+    let note = "The whole chain of steps is in here.";
+    let point = Request::Point {
+        target: words("Critical path"),
+        note: note.to_owned(),
+    };
+    let reply = ask_unseen(&mut h, &driver, point);
+    assert!(reply.ok, "{reply:?}");
+    let at_rest = Request::Wait {
+        text: None,
+        gone: None,
+        seconds: None,
+    };
+    let reply = ask_unseen(&mut h, &driver, at_rest);
+    assert_eq!(reply.says(), Some("the window is at rest"));
+
+    // The action that was selected has a popup that says "Critical path" too.
+    let the_button = || Request::Click {
+        target: drive::Target {
+            role: Some("button".to_owned()),
+            ..words("Critical path")
+        },
+        how: drive::Press::Part,
+    };
+
+    // What takes a frame is not done, and says why at once.
+    let takes_a_frame = [
+        the_button(),
+        Request::Hover {
+            target: words("Build timeline"),
+        },
+        Request::Type {
+            target: None,
+            text: "link".to_owned(),
+            keep: false,
+            enter: false,
+        },
+        Request::Key {
+            keys: "cmd+f".to_owned(),
+        },
+        Request::Open {
+            what: retrace::testdata("chain-trace.json"),
+        },
+        Request::Wait {
+            text: Some("steps".to_owned()),
+            gone: None,
+            seconds: None,
+        },
+    ];
+    for request in takes_a_frame {
+        let reply = ask_unseen(&mut h, &driver, request.clone());
+        assert_eq!(reply.error, unseen, "{request:?}");
+    }
+    // A picture takes no frame of the window system's: the window draws itself. This one
+    // was given nothing to draw with, and says that.
+    let reply = ask_unseen(&mut h, &driver, Request::Shot);
+    let why = reply.error.expect("no picture");
+    assert!(why.contains("cannot draw a picture of itself"), "{why}");
+
+    // A press that was under way as the window was covered is not made.
+    cover(&mut h, false);
+    let pressed = driver.submit(the_button());
+    h.step();
+    assert!(pressed.try_recv().is_err(), "the press is under way");
+    let ctx = h.ctx.clone();
+    driver.serve_unseen(&ctx, h.state_mut());
+    assert_eq!(pressed.try_recv().unwrap().error, unseen);
+    h.run();
+    assert!(!h.state().panels.cp, "the press was not made");
+
+    // In view again, the window is as the program left it, and takes a press.
+    assert!(!gui::driver::unseen(&h.ctx));
+    let state = done(&mut h, &driver, Request::State).result;
+    assert_eq!(state["hidden"], false);
+    assert_eq!(state["notes"][0]["note"], note);
+    assert_eq!(
+        state["selected"]["action"],
+        "root//cli:buck2 (symlink tree)"
+    );
+    assert_eq!(state["in_view"]["from_s"], 5.0);
+    done(&mut h, &driver, the_button());
+    assert!(h.state().panels.cp);
+}
+
+/// "Stop it" cuts short whatever a program has under way. A request that had made all of its
+/// presses by then was done, and is answered so. That is also the answer to a program that
+/// presses "Stop it" itself, which takes the window out of every program's hands.
+#[test]
+fn stop_it_answers_what_was_done_as_done_and_what_was_not_as_not_done() {
+    let stopped = Some(
+        "\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more"
+            .to_owned(),
+    );
+    // The pointer goes to the button, presses and lets go within one frame, so that it is
+    // known what a program's request had got to by then.
+    let stop = |h: &mut egui_kittest::Harness<'_, gui::Ready>| {
+        let at = h
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+            .rect()
+            .center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.input_mut()
+            .events
+            .extend([egui::Event::PointerMoved(at), button(true), button(false)]);
+        h.step();
+    };
+
+    // A program presses the button itself, with another request waiting behind that one.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Stop it"));
+    let behind = driver.submit(press("Build timeline"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let reply = loop {
+        h.step();
+        if let Ok(reply) = pressed.try_recv() {
+            break reply;
+        }
+        assert!(Instant::now() < deadline, "the window did not answer");
+    };
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.says(), Some("pressed button \u{201c}Stop it\u{201d}"));
+    assert_eq!(behind.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.command, "what waited was not carried out");
+    h.get_by_label("Programs can no longer drive this window.");
+    let late = driver.submit(Request::State);
+    assert_eq!(late.try_recv().unwrap().error, stopped);
+
+    // A person presses it while a program's press has been made and the window is coming to
+    // rest: the press was done.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    while !h.state().panels.cp {
+        h.step();
+        assert!(Instant::now() < deadline, "the press was never made");
+    }
+    assert!(pressed.try_recv().is_err(), "the window is coming to rest");
+    stop(&mut h);
+    let reply = pressed
+        .try_recv()
+        .expect("it is answered as the window stops");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+
+    // A person presses it before a program's press has been made: that press is not made.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    h.step();
+    assert!(pressed.try_recv().is_err(), "the press is under way");
+    stop(&mut h);
+    assert_eq!(pressed.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.cp, "the press was not made");
+
+    // Or in the very frame in which the window starts on the program's request.
+    let (mut h, driver) = driven(ready());
+    let pressed = driver.submit(press("Critical path"));
+    stop(&mut h);
+    assert_eq!(pressed.try_recv().unwrap().error, stopped);
+    h.run();
+    assert!(!h.state().panels.cp, "the press was not made");
+
+    // What the window would not do for a press that was made is in the answer all the same.
+    let (mut h, driver) = driven(ready_to_run_again());
+    let pressed = driver.submit(press(gui::rerun_ui::COPY));
+    while h.state().toast.is_none() {
+        h.step();
+        assert!(
+            Instant::now() < deadline,
+            "the window never said what it refused"
+        );
+    }
+    assert!(pressed.try_recv().is_err(), "the window is coming to rest");
+    stop(&mut h);
+    let reply = pressed
+        .try_recv()
+        .expect("it is answered as the window stops");
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.refused, [refusal(Outside::Copy)]);
+}
+
+/// A directory of this user's alone for a window's socket. Its path is short: the path of a
+/// socket has to fit in about a hundred bytes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn socket_directory(name: &str) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = std::env::temp_dir().join(format!("rc-{}-{name}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    dir
+}
+
+/// Asks the window through its socket, as `retrace ctl` does, while the window draws. `None`
+/// when nothing answers there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn ask_through(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    socket: &std::path::Path,
+    request: Request,
+) -> Option<drive::Reply> {
+    let socket = socket.to_owned();
+    let program = std::thread::spawn(move || {
+        drive::socket::ask(&socket, &request, Duration::from_secs(20)).ok()
+    });
+    while !program.is_finished() {
+        h.step();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    program.join().expect("the program's thread ends")
+}
+
+/// A program reaches the window through a socket file that only its user can open, for as long
+/// as the window listens: until a person stops it, or the window closes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_reaches_the_window_through_its_socket_until_a_person_stops_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = socket_directory("stop");
+    let (mut h, driver) = driven(ready());
+    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+    assert_eq!(socket, dir.join(format!("{}.sock", std::process::id())));
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "only its user can open the socket"
+    );
+
+    let reply = ask_through(&mut h, &socket, press("Critical path")).unwrap();
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    assert!(h.state().panels.cp);
+    let seen = ask_through(
+        &mut h,
+        &socket,
+        Request::Look {
+            within: Some("Critical Path".to_owned()),
+            find: Some("steps".to_owned()),
+            all: false,
+            max: None,
+        },
+    )
+    .unwrap()
+    .look()
+    .expect("a look answers with the window");
+    assert!(seen.windows[0].parts[0].text.starts_with("2 steps"));
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .click();
+    // with the Critical Path popup open, a worker thread may still be at what each step
+    // would save
+    settle(&mut h);
+    assert!(!socket.exists(), "the socket file is gone");
+    assert!(ask_through(&mut h, &socket, Request::Hello).is_none());
+
+    // A window that listens where others can get in listens to nobody.
+    let (h, driver) = driven(ready());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let why = driver
+        .listen(&h.ctx, Some(&dir))
+        .expect_err("a directory that others can open is not listened in");
+    assert!(why.to_string().contains("is open to other users"), "{why}");
+    let mut h = h;
+    h.run();
+    h.get_by_label_contains("This window was started for a program to drive, and no program can: ");
+    assert!(
+        h.query_by_label("Stop it").is_none(),
+        "there is nothing to stop"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A program that is stopped while the window is at what it asked for has hung up. The
+/// window gives that request up, and answers the next program: it does not keep everyone
+/// waiting for as long as the request would have taken.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_that_hung_up_does_not_keep_the_window_from_the_next() {
+    use std::io::Write as _;
+
+    let dir = socket_directory("left");
+    let (mut h, driver) = driven(ready());
+    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+
+    // It asks the window to wait a hundred seconds for words that never show.
+    let wait = Request::Wait {
+        text: Some("words that never show".to_owned()),
+        gone: None,
+        seconds: Some(100.0),
+    };
+    let mut line = serde_json::to_vec(&wait).unwrap();
+    line.push(b'\n');
+    let mut left = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    left.write_all(&line).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.query_by_label_contains("Last: it waited.").is_none() {
+        h.step();
+        assert!(
+            Instant::now() < deadline,
+            "the window never took the wait up"
+        );
+    }
+    drop(left);
+
+    // The next program waits twenty seconds for its answer.
+    let reply =
+        ask_through(&mut h, &socket, Request::State).expect("the window answers the next program");
+    assert!(reply.ok, "{reply:?}");
+    driver.close();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A window that closes takes its socket file with it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_window_that_closes_takes_its_socket_away() {
+    let dir = socket_directory("close");
+    let (mut h, driver) = driven(ready());
+    let socket = driver.listen(&h.ctx, Some(&dir)).unwrap();
+    assert!(ask_through(&mut h, &socket, Request::Hello).unwrap().ok);
+    driver.close();
+    assert!(!socket.exists());
+    let late = driver.submit(Request::Hello);
+    assert_eq!(
+        late.try_recv().unwrap().error.as_deref(),
+        Some("the window was closed")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `open` asks the window for a file as the Open menu does: by the path of a trace or of a log.
+#[test]
+fn open_asks_the_window_for_the_file_that_is_named() {
+    let (mut h, driver) = driven(ready());
+    let trace = testdata("chain-trace.json");
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Open {
+            what: trace.clone(),
+        },
+    );
+    assert_eq!(reply.result["showing"].as_str(), Some("command"));
+    match h.state_mut().open.req.take() {
+        Some(gui::open::Request::Trace(path)) => assert_eq!(path, PathBuf::from(&trace)),
+        _ => panic!("the window was not asked for the trace"),
+    }
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Open {
+            what: "what names nothing".to_owned(),
+        },
+    );
+    assert!(
+        why.starts_with("what names nothing names nothing to open: "),
+        "{why}"
+    );
+    assert!(h.state().open.req.is_none());
+}
+
+// ---- the manual, and what the person sees ----
+
+/// The manual is what a program goes by. Every command that it shows being run is run here,
+/// in its order, in a window on the build that it was written with, and prints what the manual
+/// says it prints.
+#[test]
+fn the_manual_shows_what_its_commands_print() {
+    // A picture takes a renderer. A run that compares no pictures may have none.
+    let draws = pictures_are_compared();
+    let (mut h, driver) = if draws {
+        driven_drawing(ready_over("tour"), 0.25, 1.0)
+    } else {
+        driven(ready_over("tour"))
+    };
+    let mut ran = 0;
+    for example in drive::examples(drive::MANUAL) {
+        let line = example.words.join(" ");
+        let (request, file, json) = match drive::ctl_from_args(&example.words) {
+            Ok(drive::Ctl::Ask { request, json, .. }) => (request, None, json),
+            Ok(drive::Ctl::Shot { file, .. }) if draws => (Request::Shot, Some(file), false),
+            Ok(drive::Ctl::Shot { .. }) => continue,
+            // no window is asked for these
+            Ok(drive::Ctl::Manual | drive::Ctl::Windows) => continue,
+            Err(why) => panic!("the manual shows `retrace ctl {line}`, which is not read: {why}"),
+        };
+        let reply = if let Request::Open { what } = &request {
+            // The window of this test is the window of one build, and what it is asked to
+            // open is opened by the program around it. The test is that program here: it
+            // takes what the window was asked for, which is the log that the manual names,
+            // and puts the build of that log in the window. The answer comes once that
+            // build is on screen and at rest.
+            let answer = driver.submit(request.clone());
+            h.step();
+            match h.state_mut().open.req.take() {
+                Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(log), _)) => {
+                    assert_eq!(log, PathBuf::from(what));
+                }
+                _ => panic!("the window was not asked to open {what}"),
+            }
+            assert!(answer.try_recv().is_err(), "the build is not on screen yet");
+            *h.state_mut() = ready_over("tour");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                h.step();
+                if let Ok(reply) = answer.try_recv() {
+                    break reply;
+                }
+                assert!(Instant::now() < deadline, "the window did not answer");
+            }
+        } else {
+            ask(&mut h, &driver, request.clone())
+        };
+        settle(&mut h);
+        let printed = match &file {
+            // what is printed once the picture is in the file
+            Some(file) => {
+                let shot = drive::Shot::of(&reply).expect("the window answers with a picture");
+                format!("{}\n", shot.said(file))
+            }
+            // the answer as it came, on one line
+            None if json => format!("{}\n", serde_json::to_string(&reply).unwrap()),
+            None => drive::rendered(&request, &reply),
+        };
+        let left_out = |shown: &&str| shown.trim() == "...";
+        let mut lines = printed.lines();
+        for shown in example.prints.iter().filter(|shown| !left_out(shown)) {
+            assert!(
+                lines.any(|line| line == *shown),
+                "The manual, docs/driving.md, shows `retrace ctl {line}` printing the line\n\
+                 {shown}\nand what it prints is\n{printed}"
+            );
+        }
+        if !example.prints.iter().any(left_out) {
+            assert_eq!(
+                example.prints.len(),
+                printed.lines().count(),
+                "The manual, docs/driving.md, shows less than `retrace ctl {line}` prints, \
+                 which is\n{printed}"
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran >= 35, "the manual shows its commands being run: {ran}");
+}
+
+/// What the person at the window sees while a program shows them around: the strip that says
+/// so, and the program's notes, each with a frame around what it is about.
+#[test]
+fn a_driven_window_says_so_and_shows_a_programs_notes() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    done(
+        &mut h,
+        &driver,
+        Request::Select {
+            action: "buck2_build_api".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Key {
+            keys: "shift+escape".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                selection: true,
+                ..drive::Target::default()
+            },
+            note: "The slowest step: 1.5 s of the 5.8 s.".to_owned(),
+        },
+    );
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Critical path"),
+            note: "The whole chain of steps is in here.".to_owned(),
+        },
+    );
+    h.run();
+    h.get_by_label(
+        "A program is driving this window. Last: it left a note at \u{201c}Critical path\u{201d}.",
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, REMOVE_NOTES);
+    snapshot(&mut h, "driven_window");
+}
+
+/// A window can be driven only if that was asked for as it was started. Any other window has
+/// no driver: it has no strip, nothing listens for it, and it refuses nothing.
+#[test]
+fn a_window_that_was_not_started_to_be_driven_has_no_driver() {
+    let mut h = harness(ready());
+    h.run();
+    assert!(gui::driver::of(&h.ctx).is_none());
+    assert!(!gui::driver::in_hands(&h.ctx));
+    assert!(h.query_by_label("Stop it").is_none());
+    assert!(
+        h.query_by_label_contains("can drive this window").is_none(),
+        "nothing says that the window can be driven, because it cannot"
+    );
+    assert_eq!(
+        OUTSIDE.map(|outside| gui::driver::may(&h.ctx, outside)),
+        OUTSIDE.map(|_| Ok(()))
+    );
+    assert!(
+        !drive::control_asked(),
+        "nothing asks for control unless the command line has --control"
+    );
+}
+
+/// The manual that `retrace ctl help` prints is a page of the Help menu.
+#[test]
+fn the_manual_is_a_page_of_the_help_menu() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Driving the window from a program");
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some("Driving the window from a program")
+    );
+    h.get_by_label("What a program can do, and what it cannot");
+    h.get_by_label_contains("pressed button \u{201c}Critical path\u{201d}\n$ retrace ctl wait");
+}
+
+/// The strip is over everything else in the window. A popup that a person has moved to the
+/// top of the window does not cover it, and its button is pressed all the same.
+#[test]
+fn the_strip_is_over_a_popup_that_was_moved_onto_it() {
+    let mut app = ready();
+    app.panels.cp = true;
+    let (mut h, driver) = driven(app);
+    let stop = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect();
+    // A person takes the popup by its title bar and moves it up, over the strip.
+    let parts = look(&mut h, &driver);
+    let [left, top, width, _] = part(&parts, "window", "Critical Path").rect;
+    let grip = egui::pos2(left + width / 2.0, top + 12.0);
+    let moved_to = egui::pos2(grip.x - left + 20.0, stop.center().y);
+    h.hover_at(grip);
+    h.run();
+    h.drag_at(grip);
+    h.run();
+    h.hover_at(moved_to);
+    h.run();
+    h.drop_at(moved_to);
+    h.run();
+    let parts = look(&mut h, &driver);
+    let [left, top, width, height] = part(&parts, "window", "Critical Path").rect;
+    let popup = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, height));
+    assert!(
+        popup.contains(stop.center()),
+        "the popup is where the strip's button is: {popup:?} and {stop:?}"
+    );
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .click();
+    h.run();
+    h.get_by_label("Programs can no longer drive this window.");
+    let late = driver.submit(Request::Hello);
+    assert_eq!(
+        late.try_recv().unwrap().error.as_deref(),
+        Some("\u{201c}Stop it\u{201d} was pressed at the window: no program can drive it any more")
+    );
+}
+
+/// The rings that a program's notes put around places in the window's last frame, each with
+/// the part of the window that it may be drawn in.
+fn rings(h: &egui_kittest::Harness<'_, gui::Ready>) -> Vec<(egui::Rect, egui::Pos2)> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle)
+                if circle.stroke.width == 2.0 && circle.fill == egui::Color32::TRANSPARENT =>
+            {
+                Some((clipped.clip_rect, circle.center))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Nothing of a note is drawn over the strip that says a program is driving the window: not
+/// its words, and not the frame it puts around a place that is in the strip.
+#[test]
+fn no_note_is_drawn_over_the_strip() {
+    let (mut h, driver) = driven(ready());
+    let stop = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, "Stop it")
+        .rect();
+    let note = "Nobody is driving this window.";
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                at: Some([stop.center().x, stop.center().y]),
+                ..drive::Target::default()
+            },
+            note: note.to_owned(),
+        },
+    );
+    h.run();
+    let rings = rings(&h);
+    assert_eq!(rings.len(), 1, "{rings:?}");
+    let (drawn_in, around) = rings[0];
+    assert!(stop.contains(around), "the ring is around the place");
+    assert!(
+        drawn_in.top() > stop.bottom(),
+        "and none of it is drawn where the strip is: {drawn_in:?} and {stop:?}"
+    );
+    let words = drawn_over(&h)
+        .into_iter()
+        .find(|(text, _)| text == note)
+        .map(|(_, at)| at)
+        .expect("the note is drawn");
+    assert!(
+        words.top() > stop.bottom(),
+        "the note is under the strip: {words:?} and {stop:?}"
+    );
+    // the strip says what it says
+    h.get_by_label_contains("A program drove this window. Last: it left a note at ");
+}
+
+/// A note lies over a part of the window. A press on it takes the note away and reaches
+/// nothing under it: nobody presses something that a program's note hides.
+#[test]
+fn a_press_on_a_note_takes_the_note_away_and_reaches_nothing_under_it() {
+    let (mut h, driver) = driven(ready());
+    let link = action_named(h.state(), "cxx_link");
+    let [x, y] = middle_of_bar(h.state(), link);
+    let bar = egui::pos2(x, y);
+    // a note at a place up and to the left of the bar's middle: its card lies over the middle
+    let note = "Look at this step first.";
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: drive::Target {
+                at: Some([x - 18.0, y - 30.0]),
+                ..drive::Target::default()
+            },
+            note: note.to_owned(),
+        },
+    );
+    h.run();
+    let card = h
+        .get_by_role_and_label(egui::accesskit::Role::Button, &format!("Note: {note}"))
+        .rect();
+    assert!(
+        card.contains(bar),
+        "the note lies over the bar: {card:?} and {bar:?}"
+    );
+    let press_at = |h: &mut egui_kittest::Harness<'_, gui::Ready>, at: egui::Pos2| {
+        h.hover_at(at);
+        h.run();
+        h.drag_at(at);
+        h.run();
+        h.drop_at(at);
+        h.run();
+    };
+
+    press_at(&mut h, bar);
+    assert_eq!(
+        h.state().selected,
+        None,
+        "the press did not reach the bar under the note"
+    );
+    let state = done(&mut h, &driver, Request::State);
+    assert!(
+        state.result["notes"].as_array().unwrap().is_empty(),
+        "the press took the note away"
+    );
+    assert!(h.query_by_label(&format!("Note: {note}")).is_none());
+
+    // With the note gone, the same press is the bar's.
+    press_at(&mut h, bar);
+    assert_eq!(h.state().selected, Some(link));
+
+    // Words that a part says in full name the part, and not a note that repeats them.
+    h.state_mut().detail = None;
+    h.run();
+    done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: words("Help"),
+            note: "Critical path".to_owned(),
+        },
+    );
+    let reply = done(&mut h, &driver, press("Critical path"));
+    assert_eq!(
+        reply.says(),
+        Some("pressed button \u{201c}Critical path\u{201d}")
+    );
+    assert!(h.state().panels.cp);
+}
+
+/// A window keeps few notes, and short ones: a program cannot paper the window over.
+#[test]
+fn a_window_keeps_eight_notes_of_three_hundred_characters() {
+    let (mut h, driver) = driven(ready());
+    let at = |n: usize| drive::Target {
+        at: Some([100.0 + 40.0 * n as f32, 500.0]),
+        ..drive::Target::default()
+    };
+    for n in 0..8 {
+        let reply = done(
+            &mut h,
+            &driver,
+            Request::Point {
+                target: at(n),
+                note: format!("note {n}"),
+            },
+        );
+        assert!(
+            reply
+                .says()
+                .unwrap()
+                .starts_with("left a note at the place ")
+        );
+    }
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Point {
+            target: at(8),
+            note: "x".repeat(400),
+        },
+    );
+    assert!(
+        reply
+            .says()
+            .unwrap()
+            .ends_with(", and took the oldest note away to make room"),
+        "{reply:?}"
+    );
+    let state = done(&mut h, &driver, Request::State);
+    let notes = state.result["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 8);
+    assert_eq!(notes[0]["note"].as_str(), Some("note 1"));
+    assert_eq!(
+        notes[7]["note"].as_str(),
+        Some(format!("{}\u{2026}", "x".repeat(300)).as_str())
     );
 }

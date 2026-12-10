@@ -355,6 +355,25 @@ when comparing it with a GUI cascade.
   lane, without clearing filters or selection.
 - **F** fits time; **Shift+F** fits both time and lanes.
 
+## A window that a program can drive
+
+`retrace --control` opens a window that a program on the same machine can look at and
+drive: a script, or an AI model that shows someone around a build. The program asks the
+window for one thing at a time with `retrace ctl`: what is in it (`look`), a picture of
+it (`shot`), a press (`click`), a key, some text, an action to select, or a note to leave
+beside something for the person to read.
+
+A window can be driven only if it was started with `--control`. It says so in a strip
+across its top, which also says what a program last did, and has a button that stops it
+for good. Only programs that run as the same user on the same machine reach it. Nothing a
+program does acts outside the window: for a program the window starts no run, removes
+nothing at a press, shows no file dialog, changes no settings, copies nothing, opens no
+link and fetches nothing. A window that is covered by another window or minimized still
+answers, and says why it takes no press.
+
+[Driving the window from a program](docs/driving.md) is the manual, with every command
+and a worked example. `retrace ctl help` prints it.
+
 ## Window title and version
 
 The title bar names the command on screen by its Command ID, the UUID that buck2

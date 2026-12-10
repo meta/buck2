@@ -322,6 +322,16 @@ pub enum Source {
     Last,
 }
 
+/// Whether opening a command may fetch its log when this machine has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fetch {
+    Allowed,
+    /// The command is opened from what is on this machine, or not at all. This is how a
+    /// window opens a command for a program that drives it: reaching another machine is a
+    /// person's to cause.
+    LocalOnly,
+}
+
 /// Recognize an argument that names a log rather than a trace file:
 /// a UUID, a link with a UUID in it, or an existing file with a known
 /// event-log extension.
@@ -405,7 +415,7 @@ pub fn run(
     from: &Path,
     phases: bool,
 ) -> anyhow::Result<IngestOutput> {
-    run_with_cache(source, out_dir, from, phases, false, None)
+    run_with_cache(source, out_dir, from, phases, false, Fetch::Allowed, None)
 }
 
 /// Viewer auto-open: inspect only the invocation header before looking for
@@ -417,17 +427,20 @@ pub fn run_cached(
     from: &Path,
     phases: bool,
 ) -> anyhow::Result<IngestOutput> {
-    run_with_cache(source, out_dir, from, phases, true, None)
+    run_with_cache(source, out_dir, from, phases, true, Fetch::Allowed, None)
 }
 
+/// [`run_cached`] for a window: `cancel` stops it, and `fetch` says whether a command with no
+/// log on this machine may have its log fetched.
 pub fn run_cached_cancellable(
     source: &Source,
     out_dir: &Path,
     from: &Path,
     phases: bool,
+    fetch: Fetch,
     cancel: &AtomicBool,
 ) -> anyhow::Result<IngestOutput> {
-    run_with_cache(source, out_dir, from, phases, true, Some(cancel))
+    run_with_cache(source, out_dir, from, phases, true, fetch, Some(cancel))
 }
 
 fn run_with_cache(
@@ -436,6 +449,7 @@ fn run_with_cache(
     from: &Path,
     phases: bool,
     reuse: bool,
+    fetch: Fetch,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<IngestOutput> {
     check_cancel(cancel)?;
@@ -459,7 +473,7 @@ fn run_with_cache(
             return Ok(held(out, lock));
         }
     }
-    let log = resolve(source, out_dir, from, cancel)?;
+    let log = resolve(source, out_dir, from, fetch, cancel)?;
     // A failed cache probe must not prevent normal ingestion. In particular,
     // a missing receipt from an older version is not proof of an equivalent
     // capture merely because the output names contain the same build UUID.
@@ -791,6 +805,7 @@ fn resolve(
     source: &Source,
     out_dir: &Path,
     from: &Path,
+    fetch: Fetch,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EventLogPathBuf> {
     match source {
@@ -813,9 +828,44 @@ fn resolve(
                     return Ok(log);
                 }
             }
-            download(&trace_id.to_string(), out_dir, cancel)
+            let id = trace_id.to_string();
+            match fetch {
+                Fetch::Allowed => fetch_log(&id, out_dir, cancel),
+                Fetch::LocalOnly => {
+                    // what an earlier fetch left in the cache is on this machine
+                    let fetched = out_dir.join(format!("{id}.pb.zst"));
+                    anyhow::ensure!(
+                        fetched.is_file(),
+                        "Command ID {id} has no event log on this machine. {}",
+                        crate::drive::Refused(crate::drive::Outside::FetchLog)
+                    );
+                    infer(&fetched)
+                }
+            }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread set about fetching a log, for a test of when an open does.
+    pub(crate) static FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Fetches the log of command `id`, which has none on this machine. A test fetches nothing:
+/// it is told that there is no log, and can count how often it would have fetched one.
+fn fetch_log(
+    id: &str,
+    out_dir: &Path,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<EventLogPathBuf> {
+    #[cfg(test)]
+    FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
+    anyhow::ensure!(
+        !cfg!(test),
+        "Command ID {id} has no local event log, and a test fetches none"
+    );
+    download(id, out_dir, cancel)
 }
 
 fn infer(p: &Path) -> anyhow::Result<EventLogPathBuf> {

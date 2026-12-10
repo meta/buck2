@@ -162,7 +162,7 @@ exit /b 1
         script = (
             "set -euo pipefail; "
             + '"$1" {} "${{@:2}}"'.format(nm_flags)
-            + (' | (grep -v "\\sw\\s*$" || true)' if undefined_only and not undefined_weak else "")
+            + (' | (grep -v -E "\\s[wv](\\s+[0-9a-fA-F]+)*\\s*$" || true)' if undefined_only and not undefined_weak else "")
             +
             # Grab only the symbol name field.
             ' | cut -d" " -f2 '

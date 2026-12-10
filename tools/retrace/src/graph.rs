@@ -1262,7 +1262,6 @@ fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
 ) -> anyhow::Result<Graph> {
     let GraphLoadOpts {
         need_deps,
-        quiet,
         max_input_bytes,
         ..
     } = opts;
@@ -1277,14 +1276,7 @@ fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
     }
     let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
 
-    let GraphRows {
-        mut it,
-        mut rows,
-        meta,
-        dropped_interior,
-        pending_drops,
-        bad_rows,
-    } = if workers == 0 {
+    let scanned = if workers == 0 {
         scan_rows_serial(&mut rd, path, need_deps, &check)?
     } else {
         parallel::scan(
@@ -1295,6 +1287,33 @@ fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
             &check,
         )?
     };
+    graph_from_rows(path, scanned, opts, &check, note, t_start)
+}
+
+/// The graph of the rows that were read. This is the second half of loading a graph, whatever
+/// its rows were read from: it says which names are defined and which are only referred to,
+/// refuses what the contract refuses, and lays the dependencies out target by target.
+///
+/// `note` is as for [`load_graph_noting`], and `t_start` is when the load began.
+fn graph_from_rows<F: Fn() -> anyhow::Result<()>>(
+    path: &str,
+    scanned: GraphRows,
+    opts: GraphLoadOpts,
+    check: &F,
+    note: &mut dyn FnMut(u64, u64),
+    t_start: Instant,
+) -> anyhow::Result<Graph> {
+    let GraphLoadOpts {
+        need_deps, quiet, ..
+    } = opts;
+    let GraphRows {
+        mut it,
+        mut rows,
+        meta,
+        dropped_interior,
+        pending_drops,
+        bad_rows,
+    } = scanned;
 
     // Both scanners must fit the shared ID space before any ID is used.
     check_target_count(path, it.targets.len())?;
@@ -1463,7 +1482,7 @@ fn load_graph_noting<F: Fn() -> anyhow::Result<()>>(
         (succ_off, succs)
     };
 
-    let (targets_in_cycles, cycle_samples) = find_cycles(&pred_off, &preds, &it.targets, &check)?;
+    let (targets_in_cycles, cycle_samples) = find_cycles(&pred_off, &preds, &it.targets, check)?;
     if targets_in_cycles > 0 && need_deps && !opts.repair_cycles {
         anyhow::bail!(
             "{path}: {targets_in_cycles} target(s) lie on a dependency cycle; a build graph is \

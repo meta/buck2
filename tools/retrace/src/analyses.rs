@@ -962,6 +962,243 @@ impl JArgs<'_> {
     }
 }
 
+/// The names that rows have given so far, each numbered in the order it was first met:
+/// sources, attempt statuses and stages in one table (`Extras::srcs`), target labels in the
+/// other (`Extras::labels`).
+#[derive(Default)]
+struct Interned {
+    srcs: FxHashMap<String, u32>,
+    labels: FxHashMap<String, u32>,
+}
+
+/// What the analyses keep of the action row `r`, whose name is `name`, and what kind of
+/// thing it built where the row says. Names it gives that `named` does not have are added.
+fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Option<&'static str>) {
+    let mut ty = None;
+    let a = r.args.as_ref();
+    let mut e = EvArgs {
+        decoded: true,
+        ..EvArgs::default()
+    };
+    if let Some(a) = a {
+        if a.cache.is_none() && a.execution_metadata.as_deref() != Some("reused") {
+            e.maxrss = a.maxrss.filter(|n| *n >= 0);
+        }
+        e.cache_ineligible = a.kind.as_deref().is_some_and(|kind| {
+            !matches!(
+                kind,
+                "local" | "remote" | "local_worker" | "remote_worker" | "remote_deduplicated"
+            )
+        });
+        if let Some(sv) = a.src.as_deref() {
+            // intern into the map only; the dense
+            // table is materialized once at the end
+            e.src = Some(match named.srcs.get(sv) {
+                Some(&k) => k,
+                None => {
+                    let k = named.srcs.len() as u32;
+                    named.srcs.insert(sv.to_owned(), k);
+                    k
+                }
+            });
+        }
+        if let Some(c) = &a.cache {
+            e.cache = Some(CacheHit {
+                bytes: c.bytes,
+                restore_us: c.restore_us,
+                lookup_us: c.lookup_us,
+            });
+        }
+        e.bytes_in = a.bytes_in.unwrap_or(0);
+        e.bytes_in_recorded = a.bytes_in.is_some();
+        e.bytes_out = a.bytes_out.unwrap_or(0);
+        e.bytes_out_recorded = a.bytes_out.is_some();
+        e.stages = a.stages.as_ref().and_then(|st| {
+            let execute_us = current_execution_us(
+                st.execute_us,
+                a.cache.is_some(),
+                a.execution_metadata.as_deref(),
+                st.execute_source.as_deref(),
+            );
+            // Presence is checked after normalization:
+            // empty/unknown-only objects and discarded
+            // historical execution are not measurements.
+            // Explicit zero counters are measurements,
+            // including the permit wait stored under `re`.
+            let measured_mask = [
+                st.cache_query_us,
+                st.cache_hit_us,
+                st.prepare_us,
+                st.queue_us,
+                st.materialize_us,
+                st.hashing_us,
+                st.cas_artifact_us,
+                st.local_finalize_outputs_us,
+                st.local_cache_check_us,
+                execute_us,
+                st.upload_us,
+                st.input_upload_us,
+                st.result_wait_us,
+                st.download_us,
+                st.rtt_us,
+                st.daemon_us,
+            ]
+            .iter()
+            .enumerate()
+            .fold(0u16, |mask, (i, value)| {
+                mask | (u16::from(value.is_some()) << i)
+            });
+            if measured_mask == 0
+                && a.re
+                    .as_ref()
+                    .and_then(|re| re.rs_exec_sem_wait_us)
+                    .is_none()
+            {
+                return None;
+            }
+            Some(Stages {
+                measured_mask,
+                cache_query_us: st.cache_query_us.unwrap_or(0),
+                cache_hit_us: st.cache_hit_us.unwrap_or(0),
+                prepare_us: st.prepare_us.unwrap_or(0),
+                queue_us: st.queue_us,
+                materialize_us: st.materialize_us.unwrap_or(0),
+                hashing_us: st.hashing_us.unwrap_or(0),
+                cas_artifact_us: st.cas_artifact_us.unwrap_or(0),
+                local_finalize_outputs_us: st.local_finalize_outputs_us.unwrap_or(0),
+                local_cache_check_us: st.local_cache_check_us.unwrap_or(0),
+                hashing_in_finalize_outputs: hashing_in_finalize_outputs(
+                    st.hashing_source.as_deref(),
+                    st.local_finalize_outputs_us,
+                ),
+                execute_us: execute_us.unwrap_or(0),
+                upload_us: st.upload_us.unwrap_or(0),
+                input_upload_us: st.input_upload_us.unwrap_or(0),
+                result_wait_us: st.result_wait_us.unwrap_or(0),
+                download_us: st.download_us.unwrap_or(0),
+                rtt_us: st.rtt_us.unwrap_or(0),
+                daemon_us: st.daemon_us.unwrap_or(0),
+            })
+        });
+        if let Some(re) = &a.re {
+            e.admission_recorded = !re
+                .invalid_counter_fields
+                .iter()
+                .any(|key| key == "rs_exec_sem_wait_us")
+                && (re.submit_us.is_some() || re.rs_exec_sem_wait_us.is_some());
+            e.submit_us = re.submit_us.unwrap_or(0);
+            e.exec_sem_wait_us = re.rs_exec_sem_wait_us.unwrap_or(0);
+            let invalid = re.upload_invalid();
+            e.iu_bytes_invalid = invalid & UploadSub::BYTES != 0;
+            e.iu_bytes_uploaded = re.iu_bytes_uploaded.filter(|_| !e.iu_bytes_invalid);
+            e.worker_bytes_in = re.worker_bytes_in;
+            e.worker_bytes_out = re.worker_bytes_out;
+            if re.any() {
+                e.iu = Some(UploadSub {
+                    sem_wait_us: re.iu_sem_wait_us.unwrap_or(0),
+                    find_missing_us: re.iu_find_missing_us.unwrap_or(0),
+                    materialize_us: re.iu_materialize_us.unwrap_or(0),
+                    cas_call_us: re.iu_cas_call_us.unwrap_or(0),
+                    absent: re.iu_digests_absent.unwrap_or(0),
+                    invalid,
+                });
+            }
+        }
+        e.tries = a.tries;
+        // Older producers retained original execution
+        // resources on cache hits. They describe history,
+        // not CPU consumed by this capture's lookup.
+        if a.cache.is_none() && a.execution_metadata.as_deref() != Some("reused") {
+            e.cpu_us = a.cpu_us.unwrap_or(0).max(0);
+            e.elastic = a.elastic;
+        }
+        e.attempts = a
+            .attempts
+            .iter()
+            .map(|at| {
+                let status = at.status.as_deref().unwrap_or("Unknown");
+                let k = match named.srcs.get(status) {
+                    Some(&k) => k,
+                    None => {
+                        let k = named.srcs.len() as u32;
+                        named.srcs.insert(status.to_owned(), k);
+                        k
+                    }
+                };
+                Attempt {
+                    dur_recorded: at.dur_us.is_some(),
+                    start_recorded: at.start.is_some(),
+                    status: k,
+                    dur_us: at.dur_us.unwrap_or(0),
+                    start_us: at.start.unwrap_or(0),
+                    client_start_us: at.client_start,
+                    elastic: at.elastic,
+                }
+            })
+            .collect();
+        e.winner_client_start_us = a.winner.as_ref().and_then(|w| w.client_start);
+        e.winner_dur_us = a.winner.as_ref().and_then(|w| w.dur_us);
+        // The stage that ended last is the one the losing attempt was in.
+        e.cancelled = a.re.as_ref().and_then(|re| {
+            let last = re
+                .cancelled_stages
+                .iter()
+                .filter(|s| s.name.starts_with("Local.") || s.name.starts_with("Re."))
+                .max_by_key(|s| s.ts.unwrap_or(0).saturating_add(s.dur.unwrap_or(0)))?;
+            let phase = match named.srcs.get(last.name.as_str()) {
+                Some(&k) => k,
+                None => {
+                    let k = named.srcs.len() as u32;
+                    named.srcs.insert(last.name.clone(), k);
+                    k
+                }
+            };
+            Some(CancelledAttempt {
+                local: last.name.starts_with("Local."),
+                phase,
+                dur_us: last.dur.unwrap_or(0).max(0),
+            })
+        });
+        e.attempt_status = a
+            .attempt_status
+            .iter()
+            .map(|sv| match named.srcs.get(sv.as_ref()) {
+                Some(&k) => k,
+                None => {
+                    let k = named.srcs.len() as u32;
+                    named.srcs.insert(sv.as_ref().to_owned(), k);
+                    k
+                }
+            })
+            .collect();
+        if let Some(t) = a.target.as_deref() {
+            // "cell//pkg:name (category ident)" -> the label;
+            // intern into the map only, the dense table is
+            // materialized once at the end
+            let lbl = t.rfind(" (").map(|i| &t[..i]).unwrap_or(t);
+            e.label = Some(match named.labels.get(lbl) {
+                Some(&k) => k,
+                None => {
+                    let k = named.labels.len() as u32;
+                    named.labels.insert(lbl.to_owned(), k);
+                    k
+                }
+            });
+        }
+        e.exec_us = current_execution_us(
+            a.exec_us,
+            a.cache.is_some(),
+            a.execution_metadata.as_deref(),
+            None,
+        );
+        e.wall_time_us = a.wall_time_us;
+        if r.cat == Some("recipe") {
+            ty = Some(classify_type(a.src.as_deref().unwrap_or(""), name));
+        }
+    }
+    (e, ty)
+}
+
 /// Re-read the trace file for the analysis-only args. One sequential
 /// pass with a narrow serde struct; rows are matched to `Trace::acts`
 /// by the byte offset the first parse recorded.
@@ -1005,8 +1242,7 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
         Ok(f) => f,
         Err(e) => return failed(args, ty, format!("{e:#}")),
     };
-    let mut src_ix: FxHashMap<String, u32> = FxHashMap::default();
-    let mut label_ix: FxHashMap<String, u32> = FxHashMap::default();
+    let mut named = Interned::default();
     let mut meta: Vec<MetaRec> = Vec::new();
     let mut source_order = vec![0u32; n];
     for (i, a) in tr.acts.iter().enumerate() {
@@ -1078,242 +1314,9 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
                     if let (Some(&ai), Some(name)) = (indexed, r.name.as_deref()) {
                         seen += 1;
                         let i = ai as usize;
-                        let a = r.args.as_ref();
-                        let mut e = EvArgs {
-                            decoded: true,
-                            ..EvArgs::default()
-                        };
-                        if let Some(a) = a {
-                            if a.cache.is_none()
-                                && a.execution_metadata.as_deref() != Some("reused")
-                            {
-                                e.maxrss = a.maxrss.filter(|n| *n >= 0);
-                            }
-                            e.cache_ineligible = a.kind.as_deref().is_some_and(|kind| {
-                                !matches!(
-                                    kind,
-                                    "local"
-                                        | "remote"
-                                        | "local_worker"
-                                        | "remote_worker"
-                                        | "remote_deduplicated"
-                                )
-                            });
-                            if let Some(sv) = a.src.as_deref() {
-                                // intern into the map only; the dense
-                                // table is materialized once at the end
-                                e.src = Some(match src_ix.get(sv) {
-                                    Some(&k) => k,
-                                    None => {
-                                        let k = src_ix.len() as u32;
-                                        src_ix.insert(sv.to_owned(), k);
-                                        k
-                                    }
-                                });
-                            }
-                            if let Some(c) = &a.cache {
-                                e.cache = Some(CacheHit {
-                                    bytes: c.bytes,
-                                    restore_us: c.restore_us,
-                                    lookup_us: c.lookup_us,
-                                });
-                            }
-                            e.bytes_in = a.bytes_in.unwrap_or(0);
-                            e.bytes_in_recorded = a.bytes_in.is_some();
-                            e.bytes_out = a.bytes_out.unwrap_or(0);
-                            e.bytes_out_recorded = a.bytes_out.is_some();
-                            e.stages = a.stages.as_ref().and_then(|st| {
-                                let execute_us = current_execution_us(
-                                    st.execute_us,
-                                    a.cache.is_some(),
-                                    a.execution_metadata.as_deref(),
-                                    st.execute_source.as_deref(),
-                                );
-                                // Presence is checked after normalization:
-                                // empty/unknown-only objects and discarded
-                                // historical execution are not measurements.
-                                // Explicit zero counters are measurements,
-                                // including the permit wait stored under `re`.
-                                let measured_mask = [
-                                    st.cache_query_us,
-                                    st.cache_hit_us,
-                                    st.prepare_us,
-                                    st.queue_us,
-                                    st.materialize_us,
-                                    st.hashing_us,
-                                    st.cas_artifact_us,
-                                    st.local_finalize_outputs_us,
-                                    st.local_cache_check_us,
-                                    execute_us,
-                                    st.upload_us,
-                                    st.input_upload_us,
-                                    st.result_wait_us,
-                                    st.download_us,
-                                    st.rtt_us,
-                                    st.daemon_us,
-                                ]
-                                .iter()
-                                .enumerate()
-                                .fold(0u16, |mask, (i, value)| {
-                                    mask | (u16::from(value.is_some()) << i)
-                                });
-                                if measured_mask == 0
-                                    && a.re
-                                        .as_ref()
-                                        .and_then(|re| re.rs_exec_sem_wait_us)
-                                        .is_none()
-                                {
-                                    return None;
-                                }
-                                Some(Stages {
-                                    measured_mask,
-                                    cache_query_us: st.cache_query_us.unwrap_or(0),
-                                    cache_hit_us: st.cache_hit_us.unwrap_or(0),
-                                    prepare_us: st.prepare_us.unwrap_or(0),
-                                    queue_us: st.queue_us,
-                                    materialize_us: st.materialize_us.unwrap_or(0),
-                                    hashing_us: st.hashing_us.unwrap_or(0),
-                                    cas_artifact_us: st.cas_artifact_us.unwrap_or(0),
-                                    local_finalize_outputs_us: st
-                                        .local_finalize_outputs_us
-                                        .unwrap_or(0),
-                                    local_cache_check_us: st.local_cache_check_us.unwrap_or(0),
-                                    hashing_in_finalize_outputs: hashing_in_finalize_outputs(
-                                        st.hashing_source.as_deref(),
-                                        st.local_finalize_outputs_us,
-                                    ),
-                                    execute_us: execute_us.unwrap_or(0),
-                                    upload_us: st.upload_us.unwrap_or(0),
-                                    input_upload_us: st.input_upload_us.unwrap_or(0),
-                                    result_wait_us: st.result_wait_us.unwrap_or(0),
-                                    download_us: st.download_us.unwrap_or(0),
-                                    rtt_us: st.rtt_us.unwrap_or(0),
-                                    daemon_us: st.daemon_us.unwrap_or(0),
-                                })
-                            });
-                            if let Some(re) = &a.re {
-                                e.admission_recorded = !re
-                                    .invalid_counter_fields
-                                    .iter()
-                                    .any(|key| key == "rs_exec_sem_wait_us")
-                                    && (re.submit_us.is_some() || re.rs_exec_sem_wait_us.is_some());
-                                e.submit_us = re.submit_us.unwrap_or(0);
-                                e.exec_sem_wait_us = re.rs_exec_sem_wait_us.unwrap_or(0);
-                                let invalid = re.upload_invalid();
-                                e.iu_bytes_invalid = invalid & UploadSub::BYTES != 0;
-                                e.iu_bytes_uploaded =
-                                    re.iu_bytes_uploaded.filter(|_| !e.iu_bytes_invalid);
-                                e.worker_bytes_in = re.worker_bytes_in;
-                                e.worker_bytes_out = re.worker_bytes_out;
-                                if re.any() {
-                                    e.iu = Some(UploadSub {
-                                        sem_wait_us: re.iu_sem_wait_us.unwrap_or(0),
-                                        find_missing_us: re.iu_find_missing_us.unwrap_or(0),
-                                        materialize_us: re.iu_materialize_us.unwrap_or(0),
-                                        cas_call_us: re.iu_cas_call_us.unwrap_or(0),
-                                        absent: re.iu_digests_absent.unwrap_or(0),
-                                        invalid,
-                                    });
-                                }
-                            }
-                            e.tries = a.tries;
-                            // Older producers retained original execution
-                            // resources on cache hits. They describe history,
-                            // not CPU consumed by this capture's lookup.
-                            if a.cache.is_none()
-                                && a.execution_metadata.as_deref() != Some("reused")
-                            {
-                                e.cpu_us = a.cpu_us.unwrap_or(0).max(0);
-                                e.elastic = a.elastic;
-                            }
-                            e.attempts = a
-                                .attempts
-                                .iter()
-                                .map(|at| {
-                                    let status = at.status.as_deref().unwrap_or("Unknown");
-                                    let k = match src_ix.get(status) {
-                                        Some(&k) => k,
-                                        None => {
-                                            let k = src_ix.len() as u32;
-                                            src_ix.insert(status.to_owned(), k);
-                                            k
-                                        }
-                                    };
-                                    Attempt {
-                                        dur_recorded: at.dur_us.is_some(),
-                                        start_recorded: at.start.is_some(),
-                                        status: k,
-                                        dur_us: at.dur_us.unwrap_or(0),
-                                        start_us: at.start.unwrap_or(0),
-                                        client_start_us: at.client_start,
-                                        elastic: at.elastic,
-                                    }
-                                })
-                                .collect();
-                            e.winner_client_start_us =
-                                a.winner.as_ref().and_then(|w| w.client_start);
-                            e.winner_dur_us = a.winner.as_ref().and_then(|w| w.dur_us);
-                            // The stage that ended last is the one the losing attempt was in.
-                            e.cancelled = a.re.as_ref().and_then(|re| {
-                                let last = re
-                                    .cancelled_stages
-                                    .iter()
-                                    .filter(|s| {
-                                        s.name.starts_with("Local.") || s.name.starts_with("Re.")
-                                    })
-                                    .max_by_key(|s| {
-                                        s.ts.unwrap_or(0).saturating_add(s.dur.unwrap_or(0))
-                                    })?;
-                                let phase = match src_ix.get(last.name.as_str()) {
-                                    Some(&k) => k,
-                                    None => {
-                                        let k = src_ix.len() as u32;
-                                        src_ix.insert(last.name.clone(), k);
-                                        k
-                                    }
-                                };
-                                Some(CancelledAttempt {
-                                    local: last.name.starts_with("Local."),
-                                    phase,
-                                    dur_us: last.dur.unwrap_or(0).max(0),
-                                })
-                            });
-                            e.attempt_status = a
-                                .attempt_status
-                                .iter()
-                                .map(|sv| match src_ix.get(sv.as_ref()) {
-                                    Some(&k) => k,
-                                    None => {
-                                        let k = src_ix.len() as u32;
-                                        src_ix.insert(sv.as_ref().to_owned(), k);
-                                        k
-                                    }
-                                })
-                                .collect();
-                            if let Some(t) = a.target.as_deref() {
-                                // "cell//pkg:name (category ident)" -> the label;
-                                // intern into the map only, the dense table is
-                                // materialized once at the end
-                                let lbl = t.rfind(" (").map(|i| &t[..i]).unwrap_or(t);
-                                e.label = Some(match label_ix.get(lbl) {
-                                    Some(&k) => k,
-                                    None => {
-                                        let k = label_ix.len() as u32;
-                                        label_ix.insert(lbl.to_owned(), k);
-                                        k
-                                    }
-                                });
-                            }
-                            e.exec_us = current_execution_us(
-                                a.exec_us,
-                                a.cache.is_some(),
-                                a.execution_metadata.as_deref(),
-                                None,
-                            );
-                            e.wall_time_us = a.wall_time_us;
-                            if r.cat == Some("recipe") {
-                                ty[i] = classify_type(a.src.as_deref().unwrap_or(""), name);
-                            }
+                        let (e, kind) = args_of_row(&r, name, &mut named);
+                        if let Some(kind) = kind {
+                            ty[i] = kind;
                         }
                         args[i] = e;
                     }
@@ -1335,12 +1338,12 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
     if let Err(e) = tr.validate_source() {
         return failed(args, ty, format!("{e:#}"));
     }
-    let mut srcs = vec![String::new(); src_ix.len()];
-    for (s, k) in src_ix {
+    let mut srcs = vec![String::new(); named.srcs.len()];
+    for (s, k) in named.srcs {
         srcs[k as usize] = s;
     }
-    let mut labels = vec![String::new(); label_ix.len()];
-    for (s, k) in label_ix {
+    let mut labels = vec![String::new(); named.labels.len()];
+    for (s, k) in named.labels {
         labels[k as usize] = s;
     }
     Extras {

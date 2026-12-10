@@ -1025,7 +1025,26 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // Full parse wall time includes this release; the internal decode and
     // index stopwatches intentionally do not include its intervening cost.
     drop(data);
+    let trace = trace_from_chunks(path, source, chunks, profiles, parse_ms, &check)?;
+    trace
+        .source
+        .validate()
+        .with_context(|| format!("{path} changed while parsing"))?;
+    Ok(trace)
+}
 
+/// The trace of the rows that were read: `chunks` are the rows of the file from its start to
+/// its end, each chunk as [`parse_chunk`] read it, and `profiles` the command profiles among
+/// them. This is the second half of reading a trace, whatever its rows were read from: it
+/// puts the rows in one table, gives each its lane, and says what the trace has to warn of.
+fn trace_from_chunks(
+    path: &str,
+    source: TraceSource,
+    chunks: Vec<ChunkOut>,
+    profiles: Profiles,
+    parse_ms: u128,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Trace> {
     // ---- order-preserving merge ----
     let t1 = Instant::now();
     let action_count: usize = chunks.iter().map(|c| c.acts.len()).sum();
@@ -1202,9 +1221,6 @@ pub(crate) fn parse_opts_with_threads_cancellable(
         }
     }
 
-    source
-        .validate()
-        .with_context(|| format!("{path} changed while parsing"))?;
     Ok(Trace {
         path: path.to_owned(),
         source,

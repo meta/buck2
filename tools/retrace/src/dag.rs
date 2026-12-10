@@ -1000,6 +1000,41 @@ fn finish(out: &mut Out, ord: &[u32]) -> Dag {
     }
 }
 
+/// A stitched DAG made straight from its nodes, for the tests of other modules. Node `i` has
+/// the weight `weights[i]` and the predecessors `preds[i]`, all of them lower ids. It stands
+/// for action `i`, or for no action where `joins[i]`. The arrays come from `finish`, as they
+/// do in `build_full`.
+#[cfg(test)]
+pub(crate) fn bundle_of_nodes(weights: &[i64], preds: &[Vec<u32>], joins: &[bool]) -> DagBundle {
+    assert_eq!(weights.len(), preds.len());
+    assert_eq!(weights.len(), joins.len());
+    let mut out = Out::default();
+    out.pred_off.push(0);
+    let mut ord = Vec::new();
+    for (i, (&weight, preds)) in weights.iter().zip(preds).enumerate() {
+        assert!(preds.iter().all(|&p| (p as usize) < i));
+        let event = (!joins[i]).then(|| {
+            ord.push(i as u32);
+            ord.len() - 1
+        });
+        out.node(weight, preds, event);
+    }
+    let dag = finish(&mut out, &ord);
+    let events = ord
+        .iter()
+        .map(|i| Ev {
+            name: format!("action {i}"),
+            ts: 0,
+            has_cache: false,
+        })
+        .collect();
+    DagBundle {
+        dag,
+        node_ev: out.node_ev,
+        events,
+    }
+}
+
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]

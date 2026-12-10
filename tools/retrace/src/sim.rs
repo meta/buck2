@@ -1231,46 +1231,170 @@ pub struct CpRankReport {
 /// the wall the dependency floor sheds if that step were free (or
 /// halved). Share-of-CP is NOT savings — removing a step only helps
 /// until the longest path that avoids it takes over, and that shadow
-/// path cannot be read off any duration table. Full recompute per step
-/// costs O(|CP| * (V+E)); scratch is reused between replays.
+/// path cannot be read off any duration table. One pass over the graph
+/// finds every step's shadow path; no step costs a replay of its own.
 pub fn cp_rank(b: &DagBundle) -> CpRankReport {
     cp_rank_topk(b, usize::MAX)
 }
 
-/// Elimination savings determine the rank; only retained rows need a
-/// second replay for their halved duration.
+/// The `topk` first rows of [`cp_rank`], with the same numbers.
 pub fn cp_rank_topk(b: &DagBundle, topk: usize) -> CpRankReport {
+    cp_rank_topk_cancellable(b, topk, &|| false).expect("an uncancelled ranking completes")
+}
+
+/// [`cp_rank_topk`] for a caller that may lose interest: a cancelled ranking
+/// returns no report.
+pub fn cp_rank_topk_cancellable(
+    b: &DagBundle,
+    topk: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Option<CpRankReport> {
     let dag = &b.dag;
-    let mut w = dag.weight_us.clone();
-    let base_cp = dag.cp;
-    let mut scratch = ReplayScratch::new(w.len());
+    let avoiding = longest_avoiding_each_step(dag, cancelled)?;
     let mut rows: Vec<CpRankRow> = dag
         .cp_path
         .iter()
-        .map(|&node| {
+        .zip(avoiding)
+        .map(|(&node, avoiding)| {
             let i = node as usize;
+            let dur_us = dag.weight_us[i];
+            // The longest way into the step and the longest way out of it. With the step
+            // between them at its new duration, that is the longest path through it.
+            let around = (dag.up[i] - dur_us).saturating_add(dag.down[i] - dur_us);
+            let saved = |scaled: i64| dag.cp - around.saturating_add(scaled).max(avoiding);
             CpRankRow {
                 node,
                 act: dag.act_of_node[i],
-                dur_us: dag.weight_us[i],
-                save_elim_us: scratch
-                    .savings_at(dag, &mut w, base_cp, node, 0, &|| false)
-                    .expect("an uncancelled replay completes"),
-                save_half_us: 0,
+                dur_us,
+                save_elim_us: saved(0),
+                save_half_us: saved(dur_us / 2),
             }
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r.save_elim_us));
     rows.truncate(topk);
-    for row in &mut rows {
-        row.save_half_us = scratch
-            .savings_at(dag, &mut w, base_cp, row.node, row.dur_us / 2, &|| false)
-            .expect("an uncancelled replay completes");
-    }
-    CpRankReport {
-        base_cp_us: base_cp,
+    Some(CpRankReport {
+        base_cp_us: dag.cp,
         cp_steps: dag.cp_path.len(),
         rows,
+    })
+}
+
+/// For each step of `dag.cp_path`, in its order: the length of the longest path
+/// that does not pass through the step. A replay with the step at another duration
+/// finds the longer of this path and the longest path through the step.
+///
+/// Node ids rise along every edge. So a path that avoids a step either ends below
+/// it, and is no longer than the largest `up` below the step; or starts above it,
+/// and is no longer than the largest `down` above the step; or crosses it by one
+/// edge `a -> b` with `a` below the step and `b` above, and is no longer than
+/// `up[a] + down[b]`. Each of these is the length of a path that avoids the step,
+/// so the largest of them is the answer.
+///
+/// One pass over the nodes and the edges serves every step, where a replay for
+/// each step is a pass for each. It reads `up`, `down` and `cp_path` as
+/// `dag::build_full` leaves them: durations are never negative, and no path is
+/// long enough for a sum to saturate, so the numbers are a replay's own.
+fn longest_avoiding_each_step(dag: &Dag, cancelled: &impl Fn() -> bool) -> Option<Vec<i64>> {
+    let steps = &dag.cp_path;
+    let mut avoiding = vec![0i64; steps.len()];
+
+    let mut below = 0i64;
+    let mut next = 0;
+    for (node, &up) in dag.up.iter().enumerate() {
+        if node.is_multiple_of(4096) && cancelled() {
+            return None;
+        }
+        let Some(&step) = steps.get(next) else { break };
+        if step as usize == node {
+            avoiding[next] = below;
+            next += 1;
+        }
+        below = below.max(up);
+    }
+
+    // From the last node to the first, so that a step is reached once every edge into
+    // a node above it has been seen. Such an edge crosses the step if it starts below
+    // it. `crossing` files the longest path through each edge under the number of steps
+    // at or below the edge's start: the edges that cross step `j` are filed under `j`
+    // or less.
+    let mut crossing = LargestUpTo::new(steps.len());
+    let mut above = 0i64;
+    let mut lower = steps.len();
+    for node in (0..dag.down.len()).rev() {
+        if node.is_multiple_of(4096) && cancelled() {
+            return None;
+        }
+        if lower > 0 && steps[lower - 1] as usize == node {
+            lower -= 1;
+            avoiding[lower] = avoiding[lower]
+                .max(above)
+                .max(crossing.largest_up_to(lower));
+        }
+        // `steps[..lower]` are the steps below this node. An edge into it crosses one
+        // of them only if it starts below the last of them.
+        let Some(&last) = steps[..lower].last() else {
+            break;
+        };
+        let down = dag.down[node];
+        above = above.max(down);
+        let preds = &dag.preds[dag.pred_off[node] as usize..dag.pred_off[node + 1] as usize];
+        for (k, &pred) in preds.iter().enumerate() {
+            // A single join can have millions of predecessors.
+            if k > 0 && k.is_multiple_of(16384) && cancelled() {
+                return None;
+            }
+            if pred < last {
+                let at_or_below = steps[..lower].partition_point(|&step| step <= pred);
+                crossing.raise(at_or_below, dag.up[pred as usize].saturating_add(down));
+            }
+        }
+    }
+    Some(avoiding)
+}
+
+/// Numbers that only rise, one for each index, and the largest of them at or
+/// below an index. Both cost at most the logarithm of how many there are.
+struct LargestUpTo {
+    /// How many indexes there is room for: a power of two.
+    leaves: usize,
+    /// `tree[leaves + i]` is the number at index `i`. Any other `tree[n]`, from 1 up,
+    /// is the larger of `tree[2 * n]` and `tree[2 * n + 1]`.
+    tree: Vec<i64>,
+}
+
+impl LargestUpTo {
+    /// `n` indexes, each at zero.
+    fn new(n: usize) -> Self {
+        let leaves = n.next_power_of_two();
+        Self {
+            leaves,
+            tree: vec![0; 2 * leaves],
+        }
+    }
+
+    /// The number at `index` becomes `value`, unless it is already as large.
+    fn raise(&mut self, index: usize, value: i64) {
+        let mut at = self.leaves + index;
+        // Above a place that already holds as much, every place does.
+        while at > 0 && self.tree[at] < value {
+            self.tree[at] = value;
+            at /= 2;
+        }
+    }
+
+    /// The largest number at `index` or below it.
+    fn largest_up_to(&self, index: usize) -> i64 {
+        let mut at = self.leaves + index;
+        let mut largest = self.tree[at];
+        while at > 1 {
+            // The left neighbor of a right child holds indexes that are all lower.
+            if at % 2 == 1 {
+                largest = largest.max(self.tree[at - 1]);
+            }
+            at /= 2;
+        }
+        largest
     }
 }
 
@@ -2313,6 +2437,341 @@ mod tests {
                 .windows(2)
                 .all(|p| p[0].save_elim_us >= p[1].save_elim_us)
         );
+    }
+
+    /// The ranking made the slow way: one replay of the whole graph for each step of
+    /// the critical path, and one more for each row kept. The tests below hold
+    /// `cp_rank_topk` to it.
+    fn cp_rank_by_replays(b: &DagBundle, topk: usize) -> CpRankReport {
+        let dag = &b.dag;
+        let mut w = dag.weight_us.clone();
+        let base_cp = dag.cp;
+        let mut scratch = ReplayScratch::new(w.len());
+        let mut rows: Vec<CpRankRow> = dag
+            .cp_path
+            .iter()
+            .map(|&node| {
+                let i = node as usize;
+                CpRankRow {
+                    node,
+                    act: dag.act_of_node[i],
+                    dur_us: dag.weight_us[i],
+                    save_elim_us: scratch
+                        .savings_at(dag, &mut w, base_cp, node, 0, &|| false)
+                        .unwrap(),
+                    save_half_us: 0,
+                }
+            })
+            .collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.save_elim_us));
+        rows.truncate(topk);
+        for row in &mut rows {
+            row.save_half_us = scratch
+                .savings_at(dag, &mut w, base_cp, row.node, row.dur_us / 2, &|| false)
+                .unwrap();
+        }
+        CpRankReport {
+            base_cp_us: base_cp,
+            cp_steps: dag.cp_path.len(),
+            rows,
+        }
+    }
+
+    /// Everything a report says, in the order it says it.
+    fn told(report: &CpRankReport) -> (i64, usize, Vec<(u32, u32, i64, i64, i64)>) {
+        let rows = report.rows.iter();
+        (
+            report.base_cp_us,
+            report.cp_steps,
+            rows.map(|r| (r.node, r.act, r.dur_us, r.save_elim_us, r.save_half_us))
+                .collect(),
+        )
+    }
+
+    /// What the graphs of a test held, so that none of these can go missing unseen.
+    #[derive(Default)]
+    struct Held {
+        graphs: usize,
+        steps: usize,
+        /// Steps that save less than they take, and more than nothing: another path
+        /// takes over part of the way.
+        taken_over: usize,
+        /// Steps that take time and save none: there is another longest path.
+        tied: usize,
+        /// Steps reached from the step before them through a join, not by an edge.
+        past_a_join: usize,
+    }
+
+    /// The rows of `b` are the rows of a replay for each step, however many are kept.
+    fn ranks_as_replays_do(b: &DagBundle, held: &mut Held) {
+        let dag = &b.dag;
+        let steps = dag.cp_path.len();
+        for topk in [usize::MAX, 0, 1, steps / 2, steps + 1] {
+            assert_eq!(
+                told(&cp_rank_topk(b, topk)),
+                told(&cp_rank_by_replays(b, topk)),
+                "the {topk} first rows, for weights {:?}, predecessors {:?} cut at {:?}, \
+                 actions {:?}",
+                dag.weight_us,
+                dag.preds,
+                dag.pred_off,
+                dag.act_of_node,
+            );
+        }
+        held.graphs += 1;
+        held.steps += steps;
+        for row in cp_rank(b).rows {
+            held.taken_over += usize::from(0 < row.save_elim_us && row.save_elim_us < row.dur_us);
+            held.tied += usize::from(row.save_elim_us == 0 && row.dur_us > 0);
+        }
+        for pair in dag.cp_path.windows(2) {
+            let to = pair[1] as usize;
+            let preds = &dag.preds[dag.pred_off[to] as usize..dag.pred_off[to + 1] as usize];
+            held.past_a_join += usize::from(!preds.contains(&pair[0]));
+        }
+    }
+
+    #[test]
+    fn every_graph_of_up_to_four_nodes_ranks_as_a_replay_for_each_step_does() {
+        // A node is a join, or an action that takes 0, 1 or 2: with so few durations
+        // most graphs have steps that take nothing and several longest paths.
+        const KINDS: [(i64, bool); 4] = [(0, true), (0, false), (1, false), (2, false)];
+        let mut held = Held::default();
+        for n in 1..=4usize {
+            let pairs: Vec<(usize, u32)> = (0..n)
+                .flat_map(|to| (0..to as u32).map(move |from| (to, from)))
+                .collect();
+            for edges in 0..1usize << pairs.len() {
+                let mut preds = vec![Vec::new(); n];
+                for (bit, &(to, from)) in pairs.iter().enumerate() {
+                    if (edges >> bit) & 1 == 1 {
+                        preds[to].push(from);
+                    }
+                }
+                for kinds in 0..KINDS.len().pow(n as u32) {
+                    let (weights, joins): (Vec<i64>, Vec<bool>) = (0..n as u32)
+                        .map(|i| KINDS[kinds / KINDS.len().pow(i) % KINDS.len()])
+                        .unzip();
+                    let b = crate::dag::bundle_of_nodes(&weights, &preds, &joins);
+                    ranks_as_replays_do(&b, &mut held);
+                }
+            }
+        }
+        assert_eq!(held.graphs, 4 + 2 * 16 + 8 * 64 + 64 * 256);
+        assert!(
+            held.taken_over > 0,
+            "no step was taken over part of the way"
+        );
+        assert!(held.tied > 0, "no graph had two longest paths");
+        assert!(held.past_a_join > 0, "no path went through a join");
+    }
+
+    /// Numbers that look thrown, and are the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        /// From 0 up to `sides`, not `sides` itself.
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % sides
+        }
+    }
+
+    #[test]
+    fn graphs_by_the_thousand_rank_as_a_replay_for_each_step_does() {
+        let mut dice = Dice(2026);
+        let mut held = Held::default();
+        for _ in 0..4000 {
+            let n = 1 + dice.roll(40) as usize;
+            // From nearly every edge there can be to one in seven of them.
+            let one_in = 1 + dice.roll(7);
+            // Each node after the one before it: a long path, with the other edges
+            // going over its steps.
+            let chained = dice.roll(3) == 0;
+            // Durations from few values tie often; from many they seldom do.
+            let longest = [1, 3, 1000][dice.roll(3) as usize];
+            let (mut weights, mut preds, mut joins) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..n as u32 {
+                let join = dice.roll(5) == 0;
+                joins.push(join);
+                weights.push(if join {
+                    0
+                } else {
+                    dice.roll(longest + 1) as i64
+                });
+                let mut before: Vec<u32> = (0..i).filter(|_| dice.roll(one_in) == 0).collect();
+                if chained && i > 0 && !before.contains(&(i - 1)) {
+                    before.push(i - 1);
+                }
+                // The same predecessor twice, as a join that stands for its one
+                // dependency leaves it.
+                if let Some(&first) = before.first()
+                    && dice.roll(4) == 0
+                {
+                    before.push(first);
+                }
+                preds.push(before);
+            }
+            let b = crate::dag::bundle_of_nodes(&weights, &preds, &joins);
+            ranks_as_replays_do(&b, &mut held);
+        }
+        assert_eq!(held.graphs, 4000);
+        assert!(held.steps > 20_000, "{} steps", held.steps);
+        assert!(held.taken_over > 1000, "{} taken over", held.taken_over);
+        assert!(held.tied > 1000, "{} tied", held.tied);
+        assert!(held.past_a_join > 1000, "{} joins", held.past_a_join);
+    }
+
+    #[test]
+    fn one_node_a_chain_a_fan_and_twin_paths_rank_as_a_replay_for_each_step_does() {
+        let bundle_of = |nodes: &[(i64, &[u32])]| {
+            let (weights, preds): (Vec<i64>, Vec<Vec<u32>>) =
+                nodes.iter().map(|&(w, p)| (w, p.to_vec())).unzip();
+            crate::dag::bundle_of_nodes(&weights, &preds, &vec![false; nodes.len()])
+        };
+        let savings = |b: &DagBundle| -> Vec<(u32, i64, i64)> {
+            let rows = cp_rank(b).rows;
+            rows.iter()
+                .map(|r| (r.node, r.save_elim_us, r.save_half_us))
+                .collect()
+        };
+        let mut held = Held::default();
+
+        let one = bundle_of(&[(7, &[])]);
+        ranks_as_replays_do(&one, &mut held);
+        assert_eq!(savings(&one), [(0, 7, 4)], "all of it, and the larger half");
+
+        // Nothing takes any time: there is no critical path to rank.
+        let idle = bundle_of(&[(0, &[]), (0, &[0])]);
+        ranks_as_replays_do(&idle, &mut held);
+        assert_eq!(told(&cp_rank(&idle)), (0, 0, Vec::new()));
+
+        // A chain: every step is on the only path, so each saves all it takes. Its
+        // 100 steps are ranked by what they take, the longest first.
+        let chain: Vec<(i64, Vec<u32>)> = (0..100u32)
+            .map(|i| {
+                (
+                    i64::from(i) + 1,
+                    (i > 0).then(|| i - 1).into_iter().collect(),
+                )
+            })
+            .collect();
+        let chain: Vec<(i64, &[u32])> = chain.iter().map(|(w, p)| (*w, &p[..])).collect();
+        let chain = bundle_of(&chain);
+        ranks_as_replays_do(&chain, &mut held);
+        let expected: Vec<(u32, i64, i64)> = (0..100u32)
+            .rev()
+            .map(|i| {
+                (
+                    i,
+                    i64::from(i) + 1,
+                    i64::from(i) + 1 - (i64::from(i) + 1) / 2,
+                )
+            })
+            .collect();
+        assert_eq!(savings(&chain), expected);
+
+        // A fan: 300 actions wait for one and one waits for them all. The longest of
+        // the 300 saves only what it has over the next longest.
+        let mut fan: Vec<(i64, Vec<u32>)> = vec![(10, Vec::new())];
+        fan.extend((1..=300).map(|i| (i, vec![0])));
+        fan.push((20, (1..=300).collect()));
+        let fan: Vec<(i64, &[u32])> = fan.iter().map(|(w, p)| (*w, &p[..])).collect();
+        let fan = bundle_of(&fan);
+        ranks_as_replays_do(&fan, &mut held);
+        assert_eq!(
+            savings(&fan),
+            [(301, 20, 10), (0, 10, 5), (300, 1, 1)],
+            "the step of 300 is left with the path through the step of 299"
+        );
+
+        // Twin paths: two chains of three steps from one action to another, as long as
+        // each other. A step of either chain saves nothing; the two ends save all.
+        let twins = bundle_of(&[
+            (5, &[]),
+            (4, &[0]),
+            (4, &[1]),
+            (4, &[2]),
+            (4, &[0]),
+            (4, &[4]),
+            (4, &[5]),
+            (6, &[3, 6]),
+        ]);
+        ranks_as_replays_do(&twins, &mut held);
+        assert_eq!(
+            savings(&twins),
+            [(7, 6, 3), (0, 5, 3), (1, 0, 0), (2, 0, 0), (3, 0, 0)],
+            "ties keep the order of the path"
+        );
+
+        // A long path with ways around: steps of 10 in a chain, and beside it actions
+        // that go from one step to a later one, over 1 to 40 steps, and take at most
+        // as long as the steps they go over. Edges of every length cross the steps.
+        let mut dice = Dice(7);
+        for steps in [2, 3, 5, 8, 31, 32, 33, 100, 257] {
+            let mut nodes: Vec<(i64, Vec<u32>)> = Vec::new();
+            let mut arriving: Vec<Vec<u32>> = vec![Vec::new(); steps];
+            let mut previous = None;
+            for step in 0..steps {
+                let mut before: Vec<u32> = previous.into_iter().collect();
+                before.append(&mut arriving[step]);
+                nodes.push((10, before));
+                let this = nodes.len() as u32 - 1;
+                previous = Some(this);
+                for _ in 0..dice.roll(3) {
+                    let over = 1 + dice.roll(40) as usize;
+                    if step + over + 1 < steps {
+                        nodes.push((10 * over as i64 - dice.roll(10) as i64, vec![this]));
+                        arriving[step + over + 1].push(nodes.len() as u32 - 1);
+                    }
+                }
+            }
+            let nodes: Vec<(i64, &[u32])> = nodes.iter().map(|(w, p)| (*w, &p[..])).collect();
+            let b = bundle_of(&nodes);
+            ranks_as_replays_do(&b, &mut held);
+        }
+        assert!(held.taken_over > 50, "{} taken over", held.taken_over);
+    }
+
+    #[test]
+    fn a_cancelled_ranking_gives_no_report_wherever_it_was_stopped() {
+        // Two steps, and 40,000 actions between them that the second waits for too.
+        let waited_for = 40_000u32;
+        let rank = |many: bool, stop_at: Option<usize>| {
+            let mut weights = vec![5];
+            weights.extend((0..waited_for).map(|_| 1));
+            weights.push(5);
+            let mut preds = vec![Vec::new(); weights.len() - 1];
+            preds.push(if many {
+                (0..=waited_for).collect()
+            } else {
+                vec![0]
+            });
+            let b = crate::dag::bundle_of_nodes(&weights, &preds, &vec![false; weights.len()]);
+            let checks = std::cell::Cell::new(0usize);
+            let report = cp_rank_topk_cancellable(&b, usize::MAX, &|| {
+                checks.set(checks.get() + 1);
+                stop_at.is_some_and(|at| checks.get() > at)
+            });
+            (report.map(|r| told(&r)), checks.get())
+        };
+        // Each of the two passes over the nodes asks every 4,096 nodes: ten times.
+        let (report, few) = rank(false, None);
+        let rows = vec![(0, 0, 5, 5, 3), (40_001, 40_001, 5, 5, 3)];
+        assert_eq!(report, Some((10, 2, rows)));
+        assert_eq!(few, 20);
+        // A long list of predecessors is asked about within, every 16,384 of them.
+        // Without the first step, the path through one of the 40,000 is left: 1 + 5.
+        let (report, checks) = rank(true, None);
+        let rows = vec![(40_001, 40_001, 5, 5, 3), (0, 0, 5, 4, 3)];
+        assert_eq!(report, Some((10, 2, rows)));
+        assert_eq!(checks, few + 2);
+        for stop_at in 0..checks {
+            assert_eq!(rank(true, Some(stop_at)), (None, stop_at + 1));
+        }
     }
 
     /// Every node backing an action of this name, paired with its

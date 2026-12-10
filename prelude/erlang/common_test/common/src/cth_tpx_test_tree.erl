@@ -63,8 +63,8 @@
 
 -type method_result() :: #{
     name := name(),
-    start_time => float(),
-    end_time => float(),
+    start_time_ms => integer(),
+    end_time_ms => integer(),
     start_progress_marker => binary(),
     end_progress_marker => binary(),
     outcome := outcome(),
@@ -73,8 +73,8 @@
 
 -type collected_method_result() :: #{
     name := name(),
-    start_time => float(),
-    end_time => float(),
+    start_time_ms => integer(),
+    end_time_ms => integer(),
     outcome := outcome(),
     details := unicode:chardata(),
     std_out := unicode:chardata()
@@ -166,14 +166,14 @@ insert_result(TreeNode, ResultTest, [], MethodId) ->
 %% due to https://github.com/erlang/otp/issues/11647 or a `post_end_per_testcase` hook returning
 %% `{fail, Reason}`, where `post_end_per_testcase` arrives with `{tc_status, ok}`, records
 %% `?MAIN_TESTCASE` as `passed` consuming `start_info`, and `on_tc_fail` subsequently overwrites
-%% `?MAIN_TESTCASE`), preserve `start_time`, `end_time`, and stdout progress markers from the
+%% `?MAIN_TESTCASE`), preserve `start_time_ms`, `end_time_ms`, and stdout progress markers from the
 %% earlier registration if the new registration lacks them.
 -spec preserve_test_timing(option(method_result()), method_result()) -> method_result().
 preserve_test_timing(none, New) ->
     New;
 preserve_test_timing(Prev, New) ->
     maps:merge(
-        maps:with([start_time, end_time, start_progress_marker, end_progress_marker], Prev),
+        maps:with([start_time_ms, end_time_ms, start_progress_marker, end_progress_marker], Prev),
         New
     ).
 

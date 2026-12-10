@@ -85,7 +85,7 @@
     server := cth_tpx_server:handle()
 }.
 -type start_info() :: #{
-    timestamp := float(),
+    timestamp_ms := integer(),
     stdout_progress_line := ct_stdout:progress_line()
 }.
 
@@ -100,9 +100,9 @@
 
 %% -----------------------------------------------------------------------------
 
--spec second_timestamp() -> float().
-second_timestamp() ->
-    os:system_time(millisecond) / 1000.
+-spec timestamp_ms() -> integer().
+timestamp_ms() ->
+    os:system_time(millisecond).
 
 %% -----------------------------------------------------------------------------
 %%    Registering and collecting results.
@@ -601,7 +601,7 @@ add_result(
     }
 ) ->
     QualifiedName = method_name(Method, Groups),
-    TS = second_timestamp(),
+    TS = timestamp_ms(),
     Result0 = #{
         name => QualifiedName,
         outcome => Outcome,
@@ -609,7 +609,7 @@ add_result(
     },
     Result =
         case StartInfo0 of
-            #{Method := #{timestamp := StartTime, stdout_progress_line := StartStdOutLine}} ->
+            #{Method := #{timestamp_ms := StartTime, stdout_progress_line := StartStdOutLine}} ->
                 EndStdOutLine = ct_stdout:emit_progress(
                     State#state.cached_user_process,
                     State#state.ct_stdout_fingerprint,
@@ -618,8 +618,8 @@ add_result(
                 ),
 
                 Result0#{
-                    start_time => StartTime,
-                    end_time => TS,
+                    start_time_ms => StartTime,
+                    end_time_ms => TS,
                     start_progress_marker => StartStdOutLine,
                     end_progress_marker => EndStdOutLine
                 };
@@ -780,7 +780,7 @@ collect_start_info(#state{start_info = ST0} = State, MethodId) ->
     ),
 
     StartInfo = #{
-        timestamp => second_timestamp(),
+        timestamp_ms => timestamp_ms(),
         stdout_progress_line => ProgressLine
     },
     State#state{start_info = ST0#{MethodId => StartInfo}}.

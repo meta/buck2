@@ -54,6 +54,9 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
+use buck2_sketches::Sketch;
+use buck2_sketches::SketchVersion;
+use buck2_sketches::Sketcher;
 use derive_more::Display;
 use dupe::Dupe;
 use pagable::Pagable;
@@ -883,6 +886,25 @@ pub fn extract_artifact_value(
     Ok(Some(ArtifactValue::new(entry, deps)))
 }
 
+/// A sketch of the files in `directory`, each weighted by its size.
+///
+/// A file is identified by its digest alone: wherever it sits in the directory and whatever it is
+/// called, it is the same blob to fetch. The cardinality of the sketch therefore estimates the
+/// bytes of distinct file contents in `directory`, and comparing the sketch to one of the blobs
+/// that an executor already has tells how many of those bytes would be new to it.
+///
+/// This visits every file, including those in subdirectories that are shared with other
+/// directories.
+pub fn sketch_file_contents(directory: &impl ActionDirectory) -> Sketch {
+    let mut sketcher = Sketcher::<TrackedFileDigest>::new(SketchVersion::LATEST);
+    for leaf in directory.unordered_walk_leaves().without_paths() {
+        if let ActionDirectoryMember::File(file) = leaf {
+            sketcher.sketch_weighted(&file.digest, file.digest.size());
+        }
+    }
+    sketcher.into_sketch()
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -930,6 +952,40 @@ mod tests {
                 "Walks differ at path {p1}"
             );
         }
+    }
+
+    #[test]
+    fn test_sketch_file_contents() -> buck2_error::Result<()> {
+        let config = DigestConfig::testing_default().cas_digest_config();
+        let file = |len: usize, byte: u8| FileMetadata {
+            digest: TrackedFileDigest::from_content(&vec![byte; len], config),
+            is_executable: false,
+        };
+
+        let mut dir = ActionDirectoryBuilder::empty_non_exhaustive();
+        insert_file(&mut dir, path("a/x"), file(1000, 1))?;
+        insert_file(&mut dir, path("a/y"), file(3000, 2))?;
+        // The contents of `a/x` again, elsewhere and under another name.
+        insert_file(&mut dir, path("b/z"), file(1000, 1))?;
+        insert_file(&mut dir, path("empty"), FileMetadata::empty(config))?;
+        insert_symlink(&mut dir, path("link"), Arc::new(Symlink::new("a/x".into())))?;
+        let sketch = sketch_file_contents(&dir);
+
+        let mut same_contents = ActionDirectoryBuilder::empty_non_exhaustive();
+        insert_file(&mut same_contents, path("p"), file(3000, 2))?;
+        insert_file(
+            &mut same_contents,
+            path("q"),
+            file(1000, 1).with_executable(true),
+        )?;
+        assert_eq!(
+            sketch.registers(),
+            sketch_file_contents(&same_contents).registers()
+        );
+
+        let bytes = sketch.cardinality();
+        assert!((3800.0..4200.0).contains(&bytes), "{bytes}");
+        Ok(())
     }
 
     #[test]

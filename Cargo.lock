@@ -2394,6 +2394,7 @@ dependencies = [
  "buck2_http",
  "buck2_miniperf_proto",
  "buck2_re_configuration",
+ "buck2_sketches",
  "buck2_util",
  "buck2_wrapper_common",
  "bytes",

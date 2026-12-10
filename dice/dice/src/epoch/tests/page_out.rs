@@ -3582,12 +3582,19 @@ async fn pagable_status_by_type_is_deterministically_ordered() -> anyhow::Result
 struct StagedCommitStorage {
     inner: Arc<dyn PagableStorage>,
     committed_before: u64,
-    /// Reports nothing committed until the page-out is cancelled or flushes, so
-    /// only the end of the page-out, never a periodic evictor tick, sees the frontier.
-    committed_at_end: bool,
+    commits: StagedCommits,
     flushed: AtomicBool,
     discarded: AtomicBool,
     stored: Mutex<Vec<DataKey>>,
+}
+
+/// When a [`StagedCommitStorage`] reports its frontier. Until then it reports that nothing
+/// has committed.
+enum StagedCommits {
+    Always,
+    /// Once the page-out is cancelled or flushes, so that only the end of the page-out,
+    /// never a periodic evictor tick, sees the frontier.
+    AtEnd,
 }
 
 /// Rows stored by any `StagedCommitStorage`; a `PageOutCancel` is a plain
@@ -3629,7 +3636,7 @@ impl StagedCommitStorage {
         Self {
             inner,
             committed_before,
-            committed_at_end: false,
+            commits: StagedCommits::Always,
             flushed: AtomicBool::new(false),
             discarded: AtomicBool::new(false),
             stored: Mutex::new(Vec::new()),
@@ -3638,7 +3645,7 @@ impl StagedCommitStorage {
 
     fn committed_at_end(inner: Arc<dyn PagableStorage>, committed_before: u64) -> Self {
         Self {
-            committed_at_end: true,
+            commits: StagedCommits::AtEnd,
             ..Self::new(inner, committed_before)
         }
     }
@@ -3679,9 +3686,11 @@ impl PagableStorage for StagedCommitStorage {
     }
 
     fn commit_frontier(&self) -> CommitFrontier {
-        let visible = !self.committed_at_end
-            || staged_page_out_cancelled()
-            || self.flushed.load(Ordering::SeqCst);
+        let flushed = self.flushed.load(Ordering::SeqCst);
+        let visible = match self.commits {
+            StagedCommits::Always => true,
+            StagedCommits::AtEnd => staged_page_out_cancelled() || flushed,
+        };
         CommitFrontier::new(vec![if visible { self.committed_before } else { 0 }])
     }
 

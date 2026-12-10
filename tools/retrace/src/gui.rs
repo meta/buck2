@@ -1913,11 +1913,10 @@ impl App {
                 State::Empty(Some(open::Notice::NothingToShow { command_id }))
             }
             Ok(mut ready) => {
-                // a file dialog still up on the screen this command replaces is not lost with it
+                // a file dialog still up on the screen this command replaces is not lost with
+                // it, and neither is the Local cache popup
                 let start_screen = std::mem::take(&mut self.empty);
-                ready
-                    .open
-                    .inherit_dialog(start_screen, prev.map(|prev| prev.open));
+                ready.open.inherit(start_screen, prev.map(|prev| prev.open));
                 self.run_sel = run_sel;
                 self.graph_path = graph_path;
                 State::Ready(Box::new(ready))

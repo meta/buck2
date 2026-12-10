@@ -8,28 +8,35 @@
  * above-listed licenses.
  */
 
-//! The Local cache popup: what the cache holds, command by command, and the removal of what is
-//! no longer wanted.
+//! The Local cache popup: what the cache holds, command by command, the opening of a command
+//! to see what it is, and the removal of what is no longer wanted.
 //!
 //! Listing the cache and removing from it are jobs for a worker thread. Both wait for the disk,
 //! and for any other retrace that is removing from the same cache, and the window is not to
 //! stand still for either.
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::SystemTime;
 
 use super::Ready;
+use super::open::Request;
+use super::open::typed_root;
 use super::widgets;
 use crate::analyses;
 use crate::command_line;
 use crate::config;
 use crate::humanize;
+use crate::ingest::Source;
 use crate::ingest::store;
 
 /// What the popup is called, in its title bar and among the popups.
 pub(super) const KEY: &str = "Local cache";
+
+/// What a command's trace is called in the cache, after its Command ID.
+const TRACE: &str = "-trace.json";
 
 /// How big the popup starts out.
 const SIZE: [f32; 2] = [900.0, 480.0];
@@ -177,6 +184,31 @@ impl CacheView {
         }
     }
 
+    /// The popup as it goes on over a command that has just been opened: it lists the cache
+    /// again, where that command is now in use. A job that is under way is left to end, which
+    /// it does by listing the cache: the popup does one job at a time, and a job that was
+    /// replaced would never say what it did.
+    pub(super) fn listing_again(mut self) -> Self {
+        if self.working.is_none() {
+            self.start(Job::List);
+        }
+        self
+    }
+
+    /// The trace the cache holds of command `id`. `None` when it holds none: a command that
+    /// was downloaded and not converted, or whose trace has been taken away.
+    fn trace_of(&self, id: &str) -> Option<PathBuf> {
+        let trace = self.dir.join(format!("{id}{TRACE}"));
+        trace.is_file().then_some(trace)
+    }
+
+    /// The Command ID of the command whose trace is at `trace`, when that is a trace of this
+    /// cache: the one a window has on screen is not opened over itself.
+    fn id_of(&self, trace: &Path) -> Option<String> {
+        let id = trace.file_name()?.to_str()?.strip_suffix(TRACE)?;
+        (trace.parent() == Some(self.dir.as_path())).then(|| id.to_owned())
+    }
+
     /// Takes a listing in, with what the list calls each of its commands.
     fn list(&mut self, entries: Vec<store::Entry>) {
         self.described = entries.iter().map(|entry| describe(&entry.args)).collect();
@@ -292,14 +324,22 @@ fn heading(ui: &mut egui::Ui, view: &CacheView, column: Col, title: &str) -> boo
         .clicked()
 }
 
-/// Draws the popup's contents.
-fn show(view: &mut CacheView, limit: Option<u64>, ui: &mut egui::Ui) {
+/// Draws the popup's contents. `on_screen` is the Command ID of the cache's command that the
+/// window shows, if it shows one. Returns the Command ID of the command to open, when its Open
+/// was pressed.
+fn show(
+    view: &mut CacheView,
+    limit: Option<u64>,
+    on_screen: Option<&str>,
+    ui: &mut egui::Ui,
+) -> Option<String> {
     let total = view.total();
     let (removable, removable_bytes) = view.removable();
     let now = view.now.unwrap_or_else(SystemTime::now);
     // one job at a time: nothing else is started while one is under way
     let idle = view.working.is_none();
     let mut act = None;
+    let mut wanted = None;
 
     let headline = match view.entries.len() {
         // nothing is known of the cache yet but where it is
@@ -423,28 +463,52 @@ fn show(view: &mut CacheView, limit: Option<u64>, ui: &mut egui::Ui) {
                         });
                         ui.label(egui::RichText::new(short_id(&entry.id)).weak())
                             .on_hover_text(&entry.id);
-                        let can_remove = idle && !entry.in_use;
-                        let remove =
-                            ui.add_enabled(can_remove, egui::Button::new("Remove").small());
-                        let remove = if entry.in_use {
-                            remove.on_disabled_hover_text(
-                                "in use: a retrace window has this command open, or is \
-                                 converting or downloading it",
-                            )
-                        } else {
-                            remove
-                        };
-                        // every row has a Remove; its command is what tells them apart
-                        remove.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
-                                can_remove,
-                                format!("Remove {}", entry.id),
-                            )
+                        ui.horizontal(|ui| {
+                            let shown = on_screen == Some(entry.id.as_str());
+                            let can_open = idle && !shown;
+                            let open = ui.add_enabled(can_open, egui::Button::new("Open").small());
+                            let open = if shown {
+                                open.on_disabled_hover_text("this command is on screen")
+                            } else {
+                                open.on_hover_text(
+                                    "shows this command in the window, as the cache holds it, \
+                                     to see what it is",
+                                )
+                            };
+                            // every row has an Open and a Remove; its command is what tells
+                            // them apart
+                            open.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    can_open,
+                                    format!("Open {}", entry.id),
+                                )
+                            });
+                            if open.clicked() {
+                                wanted = Some(entry.id.clone());
+                            }
+                            let can_remove = idle && !entry.in_use;
+                            let remove =
+                                ui.add_enabled(can_remove, egui::Button::new("Remove").small());
+                            let remove = if entry.in_use {
+                                remove.on_disabled_hover_text(
+                                    "in use: a retrace window has this command open, or is \
+                                     converting or downloading it",
+                                )
+                            } else {
+                                remove
+                            };
+                            remove.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    can_remove,
+                                    format!("Remove {}", entry.id),
+                                )
+                            });
+                            if remove.clicked() {
+                                act = Some(Act::Do(Job::Remove(entry.id.clone())));
+                            }
                         });
-                        if remove.clicked() {
-                            act = Some(Act::Do(Job::Remove(entry.id.clone())));
-                        }
                         ui.end_row();
                     }
                 });
@@ -461,24 +525,40 @@ fn show(view: &mut CacheView, limit: Option<u64>, ui: &mut egui::Ui) {
         // the next frame is the one that shows the job as under way, and looks for its result
         ui.ctx().request_repaint();
     }
+    wanted
 }
 
-/// The popup, while it is open. Closing it and Escape both close it.
+/// The popup, while it is open. Closing it and Escape both close it. Open in a row asks the
+/// window for that command, and the popup stays: the next command can be looked at from it.
 pub fn window(app: &mut Ready, ctx: &egui::Context) {
     let native = app.native_popups;
     let Some(view) = &mut app.open.cache else {
         return;
     };
     view.poll(ctx);
+    let on_screen = view.id_of(Path::new(&app.tr.path));
     let mut open = true;
     let mut escaped = false;
+    let mut wanted = None;
     widgets::popup(ctx, native, KEY, KEY, &mut open, SIZE, |ui| {
-        show(view, config::cache_limit(), ui);
+        wanted = show(view, config::cache_limit(), on_screen.as_deref(), ui);
         // read here, because a popup in a window of its own has the keyboard to itself
         escaped = ui.input(|i| i.key_pressed(egui::Key::Escape) && !i.modifiers.shift);
     });
+    // The trace as the cache holds it: nothing is converted or fetched to show it, and nothing
+    // is removed to make room for it, which would change the cache under whoever is clearing
+    // it out. A command the cache has no trace of is opened by its Command ID, which converts
+    // what the cache has of it.
+    let wanted = wanted.map(|id| view.trace_of(&id).ok_or(id));
     if !open || escaped {
         app.open.cache = None;
+    }
+    if let Some(wanted) = wanted {
+        let request = match wanted {
+            Ok(trace) => Request::Trace(trace),
+            Err(id) => Request::Ingest(Source::TraceId(id), typed_root(app)),
+        };
+        app.open.req = Some(request);
     }
 }
 
@@ -548,17 +628,8 @@ mod tests {
             args: args(line),
             in_use: false,
         };
-        let mut view = CacheView {
-            dir: PathBuf::new(),
-            entries: Vec::new(),
-            described: Vec::new(),
-            listed: true,
-            working: None,
-            sort: (Col::Command, false),
-            note: None,
-            asking_all: false,
-            now: None,
-        };
+        let mut view = popup_over(PathBuf::new());
+        view.sort = (Col::Command, false);
         view.list(vec![
             entry("c", &["buck2", "test", "//b:b"]),
             entry("b", &["buck2", "build", "//z:z"]),
@@ -579,6 +650,90 @@ mod tests {
         assert_eq!(view.sorted()[0].1, "build //a:a");
         view.sort = (Col::Command, true);
         assert_eq!(ids(&view), ["c", "a", "b", "d"]);
+    }
+
+    /// A popup over the cache at `dir`, with nothing listed and nothing under way.
+    fn popup_over(dir: PathBuf) -> CacheView {
+        CacheView {
+            dir,
+            entries: Vec::new(),
+            described: Vec::new(),
+            listed: true,
+            working: None,
+            sort: (Col::Size, true),
+            note: None,
+            asking_all: false,
+            now: None,
+        }
+    }
+
+    #[test]
+    fn a_command_is_opened_by_the_trace_the_cache_holds_of_it() {
+        let dir = std::env::temp_dir().join(format!("retrace-cache-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = dir.join("aaaa-bbbb-trace.json");
+        std::fs::write(&trace, "[]").unwrap();
+        let view = popup_over(dir.clone());
+        assert_eq!(view.trace_of("aaaa-bbbb"), Some(trace.clone()));
+        assert_eq!(
+            view.trace_of("cccc-dddd"),
+            None,
+            "a command the cache has no trace of has none to open"
+        );
+
+        // the command on screen is told from the others by where its trace is
+        assert_eq!(view.id_of(&trace), Some("aaaa-bbbb".to_owned()));
+        assert_eq!(
+            view.id_of(Path::new("/somewhere/else/aaaa-bbbb-trace.json")),
+            None,
+            "a trace outside the cache is none of its commands"
+        );
+        assert_eq!(view.id_of(&dir.join("aaaa-bbbb-graph.json")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_popup_that_stays_over_a_newly_opened_command_lists_the_cache_again() {
+        let dir =
+            std::env::temp_dir().join(format!("retrace-cache-ui-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let view = popup_over(dir.clone());
+        assert!(view.working.is_none());
+        let view = view.listing_again();
+        let working = view
+            .working
+            .as_ref()
+            .expect("a listing should be under way");
+        assert_eq!(working.what, "Reading the cache\u{2026}");
+        // the listing is waited for, so that nothing reads the directory once it is gone
+        drop(working.done.recv_timeout(Duration::from_secs(30)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_that_is_under_way_is_left_to_end_when_the_popup_stays() {
+        let (removal, done) = mpsc::channel();
+        let mut view = popup_over(PathBuf::from("/nowhere"));
+        view.working = Some(Working {
+            what: "Removing\u{2026}",
+            done,
+        });
+        let mut view = view.listing_again();
+        assert_eq!(
+            view.working.as_ref().map(|working| working.what),
+            Some("Removing\u{2026}"),
+            "the popup does one job at a time: the removal is not replaced by a listing"
+        );
+        // and what the removal did is still said when it ends
+        removal
+            .send(Done {
+                entries: Vec::new(),
+                note: Some("Removed aaaa-bbbb (1.0 MiB).".to_owned()),
+            })
+            .expect("the popup should still be waiting for the removal");
+        view.poll(&egui::Context::default());
+        assert_eq!(view.note.as_deref(), Some("Removed aaaa-bbbb (1.0 MiB)."));
+        assert!(view.working.is_none());
     }
 
     #[test]

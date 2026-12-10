@@ -194,7 +194,9 @@ no limit). When a command is opened into the cache and the cache is over the
 limit, the least recently used commands are removed. A command that a retrace has
 on screen, or is converting or downloading, is never removed; if that leaves the
 cache over its limit, retrace says so. **Open → Local
-cache…** lists what the cache holds and removes commands by hand. An external
+cache…** lists what the cache holds and removes commands by hand. **Open** in a
+row shows that command in the window as the cache holds it, to see what it is
+before it is removed; the list stays up for the next one. An external
 cache cleaner may also remove them. A per-command writer lock
 serializes publication and cache validation across processes, and a lock on the
 whole cache lets one retrace at a time remove from it. Publication still

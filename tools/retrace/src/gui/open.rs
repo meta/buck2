@@ -135,13 +135,22 @@ impl OpenState {
             .or_else(|| self.chooser.and_then(|chooser| chooser.picking))
     }
 
-    /// Takes over the file dialog that is still up on what this window's command replaces: the
-    /// start screen's chooser, or the command that was open before. What is picked in it then
-    /// opens over this command.
-    pub(super) fn inherit_dialog(&mut self, start_screen: Chooser, replaced: Option<OpenState>) {
-        self.picking = start_screen
-            .picking
-            .or_else(|| replaced.and_then(OpenState::into_dialog));
+    /// Takes over what is still up on what this window's command replaces.
+    ///
+    /// A file dialog, on the start screen's chooser or on the command that was open before:
+    /// what is picked in it then opens over this command. And the Local cache popup, which
+    /// stays open over a command that was opened while it was up, so that the next one can be
+    /// looked at from it; it lists the cache again, where this command is now in use.
+    pub(super) fn inherit(&mut self, start_screen: Chooser, replaced: Option<OpenState>) {
+        let (cache, dialog) = match replaced {
+            Some(mut replaced) => {
+                self.cache_dir = replaced.cache_dir.take();
+                (replaced.cache.take(), replaced.into_dialog())
+            }
+            None => (None, None),
+        };
+        self.picking = start_screen.picking.or(dialog);
+        self.cache = cache.map(super::cache_ui::CacheView::listing_again);
     }
 
     /// Closes the chooser's popup. A file dialog the chooser opened may still be up: it is
@@ -1498,7 +1507,7 @@ pub fn error_window(app: &mut Ready, ctx: &egui::Context) {
 /// to search — the id is fetched from the log store instead — so it
 /// takes the trace's own directory as a last resort rather than
 /// disabling itself.
-fn typed_root(app: &Ready) -> PathBuf {
+pub(super) fn typed_root(app: &Ready) -> PathBuf {
     local_root(app).unwrap_or_else(|| {
         std::path::Path::new(&app.tr.path)
             .parent()
@@ -1990,7 +1999,7 @@ mod tests {
                 let (dialog, picking) = mpsc::channel();
                 let (start_screen, replaced) = opened(picking);
                 let mut open = OpenState::default();
-                open.inherit_dialog(start_screen, replaced);
+                open.inherit(start_screen, replaced);
                 dialog
                     .send(Some(PathBuf::from("/tmp/picked-trace.json")))
                     .unwrap();
@@ -2031,11 +2040,40 @@ mod tests {
         assert_eq!(from_the_popup_over_the_command_before, Some(Some(picked)));
 
         let mut open = OpenState::default();
-        open.inherit_dialog(Chooser::default(), None);
+        open.inherit(Chooser::default(), None);
         assert!(
             open.picking.is_none(),
             "with no dialog up there is none to take over"
         );
+    }
+
+    #[test]
+    fn the_local_cache_popup_stays_open_over_a_command_that_is_opened() {
+        let dir = std::env::temp_dir().join(format!("retrace-open-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let replaced = OpenState {
+            cache: Some(super::super::cache_ui::CacheView::open(dir.clone())),
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let mut open = OpenState::default();
+        open.inherit(Chooser::default(), Some(replaced));
+        assert!(
+            open.cache.is_some(),
+            "the popup should still be up over the command that replaced the one it was over"
+        );
+        assert_eq!(open.cache_dir, Some(dir.clone()));
+
+        let mut open = OpenState::default();
+        open.inherit(Chooser::default(), Some(OpenState::default()));
+        assert!(
+            open.cache.is_none(),
+            "a popup that was not up does not open"
+        );
+        let mut open = OpenState::default();
+        open.inherit(Chooser::default(), None);
+        assert!(open.cache.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

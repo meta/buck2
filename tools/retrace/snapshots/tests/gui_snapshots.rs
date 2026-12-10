@@ -3488,7 +3488,14 @@ impl Drop for DemoCache {
 /// A harness over a build with the Local cache popup open over it on `cache`, as Open → Local
 /// cache… leaves it.
 fn local_cache_harness(cache: &DemoCache) -> egui_kittest::Harness<'static, gui::Ready> {
-    let mut app = ready();
+    local_cache_harness_over(ready(), cache)
+}
+
+/// [`local_cache_harness`], over the build `app` has on screen.
+fn local_cache_harness_over(
+    mut app: gui::Ready,
+    cache: &DemoCache,
+) -> egui_kittest::Harness<'static, gui::Ready> {
     app.open.cache_dir = Some(cache.dir.clone());
     let mut h = harness(app);
     assert!(h.state().open.cache.is_none());
@@ -3551,6 +3558,65 @@ fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
     assert!(
         h.state().open.cache.is_none(),
         "Escape should close the popup"
+    );
+}
+
+/// Open in a row asks the window for that command as the cache holds it, so that whoever is
+/// clearing the cache out can see what it is. The popup stays, for the next one.
+#[test]
+fn the_local_cache_popup_opens_a_command_to_show_what_it_is() {
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    assert!(h.state().open.req.is_none());
+    h.get_by_label(&format!("Open {CACHED_TEST}")).click();
+    h.run();
+    let trace = cache.dir.join(format!("{CACHED_TEST}-trace.json"));
+    assert!(
+        matches!(&h.state().open.req, Some(gui::open::Request::Trace(path)) if *path == trace),
+        "Open should ask for the trace the cache holds, with nothing converted or fetched"
+    );
+    assert!(
+        h.state().open.cache.is_some(),
+        "the popup should stay open: the next command is looked at from it"
+    );
+
+    // A command the cache has no trace of is opened by its Command ID.
+    h.state_mut().open.req = None;
+    std::fs::remove_file(cache.dir.join(format!("{CACHED_OLD}-trace.json"))).unwrap();
+    h.get_by_label(&format!("Open {CACHED_OLD}")).click();
+    h.run();
+    assert!(
+        matches!(
+            &h.state().open.req,
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _))
+                if id == CACHED_OLD
+        ),
+        "with no trace in the cache the command is opened by its Command ID"
+    );
+}
+
+/// The command the window shows is one of the cache's when it was opened by its Command ID. It
+/// is not opened over itself.
+#[test]
+fn the_local_cache_popup_does_not_open_the_command_on_screen_over_itself() {
+    let cache = DemoCache::new();
+    let mut app = ready();
+    let on_screen = cache.dir.join(format!("{CACHED_BUILD}-trace.json"));
+    Arc::get_mut(&mut app.tr)
+        .expect("nothing else should hold the trace before the window is drawn")
+        .path = on_screen.display().to_string();
+    let h = local_cache_harness_over(app, &cache);
+    assert!(
+        h.get_by_label(&format!("Open {CACHED_BUILD}"))
+            .accesskit_node()
+            .is_disabled(),
+        "the command on screen should have no Open to click"
+    );
+    assert!(
+        !h.get_by_label(&format!("Open {CACHED_TEST}"))
+            .accesskit_node()
+            .is_disabled(),
+        "every other command should have one"
     );
 }
 

@@ -12,20 +12,112 @@
 
 package com.facebook
 
+import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.AbstractMap
 import java.util.ArrayDeque
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
+import javax.management.ObjectName
+import javax.management.StandardMBean
 
 /**
  * Strips non-ABI block bodies from Kotlin source files on demand when [LazySkeletonSymbolProvider]
  * loads a sibling file, preserving exact line numbers for kept inline bodies and SMAP debug info.
  */
 internal object SkeletonBodyStripper {
+  private const val MBEAN_NAME = "com.facebook.kotlin.kosabi:type=SkeletonBodyStripperCache,v=1"
+  private const val MAX_CACHED_FILES = 8192
 
-  /** Reads [rawPath] and strips non-ABI block bodies. */
+  private val sharedCache: ConcurrentHashMap<String, String>
+  private val sharedOrder: ConcurrentLinkedQueue<String>
+  private val pluginStamp: String?
+
+  init {
+    val pair = initSharedState()
+    sharedCache = pair.first
+    sharedOrder = pair.second
+    pluginStamp = computePluginStamp()
+  }
+
+  private fun computePluginStamp(): String? {
+    return try {
+      val loc =
+          SkeletonBodyStripper::class.java.protectionDomain?.codeSource?.location ?: return null
+      val uri = loc.toURI()
+      if (uri.scheme != "file") return null
+      val p = Path.of(uri).toAbsolutePath().normalize()
+      val attrs = Files.readAttributes(p, BasicFileAttributes::class.java)
+      if (!attrs.isRegularFile) return null
+      "$p|${attrs.size()}|${attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS)}"
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  @Suppress("UNCHECKED_CAST")
+  private fun initSharedState():
+      Pair<ConcurrentHashMap<String, String>, ConcurrentLinkedQueue<String>> {
+    return try {
+      val lock: Any = ClassLoader.getPlatformClassLoader()
+      val server = ManagementFactory.getPlatformMBeanServer()
+      val name = ObjectName(MBEAN_NAME)
+      synchronized(lock) {
+        if (!server.isRegistered(name)) {
+          val state = arrayOf<Any>(
+              ConcurrentHashMap<String, String>(),
+              ConcurrentLinkedQueue<String>(),
+          )
+          val entry: Map.Entry<Any, Any> = AbstractMap.SimpleEntry<Any, Any>(MBEAN_NAME, state)
+          server.registerMBean(StandardMBean(entry, Map.Entry::class.java), name)
+        }
+        val state = server.getAttribute(name, "Value") as Array<Any>
+        Pair(
+            state[0] as ConcurrentHashMap<String, String>,
+            state[1] as ConcurrentLinkedQueue<String>,
+        )
+      }
+    } catch (_: Exception) {
+      Pair(ConcurrentHashMap(), ConcurrentLinkedQueue())
+    }
+  }
+
+  /**
+   * Reads [rawPath] and strips non-ABI block bodies, caching results across compilations in a
+   * bounded MBeanServer-anchored map (bootstrap JDK types only) keyed by plugin JAR stamp and
+   * `(path, size, mtime)`.
+   */
   fun stripFile(rawPath: String): String? {
-    val raw = runCatching { Files.readString(Path.of(rawPath)) }.getOrNull() ?: return null
-    return strip(raw)
+    val path = runCatching { Path.of(rawPath) }.getOrNull() ?: return null
+    val stamp = pluginStamp
+    if (stamp == null) {
+      val raw = runCatching { Files.readString(path) }.getOrNull() ?: return null
+      return strip(raw)
+    }
+    val key =
+        try {
+          val attrs = Files.readAttributes(path, BasicFileAttributes::class.java)
+          if (!attrs.isRegularFile) return null
+          "$stamp|${path.toAbsolutePath().normalize()}|${attrs.size()}|${attrs.lastModifiedTime().to(TimeUnit.NANOSECONDS)}"
+        } catch (_: Exception) {
+          return null
+        }
+    sharedCache[key]?.let {
+      return it
+    }
+    val raw = runCatching { Files.readString(path) }.getOrNull() ?: return null
+    val stripped = strip(raw)
+    if (sharedCache.putIfAbsent(key, stripped) == null) {
+      sharedOrder.add(key)
+      while (sharedCache.size > MAX_CACHED_FILES) {
+        val oldest = sharedOrder.poll() ?: break
+        sharedCache.remove(oldest)
+      }
+    }
+    return stripped
   }
 
   private enum class TokKind {

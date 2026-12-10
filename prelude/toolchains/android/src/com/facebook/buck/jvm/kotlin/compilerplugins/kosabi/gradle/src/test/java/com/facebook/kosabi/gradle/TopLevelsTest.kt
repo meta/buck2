@@ -732,4 +732,47 @@ class TopLevelsTest {
         ),
     )
   }
+
+  @Test
+  fun valueClassLinesIgnoresCommentsAndStringsAndHandlesConstructorPrefix() {
+    val src =
+        """
+        |package p
+        |// value class InLineComment(val x: Int)
+        |/*
+        |value class InBlockComment(val x: Int)
+        |*/
+        |val s1 = "value class InString(val x: Int) \"escaped\""
+        |val s2 = ${"\"\"\""}
+        |value class InRawString(val x: Int)
+        |${"\"\"\""}
+        |@JvmInline
+        |value class BoxedPrim private constructor(val x: Int)
+        |@JvmInline
+        |value class UnboxedRef(val s: String)
+        |@JvmInline
+        |value class BoxedNull(val s: String?)
+        """
+            .trimMargin()
+    assertEquals(
+        listOf("BoxedPrim" to true, "UnboxedRef" to false, "BoxedNull" to true),
+        KosabiAliasesTask.valueClassLines(src),
+    )
+    assertEquals(
+        listOf("Alias1"),
+        KosabiAliasesTask.valueClassAliases(
+            "typealias Alias1 = BoxedPrim\ntypealias Other = String\n",
+            setOf("BoxedPrim"),
+        ),
+    )
+  }
+
+  @Test
+  fun templateExpressionSpanningNewlinesHidesInnerLines() {
+    val src = "package p\nval s = \"x \${\nfun hiddenInsideTemplate() {}\n}\"\nfun visible() {}\n"
+    assertEquals(
+        listOf("p val s", "p fun visible 0-0"),
+        TopLevels.declarations(src),
+    )
+  }
 }

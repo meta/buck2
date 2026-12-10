@@ -71,21 +71,26 @@ abstract class KosabiAliasesTask : DefaultTask() {
             setOf("UByte", "UShort", "UInt", "ULong")
     private val UNDERLYING =
         Pattern.compile("^\\s*\\((?:[^:()]*\\s)?val\\s+\\w+\\s*:\\s*([\\w.]+\\??)\\s*\\)")
+    private val CONSTRUCTOR_PREFIX =
+        Pattern.compile("^\\s*(?:private|internal|public|protected)?\\s*constructor")
 
     /**
      * Each value class of [text] with whether its nullable form is boxed: its one-line primary
      * constructor shows a primitive or nullable underlying type. Anything else counts as unboxed.
      */
     internal fun valueClassLines(text: String): List<Pair<String, Boolean>> {
+      if (!text.contains("class") || (!text.contains("value") && !text.contains("inline"))) {
+        return emptyList()
+      }
       val result = ArrayList<Pair<String, Boolean>>()
       for (line in codeOnly(text).split("\n")) {
+        if (!line.contains("class")) continue
         val code = stripComment(line)
         val m = VALUE_CLASS.matcher(code)
         while (m.find()) {
-          val rest =
-              code
-                  .substring(m.end())
-                  .replace(Regex("^\\s*(?:private|internal|public|protected)?\\s*constructor"), "")
+          val afterName = code.substring(m.end())
+          val cm = CONSTRUCTOR_PREFIX.matcher(afterName)
+          val rest = if (cm.find()) afterName.substring(cm.end()) else afterName
           val u = UNDERLYING.matcher(rest)
           val type = if (u.find()) u.group(1) else ""
           result.add(
@@ -97,11 +102,30 @@ abstract class KosabiAliasesTask : DefaultTask() {
     }
 
     /** The typealiases of [text] whose target's simple name is in [valueClasses]. */
-    internal fun valueClassAliases(text: String, valueClasses: Set<String>): List<String> {
-      val result = ArrayList<String>()
-      for (decl in aliases(text)) {
+    internal fun valueClassAliases(text: String, valueClasses: Set<String>): List<String> =
+        if (valueClasses.isEmpty()) emptyList()
+        else valueClassAliasesFrom(extractAliasTargets(aliases(text)), valueClasses)
+
+    private fun extractAliasTargets(aliasDecls: List<String>): List<Pair<String, String>> {
+      if (aliasDecls.isEmpty()) return emptyList()
+      val targets = ArrayList<Pair<String, String>>(aliasDecls.size)
+      for (decl in aliasDecls) {
         val m = ALIAS_TARGET.matcher(decl)
-        if (m.find() && m.group(2).substringAfterLast('.') in valueClasses) result.add(m.group(1))
+        if (m.find()) {
+          targets.add(m.group(1) to m.group(2).substringAfterLast('.'))
+        }
+      }
+      return targets
+    }
+
+    private fun valueClassAliasesFrom(
+        aliasTargets: List<Pair<String, String>>,
+        valueClasses: Set<String>,
+    ): List<String> {
+      if (aliasTargets.isEmpty() || valueClasses.isEmpty()) return emptyList()
+      val result = ArrayList<String>()
+      for ((aliasName, targetSimpleName) in aliasTargets) {
+        if (targetSimpleName in valueClasses) result.add(aliasName)
       }
       return result
     }
@@ -115,12 +139,13 @@ abstract class KosabiAliasesTask : DefaultTask() {
 
     /** Public top-level typealias declarations, each joined into one line. */
     internal fun aliases(text: String): List<String> {
+      if (!text.contains("typealias")) return emptyList()
       val result = ArrayList<String>()
       val lines = text.split("\n", limit = Int.MAX_VALUE)
       var i = 0
       while (i < lines.size) {
         val line = lines[i]
-        if (!ALIAS_START.matcher(line).find()) {
+        if (!line.contains("typealias") || !ALIAS_START.matcher(line).find()) {
           // top level only: no leading indent
           i++
           continue
@@ -138,12 +163,74 @@ abstract class KosabiAliasesTask : DefaultTask() {
       return result
     }
 
-    private val NON_CODE =
-        Regex("(?s)//[^\\n]*|/\\*.*?\\*/|\"\"\".*?\"\"\"|\"(?:\\\\.|[^\"\\\\\\n])*\"")
-
     /** [text] without comments and string literals; line breaks inside them are kept. */
-    private fun codeOnly(text: String): String =
-        NON_CODE.replace(text) { m -> "\n".repeat(m.value.count { it == '\n' }) }
+    private fun codeOnly(text: String): String {
+      val len = text.length
+      if (text.indexOf('/') < 0 && text.indexOf('"') < 0) return text
+      val out = StringBuilder(len)
+      var i = 0
+      while (i < len) {
+        val c = text[i]
+        if (c == '/' && i + 1 < len) {
+          val next = text[i + 1]
+          if (next == '/') {
+            val nl = text.indexOf('\n', i + 2)
+            if (nl < 0) return out.toString()
+            i = nl
+            continue
+          }
+          if (next == '*') {
+            val close = text.indexOf("*/", i + 2)
+            if (close >= 0) {
+              for (k in i + 2 until close) {
+                if (text[k] == '\n') out.append('\n')
+              }
+              i = close + 2
+              continue
+            }
+          }
+        } else if (c == '"') {
+          if (i + 2 < len && text[i + 1] == '"' && text[i + 2] == '"') {
+            val close = text.indexOf("\"\"\"", i + 3)
+            if (close >= 0) {
+              for (k in i + 3 until close) {
+                if (text[k] == '\n') out.append('\n')
+              }
+              i = close + 3
+              continue
+            }
+          } else {
+            var j = i + 1
+            var escapedNewlines = 0
+            var closed = false
+            while (j < len) {
+              val sc = text[j]
+              if (sc == '\\') {
+                if (j + 1 < len) {
+                  if (text[j + 1] == '\n') escapedNewlines++
+                  j += 2
+                } else {
+                  break
+                }
+              } else if (sc == '"') {
+                for (n in 0 until escapedNewlines) out.append('\n')
+                i = j + 1
+                closed = true
+                break
+              } else if (sc == '\n') {
+                break
+              } else {
+                j++
+              }
+            }
+            if (closed) continue
+          }
+        }
+        out.append(c)
+        i++
+      }
+      return out.toString()
+    }
 
     private fun stripComment(s: String): String {
       val c = s.indexOf("//")
@@ -248,6 +335,10 @@ abstract class KosabiAliasesTask : DefaultTask() {
       }
     }
     val texts = ArrayList<String>(files.size)
+    val fileValueClasses = ArrayList<List<Pair<String, Boolean>>>(files.size)
+    val fileAliasTargets = ArrayList<List<Pair<String, String>>>(files.size)
+    val simpleNames = HashSet<String>()
+    var hasAnyAliasTargets = false
     for (f in files) {
       val bytes = Files.readAllBytes(f.toPath())
       val text = String(bytes, StandardCharsets.UTF_8)
@@ -263,7 +354,13 @@ abstract class KosabiAliasesTask : DefaultTask() {
       } else {
         classifiers.addAll(StarImports.kotlinClassifiers(text))
       }
+      val vcLines = valueClassLines(text)
+      fileValueClasses.add(vcLines)
+      for ((vcName, _) in vcLines) simpleNames.add(vcName)
       val aliases = aliases(text)
+      val aliasTargets = extractAliasTargets(aliases)
+      fileAliasTargets.add(aliasTargets)
+      if (aliasTargets.isNotEmpty()) hasAnyAliasTargets = true
       if (aliases.isEmpty()) continue
       val pkg = PACKAGE.matcher(text)
       val sb = StringBuilder(STUB_MARKUP).append('\n')
@@ -278,16 +375,32 @@ abstract class KosabiAliasesTask : DefaultTask() {
       )
     }
     // Aliases of aliases too: grow the simple names until no alias adds one.
-    val simpleNames = texts.flatMap { valueClasses(it) }.toMutableSet()
-    while (simpleNames.addAll(texts.flatMap { valueClassAliases(it, simpleNames) })) {}
-    val valueClassNames = TreeSet<String>()
-    for (text in texts) {
-      val pkg = PACKAGE.matcher(text)
-      val prefix = if (pkg.find()) pkg.group(1).replace("`", "") + "." else ""
-      for ((name, boxed) in valueClassLines(text)) {
-        valueClassNames.add(prefix + name + if (boxed) " boxed-nullable" else "")
+    if (simpleNames.isNotEmpty() && hasAnyAliasTargets) {
+      var changed = true
+      while (changed) {
+        changed = false
+        for (targets in fileAliasTargets) {
+          for ((aliasName, targetSimpleName) in targets) {
+            if (targetSimpleName in simpleNames && simpleNames.add(aliasName)) {
+              changed = true
+            }
+          }
+        }
       }
-      for (name in valueClassAliases(text, simpleNames)) valueClassNames.add(prefix + name)
+    }
+    val valueClassNames = TreeSet<String>()
+    if (simpleNames.isNotEmpty()) {
+      for (idx in texts.indices) {
+        val vcLines = fileValueClasses[idx]
+        val vcAliases = valueClassAliasesFrom(fileAliasTargets[idx], simpleNames)
+        if (vcLines.isEmpty() && vcAliases.isEmpty()) continue
+        val pkg = PACKAGE.matcher(texts[idx])
+        val prefix = if (pkg.find()) pkg.group(1).replace("`", "") + "." else ""
+        for ((name, boxed) in vcLines) {
+          valueClassNames.add(prefix + name + if (boxed) " boxed-nullable" else "")
+        }
+        for (name in vcAliases) valueClassNames.add(prefix + name)
+      }
     }
     Files.writeString(
         out.resolve(VALUE_CLASSES),

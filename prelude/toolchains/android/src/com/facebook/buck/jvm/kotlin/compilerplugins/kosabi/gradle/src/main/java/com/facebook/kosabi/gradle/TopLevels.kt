@@ -110,7 +110,8 @@ internal object TopLevels {
   // abi-gen takes a name it can parse as one identifier; a backticked name with spaces or
   // punctuation is not one (and is a test name in practice, never a top-level callee).
   private val NAME = Regex("""(?:`([\p{L}_][\p{L}\p{Nd}_]*)`|([\p{L}_][\p{L}\p{Nd}_]*))\s*$""")
-  private val IDENTIFIER_CHAR = Regex("""[\p{L}\p{Nd}_`]""")
+
+  private fun isIdentifierChar(c: Char): Boolean = c.isLetterOrDigit() || c == '_' || c == '`'
 
   /** The entries one Kotlin source declares (see [Declaration.entry]), in order. */
   fun declarations(text: String): List<String> = parse(text).map { it.entry }
@@ -121,16 +122,26 @@ internal object TopLevels {
     var pkg: String? = null
     val lines = text.lines()
     val hidden = linesInsideLiterals(text)
-    for ((i, line) in lines.withIndex()) {
-      if (hidden.contains(i)) continue
+    for (i in lines.indices) {
+      val line = lines[i]
+      if (line.isEmpty() || hidden.contains(i)) continue
       // A file has one package directive, before its declarations.
-      val p = if (pkg == null) PACKAGE.find(line) else null
-      if (p != null) {
-        pkg = p.groupValues[1].replace("`", "")
+      if (pkg == null && line.startsWith("package")) {
+        val p = PACKAGE.find(line)
+        if (p != null) {
+          pkg = p.groupValues[1].replace("`", "")
+          continue
+        }
+      }
+      // A column-0 declaration can only start with a keyword/modifier (lowercase), annotation
+      // (`@`),
+      // or a block comment (`/*`). Skip indented lines, braces, line comments, etc. before copying.
+      val c0 = line[0]
+      if (c0 !in 'a'..'z' && c0 != '@' && !(c0 == '/' && line.length > 1 && line[1] == '*')) {
         continue
       }
       // A comment may open the line of a column-0 declaration: `/** Doc. */ fun f()`.
-      val code = withoutComments(line).let { if (line.startsWith("/*")) it.trimStart() else it }
+      val code = withoutComments(line).let { if (c0 == '/') it.trimStart() else it }
       val d = declaration(code) ?: continue
       val modifiers = precedingModifiers(lines, hidden, i) + d.modifiers
       // Annotation arguments may hold any word: `@Suppress("internal")`.
@@ -315,7 +326,8 @@ internal object TopLevels {
 
   /** [s] with each comment replaced by a space. */
   private fun withoutComments(s: String): String {
-    val out = StringBuilder()
+    if (s.indexOf('/') < 0) return s
+    val out = StringBuilder(s.length)
     var i = 0
     while (i < s.length) {
       val next = Signatures.skipLiteral(s, i)
@@ -371,6 +383,9 @@ internal object TopLevels {
 
   /** The indices of the lines that start inside a block comment or a string literal. */
   private fun linesInsideLiterals(text: String): Set<Int> {
+    if (!text.contains("/*") && !text.contains("\"\"\"") && !text.contains("\${")) {
+      return emptySet()
+    }
     val out = HashSet<Int>()
     var line = 0
     var i = 0
@@ -432,7 +447,7 @@ internal object TopLevels {
         '>' -> if (i == 0 || s[i - 1] != '-') depth--
       }
       if (depth < 0) return null
-      if (IDENTIFIER_CHAR.matches(c.toString())) seenIdentifier = true
+      if (isIdentifierChar(c)) seenIdentifier = true
       i++
     }
     if (stop < 0) {
@@ -450,9 +465,7 @@ internal object TopLevels {
   /** The index past the annotation `@Name` or `@Name(...)` that starts at `s[i] == '@'`. */
   private fun annotationEnd(s: String, i: Int): Int {
     var j = i + 1
-    while (
-        j < s.length && (IDENTIFIER_CHAR.matches(s[j].toString()) || s[j] == '.' || s[j] == ':')
-    ) j++
+    while (j < s.length && (isIdentifierChar(s[j]) || s[j] == '.' || s[j] == ':')) j++
     if (j < s.length && s[j] == '(') {
       var depth = 0
       while (j < s.length) {
@@ -473,7 +486,7 @@ internal object TopLevels {
   private fun previousIsIdentifier(s: String, i: Int): Boolean {
     var j = i - 1
     while (j >= 0 && s[j].isWhitespace()) j--
-    return j >= 0 && IDENTIFIER_CHAR.matches(s[j].toString())
+    return j >= 0 && isIdentifierChar(s[j])
   }
 
   /** `by`, `get` or `set` as a word at [i]: a property's delegate or accessor starts there. */
@@ -482,7 +495,7 @@ internal object TopLevels {
     for (k in arrayOf("by", "get", "set")) {
       if (!s.startsWith(k, i)) continue
       val end = i + k.length
-      if (end == s.length || !IDENTIFIER_CHAR.matches(s[end].toString())) return true
+      if (end == s.length || !isIdentifierChar(s[end])) return true
     }
     return false
   }
@@ -527,14 +540,23 @@ internal object TopLevels {
     val seen = HashSet<String>()
     val skipped = ArrayList<File>()
     val r = real(root.toPath())
+    val realDirs = HashMap<File, Path>()
     var idx = 0
     for (f in sources) {
       val text = texts?.get(idx)
       idx++
       if (!f.name.endsWith(".kt")) continue
+      val p = f.toPath()
+      val parent = f.parentFile
+      val resolved =
+          if (parent != null && Files.exists(p) && !Files.isSymbolicLink(p)) {
+            realDirs.getOrPut(parent) { real(parent.toPath()) }.resolve(f.name)
+          } else {
+            real(p)
+          }
       val key =
           try {
-            relativize(r, real(f.toPath())).toString()
+            relativize(r, resolved).toString()
           } catch (e: IllegalArgumentException) {
             skipped.add(f)
             continue

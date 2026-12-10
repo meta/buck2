@@ -84,65 +84,89 @@ internal object Signatures {
    * does, -1 if a literal or comment is open. A backticked name can hold quotes: ``fun `don't`()``.
    */
   fun skipLiteral(s: String, i: Int): Int {
-    if (s[i] == '`') {
-      val end = backtickEnd(s, i)
-      return if (end < 0) i else end
-    }
-    if (s.startsWith("//", i)) {
-      val end = s.indexOf('\n', i)
-      return if (end < 0) s.length else end
-    }
-    if (s.startsWith("/*", i)) {
-      var depth = 0
-      var j = i
-      while (j < s.length) {
-        if (s.startsWith("/*", j)) {
-          depth++
-          j += 2
-        } else if (s.startsWith("*/", j)) {
-          j += 2
-          if (--depth == 0) return j
-        } else {
-          j++
-        }
+    val c0 = s[i]
+    when (c0) {
+      '`' -> {
+        val end = backtickEnd(s, i)
+        return if (end < 0) i else end
       }
-      return -1
-    }
-    if (s.startsWith("\"\"\"", i)) {
-      var j = i + 3
-      while (j < s.length) {
-        if (s.startsWith("\${", j)) {
-          j = skipTemplate(s, j + 2)
-          if (j < 0) return -1
-          continue
+      '/' -> {
+        if (i + 1 >= s.length) return i
+        val c1 = s[i + 1]
+        if (c1 == '/') {
+          val end = s.indexOf('\n', i + 2)
+          return if (end < 0) s.length else end
         }
-        if (s.startsWith("\"\"\"", j)) {
-          // A raw string ends at its last quote: `""""` closes after a quote of content.
-          var k = j + 3
-          while (k < s.length && s[k] == '"') k++
-          return k
+        if (c1 == '*') {
+          var depth = 0
+          var j = i
+          while (j < s.length) {
+            val ch = s[j]
+            if (ch == '/' && j + 1 < s.length && s[j + 1] == '*') {
+              depth++
+              j += 2
+            } else if (ch == '*' && j + 1 < s.length && s[j + 1] == '/') {
+              j += 2
+              if (--depth == 0) return j
+            } else {
+              j++
+            }
+          }
+          return -1
         }
-        j++
+        return i
       }
-      return -1
-    }
-    val quote = s[i]
-    if (quote != '"' && quote != '\'') return i
-    var j = i + 1
-    while (j < s.length) {
-      val c = s[j]
-      when {
-        c == '\\' -> j += 2
-        c == '\n' -> return -1
-        c == quote -> return j + 1
-        quote == '"' && s.startsWith("\${", j) -> {
-          j = skipTemplate(s, j + 2)
-          if (j < 0) return -1
+      '"' -> {
+        if (i + 2 < s.length && s[i + 1] == '"' && s[i + 2] == '"') {
+          var j = i + 3
+          while (j < s.length) {
+            val ch = s[j]
+            if (ch == '$' && j + 1 < s.length && s[j + 1] == '{') {
+              j = skipTemplate(s, j + 2)
+              if (j < 0) return -1
+              continue
+            }
+            if (ch == '"' && j + 2 < s.length && s[j + 1] == '"' && s[j + 2] == '"') {
+              // A raw string ends at its last quote: `""""` closes after a quote of content.
+              var k = j + 3
+              while (k < s.length && s[k] == '"') k++
+              return k
+            }
+            j++
+          }
+          return -1
         }
-        else -> j++
+        var j = i + 1
+        while (j < s.length) {
+          val c = s[j]
+          when {
+            c == '\\' -> j += 2
+            c == '\n' -> return -1
+            c == '"' -> return j + 1
+            c == '$' && j + 1 < s.length && s[j + 1] == '{' -> {
+              j = skipTemplate(s, j + 2)
+              if (j < 0) return -1
+            }
+            else -> j++
+          }
+        }
+        return -1
       }
+      '\'' -> {
+        var j = i + 1
+        while (j < s.length) {
+          val c = s[j]
+          when {
+            c == '\\' -> j += 2
+            c == '\n' -> return -1
+            c == '\'' -> return j + 1
+            else -> j++
+          }
+        }
+        return -1
+      }
+      else -> return i
     }
-    return -1
   }
 
   /** The index past the backtick that closes the name opening at [i], -1 if its line has none. */

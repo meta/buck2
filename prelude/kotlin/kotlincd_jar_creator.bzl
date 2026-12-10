@@ -302,6 +302,17 @@ def create_jar_artifact_kotlincd(
 
     if not is_creating_subtarget:
         source_only_friend_abis = get_source_only_friend_path_abis(friend_paths, source_only_abi_deps)
+        rokoko_kosabi_bin = (
+            kotlin_toolchain.rokoko_kosabi_bin
+            if _is_rokoko_kosabi_cohort_eligible(
+                label = label,
+                srcs = srcs,
+                annotation_processor_properties = annotation_processor_properties,
+                actual_abi_generation_mode = actual_abi_generation_mode,
+                kotlin_toolchain = kotlin_toolchain,
+            )
+            else None
+        )
         abi_kotlin_extra_params_builder = partial(
             _encode_kotlin_extra_params,
             kotlin_toolchain = kotlin_toolchain,
@@ -319,6 +330,7 @@ def create_jar_artifact_kotlincd(
             source_only_abi_applicability_classpath = cmd_args(),
             kosabi_jvm_abi_gen_options = kotlin_toolchain.kosabi_jvm_abi_gen_options + _kosabi_member_order_options(kotlin_toolchain, extra_kotlinc_arguments),
             source_only_abi_ksp_options = _ksp_options(kotlin_toolchain.source_only_abi_ksp_options, annotation_processor_properties),
+            rokoko_kosabi_bin = rokoko_kosabi_bin,
         )
 
         # kotlincd does not support source abi
@@ -478,6 +490,7 @@ def _encode_kotlin_extra_params(
     kosabi_jvm_abi_gen_options: list[str] = [],
     source_only_abi_ksp_options: list[str] = [],
     library_ksp_options: list[str] = [],
+    rokoko_kosabi_bin: Dependency | None = None,
 ):
     kosabiPluginOptionsMap = {}
 
@@ -498,6 +511,11 @@ def _encode_kotlin_extra_params(
     # Excluded from main-compile -Xplugin args in KosabiPluginOptions.
     if kotlin_toolchain.rokoko_stubgen_so != None:
         kosabiPluginOptionsMap["rokoko_stubgen_so"] = kotlin_toolchain.rokoko_stubgen_so[DefaultInfo].default_outputs[0]
+
+    # Native Kosabi shadow binary. Attached only to matched source-only-abi cohort targets
+    # so unmatched targets keep identical action keys and zero extra inputs.
+    if rokoko_kosabi_bin != None:
+        kosabiPluginOptionsMap["rokoko_kosabi_bin"] = rokoko_kosabi_bin[DefaultInfo].default_outputs[0]
 
     # Only a non-empty list is encoded, so an action without such options keeps its key.
     optional_params = {}
@@ -641,6 +659,74 @@ def _in_jit_ab_arm(qualified_name: str, percent: int) -> bool:
     # The `kotlincd_jit:` salt keeps this split independent of `in_aot_cache_arm`. To recompute the arm offline:
     # `Math.floorMod(("kotlincd_jit:" + "cell//path:name").hashCode(), 100) < percent`.
     return hash("kotlincd_jit:" + qualified_name.split("[")[0]) % 100 < percent
+
+def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
+    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to both `in_aot_cache_arm`
+    # (unsalted) and `_in_jit_ab_arm` (`kotlincd_jit:`). To recompute offline:
+    # `Math.floorMod(("rokoko_kosabi_v1:" + "cell//path:name").hashCode(), 100) < percent`.
+    if percent <= 0:
+        return False
+    if percent >= 100:
+        return True
+    return hash("rokoko_kosabi_v1:" + qualified_name.split("[")[0]) % 100 < percent
+
+def _matches_rokoko_kosabi_target_or_prefix(
+    label: Label,
+    qualified_name: str,
+    targets: list[str],
+    target_prefixes: list[str],
+) -> bool:
+    base_name = qualified_name.split("[")[0]
+    pkg_target = "{}:{}".format(label.package, label.name)
+    cellless_target = "//" + pkg_target
+    for target in targets:
+        clean_target = target.split("[")[0]
+        if clean_target == base_name or clean_target == pkg_target or clean_target == cellless_target:
+            return True
+
+    pkg_with_slash = label.package + "/"
+    cellless_pkg_with_slash = "//" + pkg_with_slash
+    cell_pkg_with_slash = "{}//{}/".format(label.cell, label.package)
+    for prefix in target_prefixes:
+        normalized = prefix if prefix.endswith("/") else prefix + "/"
+        if normalized.startswith("//"):
+            if cellless_pkg_with_slash.startswith(normalized):
+                return True
+        elif "//" in normalized:
+            if cell_pkg_with_slash.startswith(normalized):
+                return True
+        elif pkg_with_slash.startswith(normalized):
+            return True
+    return False
+
+def _is_rokoko_kosabi_cohort_eligible(
+    label: Label,
+    srcs: list[Artifact],
+    annotation_processor_properties: AnnotationProcessorProperties,
+    actual_abi_generation_mode: AbiGenerationMode,
+    kotlin_toolchain: KotlinToolchainInfo,
+) -> bool:
+    if actual_abi_generation_mode != AbiGenerationMode("source_only"):
+        return False
+    if kotlin_toolchain.rokoko_kosabi_mode != "shadow" or kotlin_toolchain.rokoko_kosabi_bin == None:
+        return False
+    if not srcs:
+        return False
+    for src in srcs:
+        if src.extension != ".kt":
+            return False
+    for ap in annotation_processor_properties.annotation_processors:
+        if ap.affects_abi:
+            return False
+    qualified_name = base_qualified_name(label)
+    if not _matches_rokoko_kosabi_target_or_prefix(
+        label,
+        qualified_name,
+        kotlin_toolchain.rokoko_kosabi_targets,
+        kotlin_toolchain.rokoko_kosabi_target_prefixes,
+    ):
+        return False
+    return _in_rokoko_kosabi_cohort_arm(qualified_name, kotlin_toolchain.rokoko_kosabi_target_percent)
 
 def _gets_small_action_jvm_args(qualified_name: str, srcs: list[Artifact], kotlin_toolchain: KotlinToolchainInfo) -> bool:
     allowed_src_archives = kotlin_toolchain.kotlincd_small_action_allowed_src_archives

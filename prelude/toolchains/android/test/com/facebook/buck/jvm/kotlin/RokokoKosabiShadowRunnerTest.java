@@ -1,0 +1,908 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+package com.facebook.buck.jvm.kotlin;
+
+import static com.facebook.buck.jvm.java.CompilerOutputPaths.getKotlinTempDepFilePath;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.facebook.buck.core.build.execution.context.IsolatedExecutionContext;
+import com.facebook.buck.core.filesystems.AbsPath;
+import com.facebook.buck.core.filesystems.RelPath;
+import com.facebook.buck.jvm.cd.command.kotlin.LanguageVersion;
+import com.facebook.buck.jvm.core.BuildTargetValue;
+import com.facebook.buck.jvm.java.CompilerOutputPaths;
+import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDAnalytics;
+import com.facebook.buck.jvm.kotlin.cd.analytics.KotlinCDLoggingContext;
+import com.facebook.buck.jvm.kotlin.kotlinc.Kotlinc;
+import com.facebook.buck.jvm.kotlin.kotlinc.incremental.ClasspathChanges;
+import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlinSourceChanges;
+import com.facebook.buck.jvm.kotlin.kotlinc.incremental.KotlincMode;
+import com.facebook.buck.step.StepExecutionResult;
+import com.facebook.buck.step.StepExecutionResults;
+import com.facebook.buck.util.Verbosity;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedSet;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.List;
+import java.util.Optional;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.mockito.ArgumentCaptor;
+import org.objectweb.asm.AnnotationVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.FieldVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+
+public class RokokoKosabiShadowRunnerTest {
+
+  @Rule public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+  private Path writeExecutableScript(String name, String body) throws IOException {
+    Path script = temporaryFolder.getRoot().toPath().resolve(name);
+    Files.writeString(script, "#!/bin/sh\nset -eu\n" + body + "\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+    return script;
+  }
+
+  private static String argParserSnippet() {
+    // Expands a single `@argfile` argument and extracts `-d` and `plugin:buck_deps_tracker:out=`.
+    return "OUT_DIR=''\n"
+        + "DEP_OUT=''\n"
+        + "ARGS_FILE=''\n"
+        + "if [ \"$#\" -eq 1 ] && [ \"${1#@}\" != \"$1\" ]; then\n"
+        + "  ARGS_FILE=\"${1#@}\"\n"
+        + "  set -- $(cat \"$ARGS_FILE\")\n"
+        + "fi\n"
+        + "while [ \"$#\" -gt 0 ]; do\n"
+        + "  case \"$1\" in\n"
+        + "    -d) OUT_DIR=\"$2\"; shift 2 ;;\n"
+        + "    -P)\n"
+        + "      case \"$2\" in\n"
+        + "        plugin:buck_deps_tracker:out=*)"
+        + " DEP_OUT=\"${2#plugin:buck_deps_tracker:out=}\" ;;\n"
+        + "      esac\n"
+        + "      shift 2 ;;\n"
+        + "    *) shift ;;\n"
+        + "  esac\n"
+        + "done\n";
+  }
+
+  @Test
+  public void exactMatchAndSupersetClassUsageReportsExactAndCleansTempDir() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = root.resolve("abi_out").getPath();
+    Files.createDirectories(kotlincOut.resolve("com/example"));
+    Files.createDirectories(kotlincOut.resolve("META-INF"));
+    Files.write(kotlincOut.resolve("com/example/Foo.class"), new byte[] {1, 2, 3, 4});
+    Files.write(kotlincOut.resolve("META-INF/example.kotlin_module"), new byte[] {9, 8, 7});
+
+    Path depJar = root.resolve("libs/dep.jar").getPath();
+    Files.createDirectories(depJar.getParent());
+    Files.write(depJar, new byte[] {0});
+    Path stubsJar = root.resolve("build-out/__example_stubgen_stubs.jar").getPath();
+    Files.createDirectories(stubsJar.getParent());
+    Files.write(stubsJar, new byte[] {0});
+
+    Path srcKt = root.resolve("src/Foo.kt").getPath();
+    Files.createDirectories(srcKt.getParent());
+    Files.writeString(srcKt, "package com.example\nclass Foo\n", StandardCharsets.UTF_8);
+
+    RelPath reportDir = RelPath.get("reports");
+    Path kotlincDepFile = root.resolve(getKotlinTempDepFilePath(reportDir)).getPath();
+    Files.createDirectories(kotlincDepFile.getParent());
+    String expectedUri = "jar:file://" + depJar.toRealPath() + "!/com/dep/A.class";
+    String extraUri = "jar:file://" + depJar.toRealPath() + "!/com/dep/Extra.class";
+    String stubUri = "jar:file://" + stubsJar.toRealPath() + "!/com/stub/S.class";
+    Files.write(
+        kotlincDepFile,
+        ImmutableList.of(
+            expectedUri,
+            stubUri,
+            "jrt:/java.base/java/lang/Object.class",
+            "jar:file:///jdk/rt.jar!/modules/java.base/java/lang/String.class"),
+        StandardCharsets.UTF_8);
+
+    Path tempDirRecord = root.resolve("recorded_temp_dir.txt").getPath();
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_exact.sh",
+            argParserSnippet()
+                + "dirname \"$OUT_DIR\" > \""
+                + tempDirRecord
+                + "\"\n"
+                + "mkdir -p \"$OUT_DIR/com/example\" \"$OUT_DIR/META-INF\"\n"
+                + "cp \""
+                + kotlincOut.resolve("com/example/Foo.class")
+                + "\" \"$OUT_DIR/com/example/Foo.class\"\n"
+                + "cp \""
+                + kotlincOut.resolve("META-INF/example.kotlin_module")
+                + "\" \"$OUT_DIR/META-INF/example.kotlin_module\"\n"
+                + "printf '%s\\n%s\\n' '"
+                + expectedUri
+                + "' '"
+                + extraUri
+                + "' > \"$DEP_OUT\"");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult result =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(fakeBin),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .add(RelPath.get("build-out/__example_stubgen_stubs_zip__/stubs.src.zip"))
+                    .build(),
+                ImmutableList.of(AbsPath.of(depJar), AbsPath.of(stubsJar)),
+                ImmutableList.of("-module-name", "example", "-no-stdlib"),
+                new LanguageVersion("2.4"),
+                ImmutableList.of("preserveDeclarationOrder=false"),
+                false,
+                true,
+                Optional.of(root.resolve("dep-tracker.jar")),
+                reportDir));
+
+    assertEquals(RokokoKosabiShadowRunner.Status.EXACT, result.getStatus());
+    assertEquals("", result.getRefusal());
+    assertEquals("", result.getDiff());
+    assertTrue(result.formatExtras().startsWith("status=EXACT;nk_ms="));
+    assertTrue(result.formatExtras().endsWith(";refusal=;diff="));
+
+    // Verify temp directory was cleaned up in finally.
+    Path recordedTempDir = Paths.get(Files.readString(tempDirRecord).trim());
+    assertFalse("Temp dir should be deleted after run", Files.exists(recordedTempDir));
+  }
+
+  private static byte[] buildSampleClass(
+      int classAccess,
+      String methodDesc,
+      int fieldConstValue,
+      String metadataD1,
+      String runtimeAnnValue,
+      boolean addUnusedCpAndReorderMetadata,
+      boolean differentStubBody) {
+    ClassWriter cw = new ClassWriter(0);
+    if (addUnusedCpAndReorderMetadata) {
+      // Shift constant-pool slot numbering/count without changing class ABI.
+      cw.newUTF8("unused_cp_entry_for_constant_pool_ordering_test");
+      cw.newClass("com/example/UnusedCpOnlyRef");
+    }
+    cw.visit(
+        Opcodes.V11,
+        classAccess,
+        "com/example/Foo",
+        null,
+        "java/lang/Object",
+        new String[] {"java/io/Serializable"});
+    if (addUnusedCpAndReorderMetadata) {
+      cw.visitSource("Foo.kt", null);
+    }
+
+    AnnotationVisitor meta = cw.visitAnnotation("Lkotlin/Metadata;", true);
+    if (addUnusedCpAndReorderMetadata) {
+      // Same @kotlin.Metadata fields in a different element-value order.
+      meta.visit("xi", 48);
+      meta.visit("k", 1);
+      AnnotationVisitor d2 = meta.visitArray("d2");
+      d2.visit(null, "Lcom/example/Foo;");
+      d2.visitEnd();
+      AnnotationVisitor d1 = meta.visitArray("d1");
+      d1.visit(null, metadataD1);
+      d1.visitEnd();
+      meta.visit("mv", new int[] {2, 4, 0});
+    } else {
+      meta.visit("mv", new int[] {2, 4, 0});
+      meta.visit("k", 1);
+      meta.visit("xi", 48);
+      AnnotationVisitor d1 = meta.visitArray("d1");
+      d1.visit(null, metadataD1);
+      d1.visitEnd();
+      AnnotationVisitor d2 = meta.visitArray("d2");
+      d2.visit(null, "Lcom/example/Foo;");
+      d2.visitEnd();
+    }
+    meta.visitEnd();
+
+    AnnotationVisitor ann = cw.visitAnnotation("Lcom/example/Tag;", true);
+    ann.visit("value", runtimeAnnValue);
+    ann.visitEnd();
+
+    FieldVisitor fv =
+        cw.visitField(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC | Opcodes.ACC_FINAL,
+            "ANSWER",
+            "I",
+            null,
+            fieldConstValue);
+    fv.visitEnd();
+
+    MethodVisitor mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "compute", methodDesc, null, null);
+    mv.visitParameter("x", Opcodes.ACC_FINAL);
+    mv.visitCode();
+    if (differentStubBody) {
+      mv.visitInsn(Opcodes.ACONST_NULL);
+      mv.visitInsn(Opcodes.ATHROW);
+      mv.visitMaxs(1, 2);
+    } else {
+      mv.visitInsn(Opcodes.ICONST_0);
+      mv.visitInsn(Opcodes.IRETURN);
+      mv.visitMaxs(1, 2);
+    }
+    mv.visitEnd();
+
+    cw.visitEnd();
+    return cw.toByteArray();
+  }
+
+  /**
+   * Falsifier (a1): two .class files differing ONLY in constant-pool ordering, unused CP entries,
+   * metadata key ordering, SourceFile debug attribute, and stub Code bodies must score EXACT.
+   */
+  @Test
+  public void falsifierConstantPoolOrderingAndUnusedEntriesScoreExact() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = root.resolve("abi_out").getPath();
+    Files.createDirectories(kotlincOut.resolve("com/example"));
+    Files.createDirectories(kotlincOut.resolve("META-INF"));
+
+    byte[] kotlincClass =
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(I)I",
+            42,
+            "d1_payload",
+            "v1",
+            false,
+            false);
+    byte[] nkClass =
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(I)I",
+            42,
+            "d1_payload",
+            "v1",
+            true,
+            true);
+
+    Path expectedFile = kotlincOut.resolve("com/example/Foo.class");
+    Path nkClassFile = root.resolve("nk_reordered.class").getPath();
+    Files.write(expectedFile, kotlincClass);
+    Files.write(nkClassFile, nkClass);
+    Files.write(kotlincOut.resolve("META-INF/example.kotlin_module"), new byte[] {1, 2, 3});
+
+    // Confirm raw bytes actually differ (at constant_pool_count offset 9).
+    assertTrue(
+        "Raw .class bytes must differ to exercise semantic ABI fallback",
+        Files.mismatch(expectedFile, nkClassFile) != -1L);
+
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_reordered_cp.sh",
+            argParserSnippet()
+                + "mkdir -p \"$OUT_DIR/com/example\" \"$OUT_DIR/META-INF\"\n"
+                + "cp \""
+                + nkClassFile
+                + "\" \"$OUT_DIR/com/example/Foo.class\"\n"
+                + "cp \""
+                + kotlincOut.resolve("META-INF/example.kotlin_module")
+                + "\" \"$OUT_DIR/META-INF/example.kotlin_module\"");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult result =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(fakeBin),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of("-module-name", "example", "-no-stdlib"),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+
+    assertEquals(
+        "Expected EXACT for constant-pool-only difference, got diff: " + result.getDiff(),
+        RokokoKosabiShadowRunner.Status.EXACT,
+        result.getStatus());
+    assertEquals("", result.getDiff());
+  }
+
+  /**
+   * Falsifier (a2): real semantic ABI diffs (access flag, method signature, field
+   * constant, @Metadata, annotation value, or corrupt .class) must score MISMATCH naming the
+   * differing facet.
+   */
+  @Test
+  public void falsifierRealSemanticAbiDiffsReportMismatchWithExactFacet() throws IOException {
+    Path baseDir = temporaryFolder.newFolder("abi_semantic_base").toPath();
+    Path expectedClass = baseDir.resolve("expected.class");
+    Files.write(
+        expectedClass,
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(I)I",
+            42,
+            "d1_payload",
+            "v1",
+            false,
+            false));
+
+    // 1. Access flag diff (ACC_FINAL dropped)
+    Path accessDiff = baseDir.resolve("access.class");
+    Files.write(
+        accessDiff,
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_SUPER, "(I)I", 42, "d1_payload", "v1", false, false));
+    assertEquals("access", RokokoKosabiShadowRunner.compareClassFileAbi(expectedClass, accessDiff));
+
+    // 2. Method signature / descriptor diff
+    Path methodDiff = baseDir.resolve("method.class");
+    Files.write(
+        methodDiff,
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(J)I",
+            42,
+            "d1_payload",
+            "v1",
+            false,
+            false));
+    assertEquals(
+        "missing_method:compute(I)I",
+        RokokoKosabiShadowRunner.compareClassFileAbi(expectedClass, methodDiff));
+
+    // 3. Field ConstantValue diff (42 -> 43)
+    Path fieldDiff = baseDir.resolve("field.class");
+    Files.write(
+        fieldDiff,
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(I)I",
+            43,
+            "d1_payload",
+            "v1",
+            false,
+            false));
+    assertEquals(
+        "field:ANSWER:I(value)",
+        RokokoKosabiShadowRunner.compareClassFileAbi(expectedClass, fieldDiff));
+
+    // 4. @kotlin.Metadata diff
+    Path metadataDiff = baseDir.resolve("metadata.class");
+    Files.write(
+        metadataDiff,
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(I)I",
+            42,
+            "d1_mutated",
+            "v1",
+            false,
+            false));
+    assertEquals(
+        "metadata", RokokoKosabiShadowRunner.compareClassFileAbi(expectedClass, metadataDiff));
+
+    // 5. Runtime annotation value diff
+    Path annDiff = baseDir.resolve("ann.class");
+    Files.write(
+        annDiff,
+        buildSampleClass(
+            Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL | Opcodes.ACC_SUPER,
+            "(I)I",
+            42,
+            "d1_payload",
+            "v2",
+            false,
+            false));
+    assertEquals("visAnn", RokokoKosabiShadowRunner.compareClassFileAbi(expectedClass, annDiff));
+
+    // 6. Corrupt .class bytes -> parse_error (MISMATCH via full runner)
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = root.resolve("abi_out_corrupt").getPath();
+    Files.createDirectories(kotlincOut.resolve("com/example"));
+    Files.write(kotlincOut.resolve("com/example/Foo.class"), Files.readAllBytes(expectedClass));
+
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_field_diff.sh",
+            argParserSnippet()
+                + "mkdir -p \"$OUT_DIR/com/example\"\n"
+                + "cp \""
+                + fieldDiff
+                + "\" \"$OUT_DIR/com/example/Foo.class\"");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult result =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(fakeBin),
+                root,
+                Paths.get("abi_out_corrupt"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of("-module-name", "example", "-no-stdlib"),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+
+    assertEquals(RokokoKosabiShadowRunner.Status.MISMATCH, result.getStatus());
+    assertTrue(
+        "Expected exact field diff in summary, got: " + result.getDiff(),
+        result.getDiff().contains("changed=1(com/example/Foo.class:field:ANSWER:I(value))"));
+    assertTrue(result.formatExtras().startsWith("status=MISMATCH;"));
+
+    Path corruptClass = baseDir.resolve("corrupt.class");
+    Files.write(corruptClass, new byte[] {10, 20, 31, 40});
+    assertEquals(
+        "parse_error", RokokoKosabiShadowRunner.compareClassFileAbi(expectedClass, corruptClass));
+  }
+
+  /** Falsifier (a3): a 1-byte mutation in .kotlin_module or missing/extra .class -> MISMATCH. */
+  @Test
+  public void compareAbiOutputsDetectsKotlinModuleMutationAndMissingExtraEntries()
+      throws IOException {
+    Path kotlincOut = temporaryFolder.newFolder("kotlinc_out").toPath();
+    Path nkOut = temporaryFolder.newFolder("nk_out").toPath();
+    Files.createDirectories(kotlincOut.resolve("META-INF"));
+    Files.createDirectories(nkOut.resolve("META-INF"));
+    Files.write(kotlincOut.resolve("META-INF/m.kotlin_module"), new byte[] {1, 2, 3});
+    Files.write(nkOut.resolve("META-INF/m.kotlin_module"), new byte[] {1, 9, 3});
+    Files.write(kotlincOut.resolve("Missing.class"), new byte[] {1});
+    Files.write(nkOut.resolve("Extra.class"), new byte[] {2});
+
+    String diff = RokokoKosabiShadowRunner.compareAbiOutputs(kotlincOut, nkOut);
+    assertTrue(diff, diff.contains("missing=1(Missing.class)"));
+    assertTrue(diff, diff.contains("extra=1(Extra.class)"));
+    assertTrue(diff, diff.contains("changed=1(META-INF/m.kotlin_module@1)"));
+  }
+
+  /** Falsifier (b): dropping a class-usage URI from NK's dep-file must be reported as MISMATCH. */
+  @Test
+  public void falsifierDroppedClassUsageUriReportsMismatch() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = root.resolve("abi_out").getPath();
+    Files.createDirectories(kotlincOut.resolve("com/example"));
+    Files.write(kotlincOut.resolve("com/example/Foo.class"), new byte[] {1, 2, 3});
+
+    Path depJar = root.resolve("libs/dep.jar").getPath();
+    Files.createDirectories(depJar.getParent());
+    Files.write(depJar, new byte[] {0});
+
+    RelPath reportDir = RelPath.get("reports");
+    Path kotlincDepFile = root.resolve(getKotlinTempDepFilePath(reportDir)).getPath();
+    Files.createDirectories(kotlincDepFile.getParent());
+    String uriA = "jar:file://" + depJar.toRealPath() + "!/com/dep/A.class";
+    String uriB = "jar:file://" + depJar.toRealPath() + "!/com/dep/B.class";
+    Files.write(kotlincDepFile, ImmutableList.of(uriA, uriB), StandardCharsets.UTF_8);
+
+    // Fake binary writes exact .class bytes, but drops uriB from its class-usage dep file.
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_drop_uri.sh",
+            argParserSnippet()
+                + "mkdir -p \"$OUT_DIR/com/example\"\n"
+                + "cp \""
+                + kotlincOut.resolve("com/example/Foo.class")
+                + "\" \"$OUT_DIR/com/example/Foo.class\"\n"
+                + "printf '%s\\n' '"
+                + uriA
+                + "' > \"$DEP_OUT\"");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult result =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(fakeBin),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(AbsPath.of(depJar)),
+                ImmutableList.of("-module-name", "example", "-no-stdlib"),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                true,
+                Optional.of(root.resolve("dep-tracker.jar")),
+                reportDir));
+
+    assertEquals(RokokoKosabiShadowRunner.Status.MISMATCH, result.getStatus());
+    assertTrue(
+        "Expected dropped class-usage URI mismatch, got: " + result.getDiff(),
+        result.getDiff().contains("usage_missing=1(")
+            && result.getDiff().contains("com/dep/B.class"));
+  }
+
+  @Test
+  public void refusalExitCodeOneReportsRefusedAndSanitizesSpecialChars() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_refuse.sh",
+            "printf '%s\\n' 'warning: skipped flag' >&2\n"
+                + "printf '%s\\n' 'error: unsupported \"feature\"; path=a\\b' >&2\n"
+                + "exit 1");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult result =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(fakeBin),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, result.getStatus());
+    assertEquals("unsupported 'feature', path=a/b", result.getRefusal());
+    assertFalse(result.formatExtras().contains("\""));
+    assertFalse(result.formatExtras().contains("\\"));
+  }
+
+  /**
+   * Falsifier (c): crash (exit 139), timeout, and unexpected Throwable are all caught cleanly
+   * without failing KotlincStep, and still log RokokoKosabiShadow to KotlinCDAnalytics.
+   */
+  @Test
+  public void falsifierCrashTimeoutAndThrowableNeverFailKotlincStep() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path crashBin =
+        writeExecutableScript("fake_kosabi_crash.sh", "printf '%s\\n' 'segfault' >&2\nexit 139");
+    Path slowBin = writeExecutableScript("fake_kosabi_slow.sh", "sleep 10");
+
+    // 1. Subprocess crash -> KotlincStep succeeds, logs status=ERROR
+    String crashExtras =
+        executeSourceOnlyKotlincStepWithShadow(
+            root,
+            AbsPath.of(crashBin),
+            new RokokoKosabiShadowRunner(5_000L, () -> "/fake/jdk"),
+            true);
+    assertNotNull(crashExtras);
+    assertTrue(
+        "Expected status=ERROR, got: " + crashExtras, crashExtras.startsWith("status=ERROR;"));
+    assertTrue(
+        "Expected exit=139 in refusal, got: " + crashExtras, crashExtras.contains("exit=139"));
+
+    // 2. Subprocess timeout -> KotlincStep succeeds, logs status=TIMEOUT
+    String timeoutExtras =
+        executeSourceOnlyKotlincStepWithShadow(
+            root, AbsPath.of(slowBin), new RokokoKosabiShadowRunner(150L, () -> "/fake/jdk"), true);
+    assertNotNull(timeoutExtras);
+    assertTrue(
+        "Expected status=TIMEOUT, got: " + timeoutExtras,
+        timeoutExtras.startsWith("status=TIMEOUT;"));
+
+    // 3. Unexpected Error (Throwable) from runner -> KotlincStep still succeeds, logs status=ERROR
+    RokokoKosabiShadowRunner throwingRunner = mock(RokokoKosabiShadowRunner.class);
+    when(throwingRunner.run(any())).thenThrow(new AssertionError("boom"));
+    String throwableExtras =
+        executeSourceOnlyKotlincStepWithShadow(root, AbsPath.of(crashBin), throwingRunner, true);
+    assertNotNull(throwableExtras);
+    assertTrue(
+        "Expected status=ERROR for Throwable, got: " + throwableExtras,
+        throwableExtras.startsWith("status=ERROR;")
+            && throwableExtras.contains("AssertionError: boom"));
+  }
+
+  private String executeSourceOnlyKotlincStepWithShadow(
+      AbsPath root, AbsPath rokokoKosabiBin, RokokoKosabiShadowRunner runner, boolean isReWorker)
+      throws Exception {
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    when(rule.getFullyQualifiedName()).thenReturn("fbsource//fbandroid/libraries/bloks-codegen:t");
+
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(root);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    when(context.createSubContext(any(), any(), any())).thenReturn(context);
+
+    CompilerOutputPaths outputPaths = mock(CompilerOutputPaths.class);
+    when(outputPaths.getWorkingDirectory()).thenReturn(RelPath.get("work"));
+
+    Kotlinc kotlinc = mock(Kotlinc.class);
+    // Simulate K2 Kosabi expected early-termination exit code (2) -> translated to SUCCESS (0).
+    when(kotlinc.buildWithClasspath(
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+        .thenReturn(2);
+
+    KotlinCDAnalytics analytics = mock(KotlinCDAnalytics.class);
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator())
+                .add(RelPath.get("src/Foo.kt"))
+                .build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            kotlinc,
+            ImmutableList.of("-module-name", "t", "-no-stdlib"),
+            ImmutableList.of("-verbose"),
+            outputPaths,
+            false,
+            RelPath.get("build-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN,
+                root.resolve("k2-jvm-abi-gen.jar"),
+                KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
+                rokokoKosabiBin),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            analytics,
+            new LanguageVersion("2.4"),
+            true,
+            false,
+            "off",
+            ImmutableList.of("preserveDeclarationOrder=false"),
+            false,
+            () -> isReWorker,
+            runner);
+
+    StepExecutionResult result = step.executeIsolatedStep(context);
+    assertEquals(StepExecutionResults.SUCCESS_EXIT_CODE, result.getExitCode());
+
+    ArgumentCaptor<KotlinCDLoggingContext> captor =
+        ArgumentCaptor.forClass(KotlinCDLoggingContext.class);
+    verify(analytics).log(captor.capture());
+    List<String> shadowExtras =
+        captor.getValue().getExtras().get(RokokoKosabiShadowRunner.EXTRAS_KEY);
+    return shadowExtras == null || shadowExtras.isEmpty() ? null : shadowExtras.get(0);
+  }
+
+  @Test
+  public void buildArgumentsStripsStubsAndAddsCertifiedOptions() {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    AbsPath depJar = root.resolve("libs/dep.jar");
+    AbsPath stubsJar = root.resolve("build-out/__my_target_stubgen_stubs.jar");
+    AbsPath depTracker = root.resolve("plugins/dep-tracker.jar");
+
+    ImmutableList<AbsPath> filteredCp =
+        RokokoKosabiShadowRunner.filterCompilationClasspath(ImmutableList.of(depJar, stubsJar));
+    assertEquals(ImmutableList.of(depJar), filteredCp);
+
+    ImmutableList<Path> filteredSources =
+        RokokoKosabiShadowRunner.filterSourceFiles(
+            root,
+            ImmutableSortedSet.orderedBy(RelPath.comparator())
+                .add(RelPath.get("src/A.kt"))
+                .add(RelPath.get("build-out/__my_target_stubgen_stubs_zip__/stubs.src.zip"))
+                .build());
+    assertEquals(ImmutableList.of(root.resolve("src/A.kt").getPath()), filteredSources);
+
+    RokokoKosabiShadowRunner.ShadowRequest request =
+        new RokokoKosabiShadowRunner.ShadowRequest(
+            root.resolve("rokoko_kosabi"),
+            root,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("src/A.kt")).build(),
+            ImmutableList.of(depJar, stubsJar),
+            ImmutableList.of(
+                "",
+                "-verbose",
+                "-Xplugin=/plugins/compose-compiler-plugin.jar",
+                "-module-name",
+                "m",
+                "-no-stdlib"),
+            new LanguageVersion("2.4"),
+            ImmutableList.of("preserveDeclarationOrder=false", "skipNonAbiBodies=false"),
+            true,
+            true,
+            Optional.of(depTracker),
+            RelPath.get("reports"));
+
+    ImmutableList<String> args =
+        RokokoKosabiShadowRunner.buildArguments(
+            request,
+            filteredCp,
+            filteredSources,
+            root.resolve("nk_out").getPath(),
+            root.resolve("nk-usage.txt").getPath(),
+            "/usr/jdk25");
+
+    assertFalse(args.contains("-verbose"));
+    assertFalse(args.stream().anyMatch(a -> a.contains("_stubgen_stubs.jar")));
+    assertFalse(args.stream().anyMatch(a -> a.contains("stubs.src.zip")));
+    assertFalse(args.stream().anyMatch(a -> a.contains("skipNonAbiBodies")));
+    assertTrue(args.contains(RokokoKosabiShadowRunner.KOTLINC_VERSION_OPTION));
+    assertTrue(args.contains(RokokoKosabiShadowRunner.CERTIFY_LV24_OPTION));
+    assertTrue(args.contains(RokokoKosabiShadowRunner.COMPOSE_ABI_EMULATION_OPTION));
+    assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:preserveDeclarationOrder=false"));
+    assertTrue(args.contains("-jdk-home"));
+    assertTrue(args.contains("/usr/jdk25"));
+    assertTrue(args.contains("-language-version=2.4"));
+    assertTrue(args.contains("-Xplugin=" + depTracker));
+    assertTrue(args.contains("plugin:buck_deps_tracker:out=" + root.resolve("nk-usage.txt")));
+  }
+
+  @Test
+  public void rokokoKosabiBinNeverAppearsInKotlincXPluginArgs() {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    AbsPath k2Plugin = root.resolve("k2-jvm-abi-gen.jar");
+    AbsPath rokokoBin = root.resolve("rokoko_kosabi_linux_x86_64");
+
+    KosabiPluginOptions options =
+        new KosabiPluginOptions(
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN,
+                k2Plugin,
+                KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
+                rokokoBin,
+                KosabiConfig.PROPERTY_ROKOKO_STUBGEN_SO,
+                root.resolve("libstubgen.so")));
+    assertEquals(rokokoBin, options.getRokokoKosabiBin());
+    assertFalse(
+        KosabiPluginOptions.withoutRokokoKosabiBin(options.getKosabiPlugins())
+            .containsKey(KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN));
+
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(root);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("abi"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            mock(Kotlinc.class),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            mock(CompilerOutputPaths.class),
+            false,
+            RelPath.get("build-out"),
+            options.getKosabiPlugins(),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            mock(KotlinCDAnalytics.class),
+            new LanguageVersion("2.4"),
+            true,
+            false,
+            "off",
+            ImmutableList.of(),
+            false);
+
+    ImmutableList<String> kotlincArgs = step.getOptions(context, ImmutableList.of());
+    assertTrue(kotlincArgs.contains("-Xplugin=" + k2Plugin));
+    assertFalse(
+        "rokoko_kosabi_bin must never appear in kotlinc args: " + kotlincArgs,
+        kotlincArgs.stream().anyMatch(a -> a.contains("rokoko_kosabi_linux_x86_64")));
+  }
+
+  @Test
+  public void shadowSkippedOutsideReOrWhenIncrementalOrUnmatched() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    AbsPath bin = root.resolve("rokoko_kosabi");
+
+    // 1. Non-RE worker -> shadow must NOT run.
+    RokokoKosabiShadowRunner nonReRunner = mock(RokokoKosabiShadowRunner.class);
+    String nonReExtras = executeSourceOnlyKotlincStepWithShadow(root, bin, nonReRunner, false);
+    assertNull(nonReExtras);
+    verify(nonReRunner, never()).run(any());
+
+    // 2. Incremental mode -> shadow must NOT run.
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    when(rule.getFullyQualifiedName()).thenReturn("fbsource//fbandroid/libraries/bloks-codegen:t");
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(root);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    when(context.createSubContext(any(), any(), any())).thenReturn(context);
+    CompilerOutputPaths outputPaths = mock(CompilerOutputPaths.class);
+    when(outputPaths.getWorkingDirectory()).thenReturn(RelPath.get("work"));
+    Kotlinc kotlinc = mock(Kotlinc.class);
+    when(kotlinc.buildWithClasspath(
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+        .thenReturn(0);
+    RokokoKosabiShadowRunner incRunner = mock(RokokoKosabiShadowRunner.class);
+
+    KotlincStep incStep =
+        new KotlincStep(
+            rule,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            kotlinc,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            outputPaths,
+            false,
+            RelPath.get("build-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN,
+                root.resolve("k2-jvm-abi-gen.jar"),
+                KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
+                bin),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            new KotlincMode.Incremental(
+                root,
+                root,
+                root.resolve("inc_work"),
+                KotlinSourceChanges.ToBeCalculated.INSTANCE,
+                new ClasspathChanges.NoChanges(ImmutableList.of()),
+                null,
+                null),
+            mock(KotlinCDAnalytics.class),
+            new LanguageVersion("2.4"),
+            true,
+            false,
+            "off",
+            ImmutableList.of(),
+            false,
+            () -> true,
+            incRunner);
+    incStep.executeIsolatedStep(context);
+    verify(incRunner, never()).run(any());
+  }
+}

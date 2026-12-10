@@ -25,4 +25,6 @@ public abstract class KosabiConfig {
   public static final String PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN = "kosabi_jvm_abi_gen_k2_plugin";
 
   public static final String PROPERTY_ROKOKO_STUBGEN_SO = "rokoko_stubgen_so";
+
+  public static final String PROPERTY_ROKOKO_KOSABI_BIN = "rokoko_kosabi_bin";
 }

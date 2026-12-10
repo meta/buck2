@@ -51,6 +51,7 @@ import java.time.Instant;
 import java.util.Collections;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -77,6 +78,7 @@ public class KotlincStep implements IsolatedStep {
       "com.facebook.kotlin.compilerplugins.kosabiapplicability";
 
   private static final int EXPECTED_SOURCE_ONLY_ABI_EXIT_CODE = 2;
+  private static final String INSIDE_RE_WORKER_ENV = "INSIDE_RE_WORKER";
 
   private final Kotlinc kotlinc;
   private final ImmutableList<AbsPath> combinedClassPathEntries;
@@ -109,6 +111,9 @@ public class KotlincStep implements IsolatedStep {
   private final String kosabiAbiValidationMode;
   private final ImmutableList<String> kosabiJvmAbiGenOptions;
   private final boolean disableKosabiKeptBodyStubCheck;
+  private final @Nullable AbsPath rokokoKosabiBin;
+  private final BooleanSupplier isReWorker;
+  private final RokokoKosabiShadowRunner rokokoKosabiShadowRunner;
 
   private static final String COMPOSE_PLUGIN_PATH_FRAGMENT = "compose-compiler-plugin";
 
@@ -175,6 +180,71 @@ public class KotlincStep implements IsolatedStep {
       String kosabiAbiValidationMode,
       ImmutableList<String> kosabiJvmAbiGenOptions,
       boolean disableKosabiKeptBodyStubCheck) {
+    this(
+        invokingRule,
+        outputDirectory,
+        sourceFilePaths,
+        pathToSrcsList,
+        combinedClassPathEntries,
+        kotlinHomeLibraries,
+        reportDirPath,
+        kotlinc,
+        extraArguments,
+        verboseModeOnlyExtraArguments,
+        outputPaths,
+        trackClassUsage,
+        configuredBuckOut,
+        resolvedKosabiPluginOptionPath,
+        kosabiEarlyTerminationMessagePrefix,
+        compilationClasspath,
+        applicabilityClasspath,
+        verifySourceOnlyAbiConstraints,
+        postKotlinCompilationFailureSteps,
+        depTrackerPath,
+        kotlincMode,
+        kotlinCDAnalytics,
+        languageVersion,
+        shouldKosabiJvmAbiGenUseK2,
+        shouldKosabiUseShallowClassUsage,
+        kosabiAbiValidationMode,
+        kosabiJvmAbiGenOptions,
+        disableKosabiKeptBodyStubCheck,
+        () -> System.getenv(INSIDE_RE_WORKER_ENV) != null,
+        RokokoKosabiShadowRunner.DEFAULT);
+  }
+
+  @VisibleForTesting
+  KotlincStep(
+      BuildTargetValue invokingRule,
+      Path outputDirectory,
+      ImmutableSortedSet<RelPath> sourceFilePaths,
+      Path pathToSrcsList,
+      ImmutableList<AbsPath> combinedClassPathEntries,
+      ImmutableList<AbsPath> kotlinHomeLibraries,
+      RelPath reportDirPath,
+      Kotlinc kotlinc,
+      ImmutableList<String> extraArguments,
+      ImmutableList<String> verboseModeOnlyExtraArguments,
+      CompilerOutputPaths outputPaths,
+      boolean trackClassUsage,
+      RelPath configuredBuckOut,
+      ImmutableMap<String, AbsPath> resolvedKosabiPluginOptionPath,
+      @Nullable String kosabiEarlyTerminationMessagePrefix,
+      ImmutableList<AbsPath> compilationClasspath,
+      ImmutableList<AbsPath> applicabilityClasspath,
+      boolean verifySourceOnlyAbiConstraints,
+      ImmutableList<IsolatedStep> postKotlinCompilationFailureSteps,
+      Optional<AbsPath> depTrackerPath,
+      KotlincMode kotlincMode,
+      KotlinCDAnalytics kotlinCDAnalytics,
+      LanguageVersion languageVersion,
+      boolean shouldKosabiJvmAbiGenUseK2,
+      boolean shouldKosabiUseShallowClassUsage,
+      String kosabiAbiValidationMode,
+      ImmutableList<String> kosabiJvmAbiGenOptions,
+      boolean disableKosabiKeptBodyStubCheck,
+      BooleanSupplier isReWorker,
+      RokokoKosabiShadowRunner rokokoKosabiShadowRunner) {
     rejectGradleOnlyJvmAbiGenOptions(
         kosabiJvmAbiGenOptions,
         ImmutableList.<String>builder()
@@ -194,7 +264,10 @@ public class KotlincStep implements IsolatedStep {
     this.outputPaths = outputPaths;
     this.trackClassUsage = trackClassUsage;
     this.configuredBuckOut = configuredBuckOut;
-    this.resolvedKosabiPluginOptionPath = resolvedKosabiPluginOptionPath;
+    this.rokokoKosabiBin =
+        resolvedKosabiPluginOptionPath.get(KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN);
+    this.resolvedKosabiPluginOptionPath =
+        KosabiPluginOptions.withoutRokokoKosabiBin(resolvedKosabiPluginOptionPath);
     this.kosabiEarlyTerminationMessagePrefix = kosabiEarlyTerminationMessagePrefix;
     this.compilationClasspath = compilationClasspath;
     this.applicabilityClasspath = applicabilityClasspath;
@@ -209,6 +282,8 @@ public class KotlincStep implements IsolatedStep {
     this.kosabiAbiValidationMode = kosabiAbiValidationMode;
     this.kosabiJvmAbiGenOptions = kosabiJvmAbiGenOptions;
     this.disableKosabiKeptBodyStubCheck = disableKosabiKeptBodyStubCheck;
+    this.isReWorker = isReWorker;
+    this.rokokoKosabiShadowRunner = rokokoKosabiShadowRunner;
   }
 
   private static void rejectGradleOnlyJvmAbiGenOptions(
@@ -244,6 +319,54 @@ public class KotlincStep implements IsolatedStep {
 
   protected boolean emitsClassToSourceMap() {
     return true;
+  }
+
+  protected boolean supportsRokokoKosabiShadow() {
+    return !(this instanceof KosabiStubgenStep);
+  }
+
+  private boolean shouldRunRokokoKosabiShadow() {
+    return rokokoKosabiBin != null
+        && invokingRule.isSourceOnlyAbi()
+        && supportsRokokoKosabiShadow()
+        && kotlincMode instanceof KotlincMode.NonIncremental
+        && isReWorker.getAsBoolean();
+  }
+
+  private void runRokokoKosabiShadow(
+      IsolatedExecutionContext context, KotlinCDLoggingContext loggingContext) {
+    try {
+      AbsPath bin = Objects.requireNonNull(rokokoKosabiBin);
+      RokokoKosabiShadowRunner.ShadowResult result =
+          rokokoKosabiShadowRunner.run(
+              new RokokoKosabiShadowRunner.ShadowRequest(
+                  bin,
+                  context.getRuleCellRoot(),
+                  outputDirectory,
+                  sourceFilePaths,
+                  compilationClasspath,
+                  extraArguments,
+                  languageVersion,
+                  kosabiJvmAbiGenOptions,
+                  shouldEnableComposeAbiEmulation(),
+                  trackClassUsage,
+                  depTrackerPath,
+                  reportDirPath));
+      String formatted = result.formatExtras();
+      LOG.info("ROKOKO_KOSABI_SHADOW|%s|%s", invokingRule.getFullyQualifiedName(), formatted);
+      loggingContext.addExtras(RokokoKosabiShadowRunner.EXTRAS_KEY, formatted);
+    } catch (Throwable t) {
+      String formatted =
+          new RokokoKosabiShadowRunner.ShadowResult(
+                  RokokoKosabiShadowRunner.Status.ERROR,
+                  0L,
+                  t.getClass().getSimpleName()
+                      + (t.getMessage() != null ? ": " + t.getMessage() : ""),
+                  "")
+              .formatExtras();
+      LOG.warn(t, "ROKOKO_KOSABI_SHADOW|%s|%s", invokingRule.getFullyQualifiedName(), formatted);
+      loggingContext.addExtras(RokokoKosabiShadowRunner.EXTRAS_KEY, formatted);
+    }
   }
 
   @Override
@@ -294,7 +417,6 @@ public class KotlincStep implements IsolatedStep {
           this.getClass().getSimpleName(),
           "Kotlinc step duration: " + compilationDuration.toMillis() + " ms");
       loggingContext.setDurationMs(compilationDuration.toMillis());
-      kotlinCDAnalytics.log(loggingContext);
 
       String firstOrderStderr = stderr.getContentsAsString(StandardCharsets.UTF_8);
       Optional<String> returnedStderr;
@@ -321,19 +443,32 @@ public class KotlincStep implements IsolatedStep {
           !shouldCheckSourceOnlyAbiErrorMessage
               || validateEarlyTerminationErrorMessage(context, firstOrderStderr);
 
+      boolean compilationSucceeded;
       if (invokingRule.isSourceOnlyAbi()
           && declaredDepsBuildResult == EXPECTED_SOURCE_ONLY_ABI_EXIT_CODE
           && isExpectedSourceOnlyAbiTermination) {
         declaredDepsBuildResult = StepExecutionResults.SUCCESS_EXIT_CODE;
         returnedStderr = Optional.empty();
+        compilationSucceeded = true;
       } else if (declaredDepsBuildResult != StepExecutionResults.SUCCESS_EXIT_CODE) {
+        returnedStderr = Optional.of(firstOrderStderr);
+        compilationSucceeded = false;
+      } else {
+        returnedStderr = Optional.empty();
+        compilationSucceeded = true;
+      }
+
+      if (compilationSucceeded && shouldRunRokokoKosabiShadow()) {
+        runRokokoKosabiShadow(context, loggingContext);
+      }
+
+      kotlinCDAnalytics.log(loggingContext);
+
+      if (!compilationSucceeded) {
         for (IsolatedStep step : postKotlinCompilationFailureSteps) {
           LOG.debug("Executing step [%s] after KotlinC failure", step.getShortName());
           step.executeIsolatedStep(context);
         }
-        returnedStderr = Optional.of(firstOrderStderr);
-      } else {
-        returnedStderr = Optional.empty();
       }
 
       if (declaredDepsBuildResult == StepExecutionResults.SUCCESS_EXIT_CODE && trackClassUsage) {

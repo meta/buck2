@@ -14,6 +14,7 @@ import com.facebook.buck.core.filesystems.AbsPath;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.collect.ImmutableMap;
 import java.util.Map;
+import org.jspecify.annotations.Nullable;
 
 @Nullsafe(Nullsafe.Mode.LOCAL)
 public class KosabiPluginOptions {
@@ -27,9 +28,29 @@ public class KosabiPluginOptions {
     return resolvedKosabiPluginOptionPath;
   }
 
+  public @Nullable AbsPath getRokokoKosabiBin() {
+    return resolvedKosabiPluginOptionPath.get(KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN);
+  }
+
+  /**
+   * Filters non-kotlinc-plugin entries ({@code rokoko_kosabi_bin}) out of a Kosabi options map so
+   * they are never passed via {@code -Xplugin}.
+   */
+  public static ImmutableMap<String, AbsPath> withoutRokokoKosabiBin(
+      ImmutableMap<String, AbsPath> pluginOptionPaths) {
+    if (!pluginOptionPaths.containsKey(KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN)) {
+      return pluginOptionPaths;
+    }
+    return pluginOptionPaths.entrySet().stream()
+        .filter(entry -> !KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN.equals(entry.getKey()))
+        .collect(ImmutableMap.toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
+  }
+
   private ImmutableMap<String, AbsPath> getAllKosabiPluginsExceptStubgen() {
     // The stubsgen plugin and the rokoko stubgen .so are stubgen-step tools,
     // not main-compile plugins: keep them out of -Xplugin args.
+    // `rokoko_kosabi_bin` passes through to KotlincStep (which extracts it and removes it
+    // via `withoutRokokoKosabiBin` before building `-Xplugin` arguments).
     return resolvedKosabiPluginOptionPath.entrySet().stream()
         .filter(entry -> !KosabiConfig.PROPERTY_KOSABI_STUBS_GEN_K2_PLUGIN.equals(entry.getKey()))
         .filter(entry -> !KosabiConfig.PROPERTY_ROKOKO_STUBGEN_SO.equals(entry.getKey()))

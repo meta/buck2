@@ -22,7 +22,6 @@ import org.jetbrains.kotlin.cli.jvm.compiler.EnvironmentConfigFiles
 import org.jetbrains.kotlin.cli.jvm.compiler.VfsBasedProjectEnvironment
 import org.jetbrains.kotlin.cli.pipeline.jvm.JvmFir2IrPipelinePhase
 import org.jetbrains.kotlin.cli.pipeline.jvm.JvmFrontendPipelinePhase
-import org.jetbrains.kotlin.cli.pipeline.jvm.JvmWriteOutputsPhase
 import org.jetbrains.kotlin.codegen.ClassBuilderFactories
 import org.jetbrains.kotlin.codegen.optimization.OptimizationMethodVisitor
 import org.jetbrains.kotlin.codegen.state.GenerationState
@@ -30,7 +29,6 @@ import org.jetbrains.kotlin.com.intellij.openapi.Disposable
 import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
-import org.jetbrains.kotlin.config.JVMConfigurationKeys
 import org.jetbrains.kotlin.config.messageCollector
 import org.jetbrains.kotlin.diagnostics.impl.BaseDiagnosticsCollector
 import org.jetbrains.kotlin.fir.backend.Fir2IrComponents
@@ -155,15 +153,6 @@ fun generateCodeFromIrCompat(
   }
   beforeCodegen(codegenInput)
   codegenFactory.invokeCodegen(codegenInput)
-  if (irInput.configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY] != null) {
-    JvmWriteOutputsPhase.writeOutputsIfNeeded(
-        environment.projectEnvironment.project,
-        irInput.configuration,
-        environment.diagnosticsReporter.hasErrors,
-        listOf(generationState),
-        mainClassFqName = null,
-    )
-  }
   return generationState
 }
 

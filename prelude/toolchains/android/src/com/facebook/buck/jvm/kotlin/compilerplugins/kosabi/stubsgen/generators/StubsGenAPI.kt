@@ -62,16 +62,19 @@ open class StubsGenAPI(
     // 3. So we call [additionalSourcesGenerators] with it's own [generationContext]
     //   3a. Than dump context creating additional source files (similar to what AP usually does)
     //   3b. Than run the second round  with extended [knownSources]
-    Logger.log("[Source files] ${knownSources.joinToString(", ") { it.name }}")
-    val additionalSrcStubsContext = GenerationContext(knownSources, classPaths, lightweight = true)
-    val additionalSrcStubs =
-        additionalSrcStubsContext.kotlinClasspathDeclarations.use {
-          generateStubs(configureAdditionalSourcesGenerators(), additionalSrcStubsContext)
+    val additionalGenerators = configureAdditionalSourcesGenerators()
+    val additionalSrcs =
+        if (additionalGenerators.isEmpty()) {
+          emptyList()
+        } else {
+          val additionalSrcStubsContext =
+              GenerationContext(knownSources, classPaths, lightweight = true)
+          val additionalSrcStubs =
+              additionalSrcStubsContext.kotlinClasspathDeclarations.use {
+                generateStubs(additionalGenerators, additionalSrcStubsContext)
+              }
+          additionalSrcStubs.map { generateFakeKtFile(project, RenderedKStub(it, it.render())) }
         }
-    val additionalRenderedSrcStubs: List<RenderedKStub> = additionalSrcStubs.map {
-      RenderedKStub(it, it.render())
-    }
-    val additionalSrcs = additionalRenderedSrcStubs.map { generateFakeKtFile(project, it) }
 
     val stubsGenerators: List<StubsGenerator> = listOf(
         PrimitiveStubsGenerator(getPostfixToSkipForPrimitiveTypesGeneration()),

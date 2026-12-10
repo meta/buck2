@@ -22,6 +22,7 @@ import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalClassShapes
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalDelegatedPropertyShapes
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.hasLocalFunctionShapes
 import java.util.IdentityHashMap
+import org.jetbrains.kotlin.KtFakeSourceElementKind
 import org.jetbrains.kotlin.builtins.StandardNames
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.fir.FirElement
@@ -40,13 +41,16 @@ import org.jetbrains.kotlin.fir.declarations.FirRegularClass
 import org.jetbrains.kotlin.fir.declarations.FirResolvePhase
 import org.jetbrains.kotlin.fir.declarations.toAnnotationClassIdSafe
 import org.jetbrains.kotlin.fir.declarations.utils.effectiveVisibility
+import org.jetbrains.kotlin.fir.declarations.utils.isConst
 import org.jetbrains.kotlin.fir.declarations.utils.isFun
 import org.jetbrains.kotlin.fir.declarations.utils.isInline
 import org.jetbrains.kotlin.fir.declarations.utils.isOverride
 import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirBlock
+import org.jetbrains.kotlin.fir.expressions.FirLiteralExpression
 import org.jetbrains.kotlin.fir.expressions.FirQualifiedAccessExpression
 import org.jetbrains.kotlin.fir.expressions.builder.buildEmptyExpressionBlock
+import org.jetbrains.kotlin.fir.expressions.canBeUsedForConstVal
 import org.jetbrains.kotlin.fir.references.FirNamedReference
 import org.jetbrains.kotlin.fir.references.FirResolvedNamedReference
 import org.jetbrains.kotlin.fir.resolve.ResolutionMode
@@ -101,9 +105,9 @@ import org.jetbrains.kotlin.name.Name
  * inline accessors are still read ([InlineBodyStage] keeps some of them), so those are left alone,
  * as is every body that is already resolved. A non-inline function with a later same-named inline
  * candidate also keeps its body: the numbering check reads its calls (transitively inlined shapes),
- * and the resolution cost is one body per overload set. Property initializers, delegated properties
- * (with their accessors), accessors that use `field`, and default values keep their normal
- * resolution. Local declarations live inside bodies and are not visited.
+ * and the resolution cost is one body per overload set. Delegated properties and accessors that use
+ * `field` keep their bodies. Initializers that can contribute `HAS_CONSTANT` stay intact. Local
+ * declarations live inside bodies and are not visited.
  *
  * In a class (or file) where an inline body has a `when` that may read the class's `$WhenMappings`
  * class, the functions and accessors with such a `when` keep their bodies too: [InlineBodyStage]
@@ -416,7 +420,7 @@ internal class DeferredResolution(
     val files = paths.mapNotNull { pendingBodies.remove(it) }
     if (files.isEmpty()) return
     files.forEach { onLazyPhaseRequested?.invoke(it, FirResolvePhase.ANNOTATION_ARGUMENTS) }
-    files.forEach { emptyNonAbiBodies(it.declarations) }
+    files.forEach { session.emptyNonAbiBodies(it.declarations) }
     nested { session.resolveBodies(files, scopeSession, returnTypeCalculator) }
     if (resolveWholeOnRead) files.forEach(onResolvedWhole)
   }
@@ -562,14 +566,42 @@ private fun FirFunction.needsComposableBody(
   return false
 }
 
-private fun emptyNonAbiBodies(
+private fun FirProperty.needsComposableInitializer(session: FirSession?): Boolean {
+  if (session == null) return false
+  if (isOverride || annotations.hasComposeTargetAnnotation(session)) return true
+  if (returnTypeRef.coneTypeOrNull?.mayMentionComposable(session) == true) return true
+  return false
+}
+
+private fun FirRegularClass.isHandlerListClass(): Boolean = superTypeRefs.any {
+  it.coneTypeOrNull?.classId?.shortClassName?.asString() == "HandlerList"
+}
+
+/**
+ * Keeps unresolved return types intact (including implicit-type `var`s) and preserves initializers
+ * of `val`s whose type can emit Kotlin metadata `HAS_CONSTANT` even without `const`.
+ */
+private fun FirProperty.mayHaveConstantInitializer(session: FirSession): Boolean {
+  val type = returnTypeRef.coneTypeOrNull ?: return true
+  return !isVar && type.fullyExpandedType(session).canBeUsedForConstVal()
+}
+
+private fun FirSession.emptyNonAbiBodies(
     declarations: List<FirDeclaration>,
     composeSession: FirSession? = null,
+    isAnnotationClass: Boolean = false,
+    isHandlerList: Boolean = false,
 ) {
   val keepEnumWhens = declarations.any { it.isInlineWithEnumWhens() }
   for ((index, declaration) in declarations.withIndex()) {
     when (declaration) {
-      is FirRegularClass -> emptyNonAbiBodies(declaration.declarations, composeSession)
+      is FirRegularClass ->
+          emptyNonAbiBodies(
+              declaration.declarations,
+              composeSession,
+              isAnnotationClass = declaration.classKind == ClassKind.ANNOTATION_CLASS,
+              isHandlerList = declaration.isHandlerListClass(),
+          )
       is FirFunction ->
           if (
               !declaration.isInline &&
@@ -577,26 +609,52 @@ private fun emptyNonAbiBodies(
                   !declaration.needsComposableBody(composeSession)
           ) {
             declaration.emptyUnresolvedBody(keepEnumWhens)
+            if (!isAnnotationClass) {
+              declaration.emptyUnresolvedDefaultValues(keepEnumWhens)
+            }
           }
-      is FirProperty ->
-          // A delegated property's accessors call `getValue`/`setValue`, and body resolution
-          // infers the delegate's type from those calls, so they keep their bodies. So do the
-          // accessors of a property when one of them uses `field`: resolving that use sets
-          // `isReferredViaField`, which decides whether a property with custom accessors gets a
-          // backing field (`FirProperty.hasBackingField`).
-          if (
-              !declaration.isInline &&
-                  declaration.delegate == null &&
-                  !declaration.getter?.body.mentionsField() &&
-                  !declaration.setter?.body.mentionsField()
-          ) {
-            declaration.getter
-                ?.takeUnless { it.isInline || it.needsComposableBody(composeSession, declaration) }
-                ?.emptyUnresolvedBody(keepEnumWhens)
-            declaration.setter
-                ?.takeUnless { it.isInline || it.needsComposableBody(composeSession, declaration) }
-                ?.emptyUnresolvedBody(keepEnumWhens)
+      is FirProperty -> {
+        // A delegated property's accessors call `getValue`/`setValue`, and body resolution
+        // infers the delegate's type from those calls, so they keep their bodies. So do the
+        // accessors of a property when one of them uses `field`: resolving that use sets
+        // `isReferredViaField`, which decides whether a property with custom accessors gets a
+        // backing field (`FirProperty.hasBackingField`).
+        if (
+            !declaration.isInline &&
+                declaration.delegate == null &&
+                !declaration.getter?.body.mentionsField() &&
+                !declaration.setter?.body.mentionsField()
+        ) {
+          declaration.getter
+              ?.takeUnless { it.isInline || it.needsComposableBody(composeSession, declaration) }
+              ?.emptyUnresolvedBody(keepEnumWhens)
+          declaration.setter
+              ?.takeUnless { it.isInline || it.needsComposableBody(composeSession, declaration) }
+              ?.emptyUnresolvedBody(keepEnumWhens)
+        }
+        val initializer = declaration.initializer
+        if (
+            initializer != null &&
+                !initializer.hasResolvedType &&
+                initializer !is FirLiteralExpression &&
+                !declaration.isConst &&
+                !declaration.mayHaveConstantInitializer(this) &&
+                declaration.delegate == null &&
+                !declaration.isInline &&
+                !(isHandlerList && declaration.name.asString() == "handlers") &&
+                declaration.source?.kind != KtFakeSourceElementKind.PropertyFromParameter &&
+                !(keepEnumWhens && hasEnumWhenShapes(initializer)) &&
+                !declaration.needsComposableInitializer(composeSession)
+        ) {
+          if (hasLocalClassShapes(initializer)) declaration.emptiedBodyHadLocalClasses = true
+          if (hasEnumWhenShapes(initializer)) declaration.emptiedBodyHadEnumWhens = true
+          if (hasLocalFunctionShapes(initializer)) declaration.emptiedBodyHadLocalFunctions = true
+          if (hasLocalDelegatedPropertyShapes(initializer)) {
+            declaration.emptiedBodyHadLocalDelegatedProperties = true
           }
+          declaration.replaceInitializer(buildEmptyExpressionBlock())
+        }
+      }
       is FirAnonymousInitializer ->
           if (declaration.body.isUnresolved()) {
             if (hasLocalClassShapes(declaration.body!!)) {
@@ -664,6 +722,21 @@ private fun FirFunction.emptyUnresolvedBody(keepEnumWhens: Boolean) {
     if (hasLocalFunctionShapes(body)) emptiedBodyHadLocalFunctions = true
     if (hasLocalDelegatedPropertyShapes(body)) emptiedBodyHadLocalDelegatedProperties = true
     replaceBody(buildEmptyExpressionBlock())
+  }
+}
+
+private fun FirFunction.emptyUnresolvedDefaultValues(keepEnumWhens: Boolean) {
+  for (param in valueParameters) {
+    val defaultValue = param.defaultValue ?: continue
+    if (defaultValue.hasResolvedType || defaultValue is FirLiteralExpression) continue
+    if (keepEnumWhens && hasEnumWhenShapes(defaultValue)) continue
+    if (hasLocalClassShapes(defaultValue)) emptiedBodyHadLocalClasses = true
+    if (hasEnumWhenShapes(defaultValue)) emptiedBodyHadEnumWhens = true
+    if (hasLocalFunctionShapes(defaultValue)) emptiedBodyHadLocalFunctions = true
+    if (hasLocalDelegatedPropertyShapes(defaultValue)) {
+      emptiedBodyHadLocalDelegatedProperties = true
+    }
+    param.replaceDefaultValue(buildEmptyExpressionBlock())
   }
 }
 

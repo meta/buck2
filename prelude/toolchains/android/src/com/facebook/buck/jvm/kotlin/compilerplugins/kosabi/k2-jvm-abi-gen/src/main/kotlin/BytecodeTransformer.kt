@@ -72,15 +72,27 @@ class WhenMappingsOrderMethodRemover : BytecodeTransformer {
   }
 }
 
-/**
- * Whether [needle] occurs in [haystack]. ISO-8859-1 maps each byte to one char, so this is a byte
- * search that runs in the JDK's `String.indexOf`, which is compiled by the time a plugin class
- * loaded for this compilation is.
- */
-internal fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
-    needle.isNotEmpty() &&
-        haystack.size >= needle.size &&
-        String(haystack, Charsets.ISO_8859_1).indexOf(String(needle, Charsets.ISO_8859_1)) >= 0
+/** Whether [needle] occurs in [haystack], scanned directly without copying [haystack]. */
+internal fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
+  val needleLen = needle.size
+  if (needleLen == 0 || haystack.size < needleLen) return false
+  val first = needle[0]
+  val max = haystack.size - needleLen
+  var i = 0
+  while (i <= max) {
+    if (haystack[i] != first) {
+      i++
+      continue
+    }
+    var j = 1
+    while (j < needleLen && haystack[i + j] == needle[j]) {
+      j++
+    }
+    if (j == needleLen) return true
+    i++
+  }
+  return false
+}
 
 /**
  * Removes the private placeholder that [InlineBodyStage] adds before a kept inline function so that

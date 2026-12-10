@@ -2053,9 +2053,10 @@ class InlineBodyKeepability(
             is FirTypeAlias -> null
             is FirProperty ->
                 if (
-                    listOfNotNull(declaration.initializer, declaration.delegate).any {
-                      hasEnumWhenShapes(it)
-                    }
+                    declaration.emptiedBodyHadEnumWhens == true ||
+                        listOfNotNull(declaration.initializer, declaration.delegate).any {
+                          hasEnumWhenShapes(it)
+                        }
                 ) {
                   unkept(declaration)
                 } else {
@@ -2080,7 +2081,10 @@ class InlineBodyKeepability(
             is FirAnonymousInitializer -> listOf(declaration)
             else -> emptyList()
           }
-      if (initializers.any { hasEnumWhenShapes(it) }) {
+      if (
+          (declaration is FirProperty && declaration.emptiedBodyHadEnumWhens == true) ||
+              initializers.any { hasEnumWhenShapes(it) }
+      ) {
         return "not lowerable: when over enum; `${companion!!.name}.${displayName(declaration)}`, " +
             "whose initializer the backend moves into this class, shares its `\$WhenMappings` class"
       }

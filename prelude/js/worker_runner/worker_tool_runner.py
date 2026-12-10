@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 from typing import Any, Dict
 
@@ -107,6 +108,26 @@ def _read_from_stream(stream, delimiter="}") -> str:
     return read_till_separator(stream, separator=delimiter)
 
 
+class _StreamCollector:
+    """Reads a stream to its end on a background thread and keeps what was read."""
+
+    def __init__(self, stream):
+        self._chunks = []
+        self._thread = threading.Thread(target=self._read, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _read(self, stream):
+        try:
+            for chunk in iter(lambda: stream.read1(65536), b""):
+                self._chunks.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    def text(self) -> str:
+        self._thread.join()
+        return b"".join(self._chunks).decode(ENCODING, errors="replace")
+
+
 def _create_handshake_data(message_id) -> Dict[str, Any]:
     return {
         "id": message_id,
@@ -116,7 +137,7 @@ def _create_handshake_data(message_id) -> Dict[str, Any]:
     }
 
 
-def _perform_handshake(worker, message_id):
+def _perform_handshake(worker, worker_stderr, message_id):
     handshake_data = _create_handshake_data(message_id)
     handshake_data_string = json.dumps(handshake_data).rstrip()
     _write_to_stream(
@@ -130,7 +151,7 @@ def _perform_handshake(worker, message_id):
             + "' failed for worker '"
             + json.dumps(worker.args).rstrip()
             + "' with stderr: '"
-            + _read_from_stream(worker.stderr)
+            + worker_stderr.text()
             + "'"
         )
     assert START_HANDSHAKE_PREFIX == handshake_reply[0]
@@ -166,11 +187,11 @@ def _send_command(command, worker):
     )
 
 
-def _receive_command_reply(worker, message_id) -> int:
+def _receive_command_reply(worker, worker_stderr, message_id) -> int:
     reply = _read_from_stream(worker.stdout)
     if not reply:
         raise RuntimeError(
-            f"Failed to receive reply from worker opened with args: {worker.args}\nstderr:\n{worker.stderr.read()}"
+            f"Failed to receive reply from worker opened with args: {worker.args}\nstderr:\n{worker_stderr.text()}"
         )
     assert START_MESSAGE_PREFIX == reply[0]
     reply_data = json.loads(reply[1:])
@@ -444,12 +465,13 @@ def main():
             stdin=subprocess.PIPE,
             stderr=subprocess.PIPE,
         ) as worker:
+            worker_stderr = _StreamCollector(worker.stderr)
             exit_code = None
             failed_job_command = None
             try:
                 job_command = None
                 message_id = 0
-                _perform_handshake(worker, message_id)
+                _perform_handshake(worker, worker_stderr, message_id)
 
                 for command_args_file in command_args_files:
                     message_id += 1
@@ -457,7 +479,9 @@ def main():
                         command_args_file, message_id, tmp_dir
                     )
                     _send_command(job_command, worker)
-                    command_exit_code = _receive_command_reply(worker, message_id)
+                    command_exit_code = _receive_command_reply(
+                        worker, worker_stderr, message_id
+                    )
                     # The first failure decides the outcome of the whole batch.
                     if not exit_code:
                         exit_code = command_exit_code

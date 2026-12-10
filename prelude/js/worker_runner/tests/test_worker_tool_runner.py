@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -71,6 +72,38 @@ class ScriptedWorker:
         self.stdout.seek(0, io.SEEK_END)
         self.stdout.write(text.encode("utf-8"))
         self.stdout.seek(read_position)
+
+
+_CHATTY_WORKER = """#!{python}
+import json
+import sys
+
+
+def read_message():
+    message = b""
+    while True:
+        char = sys.stdin.buffer.read(1)
+        message += char
+        if char in (b"", b"}}") or message == b"]":
+            return message.decode()
+
+
+def reply(text):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+reply(read_message())
+while True:
+    message = read_message()
+    if message in ("", "]"):
+        reply("]")
+        break
+    command = json.loads(message[1:])
+    sys.stderr.write("warning: deprecated\\n" * 100000)
+    sys.stderr.flush()
+    reply(",{{}}".format(json.dumps({{"id": command["id"], "type": "result", "exit_code": 0}})))
+"""
 
 
 def run_batch(exit_codes):
@@ -136,6 +169,30 @@ class WorkerToolRunnerTest(unittest.TestCase):
     def test_an_all_successful_batch_exits_zero(self):
         exit_code, _ = run_batch([0, 0])
         self.assertEqual(exit_code, 0)
+
+    def test_a_worker_writing_more_than_a_pipe_buffer_to_stderr_finishes(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            worker_path = os.path.join(tmp_dir, "worker")
+            with open(worker_path, "w") as worker_file:
+                worker_file.write(_CHATTY_WORKER.format(python=sys.executable))
+            os.chmod(worker_path, 0o755)
+            args_path = os.path.join(tmp_dir, "args.json")
+            with open(args_path, "w") as args_file:
+                json.dump({"command": "transform"}, args_file)
+            runner = subprocess.run(
+                [
+                    sys.executable,
+                    worker_tool_runner.__file__,
+                    "--worker-tool",
+                    worker_path,
+                    "--command-args-file",
+                    args_path,
+                ],
+                capture_output=True,
+                check=False,
+                timeout=60,
+            )
+        self.assertEqual(runner.returncode, 0, runner.stdout + runner.stderr)
 
     def test_variables_are_expanded_by_whole_name_from_the_worker_env(self):
         envs = {"A": "x", "AB": "yy", "FROMFILE": "fileval"}

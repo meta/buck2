@@ -101,7 +101,7 @@ def _rust_protobuf_library(name, srcs, build_script, buck2_protoc_dev, prost_ver
             },
         },
         doctests = doctests,
-        env = {
+        compile_env = {
             # This is where prost looks for generated .rs files
             "OUT_DIR": "$(location :{})".format(proto_name),
         },

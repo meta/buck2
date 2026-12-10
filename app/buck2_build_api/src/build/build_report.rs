@@ -931,7 +931,7 @@ impl<'a> BuildReportCollector<'a> {
                     }
 
                     if let Some(sketcher) = self.total_configured_graph_sketch.as_mut() {
-                        sketcher.merge(configured_graph_sketch)?;
+                        sketcher.merge(configured_graph_sketch);
                     }
                 }
 

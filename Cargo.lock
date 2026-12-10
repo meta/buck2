@@ -1108,7 +1108,6 @@ dependencies = [
  "remote_execution",
  "serde",
  "serde_json",
- "setsketch",
  "smallvec",
  "starlark",
  "starlark_map",
@@ -3369,7 +3368,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "blake3",
+ "ref-cast",
  "setsketch",
+ "strong_hash",
 ]
 
 [[package]]

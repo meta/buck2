@@ -8,6 +8,9 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     deps = [
         "fbsource//third-party/rust:base64",
+        "fbsource//third-party/rust:blake3",
+        "fbsource//third-party/rust:ref-cast",
+        "//buck2/gazebo/strong_hash:strong_hash",
         "//buck2/shed/setsketch:setsketch",
     ],
 )

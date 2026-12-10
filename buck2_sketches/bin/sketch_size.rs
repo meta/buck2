@@ -45,7 +45,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     // Compute and print cardinality
-    let cardinality = merged.inner().cardinality();
+    let cardinality = merged.cardinality();
     println!("{}", cardinality);
 
     Ok(())

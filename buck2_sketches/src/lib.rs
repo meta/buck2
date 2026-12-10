@@ -12,12 +12,15 @@
 //!
 //! [`setsketch`] implements the sketching algorithm, which leaves open the parameters of a sketch
 //! and how items are hashed into it. Sketches can only be merged or compared when they agree on
-//! all of that, so a [`SketchVersion`] names one such set of choices. A [`Sketch`] knows the
-//! version it was computed with, and the version is part of every encoding of it.
+//! all of that, so a [`SketchVersion`] names one such set of choices. A [`Sketcher`] computes a
+//! [`Sketch`] the way a version prescribes, the sketch knows that version, and the version is
+//! part of every encoding of it.
 
 mod sketch;
+mod sketcher;
 mod version;
 
 pub use sketch::Sketch;
 pub use sketch::SketchDecodeError;
+pub use sketcher::Sketcher;
 pub use version::SketchVersion;

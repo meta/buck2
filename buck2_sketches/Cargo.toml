@@ -14,7 +14,10 @@ path = "bin/sketch_size.rs"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
+blake3.workspace = true
+ref-cast.workspace = true
 setsketch.workspace = true
+strong_hash.workspace = true
 
 [lints]
 workspace = true

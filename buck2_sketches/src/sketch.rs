@@ -33,16 +33,24 @@ impl Default for Sketch {
 
 impl Sketch {
     /// `sketch` must have been computed the way `version` prescribes.
-    pub fn from_inner(version: SketchVersion, sketch: SetSketch) -> Self {
+    pub(crate) fn new(version: SketchVersion, sketch: SetSketch) -> Self {
         Self { version, sketch }
-    }
-
-    pub fn inner(&self) -> &SetSketch {
-        &self.sketch
     }
 
     pub fn version(&self) -> SketchVersion {
         self.version
+    }
+
+    pub fn registers(&self) -> &[u16] {
+        self.sketch.get_registers()
+    }
+
+    /// An estimate of how many distinct items were sketched or, if they were sketched with
+    /// weights, of the sum of their weights.
+    ///
+    /// This is linear in the number of registers and not cached.
+    pub fn cardinality(&self) -> f64 {
+        self.sketch.cardinality()
     }
 
     pub fn from_registers(
@@ -111,19 +119,20 @@ impl Sketch {
             .collect()
     }
 
+    /// The underlying sketch, for combining it with a sketch of the given version.
+    ///
     /// Sketches of different versions cannot be combined. That cannot come up while there is a
     /// single version; this match is here so that adding a second one does not compile until it
     /// is decided what combining sketches does then.
-    fn comparable<'a>(&self, other: &'a Self) -> &'a SetSketch {
-        match (self.version, other.version) {
-            (SketchVersion::V1, SketchVersion::V1) => &other.sketch,
+    pub(crate) fn comparable_to(&self, version: SketchVersion) -> &SetSketch {
+        match (self.version, version) {
+            (SketchVersion::V1, SketchVersion::V1) => &self.sketch,
         }
     }
 
     /// Merge another sketch into this one in place.
     pub fn merge(&mut self, other: &Self) {
-        let other = self.comparable(other);
-        self.sketch.merge(other);
+        self.sketch.merge(other.comparable_to(self.version));
     }
 
     /// Return a new sketch that is the union of `self` and `other`, consuming `self`.
@@ -134,14 +143,15 @@ impl Sketch {
 
     /// Estimated overlap between two sketches.
     pub fn absolute_overlap(&self, other: &Self) -> f64 {
-        self.sketch.absolute_overlap(self.comparable(other))
+        self.sketch
+            .absolute_overlap(other.comparable_to(self.version))
     }
 
     /// Confidence interval for the proportion of elements in this sketch
     /// not found in `other`.
     pub fn approx_proportion_not_included(&self, other: &Self) -> (f64, f64) {
         self.sketch
-            .approx_proportion_not_included(self.comparable(other))
+            .approx_proportion_not_included(other.comparable_to(self.version))
     }
 
     /// Returns the cardinality estimate as an `i64`, truncating toward zero.
@@ -219,10 +229,7 @@ mod tests {
         assert!(encoded.starts_with("V1:"));
         let decoded = Sketch::from_base64(&encoded).unwrap();
         assert_eq!(decoded.version(), SketchVersion::V1);
-        assert_eq!(
-            decoded.inner().get_registers(),
-            sketch.inner().get_registers()
-        );
+        assert_eq!(decoded.registers(), sketch.registers());
     }
 
     #[test]

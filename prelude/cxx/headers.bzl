@@ -14,6 +14,7 @@ load(
     "HeaderMode",
     "HeadersAsRawHeadersMode",
     "LinkerType",
+    "MultiArchFatCompile",
 )
 load("@prelude//cxx:hmap.bzl", "write_hmap")
 load("@prelude//utils:buckconfig.bzl", "read_string")
@@ -229,6 +230,7 @@ def prepare_headers(
     allow_cache_upload: bool = False,
     uses_content_based_paths: bool = False,
     header_namespace: [str, None] = None,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
 ) -> [Headers, None]:
     """
     Prepare all the headers we want to use, depending on the header_mode
@@ -254,7 +256,9 @@ def prepare_headers(
 
     if header_mode == HeaderMode("header_map_only"):
         headers = {h: (a, "") for h, a in srcs.items()}
-        hmap = _mk_hmap(actions, cxx_toolchain_info, output_name, headers, allow_cache_upload, uses_content_based_paths)
+        hmap = _mk_hmap(
+            actions, cxx_toolchain_info, output_name, headers, allow_cache_upload, uses_content_based_paths, group_toolchain_info = group_toolchain_info
+        )
         return Headers(
             include_path = cmd_args(hmap, hidden = srcs.values()),
             header_map = hmap,
@@ -277,7 +281,9 @@ def prepare_headers(
         )
     if header_mode == HeaderMode("symlink_tree_with_header_map"):
         headers = {h: (symlink_dir, h) for h in srcs}
-        hmap = _mk_hmap(actions, cxx_toolchain_info, output_name, headers, allow_cache_upload, uses_content_based_paths)
+        hmap = _mk_hmap(
+            actions, cxx_toolchain_info, output_name, headers, allow_cache_upload, uses_content_based_paths, group_toolchain_info = group_toolchain_info
+        )
         replacement = _get_prefix_map_replacement(cxx_toolchain_info, symlink_dir, srcs, header_namespace)
         file_prefix_args = None
         if replacement != None:
@@ -518,6 +524,7 @@ def _mk_hmap(
     headers: dict[str, (Artifact, str)],
     allow_cache_upload: bool,
     uses_content_based_paths: bool = False,
+    group_toolchain_info: [CxxToolchainInfo, None] = None,
 ) -> Artifact:
     output = actions.declare_output(
         name + ".hmap",
@@ -540,10 +547,20 @@ def _mk_hmap(
         has_content_based_path = uses_content_based_paths,
     )
 
+    # The hmap binary format depends only on the header names, so it can be
+    # produced on either host arch. With a group toolchain, use its neutral
+    # hmap wrapper and run on the fat exec group.
+    hmap_toolchain_info = group_toolchain_info if group_toolchain_info != None else cxx_toolchain_info
     cmd = cmd_args(
-        [cxx_toolchain_info.internal_tools.hmap_wrapper] + ["--output", output.as_output()] + ["--mappings-file", hmap_args_file],
+        [hmap_toolchain_info.internal_tools.hmap_wrapper] + ["--output", output.as_output()] + ["--mappings-file", hmap_args_file],
     )
-    actions.run(cmd, category = "generate_hmap", identifier = name, allow_cache_upload = allow_cache_upload)
+    actions.run(
+        cmd,
+        category = "generate_hmap",
+        identifier = name,
+        allow_cache_upload = allow_cache_upload,
+        exec_group = MultiArchFatCompile if group_toolchain_info != None else None,
+    )
     return output
 
 def add_headers_dep_files(

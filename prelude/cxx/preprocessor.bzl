@@ -17,7 +17,7 @@ load(
 )
 load(":attr_selection.bzl", "cxx_by_language_ext")
 load(":cxx_context.bzl", "get_cxx_toolchain_info")
-load(":cxx_toolchain_types.bzl", "CXX_COMPILER_TYPES", "HeaderMode", "HeadersAsRawHeadersMode", "RawHeadersAsHeadersMode")
+load(":cxx_toolchain_types.bzl", "CXX_COMPILER_TYPES", "CxxToolchainInfo", "HeaderMode", "HeadersAsRawHeadersMode", "RawHeadersAsHeadersMode")
 load(
     ":headers.bzl",
     "CHeader",  # @unused Used as a type
@@ -346,6 +346,10 @@ def cxx_exported_preprocessor_info(ctx: AnalysisContext, headers_layout: CxxHead
         raw_system_include_dirs = ctx.attrs.public_system_include_directories,
     )
 
+def _group_toolchain_info(ctx: AnalysisContext) -> [CxxToolchainInfo, None]:
+    dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+    return dep[CxxToolchainInfo] if dep != None else None
+
 def get_exported_preprocessor_args(
     ctx: AnalysisContext,
     headers: dict[str, Artifact],
@@ -356,6 +360,7 @@ def get_exported_preprocessor_args(
 ) -> CPreprocessorArgs:
     cxx_toolchain_info = get_cxx_toolchain_info(ctx)
     allow_cache_upload = cxx_attrs_get_allow_cache_upload(ctx.attrs)
+    group_toolchain_info = _group_toolchain_info(ctx)
     header_root = prepare_headers(
         ctx.actions,
         cxx_toolchain_info,
@@ -365,6 +370,7 @@ def get_exported_preprocessor_args(
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,
         header_namespace = getattr(ctx.attrs, "header_namespace", None),
+        group_toolchain_info = group_toolchain_info,
     )
     precompile_root = prepare_headers(
         ctx.actions,
@@ -374,6 +380,7 @@ def get_exported_preprocessor_args(
         HeaderMode("header_map_only"),
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,
+        group_toolchain_info = group_toolchain_info,
     )
 
     # Process args to handle the `$(cxx-header-tree)` macro.
@@ -532,6 +539,7 @@ def _get_private_preprocessor_args(
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,
         header_namespace = getattr(ctx.attrs, "header_namespace", None),
+        group_toolchain_info = _group_toolchain_info(ctx),
     )
     if header_root != None:
         args.extend(_format_include_arg("-I", header_root.include_path, compiler_type))

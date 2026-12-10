@@ -8,10 +8,12 @@
  * above-listed licenses.
  */
 
+use std::collections::hash_map::Entry;
 use std::sync::LazyLock;
 
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::package::PackageLabel;
+use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use dice::DiceTransaction;
 use dice_futures::drop::DropTogether;
@@ -90,6 +92,7 @@ pub async fn collect_package_roots<E>(
 
     let mut queue = FuturesUnordered::new();
     let mut seen = BuckMutSet::default();
+    let mut buildfiles_by_cell = BuckMutMap::default();
 
     let list_dir = |path: CellPath| async move {
         let _permit = semaphore.acquire().await.unwrap();
@@ -116,7 +119,11 @@ pub async fn collect_package_roots<E>(
     while let Some((path, listing)) = queue.next().await {
         let (buildfile_candidates, listing) = {
             let r = async {
-                let buildfiles = file_ops.buildfiles(path.cell()).await?;
+                let cell = path.cell();
+                let buildfiles = match buildfiles_by_cell.entry(cell) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(file_ops.buildfiles(cell).await?),
+                };
                 buck2_error::Ok((buildfiles, listing?.included))
             }
             .await;
@@ -132,7 +139,7 @@ pub async fn collect_package_roots<E>(
             }
         };
 
-        if find_buildfile(&buildfile_candidates, &listing).is_some() {
+        if find_buildfile(buildfile_candidates, &listing).is_some() {
             collector(PackageLabel::from_cell_path(path))?;
         }
 

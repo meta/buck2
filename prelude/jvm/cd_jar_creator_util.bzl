@@ -20,7 +20,11 @@ load(
     "create_abi",
 )
 load("@prelude//java:java_toolchain.bzl", "AbiGenerationMode", "JavaToolchainInfo", "unsafe_memory_access_jvm_args")
-load("@prelude//java/plugins:java_annotation_processor.bzl", "AnnotationProcessorProperties")  # @unused Used as type
+load(
+    "@prelude//java/plugins:java_annotation_processor.bzl",
+    "AnnotationProcessorProperties",  # @unused Used as type
+    "source_only_abi_annotation_processor_properties",
+)
 load(
     "@prelude//java/plugins:java_plugin.bzl",
     "PluginParams",  # @unused Used as type
@@ -243,6 +247,9 @@ def encode_ap_params(annotation_processor_properties: AnnotationProcessorPropert
     # buck1 oddly only inspects annotation processors, not plugins for
     # abi/source-only abi related things, even though the plugin rules
     # support the flags. we apply it to both.
+    # We should also filter out non-abi-affecting APs for source-abi, but buck1 doesn't and so we have lots that depend on not filtering them there.
+    if target_type == TargetType("source_only_abi"):
+        annotation_processor_properties = source_only_abi_annotation_processor_properties(annotation_processor_properties)
     encoded_ap_params = None
     if annotation_processor_properties.annotation_processors:
         parameters = annotation_processor_properties.annotation_processor_params
@@ -256,9 +263,6 @@ def encode_ap_params(annotation_processor_properties: AnnotationProcessorPropert
             pluginProperties = [],
         )
         for ap in annotation_processor_properties.annotation_processors:
-            # We should also filter out non-abi-affecting APs for source-abi, but buck1 doesn't and so we have lots that depend on not filtering them there.
-            if target_type == TargetType("source_only_abi") and not ap.affects_abi:
-                continue
             if ap.deps or ap.processors:
                 encoded_ap_params.pluginProperties.append(
                     struct(

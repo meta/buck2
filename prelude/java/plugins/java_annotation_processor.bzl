@@ -174,6 +174,52 @@ def create_ksp_annotation_processor_properties(plugins: list[[Dependency, (Depen
         annotation_processor_params = [],
     )
 
+def is_ksp_processor(ap: AnnotationProcessor) -> bool:
+    """Whether `ap` declares a KSP symbol processor (`KSP:<provider class>`)."""
+    for processor in ap.processors:
+        if processor.startswith("KSP:"):
+            return True
+    return False
+
+def abi_affecting_annotation_processors(
+    annotation_processor_properties: AnnotationProcessorProperties,
+) -> list[AnnotationProcessor]:
+    """Annotation processors (Java or KSP) from `annotation_processor_properties` that may affect ABI."""
+    return [ap for ap in annotation_processor_properties.annotation_processors if ap.affects_abi]
+
+def abi_affecting_ksp_processors(
+    annotation_processor_properties: AnnotationProcessorProperties,
+) -> list[AnnotationProcessor]:
+    """KSP processors from `annotation_processor_properties` that may affect ABI."""
+    return [ap for ap in annotation_processor_properties.annotation_processors if ap.affects_abi and is_ksp_processor(ap)]
+
+def has_abi_affecting_processors(
+    annotation_processor_properties: AnnotationProcessorProperties,
+) -> bool:
+    """Whether any processor in `annotation_processor_properties` affects ABI."""
+    return bool(abi_affecting_annotation_processors(annotation_processor_properties))
+
+def source_only_abi_annotation_processor_properties(
+    annotation_processor_properties: AnnotationProcessorProperties,
+) -> AnnotationProcessorProperties:
+    """Filters `annotation_processor_properties` for source-only ABI actions.
+
+    Processors marked `does_not_affect_abi = True` (for example IG JSON KSP) are
+    statically excluded. When no ABI-affecting processor remains, parameters are
+    also dropped so the target behaves identically to a processor-free target.
+    """
+    abi_processors = abi_affecting_annotation_processors(annotation_processor_properties)
+    if not abi_processors:
+        return AnnotationProcessorProperties(
+            annotation_processors = [],
+            annotation_processor_params = [],
+        )
+    return AnnotationProcessorProperties(
+        annotation_processors = abi_processors,
+        annotation_processor_params = annotation_processor_properties.annotation_processor_params,
+        source_only_abi_annotation_processor_param_overrides = annotation_processor_properties.source_only_abi_annotation_processor_param_overrides,
+    )
+
 def _get_processor_type(processor_class: str) -> JavaProcessorsType:
     if processor_class.startswith("KSP:"):
         return JavaProcessorsType("ksp_annotation_processor")

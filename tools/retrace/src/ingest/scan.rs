@@ -3798,7 +3798,6 @@ mod tests {
                     let actual = (
                         std::fs::read(&trace.write_to).unwrap(),
                         std::fs::read(&graph.write_to).unwrap(),
-                        summary.capture,
                     );
                     if let Some(expected) = &expected {
                         assert_eq!(

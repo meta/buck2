@@ -1135,6 +1135,52 @@ fn a_log_positional_ingests_then_analyzes_with_clean_stdout() {
 }
 
 #[test]
+fn json_says_which_conversion_it_is_of_by_the_stamp_in_the_traces_header() {
+    let d = ingest_dir("stamp-in-json");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let log_arg = log.display().to_string();
+    let capture_of = |out: &str, more: &[&str]| {
+        let out_dir = d.join(out);
+        let out_flag = format!("--out={}", out_dir.display());
+        let mut args = vec![&*log_arg, "--json=overview", &*out_flag];
+        args.extend_from_slice(more);
+        let o = run(&args);
+        assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+        let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+        let capture = v["trace"]["capture"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no stamp in {}", v["trace"]))
+            .to_owned();
+        // It is the one the converted trace carries.
+        let trace = std::fs::read_to_string(
+            out_dir.join(format!("{}-trace.json", retrace::ingest::testlog::RUN_ID)),
+        )
+        .unwrap();
+        let header = trace.lines().nth(1).unwrap();
+        assert!(
+            header.contains(&format!("\"capture\":\"{capture}\"")),
+            "{header}"
+        );
+        capture
+    };
+    let first = capture_of("first", &[]);
+    assert!(
+        first.starts_with("retrace-v2-") && first.len() == 75,
+        "{first}"
+    );
+    assert_eq!(capture_of("again", &[]), first, "the same log again");
+    assert_ne!(capture_of("phases", &["--phases"]), first);
+
+    // A trace that carries no stamp says so.
+    let o = run(&[&retrace::testdata("smoke-trace.json"), "--json=overview"]);
+    assert_eq!(o.status.code(), Some(0), "stderr: {}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert!(v["trace"]["capture"].is_null(), "{}", v["trace"]);
+    assert!(v["trace"].as_object().unwrap().contains_key("capture"));
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 #[cfg(unix)]
 fn reopening_a_log_reuses_the_pair_and_explicit_ingest_refreshes_it() {
     use std::os::unix::fs::MetadataExt;

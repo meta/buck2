@@ -42,6 +42,7 @@ mod heap_size;
 mod normalized;
 mod profile;
 pub mod scan;
+mod stamp;
 pub mod store;
 pub mod testlog;
 
@@ -524,6 +525,8 @@ fn run_with_cache(
     // The lock, staging names, scan identity and publication must refer to
     // the same command even when the optional cache probe fails.
     let source_run = id;
+    let log_read = stamp::Log::read(log.path(), cancel)
+        .map_err(|e| anyhow::anyhow!("{}: {e:#}", log.path().display()))?;
     let execution = Staged::beside(crate::execution::store_path(out_dir, &source_run)?);
     let mut execution_writer = crate::execution::DetailWriter::create(&execution.write_to)?;
     let scanned = tokio::runtime::Builder::new_current_thread()
@@ -560,9 +563,17 @@ fn run_with_cache(
     let graph_path = graph.publish_at.clone();
     let incomplete = scanned.incomplete.clone();
     check_cancel(cancel)?;
-    let summary =
-        emit::emit_with_execution(scanned, &trace, Some(&graph), phases, Some(&execution_info))?;
-    let emitted_capture = summary.capture;
+    // The scan has read the log to its end: what is known of the log now is what was
+    // converted.
+    let emitted_capture = log_read.stamp(phases);
+    let summary = emit::emit_with_execution(
+        scanned,
+        &trace,
+        Some(&graph),
+        phases,
+        &emitted_capture,
+        Some(&execution_info),
+    )?;
     check_cancel(cancel)?;
     let mut status_lines = summary.status_lines;
     let mut warnings = summary.warnings;
@@ -1793,10 +1804,19 @@ mod tests {
                 .unwrap();
             let run = scanned.trace_id.clone();
             let info = writer.finish().unwrap();
-            let summary =
-                emit::emit_with_execution(scanned, &trace, Some(&graph), emit_phases, Some(&info))
-                    .unwrap();
-            crate::execution::stamp(&execution.write_to, &run, &summary.capture, &info).unwrap();
+            let capture = stamp::Log::read(path.path(), None)
+                .unwrap()
+                .stamp(emit_phases);
+            emit::emit_with_execution(
+                scanned,
+                &trace,
+                Some(&graph),
+                emit_phases,
+                &capture,
+                Some(&info),
+            )
+            .unwrap();
+            crate::execution::stamp(&execution.write_to, &run, &capture, &info).unwrap();
             (
                 std::fs::read(&trace.write_to).unwrap(),
                 std::fs::read(&graph.write_to).unwrap(),
@@ -2036,17 +2056,25 @@ mod tests {
         let out = run(&Source::Path(log), &dir, &dir, false)
             .expect("duplicate dependencies should ingest");
         let actual = std::fs::read(&out.graph_path).expect("should read deduplicated graph");
+        // The two logs differ, so their conversions' stamps do; nothing else may.
+        let apart = |graph: &[u8]| {
+            let end = graph
+                .iter()
+                .position(|b| *b == b'\n')
+                .expect("graph has a header");
+            let mut header: serde_json::Value =
+                serde_json::from_slice(&graph[..end]).expect("graph header should be JSON");
+            let stamp = header["graph"]["capture"].take();
+            (header, graph[end..].to_vec(), stamp)
+        };
+        let (header, rows, stamp) = apart(&actual);
+        let (ordinary_header, ordinary_rows, ordinary_stamp) = apart(&expected);
         assert_eq!(
-            actual, expected,
+            (&header, &rows),
+            (&ordinary_header, &ordinary_rows),
             "stable dedup must preserve the entire ordinary graph"
         );
-        let header: serde_json::Value = serde_json::from_slice(
-            actual
-                .split(|b| *b == b'\n')
-                .next()
-                .expect("graph has a header"),
-        )
-        .expect("graph header should be JSON");
+        assert_ne!(stamp, ordinary_stamp, "another log is another conversion");
         assert_eq!(header["graph"]["coverage"]["edges"], 3);
     }
 
@@ -2294,50 +2322,48 @@ mod tests {
     }
 
     #[test]
-    fn capture_fingerprint_covers_edges_metadata_and_footer_not_just_totals() {
-        let d = tmp("content-stamp");
+    fn the_stamp_is_of_the_log_and_how_it_was_converted_not_of_what_was_written() {
+        let d = tmp("source-stamp");
         let log = demo_log(&d, Some(1), true, true);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut captures = Vec::new();
-        for variant in 0..4 {
-            let mut scanned = runtime.block_on(scan::scan(&infer(&log).unwrap())).unwrap();
-            // Each case has the same trace id, action/stage/definition
-            // counts, and start/end timestamps as the original.
-            match variant {
-                1 => {
-                    // Change the recorded edge set without inventing a
-                    // cycle. The tset still supplies the same dependency,
-                    // but the duplicate direct edge no longer exists.
-                    assert!(!scanned.actions[1].dep_span_ids.is_empty());
-                    scanned.actions[1].dep_span_ids.clear();
-                }
-                2 => scanned.actions[1].last.cpu_us = Some(123_456),
-                3 => scanned.footer.as_mut().unwrap().aliases += 1,
-                _ => {}
-            }
-            let trace = Staged::beside(d.join(format!("v{variant}-trace.json")));
-            let graph = Staged::beside(d.join(format!("v{variant}-graph.json")));
-            emit::emit(scanned, &trace, Some(&graph), false).unwrap();
-            let tr = crate::parse::parse(trace.write_to.to_str().unwrap()).unwrap();
-            let g = crate::graph::load_graph(graph.write_to.to_str().unwrap()).unwrap();
+        let stamp_of = |log: &Path, out: &str, phases: bool| {
+            let o = tmp(out);
+            let out = run(&Source::Path(log.to_owned()), &o, &o, phases).unwrap();
+            let tr = crate::parse::parse(out.trace_path.to_str().unwrap()).unwrap();
+            let g = crate::graph::load_graph(out.graph_path.to_str().unwrap()).unwrap();
             let capture = tr.runs[0].capture.clone().unwrap();
-            assert!(capture.starts_with("retrace-v1-"));
+            assert!(stamp::is_stamp(&capture), "{capture}");
             assert_eq!(g.meta.capture.as_ref(), Some(&capture));
-            assert!(
-                !captures.contains(&capture),
-                "variant {variant} must have its own generation"
-            );
-            captures.push(capture);
-            if variant == 3 {
-                assert_eq!(
-                    tr.runs[0].dep_capture.as_ref().unwrap().is_complete(),
-                    Some(false)
-                );
-            }
-        }
+            // the store beside the pair is this conversion's too
+            crate::execution::DetailReader::open(
+                &crate::execution::store_path(&o, RUN_ID).unwrap(),
+                RUN_ID,
+                &capture,
+                tr.runs[0].execution_store.as_ref().unwrap(),
+            )
+            .unwrap();
+            (capture, std::fs::read(&out.trace_path).unwrap())
+        };
+        let first = stamp_of(&log, "source-stamp-again", false);
+        assert_eq!(
+            stamp_of(&log, "source-stamp-twice", false),
+            first,
+            "the same log, converted again, is the same conversion"
+        );
+        let copy = d.join(format!(
+            "copy-{}",
+            log.file_name().unwrap().to_str().unwrap()
+        ));
+        std::fs::copy(&log, &copy).unwrap();
+        assert_eq!(
+            stamp_of(&copy, "source-stamp-copy", false).0,
+            first.0,
+            "a copy of the log is the same log"
+        );
+        assert_ne!(
+            stamp_of(&log, "source-stamp-phases", true).0,
+            first.0,
+            "an option that changes what is written"
+        );
     }
 
     #[test]

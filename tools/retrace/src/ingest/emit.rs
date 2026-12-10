@@ -18,8 +18,6 @@
 //! use compact separators, and per-record key order is alphabetical —
 //! all shapes the readers are order- and whitespace-insensitive to.
 
-use std::io::BufRead as _;
-use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
 
@@ -28,7 +26,6 @@ use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 use serde_json::Value;
 use serde_json::json;
-use sha1::Digest as _;
 
 use crate::ingest::Staged;
 use crate::ingest::scan::Scan;
@@ -49,8 +46,6 @@ pub enum GraphOutcome {
 /// What one emission produced, for the CLI to print: the same status
 /// lines the converter printed, plus any warnings (stderr material).
 pub struct EmitSummary {
-    /// Exact generation stamped by this emission, even without a graph.
-    pub capture: String,
     pub status_lines: Vec<String>,
     pub warnings: Vec<String>,
     pub n_events: usize,
@@ -61,114 +56,26 @@ pub struct EmitSummary {
     pub dep_capture: CaptureState,
 }
 
-/// Bump the domain when the fingerprint's canonicalization changes.
-/// The fixed-width zero stamp is hashed in place of the final stamp,
-/// avoiding a circular hash. Every other emitted byte participates,
-/// including graph edges, capture counts/finality and schema fields.
-const CAPTURE_DOMAIN: &[u8] = b"retrace-artifact-pair-v1\0";
-const CAPTURE_PLACEHOLDER: &str = "retrace-v1-0000000000000000000000000000000000000000";
+/// A finished chunk of rows is longer than this, so the writer hands it to the file as it
+/// is, without copying it into its buffer first. Only the few rows written one at a time
+/// gather here.
+const ARTIFACT_BUFFER_BYTES: usize = 64 * 1024;
 
-struct ArtifactDigest {
-    bytes: u64,
-    digest: [u8; 20],
-}
-
-/// Hash while the buffered writer flushes; no second multi-GB read or
-/// duplicate JSON serialization is needed to identify a generation.
-struct HashedFile {
-    file: std::fs::File,
-    hash: sha1::Sha1,
-    bytes: u64,
-}
-
-impl std::io::Write for HashedFile {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(buf)?;
-        self.hash.update(&buf[..n]);
-        self.bytes += n as u64;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
-const ARTIFACT_BUFFER_BYTES: usize = 1024 * 1024;
-
-fn artifact_writer(path: &Path) -> anyhow::Result<std::io::BufWriter<HashedFile>> {
+fn artifact_writer(path: &Path) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
     artifact_writer_with_capacity(path, ARTIFACT_BUFFER_BYTES)
 }
 
 fn artifact_writer_with_capacity(
     path: &Path,
     capacity: usize,
-) -> anyhow::Result<std::io::BufWriter<HashedFile>> {
+) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
     let file = super::private_file(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let writer = HashedFile {
-        file,
-        hash: sha1::Sha1::new(),
-        bytes: 0,
-    };
-    Ok(std::io::BufWriter::with_capacity(capacity, writer))
+    Ok(std::io::BufWriter::with_capacity(capacity, file))
 }
 
-fn finish_artifact(mut w: std::io::BufWriter<HashedFile>) -> anyhow::Result<ArtifactDigest> {
+fn finish_artifact(mut w: std::io::BufWriter<std::fs::File>) -> anyhow::Result<()> {
     w.flush()?;
-    let w = w.into_inner().map_err(|e| e.into_error())?;
-    Ok(ArtifactDigest {
-        bytes: w.bytes,
-        digest: w.hash.finalize().into(),
-    })
-}
-
-fn capture_fingerprint(trace: &ArtifactDigest, graph: Option<&ArtifactDigest>) -> String {
-    let mut h = sha1::Sha1::new();
-    h.update(CAPTURE_DOMAIN);
-    h.update(b"trace\0");
-    h.update(trace.bytes.to_le_bytes());
-    h.update(trace.digest);
-    h.update(b"graph\0");
-    h.update([u8::from(graph.is_some())]);
-    if let Some(g) = graph {
-        h.update(g.bytes.to_le_bytes());
-        h.update(g.digest);
-    }
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    format!("retrace-v1-{hex}")
-}
-
-/// Only staged files are patched. A failed patch aborts emission, so
-/// the staging guards remove both outputs and neither is published.
-fn stamp_artifact(path: &Path, is_trace: bool, capture: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(capture.len() == CAPTURE_PLACEHOLDER.len());
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let mut r = std::io::BufReader::new(&mut f);
-    let mut header = Vec::new();
-    let mut offset = 0;
-    if is_trace {
-        offset = r.read_until(b'\n', &mut header)?;
-        header.clear();
-    }
-    r.read_until(b'\n', &mut header)?;
-    let needle = format!("\"capture\":\"{CAPTURE_PLACEHOLDER}\"");
-    let at = header
-        .windows(needle.len())
-        .position(|w| w == needle.as_bytes())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{}: capture stamp missing from staged header",
-                path.display()
-            )
-        })?;
-    drop(r);
-    let at = offset + at + "\"capture\":\"".len();
-    f.seek(std::io::SeekFrom::Start(at as u64))?;
-    f.write_all(capture.as_bytes())?;
-    f.flush()?;
+    w.into_inner().map_err(|e| e.into_error())?;
     Ok(())
 }
 
@@ -1465,12 +1372,12 @@ mod execution_tests {
     }
 
     #[test]
-    fn emit_summary_binds_the_exact_no_graph_capture() {
+    fn a_trace_with_no_graph_carries_the_stamp_it_was_given() {
         let (scan, dir) = wait_fixture("summary-capture", WaitStateCase::RemoteRetry);
         let trace = Staged::beside(dir.join("trace.json"));
         let summary = emit(scan, &trace, None, false).unwrap();
         let rows: Value = serde_json::from_slice(&std::fs::read(&trace.write_to).unwrap()).unwrap();
-        assert_eq!(rows[0]["args"]["capture"], summary.capture);
+        assert_eq!(rows[0]["args"]["capture"], TEST_CAPTURE);
         assert!(matches!(summary.graph, GraphOutcome::NotWritten));
     }
 
@@ -2436,14 +2343,20 @@ pub(crate) fn emit(
     graph: Option<&Staged>,
     want_phases: bool,
 ) -> anyhow::Result<EmitSummary> {
-    emit_with_execution(scan, trace, graph, want_phases, None)
+    emit_with_execution(scan, trace, graph, want_phases, TEST_CAPTURE, None)
 }
 
+/// The stamp that the tests which emit a scan of their own give the conversion.
+#[cfg(test)]
+pub(crate) const TEST_CAPTURE: &str = "the-stamp-of-a-test";
+
+/// `capture` is the stamp of this conversion, which both files carry in their headers.
 pub(crate) fn emit_with_execution(
     scan: Scan,
     trace: &Staged,
     graph: Option<&Staged>,
     want_phases: bool,
+    capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
 ) -> anyhow::Result<EmitSummary> {
     emit_with_options_and_execution(
@@ -2453,6 +2366,7 @@ pub(crate) fn emit_with_execution(
         want_phases,
         parallel_emit_options(crate::parallelism::trace_emit_workers()),
         parallel_emit_options(crate::parallelism::graph_emit_workers()),
+        capture,
         execution,
     )
 }
@@ -2473,6 +2387,7 @@ fn emit_with_options(
         want_phases,
         parallel,
         graph_parallel,
+        TEST_CAPTURE,
         None,
     )
 }
@@ -2484,6 +2399,7 @@ fn emit_with_options_and_execution(
     want_phases: bool,
     parallel: Option<ParallelEmit>,
     graph_parallel: Option<ParallelEmit>,
+    capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
 ) -> anyhow::Result<EmitSummary> {
     let mut warnings = Vec::new();
@@ -2492,7 +2408,6 @@ fn emit_with_options_and_execution(
         .clone()
         .unwrap_or_else(|| scan.working_dir.clone());
     let run = scan.trace_id.clone();
-    let capture = CAPTURE_PLACEHOLDER;
     let dep_capture = scan.capture_state();
     let dep_capture_json = dep_capture.to_json();
     let outcome = Outcome::from_recorded_result(scan.command_profile.result_outcome.as_deref())
@@ -2735,7 +2650,7 @@ fn emit_with_options_and_execution(
     // Pass 2: write the trace, building each record at the moment it
     // is written and dropping it after.  Line-framed like the
     // converter's, but a closed JSON array (the readers accept both).
-    let trace_digest = {
+    {
         fn put<S: serde::Serialize>(
             w: &mut impl std::io::Write,
             v: &S,
@@ -2778,8 +2693,8 @@ fn emit_with_options_and_execution(
         }
         put(&mut w, &run_end, &mut i, total)?;
         writeln!(w, "]")?;
-        finish_artifact(w)?
-    };
+        finish_artifact(w)?;
+    }
 
     let mut status_lines = vec![format!(
         "{}: {} actions ({} cache hits), span {:.2}s, {} lanes, {} snapshots, run {}",
@@ -2793,7 +2708,6 @@ fn emit_with_options_and_execution(
     )];
 
     let mut graph_outcome = GraphOutcome::NotWritten;
-    let mut graph_digest = None;
     let activity_scope = scan.capture_scope == crate::types::CaptureScope::CurrentActionAncestors;
     let has_structural_graph = activity_scope
         || (scan
@@ -2885,7 +2799,7 @@ fn emit_with_options_and_execution(
             key_to_idx: &key_to_idx,
             names: &names,
         };
-        let (nodes, edges, digest) = write_full_graph(
+        let (nodes, edges) = write_full_graph(
             &ctx,
             deps_of,
             tset_defs,
@@ -2895,7 +2809,6 @@ fn emit_with_options_and_execution(
             &mut warnings,
             graph_parallel,
         )?;
-        graph_digest = Some(digest);
         graph_outcome = GraphOutcome::Written;
         status_lines.push(format!(
             "{}: {} dependency graph, {nodes} nodes, {edges} edges",
@@ -2910,14 +2823,7 @@ fn emit_with_options_and_execution(
         ));
     }
 
-    let capture = capture_fingerprint(&trace_digest, graph_digest.as_ref());
-    stamp_artifact(&trace.write_to, true, &capture)?;
-    if let Some(gp) = graph.filter(|_| graph_digest.is_some()) {
-        stamp_artifact(&gp.write_to, false, &capture)?;
-    }
-
     Ok(EmitSummary {
-        capture,
         status_lines,
         warnings,
         n_events,
@@ -2930,8 +2836,8 @@ fn emit_with_options_and_execution(
 }
 
 /// Keep fields in the alphabetical order previously produced by
-/// serde_json::Map: the exact serialized bytes participate in the capture
-/// fingerprint. Borrow dependency names instead of allocating a Value string
+/// serde_json::Map: a log converted again must give the same bytes, since it
+/// gets the same stamp. Borrow dependency names instead of allocating a Value string
 /// for every edge, and omit the join marker rather than emitting null.
 #[derive(serde::Serialize)]
 struct GraphRow<'a> {
@@ -2958,7 +2864,7 @@ fn write_graph_row(
 }
 
 /// The rows and names are immutable by this point. Only serialization is
-/// parallel; a single writer preserves row order, hashing and error handling.
+/// parallel; a single writer preserves row order and error handling.
 /// An unavailable bounded shared cache falls back to this ordinary encoding;
 /// never multiply the cache's storage budget by the worker count.
 fn write_parallel_graph_rows<'a>(
@@ -3308,7 +3214,7 @@ fn write_full_graph(
     path: &Path,
     warnings: &mut Vec<String>,
     parallel: Option<ParallelEmit>,
-) -> anyhow::Result<(usize, usize, ArtifactDigest)> {
+) -> anyhow::Result<(usize, usize)> {
     // A projection's identity is its command-local integer id: that is
     // what `dep_tset_ids` and `child_ids` join on.  Rows are named
     // `tset:<id>`; the graph reader keys on the `tset:` prefix alone.
@@ -3333,8 +3239,9 @@ fn write_full_graph(
     // Both walks go through a sorted id list, never the map itself:
     // FxHashMap iteration order would leak into the kid assignment, the
     // join-row worklist and ultimately the bytes of graph.json, and the
-    // artifact must hash identically run to run (it is how a rewrite of
-    // this function is proven to have moved nothing).
+    // artifact must be the same bytes run to run (the same log converted
+    // again gets the same stamp, and it is how a rewrite of this function
+    // is proven to have moved nothing).
     let mut def_ids: Vec<u64> = tset_defs.keys().copied().collect();
     def_ids.sort_unstable();
     for id in &def_ids {
@@ -3763,8 +3670,8 @@ fn write_full_graph(
         serde_json::to_writer(&mut w, &row)?;
         w.write_all(b"\n")?;
     }
-    let digest = finish_artifact(w)?;
-    Ok((rows.len() + structure_rows.len(), edges, digest))
+    finish_artifact(w)?;
+    Ok((rows.len() + structure_rows.len(), edges))
 }
 
 #[cfg(test)]
@@ -3866,7 +3773,7 @@ mod parallel_emit_tests {
                     FxHashMap::from_iter([(101, crate::ingest::scan::AliasDef { canonical: 100 })]);
                 let staged = Staged::beside(dir.join("graph.json"));
                 let mut warnings = Vec::new();
-                let (nodes, edges, _) = write_full_graph(
+                let (nodes, edges) = write_full_graph(
                     &ctx,
                     deps,
                     defs,
@@ -4401,7 +4308,6 @@ mod parallel_emit_tests {
                 let actual = (
                     std::fs::read(&trace.write_to).unwrap(),
                     std::fs::read(&graph.write_to).unwrap(),
-                    summary.capture,
                 );
                 if let Some(expected) = &expected {
                     assert_eq!(
@@ -4455,12 +4361,12 @@ mod parallel_emit_tests {
                 cpu_us: 33,
             });
             let trace = Staged::beside(dir.join("trace.json"));
-            let summary = emit_with_options(scan, &trace, None, true, parallel, None).unwrap();
-            (std::fs::read(&trace.write_to).unwrap(), summary.capture)
+            emit_with_options(scan, &trace, None, true, parallel, None).unwrap();
+            std::fs::read(&trace.write_to).unwrap()
         };
         let expected = render(None);
-        let rows: Value = serde_json::from_slice(&expected.0).unwrap();
-        assert_eq!(rows[0]["args"]["capture"], expected.1);
+        let rows: Value = serde_json::from_slice(&expected).unwrap();
+        assert_eq!(rows[0]["args"]["capture"], TEST_CAPTURE);
         assert_eq!(
             rows.as_array()
                 .unwrap()
@@ -4655,7 +4561,7 @@ mod shared_graph_cache_tests {
 mod artifact_buffer_tests {
     use super::*;
 
-    fn emit_pair(capacity: Option<usize>, name_cache: bool) -> (Vec<u8>, Vec<u8>, String) {
+    fn emit_pair(capacity: Option<usize>, name_cache: bool) -> (Vec<u8>, Vec<u8>) {
         // Existing staging guards provide unique names and remove both test
         // files on drop; no process-global environment mutation is needed.
         let trace = Staged::beside(std::env::temp_dir().join("retrace-buffer-trace.json"));
@@ -4668,18 +4574,18 @@ mod artifact_buffer_tests {
         writeln!(tw, "[").unwrap();
         serde_json::to_writer(
             &mut tw,
-            &json!({"name": "run_start", "args": {"capture": CAPTURE_PLACEHOLDER}}),
+            &json!({"name": "run_start", "args": {"capture": TEST_CAPTURE}}),
         )
         .unwrap();
         tw.write_all(b"\n]\n").unwrap();
-        let trace_digest = finish_artifact(tw).unwrap();
+        finish_artifact(tw).unwrap();
 
         let mut gw = match capacity {
             Some(capacity) => artifact_writer_with_capacity(&graph.write_to, capacity),
             None => artifact_writer(&graph.write_to),
         }
         .unwrap();
-        let header = json!({"graph": {"capture": CAPTURE_PLACEHOLDER}});
+        let header = json!({"graph": {"capture": TEST_CAPTURE}});
         serde_json::to_writer(&mut gw, &header).unwrap();
         gw.write_all(b"\n").unwrap();
         gw.flush().unwrap();
@@ -4702,36 +4608,26 @@ mod artifact_buffer_tests {
             write_graph_row(&mut gw, &long, &[&long, "null", ""], true).unwrap();
             write_graph_row(&mut gw, "last", &[], false).unwrap();
         }
-        let graph_digest = finish_artifact(gw).unwrap();
-        for (path, digest) in [
-            (&trace.write_to, &trace_digest),
-            (&graph.write_to, &graph_digest),
-        ] {
-            let bytes = std::fs::read(path).unwrap();
-            assert_eq!(digest.bytes, bytes.len() as u64);
-            let expected: [u8; 20] = sha1::Sha1::digest(&bytes).into();
-            assert_eq!(digest.digest, expected);
-        }
-        let capture = capture_fingerprint(&trace_digest, Some(&graph_digest));
-        stamp_artifact(&trace.write_to, true, &capture).unwrap();
-        stamp_artifact(&graph.write_to, false, &capture).unwrap();
+        finish_artifact(gw).unwrap();
         (
             std::fs::read(&trace.write_to).unwrap(),
             std::fs::read(&graph.write_to).unwrap(),
-            capture,
         )
     }
 
     #[test]
-    fn artifact_bytes_flush_and_capture_are_independent_of_buffer_capacity() {
+    fn artifact_bytes_and_flush_are_independent_of_buffer_capacity() {
         let expected = emit_pair(None, false);
+        // The whole of both files, the rows longer than the buffer included.
+        assert!(expected.0.ends_with(b"\n]\n") && expected.1.ends_with(b"\"last\"}\n"));
+        assert!(expected.1.len() > 3 * 4096);
         for capacity in [1, 17, 4096, 1024 * 1024] {
             assert_eq!(emit_pair(Some(capacity), false), expected);
         }
     }
 
     #[test]
-    fn graph_name_cache_preserves_artifact_bytes_and_capture() {
+    fn graph_name_cache_preserves_artifact_bytes() {
         let expected = emit_pair(None, false);
         assert_eq!(emit_pair(None, true), expected);
         assert_eq!(emit_pair(Some(1024 * 1024), true), expected);

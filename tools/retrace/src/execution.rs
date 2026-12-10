@@ -32,7 +32,6 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::Serialize;
-use sha1::Digest as _;
 
 use crate::types::Trace;
 
@@ -193,11 +192,15 @@ pub enum Record {
     Action(ActionManifest),
 }
 
+/// What a trace says of the store beside it. A store written by an earlier converter also
+/// names a hash of its body here, which is not read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreInfo {
-    pub sha1: String,
     pub bytes: u64,
 }
+
+/// The header of a store written before its body's hash was dropped, and of one written since.
+const HEADER_SCHEMAS: std::ops::RangeInclusive<u32> = 1..=2;
 
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -221,7 +224,6 @@ pub fn store_path(directory: &Path, run: &str) -> anyhow::Result<PathBuf> {
 /// that staging guard, rather than this writer, owns unsuccessful cleanup.
 pub struct DetailWriter {
     writer: BufWriter<File>,
-    hash: sha1::Sha1,
     bytes: u64,
     #[cfg(test)]
     fail_after: Option<u64>,
@@ -237,7 +239,6 @@ impl DetailWriter {
         writer.write_all(&[b' '; HEADER_BYTES as usize])?;
         Ok(Self {
             writer,
-            hash: sha1::Sha1::new(),
             bytes: HEADER_BYTES,
             #[cfg(test)]
             fail_after: None,
@@ -269,15 +270,7 @@ impl DetailWriter {
 
     pub fn finish(mut self) -> anyhow::Result<StoreInfo> {
         self.writer.flush()?;
-        Ok(StoreInfo {
-            sha1: self
-                .hash
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
-            bytes: self.bytes,
-        })
+        Ok(StoreInfo { bytes: self.bytes })
     }
 }
 
@@ -293,7 +286,6 @@ impl std::io::Write for DetailWriter {
             ));
         }
         let n = self.writer.write(buf)?;
-        self.hash.update(&buf[..n]);
         self.bytes = self
             .bytes
             .checked_add(n as u64)
@@ -305,11 +297,11 @@ impl std::io::Write for DetailWriter {
     }
 }
 
-/// The body hash participates in the trace's capture fingerprint; only this
-/// fixed header is patched afterwards, avoiding a circular content hash.
+/// Writes the header, which says whose store this is: the run and the conversion's stamp,
+/// as the trace beside it has them. The body was written first, after room for the header.
 pub fn stamp(path: &Path, run: &str, capture: &str, info: &StoreInfo) -> anyhow::Result<()> {
     let header = Header {
-        schema: 1,
+        schema: *HEADER_SCHEMAS.end(),
         run: run.to_owned(),
         capture: capture.to_owned(),
         store: info.clone(),
@@ -378,7 +370,7 @@ impl DetailReader {
         file.read_exact(&mut bytes)?;
         let header: Header = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
-            header.schema == 1
+            HEADER_SCHEMAS.contains(&header.schema)
                 && header.run == run
                 && header.capture == capture
                 && header.store == *info,
@@ -640,7 +632,8 @@ mod tests {
     use super::*;
 
     const RUN: &str = "06331c48-75f3-446b-8874-dc0769ab836b";
-    const CAPTURE: &str = "retrace-v1-1111111111111111111111111111111111111111";
+    const CAPTURE: &str =
+        "retrace-v2-1111111111111111111111111111111111111111111111111111111111111111";
 
     fn fixture() -> (PathBuf, StoreInfo, DetailRef, DetailRef) {
         let path = crate::temp_path("execution.bin");
@@ -865,19 +858,38 @@ mod tests {
     }
 
     #[test]
-    fn execution_store_hash_covers_output_even_if_its_length_is_unchanged() {
-        let first = crate::temp_path("first-execution.bin");
-        let second = crate::temp_path("second-execution.bin");
-        let mut a = DetailWriter::create(&first).unwrap();
-        let mut b = DetailWriter::create(&second).unwrap();
-        a.append_text("aaa").unwrap();
-        b.append_text("bbb").unwrap();
-        let a = a.finish().unwrap();
-        let b = b.finish().unwrap();
-        assert_eq!(a.bytes, b.bytes);
-        assert_ne!(a.sha1, b.sha1);
-        std::fs::remove_file(first).unwrap();
-        std::fs::remove_file(second).unwrap();
+    fn a_store_written_with_a_hash_of_its_body_is_still_read_and_a_later_kind_is_not() {
+        let (path, info, reference, _) = fixture();
+        let header_of = |schema: u32| {
+            let mut raw = format!(
+                r#"{{"schema":{schema},"run":"{RUN}","capture":"{CAPTURE}","store":{{"sha1":"{}","bytes":{}}}}}"#,
+                "ab".repeat(20),
+                info.bytes
+            )
+            .into_bytes();
+            raw.resize(HEADER_BYTES as usize, b' ');
+            raw[HEADER_BYTES as usize - 1] = b'\n';
+            raw
+        };
+        let write_header = |raw: &[u8]| {
+            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(raw).unwrap();
+        };
+        // as an earlier converter wrote it
+        write_header(&header_of(1));
+        let reader = DetailReader::open(&path, RUN, CAPTURE, &info).unwrap();
+        assert_eq!(reader.action(reference, 42).unwrap().attempts.len(), 1);
+        // The trace of that conversion names the hash too.
+        let named: StoreInfo = serde_json::from_str(&format!(
+            r#"{{"sha1":"{}","bytes":{}}}"#,
+            "ab".repeat(20),
+            info.bytes
+        ))
+        .unwrap();
+        assert_eq!(named, info);
+        write_header(&header_of(3));
+        assert!(DetailReader::open(&path, RUN, CAPTURE, &info).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

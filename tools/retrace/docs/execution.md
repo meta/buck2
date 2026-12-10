@@ -39,8 +39,8 @@ discarded by their earlier converter without reconversion from the original log.
 
 The execution file contains command metadata and output bytes; trace rows contain
 small offsets and lengths. Ingestion spills records during ordered reduction,
-not into a second full in-memory collection of command/output strings. The store
-body hash participates in the trace's generation fingerprint. The reader checks
+not into a second full in-memory collection of command/output strings. The store's
+header names the conversion it belongs to by the stamp the trace carries. The reader checks
 the build, capture, declared size and file identity, and refuses mismatched or
 changed files. New conversions invalidate older cache receipts so that an old
 cached trace does not silently hide newly supported evidence.

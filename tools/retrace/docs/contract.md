@@ -150,9 +150,14 @@ output directory. A reader that starts after ingest returns sees matching
 artifacts. Readers already open during publication are not coordinated with the
 writer, and the renames are not one atomic transaction. A mixed trace/graph
 generation is caught by the
-`capture` stamp both headers carry, derived from the complete emitted
-trace and graph content under a versioned hashing contract, including
-footer quality, graph definitions and encoder version. The execution-store reader
+`capture` stamp both headers carry. The stamp names the conversion, not the bytes
+it wrote: it is derived from the event log's own bytes, the converter's version and
+the options that change what is written. The same log converted again by the same
+converter carries the same stamp, and the files are interchangeable. A log that
+changed while it was read gets a stamp no other conversion has. The stamp does not
+vouch for a converted file that was changed afterwards. `--json` prints it as
+`trace.capture` (null for a trace with none), so that a caller can tell whether it
+has already handled this log with this converter. The execution-store reader
 also verifies run, capture stamp and `StoreInfo` against the trace before exposing
 recorded commands or output streams. Publication I/O failure can leave a mixed
 generation between renames; identity checks detect it, but publication does not

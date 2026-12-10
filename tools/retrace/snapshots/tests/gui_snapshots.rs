@@ -2957,7 +2957,8 @@ fn detail_legacy_timing_unavailable() {
 }
 
 const EXECUTION_RUN: &str = "06331c48-75f3-446b-8874-dc0769ab836b";
-const EXECUTION_CAPTURE: &str = "retrace-v1-1111111111111111111111111111111111111111";
+const EXECUTION_CAPTURE: &str =
+    "retrace-v2-1111111111111111111111111111111111111111111111111111111111111111";
 const EXECUTION_COMMAND: &str =
     "fixture-cc --input 'path with spaces.cc' '--define=quoted'\"'\"'value'";
 const EXECUTION_STDOUT: &str = "captured stdout\nfixture stdout only\n";
@@ -3084,13 +3085,12 @@ impl ExecutionFixture {
         execution::stamp(&fixture.store, EXECUTION_RUN, EXECUTION_CAPTURE, &info).unwrap();
         let trace = format!(
             r#"[
-{{"ph":"M","cat":"run","name":"run_start","ts":1000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","capture":"{EXECUTION_CAPTURE}","execution_store":{{"sha1":"{sha1}","bytes":{bytes}}},"tool":"buck2","cwd":"/fixture","argv":["buck2","build","fbcode//fixture:one"]}}}},
+{{"ph":"M","cat":"run","name":"run_start","ts":1000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","capture":"{EXECUTION_CAPTURE}","execution_store":{{"bytes":{bytes}}},"tool":"buck2","cwd":"/fixture","argv":["buck2","build","fbcode//fixture:one"]}}}},
 {{"ph":"X","cat":"recipe","name":"command-one (genrule)","ts":1100000,"dur":1000000,"pid":1,"tid":0,"args":{{"v":1,"run":"{EXECUTION_RUN}","span_id":42,"target":"fbcode//fixture:one","src":"genrule","kind":"local","exit":0,"sig":0,"dir":"/fixture","stages":{{"execute_us":900000}},"execution":{{"schema":1,"reference":{{"offset":{first_offset},"len":{first_len}}}}}}}}},
 {{"ph":"X","cat":"recipe","name":"command-two (genrule)","ts":2200000,"dur":500000,"pid":1,"tid":0,"args":{{"v":1,"run":"{EXECUTION_RUN}","span_id":43,"target":"fbcode//fixture:two","src":"genrule","kind":"local","exit":0,"sig":0,"dir":"/fixture","stages":{{"execute_us":450000}},"execution":{{"schema":1,"reference":{{"offset":{second_offset},"len":{second_len}}}}}}}}},
 {{"ph":"M","cat":"run","name":"run_end","ts":3000000,"pid":1,"args":{{"v":1,"run":"{EXECUTION_RUN}","exit":0}}}}
 ]
 "#,
-            sha1 = info.sha1,
             bytes = info.bytes,
             first_offset = first.offset,
             first_len = first.len,

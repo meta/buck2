@@ -174,7 +174,7 @@ evidence), and, when available, `<id>-graph.json` under `--out=DIR`.
 All are staged before publication, execution and graph before trace;
 the renames are not one atomic operation. A validation refusal publishes
 none of them. A publication I/O failure may leave a mixed generation,
-which the headers' content-generation stamps detect and refuse. Keep the
+which the headers' stamps detect and refuse. Keep the
 execution store beside its trace when copying a converted capture.
 A build with no usable dependency graph gets a trace and execution store
 but no graph (an earlier graph for that build is removed). The viewer forms default to
@@ -247,9 +247,10 @@ Results that depend on an incomplete capture or graph degrade to
 build's `outcome`, the capture's state and a `graph` block reconciling
 what the header declared with what loaded; `docs/contract.md` has the
 rules. A corrupt auto-detected sidecar downgrades to a warning; a corrupt
-`--graph=` argument refuses loudly. A sidecar written from a different
-artifact generation of the same build is ignored with a warning
-(both headers carry a versioned content stamp). An open trace retains
+`--graph=` argument refuses loudly. A sidecar written by another
+conversion of the same build (of another copy of its log, by another version of the
+converter, or with other options) is ignored with a warning: both headers carry the
+stamp of the conversion that wrote them, and `--json` prints it as `trace.capture`. An open trace retains
 its original file handle across atomic replacement; validation may require
 reopening after a replacement or in-place mutation, but never mixes new
 bytes with old offsets. A graph with a dependency cycle
@@ -301,7 +302,7 @@ they print reading the trace first. The cache format and capture-quality rules
 are unchanged.
 
 Worker counts adapt to available cores. The normal ceilings are four native
-decoders, eight trace serializers, four graph serializers, sixteen graph
+decoders, twelve trace serializers, four graph serializers, sixteen graph
 parsers, and sixteen trace-JSON parsers. These pools do not all run at once.
 Overlapping trace/graph loading shares one budget, including its coordinating
 callers; small CPU allocations and small inputs use serial/inline paths. With

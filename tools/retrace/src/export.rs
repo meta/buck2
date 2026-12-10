@@ -523,6 +523,8 @@ pub fn export(
             "cache_hits": hits,
             "run": f.run,
             "outcome": sel_run.map(|r| r.outcome.as_str()),
+            // which conversion this is, as the trace's header has it
+            "capture": sel_run.and_then(|r| r.capture.as_deref()),
             "dep_capture": sel_run.and_then(|r| r.dep_capture.as_ref()).map(|c| c.to_json()),
             "graph": g.map(|g| json!({
                 "path": g.path,

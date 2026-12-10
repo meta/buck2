@@ -24,7 +24,9 @@
 //! load can still run while the next load reads its files.
 
 const DECODE_MAX: usize = 4;
-const TRACE_EMIT_MAX: usize = 8;
+/// The one thread that writes a trace's rows only hands finished chunks to the file, so
+/// the workers that make the rows are what its speed depends on.
+const TRACE_EMIT_MAX: usize = 12;
 const GRAPH_MAX: usize = 4;
 /// The workers of a graph load do everything that looks at a name; the caller only reads the
 /// file and puts the parsed rows in order, so the load keeps gaining well past four workers.

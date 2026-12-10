@@ -9130,6 +9130,7 @@ version = "0.1.0"
 dependencies = [
  "allocative",
  "anyhow",
+ "blake3",
  "buck2_cli_proto",
  "buck2_data",
  "buck2_error",

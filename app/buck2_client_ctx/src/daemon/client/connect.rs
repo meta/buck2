@@ -1209,6 +1209,26 @@ pub async fn establish_connection_existing(
         .await
 }
 
+/// Whether this process is a build action's command run by the daemon in `daemon_dir`. Replacing
+/// that daemon would kill the action's own build, or wait for it to finish.
+pub async fn runs_under_daemon_in(daemon_dir: &DaemonDir) -> buck2_error::Result<bool> {
+    let Some(daemon_uuid) = get_possibly_nested_invocation_daemon_uuid() else {
+        return Ok(false);
+    };
+    match BuckdProcessInfo::load_if_exists(daemon_dir)? {
+        Some(info) if info.may_be_running()? => {}
+        _ => return Ok(false),
+    }
+    // A daemon that runs this process is alive, so failing to reach it is an error, not a "no".
+    let client = establish_connection_existing(daemon_dir)
+        .await
+        .buck_error_context("Checking whether the daemon runs this command")?;
+    Ok(is_nested_invocation(
+        Some(&daemon_uuid),
+        client.daemon_constraints(),
+    ))
+}
+
 /// The status of the daemon in `daemon_dir`, for a command that reports on daemons it does not
 /// run anything in: asked once and within `timeout`, without following the daemon's logs.
 pub async fn existing_daemon_status(

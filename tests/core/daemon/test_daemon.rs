@@ -38,6 +38,7 @@ use common_unidaemon::path_str;
 use common_unidaemon::pid_of;
 use common_unidaemon::proxy_slot;
 use common_unidaemon::start_generation;
+use common_unidaemon::start_generation_with;
 use common_unidaemon::status_json;
 use common_unidaemon::tenant_entry;
 use common_unidaemon::tenant_generation;
@@ -811,8 +812,83 @@ async fn test_no_buckd_run_nested_buck_is_its_own_invocation(buck: &Buck) -> any
         "{}",
         result.stderr
     );
+    // The exec also released the daemon-less slot, so the nested invocation did not queue on it.
+    assert!(
+        !result.stderr.contains("waiting for it to finish"),
+        "{}",
+        result.stderr
+    );
     let daemon_dir = buck.daemon_dir().await?;
     assert!(!daemon_dir.join("buckd.info").exists());
+    Ok(())
+}
+
+/// Starts a `--no-buckd` build of `//:generation` that holds the daemon-less slot until
+/// `first.release` appears in `tmp_path`, and a second `--no-buckd` build that queues on it.
+async fn queue_behind_daemonless_build(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<(BuckProcess, BuckProcess)> {
+    let mut first = Some(start_generation_with(
+        buck,
+        tmp_path,
+        "first",
+        &["--no-buckd"],
+    )?);
+    // Only once its action executes does the first invocation certainly hold the slot.
+    wait_for_marker(&tmp_path.join("first.started"), &mut first).await?;
+    let mut first = first.expect("the first build is running");
+    let mut second = buck
+        .build(&[":rule", "--no-buckd", "--local-only", "--no-remote-cache"])
+        .spawn();
+    // The second invocation queues on the slot instead of killing the first's daemon.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    if second.try_wait().is_some() {
+        let output = second.wait().await.unwrap_or_else(BuckError::into_output);
+        panic!("the second build did not queue: {}", output.stderr);
+    }
+    assert!(
+        first.try_wait().is_none(),
+        "the second build killed the first"
+    );
+    Ok((first, second))
+}
+
+#[buck_test]
+async fn test_no_buckd_invocations_serialize(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
+    let (first, second) = queue_behind_daemonless_build(buck, tmp_path).await?;
+    // The slot frees when its holder dies, however it dies.
+    let _killed = first.kill().await;
+    // That orphans its action; stop it.
+    std::fs::write(tmp_path.join("first.release"), "")?;
+    let result = wait_within(second, Duration::from_secs(120)).await??;
+    assert!(
+        result.stderr.contains("waiting for it to finish"),
+        "{}",
+        result.stderr
+    );
+    Ok(())
+}
+
+// There is no Ctrl-C for a single process on Windows.
+#[cfg(unix)]
+#[buck_test(skip_for_os = ["windows"])]
+async fn test_no_buckd_interrupt_while_queued(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
+    let (first, second) = queue_behind_daemonless_build(buck, tmp_path).await?;
+    // Ctrl-C ends the wait right away, quietly as for any other interrupted command.
+    let output = tokio::time::timeout(THIRTY_SECONDS, second.interrupt())
+        .await
+        .context("The queued command ignored Ctrl-C")?
+        .unwrap_or_else(BuckError::into_output);
+    output.assert_exit_code(ExitCode::SignalInterrupt);
+    assert!(
+        !output.stderr.contains("Command failed"),
+        "{}",
+        output.stderr
+    );
+    // The first build is unaffected.
+    std::fs::write(tmp_path.join("first.release"), "")?;
+    wait_within(first, Duration::from_secs(120)).await??;
     Ok(())
 }
 

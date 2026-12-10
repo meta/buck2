@@ -8,9 +8,12 @@
  * above-listed licenses.
  */
 
+use buck2_client_ctx::client_ctx::StartInProcessDaemon;
 use buck2_client_ctx::daemon::client::BuckdLifecycleLock;
+use buck2_client_ctx::daemon::client::acquire_daemonless_slot;
 use buck2_client_ctx::daemon::client::connect::buckd_connect_timeout;
 use buck2_client_ctx::daemon::client::connect::buckd_startup_init_timeout;
+use buck2_client_ctx::daemon::client::connect::runs_under_daemon_in;
 use buck2_client_ctx::daemon::client::kill::kill_command_impl;
 use buck2_client_ctx::startup_deadline::StartupDeadline;
 use buck2_common::init::DaemonStartupConfig;
@@ -18,85 +21,90 @@ use buck2_common::invocation_paths::InvocationPaths;
 use buck2_core::logging::LogConfigurationReloadHandle;
 use buck2_error::buck2_error;
 use buck2_util::threads::thread_spawn;
+use futures::FutureExt;
 
 use crate::daemon::DaemonCommand;
 
 pub fn start_in_process_daemon(
     daemon_startup_config: &DaemonStartupConfig,
     paths: InvocationPaths,
-    runtime: &tokio::runtime::Runtime,
-) -> buck2_error::Result<Option<Box<dyn FnOnce() -> buck2_error::Result<()> + Send + Sync>>> {
-    let handle = runtime.handle().clone();
+) -> buck2_error::Result<Option<StartInProcessDaemon>> {
     let daemon_startup_config = daemon_startup_config.clone();
     // Create a function which kills an existing daemon, and then spawns an in-process one.
     Ok(Some(Box::new(move || {
-        // The in-process daemon replaces any resident one, so the first command that actually
-        // connects kills it, right before starting its own. For a command that never connects
-        // to a daemon `--no-buckd` is a no-op.
-        //
-        // With no daemon recorded there is nothing to replace, and `kill` would only report
-        // that on every invocation.
-        let daemon_dir = paths.daemon_dir()?;
-        tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                let lifecycle_lock = BuckdLifecycleLock::lock_with_timeout(
-                    daemon_dir,
-                    StartupDeadline::duration_from_now(buckd_connect_timeout()?)?,
-                )
-                .await?;
-
-                kill_command_impl(
-                    &lifecycle_lock,
-                    "A command with `--no-buckd` is invoked",
-                    true,
-                )
-                .await
-            })
-        })?;
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        // Spawn a thread which runs the daemon.
-        thread_spawn("buck2-no-buckd", move || {
-            let tx_clone = tx.clone();
-            let result = DaemonCommand::new_in_process(daemon_startup_config).exec(
-                <dyn LogConfigurationReloadHandle>::noop(),
-                paths,
-                true,
-                Box::new(move || drop(tx_clone.send(Ok(())))),
-            );
-            // Since `tx` is unbounded, there's race here: it is possible
-            // that error message will be lost in the channel and not reported anywhere.
-            // Not an issue practically, because daemon does not usually error
-            // after it started listening.
-            if let Err(e) = tx.send(result) {
-                match e.0 {
-                    Ok(()) => drop(buck2_client_ctx::eprintln!(
-                        "In-process daemon gracefully stopped"
-                    )),
-                    Err(e) => drop(buck2_client_ctx::eprintln!(
-                        "In-process daemon run failed: {:#}",
-                        e
-                    )),
-                }
+        async move {
+            // The in-process daemon replaces any resident one, so the first command that
+            // actually connects kills it, right before starting its own. For a command that never
+            // connects to a daemon `--no-buckd` is a no-op.
+            //
+            // With no daemon recorded there is nothing to replace, and `kill` would only report
+            // that on every invocation.
+            let daemon_dir = paths.daemon_dir()?;
+            // Checked before the slot: inside an action of a `--no-buckd` build, its own build
+            // holds the slot, so waiting for it would hang.
+            if runs_under_daemon_in(&daemon_dir).await? {
+                return Err(buck2_error!(
+                    buck2_error::ErrorTag::Input,
+                    "`--no-buckd` cannot be used inside a build action of the same isolation dir: it would kill or wait on the daemon running that action"
+                ));
             }
-        })?;
-        // Wait for the daemon to serve (or to fail). Like a spawned daemon, it gets the
-        // initialization timeout for that: the client connects with the much shorter timeout
-        // for an existing daemon.
-        tokio::task::block_in_place(|| {
-            handle.block_on(async {
-                StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?
-                    .run("starting in-process daemon", async {
-                        match rx.recv().await {
-                            Some(r) => r,
-                            None => Err(buck2_error!(
-                                buck2_error::ErrorTag::Tier0,
-                                "In-process daemon failed to start and we don't know why"
-                            )),
-                        }
-                    })
-                    .await
-            })
-        })
+            // Serialize per daemon dir, to avoid killing a concurrent invocation's build.
+            // Leaked, so the flock lives until this process exits or execs.
+            std::mem::forget(acquire_daemonless_slot(&daemon_dir).await?);
+
+            let lifecycle_lock = BuckdLifecycleLock::lock_with_timeout(
+                daemon_dir,
+                StartupDeadline::duration_from_now(buckd_connect_timeout()?)?,
+            )
+            .await?;
+            kill_command_impl(
+                &lifecycle_lock,
+                "A command with `--no-buckd` is invoked",
+                true,
+            )
+            .await?;
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            // Spawn a thread which runs the daemon.
+            thread_spawn("buck2-no-buckd", move || {
+                let tx_clone = tx.clone();
+                let result = DaemonCommand::new_in_process(daemon_startup_config).exec(
+                    <dyn LogConfigurationReloadHandle>::noop(),
+                    paths,
+                    true,
+                    Box::new(move || drop(tx_clone.send(Ok(())))),
+                );
+                // Since `tx` is unbounded, there's race here: it is possible
+                // that error message will be lost in the channel and not reported anywhere.
+                // Not an issue practically, because daemon does not usually error
+                // after it started listening.
+                if let Err(e) = tx.send(result) {
+                    match e.0 {
+                        Ok(()) => drop(buck2_client_ctx::eprintln!(
+                            "In-process daemon gracefully stopped"
+                        )),
+                        Err(e) => drop(buck2_client_ctx::eprintln!(
+                            "In-process daemon run failed: {:#}",
+                            e
+                        )),
+                    }
+                }
+            })?;
+            // Wait for the daemon to serve (or to fail). Like a spawned daemon, it gets the
+            // initialization timeout for that: the client connects with the much shorter timeout
+            // for an existing daemon.
+            StartupDeadline::duration_from_now(buckd_startup_init_timeout()?)?
+                .run("starting in-process daemon", async {
+                    match rx.recv().await {
+                        Some(r) => r,
+                        None => Err(buck2_error!(
+                            buck2_error::ErrorTag::Tier0,
+                            "In-process daemon failed to start and we don't know why"
+                        )),
+                    }
+                })
+                .await
+        }
+        .boxed_local()
     })))
 }

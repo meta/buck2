@@ -253,6 +253,16 @@ pub async fn wait_for_marker(path: &Path, build: &mut Option<BuckProcess>) -> an
 /// Starts a build of `//:generation` that writes `<value>.started` in `directory` and waits for
 /// `<value>.release` there before it finishes.
 pub fn start_generation(buck: &Buck, directory: &Path, value: &str) -> anyhow::Result<BuckProcess> {
+    start_generation_with(buck, directory, value, &[])
+}
+
+/// [`start_generation`] with additional `buck2 build` arguments.
+pub fn start_generation_with(
+    buck: &Buck,
+    directory: &Path,
+    value: &str,
+    args: &[&str],
+) -> anyhow::Result<BuckProcess> {
     let config = directory.join(format!("{value}.bcfg"));
     std::fs::write(
         &config,
@@ -262,14 +272,14 @@ pub fn start_generation(buck: &Buck, directory: &Path, value: &str) -> anyhow::R
             directory.join(format!("{value}.release")).display(),
         ),
     )?;
-    Ok(buck
-        .build(&[
-            "//:generation",
-            "--config-file",
-            path_str(&config),
-            "--no-remote-cache",
-        ])
-        .spawn())
+    let mut build_args = vec![
+        "//:generation",
+        "--config-file",
+        path_str(&config),
+        "--no-remote-cache",
+    ];
+    build_args.extend_from_slice(args);
+    Ok(buck.build(&build_args).spawn())
 }
 
 pub async fn wait_for_evicted_generation(

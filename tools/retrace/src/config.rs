@@ -21,6 +21,9 @@
 //! [cache]
 //! # the most the local cache may hold, in GiB; 0 is no limit
 //! max_gb = 10
+//! [commands]
+//! # the most commands the list asks a record of commands for
+//! max_listed = 1000
 //! [links]
 //! # `{id}` is the build ID; "" turns the link off.
 //! build = "https://example.com/builds/{id}"
@@ -37,6 +40,11 @@
 //! accepts exactly the keys in [`crate::detail::STAGE_ORDER`] and
 //! `[colors.ui]` exactly those in [`UI_COLORS`], so adding a stage or a
 //! window colour makes it configurable with no edit here.
+//!
+//! **A name that retrace does not know costs only itself.** Every retrace on a machine reads
+//! the one file, a newer one beside an older one, so a section or a key that this one does not
+//! know is left out with a warning that names it, and the rest of the file is used. A mistyped
+//! name is told the same way.
 //!
 //! **Settings are process-wide.** A binary's startup calls
 //! [`install_from_disk`], and the Preferences window calls [`replace`] when
@@ -347,6 +355,33 @@ pub struct Cache {
 /// The most the local cache may hold when the config file does not say, in GiB.
 pub const BUILTIN_CACHE_MAX_GB: f64 = 10.0;
 
+/// The list of commands.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Commands {
+    /// The most commands the list asks a record of commands for: of the asker's own, and of
+    /// what a search finds. `None` is [`BUILTIN_LISTED`].
+    pub max_listed: Option<i64>,
+}
+
+impl Commands {
+    /// The most commands the list asks a record of commands for.
+    pub fn listed(&self) -> usize {
+        self.max_listed
+            .and_then(|most| usize::try_from(most).ok())
+            .unwrap_or(BUILTIN_LISTED)
+    }
+}
+
+/// The most commands the list asks a record of commands for when the config file does not say.
+pub const BUILTIN_LISTED: usize = 1000;
+
+/// The fewest and the most that the config file can have the list ask for. Fewer than a
+/// handful is no list. The list is made again in every frame it is drawn in, so a frame takes
+/// longer the more commands it has.
+pub const LISTED_MIN: usize = 10;
+pub const LISTED_MAX: usize = 5000;
+
 /// Everything the config file can say, resolved.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -357,6 +392,7 @@ pub struct Settings {
     pub behavior: Behavior,
     pub links: Links,
     pub cache: Cache,
+    pub commands: Commands,
     /// The file these came from; `None` when nothing was read.
     pub source: Option<PathBuf>,
 }
@@ -372,6 +408,7 @@ impl Settings {
             behavior: Behavior::default(),
             links: Links::default(),
             cache: Cache::default(),
+            commands: Commands::default(),
             source: None,
         }
     }
@@ -406,6 +443,60 @@ struct FileRoot {
     links: Links,
     #[serde(default)]
     cache: Cache,
+    #[serde(default)]
+    commands: Commands,
+}
+
+/// The sections of the file that have a fixed set of keys, each with its keys. The tables of
+/// `[colors]` are not among them: their keys are names of colours, which [`apply`] goes
+/// through.
+const SECTIONS: &[(&str, &[&str])] = &[
+    ("colors", &["scheme", "class", "stage", "ui"]),
+    (
+        "appearance",
+        &["row_height", "concurrency_strip", "lane_gutter"],
+    ),
+    ("behavior", &["native_popups"]),
+    ("links", &["build"]),
+    ("cache", &["max_gb"]),
+    ("commands", &["max_listed"]),
+];
+
+/// Takes out of `file` every section, and every key of a section, that this retrace does not
+/// know, each with a warning that names it and what is known in its place.
+fn leave_out_the_unknown(file: &mut toml::Table, warnings: &mut Vec<String>) {
+    file.retain(|name, value| {
+        let known = SECTIONS.iter().any(|(section, _)| *section == name);
+        if !known {
+            let sections: Vec<&str> = SECTIONS.iter().map(|(section, _)| *section).collect();
+            let what = if value.is_table() {
+                format!("section `[{name}]`")
+            } else {
+                format!("key `{name}` outside the sections")
+            };
+            warnings.push(format!(
+                "this retrace knows no {what} (it knows the sections {}), so it is not used",
+                sections.join(", ")
+            ));
+        }
+        known
+    });
+    for (section, keys) in SECTIONS {
+        let Some(toml::Value::Table(table)) = file.get_mut(*section) else {
+            continue;
+        };
+        table.retain(|key, _| {
+            let known = keys.contains(&key);
+            if !known {
+                warnings.push(format!(
+                    "[{section}]: this retrace knows no key `{key}` (it knows {}), so it is \
+                     not used",
+                    keys.join(", ")
+                ));
+            }
+            known
+        });
+    }
 }
 
 /// Where the config file lives, honouring `RETRACE_CONFIG` first and
@@ -459,11 +550,14 @@ fn apply<'a>(
 
 /// Read and resolve `text` as a config file. Returns the settings plus
 /// every complaint about the file's contents; a malformed file is an
-/// error, a merely surprising one is a warning.
+/// error, a merely surprising one is a warning. A section or a key that this retrace does not
+/// know is a warning, and the rest of the file is used.
 pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
-    let root: FileRoot = toml::from_str(text)?;
-    let mut s = Settings::builtin();
+    let mut file: toml::Table = toml::from_str(text)?;
     let mut warnings = Vec::new();
+    leave_out_the_unknown(&mut file, &mut warnings);
+    let root: FileRoot = file.try_into()?;
+    let mut s = Settings::builtin();
 
     if let Some(name) = root.colors.scheme.as_deref() {
         match Scheme::named(name) {
@@ -551,10 +645,22 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
         cache.max_gb = None;
     }
 
+    let mut commands = root.commands;
+    if let Some(most) = commands.max_listed
+        && !usize::try_from(most).is_ok_and(|most| (LISTED_MIN..=LISTED_MAX).contains(&most))
+    {
+        warnings.push(format!(
+            "[commands] max_listed: {most} is outside {LISTED_MIN} to {LISTED_MAX}, so it is \
+             not used"
+        ));
+        commands.max_listed = None;
+    }
+
     s.appearance = appearance;
     s.behavior = behavior;
     s.links = links;
     s.cache = cache;
+    s.commands = commands;
     Ok((s, warnings))
 }
 
@@ -799,6 +905,12 @@ pub fn cache_limit() -> Option<u64> {
 fn cache_limit_in(cache: &Cache) -> Option<u64> {
     let gb = cache.max_gb.unwrap_or(BUILTIN_CACHE_MAX_GB);
     (gb > 0.0).then_some((gb * (1u64 << 30) as f64) as u64)
+}
+
+/// The most commands the list asks a record of commands for, from `[commands] max_listed` or
+/// [`BUILTIN_LISTED`].
+pub fn max_listed() -> usize {
+    get().commands.listed()
 }
 
 /// Read the config file and install it. Returns what to tell the user:
@@ -1468,6 +1580,35 @@ mod tests {
     }
 
     #[test]
+    fn the_list_asks_for_a_thousand_commands_unless_the_file_says_otherwise() {
+        assert_eq!(Commands::default().listed(), 1000);
+        assert_eq!(Settings::builtin().commands.listed(), BUILTIN_LISTED);
+
+        for (said, listed) in [(250, 250), (10, 10), (5000, 5000)] {
+            let (s, w) = parse(&format!("[commands]\nmax_listed = {said}\n")).unwrap();
+            assert!(w.is_empty(), "{said}: {w:?}");
+            assert_eq!(s.commands.listed(), listed);
+        }
+        for said in [9, 5001, 0, -1] {
+            let (s, w) = parse(&format!("[commands]\nmax_listed = {said}\n")).unwrap();
+            assert_eq!(
+                w,
+                [format!(
+                    "[commands] max_listed: {said} is outside 10 to 5000, so it is not used"
+                )]
+            );
+            assert_eq!(
+                s.commands.listed(),
+                1000,
+                "a number that the list cannot ask for falls back to the built-in one"
+            );
+        }
+        // the rest of the file holds whatever this setting says
+        let (s, _) = parse("[commands]\nmax_listed = 0\n[cache]\nmax_gb = 2.5\n").unwrap();
+        assert_eq!(s.cache.max_gb, Some(2.5));
+    }
+
+    #[test]
     fn the_cache_limit_is_ten_gib_unless_the_file_says_otherwise() {
         assert_eq!(cache_limit_in(&Cache::default()), Some(10 << 30));
 
@@ -1553,14 +1694,164 @@ mod tests {
         assert!(w[0].contains("execute_us"), "{w:?}");
     }
 
+    /// What the rest of a file says in the tests of names that retrace does not know, and what
+    /// the settings then hold of it: a cache limit that is not the built-in one.
+    const THE_REST: &str = "[cache]\nmax_gb = 40\n[appearance]\nlane_gutter = false\n";
+
+    fn the_rest_is_used(s: &Settings, file: &str) {
+        assert_eq!(s.cache.max_gb, Some(40.0), "{file}");
+        assert_eq!(cache_limit_in(&s.cache), Some(40 << 30), "{file}");
+        assert_eq!(s.appearance.lane_gutter, Some(false), "{file}");
+    }
+
+    /// A newer retrace's section, or a mistyped one, costs an older retrace that section and
+    /// nothing else: the cache keeps the limit that the file gives it.
     #[test]
-    fn a_misspelled_section_is_an_error_not_a_silent_no_op() {
-        // Warning-and-continue is right for one bad key inside a known
-        // table; a whole section nobody reads is a file that does nothing,
-        // and saying so is the only way the user finds out.
-        assert!(parse("[colours]\n").is_err());
-        assert!(parse("[colors.klass]\n").is_err());
-        assert!(parse("[appearance]\nrow_hight = 3\n").is_err());
+    fn a_section_that_is_not_known_is_a_warning_and_the_rest_of_the_file_is_used() {
+        for section in ["later", "colours", "command"] {
+            for file in [
+                format!("[{section}]\nmost = 250\n{THE_REST}"),
+                format!("{THE_REST}[{section}]\n"),
+                format!("{THE_REST}[{section}.more]\nmost = 250\n"),
+            ] {
+                let (s, w) = parse(&file).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+                assert_eq!(
+                    w,
+                    [format!(
+                        "this retrace knows no section `[{section}]` (it knows the sections \
+                         colors, appearance, behavior, links, cache, commands), so it is not \
+                         used"
+                    )],
+                    "{file}"
+                );
+                the_rest_is_used(&s, &file);
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_outside_the_sections_is_a_warning_and_the_rest_of_the_file_is_used() {
+        let file = format!("max_gb = 5\n{THE_REST}");
+        let (s, w) = parse(&file).unwrap();
+        assert_eq!(
+            w,
+            [
+                "this retrace knows no key `max_gb` outside the sections (it knows the sections \
+              colors, appearance, behavior, links, cache, commands), so it is not used"
+            ]
+        );
+        the_rest_is_used(&s, &file);
+    }
+
+    /// Every table of the file with a fixed set of keys, not only the top of it.
+    #[test]
+    fn a_key_that_is_not_known_is_a_warning_and_the_rest_of_the_file_is_used() {
+        for (section, keys) in SECTIONS {
+            // under the section's heading, which the rest of the file may have already
+            let heading = format!("[{section}]\n");
+            let file = if THE_REST.contains(&heading) {
+                THE_REST.replace(&heading, &format!("{heading}later = 250\n"))
+            } else {
+                format!("{THE_REST}{heading}later = 250\n")
+            };
+            let (s, w) = parse(&file).unwrap_or_else(|e| panic!("{file}: {e:#}"));
+            assert_eq!(
+                w,
+                [format!(
+                    "[{section}]: this retrace knows no key `later` (it knows {}), so it is not \
+                     used",
+                    keys.join(", ")
+                )],
+                "{file}"
+            );
+            the_rest_is_used(&s, &file);
+        }
+        // a table where a section has none
+        let file = format!("{THE_REST}[colors.klass]\nbinary = \"#010203\"\n");
+        let (s, w) = parse(&file).unwrap();
+        assert_eq!(
+            w,
+            [
+                "[colors]: this retrace knows no key `klass` (it knows scheme, class, stage, ui), \
+              so it is not used"
+            ]
+        );
+        the_rest_is_used(&s, &file);
+        assert_eq!(s.palette.class, Palette::builtin().class);
+    }
+
+    /// The warning names the key as it was typed and the keys that exist, so that the slip
+    /// can be found from the warning alone. The setting that was meant holds its built-in
+    /// value, and its neighbours hold what the file says.
+    #[test]
+    fn a_mistyped_key_is_told_with_the_keys_that_exist_and_costs_only_itself() {
+        let file = "[appearance]\nrow_hight = 30.0\nconcurrency_strip = false\n\
+                    [cache]\nmax_bg = 5\n[commands]\nmax_listed = 250\n";
+        let (s, w) = parse(file).unwrap();
+        assert_eq!(
+            w,
+            [
+                "[appearance]: this retrace knows no key `row_hight` (it knows row_height, \
+                 concurrency_strip, lane_gutter), so it is not used",
+                "[cache]: this retrace knows no key `max_bg` (it knows max_gb), so it is not \
+                 used",
+            ]
+        );
+        assert_eq!(s.appearance.row_height, None);
+        assert_eq!(s.appearance.concurrency_strip, Some(false));
+        assert_eq!(cache_limit_in(&s.cache), Some(10 << 30));
+        assert_eq!(s.commands.listed(), 250);
+    }
+
+    /// Holds [`SECTIONS`] to what the file is read for: a key that is listed there and not
+    /// read is an error here, and one that is read and not listed is a warning here.
+    #[test]
+    fn every_key_of_every_section_is_known_and_read() {
+        const FILE: &str = "[colors]\nscheme = \"color-vision-deficiency\"\n\
+             [colors.class]\nbinary = \"#010203\"\n\
+             [colors.stage]\nexecute_us = \"#010203\"\n\
+             [colors.ui]\nfocus = \"#010203\"\n\
+             [appearance]\nrow_height = 20.0\nconcurrency_strip = false\nlane_gutter = false\n\
+             [behavior]\nnative_popups = false\n\
+             [links]\nbuild = \"https://example.com/{id}\"\n\
+             [cache]\nmax_gb = 40\n\
+             [commands]\nmax_listed = 250\n";
+        let (s, w) = parse(FILE).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.scheme, Scheme::ColorVisionDeficiency);
+        let binary = CLASS_NAMES.iter().position(|n| *n == "binary").unwrap();
+        assert_eq!(s.palette.class[binary], [1, 2, 3]);
+        assert_eq!(s.palette.stage[STAGE_EXEC_IDX], Some([1, 2, 3]));
+        assert_eq!(s.palette.ui[UI_FOCUS], [1, 2, 3]);
+        assert_eq!(
+            s.appearance,
+            Appearance {
+                row_height: Some(20.0),
+                concurrency_strip: Some(false),
+                lane_gutter: Some(false),
+            }
+        );
+        assert_eq!(s.behavior.native_popups, Some(false));
+        assert_eq!(s.links.build.as_deref(), Some("https://example.com/{id}"));
+        assert_eq!(s.cache.max_gb, Some(40.0));
+        assert_eq!(s.commands.max_listed, Some(250));
+        for (section, keys) in SECTIONS {
+            for key in *keys {
+                assert!(
+                    FILE.contains(&format!("{key} = ")) || FILE.contains(&format!(".{key}]")),
+                    "[{section}] {key} is to be in the file above"
+                );
+            }
+        }
+    }
+
+    /// A file that is not TOML, or that gives a setting a value of the wrong kind, is still
+    /// refused whole: what it means is not known.
+    #[test]
+    fn a_file_that_cannot_be_read_as_settings_is_an_error() {
+        assert!(parse("[appearance\nrow_height = 12.0\n").is_err());
+        assert!(parse("[behavior]\nnative_popups = \"q\"\n").is_err());
+        assert!(parse("cache = 40\n").is_err());
     }
 
     #[test]
@@ -1568,8 +1859,6 @@ mod tests {
         let (s, w) = parse("[appearance]\nrow_height = 0.0\n").unwrap();
         assert_eq!(w.len(), 1, "{w:?}");
         assert_eq!(s.appearance.row_height, None);
-
-        assert!(parse("[behavior]\ndetail_layout = \"q\"\n").is_err());
     }
 
     #[test]

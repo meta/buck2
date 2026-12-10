@@ -5450,7 +5450,7 @@ fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
     h.get_by_role_and_label(Role::Button, "Timestamp");
     h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
 
-    h.get_by_role_and_label(Role::Button, "Show all").click();
+    h.get_by_role_and_label(Role::Button, "Select all").click();
     settle(&mut h);
     h.get_by_label(DEMO_BUILD);
     h.get_by_label(DEMO_TEST);
@@ -5464,6 +5464,259 @@ fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
     settle(&mut h);
     h.get_by_label(DEMO_BUILD);
     h.get_by_label(DEMO_TEST);
+}
+
+/// Whether the button called `label` is greyed out, and takes no press.
+fn is_greyed_out<State>(h: &egui_kittest::Harness<'_, State>, label: &str) -> bool {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+        .accesskit_node()
+        .is_disabled()
+}
+
+/// The empty window over `checkout`, with the filter of its Command heading open.
+fn command_filter_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Filter Command")
+        .click();
+    settle(&mut h);
+    h
+}
+
+/// "Select all" and "Clear" are in one row above the boxes of a filter, so that they are in
+/// view however many values the filter offers.
+#[test]
+fn select_all_and_clear_are_in_one_row_above_the_boxes_of_a_filter() {
+    let checkout = DemoCheckout::new();
+    let h = command_filter_harness(&checkout);
+    let at = |label: &str| h.get_by_label(label).rect();
+    let (select_all, clear) = (at("Select all"), at("Clear"));
+    assert_eq!(
+        select_all.center().y,
+        clear.center().y,
+        "the two buttons are in one row"
+    );
+    assert!(select_all.right() <= clear.left(), "Select all comes first");
+    for value in ["build (1)", "test (1)"] {
+        assert!(
+            clear.bottom() <= at(value).top(),
+            "the buttons are above the box of {value}: {clear:?} and {:?}",
+            at(value)
+        );
+    }
+}
+
+/// "Clear" unticks every value of a filter, which leaves the table with no command, and the
+/// filter stays open. One tick then lists the commands of that value alone: someone who wants
+/// only the builds presses "Clear" and ticks "build".
+#[test]
+fn clear_unticks_every_value_and_one_tick_then_lists_that_value_alone() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    // the filter is still open: its boxes are there to be asked
+    assert!(!is_ticked(&h, "build (1)"), "Clear unticks every value");
+    assert!(!is_ticked(&h, "test (1)"), "Clear unticks every value");
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+    assert!(h.query_by_label(DEMO_TEST).is_none());
+    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_role_and_label(Role::Button, "Clear filters");
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+    snapshot(&mut h, "empty_window_filter_cleared");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label(DEMO_TEST).is_none(),
+        "only the value that was ticked after Clear is listed"
+    );
+    h.get_by_role_and_label(Role::Button, "Filter Command: 1 left out");
+}
+
+/// After "Clear", what is ticked is listed alone: a kind of command that turns up later is
+/// not listed, and its box is in the filter, not ticked. A filter that "Select all" has
+/// ticked every box of lists a kind that turns up later, whatever is unticked after it.
+#[test]
+fn a_kind_of_command_that_turns_up_after_clear_is_not_listed() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    h.get_by_role_and_label(Role::Button, "Refresh").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(h.query_by_label(DEMO_TEST).is_none());
+    assert!(
+        h.query_by_label_contains("audit, ").is_none(),
+        "only the builds were asked for"
+    );
+    // the press of Refresh closed the filter: its button says what it leaves out
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out")
+        .click();
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    assert!(!is_ticked(&h, "test (1)"));
+    assert!(!is_ticked(&h, "audit (1)"), "its box is there, not ticked");
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    h.get_by_label_contains("audit, ");
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
+    h.get_by_role_and_label(Role::Button, "Refresh").click();
+    settle(&mut h);
+    h.get_by_label_contains("query, ");
+    assert!(h.query_by_label(DEMO_TEST).is_none());
+}
+
+/// "Select all" ticks every value of a filter again, which lists every command, and the filter
+/// stays open.
+#[test]
+fn select_all_ticks_every_value_of_a_filter_again() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    // the filter is still open: its boxes are there to be asked
+    assert!(is_ticked(&h, "build (1)"), "Select all ticks every value");
+    assert!(is_ticked(&h, "test (1)"), "Select all ticks every value");
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+}
+
+/// A button of a filter that would change nothing is greyed out: "Select all" while every
+/// value is ticked, "Clear" while none is.
+#[test]
+fn select_all_and_clear_are_greyed_out_when_they_would_change_nothing() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    assert!(
+        is_greyed_out(&h, "Select all"),
+        "every value is ticked already"
+    );
+    assert!(!is_greyed_out(&h, "Clear"));
+
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    assert!(
+        !is_greyed_out(&h, "Select all"),
+        "one value is ticked and one is not, so each button would change something"
+    );
+    assert!(!is_greyed_out(&h, "Clear"));
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(is_greyed_out(&h, "Clear"), "no value is ticked any more");
+    assert!(!is_greyed_out(&h, "Select all"));
+
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    assert!(is_greyed_out(&h, "Select all"));
+    assert!(!is_greyed_out(&h, "Clear"));
+}
+
+/// A value that is left out stays on offer while the text in the box leaves no command that
+/// has it. "Clear" leaves it unticked beside the others, and is greyed out while such values
+/// are the only ones on offer. "Select all" ticks it, and then it is no longer on offer.
+#[test]
+fn select_all_and_clear_take_in_a_value_that_no_listed_command_has() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    // the text leaves the build alone in the list
+    let input = h.get_by_role(Role::TextInput);
+    input.focus();
+    input.type_text("8f1c0e2a");
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    assert!(!is_ticked(&h, "test (0)"), "left out, and still on offer");
+    assert!(!is_greyed_out(&h, "Select all"));
+    assert!(!is_greyed_out(&h, "Clear"));
+
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    assert!(!is_ticked(&h, "build (1)"));
+    assert!(
+        !is_ticked(&h, "test (0)"),
+        "Clear leaves a value that was left out as it was"
+    );
+    assert!(is_greyed_out(&h, "Clear"));
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Select all").click();
+    settle(&mut h);
+    assert!(is_ticked(&h, "build (1)"));
+    assert!(
+        h.query_by_label("test (0)").is_none(),
+        "a value that is ticked and that no command has is not on offer"
+    );
+    assert!(is_greyed_out(&h, "Select all"));
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+}
+
+/// "Clear" is greyed out while the only values on offer are left out, whatever is ticked
+/// among the commands that the text in the box leaves out of the list.
+#[test]
+fn clear_is_greyed_out_when_every_value_on_offer_is_left_out() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(!is_greyed_out(&h, "Clear"), "the tests are still ticked");
+    // the text leaves the build alone in the list, and the build is left out
+    let input = h.get_by_role(Role::TextInput);
+    input.focus();
+    input.type_text("8f1c0e2a");
+    settle(&mut h);
+    assert!(!is_ticked(&h, "build (1)"));
+    assert!(h.query_by_label("test (1)").is_none());
+    assert!(
+        is_greyed_out(&h, "Clear"),
+        "no value on offer is ticked, so Clear would change nothing"
+    );
+    assert!(!is_greyed_out(&h, "Select all"));
+}
+
+/// With no value ticked the table has no command, says that the filters leave them all out,
+/// and offers "Clear filters", which lists every command again.
+#[test]
+fn clear_filters_lists_every_command_again_after_clear_unticked_every_value() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = command_filter_harness(&checkout);
+    h.get_by_role_and_label(Role::Button, "Clear").click();
+    settle(&mut h);
+    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_role_and_label(Role::Button, "Clear filters")
+        .click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
 }
 
 /// The steps of the path buck2 reported are a table: each column has a heading, and a click on
@@ -6247,6 +6500,141 @@ fn the_buck_path_cost_has_an_i_beside_it() {
     );
 }
 
+/// What each question of the record of commands that counts was asked for at most: the newest
+/// last.
+static LIMITS_ASKED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// A record of commands that keeps how many commands it was asked for, and answers with that
+/// many of the asker's own, up to twelve: the newest first, a minute apart.
+fn record_that_counts(query: &retrace::remote::Query, _: &AtomicBool) -> retrace::remote::Answer {
+    LIMITS_ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(query.limit);
+    let commands: Vec<retrace::remote::Command> = (0..query.limit.min(12))
+        .map(|nth| retrace::remote::Command {
+            id: format!("5e6f7a8b-0000-4000-8000-0000000000{nth:02}"),
+            command: "build".to_owned(),
+            args: ["build", "fbcode//counted:target"]
+                .map(str::to_owned)
+                .to_vec(),
+            started: Some(demo_now() - Duration::from_secs(60 * (nth as u64 + 2))),
+            took: Some(Duration::from_secs(10)),
+            outcome: retrace::types::Outcome::Success,
+            host: format!("machine{nth}.example.com"),
+            checkout: "/data/checkout".to_owned(),
+            user: "me".to_owned(),
+            log_bytes: 1024,
+        })
+        .collect();
+    Ok(commands.into())
+}
+
+/// The list asks the record of commands for as many of the person's commands as the settings
+/// say, and for as many of what a search finds. A list that got as many as it asked for says
+/// that these are the newest. Saving another number in the Preferences reads the list again,
+/// as Refresh does, and it then asks for that number: the command it was opened over stays.
+///
+/// The settings are the test's own, and say 10. Those of the process, which no test changes,
+/// say 1,000: a list that went by them, or by no settings, would ask for 1,000.
+#[test]
+fn the_list_asks_for_as_many_commands_as_the_settings_say() {
+    let asked = || {
+        LIMITS_ASKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    };
+    let rows_from_the_record = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.query_all_by_label_contains(": /data/checkout").count()
+    };
+    let checkout = DemoCheckout::new();
+    let ten = "[commands]\nmax_listed = 10\n";
+    let settings = SettingsFile::new(Some(ten));
+    put_in_use(retrace::config::parse(ten).unwrap().0);
+    let mut app = ready_from(&checkout);
+    // popups inside the window: what a popup shows is then the window's to find
+    app.native_popups = false;
+    let mut h = harness(app);
+    settings.used_in(&h.ctx);
+    // Opened once the window is up: the list reads the logs on a thread of its own, which
+    // `settle` waits for.
+    h.state_mut().open.chooser = Some(
+        gui::open::Chooser::at_utc(demo_now())
+            .asking(record_that_counts)
+            .going_by(settings_in_use),
+    );
+    settle(&mut h);
+    assert_eq!(
+        asked(),
+        [10],
+        "as many as the settings say, not the built-in 1,000"
+    );
+    assert_eq!(rows_from_the_record(&h), 10);
+    h.get_by_label_contains("your newest 10 commands of the last 7 days, on every machine");
+    press_the_i(
+        &mut h,
+        "what a search finds",
+        "The list asks for 10 commands at most, the newest first",
+    );
+
+    // A search is asked for as many as the list was.
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("counted");
+    settle(&mut h);
+    h.get_by_label_contains("those of your newest 10 commands that have this text");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(asked(), [10, 10]);
+    h.get_by_label_contains("the newest 10 found in everyone's commands of the last 7 days");
+
+    // A save of another number has the list read again, and it asks for the number that the
+    // settings now say. A save of another setting leaves the list as it is.
+    // (opened as the View menu's item opens it: the list is over the menu here)
+    gui::prefs_ui::open(&h.ctx);
+    settle(&mut h);
+    type_in_place(&mut h, "Limit", "5");
+    h.get_by_label("Save").click();
+    settle(&mut h);
+    assert_eq!(
+        settings.text(),
+        "[commands]\nmax_listed = 10\n\n[cache]\nmax_gb = 5.0\n"
+    );
+    assert_eq!(
+        asked(),
+        [10, 10],
+        "another setting is saved, and the list is left as it is"
+    );
+    type_in_place(&mut h, gui::prefs_ui::ASK_FOR, "20");
+    h.get_by_label("Save").click();
+    settle(&mut h);
+    assert_eq!(
+        settings.text(),
+        "[commands]\nmax_listed = 20\n\n[cache]\nmax_gb = 5.0\n"
+    );
+    assert_eq!(settings_in_use().commands.listed(), 20);
+    assert_eq!(
+        asked(),
+        [10, 10, 20],
+        "the list is read again, and asks for as many as the settings say now"
+    );
+    assert_eq!(
+        rows_from_the_record(&h),
+        12,
+        "every command that the record has"
+    );
+
+    // A list that is given no settings goes by those of the process, as a person's does:
+    // 1,000, which no test changes.
+    h.state_mut().open.chooser =
+        Some(gui::open::Chooser::at_utc(demo_now()).asking(record_that_counts));
+    settle(&mut h);
+    assert_eq!(asked(), [10, 10, 20, 1000]);
+    assert_eq!(rows_from_the_record(&h), 12);
+    h.get_by_label_contains("your commands of the last 7 days, on every machine");
+}
+
 /// The list of commands says what a search finds, and the Local cache popup where the cache
 /// is, each when its "i" is pressed.
 #[test]
@@ -6356,7 +6744,7 @@ fn preferences_over(
     h
 }
 
-fn is_ticked(h: &egui_kittest::Harness<'_, gui::Ready>, label: &str) -> bool {
+fn is_ticked<State>(h: &egui_kittest::Harness<'_, State>, label: &str) -> bool {
     h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
 }
 
@@ -6392,6 +6780,11 @@ fn the_preferences_window_shows_what_the_settings_file_says() {
     assert!(!is_ticked(&h, "Built-in"));
     assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
     assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("2.5"));
+    // the file does not say how many commands are listed: as many as the list asks for then
+    assert_eq!(
+        h.get_by_label(gui::prefs_ui::ASK_FOR).value().as_deref(),
+        Some("1000")
+    );
     assert!(is_ticked(&h, IN_FLIGHT_STRIP));
     assert!(!is_ticked(&h, LANE_GUTTER));
     // the file does not say where popups go, so they are windows of their own
@@ -6617,6 +7010,7 @@ fn a_window_takes_up_only_what_a_save_changed() {
     assert_eq!(
         take_up(Prefs {
             cache_max_gb: 5.0,
+            max_listed: 250,
             scheme: retrace::config::Scheme::ColorVisionDeficiency,
             ..before
         }),
@@ -6753,6 +7147,16 @@ fn a_number_that_cannot_be_a_setting_is_said_and_not_saved() {
     assert!(!is_offered(&h, "Save"));
     type_in_place(&mut h, "Limit", "0");
     assert!(is_offered(&h, "Save"));
+    for typed in ["9", "5001", "0", "-3", "2.5", "many", "", "1,00", "5,001"] {
+        type_in_place(&mut h, gui::prefs_ui::ASK_FOR, typed);
+        h.get_by_label("The most commands to ask for is a whole number from 10 to 5000.");
+        assert!(!is_offered(&h, "Save"), "{typed}");
+    }
+    // with its comma too, as the list itself writes the number
+    for typed in ["10", "5000", "1,000", "5,000"] {
+        type_in_place(&mut h, gui::prefs_ui::ASK_FOR, typed);
+        assert!(is_offered(&h, "Save"), "{typed}");
+    }
     assert_eq!(settings.text(), text);
     assert!(settings_put_in_use().is_empty());
 }
@@ -6826,6 +7230,17 @@ fn a_settings_file_with_an_error_cannot_be_saved_over() {
         .get_by_label_contains("The settings file has an error")
         .rect();
     assert!(why.bottom() <= h.get_by_label("Colors").rect().top());
+    // the window opens taller by the room that takes: its last line is in view all the same
+    let window = h
+        .ctx
+        .memory(|memory| memory.area_rect(egui::Id::new(("popup", gui::prefs_ui::TITLE))))
+        .expect("the Preferences window");
+    let inside = window.bottom() - f32::from(h.ctx.global_style().spacing.window_margin.bottom);
+    let last = h.get_by_label("Undo changes").rect();
+    assert!(
+        last.bottom() <= inside,
+        "the buttons are cut off by the end of the window: {last:?} in {window:?}"
+    );
     h.remove_cursor();
     h.run();
     snapshot(&mut h, "preferences_file_with_an_error");
@@ -6867,6 +7282,66 @@ fn a_read_only_settings_file_is_left_alone_and_the_window_says_why() {
         is_offered(&h, "Save"),
         "what was asked is still there to save"
     );
+}
+
+/// A settings file that says what this retrace does not use is not a file with an error. The
+/// window shows what the rest of the file says and takes changes, says each thing that is not
+/// used, and a save leaves those lines as they are. Where the file gives a setting a number
+/// that the setting cannot take, the window says so and shows the built-in number.
+#[test]
+fn the_preferences_say_what_the_settings_file_says_that_is_not_used() {
+    let text = "[cache]\nmax_gb = 40\n[later]\nmost = 250\n[commands]\nmax_listed = 7\n";
+    let later = "this retrace knows no section `[later]` (it knows the sections colors, \
+                 appearance, behavior, links, cache, commands), so it is not used";
+    let seven = "[commands] max_listed: 7 is outside 10 to 5000, so it is not used";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(gui::prefs_ui::NOT_USED);
+    h.get_by_label(later);
+    h.get_by_label(seven);
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("40"));
+    assert_eq!(
+        h.get_by_label(gui::prefs_ui::ASK_FOR).value().as_deref(),
+        Some("1000"),
+        "the built-in number, in place of one that is not used"
+    );
+    for control in ["Built-in", "Row height", "Limit", gui::prefs_ui::ASK_FOR] {
+        assert!(is_offered(&h, control), "{control}");
+    }
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "preferences_not_used");
+
+    type_in_place(&mut h, gui::prefs_ui::ASK_FOR, "2,500");
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label("Saved, and in use from now on.");
+    assert_eq!(
+        settings.text(),
+        "[cache]\nmax_gb = 40\n[later]\nmost = 250\n[commands]\nmax_listed = 2500\n",
+        "the section that is not used is as it was"
+    );
+    let in_use = settings_in_use();
+    assert_eq!(in_use.cache.max_gb, Some(40.0));
+    assert_eq!(in_use.commands.listed(), 2500);
+    assert_eq!(
+        h.get_by_label(gui::prefs_ui::ASK_FOR).value().as_deref(),
+        Some("2500")
+    );
+    h.get_by_label(later);
+    assert!(
+        h.query_by_label(seven).is_none(),
+        "the file's number is one that the setting takes now"
+    );
+}
+
+/// With nothing in the settings file that is not used, the window has no line about it.
+#[test]
+fn the_preferences_say_nothing_of_a_settings_file_that_is_used_whole() {
+    let settings = SettingsFile::new(Some("[cache]\nmax_gb = 40\n"));
+    let h = preferences_over(ready_over("chain"), &settings);
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("40"));
+    assert!(h.query_by_label(gui::prefs_ui::NOT_USED).is_none());
 }
 
 /// A file that the change cannot safely be made to is left as it is, and the window says what

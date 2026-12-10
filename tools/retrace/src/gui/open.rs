@@ -411,7 +411,7 @@ impl Elsewhere {
             return match (&search.asking, &search.failed) {
                 (Some(_), _) => "searching everyone's commands\u{2026}".to_owned(),
                 (None, Some(why)) => format!("the search failed: {why}"),
-                (None, None) => found_says(&search.found, search.query.days),
+                (None, None) => found_says(search),
             };
         }
         match (&self.mine.asking, &self.mine.failed) {
@@ -419,11 +419,30 @@ impl Elsewhere {
             (None, Some(why)) => {
                 format!("your commands from elsewhere are not listed: {why}")
             }
-            (None, None) if typed.is_empty() => format!(
-                "your commands of the last {} days, on every machine",
-                self.mine.query.days
-            ),
-            (None, None) => "your commands that have this text".to_owned(),
+            (None, None) => mine_says(&self.mine, typed),
+        }
+    }
+}
+
+/// How many commands `asked` was answered with, written out, when that is as many as it asked
+/// for: the record then has more of them, and these are the newest.
+fn newest_only(asked: &Asked) -> Option<String> {
+    let answered = asked.found.commands.len();
+    (answered >= asked.query.limit).then(|| humanize::count(answered as u64))
+}
+
+/// What the list says of the asker's own commands, given the text in the box. A list that
+/// has only the newest of them says so: nobody is to look in it for a command it cannot have.
+fn mine_says(mine: &Asked, typed: &str) -> String {
+    let days = mine.query.days;
+    match (newest_only(mine), typed.is_empty()) {
+        (None, true) => format!("your commands of the last {days} days, on every machine"),
+        (None, false) => "your commands that have this text".to_owned(),
+        (Some(newest), true) => {
+            format!("your newest {newest} commands of the last {days} days, on every machine")
+        }
+        (Some(newest), false) => {
+            format!("those of your newest {newest} commands that have this text")
         }
     }
 }
@@ -481,6 +500,15 @@ const SEARCHED_BY: &str = "A search finds the commands anyone ran in the last we
     the login name of who ran it. Two or three words in a row can be the first and last name of \
     who ran it.";
 
+/// [`SEARCHED_BY`], and then how many commands the record is asked for: `limit` at most.
+fn list_says_more(limit: usize) -> String {
+    format!(
+        "{SEARCHED_BY} The list asks for {} commands at most, the newest first: View \u{2192} \
+         Preferences sets how many.",
+        humanize::count(limit as u64)
+    )
+}
+
 /// What the list says of its commands where there is no record of commands to ask.
 const THIS_CHECKOUT: &str = "commands run in this checkout";
 
@@ -492,12 +520,17 @@ fn only_this_machine(unasked: Refused) -> String {
     )
 }
 
-/// What the list says of what a search of everyone's commands found: how many commands, who
-/// the words were taken to name, and how a person is named when nothing says so otherwise.
-fn found_says(found: &remote::Found, days: u32) -> String {
-    let mut says = match found.commands.len() {
-        0 => format!("nothing found in everyone's commands of the last {days} days"),
-        n => format!("{n} of everyone's commands of the last {days} days"),
+/// What the list says of what a search of everyone's commands found: how many commands, or
+/// that they are only the newest of what there is to find; who the words were taken to name;
+/// and how a person is named when nothing says so otherwise.
+fn found_says(search: &Asked) -> String {
+    let (found, days) = (&search.found, search.query.days);
+    let mut says = match (found.commands.len(), newest_only(search)) {
+        (0, _) => format!("nothing found in everyone's commands of the last {days} days"),
+        (_, Some(newest)) => {
+            format!("the newest {newest} found in everyone's commands of the last {days} days")
+        }
+        (n, None) => format!("{n} of everyone's commands of the last {days} days"),
     };
     if found.commands.is_empty() && found.named.is_empty() {
         says.push_str(": a person is found by login name, or by first and last name");
@@ -565,11 +598,12 @@ struct RecentList {
 }
 
 impl RecentList {
-    /// Lists the logs of the checkout around `root` and starts reading them.
+    /// Lists the logs of the checkout around `root` and starts reading them, and asks `source`
+    /// for the asker's own commands: `limit` of them at most.
     ///
     /// The listing is a directory read plus a stat per log: too much to repeat every frame, and
     /// little enough to do here. The rest needs each log opened, so a worker thread reads it.
-    fn read(root: &Path, source: Option<remote::Source>) -> Self {
+    fn read(root: &Path, source: Option<remote::Source>, limit: usize) -> Self {
         let checkout = ingest::project_root(root);
         let logs = match &checkout {
             Some(_) => ingest::recent_logs(RECENT_LIMIT, root).map_err(|e| format!("{e:#}")),
@@ -584,7 +618,7 @@ impl RecentList {
             checkout,
             elsewhere: source.map(|source| Elsewhere {
                 source,
-                mine: Asked::start(source, remote::Query::mine()),
+                mine: Asked::start(source, remote::Query::mine().at_most(limit)),
                 search: None,
             }),
             unasked: None,
@@ -888,12 +922,82 @@ impl Sort {
     }
 }
 
-/// What the filters on the table's headings leave out: for each column of [`Col::FILTERED`], the
-/// values whose commands are not listed. A value that no filter names is listed, so a kind of
-/// command that turns up later is too.
+/// What the filter on one heading of the table leaves out.
+#[derive(Default)]
+struct Filter {
+    /// The values whose boxes were unticked. A value that the filter does not name is listed,
+    /// so a kind of command that turns up later is too.
+    hidden: BTreeSet<String>,
+    /// Once no box was left ticked, by "Clear" or one box at a time: the values that were
+    /// ticked since. They alone are listed then, so that one tick lists one value alone, and
+    /// a kind of command that turns up later is not listed. `None` before that, and after
+    /// "Select all".
+    only: Option<BTreeSet<String>>,
+}
+
+impl Filter {
+    /// Whether the commands that have `value` are listed.
+    fn lists(&self, value: &str) -> bool {
+        match &self.only {
+            Some(only) => only.contains(value),
+            None => !self.hidden.contains(value),
+        }
+    }
+
+    /// Whether the filter leaves anything out, of what there is or of what turns up later.
+    fn in_force(&self) -> bool {
+        self.only.is_some() || !self.hidden.is_empty()
+    }
+
+    /// The values that have a box: each of `offered`, and each that was unticked, which
+    /// stays on offer while no command has it.
+    fn boxes<'a>(&'a self, offered: &'a BTreeMap<String, usize>) -> BTreeSet<&'a String> {
+        offered.keys().chain(&self.hidden).collect()
+    }
+
+    /// How many of the boxes are not ticked.
+    fn left_out(&self, offered: &BTreeMap<String, usize>) -> usize {
+        let boxes = self.boxes(offered);
+        boxes.into_iter().filter(|value| !self.lists(value)).count()
+    }
+
+    /// Ticks every box: nothing is left out, of what there is or of what turns up later.
+    fn select_all(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Unticks the box of each of `offered`: nothing is listed until a box is ticked.
+    fn clear<'a>(&mut self, offered: impl Iterator<Item = &'a String>) {
+        self.hidden.extend(offered.cloned());
+        self.only = Some(BTreeSet::new());
+    }
+
+    /// Ticks the box of `value`.
+    fn tick(&mut self, value: String) {
+        self.hidden.remove(&value);
+        if let Some(only) = &mut self.only {
+            only.insert(value);
+        }
+    }
+
+    /// Unticks the box of `value`. Where that leaves no box of `offered` ticked, nothing is
+    /// listed until a box is ticked, as after "Clear".
+    fn untick<'a>(&mut self, value: String, mut offered: impl Iterator<Item = &'a String>) {
+        if let Some(only) = &mut self.only {
+            only.remove(&value);
+        }
+        self.hidden.insert(value);
+        if self.only.is_none() && offered.all(|value| self.hidden.contains(value)) {
+            self.only = Some(BTreeSet::new());
+        }
+    }
+}
+
+/// What the filters on the table's headings leave out: a filter for each column of
+/// [`Col::FILTERED`].
 #[derive(Default)]
 struct Filters {
-    hidden: [BTreeSet<String>; Col::FILTERED.len()],
+    columns: [Filter; Col::FILTERED.len()],
 }
 
 impl Filters {
@@ -901,8 +1005,8 @@ impl Filters {
     fn list(&self, row: &RecentRow) -> bool {
         Col::FILTERED
             .iter()
-            .zip(&self.hidden)
-            .all(|(column, hidden)| !hidden.contains(&row.cells[*column as usize]))
+            .zip(&self.columns)
+            .all(|(column, filter)| filter.lists(&row.cells[*column as usize]))
     }
 }
 
@@ -1068,10 +1172,11 @@ fn recent_table(
             }
             if found.rows.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.weak(all_left_out(found.left_out));
+                    // first, at the left edge: an open filter lies over what comes after it
                     if ui.small_button("Clear filters").clicked() {
                         *filters = Filters::default();
                     }
+                    ui.weak(all_left_out(found.left_out));
                 });
             }
         });
@@ -1123,7 +1228,7 @@ fn headings(
                 ui,
                 button,
                 column,
-                &mut filters.hidden[filter],
+                &mut filters.columns[filter],
                 &offered[filter],
             );
         }
@@ -1161,30 +1266,35 @@ fn headings(
 
 /// Draws the button that opens the filter of `column` at `at`, and the filter while it is open:
 /// a box to tick for each of `offered`, the values the column has among the commands that could
-/// be listed, with how many of them have it. A value is in `hidden` while its box is not
-/// ticked. The button is filled in while the filter leaves anything out.
+/// be listed, with how many of them have it. Above the boxes, where they are in view however
+/// many values there are, "Select all" ticks every box and "Clear" unticks every one, so that
+/// one tick after it lists one value alone. The button is filled in while the filter is in
+/// force.
 fn filter_button(
     ui: &mut egui::Ui,
     at: egui::Rect,
     column: Col,
-    hidden: &mut BTreeSet<String>,
+    filter: &mut Filter,
     offered: &BTreeMap<String, usize>,
 ) {
     let id = ui.id().with(("recent-filter", column as usize));
-    let left_out = hidden.len();
+    let left_out = filter.left_out(offered);
+    let in_force = filter.in_force();
     let response = ui
         .interact(at, id, egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("click to choose which of these are listed");
     response.widget_info(|| {
         let label = match left_out {
+            // every box is ticked, and what turns up later is still left out
+            0 if in_force => format!("Filter {}: only what is ticked", column.title()),
             0 => format!("Filter {}", column.title()),
             left_out => format!("Filter {}: {left_out} left out", column.title()),
         };
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
     });
     let visuals = ui.visuals();
-    let (fill, ink) = if left_out > 0 {
+    let (fill, ink) = if in_force {
         (visuals.selection.bg_fill, visuals.selection.stroke.color)
     } else if response.hovered() {
         (
@@ -1206,11 +1316,26 @@ fn filter_button(
     egui::Popup::menu(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            // a value that is left out stays on offer while no command has it
-            let values: BTreeSet<&String> = offered.keys().chain(hidden.iter()).collect();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(filter.in_force(), egui::Button::new("Select all"))
+                    .clicked()
+                {
+                    filter.select_all();
+                }
+                ui.separator();
+                let any_ticked = offered.keys().any(|value| filter.lists(value));
+                if ui
+                    .add_enabled(any_ticked, egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    filter.clear(offered.keys());
+                }
+            });
+            ui.separator();
             let mut ticked = Vec::new();
-            for value in values {
-                let mut listed = !hidden.contains(value);
+            for value in filter.boxes(offered) {
+                let mut listed = filter.lists(value);
                 let name = if value.is_empty() { BLANK } else { value };
                 let commands = offered.get(value).copied().unwrap_or(0);
                 if ui
@@ -1222,17 +1347,10 @@ fn filter_button(
             }
             for (value, listed) in ticked {
                 if listed {
-                    hidden.remove(&value);
+                    filter.tick(value);
                 } else {
-                    hidden.insert(value);
+                    filter.untick(value, offered.keys());
                 }
-            }
-            ui.separator();
-            if ui
-                .add_enabled(!hidden.is_empty(), egui::Button::new("Show all"))
-                .clicked()
-            {
-                hidden.clear();
             }
         });
 }
@@ -1754,6 +1872,10 @@ pub struct Chooser {
     /// The record of commands to ask for the commands that have no log on this machine, for a
     /// chooser that a test draws. `None` asks the record this build has, if it has one.
     elsewhere: Option<remote::Source>,
+    /// The settings that say how many commands the record is asked for at most, for a chooser
+    /// that a test draws: no test changes the settings of its process. `None` goes by the
+    /// settings in use.
+    settings: Option<fn() -> config::Settings>,
     /// What the chooser last would not do because a program that drives the window asked for
     /// it: a search of everyone's commands, or a file dialog.
     refused: Option<Refused>,
@@ -1798,6 +1920,22 @@ impl Chooser {
         self
     }
 
+    /// The same chooser, going by what `settings` gives each time the list is read, in place
+    /// of the settings in use.
+    pub fn going_by(mut self, settings: fn() -> config::Settings) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// Takes up a save in the Preferences window. A list that was asked for another number
+    /// of commands than the settings now say is forgotten, as Refresh has it forgotten: a
+    /// save is a person's, so the record of commands is asked again.
+    pub(super) fn take_up(&mut self, ctx: &egui::Context, saved: &super::prefs_ui::Applied) {
+        if saved.now.max_listed != saved.before.max_listed {
+            self.forget(ctx);
+        }
+    }
+
     /// The same chooser with a file dialog up, for a test: `dialog` yields what is picked in
     /// it, or `None` when it is cancelled.
     pub fn with_dialog_up(mut self, dialog: mpsc::Receiver<Option<PathBuf>>) -> Self {
@@ -1807,7 +1945,9 @@ impl Chooser {
 }
 
 /// The commands to list, read the first time they are asked for: see [`Chooser::recent`].
-/// `given` is the record of commands a test has the chooser ask.
+/// `given` is the record of commands a test has the chooser ask, and `settings` the settings a
+/// test has it go by: they say how many commands the record is asked for at most, as the
+/// settings in use do where no test gives any.
 ///
 /// Asking the record is a person's to cause. A list that is read while the window is in the
 /// hands of a program that drives it is of this machine's logs, and says so. So is one that
@@ -1816,6 +1956,7 @@ fn listed<'a>(
     ctx: &egui::Context,
     recent: &'a mut Option<RecentList>,
     given: Option<remote::Source>,
+    settings: Option<fn() -> config::Settings>,
     root: &Path,
     for_a_program: bool,
 ) -> &'a mut RecentList {
@@ -1829,7 +1970,9 @@ fn listed<'a>(
                 driver::may(ctx, Outside::AskRecord).map(|()| record)
             }
         });
-        let mut list = RecentList::read(root, asked.and_then(Result::ok));
+        let limit =
+            settings.map_or_else(config::max_listed, |settings| settings().commands.listed());
+        let mut list = RecentList::read(root, asked.and_then(Result::ok), limit);
         list.unasked = asked.and_then(Result::err);
         list
     })
@@ -1965,6 +2108,7 @@ fn start_page(chooser: &mut Chooser, root: &Path, ui: &mut egui::Ui) -> Option<R
         ui.ctx(),
         &mut chooser.recent,
         chooser.elsewhere,
+        chooser.settings,
         root,
         for_a_program,
     );
@@ -2072,8 +2216,11 @@ pub fn empty_screen(
         }
     });
     super::help_menu::window(&ctx, config::native_popups(), None);
-    // A save puts the settings in use, and this window keeps none of its own to take them up.
-    super::prefs_ui::window(&ctx, config::native_popups());
+    // A save puts the settings in use, and this window keeps none of its own to take them up:
+    // only its list, which was asked for as many commands as the settings said then.
+    if let Some(saved) = super::prefs_ui::window(&ctx, config::native_popups()) {
+        chooser.take_up(&ctx, &saved);
+    }
     req
 }
 
@@ -2202,6 +2349,7 @@ fn show_chooser(
         ui.ctx(),
         &mut chooser.recent,
         chooser.elsewhere,
+        chooser.settings,
         root,
         for_a_program,
     );
@@ -2255,7 +2403,9 @@ fn show_chooser(
             {
                 match driver::may(ui.ctx(), Outside::AskRecord) {
                     Ok(()) => {
-                        let everyone = remote::Query::everyone(typed);
+                        // as many as the list itself was asked for
+                        let limit = elsewhere.mine.query.limit;
+                        let everyone = remote::Query::everyone(typed).at_most(limit);
                         elsewhere.search = Some(Asked::start(elsewhere.source, everyone));
                         chooser.refused = None;
                     }
@@ -2317,7 +2467,8 @@ fn show_chooser(
                     says.push_str(enter);
                 }
                 ui.weak(says);
-                widgets::info(ui, "what a search finds", SEARCHED_BY);
+                let more = list_says_more(elsewhere.mine.query.limit);
+                widgets::info(ui, "what a search finds", &more);
             }
             None if matches!(&list.logs, Ok(logs) if !logs.is_empty()) => {
                 ui.weak(THIS_CHECKOUT);
@@ -3039,6 +3190,105 @@ mod tests {
         assert_eq!(says("an id", true, No, true), Some("Enter opens it"));
     }
 
+    /// A record answers with as many commands as it is asked for at most, the newest first.
+    /// A list that got that many has only the newest of what there is, and says so: nobody is
+    /// to look in it for a command that it cannot have.
+    #[test]
+    fn a_list_that_has_only_the_newest_commands_says_so() {
+        let commands = |n: usize| -> Vec<remote::Command> {
+            (0..n)
+                .map(|i| elsewhere(&format!("id-{i}"), "me", "devvm7.example.com"))
+                .collect()
+        };
+        let with = |mine: Asked, search: Option<Asked>| Elsewhere {
+            source: |_, _| Ok(remote::Found::default()),
+            mine,
+            search,
+        };
+        let mine = |limit: usize, answered_with: usize| {
+            answered(
+                remote::Query::mine().at_most(limit),
+                commands(answered_with),
+            )
+        };
+        // fewer than were asked for: that is all of them
+        let all = with(mine(3, 2), None);
+        assert_eq!(
+            all.says(""),
+            "your commands of the last 7 days, on every machine"
+        );
+        assert_eq!(all.says("x"), "your commands that have this text");
+        // as many as were asked for: the record has more
+        let newest = with(mine(3, 3), None);
+        assert_eq!(
+            newest.says(""),
+            "your newest 3 commands of the last 7 days, on every machine"
+        );
+        assert_eq!(
+            newest.says("x"),
+            "those of your newest 3 commands that have this text"
+        );
+        // a number of four digits is written as people write it
+        assert_eq!(
+            with(mine(1000, 1000), None).says(""),
+            "your newest 1,000 commands of the last 7 days, on every machine"
+        );
+        // while the answer is on its way the list has none of them, and says that instead
+        let asking = with(
+            Asked::start(
+                |_, _| Ok(remote::Found::default()),
+                remote::Query::mine().at_most(0),
+            ),
+            None,
+        );
+        assert_eq!(
+            asking.says(""),
+            "asking for your commands on every machine\u{2026}"
+        );
+
+        // what a search found, the same way
+        let search = |limit: usize, answered_with: usize| {
+            answered(
+                remote::Query::everyone("x").at_most(limit),
+                commands(answered_with),
+            )
+        };
+        assert_eq!(
+            with(mine(3, 0), Some(search(3, 2))).says("x"),
+            "2 of everyone's commands of the last 7 days"
+        );
+        assert_eq!(
+            with(mine(3, 0), Some(search(3, 3))).says("x"),
+            "the newest 3 found in everyone's commands of the last 7 days"
+        );
+    }
+
+    /// The list asks the record for as many commands as it is told to, of the asker's own and
+    /// of what a search finds; and its "i" says how many that is, and where it is set.
+    #[test]
+    fn the_list_asks_the_record_for_as_many_commands_as_it_is_told() {
+        let nowhere = crate::temp_path("no-checkout-to-list");
+        std::fs::create_dir_all(&nowhere).unwrap();
+        let record: remote::Source = |_, _| Ok(remote::Found::default());
+        let list = RecentList::read(&nowhere, Some(record), 250);
+        std::fs::remove_dir_all(&nowhere).unwrap();
+        let mine = &list.elsewhere.as_ref().expect("the record is asked").mine;
+        assert_eq!(
+            mine.query,
+            remote::Query::mine().at_most(250),
+            "the asker's own commands, and no more of them than the list was told"
+        );
+
+        assert_eq!(
+            list_says_more(1000),
+            format!(
+                "{SEARCHED_BY} The list asks for 1,000 commands at most, the newest first: \
+                 View \u{2192} Preferences sets how many."
+            )
+        );
+        assert!(list_says_more(250).contains("asks for 250 commands at most"));
+    }
+
     #[test]
     fn a_search_says_who_its_words_were_read_as() {
         let person = |login: &str, name: &str| remote::Person {
@@ -3051,27 +3301,27 @@ mod tests {
         };
         let one = named(vec![person("sperson", "Some Person")]);
         let theirs = || vec![elsewhere("theirs", "sperson", "devvm9.example.com")];
+        let found_says = |found: remote::Found| {
+            found_says(&Asked {
+                found,
+                ..answered(remote::Query::everyone("some person"), Vec::new())
+            })
+        };
         assert_eq!(
-            found_says(
-                &remote::Found {
-                    commands: theirs(),
-                    named: vec![one.clone()],
-                    names_unread: None,
-                },
-                7
-            ),
+            found_says(remote::Found {
+                commands: theirs(),
+                named: vec![one.clone()],
+                names_unread: None,
+            }),
             "1 of everyone's commands of the last 7 days; \"some person\" was read as Some \
              Person (sperson)"
         );
         assert_eq!(
-            found_says(
-                &remote::Found {
-                    commands: Vec::new(),
-                    named: vec![one],
-                    names_unread: None,
-                },
-                7
-            ),
+            found_says(remote::Found {
+                commands: Vec::new(),
+                named: vec![one],
+                names_unread: None,
+            }),
             "nothing found in everyone's commands of the last 7 days; \"some person\" was read \
              as Some Person (sperson)",
             "the name was understood: it is the person who ran nothing"
@@ -3096,14 +3346,11 @@ mod tests {
         );
 
         assert_eq!(
-            found_says(
-                &remote::Found {
-                    commands: theirs(),
-                    named: Vec::new(),
-                    names_unread: Some("no answer in 15 seconds".to_owned()),
-                },
-                7
-            ),
+            found_says(remote::Found {
+                commands: theirs(),
+                named: Vec::new(),
+                names_unread: Some("no answer in 15 seconds".to_owned()),
+            }),
             "1 of everyone's commands of the last 7 days; names were not looked up: no answer \
              in 15 seconds",
             "the words were still looked for as text, and the list says what was not done"
@@ -3274,7 +3521,7 @@ mod tests {
         );
 
         let mut filters = Filters::default();
-        filters.hidden[command].insert("build".to_owned());
+        filters.columns[command].hidden.insert("build".to_owned());
         let tests = found("", &filters);
         assert_eq!(commands(&tests), ["test"]);
         assert_eq!(tests.left_out, 2);
@@ -3299,7 +3546,7 @@ mod tests {
         };
         assert_eq!(log, PathBuf::from("/tmp/test.pb.zst"));
 
-        filters.hidden[outcome].insert(String::new());
+        filters.columns[outcome].hidden.insert(String::new());
         let none = found("", &filters);
         assert!(none.rows.is_empty());
         assert_eq!(none.left_out, 3, "the two filters leave out every command");
@@ -3311,6 +3558,75 @@ mod tests {
             all_left_out(1),
             "the filters on the headings leave out the one command"
         );
+    }
+
+    /// A filter lists whatever it does not name, so a kind of command that turns up later is
+    /// listed. Once no box is left ticked, by "Clear" or one box at a time, what is ticked
+    /// after that is listed alone: a kind that turns up later is not. "Select all" lists
+    /// everything again, now and later.
+    #[test]
+    fn what_is_ticked_once_no_box_was_left_ticked_is_listed_alone() {
+        let offered: BTreeMap<String, usize> = [("build".to_owned(), 2), ("test".to_owned(), 1)]
+            .into_iter()
+            .collect();
+        let build = || "build".to_owned();
+        let test = || "test".to_owned();
+
+        // One box unticked: the rest is listed, and so is what turns up later.
+        let mut filter = Filter::default();
+        assert!(!filter.in_force());
+        filter.untick(test(), offered.keys());
+        assert!(filter.in_force());
+        assert!(filter.lists("build") && !filter.lists("test"));
+        assert!(
+            filter.lists("audit"),
+            "a kind that turns up later is listed"
+        );
+        assert_eq!(filter.left_out(&offered), 1);
+
+        // "Clear": nothing is listed, and one tick lists one value alone, now and later.
+        let mut filter = Filter::default();
+        filter.clear(offered.keys());
+        assert!(!filter.lists("build") && !filter.lists("test"));
+        assert_eq!(filter.left_out(&offered), 2);
+        filter.tick(build());
+        assert!(filter.lists("build") && !filter.lists("test"));
+        assert!(
+            !filter.lists("audit"),
+            "a kind that turns up later is not listed"
+        );
+        let mut later = offered.clone();
+        later.insert("audit".to_owned(), 1);
+        assert_eq!(
+            filter.left_out(&later),
+            2,
+            "its box is there, and not ticked"
+        );
+        // Ticked beside the rest, it is listed.
+        filter.tick("audit".to_owned());
+        assert!(filter.lists("audit"));
+
+        // Unticking the boxes one at a time comes to the same as "Clear".
+        let mut by_hand = Filter::default();
+        by_hand.untick(test(), offered.keys());
+        by_hand.untick(build(), offered.keys());
+        by_hand.tick(build());
+        assert!(by_hand.lists("build") && !by_hand.lists("test"));
+        assert!(!by_hand.lists("audit"));
+
+        // With every box ticked again by hand, what is ticked is still listed alone.
+        let mut all = Filter::default();
+        all.clear(offered.keys());
+        all.tick(build());
+        all.tick(test());
+        assert_eq!(all.left_out(&offered), 0);
+        assert!(all.in_force(), "what turns up later is still left out");
+        assert!(!all.lists("audit"));
+
+        // "Select all" lists everything again, now and later.
+        all.select_all();
+        assert!(!all.in_force());
+        assert!(all.lists("build") && all.lists("test") && all.lists("audit"));
     }
 
     #[test]
@@ -3545,7 +3861,7 @@ mod tests {
     fn the_latest_tile_says_why_it_has_no_command() {
         let nowhere = crate::temp_path("no-checkout-for-a-tile");
         std::fs::create_dir_all(&nowhere).unwrap();
-        let mut list = RecentList::read(&nowhere, None);
+        let mut list = RecentList::read(&nowhere, None, config::BUILTIN_LISTED);
         std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(no_latest(&list), NO_LATEST_HERE);
         // a record of commands can still answer with commands to list
@@ -3839,7 +4155,7 @@ mod tests {
     fn outside_a_checkout_the_list_says_what_to_do_instead() {
         let nowhere = crate::temp_path("not-a-checkout");
         std::fs::create_dir_all(&nowhere).unwrap();
-        let list = RecentList::read(&nowhere, None);
+        let list = RecentList::read(&nowhere, None, config::BUILTIN_LISTED);
         std::fs::remove_dir_all(&nowhere).unwrap();
         assert_eq!(list.logs.err().as_deref(), Some(NO_CHECKOUT));
     }
@@ -3856,14 +4172,14 @@ mod tests {
         let driver = Driver::holding(&ctx);
 
         let mut recent = None;
-        let list = listed(&ctx, &mut recent, Some(record), &nowhere, false);
+        let list = listed(&ctx, &mut recent, Some(record), None, &nowhere, false);
         assert_eq!(list.unasked, Some(Refused(Outside::AskRecord)));
         assert!(list.elsewhere.is_none(), "the record was not asked");
 
         // Read again out of the program's hands, as a person's Refresh has it read.
         driver.let_go();
         let mut recent = None;
-        let list = listed(&ctx, &mut recent, Some(record), &nowhere, false);
+        let list = listed(&ctx, &mut recent, Some(record), None, &nowhere, false);
         assert_eq!(list.unasked, None);
         assert!(list.elsewhere.is_some(), "the record is asked for a person");
     }
@@ -3936,6 +4252,71 @@ mod tests {
         chooser.forget(&ctx);
         assert!(frame(&mut chooser, Vec::new()).is_none());
         assert_eq!(asked(&chooser), (true, None));
+    }
+
+    /// A save in the Preferences window that changes how many commands the list asks for has
+    /// the list forgotten as a person's Refresh does: a program is refused a save. A list that
+    /// a program's press had forgotten asks the record again after it. A save of another
+    /// setting leaves the list as it is.
+    #[test]
+    fn a_saved_number_of_commands_has_the_list_forgotten_as_a_persons_refresh_does() {
+        use crate::gui::driver::Driver;
+        use crate::gui::prefs_ui::Applied;
+        use crate::prefs::Prefs;
+
+        let nowhere = crate::temp_path("saved-number-here");
+        let record: remote::Source = |_, _| Ok(remote::Found::default());
+        let ctx = egui::Context::default();
+        let mut chooser = Chooser::default().asking(record);
+        let frame = |chooser: &mut Chooser| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                empty_screen(chooser, None, &nowhere, ui);
+            });
+            out.textures_delta.clear();
+        };
+        let asked = |chooser: &Chooser| {
+            let list = chooser.recent.as_ref().expect("the list is read");
+            (list.elsewhere.is_some(), list.unasked)
+        };
+
+        // Forgotten in a program's hands, and read again once the window is the person's.
+        let driver = Driver::holding(&ctx);
+        chooser.forget(&ctx);
+        driver.let_go();
+        frame(&mut chooser);
+        assert_eq!(asked(&chooser), (false, Some(Refused(Outside::AskRecord))));
+
+        let before = Prefs::of(&config::Settings::builtin());
+        let saved = |now: Prefs| Applied {
+            before,
+            now,
+            recolored: false,
+        };
+        chooser.take_up(
+            &ctx,
+            &saved(Prefs {
+                cache_max_gb: 5.0,
+                ..before
+            }),
+        );
+        assert!(
+            chooser.recent.is_some(),
+            "another setting is saved, and the list is left as it is"
+        );
+        chooser.take_up(
+            &ctx,
+            &saved(Prefs {
+                max_listed: 20,
+                ..before
+            }),
+        );
+        assert!(chooser.recent.is_none(), "the list is forgotten");
+        frame(&mut chooser);
+        assert_eq!(
+            asked(&chooser),
+            (true, None),
+            "the person's save has the record asked, as the person's Refresh does"
+        );
     }
 
     /// The start page's tile and the button beside the box both ask for the file dialog
@@ -4128,7 +4509,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut list = RecentList::read(&checkout, None);
+        let mut list = RecentList::read(&checkout, None, config::BUILTIN_LISTED);
         let ctx = egui::Context::default();
         let deadline = Instant::now() + Duration::from_secs(60);
         while list.reading.is_some() {

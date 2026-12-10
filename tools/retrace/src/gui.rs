@@ -2621,6 +2621,10 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     );
     if let Some(applied) = prefs_ui::window(ctx, app.native_popups) {
         app.take_up(&applied);
+        if let Some(chooser) = &mut app.open.chooser {
+            // the list on screen was asked for as many commands as the settings said then
+            chooser.take_up(ctx, &applied);
+        }
     }
     if app.command_view.actions.is_none() {
         panels::show_panels(app, ctx);

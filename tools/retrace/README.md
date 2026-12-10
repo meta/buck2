@@ -131,7 +131,10 @@ how it ended and how long it took, its Command ID, its targets and mode, the siz
 log and the directory it was started in. A command of the last hour is told by how long
 ago it started, and any other by its day and time. Its options are left out of the table. A click
 on a heading puts the table in that column's order. The button beside the Command and
-Outcome headings chooses which of their values are listed. Commands
+Outcome headings chooses which of their values are listed. In its box, **Select all**
+ticks every value and **Clear** unticks every one, so that one tick after it lists that
+value alone: a value that turns up later is then left out too, until **Select all**.
+Commands
 buck2 runs for its own housekeeping, such as `clean-stale`, are left out until the box
 searches for them.
 Typing in the box above the table narrows it to the commands the text is found in,
@@ -143,7 +146,10 @@ instead of opening the newest command when that command ran no actions.
 
 A build of retrace that has a record of commands to ask lists more than this checkout's logs.
 The table also has the commands you ran in the last week that have no log in this checkout,
-on any machine, each with its machine and checkout under "Started in". There, **Enter** in
+on any machine, each with its machine and checkout under "Started in". It asks the record
+for the newest 1,000 of them, unless the Preferences, or `[commands] max_listed` in the
+settings file, say another number; a list that got as many as it asked for says that these
+are the newest. A search is asked for as many. There, **Enter** in
 the box searches everyone's commands for the words in it: in the command line, or as the
 user, the machine or the Command ID. The line above the table says what the table shows and
 what Enter does next: once the table shows what a search found, Enter opens the one command
@@ -394,8 +400,9 @@ library. A build that was given its source revision at compile time, in
 
 **View → Preferences…** sets what people change most: the color scheme, the
 height of a timeline row, whether the in-flight strip and the lane gutter are
-drawn, whether popups open inside the main window, and the size limit of the
-local cache. **Save** writes them to the settings file and puts them in use at
+drawn, whether popups open inside the main window, the size limit of the
+local cache, and how many commands the list asks for. **Save** writes them to
+the settings file and puts them in use at
 once. It changes only the lines that say those settings and leaves the rest of
 the file, comments too, as it is. A file that is written in a way it cannot
 change safely is left alone, and the window then says what to change in it by
@@ -425,6 +432,20 @@ config directory (`~/.config/retrace/` on Linux,
 Without a `build` setting, a Meta build links to the Buck UI and an
 open-source build shows no link.
 
+A section or a key that retrace does not know is not used, and the rest of the file
+is. Retrace names it in a warning when it starts, and the Preferences window lists it.
+A mistyped name is told the same way, and so is a number outside what its setting
+takes, in place of which the built-in one is used. A file that is not TOML, or that
+gives a setting a value of the wrong kind, is refused whole, with the reason.
+
+A retrace from before `[commands]` was a setting is stricter: it refuses a whole file
+that has `[commands]` in it, or anything else it does not know, and goes by its
+built-in settings, the size limit of the local cache included. The next command it
+opens can then remove commands from a cache that the file allowed to be larger. If
+such an older retrace still runs on the machine, give one of the two a settings file
+of its own: start it with `RETRACE_CONFIG` set to the path of a file, and keep
+`[commands]` out of the file that the older one reads.
+
 There is a ready-made palette for colour vision deficiency. People who cannot
 tell certain colours apart can still tell its colours apart:
 
@@ -441,6 +462,11 @@ The size limit of the local cache, in GiB (0 is no limit):
 
     [cache]
     max_gb = 10
+
+The most commands that the list asks a record of commands for, from 10 to 5000:
+
+    [commands]
+    max_listed = 1000
 
 For headless action evidence, use `--json=action-detail --action=EXACT_NAME`
 or `--action=action:N` with a selected trace action index. It reads one bounded

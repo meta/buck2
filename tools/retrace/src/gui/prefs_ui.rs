@@ -29,6 +29,10 @@ pub const TITLE: &str = "Preferences";
 /// What the View menu calls the item that opens the window.
 pub const ITEM: &str = "Preferences\u{2026}";
 
+/// What the window calls the box for how many commands the list asks a record of commands
+/// for.
+pub const ASK_FOR: &str = "Ask for at most";
+
 /// Where the window saves, and what puts the saved settings in use.
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -82,10 +86,13 @@ struct Shown {
     target: Target,
     /// What the settings file said when the window was opened, or why it cannot be saved to.
     before: Result<Prefs, String>,
+    /// What the settings file says that is not used, a line for each.
+    unused: Vec<String>,
     scheme: Scheme,
-    /// The two numbers as they are typed.
+    /// The numbers as they are typed.
     row_height: String,
     cache_max_gb: String,
+    max_listed: String,
     in_flight_strip: bool,
     lane_gutter: bool,
     popups_inside: bool,
@@ -103,12 +110,19 @@ impl Shown {
         let prefs = before
             .clone()
             .unwrap_or_else(|_| Prefs::of(&Settings::builtin()));
+        let unused = target
+            .file
+            .as_deref()
+            .map(prefs::unused)
+            .unwrap_or_default();
         let mut shown = Self {
             target,
             before,
+            unused,
             scheme: prefs.scheme,
             row_height: String::new(),
             cache_max_gb: String::new(),
+            max_listed: String::new(),
             in_flight_strip: false,
             lane_gutter: false,
             popups_inside: false,
@@ -122,6 +136,7 @@ impl Shown {
         self.scheme = prefs.scheme;
         self.row_height = prefs.row_height.to_string();
         self.cache_max_gb = prefs.cache_max_gb.to_string();
+        self.max_listed = prefs.max_listed.to_string();
         self.in_flight_strip = prefs.concurrency_strip;
         self.lane_gutter = prefs.lane_gutter;
         self.popups_inside = prefs.popups_inside;
@@ -156,6 +171,16 @@ impl Shown {
                 let says = "The cache limit is a number of GiB, 0 or more.".to_owned();
                 about_a_comma(says, &self.cache_max_gb)
             })?;
+        let listed = config::LISTED_MIN..=config::LISTED_MAX;
+        let max_listed = whole_number(&self.max_listed)
+            .filter(|most| listed.contains(most))
+            .ok_or_else(|| {
+                format!(
+                    "The most commands to ask for is a whole number from {} to {}.",
+                    config::LISTED_MIN,
+                    config::LISTED_MAX
+                )
+            })?;
         Ok(Prefs {
             scheme: self.scheme,
             row_height,
@@ -163,6 +188,7 @@ impl Shown {
             lane_gutter: self.lane_gutter,
             popups_inside: self.popups_inside,
             cache_max_gb,
+            max_listed,
         })
     }
 }
@@ -175,6 +201,39 @@ fn about_a_comma(says: String, typed: &str) -> String {
     } else {
         says
     }
+}
+
+/// The whole number that `typed` says, with or without a comma before each three of its last
+/// digits: the list of commands writes "1,000".
+fn whole_number(typed: &str) -> Option<usize> {
+    let typed = typed.trim();
+    let Some((first, rest)) = typed.split_once(',') else {
+        return typed.parse().ok();
+    };
+    let digits = |group: &str| !group.is_empty() && group.bytes().all(|b| b.is_ascii_digit());
+    let threes = rest
+        .split(',')
+        .all(|group| group.len() == 3 && digits(group));
+    if !(digits(first) && first.len() <= 3 && threes) {
+        return None;
+    }
+    typed.replace(',', "").parse().ok()
+}
+
+/// What the window says above the lines of the settings file that are not used.
+pub const NOT_USED: &str = "The settings file says things that this retrace does not use:";
+
+/// How big the window is when it opens. It is taller by the room that the lines of what is
+/// not used take, and by the room for why nothing can be set, so that the buttons under them
+/// are in view.
+fn size(shown: &Shown) -> [f32; 2] {
+    let unused = match shown.unused.len() {
+        0 => 0.0,
+        lines => 28.0 + 40.0 * lines as f32,
+    };
+    // said in three lines at most, with a space under them
+    let why = if shown.before.is_err() { 60.0 } else { 0.0 };
+    [470.0, 520.0 + why + unused]
 }
 
 fn shown_id() -> egui::Id {
@@ -242,7 +301,8 @@ pub fn window(ctx: &egui::Context, native: bool) -> Option<Applied> {
     let mut shown: Shown = ctx.data(|data| data.get_temp(shown_id()))?;
     let mut open = true;
     let mut applied = None;
-    widgets::popup(ctx, native, TITLE, TITLE, &mut open, [470.0, 440.0], |ui| {
+    let size = size(&shown);
+    widgets::popup(ctx, native, TITLE, TITLE, &mut open, size, |ui| {
         applied = contents(ui, &mut shown);
     });
     if open {
@@ -293,6 +353,17 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
             "Over the limit, the commands used least recently are removed when a command is \
              opened.",
         );
+        part(ui, "List of commands");
+        let listed = format!(
+            "commands, from {} to {}",
+            config::LISTED_MIN,
+            config::LISTED_MAX
+        );
+        number(ui, ASK_FOR, &mut shown.max_listed, &listed);
+        ui.weak(
+            "Your newest commands of the last week, on every machine, where this retrace has \
+             a record of commands to ask. A search is asked for as many.",
+        );
     });
     let wanted = shown.wanted();
     if wanted != asked {
@@ -319,6 +390,13 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
         });
     }
     ui.weak("The file sets more than this window: Help \u{2192} Settings has the rest.");
+    if !shown.unused.is_empty() {
+        ui.add_space(4.0);
+        ui.label(NOT_USED);
+        for unused in &shown.unused {
+            ui.label(unused);
+        }
+    }
 
     let unchanged = match (&shown.before, &wanted) {
         (Ok(before), Ok(wanted)) => before == wanted,
@@ -354,6 +432,7 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
                     });
                     (shown.target.install)(settings);
                     shown.before = Ok(now);
+                    shown.unused = prefs::unused(file);
                     shown.show(&now);
                     shown.saved = Some(Ok(()));
                 }
@@ -390,4 +469,29 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
         }
     }
     applied
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_whole_number_is_read_with_or_without_its_commas() {
+        for (typed, number) in [
+            ("1000", 1000),
+            ("1,000", 1000),
+            (" 2,500 ", 2500),
+            ("10", 10),
+            ("0", 0),
+            ("1,234,567", 1_234_567),
+        ] {
+            assert_eq!(whole_number(typed), Some(number), "{typed}");
+        }
+        for typed in [
+            "", ",", "1,00", "10,00", "1,0000", ",100", "1000,000", "1,,000", "1,000,", "1.000",
+            "1 000", "-1,000", "1,0a0", "many", "2.5",
+        ] {
+            assert_eq!(whole_number(typed), None, "{typed}");
+        }
+    }
 }

@@ -317,8 +317,9 @@ pub fn popup(
             window
         };
         // Keep the detail lanes, overview footer, CP controls, a help
-        // page's first screen and the button that starts a run visible on
-        // first open in embedded/fullscreen mode as in native mode.
+        // page's first screen, the button that starts a run and the one
+        // that saves the preferences visible on first open in
+        // embedded/fullscreen mode as in native mode.
         let window = if matches!(
             key,
             "detail"
@@ -326,6 +327,7 @@ pub fn popup(
                 | "Critical path (dependency graph)"
                 | "Help"
                 | super::rerun_ui::TITLE
+                | super::prefs_ui::TITLE
         ) {
             window.default_height(size[1])
         } else {

@@ -41,6 +41,8 @@ pub struct Prefs {
     pub popups_inside: bool,
     /// The most the local cache may hold, in GiB. 0 is no limit.
     pub cache_max_gb: f64,
+    /// The most commands the list asks a record of commands for.
+    pub max_listed: usize,
 }
 
 impl Prefs {
@@ -57,6 +59,7 @@ impl Prefs {
                 .cache
                 .max_gb
                 .unwrap_or(config::BUILTIN_CACHE_MAX_GB),
+            max_listed: settings.commands.listed(),
         }
     }
 
@@ -108,6 +111,12 @@ impl Prefs {
             "cache",
             "max_gb",
             format!("{:?}", self.cache_max_gb),
+        );
+        set(
+            self.max_listed != before.max_listed,
+            "commands",
+            "max_listed",
+            self.max_listed.to_string(),
         );
         changes
     }
@@ -313,9 +322,10 @@ impl NotSaved {
     }
 }
 
-/// What a settings file says, as the Preferences window reads it. A file that does not exist
-/// says nothing: the built-in settings hold.
-fn on_file(file: &Path) -> Result<(String, Settings), NotSaved> {
+/// What a settings file says, as the Preferences window reads it: its text, the settings it
+/// comes to, and a line for each thing in it that is not used. A file that does not exist says
+/// nothing: the built-in settings hold.
+fn on_file(file: &Path) -> Result<(String, Settings, Vec<String>), NotSaved> {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -325,19 +335,38 @@ fn on_file(file: &Path) -> Result<(String, Settings), NotSaved> {
         }
         Err(e) => return Err(NotSaved::Unreadable(e.to_string())),
     };
-    // The first line of the error says where it is. The lines after it draw the place, which
-    // does not read in a sentence.
-    let (mut settings, _) = config::parse(&text).map_err(|e| {
-        let wrong = format!("{e:#}");
-        NotSaved::Faulty(wrong.lines().next().unwrap_or_default().to_owned())
-    })?;
+    let (mut settings, unused) =
+        config::parse(&text).map_err(|e| NotSaved::Faulty(in_a_sentence(&format!("{e:#}"))))?;
     settings.source = Some(file.to_owned());
-    Ok((text, settings))
+    Ok((text, settings, unused))
+}
+
+/// What `error`, the error of a settings file, says of where the error is, as it reads in a
+/// sentence. Its first line gives the line and column of text that is not TOML. Of a value of
+/// the wrong kind the first line says what is wrong, and the line after it names the setting:
+/// both are said. The lines that draw the place do not read in a sentence, and are left out.
+fn in_a_sentence(error: &str) -> String {
+    let mut lines = error.lines();
+    let first = lines.next().unwrap_or_default();
+    match lines.next().filter(|line| line.starts_with("in `")) {
+        Some(setting) => format!("{first}, {setting}"),
+        None => first.to_owned(),
+    }
 }
 
 /// The preferences that the settings file `file` holds.
 pub fn read(file: &Path) -> Result<Prefs, NotSaved> {
-    on_file(file).map(|(_, settings)| Prefs::of(&settings))
+    on_file(file).map(|(_, settings, _)| Prefs::of(&settings))
+}
+
+/// What the settings file `file` says that is not used, a line for each: a section or a key
+/// that this retrace does not know, a number that its setting cannot take. The preferences
+/// show the built-in setting in place of such a number. A file that cannot be read, or that
+/// has an error, has no such lines: [`read`] says what is wrong with it.
+pub fn unused(file: &Path) -> Vec<String> {
+    on_file(file)
+        .map(|(_, _, unused)| unused)
+        .unwrap_or_default()
 }
 
 /// Writes to the settings file `file` what makes `wanted` hold, of what differs from `before`,
@@ -346,7 +375,7 @@ pub fn read(file: &Path) -> Result<Prefs, NotSaved> {
 /// as it did: one that is not written as `edited` expects is left as it was.
 pub fn save(file: &Path, before: &Prefs, wanted: &Prefs) -> Result<Settings, NotSaved> {
     let changes = wanted.changes(before);
-    let (text, settings) = on_file(file)?;
+    let (text, settings, _) = on_file(file)?;
     if changes.is_empty() {
         return Ok(settings);
     }
@@ -546,12 +575,13 @@ mod tests {
                 lane_gutter: true,
                 popups_inside: false,
                 cache_max_gb: 10.0,
+                max_listed: 1000,
             }
         );
         let (said, _) = config::parse(
             "[colors]\nscheme = \"color-vision-deficiency\"\n[appearance]\nrow_height = 20\n\
              concurrency_strip = false\nlane_gutter = false\n[behavior]\nnative_popups = false\n\
-             [cache]\nmax_gb = 2.5\n",
+             [cache]\nmax_gb = 2.5\n[commands]\nmax_listed = 250\n",
         )
         .unwrap();
         assert_eq!(
@@ -563,6 +593,7 @@ mod tests {
                 lane_gutter: false,
                 popups_inside: true,
                 cache_max_gb: 2.5,
+                max_listed: 250,
             }
         );
     }
@@ -591,6 +622,7 @@ mod tests {
             lane_gutter: false,
             popups_inside: true,
             cache_max_gb: 0.0,
+            max_listed: 250,
         };
         assert_eq!(
             all.changes(&before),
@@ -602,6 +634,8 @@ mod tests {
                 change("appearance", "lane_gutter", "false"),
                 change("behavior", "native_popups", "false"),
                 change("cache", "max_gb", "0.0"),
+                // a whole number, and written as one
+                change("commands", "max_listed", "250"),
             ]
         );
         assert_eq!(
@@ -949,6 +983,38 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     }
 
+    /// A value of the wrong kind is an error of the whole file, as text that is not TOML is. The
+    /// person is told which setting has it: the file may be long, and a name that is not
+    /// known is no error to look for.
+    #[test]
+    fn a_value_of_the_wrong_kind_is_told_with_the_setting_that_has_it() {
+        let scratch = Scratch::new();
+        let text =
+            "[cache]\nmax_gb = 40\n[later]\nmost = 250\n[appearance]\nrow_height = \"tall\"\n";
+        let file = scratch.file(text);
+        let not_read = read(&file).unwrap_err();
+        assert_eq!(
+            not_read,
+            NotSaved::Faulty(
+                "invalid type: string \"tall\", expected f32, in `appearance.row_height`"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            not_read.says(),
+            "The settings file has an error, so it is left as it is: invalid type: string \
+             \"tall\", expected f32, in `appearance.row_height`. Put that right, or remove the \
+             file, and open Preferences again."
+        );
+        assert_eq!(unused(&file), Vec::<String>::new());
+        let wanted = Prefs {
+            cache_max_gb: 5.0,
+            ..builtin()
+        };
+        assert_eq!(save(&file, &builtin(), &wanted).unwrap_err(), not_read);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
     /// A file that cannot be read at all has no error to put right in it: it is said to be
     /// what it is.
     #[test]
@@ -1190,6 +1256,68 @@ mod tests {
         ] {
             assert!(!says_only(new, text, &taller), "{new}");
         }
+    }
+
+    /// A file that says what this retrace does not use is no file with an error: it is read,
+    /// what is not used is told, and a save leaves those lines as they are.
+    #[test]
+    fn what_a_file_says_that_is_not_used_is_told_and_is_saved_around() {
+        let scratch = Scratch::new();
+        let text = "[cache]\nmax_gb = 40\n\n# of a newer retrace\n[later]\nmost = 250\n\
+                    [commands]\nmax_listed = 7\n";
+        let file = scratch.file(text);
+        let before = read(&file).unwrap();
+        assert_eq!(
+            before,
+            Prefs {
+                cache_max_gb: 40.0,
+                max_listed: 1000,
+                ..builtin()
+            },
+            "the rest of the file holds, and the number that is not used is the built-in one"
+        );
+        let later = "this retrace knows no section `[later]` (it knows the sections colors, \
+                     appearance, behavior, links, cache, commands), so it is not used";
+        let seven = "[commands] max_listed: 7 is outside 10 to 5000, so it is not used";
+        assert_eq!(unused(&file), [later, seven]);
+
+        let wanted = Prefs {
+            row_height: 20.0,
+            ..before
+        };
+        let settings = save(&file, &before, &wanted).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{text}\n[appearance]\nrow_height = 20.0\n")
+        );
+        assert_eq!(settings.cache.max_gb, Some(40.0));
+        assert_eq!(
+            unused(&file),
+            [later, seven],
+            "what was not used is as it was"
+        );
+
+        let wanted = Prefs {
+            max_listed: 20,
+            ..wanted
+        };
+        let settings = save(&file, &Prefs::of(&settings), &wanted).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[cache]\nmax_gb = 40\n\n# of a newer retrace\n[later]\nmost = 250\n\
+             [commands]\nmax_listed = 20\n\n[appearance]\nrow_height = 20.0\n"
+        );
+        assert_eq!(settings.commands.listed(), 20);
+        assert_eq!(
+            unused(&file),
+            [later],
+            "the number is one the setting takes now"
+        );
+
+        // of a file with an error, `read` says what is wrong
+        let file = scratch.file("[cache\n");
+        assert_eq!(unused(&file), Vec::<String>::new());
+        assert!(matches!(read(&file), Err(NotSaved::Faulty(_))));
     }
 
     #[test]

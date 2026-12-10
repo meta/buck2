@@ -84,6 +84,38 @@ def aot_jvm_args(cache: JvmAotCacheInfo | None, mode: str = "on", training_outpu
         return args + ["-XX:AOTMode={}".format(mode), cmd_args(cache.cache, format = "-XX:AOTCache={}")]
     return args
 
+# JVM arguments shared by Ksp2Runner actions and `:ksp2_aot_test` so the AOT cache is trained,
+# verified, and mapped with identical flags (KSP2 runs deep Kotlin Analysis API recursion).
+KSP2_RUNNER_JVM_ARGS = ["-XX:-MaxFDLimit", "-Xss2m"]
+
+KSP2_RUNNER_MAIN_CLASS = "com.facebook.buck.jvm.kotlin.ksp.runner.Ksp2Runner"
+
+def jvm_tool_command(
+    launcher_runtime: JvmLauncherRuntimeInfo,
+    tool_jar: Artifact,
+    main_class: str,
+    jvm_args: list = [],
+    aot_cache: JvmAotCacheInfo | None = None,
+    aot_mode: str = "on",
+    training_output: str | None = None,
+) -> (cmd_args, dict[str, typing.Any]):
+    """
+    Command and environment to run `main_class` from `tool_jar` through `launcher_runtime`, with
+    `aot_cache` if given (or recording a new cache to `training_output`). The jar is passed via
+    `BUCK_CLASSPATH` so the JVM's own classpath stays empty and an AOT cache trained in one
+    action maps in any other.
+    """
+    command = cmd_args(
+        launcher_runtime.java,
+        jvm_args,
+        aot_jvm_args(aot_cache, aot_mode, training_output),
+        "-m",
+        launcher_runtime.main_module,
+        main_class,
+        hidden = tool_jar,
+    )
+    return command, {"BUCK_CLASSPATH": tool_jar}
+
 def in_aot_cache_arm(qualified_name: str, percent: int | None) -> bool:
     """
     Whether actions of the target `qualified_name` (`cell//path:name`, with or without a `[subtarget]`) get the AOT

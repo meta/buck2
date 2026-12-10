@@ -83,14 +83,18 @@ jvm_aot_cache = rule(
 def _jvm_aot_cache_test_impl(ctx: AnalysisContext) -> list[Provider]:
     launcher_runtime = ctx.attrs.launcher_runtime[JvmLauncherRuntimeInfo]
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
+    jvm_args = (
+        ctx.attrs.jvm_args
+        if ctx.attrs.jvm_args != None
+        else compiler_daemon_base_jvm_args(java_toolchain.java_runtime_version) + compiler_daemon_jdk_access_jvm_args(launcher_runtime)
+    )
 
     # `--dry-run` starts the JVM and loads the launcher's main class without running it. With
-    # `-XX:AOTMode=on`, the JVM exits non-zero if it cannot map the cache with the flags compiler daemons
-    # start with.
+    # `-XX:AOTMode=on`, the JVM exits non-zero if it cannot map the cache with the flags the tool
+    # starts with.
     command = cmd_args(
         launcher_runtime.java,
-        compiler_daemon_base_jvm_args(java_toolchain.java_runtime_version),
-        compiler_daemon_jdk_access_jvm_args(launcher_runtime),
+        jvm_args,
         aot_jvm_args(ctx.attrs.cache[JvmAotCacheInfo], "on"),
         "--dry-run",
         "-m",
@@ -111,13 +115,18 @@ def _jvm_aot_cache_test_impl(ctx: AnalysisContext) -> list[Provider]:
 
 jvm_aot_cache_test = rule(
     doc = """
-    Fails when a compiler daemon started from `launcher_runtime` cannot map the Java AOT cache `cache`. With a
+    Fails when a JVM started from `launcher_runtime` cannot map the Java AOT cache `cache`. With a
     `jvm_aot_cache` as `cache`, it also fails, at build time, on any change to the runtime image since training.
     """,
     impl = _jvm_aot_cache_test_impl,
     attrs = {
         "cache": attrs.dep(providers = [JvmAotCacheInfo]),
         "contacts": attrs.list(attrs.string(), default = []),
+        "jvm_args": attrs.option(
+            attrs.list(attrs.string()),
+            default = None,
+            doc = "JVM arguments for `--dry-run`. Defaults to the compiler daemon flags.",
+        ),
         "labels": attrs.list(attrs.string(), default = []),
         "launcher_runtime": attrs.dep(providers = [JvmLauncherRuntimeInfo]),
         "_java_toolchain": toolchains_common.java_for_android(),

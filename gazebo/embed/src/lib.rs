@@ -95,6 +95,11 @@
 //! generated `offset_of!` is checked in the crate it expands in; without it the struct fails to
 //! compile with a `Sized` error on the tail.
 //!
+//! A struct declared `#[repr(C)]` needs no nightly feature: its sized fields stay in the order
+//! written, padding included, and the tail follows the ends table. That is for a crate that
+//! builds on stable, or a struct whose field order matters; write the fields from the most
+//! aligned to the least to pack them as the compiler would.
+//!
 //! # Mutability
 //!
 //! Values are immutable in shape: nothing can grow, shrink or be reordered once emplaced. Sized

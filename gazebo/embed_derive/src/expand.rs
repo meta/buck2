@@ -150,6 +150,8 @@ struct Model {
     generics: Generics,
     fields: Vec<Field>,
     derives: Derives,
+    /// The struct is `#[repr(C)]`: its sized fields stay in the order written.
+    repr_c: bool,
 }
 
 impl Model {
@@ -166,6 +168,7 @@ impl Model {
         };
 
         let mut attrs = Vec::new();
+        let mut repr_c = false;
         for attr in input.attrs {
             if attr.path().is_ident("derive") {
                 return Err(Error::new_spanned(
@@ -176,10 +179,15 @@ impl Model {
                      hand with the generated accessors",
                 ));
             } else if attr.path().is_ident("repr") {
-                return Err(Error::new_spanned(
-                    &attr,
-                    "`#[embed]` structs have a layout of their own; remove the `repr` attribute",
-                ));
+                if !attr.parse_args::<Ident>().is_ok_and(|repr| repr == "C") {
+                    return Err(Error::new_spanned(
+                        &attr,
+                        "`#[embed]` structs have a layout of their own; the only `repr` they take \
+                         is `#[repr(C)]`, which keeps the sized fields in the order written",
+                    ));
+                }
+                repr_c = true;
+                attrs.push(attr);
             } else {
                 attrs.push(attr);
             }
@@ -242,6 +250,7 @@ impl Model {
             generics: input.generics,
             fields,
             derives,
+            repr_c,
         })
     }
 
@@ -404,8 +413,9 @@ impl Model {
             #(#statics,)*
             __embed_ends: [u32; #n],
         };
-        // The compiler lays out the sized fields; the tail's offset is asked of the tail itself
-        // (`offset_of_slice`), so no representation needs to be pinned.
+        // Without a `repr`, the compiler lays out the sized fields and the tail's offset is asked
+        // of the tail itself (`offset_of_slice`). `#[repr(C)]`, among `attrs`, puts the tail
+        // right after `__embed_ends`, the last sized field.
         quote! {
             #head
             #vis struct #ident #generics #where_clause {
@@ -511,6 +521,17 @@ impl Model {
     fn gen_accessors(&self) -> TokenStream {
         let ident = &self.ident;
         let (impl_generics, ty_generics, where_clause) = self.generics.split_for_impl();
+        // FIXME(jtbraun): Once `offset_of_slice` is stable, `offset_of!` of the tail works in
+        // every crate and the `repr(C)` branch can go.
+        let tail_offset = if self.repr_c {
+            let n = self.dynamic_fields().count();
+            quote! {
+                ::core::mem::offset_of!(#ident #ty_generics, __embed_ends)
+                    + ::core::mem::size_of::<[u32; #n]>()
+            }
+        } else {
+            quote!(::core::mem::offset_of!(#ident #ty_generics, __embed_tail))
+        };
         let accessors = self.dynamic_fields().enumerate().map(|(i, f)| {
             let Field {
                 attrs,
@@ -557,7 +578,7 @@ impl Model {
         quote! {
             #[automatically_derived]
             impl #impl_generics #ident #ty_generics #where_clause {
-                const __EMBED_TAIL_OFFSET: usize = ::core::mem::offset_of!(#ident #ty_generics, __embed_tail);
+                const __EMBED_TAIL_OFFSET: usize = #tail_offset;
                 const __EMBED_ENDS_OFFSET: usize = ::core::mem::offset_of!(#ident #ty_generics, __embed_ends);
 
                 #(#accessors)*

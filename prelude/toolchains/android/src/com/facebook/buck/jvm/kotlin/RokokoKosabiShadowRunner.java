@@ -79,6 +79,8 @@ public class RokokoKosabiShadowRunner {
 
   private static final String KOSABI_ABI_GEN_PLUGIN_PREFIX = "plugin:com.facebook.k2.jvm.abi.gen:";
   private static final String ENABLE_COMPOSE_ABI_EMULATION_NAME = "enableComposeAbiEmulation";
+  private static final String COMPOSE_PLUGIN_PATH_FRAGMENT = "compose-compiler-plugin";
+  static final int EXIT_REFUSAL = 3;
   private static final ImmutableSet<String> EXCLUDED_SHADOW_ABI_GEN_OPTIONS =
       ImmutableSet.of(
           "outputDir",
@@ -254,8 +256,8 @@ public class RokokoKosabiShadowRunner {
       }
 
       int exitCode = process.exitValue();
-      if (exitCode == 1) {
-        String refusal = readFirstDiagnosticLine(stderrFile, stdoutFile, "exit=1");
+      if (exitCode == EXIT_REFUSAL || exitCode == 1) {
+        String refusal = readFirstDiagnosticLine(stderrFile, stdoutFile, "exit=" + exitCode);
         return new ShadowResult(Status.REFUSED, nkMs, refusal, "");
       }
       if (exitCode != 0) {
@@ -359,6 +361,7 @@ public class RokokoKosabiShadowRunner {
     }
 
     boolean hasJdkFlag = false;
+    boolean hasComposePluginArg = false;
     for (String arg : request.extraArguments) {
       if (arg.isEmpty() || CompilerPluginUtils.VERBOSE.equals(arg)) {
         continue;
@@ -368,6 +371,10 @@ public class RokokoKosabiShadowRunner {
           || arg.equals("-no-jdk")
           || arg.startsWith("-no-jdk=")) {
         hasJdkFlag = true;
+      }
+      if (arg.startsWith(CompilerPluginUtils.X_PLUGIN_ARG)
+          && arg.contains(COMPOSE_PLUGIN_PATH_FRAGMENT)) {
+        hasComposePluginArg = true;
       }
       args.add(arg);
     }
@@ -383,9 +390,13 @@ public class RokokoKosabiShadowRunner {
     // Certify kotlinc 2.4.21 / LV 2.4 compatibility and forward all com.facebook.k2.jvm.abi.gen
     // options (excluding only runner-managed/internal shadow options) so rokoko-kosabi honors or
     // refuses the exact option set KotlincStep ran with.
+    // When extraArguments already carries `-Xplugin=...compose-compiler-plugin...`, rokoko-kosabi
+    // activates Compose ABI emulation directly from that flag and treats an explicit
+    // `enableComposeAbiEmulation` option as a duplicate (ComposeArgumentError::Repeated), so omit
+    // it in that case (matching plugin_oracle/run_plugin_oracle.sh).
     args.add("-P", KOTLINC_VERSION_OPTION);
     args.add("-P", CERTIFY_LV24_OPTION);
-    if (request.enableComposeAbiEmulation) {
+    if (request.enableComposeAbiEmulation && !hasComposePluginArg) {
       args.add("-P", COMPOSE_ABI_EMULATION_OPTION);
     }
     for (String rawOption : request.kosabiJvmAbiGenOptions) {
@@ -401,7 +412,8 @@ public class RokokoKosabiShadowRunner {
       if (EXCLUDED_SHADOW_ABI_GEN_OPTIONS.contains(name)) {
         continue;
       }
-      if (request.enableComposeAbiEmulation && ENABLE_COMPOSE_ABI_EMULATION_NAME.equals(name)) {
+      if ((request.enableComposeAbiEmulation || hasComposePluginArg)
+          && ENABLE_COMPOSE_ABI_EMULATION_NAME.equals(name)) {
         continue;
       }
       args.add("-P", KOSABI_ABI_GEN_PLUGIN_PREFIX + option);

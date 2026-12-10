@@ -586,6 +586,82 @@ public class RokokoKosabiShadowRunnerTest {
     assertFalse(result.formatExtras().contains("\\"));
   }
 
+  @Test
+  public void structuredRefusalExitCodeThreeReportsRefusedAndExitTwoReportsError()
+      throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path refuseExit3 =
+        writeExecutableScript(
+            "fake_kosabi_refuse_3.sh",
+            "printf '%s\\n' 'error: not supported by the native ABI yet: inline fun' >&2\nexit 3");
+    Path refuseExit3Silent = writeExecutableScript("fake_kosabi_refuse_3_silent.sh", "exit 3");
+    Path internalErrExit2 =
+        writeExecutableScript(
+            "fake_kosabi_internal_2.sh",
+            "printf '%s\\n' 'error: internal error in kosabi' >&2\nexit 2");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult res3 =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(refuseExit3),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, res3.getStatus());
+    assertEquals("not supported by the native ABI yet: inline fun", res3.getRefusal());
+
+    RokokoKosabiShadowRunner.ShadowResult res3Silent =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(refuseExit3Silent),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, res3Silent.getStatus());
+    assertEquals("exit=3", res3Silent.getRefusal());
+
+    RokokoKosabiShadowRunner.ShadowResult res2 =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(internalErrExit2),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Foo.kt"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+    assertEquals(RokokoKosabiShadowRunner.Status.ERROR, res2.getStatus());
+    assertEquals("exit=2: internal error in kosabi", res2.getRefusal());
+  }
+
   /**
    * Falsifier (c): crash (exit 139), timeout, and unexpected Throwable are all caught cleanly
    * without failing KotlincStep, and still log RokokoKosabiShadow to KotlinCDAnalytics.
@@ -759,7 +835,10 @@ public class RokokoKosabiShadowRunnerTest {
     assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:skipNonAbiBodies=false"));
     assertTrue(args.contains(RokokoKosabiShadowRunner.KOTLINC_VERSION_OPTION));
     assertTrue(args.contains(RokokoKosabiShadowRunner.CERTIFY_LV24_OPTION));
-    assertTrue(args.contains(RokokoKosabiShadowRunner.COMPOSE_ABI_EMULATION_OPTION));
+    // Compose -Xplugin= already activates Compose ABI emulation in rokoko-kosabi; emitting
+    // enableComposeAbiEmulation alongside it triggers ComposeArgumentError::Repeated.
+    assertFalse(args.contains(RokokoKosabiShadowRunner.COMPOSE_ABI_EMULATION_OPTION));
+    assertFalse(args.stream().anyMatch(a -> a.contains("enableComposeAbiEmulation")));
     assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:preserveDeclarationOrder=false"));
     assertTrue(args.contains("-jdk-home"));
     assertTrue(args.contains("/usr/jdk25"));
@@ -823,6 +902,38 @@ public class RokokoKosabiShadowRunnerTest {
     assertFalse(args.stream().anyMatch(a -> a.contains("outputDir=")));
     assertFalse(args.stream().anyMatch(a -> a.contains("kotlincVersion=2.3.21")));
     assertFalse(args.stream().anyMatch(a -> a.contains("certifyLanguageVersion24=false")));
+
+    // When extraArguments carries Compose -Xplugin=, enableComposeAbiEmulation must be omitted
+    // even if both request.enableComposeAbiEmulation and kosabiJvmAbiGenOptions set it.
+    RokokoKosabiShadowRunner.ShadowRequest composeWithPlugin =
+        new RokokoKosabiShadowRunner.ShadowRequest(
+            root.resolve("rokoko_kosabi"),
+            root,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("src/A.kt")).build(),
+            ImmutableList.of(),
+            ImmutableList.of(
+                "-Xplugin=/plugins/kotlin-compose-compiler-plugin-embeddable-2.4.21.jar",
+                "-module-name",
+                "m",
+                "-no-stdlib"),
+            new LanguageVersion("2.4"),
+            ImmutableList.of("composableInlineBodies=true", "enableComposeAbiEmulation=true"),
+            true,
+            false,
+            Optional.empty(),
+            RelPath.get("reports"));
+    ImmutableList<String> composeArgs =
+        RokokoKosabiShadowRunner.buildArguments(
+            composeWithPlugin,
+            ImmutableList.of(),
+            filteredSources,
+            root.resolve("nk_out").getPath(),
+            null,
+            null);
+    assertTrue(
+        composeArgs.contains("plugin:com.facebook.k2.jvm.abi.gen:composableInlineBodies=true"));
+    assertFalse(composeArgs.stream().anyMatch(a -> a.contains("enableComposeAbiEmulation")));
   }
 
   @Test

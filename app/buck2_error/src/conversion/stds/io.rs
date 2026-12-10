@@ -33,6 +33,8 @@ pub(crate) fn io_error_kind_to_error_tag(kind: io::ErrorKind) -> ErrorTag {
         io::ErrorKind::ExecutableFileBusy => ErrorTag::IoExecutableFileBusy,
         io::ErrorKind::BrokenPipe => ErrorTag::IoBrokenPipe,
         io::ErrorKind::StorageFull => ErrorTag::IoStorageFull,
+        // The user's quota on the filesystem is used up, whether or not the disk itself is full.
+        io::ErrorKind::QuotaExceeded => ErrorTag::IoStorageFull,
         io::ErrorKind::ConnectionAborted => ErrorTag::IoConnectionAborted,
         io::ErrorKind::ReadOnlyFilesystem => ErrorTag::IoReadOnlyFilesystem,
         _ => ErrorTag::IoSystem,
@@ -94,5 +96,19 @@ impl From<io::Error> for crate::Error {
     fn from(value: std::io::Error) -> Self {
         let error_tag = io_error_kind_tag(&value);
         crate::conversion::from_any_with_tag(value, error_tag)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::Tier;
+
+    #[test]
+    fn test_disk_quota_exceeded_is_storage_full() {
+        let err: crate::Error = io::Error::from_raw_os_error(libc::EDQUOT).into();
+        let err = err.tag([ErrorTag::DaemonConnect]);
+        assert_eq!(err.category_key(), "IO_STORAGE_FULL");
+        assert_eq!(err.get_tier(), Some(Tier::Environment));
     }
 }

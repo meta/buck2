@@ -21,11 +21,14 @@ pub struct BarState {
     pub vw: Option<f64>,
 }
 
+/// The view never holds less than one part in this many of the bar.
+const DEEPEST: f64 = 20_000.0;
+
 impl BarState {
     /// The view as an explicit range, resolving the fitted case.
     pub(crate) fn view(&self, denom: i64) -> (f64, f64) {
         let full = denom.max(1) as f64;
-        let w = self.vw.unwrap_or(full).clamp(full / 20_000.0, full);
+        let w = self.vw.unwrap_or(full).clamp(full / DEEPEST, full);
         let v0 = self.v0.clamp(0.0, (full - w).max(0.0));
         (v0, w)
     }
@@ -36,7 +39,7 @@ impl BarState {
         let full = denom.max(1) as f64;
         let (v0, w) = self.view(denom);
         let anchor = v0 + w * frac.clamp(0.0, 1.0);
-        let nw = (w / factor).clamp(full / 20_000.0, full);
+        let nw = (w / factor).clamp(full / DEEPEST, full);
         self.v0 = (anchor - nw * frac.clamp(0.0, 1.0)).clamp(0.0, (full - nw).max(0.0));
         self.vw = Some(nw);
     }
@@ -44,6 +47,20 @@ impl BarState {
     pub fn fit(&mut self) {
         self.v0 = 0.0;
         self.vw = None;
+    }
+
+    /// Whether all of the bar is in view: it was never zoomed, or it was zoomed all the way out
+    /// again.
+    pub(crate) fn fitted(&self, denom: i64) -> bool {
+        self.view(denom).1 >= denom.max(1) as f64
+    }
+
+    /// Put bar unit `unit` at `frac` (0..1 across the rect) without changing the zoom.
+    pub(crate) fn hold(&mut self, unit: f64, frac: f64, denom: i64) {
+        let full = denom.max(1) as f64;
+        let (_, w) = self.view(denom);
+        self.v0 = (unit - w * frac.clamp(0.0, 1.0)).clamp(0.0, (full - w).max(0.0));
+        self.vw = Some(w);
     }
 
     /// Bring `t0..t0+len` into view without changing the zoom — walking
@@ -71,6 +88,9 @@ impl BarState {
 /// Any strip laid out along a [`BarState`] calls this, so the gestures
 /// cannot drift apart between one and the next. `resp` must have been
 /// allocated with `Sense::click_and_drag()`.
+///
+/// The wheel that moves the view is taken from the input, so that a scroll
+/// area around the strip does not scroll by it as well.
 pub(crate) fn gestures(
     ui: &egui::Ui,
     resp: &egui::Response,
@@ -94,6 +114,13 @@ pub(crate) fn gestures(
         let frac = pos
             .map(|p| ((p.x - rect.left()) / rect.width().max(1.0)) as f64)
             .unwrap_or(0.5);
+        // Whether the wheel can still move the view that way. A view that is as far as it goes
+        // leaves the wheel to what is around the strip.
+        let zooms = if scroll.y > 0.0 {
+            vw > full / DEEPEST
+        } else {
+            scroll.y < 0.0 && vw < full
+        };
         if (zoom - 1.0).abs() > 1e-4 {
             st.zoom_at(zoom as f64, frac, denom);
         } else if scroll.y.abs() > 0.5 {
@@ -101,11 +128,29 @@ pub(crate) fn gestures(
             // is the zoom, which is why this is gated on hover
             st.zoom_at((1.0 + scroll.y as f64 / 400.0).clamp(0.2, 5.0), frac, denom);
         }
+        let (v0, vw) = st.view(denom);
+        let pans = if scroll.x > 0.0 {
+            v0 > 0.0
+        } else {
+            scroll.x < 0.0 && v0 < full - vw
+        };
         if scroll.x.abs() > 0.5 {
-            let (v0, vw) = st.view(denom);
             st.v0 = (v0 - scroll.x as f64 / rect.width().max(1.0) as f64 * vw)
                 .clamp(0.0, (full - vw).max(0.0));
             st.vw = Some(vw);
+        }
+        // A scroll area scrolls by what is left of the wheel once its content is drawn. The
+        // last of a notch is too small to zoom by, and is taken all the same: the strip would
+        // creep from under the pointer by it.
+        if zooms || pans {
+            ui.input_mut(|i| {
+                if zooms {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                if pans {
+                    i.smooth_scroll_delta.x = 0.0;
+                }
+            });
         }
     }
 }
@@ -147,6 +192,119 @@ mod tests {
         let (v0, vw) = st.view(denom);
         assert_eq!(v0, 0.0);
         assert!((vw - denom as f64).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_view_is_fitted_until_it_holds_less_than_the_whole_bar() {
+        let denom = 1_000;
+        let mut st = BarState::default();
+        assert!(st.fitted(denom));
+        st.zoom_at(2.0, 0.5, denom);
+        assert!(!st.fitted(denom));
+        st.zoom_at(0.1, 0.5, denom);
+        assert!(
+            st.fitted(denom),
+            "zoomed all the way out, it is fitted again"
+        );
+    }
+
+    #[test]
+    fn hold_puts_a_unit_where_it_is_asked_and_keeps_the_zoom() {
+        let denom = 1_000;
+        let mut st = BarState::default();
+        st.zoom_at(4.0, 0.0, denom);
+        st.hold(600.0, 0.5, denom);
+        assert_eq!(st.view(denom), (475.0, 250.0));
+        // never past an end of the bar
+        st.hold(990.0, 0.0, denom);
+        assert_eq!(st.view(denom), (750.0, 250.0));
+    }
+
+    /// A strip at the top of a scroll area that can scroll both ways, with the pointer over the
+    /// strip. Gives how far the area has scrolled once `wheel` was turned and has come to rest.
+    fn scrolled_by_the_wheel_over_a_strip(st: &mut BarState, wheel: egui::Vec2) -> egui::Vec2 {
+        let ctx = egui::Context::default();
+        let mut scrolled = egui::Vec2::ZERO;
+        let mut pass = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(300.0, 200.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let area = egui::ScrollArea::both().show(ui, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(200.0, 30.0),
+                        egui::Sense::click_and_drag(),
+                    );
+                    gestures(ui, &resp, rect, 1_000, st);
+                    ui.allocate_space(egui::vec2(2_000.0, 2_000.0));
+                });
+                scrolled = area.state.offset;
+            });
+            output.textures_delta.clear();
+        };
+        pass(Vec::new());
+        pass(vec![egui::Event::PointerMoved(egui::pos2(100.0, 15.0))]);
+        pass(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: wheel,
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        // the wheel is smoothed over the passes that follow it
+        for _ in 0..40 {
+            pass(Vec::new());
+        }
+        scrolled
+    }
+
+    #[test]
+    fn the_wheel_that_zooms_a_strip_does_not_scroll_what_is_around_it() {
+        // Zoomed in, the wheel turned down zooms out, and the area would scroll down by it.
+        let mut st = BarState::default();
+        st.zoom_at(100.0, 0.5, 1_000);
+        let scrolled = scrolled_by_the_wheel_over_a_strip(&mut st, egui::vec2(0.0, -60.0));
+        let (_, vw) = st.view(1_000);
+        assert!(vw > 10.0, "the wheel should zoom the strip out, not {vw}");
+        assert!(!st.fitted(1_000), "this much of the wheel does not fit it");
+        assert_eq!(
+            scrolled,
+            egui::Vec2::ZERO,
+            "the area should not scroll by the same wheel"
+        );
+    }
+
+    #[test]
+    fn the_wheel_that_pans_a_strip_does_not_scroll_what_is_around_it() {
+        // Zoomed in on the middle, the wheel turned sideways pans, and the area would scroll
+        // sideways by it.
+        let mut st = BarState::default();
+        st.zoom_at(100.0, 0.5, 1_000);
+        let (before, _) = st.view(1_000);
+        let scrolled = scrolled_by_the_wheel_over_a_strip(&mut st, egui::vec2(-60.0, 0.0));
+        let (after, _) = st.view(1_000);
+        assert!(after > before, "the wheel should pan the strip: {after}");
+        assert_eq!(
+            scrolled,
+            egui::Vec2::ZERO,
+            "the area should not scroll by the same wheel"
+        );
+    }
+
+    #[test]
+    fn a_strip_that_cannot_zoom_further_leaves_the_wheel_to_what_is_around_it() {
+        // All of it in view: there is nothing to zoom out to, and the area scrolls.
+        let mut st = BarState::default();
+        let scrolled = scrolled_by_the_wheel_over_a_strip(&mut st, egui::vec2(0.0, -60.0));
+        assert!(st.fitted(1_000));
+        assert!(
+            scrolled.y > 30.0,
+            "the area should scroll by the wheel, not by {scrolled}"
+        );
     }
 
     #[test]

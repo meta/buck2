@@ -1712,9 +1712,12 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                          measured it. The same names appear in legends, \
                          popups, tables, and what-if scenarios; hovering any \
                          chip or popup row shows the same text. One exception \
-                         the table cannot show: on a local action the worker \
-                         fetch is this machine's materializer, and the popup \
-                         says so.",
+                         the table cannot show: for an action that ran on the \
+                         build machine, input preparation is that machine \
+                         fetching and writing what the action needs. It is then \
+                         named local input preparation and measured by this \
+                         machine's materializer; a total over actions of both \
+                         kinds is named input preparation.",
                     )
                     .weak(),
                 );

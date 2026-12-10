@@ -9,9 +9,10 @@ a chronological reconstruction of the action's wall time.
 The rule the taxonomy follows is the same one `docs/contract.md` states
 for every emitted number: **a reader looking at a duration must never
 have to guess where it came from.** That is why provenance is the first
-line of every stage hover and not a footnote, why the residual has its
-own band instead of being spread across the others, and why there is no
-band called "upload".
+line of a stage's glossary entry, of its legend chip's hover and of its
+line among an action's stages, and not a footnote; why the residual has
+its own band instead of being spread across the others; and why there is
+no band called "upload".
 
 ## The stage bands
 
@@ -59,6 +60,12 @@ also retained for older captures; stage families are not assumed disjoint.
 `materialize_source = "client_span"` identifies local input preparation
 observed by the client, distinct from worker-reported input preparation.
 
+The window names this stage by where the inputs were prepared: *worker input
+preparation* for an action that ran on a worker, *local input preparation* for
+one that ran on the build machine (its `kind` starts with `local`, or its
+`materialize_source` is `client_span`), and *input preparation* for a total
+over actions of both kinds, such as a critical path's.
+
 `cas_artifact_us` covers recorded client phases for CAS-backed artifact rules:
 expiration checks, optional TTL extension and recheck, tree metadata preparation,
 and output declaration. Their clipped union forms one counter band; chronological
@@ -99,8 +106,11 @@ section starts collapsed, above the always-visible **Stage totals** allocation
 bar. **Stages** starts collapsed below the bar: clicking the bar opens it,
 and clicking a segment highlights the corresponding stage. The disclosure
 arrow toggles it independently; another bar click opens rather than closes
-it. The disclosures reset when a new action detail opens. **Execution**
-follows, then **Graph & context** when available.
+it. The wheel or a pinch zooms the bar about the pointer, a drag pans it and
+a double-click fits it again; zoomed in, a piece shows its name once it is
+wide enough to hold it. The disclosures and the bar's view reset when a new
+action detail opens. **Execution** follows, then **Graph & context** when
+available.
 
 Expanding **Chronological activity** shows recorded client-clock intervals
 on a relative-time axis, plus observations and gaps sorted by start time.
@@ -256,6 +266,15 @@ that have nowhere to hang a hover — the copied popup, the analysis
 prompt — get `stages_prov_line`, which folds the whole table onto one
 line naming only the bands actually present. A number without its source
 beside it is the failure mode the table exists to prevent.
+
+The box that a piece of a stage bar shows when it is pointed at is
+written for a reader new to the stage: what the stage is in one plain
+sentence, its time by where it was done, and what the steps recorded
+beside it. Time that the build machine timed itself is on the build
+machine's line, whatever became of the step: a cache hit can follow a real
+attempt there. The box leaves the source to the glossary, to the legend
+chip of the same stage beside the Critical Path's bar, and in an action's
+own window to the stage's line under **Stages**.
 
 ## The residual is three different things, kept apart
 

@@ -2130,6 +2130,373 @@ fn settle_cp_sim(app: &mut gui::Ready) {
     }
 }
 
+/// What the window calls input preparation: on workers, on the build machine, and on both.
+const INPUT_PREPARATION_NAMES: [&str; 3] = ["worker input prep", "local input prep", "input prep"];
+
+/// What the Critical Path window over `app` calls input preparation in its legend, and what its
+/// composition bar says it shows.
+fn cp_input_preparation(mut app: gui::Ready) -> (Vec<&'static str>, String) {
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    let in_legend = INPUT_PREPARATION_NAMES
+        .into_iter()
+        .filter(|name| h.query_by_label(&format!("\u{25a0} {name}")).is_some())
+        .collect();
+    let bar = h
+        .get_by_label("Counter composition of the critical path")
+        .value()
+        .unwrap_or_default();
+    (in_legend, bar)
+}
+
+/// A worker has no part in the inputs of a step that ran on the build machine, and the Critical
+/// Path window does not say it had: the legend and the composition bar name input preparation
+/// by where the path's steps had it done.
+#[test]
+fn cp_names_input_preparation_by_where_it_was_done() {
+    // The one step of this path that prepared inputs ran on the build machine.
+    let (in_legend, bar) = cp_input_preparation(ready());
+    assert_eq!(in_legend, ["local input prep"]);
+    assert_eq!(
+        bar,
+        "cache lookup 7%, RE queue 3%, local input prep 2%, execution 30%, unaccounted 55%"
+    );
+
+    // No step of this path records the time: the stage keeps its usual name, and the bar has
+    // no piece for it.
+    let (in_legend, bar) = cp_input_preparation(ready_over("chain"));
+    assert_eq!(in_legend, ["worker input prep"]);
+    assert!(!bar.contains("input prep"), "{bar}");
+
+    // The same path as the first, with a step that a worker prepared inputs for.
+    let mut app = ready();
+    let on_a_worker = (0..app.tr.acts.len())
+        .find(|&i| app.tr.names[app.tr.acts[i].name as usize] == "z (cxx_link)")
+        .unwrap();
+    assert!(app.cp_list.contains(&on_a_worker));
+    let mut stages = [0; retrace::detail::STAGE_N];
+    stages[retrace::detail::STAGE_FETCH_IDX] = 300;
+    app.stage_cache.insert(on_a_worker, Some(stages));
+    app.cp_evidence.insert(
+        on_a_worker,
+        retrace::detail::StepEvidence {
+            ran: retrace::detail::Ran::Remote,
+            ..Default::default()
+        },
+    );
+    let (in_legend, bar) = cp_input_preparation(app);
+    assert_eq!(in_legend, ["input prep"]);
+    assert!(bar.contains(", input prep "), "{bar}");
+    assert!(!bar.contains("local input prep"), "{bar}");
+
+    // An edited step no longer has the duration its record gives. What it recorded is left
+    // out, and with it the only input preparation of this path.
+    let mut app = ready();
+    let edited = (0..app.tr.acts.len())
+        .find(|&i| app.tr.names[app.tr.acts[i].name as usize] == "y (rustc emit)")
+        .unwrap();
+    app.set_cp_override(edited, 1, "edited".to_owned());
+    settle_cp_sim(&mut app);
+    let (in_legend, bar) = cp_input_preparation(app);
+    assert_eq!(in_legend, ["worker input prep"]);
+    assert!(!bar.contains("input prep"), "{bar}");
+
+    // What the legend's entry explains follows its name.
+    let mut app = ready();
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("\u{25a0} local input prep").hover();
+    h.run_steps(8);
+    h.get_by_label_contains("local input preparation (CAS): making the action's inputs present");
+}
+
+/// The stage bar of an action says in words what it shows, and names input preparation by where
+/// the action ran.
+#[test]
+fn an_actions_stage_bar_names_input_preparation_by_where_the_action_ran() {
+    let stage_bar = |stem: &str, action: &str| {
+        let h = harness(select_fixture_action(stem, action));
+        h.get_by_label("Stage totals \u{2014} show stages")
+            .value()
+            .unwrap_or_default()
+    };
+    // It ran on the build machine.
+    let local = stage_bar("activity", "fallback (rustc)");
+    assert!(local.contains("local input prep "), "{local}");
+    assert!(!local.contains("worker input prep"), "{local}");
+    // It ran on a worker.
+    let remote = stage_bar("activity", "input_setup (cxx_compile)");
+    assert!(remote.contains("worker input prep "), "{remote}");
+    assert!(!remote.contains("local input prep"), "{remote}");
+}
+
+/// A piece of an action's own stage bar shows the same kind of box as a piece of the path's bar.
+#[test]
+fn a_piece_of_an_actions_stage_bar_shows_its_box() {
+    let mut app = select_fixture_action("activity", "fallback (rustc)");
+    name_the_build_machine(&mut app, "my-laptop");
+    let mut h = harness(app);
+    h.run();
+    let bar = h.get_by_label("Stage totals \u{2014} show stages").rect();
+    // along the bar, until the pointer is over the piece of input preparation
+    let mut x = bar.left() + 1.0;
+    let found = loop {
+        h.event(egui::Event::PointerMoved(egui::pos2(x, bar.center().y)));
+        // a tooltip comes up a few frames after the pointer stops
+        h.run_steps(10);
+        if h.query_by_label_contains("Input preparation: ").is_some() {
+            break true;
+        }
+        x += 4.0;
+        if x >= bar.right() {
+            break false;
+        }
+    };
+    assert!(
+        found,
+        "no piece of the bar showed the box of input preparation"
+    );
+    h.get_by_label_contains("% of this bar)");
+    h.get_by_label("Getting each step's input files in place before it runs.");
+    h.get_by_label("Where the step ran");
+    // the action ran on the build machine, which the trace names
+    h.get_by_label("On my-laptop");
+    assert!(
+        h.query_by_label_contains("Longest: ").is_none(),
+        "one action has no longest step"
+    );
+    h.get_by_label("Click to show the stages. The pieces are not in the order things happened.");
+
+    // Most of this action's time is in none of its stages. That piece says so in plain words.
+    h.event(egui::Event::PointerMoved(bar.center()));
+    h.run_steps(10);
+    let (name, says) = retrace::detail::BOX_REMAINDER;
+    h.get_by_label_contains(&format!("{name}: "));
+    h.get_by_label(says);
+}
+
+const STAGE_TOTALS_BAR: &str = "Stage totals \u{2014} show stages";
+
+/// The view of the stage totals bar of the action whose window is open.
+fn stage_view(h: &egui_kittest::Harness<'_, gui::Ready>) -> gui::stagebar::BarState {
+    let detail = h
+        .state()
+        .detail
+        .as_ref()
+        .expect("an action's window is open");
+    detail.stage_view().clone()
+}
+
+/// Turns the wheel by `delta` points where the pointer is, and lets the turn come to rest.
+fn turn_the_wheel(h: &mut egui_kittest::Harness<'_, gui::Ready>, delta: f32) {
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(10);
+}
+
+/// The window of the fixture's action whose time is nearly all input preparation, with the
+/// pointer over its stage totals bar at `along` of the bar's width.
+fn pointing_at_the_stage_bar(along: f32) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness(select_fixture_action(
+        "activity",
+        "input_setup (cxx_compile)",
+    ));
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    h.event(egui::Event::PointerMoved(egui::pos2(
+        bar.left() + bar.width() * along,
+        bar.center().y,
+    )));
+    h.run();
+    h
+}
+
+/// The wheel zooms an action's stage totals bar about the pointer. A piece that was a sliver
+/// has its name once it is wide enough to hold it, and what the pointer is told is of the piece
+/// that is drawn under it.
+#[test]
+fn the_wheel_zooms_an_actions_stage_bar_and_a_sliver_gets_its_name() {
+    let mut app = select_fixture_action("activity", "input_setup (cxx_compile)");
+    // The first half of the action's 2.4 s of inputs upload was a wait for an upload slot.
+    let detail = app.detail.as_mut().expect("the action's window is open");
+    detail.rec["args"]["re"]["iu_sem_wait_us"] = 1_211_449_i64.into();
+    let mut h = harness(app);
+    // How the bar is moved is said in the line above it.
+    h.get_by_label("Wheel or pinch to zoom, drag to pan, double-click to fit.");
+    assert!(
+        stage_view(&h).vw.is_none(),
+        "the bar should start out with all of it in view"
+    );
+    let bar = h.get_by_label(STAGE_TOTALS_BAR);
+    let (told, bar) = (bar.value(), bar.rect());
+    let point_at = |h: &mut egui_kittest::Harness<'_, gui::Ready>, from_left: f32| {
+        h.event(egui::Event::PointerMoved(egui::pos2(
+            bar.left() + from_left,
+            bar.center().y,
+        )));
+        // a tooltip comes up a few frames after the pointer stops
+        h.run_steps(10);
+    };
+
+    // The first piece is the cache lookup: 89 ms of the action's 433 s, drawn three points wide.
+    point_at(&mut h, 1.5);
+    h.get_by_label_contains("Cache lookup: ");
+    turn_the_wheel(&mut h, 4_000.0);
+    turn_the_wheel(&mut h, 400.0);
+    let whole = h.state().tr.acts[h.state().selected.expect("an action is selected")].dur as f64;
+    let in_view = stage_view(&h)
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert!(
+        in_view < whole / 10.0,
+        "the view should hold a small part of the action's {whole} us, not {in_view}"
+    );
+    // The piece that was under the pointer is still under it, though a sliver is drawn wider
+    // than its share while all of the bar is in view.
+    point_at(&mut h, 2.0);
+    h.get_by_label_contains("Cache lookup: ");
+    // The inputs upload was the next sliver. Now its darker first half is the wait for a slot.
+    point_at(&mut h, 20.0);
+    h.get_by_label_contains("waiting for an upload slot");
+    point_at(&mut h, 60.0);
+    h.get_by_label_contains("Inputs upload: ");
+    assert!(
+        h.query_by_label_contains("waiting for an upload slot")
+            .is_none()
+    );
+    // What a screen reader is told of the bar is of the whole bar, zoomed or not.
+    assert_eq!(h.get_by_label(STAGE_TOTALS_BAR).value(), told);
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "detail_stage_bar_zoomed");
+}
+
+/// The wheel over the bar zooms the bar, and does not also scroll the window around it.
+#[test]
+fn the_wheel_over_an_actions_stage_bar_does_not_scroll_its_window() {
+    let mut h = harness(select_fixture_action(
+        "activity",
+        "input_setup (cxx_compile)",
+    ));
+    // With its stages shown the window holds more than it has room for, and scrolls.
+    h.get_by_label(STAGE_TOTALS_BAR).click();
+    h.run();
+    let top =
+        |h: &egui_kittest::Harness<'_, gui::Ready>| h.get_by_label(STAGE_TOTALS_BAR).rect().top();
+    let at_first = top(&h);
+
+    // Elsewhere in the window the wheel scrolls it, and the bar goes up with the rest.
+    let elsewhere = h.get_by_label("Target").rect().center();
+    h.event(egui::Event::PointerMoved(elsewhere));
+    h.run();
+    turn_the_wheel(&mut h, -40.0);
+    let scrolled = top(&h);
+    assert!(
+        scrolled < at_first - 20.0,
+        "the wheel over the window should scroll it: the bar was at {at_first} and is at {scrolled}"
+    );
+
+    // Over the bar, the wheel turned the other way would scroll the window back. It zooms
+    // the bar, which stays where it is.
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    h.event(egui::Event::PointerMoved(bar.center()));
+    h.run();
+    turn_the_wheel(&mut h, 40.0);
+    let zoomed_in = stage_view(&h)
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert_eq!(top(&h), scrolled, "the window should not scroll back");
+
+    // Turned back by less, the wheel zooms out, and the window does not scroll on.
+    turn_the_wheel(&mut h, -20.0);
+    let zoomed_out = stage_view(&h).vw.expect("the bar is still zoomed");
+    assert!(zoomed_out > zoomed_in, "{zoomed_out} and {zoomed_in}");
+    assert_eq!(top(&h), scrolled, "the window should not scroll on");
+}
+
+/// A drag pans the zoomed bar and is not a click, and a double-click brings all of the bar
+/// back into view.
+#[test]
+fn a_drag_pans_an_actions_stage_bar_and_a_double_click_fits_it_again() {
+    let mut h = pointing_at_the_stage_bar(0.5);
+    turn_the_wheel(&mut h, 4_000.0);
+    let zoomed = stage_view(&h);
+    assert!(zoomed.vw.is_some(), "the wheel should zoom the bar");
+
+    let bar = h.get_by_label(STAGE_TOTALS_BAR).rect();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    // A drag to the left brings what is to the right into view.
+    let to = bar.center() - egui::vec2(120.0, 0.0);
+    h.event(button(bar.center(), true));
+    h.event(egui::Event::PointerMoved(to));
+    h.event(button(to, false));
+    h.run();
+    let panned = stage_view(&h);
+    assert!(
+        panned.v0 > zoomed.v0,
+        "the view should move right from {} and is at {}",
+        zoomed.v0,
+        panned.v0
+    );
+    assert_eq!(panned.vw, zoomed.vw, "a drag does not zoom");
+    assert!(
+        h.query_by_label(STAGE_BODY_EXPLANATION).is_none(),
+        "a drag is not a click: the stages should not be shown"
+    );
+
+    // A click shows the stages, and leaves the view as it is.
+    let click = |h: &mut egui_kittest::Harness<'_, gui::Ready>| {
+        // a press and a release in one frame
+        h.input_mut()
+            .events
+            .extend([button(to, true), button(to, false)]);
+        h.step();
+    };
+    click(&mut h);
+    // long enough for the next click to be a new one
+    h.run_steps(8);
+    h.get_by_label(STAGE_BODY_EXPLANATION);
+    assert_eq!(stage_view(&h).vw, panned.vw, "a click does not zoom");
+
+    click(&mut h);
+    click(&mut h);
+    h.run();
+    assert!(
+        stage_view(&h).vw.is_none(),
+        "a double-click should bring all of the bar into view"
+    );
+}
+
+/// The view of the bar belongs to the action whose window is open: another action's bar starts
+/// with all of it in view.
+#[test]
+fn another_actions_stage_bar_starts_with_all_of_it_in_view() {
+    let mut h = pointing_at_the_stage_bar(0.5);
+    turn_the_wheel(&mut h, 4_000.0);
+    assert!(stage_view(&h).vw.is_some(), "the wheel should zoom the bar");
+    let next = {
+        let app = h.state();
+        app.tr
+            .acts
+            .iter()
+            .position(|a| app.tr.names[a.name as usize] == "fallback (rustc)")
+            .expect("the fixture has the action")
+    };
+    h.state_mut().select(next);
+    h.run();
+    assert!(stage_view(&h).vw.is_none());
+}
+
 fn assert_cp_legend_is_visible(h: &egui_kittest::Harness<'_, gui::Ready>) {
     let window = h
         .ctx
@@ -2138,9 +2505,28 @@ fn assert_cp_legend_is_visible(h: &egui_kittest::Harness<'_, gui::Ready>) {
         })
         .expect("CP window");
     let visible = window.intersect(h.ctx.content_rect());
+    // Input preparation is named by where the path's steps had it done: the legend has one of
+    // its three names.
+    let fetch_names = INPUT_PREPARATION_NAMES
+        .iter()
+        .map(|name| format!("\u{25a0} {name}"))
+        .filter(|label| h.query_by_label(label).is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fetch_names.len(),
+        1,
+        "the legend names input preparation once: {fetch_names:?}"
+    );
     let mut labels = retrace::detail::STAGE_CHIP
         .iter()
-        .map(|chip| format!("\u{25a0} {chip}"))
+        .enumerate()
+        .map(|(si, chip)| {
+            if si == retrace::detail::STAGE_FETCH_IDX {
+                fetch_names[0].clone()
+            } else {
+                format!("\u{25a0} {chip}")
+            }
+        })
         .collect::<Vec<_>>();
     labels.extend([
         "\u{25a0} unaccounted".to_owned(),
@@ -4056,13 +4442,32 @@ fn a_checkout_with_nothing_but_housekeeping_says_so() {
     h.get_by_label_contains("clean-stale, 4e5f6071");
 }
 
+/// Gives the fixture's run the name of the machine it ran on, as the trace of a real build has.
+fn name_the_build_machine(app: &mut gui::Ready, machine: &str) {
+    let tr = Arc::get_mut(&mut app.tr).expect("nothing else holds the trace yet");
+    let run = tr
+        .run_ids
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "aaaa-bbbb".to_owned());
+    match tr.runs.iter_mut().find(|info| info.run == run) {
+        Some(info) => info.hostname = Some(machine.to_owned()),
+        None => tr.runs.push(retrace::types::RunInfo {
+            run,
+            hostname: Some(machine.to_owned()),
+            ..Default::default()
+        }),
+    }
+}
+
 /// The composition bar under the critical path zooms under the wheel as the strip of steps
-/// does, names a piece once it is wide enough to hold the name, and says on hover what the
-/// piece is made of.
+/// does, names a piece once it is wide enough to hold the name, and shows the piece's box when
+/// it is pointed at.
 #[test]
 fn the_composition_bar_zooms_names_and_explains_its_pieces() {
     // chain fixture: its critical path is 16% RE queue and 83% execution
     let mut app = ready_over("chain");
+    name_the_build_machine(&mut app, "my-laptop");
     app.panels.cp = true;
     let mut h = harness(app);
     h.run();
@@ -4078,11 +4483,19 @@ fn the_composition_bar_zooms_names_and_explains_its_pieces() {
     h.event(egui::Event::PointerMoved(over_execution));
     // a tooltip comes up a few frames after the pointer stops
     h.run_steps(10);
-    h.get_by_label_contains("execution \u{2014} 4.9 ms, 83% of the bar");
-    // The fixture's log has no CPU time, so the hover says where the path's steps ran instead.
-    h.get_by_label_contains("8 steps ran on a remote worker: no CPU time is recorded for those");
-    h.get_by_label_contains("1 step ran on the build machine: no CPU time is recorded for it");
-    h.get_by_label_contains("wheel or pinch to zoom");
+    // The box of the piece: what it is, then its time by where the path's steps ran.
+    h.get_by_label("Execution: 4.9 ms (83% of this bar)");
+    h.get_by_label("Running each step's command.");
+    h.get_by_label("Where the step ran");
+    h.get_by_label("On RE workers");
+    // the machine by its name, which the trace gives
+    h.get_by_label("On my-laptop");
+    // The fixture's log has no CPU time, and each line says so.
+    assert_eq!(h.query_all_by_label("not recorded").count(), 2);
+    h.get_by_label_contains("Longest: ");
+    // How the bar is moved is said in the line above it, and not in the box.
+    h.get_by_label_contains("Wheel or pinch to zoom, drag to pan, double-click to fit.");
+    assert!(h.query_by_label_contains("measured by").is_none());
 
     h.event(egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,

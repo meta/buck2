@@ -20,11 +20,20 @@ as a cache hit (lookup only; offered when the step recorded a
 cache-lookup time); the walker's Savings column ranks steps by true CP
 sensitivity. The bar under the walker's table shows what the path's stage
 counters add up to. The wheel zooms it and a drag pans it, as on the strip; a
-piece shows its name once it is wide enough to hold it, and its hover text has
-what the path's steps recorded for it: CPU time for execution, bytes for the
-transfers. Each number says which steps it is from, by where they ran. The log
-has CPU time only for a command that ran on a remote worker, and a cache hit or a
-file Buck2 wrote itself ran no command at all.
+piece shows its name once it is wide enough to hold it. Pointing at a piece shows
+its box: what the stage is, in a sentence; its time by where the path's steps
+ran, on RE workers, on the build machine by its name, or nowhere for a cache hit
+and for a file Buck2 wrote itself; what those steps recorded beside the time, CPU
+time for execution and sizes for the transfers; and the step that spent the
+longest in it. Time that the build machine timed itself is on its line, also for
+a step that ended as a cache hit after an attempt there. A number that only some
+of a line's steps recorded says how many did: the log has CPU time only for a
+command that ran on a remote worker. A dash stands for a number that is left out
+on purpose: a cache hit's record gives the size of its inputs, but nothing ran
+that needed them. A piece of an action's own stage bar shows the same box. The
+wheel zooms that bar too, a drag pans it and a double-click fits it again, so
+that a stage too short to see can be read. Who measured each stage is in
+**Help → Stage glossary**.
 
 `docs/contract.md` holds the honesty rules every emitted number follows,
 and `docs/stages.md`

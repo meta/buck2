@@ -8,7 +8,6 @@
  * above-listed licenses.
  */
 
-use buck2_core::target::label::label::TargetLabelRef;
 use buck2_core::target::name::TargetNameRef;
 use buck2_error::BuckErrorContext;
 use buck2_error::internal_error;
@@ -144,7 +143,7 @@ impl AttributeSpecExt for AttributeSpec {
         let (name, indices, mut attr_values) =
             self.start_parse(param_parser, arg_count, internals)?;
 
-        let target_label = TargetLabelRef::new(internals.buildfile_path().package(), name);
+        let package = internals.buildfile_path().package();
 
         let mut default_allowed_deps = BuckMutMap::default();
 
@@ -160,7 +159,7 @@ impl AttributeSpecExt for AttributeSpec {
                 Some(v) => attribute
                     .coerce(attr_name, configurable, coercion_ctx, v)
                     .with_buck_error_context(|| {
-                        format!("Error coercing attribute `{attr_name}` of `{target_label}`",)
+                        format!("Error coercing attribute `{attr_name}` of `{package}:{name}`")
                     })?,
                 None => CoercedValue::Default,
             };
@@ -202,8 +201,8 @@ impl AttributeSpecExt for AttributeSpec {
                     )
                     .with_buck_error_context(|| {
                         format!(
-                            "checking `within_view` for attribute `{}` of `{}`",
-                            a.name, target_label,
+                            "checking `within_view` for attribute `{}` of `{package}:{name}`",
+                            a.name,
                         )
                     })?;
                 }

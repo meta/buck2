@@ -264,7 +264,7 @@ impl AtomicValue for OwnedTargetLabel {
 /// interner, so this type is a `Copy` handle: cloning and dropping it is free,
 /// and equality is pointer equality. The backing allocation is never freed.
 #[derive(Copy, Clone, derive_more::Display)]
-#[display("{}", self.as_ref())]
+#[display("{}:{}", self.pkg(), self.name())]
 pub struct TargetLabel(NonNull<LabelData>);
 
 // SAFETY: `TargetLabel` points to an allocation owned by the global interner,
@@ -323,7 +323,7 @@ impl Hash for TargetLabel {
 impl Ord for TargetLabel {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.as_ref().cmp(&other.as_ref())
+        (self.pkg(), self.name()).cmp(&(other.pkg(), other.name()))
     }
 }
 
@@ -403,11 +403,6 @@ impl TargetLabel {
     #[inline]
     pub fn configure_pair_no_exec(&self, cfg: ConfigurationNoExec) -> ConfiguredTargetLabel {
         self.configure_pair(cfg.cfg_pair().dupe())
-    }
-
-    #[inline]
-    pub fn as_ref(&self) -> TargetLabelRef<'_> {
-        TargetLabelRef::new(self.pkg(), self.name())
     }
 
     pub fn parse(
@@ -549,29 +544,6 @@ impl ToProtoMessage for TargetLabel {
             package: self.pkg().to_string(),
             name: self.name().to_string(),
         }
-    }
-}
-
-#[derive(
-    Clone,
-    Dupe,
-    Eq,
-    PartialEq,
-    Ord,
-    PartialOrd,
-    Debug,
-    derive_more::Display
-)]
-#[display("{}:{}", pkg, name)]
-pub struct TargetLabelRef<'a> {
-    pkg: PackageLabel,
-    name: &'a TargetNameRef,
-}
-
-impl<'a> TargetLabelRef<'a> {
-    #[inline]
-    pub fn new(pkg: PackageLabel, name: &'a TargetNameRef) -> TargetLabelRef<'a> {
-        TargetLabelRef { pkg, name }
     }
 }
 

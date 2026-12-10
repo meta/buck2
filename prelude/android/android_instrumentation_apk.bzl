@@ -63,8 +63,8 @@ This will lead to overbuilding and is not supported. Configuration {} not found 
         )
     filtered_deps_by_platform = {platform: deps for platform, deps in unfiltered_deps_by_platform.items() if platform in apk_under_test_info.platforms}
 
-    # We use the deps that don't have _build_only_native_code = True
-    deps = unfiltered_deps_by_platform.values()[0]
+    # Use the primary platform deps (which do not set _build_only_native_code = True).
+    deps = unfiltered_deps_by_platform[apk_under_test_info.primary_platform]
 
     is_self_instrumenting = ctx.attrs.is_self_instrumenting
 

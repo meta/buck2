@@ -255,7 +255,7 @@ unicode-width = "0.2.3"
 uuid = { version = "1.29.1", features = ["rng-getrandom", "serde", "v4", "v5", "v6", "v7", "v8"] }
 vec1 = { version = "1.12.1", features = ["serde"] }
 vt100 = "0.18.1"
-walkdir-2 = { package = "walkdir", version = "2.3" }
+walkdir = "3.1.0"
 watchman_client = "0.9"
 which = "8.0.6"
 whoami = "2.1.3"

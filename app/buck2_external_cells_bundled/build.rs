@@ -78,7 +78,7 @@ fn write_include_file(prelude: &Path, mut include_file: impl io::Write) -> io::R
         let exec_bit;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            use walkdir::os::unix::MetadataExt;
             exec_bit = entry.metadata()?.mode() & 0o111 != 0;
         }
         #[cfg(not(unix))]

@@ -333,6 +333,26 @@ public class KotlincStep implements IsolatedStep {
         && isReWorker.getAsBoolean();
   }
 
+  private ImmutableList<String> effectiveKosabiJvmAbiGenOptionsForShadow() {
+    if (!shouldKosabiUseShallowClassUsage
+        && (kosabiAbiValidationMode.isEmpty() || kosabiAbiValidationMode.equals("off"))
+        && !disableKosabiKeptBodyStubCheck) {
+      return kosabiJvmAbiGenOptions;
+    }
+    ImmutableList.Builder<String> effective = ImmutableList.builder();
+    if (shouldKosabiUseShallowClassUsage) {
+      effective.add("shallowClassUsage=true");
+    }
+    if (!kosabiAbiValidationMode.isEmpty() && !kosabiAbiValidationMode.equals("off")) {
+      effective.add("abiValidationMode=" + kosabiAbiValidationMode);
+    }
+    effective.addAll(kosabiJvmAbiGenOptions);
+    if (disableKosabiKeptBodyStubCheck) {
+      effective.add("keptBodyStubCheck=false");
+    }
+    return effective.build();
+  }
+
   private void runRokokoKosabiShadow(
       IsolatedExecutionContext context, KotlinCDLoggingContext loggingContext) {
     try {
@@ -347,7 +367,7 @@ public class KotlincStep implements IsolatedStep {
                   compilationClasspath,
                   extraArguments,
                   languageVersion,
-                  kosabiJvmAbiGenOptions,
+                  effectiveKosabiJvmAbiGenOptionsForShadow(),
                   shouldEnableComposeAbiEmulation(),
                   trackClassUsage,
                   depTrackerPath,

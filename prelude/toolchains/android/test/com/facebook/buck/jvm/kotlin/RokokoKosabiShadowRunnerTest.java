@@ -756,7 +756,7 @@ public class RokokoKosabiShadowRunnerTest {
     assertFalse(args.contains("-verbose"));
     assertFalse(args.stream().anyMatch(a -> a.contains("_stubgen_stubs.jar")));
     assertFalse(args.stream().anyMatch(a -> a.contains("stubs.src.zip")));
-    assertFalse(args.stream().anyMatch(a -> a.contains("skipNonAbiBodies")));
+    assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:skipNonAbiBodies=false"));
     assertTrue(args.contains(RokokoKosabiShadowRunner.KOTLINC_VERSION_OPTION));
     assertTrue(args.contains(RokokoKosabiShadowRunner.CERTIFY_LV24_OPTION));
     assertTrue(args.contains(RokokoKosabiShadowRunner.COMPOSE_ABI_EMULATION_OPTION));
@@ -766,6 +766,138 @@ public class RokokoKosabiShadowRunnerTest {
     assertTrue(args.contains("-language-version=2.4"));
     assertTrue(args.contains("-Xplugin=" + depTracker));
     assertTrue(args.contains("plugin:buck_deps_tracker:out=" + root.resolve("nk-usage.txt")));
+  }
+
+  @Test
+  public void buildArgumentsForwardsAllAbiGenOptionsAndExcludesShadowMarkers() {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    ImmutableList<Path> filteredSources = ImmutableList.of(root.resolve("src/A.kt").getPath());
+
+    RokokoKosabiShadowRunner.ShadowRequest request =
+        new RokokoKosabiShadowRunner.ShadowRequest(
+            root.resolve("rokoko_kosabi"),
+            root,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("src/A.kt")).build(),
+            ImmutableList.of(),
+            ImmutableList.of("-module-name", "m", "-no-stdlib"),
+            new LanguageVersion("2.4"),
+            ImmutableList.of(
+                "preserveDeclarationOrder=false",
+                "composableInlineBodies=true",
+                "serializationLowering=true",
+                "unknownReturnValueStatus=resolved",
+                "enableComposeAbiEmulation=true",
+                "rokoko_kosabi_bin=/tmp/nk",
+                "rokoko_stubgen_so=/tmp/libstubgen.so",
+                "outputDir=/tmp/other",
+                "kotlincVersion=2.3.21",
+                "certifyLanguageVersion24=false"),
+            true,
+            false,
+            Optional.empty(),
+            RelPath.get("reports"));
+
+    ImmutableList<String> args =
+        RokokoKosabiShadowRunner.buildArguments(
+            request,
+            ImmutableList.of(),
+            filteredSources,
+            root.resolve("nk_out").getPath(),
+            null,
+            null);
+
+    assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:preserveDeclarationOrder=false"));
+    assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:composableInlineBodies=true"));
+    assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:serializationLowering=true"));
+    assertTrue(
+        args.contains("plugin:com.facebook.k2.jvm.abi.gen:unknownReturnValueStatus=resolved"));
+    assertEquals(
+        "enableComposeAbiEmulation must not be duplicated",
+        1,
+        args.stream()
+            .filter(RokokoKosabiShadowRunner.COMPOSE_ABI_EMULATION_OPTION::equals)
+            .count());
+    assertFalse(args.stream().anyMatch(a -> a.contains("rokoko_kosabi_bin")));
+    assertFalse(args.stream().anyMatch(a -> a.contains("rokoko_stubgen_so")));
+    assertFalse(args.stream().anyMatch(a -> a.contains("outputDir=")));
+    assertFalse(args.stream().anyMatch(a -> a.contains("kotlincVersion=2.3.21")));
+    assertFalse(args.stream().anyMatch(a -> a.contains("certifyLanguageVersion24=false")));
+  }
+
+  @Test
+  public void kotlincStepForwardsAdditionalAbiGenFlagsToShadowRunner() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    AbsPath bin = root.resolve("rokoko_kosabi");
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    when(rule.getFullyQualifiedName()).thenReturn("fbsource//fbandroid/java/com/meta/puffling:ui");
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(root);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    when(context.createSubContext(any(), any(), any())).thenReturn(context);
+    CompilerOutputPaths outputPaths = mock(CompilerOutputPaths.class);
+    when(outputPaths.getWorkingDirectory()).thenReturn(RelPath.get("work"));
+    Kotlinc kotlinc = mock(Kotlinc.class);
+    when(kotlinc.buildWithClasspath(
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+        .thenReturn(0);
+    RokokoKosabiShadowRunner runner = mock(RokokoKosabiShadowRunner.class);
+    when(runner.run(any()))
+        .thenReturn(
+            new RokokoKosabiShadowRunner.ShadowResult(
+                RokokoKosabiShadowRunner.Status.EXACT, 5L, "", ""));
+
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator())
+                .add(RelPath.get("src/Foo.kt"))
+                .build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            kotlinc,
+            ImmutableList.of("-module-name", "ui", "-no-stdlib"),
+            ImmutableList.of(),
+            outputPaths,
+            false,
+            RelPath.get("build-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN,
+                root.resolve("k2-jvm-abi-gen.jar"),
+                KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
+                bin),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            mock(KotlinCDAnalytics.class),
+            new LanguageVersion("2.4"),
+            true,
+            true,
+            "error",
+            ImmutableList.of("composableInlineBodies=true", "serializationLowering=true"),
+            true,
+            () -> true,
+            runner);
+
+    step.executeIsolatedStep(context);
+
+    ArgumentCaptor<RokokoKosabiShadowRunner.ShadowRequest> reqCaptor =
+        ArgumentCaptor.forClass(RokokoKosabiShadowRunner.ShadowRequest.class);
+    verify(runner).run(reqCaptor.capture());
+    ImmutableList<String> forwarded = reqCaptor.getValue().kosabiJvmAbiGenOptions;
+    assertTrue(forwarded.contains("shallowClassUsage=true"));
+    assertTrue(forwarded.contains("abiValidationMode=error"));
+    assertTrue(forwarded.contains("composableInlineBodies=true"));
+    assertTrue(forwarded.contains("serializationLowering=true"));
+    assertTrue(forwarded.contains("keptBodyStubCheck=false"));
   }
 
   @Test

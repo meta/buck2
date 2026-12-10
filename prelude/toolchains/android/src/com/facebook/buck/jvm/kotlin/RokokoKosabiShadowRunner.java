@@ -19,6 +19,7 @@ import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import java.io.File;
 import java.io.IOException;
@@ -76,8 +77,15 @@ public class RokokoKosabiShadowRunner {
   static final String COMPOSE_ABI_EMULATION_OPTION =
       "plugin:com.facebook.k2.jvm.abi.gen:enableComposeAbiEmulation=true";
 
-  private static final String PRESERVE_DECLARATION_ORDER_PREFIX = "preserveDeclarationOrder=";
-  private static final String ENABLE_COMPOSE_ABI_EMULATION_PREFIX = "enableComposeAbiEmulation=";
+  private static final String KOSABI_ABI_GEN_PLUGIN_PREFIX = "plugin:com.facebook.k2.jvm.abi.gen:";
+  private static final String ENABLE_COMPOSE_ABI_EMULATION_NAME = "enableComposeAbiEmulation";
+  private static final ImmutableSet<String> EXCLUDED_SHADOW_ABI_GEN_OPTIONS =
+      ImmutableSet.of(
+          "outputDir",
+          "kotlincVersion",
+          "certifyLanguageVersion24",
+          KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
+          KosabiConfig.PROPERTY_ROKOKO_STUBGEN_SO);
   private static final String STUBS_SRC_ZIP_NAME = "stubs.src.zip";
   private static final String STUBGEN_STUBS_JAR_SUFFIX = "_stubgen_stubs.jar";
   private static final String JAR_URI_PREFIX = "jar:file://";
@@ -372,18 +380,31 @@ public class RokokoKosabiShadowRunner {
       args.add("-jdk-home", jdkHome);
     }
 
-    // Certify kotlinc 2.4.21 / LV 2.4 compatibility and forward modeled k2-jvm-abi-gen options.
+    // Certify kotlinc 2.4.21 / LV 2.4 compatibility and forward all com.facebook.k2.jvm.abi.gen
+    // options (excluding only runner-managed/internal shadow options) so rokoko-kosabi honors or
+    // refuses the exact option set KotlincStep ran with.
     args.add("-P", KOTLINC_VERSION_OPTION);
     args.add("-P", CERTIFY_LV24_OPTION);
     if (request.enableComposeAbiEmulation) {
       args.add("-P", COMPOSE_ABI_EMULATION_OPTION);
     }
-    for (String option : request.kosabiJvmAbiGenOptions) {
-      if (option.startsWith(PRESERVE_DECLARATION_ORDER_PREFIX)
-          || (!request.enableComposeAbiEmulation
-              && option.startsWith(ENABLE_COMPOSE_ABI_EMULATION_PREFIX))) {
-        args.add("-P", "plugin:com.facebook.k2.jvm.abi.gen:" + option);
+    for (String rawOption : request.kosabiJvmAbiGenOptions) {
+      String option =
+          rawOption.startsWith(KOSABI_ABI_GEN_PLUGIN_PREFIX)
+              ? rawOption.substring(KOSABI_ABI_GEN_PLUGIN_PREFIX.length())
+              : rawOption;
+      if (option.isEmpty()) {
+        continue;
       }
+      int eq = option.indexOf('=');
+      String name = eq >= 0 ? option.substring(0, eq) : option;
+      if (EXCLUDED_SHADOW_ABI_GEN_OPTIONS.contains(name)) {
+        continue;
+      }
+      if (request.enableComposeAbiEmulation && ENABLE_COMPOSE_ABI_EMULATION_NAME.equals(name)) {
+        continue;
+      }
+      args.add("-P", KOSABI_ABI_GEN_PLUGIN_PREFIX + option);
     }
 
     if (nkDepFile != null && request.depTrackerPath.isPresent()) {

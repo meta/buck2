@@ -23,6 +23,21 @@ import org.jetbrains.kotlin.ir.expressions.IrMemberAccessExpression
 val IrFunction.compatValueParameters: List<IrValueParameter>
   get() = valueParameters
 
+/** Iterates [compatValueParameters] without allocating an intermediate list. */
+inline fun IrFunction.forEachCompatValueParameter(action: (IrValueParameter) -> Unit) {
+  for (param in valueParameters) {
+    action(param)
+  }
+}
+
+/** Whether any parameter in [compatValueParameters] has a default value expression. */
+fun IrFunction.hasCompatDefaultValue(): Boolean {
+  for (param in valueParameters) {
+    if (param.defaultValue != null) return true
+  }
+  return false
+}
+
 /** [index] is a position in [compatValueParameters]. */
 fun IrMemberAccessExpression<*>.getValueArgumentCompat(index: Int): IrExpression? =
     getValueArgument(index)

@@ -17,6 +17,8 @@
 package com.facebook
 
 import java.io.File
+import java.lang.reflect.Field
+import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 import java.util.jar.JarFile
 import kotlin.metadata.jvm.KotlinClassMetadata
@@ -137,6 +139,52 @@ fun errorTypedApiPositions(
 internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog) : AbiGenStage {
   override val name = "FirMetadataSanitizer"
 
+  private companion object {
+    val THROWS_FQ_NAME = FqName("kotlin.jvm.Throws")
+    val THROWS_KOTLIN_FQ_NAME = FqName("kotlin.Throws")
+    val ANNOTATIONS_FIELDS = ConcurrentHashMap<Class<*>, Optional<Field>>()
+    val ANNOTATIONS_HIERARCHY_FIELDS = ConcurrentHashMap<Class<*>, Optional<Field>>()
+    val INITIALIZER_FIELDS = ConcurrentHashMap<Class<*>, Optional<Field>>()
+    val LIST_FIELDS = ConcurrentHashMap<Class<*>, Optional<Field>>()
+    val SUPERTYPE_REFS_FIELDS = ConcurrentHashMap<Class<*>, Optional<Field>>()
+
+    fun cachedField(
+        cache: ConcurrentHashMap<Class<*>, Optional<Field>>,
+        clazz: Class<*>,
+        fieldName: String,
+    ): Field? =
+        cache
+            .computeIfAbsent(clazz) { c ->
+              try {
+                Optional.of(c.getDeclaredField(fieldName).apply { isAccessible = true })
+              } catch (_: NoSuchFieldException) {
+                Optional.empty()
+              }
+            }
+            .orElse(null)
+
+    fun cachedFieldInHierarchy(
+        cache: ConcurrentHashMap<Class<*>, Optional<Field>>,
+        clazz: Class<*>,
+        fieldName: String,
+    ): Field? =
+        cache
+            .computeIfAbsent(clazz) { c ->
+              var current: Class<*>? = c
+              var found: Field? = null
+              while (current != null) {
+                try {
+                  found = current.getDeclaredField(fieldName).apply { isAccessible = true }
+                  break
+                } catch (_: NoSuchFieldException) {
+                  current = current.superclass
+                }
+              }
+              Optional.ofNullable(found)
+            }
+            .orElse(null)
+  }
+
   /**
    * Pre-IR: cleanup the FIR tree before FIR-to-IR conversion in a single pass.
    *
@@ -167,12 +215,15 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
    * 2. Strip ALL annotations with error expressions from FIR metadata sources.
    * 3. Strip PRIVATE supertypes from FIR metadata sources.
    */
-  fun cleanupFirMetadataSources(moduleFragment: IrModuleFragment, session: FirSession) {
-    val THROWS_FQ_NAME = FqName("kotlin.jvm.Throws")
-    val THROWS_KOTLIN_FQ_NAME = FqName("kotlin.Throws")
+  fun cleanupFirMetadataSources(
+      moduleFragment: IrModuleFragment,
+      session: FirSession,
+      precomputedMustKeepPrivateClassNames: Set<String>? = null,
+  ) {
     // Classes the ABI jar keeps as shells. A private supertype in this set still
     // resolves for consumers, so the metadata cleanup below must keep naming it.
-    val mustKeepPrivateClassNames = collectMustKeepPrivateClassNames(moduleFragment)
+    val mustKeepPrivateClassNames =
+        precomputedMustKeepPrivateClassNames ?: collectMustKeepPrivateClassNames(moduleFragment)
 
     moduleFragment.accept(
         object : IrElementVisitorVoidCompat() {
@@ -217,8 +268,7 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
             val metadataSource = metadataSourceOwner.metadata ?: return
             val firMetadataSource = metadataSource as? FirMetadataSource ?: return
 
-            stripThrowsFromFirDeclaration(firMetadataSource.fir)
-            stripAnnotationsWithErrorsFromFirDeclaration(firMetadataSource.fir)
+            stripInvalidAnnotationsFromFirDeclaration(firMetadataSource.fir)
           }
 
           // Degrade error-typed NON-API (private/local) members of a class to `Any?` on the FIR
@@ -399,34 +449,47 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
                 }
           }
 
-          // --- @Throws stripping helpers ---
+          // --- Merged @Throws + error-annotation stripping helpers ---
 
-          private fun stripThrowsFromFirDeclaration(
+          private fun stripInvalidAnnotationsFromFirDeclaration(
               declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration?,
           ) {
             if (declaration == null) return
+            // Fast path: check public read-only annotations before touching reflection.
+            val readOnly = declaration.annotations
+            if (readOnly.isEmpty()) return
+            var hasInvalid = false
+            for (annotation in readOnly) {
+              if (
+                  hasErrorTypeInThrowsAnnotation(
+                      annotation,
+                      THROWS_FQ_NAME,
+                      THROWS_KOTLIN_FQ_NAME,
+                  ) || hasErrorExpressionInFirAnnotation(annotation)
+              ) {
+                hasInvalid = true
+                break
+              }
+            }
+            if (!hasInvalid) return
 
             try {
-              val annotationsField = declaration.javaClass.getDeclaredField("annotations")
-              annotationsField.isAccessible = true
+              val annotationsField =
+                  cachedField(ANNOTATIONS_FIELDS, declaration.javaClass, "annotations") ?: return
               val annotationsWrapper = annotationsField.get(declaration) ?: return
 
-              val listField = annotationsWrapper.javaClass.getDeclaredField("list")
-              listField.isAccessible = true
+              val listField =
+                  cachedField(LIST_FIELDS, annotationsWrapper.javaClass, "list") ?: return
               @Suppress("UNCHECKED_CAST")
               val annotations =
                   listField.get(annotationsWrapper) as? MutableList<FirAnnotation> ?: return
 
-              val toRemove = annotations.filter { annotation ->
+              annotations.removeAll { annotation ->
                 hasErrorTypeInThrowsAnnotation(
                     annotation,
                     THROWS_FQ_NAME,
                     THROWS_KOTLIN_FQ_NAME,
-                )
-              }
-
-              if (toRemove.isNotEmpty()) {
-                annotations.removeAll(toRemove)
+                ) || hasErrorExpressionInFirAnnotation(annotation)
               }
             } catch (_: Exception) {
               // If reflection fails, skip this declaration
@@ -492,34 +555,6 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
 
           // --- Annotation error stripping helpers ---
 
-          private fun stripAnnotationsWithErrorsFromFirDeclaration(
-              declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration?,
-          ) {
-            if (declaration == null) return
-
-            try {
-              val annotationsField = declaration.javaClass.getDeclaredField("annotations")
-              annotationsField.isAccessible = true
-              val annotationsWrapper = annotationsField.get(declaration) ?: return
-
-              val listField = annotationsWrapper.javaClass.getDeclaredField("list")
-              listField.isAccessible = true
-              @Suppress("UNCHECKED_CAST")
-              val annotations =
-                  listField.get(annotationsWrapper) as? MutableList<FirAnnotation> ?: return
-
-              val toRemove = annotations.filter { annotation ->
-                hasErrorExpressionInFirAnnotation(annotation)
-              }
-
-              if (toRemove.isNotEmpty()) {
-                annotations.removeAll(toRemove)
-              }
-            } catch (_: Exception) {
-              // If reflection fails, skip this declaration
-            }
-          }
-
           private fun hasErrorExpressionInFirAnnotation(annotation: FirAnnotation): Boolean {
             val annotationCall = annotation as? FirAnnotationCall ?: return false
             val argumentList = annotationCall.argumentList
@@ -584,11 +619,27 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
             val firMetadataSource = metadataSource as? FirMetadataSource ?: return
             val firClass = firMetadataSource.fir as? FirRegularClass ?: return
 
+            // Fast path: check public superTypeRefs before touching reflection.
+            val readOnlySuperTypes = firClass.superTypeRefs
+            if (readOnlySuperTypes.isEmpty()) return
+            var hasStrippable = false
+            for (typeRef in readOnlySuperTypes) {
+              if (
+                  isPrivateSupertype(typeRef, firClass) &&
+                      !isRetainedInIrSupertypes(declaration, typeRef) &&
+                      !isKeptShellSupertype(typeRef, mustKeepPrivateClassNames)
+              ) {
+                hasStrippable = true
+                break
+              }
+            }
+            if (!hasStrippable) return
+
             val strippedSupertypeClassIds = mutableSetOf<ClassId>()
 
             try {
-              val superTypeRefsField = firClass.javaClass.getDeclaredField("superTypeRefs")
-              superTypeRefsField.isAccessible = true
+              val superTypeRefsField =
+                  cachedField(SUPERTYPE_REFS_FIELDS, firClass.javaClass, "superTypeRefs") ?: return
               val superTypeRefsValue = superTypeRefsField.get(firClass) ?: return
 
               @Suppress("UNCHECKED_CAST")
@@ -598,9 +649,7 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
                         superTypeRefsValue as MutableList<org.jetbrains.kotlin.fir.types.FirTypeRef>
                     else -> {
                       val listField =
-                          superTypeRefsValue.javaClass.declaredFields.find { it.name == "list" }
-                              ?: return
-                      listField.isAccessible = true
+                          cachedField(LIST_FIELDS, superTypeRefsValue.javaClass, "list") ?: return
                       listField.get(superTypeRefsValue)
                           as? MutableList<org.jetbrains.kotlin.fir.types.FirTypeRef> ?: return
                     }
@@ -1046,8 +1095,9 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
       if (initializer != null && hasErrorExpressionRecursive(initializer)) {
         val owner = property.symbol.callableId.toString()
         try {
-          val initializerField = property.javaClass.getDeclaredField("initializer")
-          initializerField.isAccessible = true
+          val initializerField =
+              cachedField(INITIALIZER_FIELDS, property.javaClass, "initializer")
+                  ?: throw NoSuchFieldException("initializer")
           initializerField.set(property, null)
           // A const val that loses its initializer is emitted without a ConstantValue attribute,
           // so consumers that constant-fold it fail during their own compile rather than here.
@@ -1162,37 +1212,34 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
       }
     }
 
-    private fun findFieldInHierarchy(
-        clazz: Class<*>,
-        fieldName: String,
-    ): java.lang.reflect.Field? {
-      var current: Class<*>? = clazz
-      while (current != null) {
-        val field = current.declaredFields.find { it.name == fieldName }
-        if (field != null) return field
-        current = current.superclass
-      }
-      return null
-    }
-
     private fun stripAnnotationsWithErrors(
         declaration: org.jetbrains.kotlin.fir.declarations.FirDeclaration,
     ) {
+      // Fast path: check public read-only annotations before touching reflection.
+      val readOnly = declaration.annotations
+      if (readOnly.isEmpty()) return
+      var hasError = false
+      for (annotation in readOnly) {
+        if (annotation is FirAnnotationCall && hasErrorExpressionInAnnotation(annotation)) {
+          hasError = true
+          break
+        }
+      }
+      if (!hasError) return
+
       try {
-        val annotationsField = findFieldInHierarchy(declaration.javaClass, "annotations") ?: return
-        annotationsField.isAccessible = true
+        val annotationsField =
+            cachedFieldInHierarchy(
+                ANNOTATIONS_HIERARCHY_FIELDS,
+                declaration.javaClass,
+                "annotations",
+            ) ?: return
         @Suppress("UNCHECKED_CAST")
         val annotations =
             annotationsField.get(declaration) as? MutableList<FirAnnotationCall> ?: return
 
-        val toRemove = annotations.filter { annotation ->
-          hasErrorExpressionInAnnotation(annotation)
-        }
-
-        if (toRemove.isNotEmpty()) {
-          annotations.removeAll(toRemove)
-        }
-      } catch (e: Exception) {
+        annotations.removeAll { annotation -> hasErrorExpressionInAnnotation(annotation) }
+      } catch (_: Exception) {
         // If reflection fails, skip this declaration
       }
     }
@@ -1313,13 +1360,18 @@ internal class IrSanitizerStage(
 ) : AbiGenStage {
   override val name = "IrSanitizer"
 
+  var lastMustKeepPrivateClassNames: Set<String>? = null
+    private set
+
   /** Create the IR generation extension to be registered during FIR-to-IR conversion. */
   fun createExtension(sourceFiles: List<KtFile>): IrGenerationExtension {
     return NonAbiDeclarationsStrippingIrExtension(
         sourceFiles,
         repairLog,
         inlineBodies.restoredIrFunctions,
-    )
+    ) { mustKeep ->
+      lastMustKeepPrivateClassNames = mustKeep
+    }
   }
 }
 

@@ -15,6 +15,7 @@
 
 package com.facebook
 
+import java.util.IdentityHashMap
 import org.jetbrains.kotlin.GeneratedDeclarationKey
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
@@ -27,6 +28,7 @@ import org.jetbrains.kotlin.ir.declarations.IrConstructor
 import org.jetbrains.kotlin.ir.declarations.IrDeclaration
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationContainer
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
+import org.jetbrains.kotlin.ir.declarations.IrDeclarationParent
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithName
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationWithVisibility
 import org.jetbrains.kotlin.ir.declarations.IrField
@@ -69,49 +71,59 @@ data class InterfaceMethodInfo(
 // full set is harmless.
 internal fun collectMustKeepPrivateClassNames(moduleFragment: IrModuleFragment): Set<String> {
   val keep = mutableSetOf<String>()
-  val classes = mutableListOf<IrClass>()
-  moduleFragment.files.forEach { file ->
-    file.acceptChildren(
-        object : IrElementVisitorVoidCompat() {
-          override fun visitElement(element: IrElement) {
-            if (element is IrClass) classes.add(element)
-            element.acceptChildren(this, null)
-          }
-        },
-        null,
-    )
-  }
-  moduleFragment.files.forEach { file ->
-    file.declarations.forEach { scanKeptDeclaration(it, keep, ownerKept = true) }
-  }
-  // JVM-public nests of a private class stay referenceable (Kotlin cannot name them,
-  // but same-package Java can, loudly at compile time): keep the outer as a shell, as
-  // jvm-abi-gen does. A nest is JVM-public at any depth, also under a private nested
-  // class. Only top-level outers need listing; nested owners survive structurally, and
-  // nest members follow the normal visibility rules.
-  moduleFragment.files.forEach { file ->
-    file.declarations.filterIsInstance<IrClass>().forEach { outer ->
-      if (outer.isDroppedVisibility() && outer.hasJvmPublicNest()) keep.addWithOuters(outer)
+  val droppedClasses = mutableListOf<IrClass>()
+  val sealedClasses = mutableListOf<IrClass>()
+  val sourceRetentionCache = IdentityHashMap<IrClass, Boolean>()
+
+  fun collectClassesFromContainer(container: IrDeclarationContainer) {
+    for (declaration in container.declarations) {
+      if (declaration is IrClass) {
+        if (declaration.isDroppedVisibility()) droppedClasses.add(declaration)
+        if (declaration.modality == Modality.SEALED) sealedClasses.add(declaration)
+        collectClassesFromContainer(declaration)
+      }
     }
   }
+
+  for (file in moduleFragment.files) {
+    collectClassesFromContainer(file)
+    for (declaration in file.declarations) {
+      scanKeptDeclaration(declaration, keep, ownerKept = true, sourceRetentionCache)
+    }
+    // JVM-public nests of a private class stay referenceable (Kotlin cannot name them,
+    // but same-package Java can, loudly at compile time): keep the outer as a shell, as
+    // jvm-abi-gen does. A nest is JVM-public at any depth, also under a private nested
+    // class. Only top-level outers need listing; nested owners survive structurally, and
+    // nest members follow the normal visibility rules.
+    for (declaration in file.declarations) {
+      if (
+          declaration is IrClass &&
+              declaration.isDroppedVisibility() &&
+              declaration.hasJvmPublicNest()
+      ) {
+        keep.addWithOuters(declaration)
+      }
+    }
+  }
+  if (keep.isEmpty() && sealedClasses.isEmpty()) return keep
   // A kept private class keeps its own annotations and, when sealed, its subclasses;
   // each can name further private classes.
   val scanned = mutableSetOf<String>()
   do {
     val keptBefore = keep.size
-    keepSealedSubclasses(classes, keep)
-    for (klass in classes) {
+    if (sealedClasses.isNotEmpty()) keepSealedSubclasses(sealedClasses, keep)
+    for (klass in droppedClasses) {
       val fqName = klass.kotlinFqName.asString()
-      if (klass.isDroppedVisibility() && fqName in keep && scanned.add(fqName)) {
-        scanKeptPrivateClass(klass, keep)
+      if (fqName in keep && scanned.add(fqName)) {
+        scanKeptPrivateClass(klass, keep, sourceRetentionCache)
       }
     }
   } while (keep.size != keptBefore)
   return keep
 }
 
-private fun keepSealedSubclasses(classes: List<IrClass>, keep: MutableSet<String>) {
-  val worklist = ArrayDeque(classes)
+private fun keepSealedSubclasses(sealedClasses: List<IrClass>, keep: MutableSet<String>) {
+  val worklist = ArrayDeque(sealedClasses)
   val visited = mutableSetOf<String>()
   while (worklist.isNotEmpty()) {
     val sealedClass = worklist.removeFirst()
@@ -124,7 +136,9 @@ private fun keepSealedSubclasses(classes: List<IrClass>, keep: MutableSet<String
     for (subSymbol in sealedClass.sealedSubclasses) {
       val sub = subSymbol.owner
       keep.addWithOuters(sub)
-      if (visited.add(sub.kotlinFqName.asString())) worklist.add(sub)
+      if (sub.modality == Modality.SEALED && visited.add(sub.kotlinFqName.asString())) {
+        worklist.add(sub)
+      }
     }
   }
 }
@@ -132,8 +146,12 @@ private fun keepSealedSubclasses(classes: List<IrClass>, keep: MutableSet<String
 // The stripper keeps a private class as a shell: only its annotations, supertypes,
 // constructors, nested classes and constants survive. A kept interface also keeps its
 // non-private members.
-private fun scanKeptPrivateClass(klass: IrClass, keep: MutableSet<String>) {
-  scanAnnotations(klass, keep)
+private fun scanKeptPrivateClass(
+    klass: IrClass,
+    keep: MutableSet<String>,
+    sourceRetentionCache: IdentityHashMap<IrClass, Boolean>,
+) {
+  scanAnnotations(klass, keep, sourceRetentionCache)
   scanSignatures(klass, keep)
   klass.declarations
       .filter {
@@ -142,10 +160,20 @@ private fun scanKeptPrivateClass(klass: IrClass, keep: MutableSet<String>) {
             it is IrConstructor ||
             (it as? IrProperty)?.isConst == true
       }
-      .forEach { scanKeptDeclaration(it, keep, ownerKept = true) }
+      .forEach { scanKeptDeclaration(it, keep, ownerKept = true, sourceRetentionCache) }
+}
+
+private fun IrClass.hasDroppedVisibilityOrEnclosing(): Boolean {
+  var current: IrDeclarationParent = this
+  while (current is IrClass) {
+    if (current.isDroppedVisibility()) return true
+    current = current.parent
+  }
+  return false
 }
 
 private fun MutableSet<String>.addWithOuters(klass: IrClass) {
+  if (!klass.hasDroppedVisibilityOrEnclosing()) return
   add(klass.kotlinFqName.asString())
   var parent = klass.parent
   while (parent is IrClass) {
@@ -170,29 +198,40 @@ private fun scanKeptDeclaration(
     declaration: IrDeclaration,
     keep: MutableSet<String>,
     ownerKept: Boolean,
+    sourceRetentionCache: IdentityHashMap<IrClass, Boolean>,
 ) {
   val kept = ownerKept && isKeptOwner(declaration)
   if (kept) {
-    scanAnnotations(declaration, keep)
+    scanAnnotations(declaration, keep, sourceRetentionCache)
     scanSignatures(declaration, keep)
     if (declaration is IrFunction) {
-      declaration.compatValueParameters.forEach { scanAnnotations(it, keep) }
+      declaration.forEachCompatValueParameter { scanAnnotations(it, keep, sourceRetentionCache) }
     }
     if (declaration is IrProperty) {
-      for (accessor in listOfNotNull(declaration.getter, declaration.setter)) {
-        if (!isKeptOwner(accessor)) continue
-        scanAnnotations(accessor, keep)
-        scanSignatures(accessor, keep)
-        accessor.compatValueParameters.forEach { scanAnnotations(it, keep) }
+      declaration.getter?.let { accessor ->
+        if (isKeptOwner(accessor)) {
+          scanAnnotations(accessor, keep, sourceRetentionCache)
+          scanSignatures(accessor, keep)
+          accessor.forEachCompatValueParameter { scanAnnotations(it, keep, sourceRetentionCache) }
+        }
+      }
+      declaration.setter?.let { accessor ->
+        if (isKeptOwner(accessor)) {
+          scanAnnotations(accessor, keep, sourceRetentionCache)
+          scanSignatures(accessor, keep)
+          accessor.forEachCompatValueParameter { scanAnnotations(it, keep, sourceRetentionCache) }
+        }
       }
       declaration.backingField?.let {
-        scanAnnotations(it, keep)
+        scanAnnotations(it, keep, sourceRetentionCache)
         scanSignatures(it, keep)
       }
     }
   }
   if (declaration is IrDeclarationContainer) {
-    declaration.declarations.forEach { scanKeptDeclaration(it, keep, kept) }
+    declaration.declarations.forEach {
+      scanKeptDeclaration(it, keep, kept, sourceRetentionCache)
+    }
   }
 }
 
@@ -204,15 +243,19 @@ private fun scanSignatures(declaration: IrDeclaration, keep: MutableSet<String>)
   // EXPOSED_* or otherwise): keep them as stubs. A private interface a kept class
   // implements stays a supertype, with its members, as in the class ABI (KT-20088).
   if (declaration is IrClass) {
-    declaration.superTypes.forEach { collectClassesFromType(it, keep) }
+    for (superType in declaration.superTypes) {
+      collectClassesFromType(superType, keep)
+    }
   }
   if (declaration is IrSimpleFunction) {
     collectClassesFromType(declaration.returnType, keep)
   }
   if (declaration is IrFunction) {
-    declaration.parameters
-        .filter { it.kind != IrParameterKind.DispatchReceiver }
-        .forEach { collectClassesFromType(it.type, keep) }
+    for (param in declaration.parameters) {
+      if (param.kind != IrParameterKind.DispatchReceiver) {
+        collectClassesFromType(param.type, keep)
+      }
+    }
   }
   if (declaration is IrTypeParametersContainer) {
     declaration.typeParameters.forEach { parameter ->
@@ -241,10 +284,20 @@ private fun collectClassesFromType(type: IrType, keep: MutableSet<String>) {
 private fun scanAnnotations(
     owner: IrAnnotationContainer,
     keep: MutableSet<String>,
+    sourceRetentionCache: IdentityHashMap<IrClass, Boolean>,
 ) {
-  for (annotation in owner.annotations) {
-    if (annotation.hasSourceRetention()) continue
-    (annotation.symbol.owner.parent as? IrClass)?.let { keep.addWithOuters(it) }
+  val annotations = owner.annotations
+  if (annotations.isEmpty()) return
+  for (annotation in annotations) {
+    val annotationClass = annotation.symbol.owner.parent as? IrClass
+    val isSourceRetention =
+        if (annotationClass != null) {
+          sourceRetentionCache.getOrPut(annotationClass) { annotation.hasSourceRetention() }
+        } else {
+          annotation.hasSourceRetention()
+        }
+    if (isSourceRetention) continue
+    annotationClass?.let { keep.addWithOuters(it) }
     annotation.acceptChildren(
         object : IrElementVisitorVoidCompat() {
           override fun visitElement(element: IrElement) {

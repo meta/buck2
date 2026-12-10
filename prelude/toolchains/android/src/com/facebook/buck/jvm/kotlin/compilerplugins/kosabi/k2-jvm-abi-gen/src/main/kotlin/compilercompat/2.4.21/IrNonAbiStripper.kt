@@ -17,6 +17,7 @@
 package com.facebook
 
 import com.facebook.buck.jvm.kotlin.compilerplugins.common.isStub
+import java.util.IdentityHashMap
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
@@ -56,7 +57,10 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     private val sourceFiles: List<KtFile>,
     private val repairLog: AbiGenRepairLog,
     private val keptInlineBodies: Set<IrSimpleFunction>,
+    private val onMustKeepComputed: (Set<String>) -> Unit = {},
 ) : IrGenerationExtension {
+
+  private val shouldStripAnnotationCache = IdentityHashMap<IrClass, Boolean>()
 
   private companion object {
     // ACC_SYNTHETIC (ClassCodegen, FunctionCodegen), ACC_STRICT and ACC_SYNCHRONIZED
@@ -72,37 +76,39 @@ internal class NonAbiDeclarationsStrippingIrExtension(
 
   private fun shouldStripAnnotation(annotation: IrConstructorCall): Boolean {
     val annotationClass = annotation.symbol.owner.parent as? IrClass ?: return false
-    val annotationFqName = annotationClass.kotlinFqName.asString()
+    return shouldStripAnnotationCache.getOrPut(annotationClass) {
+      val annotationFqName = annotationClass.kotlinFqName.asString()
 
-    // Keep @Throws annotation in IR to generate bytecode throws clause for Java interop.
-    // The JVM backend (FunctionCodegen.getThrownExceptions) reads @Throws from IR annotations
-    // to generate the method's throws clause. If we strip it here, Java code cannot catch
-    // checked exceptions because the throws clause won't be in bytecode.
-    // Note: K2 JVM backend writes @Throws to both throws clause AND RuntimeInvisibleAnnotations.
-    // We strip it from RuntimeInvisibleAnnotations via bytecode post-processing (see
-    // ThrowsAnnotationStripper) to match K1 behavior and prevent Safe Kotlin errors.
-    if (annotationFqName == "kotlin.jvm.Throws" || annotationFqName == "kotlin.Throws") {
-      return false
+      // Keep @Throws annotation in IR to generate bytecode throws clause for Java interop.
+      // The JVM backend (FunctionCodegen.getThrownExceptions) reads @Throws from IR annotations
+      // to generate the method's throws clause. If we strip it here, Java code cannot catch
+      // checked exceptions because the throws clause won't be in bytecode.
+      // Note: K2 JVM backend writes @Throws to both throws clause AND RuntimeInvisibleAnnotations.
+      // We strip it from RuntimeInvisibleAnnotations via bytecode post-processing (see
+      // ThrowsAnnotationStripper) to match K1 behavior and prevent Safe Kotlin errors.
+      if (annotationFqName == "kotlin.jvm.Throws" || annotationFqName == "kotlin.Throws") {
+        return@getOrPut false
+      }
+
+      // Keep @Transient and @Volatile in IR: the JVM backend (ClassCodegen.computeFieldFlags)
+      // derives ACC_TRANSIENT/ACC_VOLATILE from these IR annotations. The retention-based strip
+      // below cannot be trusted for them: deserialized stdlib annotation classes (origin
+      // IR_EXTERNAL_DECLARATION_STUB) report @Retention(SOURCE) for kotlin.jvm.Transient, so the
+      // SOURCE check misfires and the field loses its flag (location-style compare failure:
+      // access 1 vs 129). Proven by fixture compare/parcelableTransient.
+      if (annotationFqName == "kotlin.jvm.Transient" || annotationFqName == "kotlin.jvm.Volatile") {
+        return@getOrPut false
+      }
+
+      // Keep SOURCE-retention annotations that the JVM backend reads to shape bytecode; the
+      // retention strip below would otherwise change the emitted ABI.
+      if (annotationFqName in BACKEND_READ_SOURCE_ANNOTATIONS) {
+        return@getOrPut false
+      }
+
+      // Strip SOURCE retention annotations (not needed in ABI)
+      annotation.hasSourceRetention()
     }
-
-    // Keep @Transient and @Volatile in IR: the JVM backend (ClassCodegen.computeFieldFlags)
-    // derives ACC_TRANSIENT/ACC_VOLATILE from these IR annotations. The retention-based strip
-    // below cannot be trusted for them: deserialized stdlib annotation classes (origin
-    // IR_EXTERNAL_DECLARATION_STUB) report @Retention(SOURCE) for kotlin.jvm.Transient, so the
-    // SOURCE check misfires and the field loses its flag (location-style compare failure:
-    // access 1 vs 129). Proven by fixture compare/parcelableTransient.
-    if (annotationFqName == "kotlin.jvm.Transient" || annotationFqName == "kotlin.jvm.Volatile") {
-      return false
-    }
-
-    // Keep SOURCE-retention annotations that the JVM backend reads to shape bytecode; the
-    // retention strip below would otherwise change the emitted ABI.
-    if (annotationFqName in BACKEND_READ_SOURCE_ANNOTATIONS) {
-      return false
-    }
-
-    // Strip SOURCE retention annotations (not needed in ABI)
-    return annotation.hasSourceRetention()
   }
 
   // Check if an annotation contains error types in its arguments.
@@ -168,55 +174,73 @@ internal class NonAbiDeclarationsStrippingIrExtension(
           }
 
           override fun visitClass(declaration: IrClass) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             super.visitClass(declaration)
           }
 
           override fun visitSimpleFunction(declaration: IrSimpleFunction) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
-            declaration.compatValueParameters.forEach { param ->
-              param.annotations =
-                  param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
+            declaration.forEachCompatValueParameter { param ->
+              if (param.annotations.isNotEmpty()) {
+                param.annotations =
+                    param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              }
             }
             super.visitSimpleFunction(declaration)
           }
 
           override fun visitField(declaration: IrField) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
             super.visitField(declaration)
           }
 
           override fun visitProperty(declaration: IrProperty) {
-            declaration.annotations =
-                if (declaration.origin == IrDeclarationOrigin.DELEGATED_MEMBER) {
-                  // A property delegated with `by` gets no annotations in the full compile: fir2ir
-                  // drops them when it generates its accessor bodies
-                  // (Fir2IrDelegatedMembersGenerationStrategy.generateDelegatedPropertyBody), which
-                  // it skips under SKIP_BODIES. The backend would otherwise write a `$annotations`
-                  // method.
-                  emptyList()
-                } else {
-                  // The JVM backend writes a `get<Name>$annotations` holder for every property
-                  // that has annotations left in IR (JvmPropertiesLowering), and codegen leaves the
-                  // SOURCE ones out of the class file: a property annotated only with `@Suppress`
-                  // gets an empty holder in the full compile. Keep its SOURCE annotations so the
-                  // ABI has it too.
-                  declaration.annotations
-                      .filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
-                      .ifEmpty { declaration.annotations.filter { !hasErrorType(it) } }
-                }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  if (declaration.origin == IrDeclarationOrigin.DELEGATED_MEMBER) {
+                    // A property delegated with `by` gets no annotations in the full compile:
+                    // fir2ir
+                    // drops them when it generates its accessor bodies
+                    // (Fir2IrDelegatedMembersGenerationStrategy.generateDelegatedPropertyBody),
+                    // which
+                    // it skips under SKIP_BODIES. The backend would otherwise write a
+                    // `$annotations`
+                    // method.
+                    emptyList()
+                  } else {
+                    // The JVM backend writes a `get<Name>$annotations` holder for every property
+                    // that has annotations left in IR (JvmPropertiesLowering), and codegen leaves
+                    // the
+                    // SOURCE ones out of the class file: a property annotated only with `@Suppress`
+                    // gets an empty holder in the full compile. Keep its SOURCE annotations so the
+                    // ABI has it too.
+                    declaration.annotations
+                        .filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+                        .ifEmpty { declaration.annotations.filter { !hasErrorType(it) } }
+                  }
+            }
             super.visitProperty(declaration)
           }
 
           override fun visitConstructor(declaration: IrConstructor) {
-            declaration.annotations =
-                declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
-            declaration.compatValueParameters.forEach { param ->
-              param.annotations =
-                  param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            if (declaration.annotations.isNotEmpty()) {
+              declaration.annotations =
+                  declaration.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+            }
+            declaration.forEachCompatValueParameter { param ->
+              if (param.annotations.isNotEmpty()) {
+                param.annotations =
+                    param.annotations.filter { !shouldStripAnnotation(it) && !hasErrorType(it) }
+              }
             }
             super.visitConstructor(declaration)
           }
@@ -254,6 +278,8 @@ internal class NonAbiDeclarationsStrippingIrExtension(
     // the annotation class's @Retention policy.
     stripSourceRetentionAnnotations(moduleFragment)
 
+    val mustKeepPrivateClassNames = collectMustKeepPrivateClassNames(moduleFragment)
+    onMustKeepComputed(mustKeepPrivateClassNames)
     moduleFragment.transform(
         NonAbiDeclarationsStrippingIrVisitor(
             pluginContext.irFactory,
@@ -261,7 +287,7 @@ internal class NonAbiDeclarationsStrippingIrExtension(
             pluginContext,
             repairLog,
             keptInlineBodies,
-            collectMustKeepPrivateClassNames(moduleFragment),
+            mustKeepPrivateClassNames,
             privateFileMembersReachedFrom(keptInlineBodies),
         ),
         null,
@@ -743,16 +769,17 @@ internal class NonAbiDeclarationsStrippingIrVisitor(
       if (declaration in keptInlineBodies) return@removeAll false
 
       // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
-      // stub.
-      if (declaration.isMustKeepPrivateClass()) return@removeAll false
-
       // Remove private/local members only (NOT internal - K1 kept internal in ABI)
-      declaration.isPrivateOrLocal()
+      if (!declaration.isPrivateOrLocal()) return@removeAll false
+
+      // A must-keep private class (named by kept sealed metadata or annotation literals) stays as a
+      // stub.
+      !declaration.isMustKeepPrivateClass()
     }
   }
 
   private fun IrDeclaration.isMustKeepPrivateClass(): Boolean {
-    if (this !is IrClass) return false
+    if (this !is IrClass || mustKeepPrivateClassNames.isEmpty()) return false
     // A must-keep private class must stay (as a stub): dropping it breaks consumers.
     return mustKeepPrivateClassNames.contains(this.kotlinFqName.asString())
   }

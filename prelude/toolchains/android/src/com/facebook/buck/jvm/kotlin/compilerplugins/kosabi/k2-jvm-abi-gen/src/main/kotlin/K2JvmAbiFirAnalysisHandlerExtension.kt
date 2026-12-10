@@ -887,7 +887,11 @@ class K2JvmAbiFirAnalysisHandlerExtension(
 
     // Phase 3: FIR metadata post-IR cleanup
     val firSession = analysisResults.outputs.last().session
-    pipeline.firMetadataSanitizer.cleanupFirMetadataSources(irInput.irModuleFragment, firSession)
+    pipeline.firMetadataSanitizer.cleanupFirMetadataSources(
+        irInput.irModuleFragment,
+        firSession,
+        pipeline.irSanitizer.lastMustKeepPrivateClassNames,
+    )
 
     // Phase 4: Code generation
     val keptInlineBodies = pipeline.inlineBodies.restoredIrFunctions

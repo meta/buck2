@@ -6,7 +6,7 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
-load("@prelude//cxx:cxx_toolchain_types.bzl", "LinkerInfo", "LinkerType")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerInfo", "LinkerType", "MultiArchFatCompile")
 load("@prelude//linking:link_info.bzl", "Archive", "new_archive")
 load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:utils.bzl", "value_or")
@@ -54,7 +54,16 @@ _ARCHIVE_ENV = {"ZERO_AR_DATE": "1"}
 def _archive(
     ctx: AnalysisContext, name: str, args: cmd_args, thin: bool, prefer_local: bool, allow_cache_upload: bool, force_disable_content_based_path: bool = False
 ) -> Artifact:
-    toolchain = get_cxx_toolchain_info(ctx)
+    # Thin archives only record references to the member objects, and
+    # llvm-ar handles any target arch, so they can be created on either
+    # host arch. With a group toolchain, use its fat archiver and run on
+    # the fat exec group. Non-thin archives keep the target toolchain.
+    group_toolchain = None
+    if thin:
+        group_dep = getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None)
+        if group_dep != None:
+            group_toolchain = group_dep[CxxToolchainInfo]
+    toolchain = group_toolchain if group_toolchain != None else get_cxx_toolchain_info(ctx)
     has_content_based_path = (toolchain.linker_info.supports_content_based_paths_for_archiving == True) and not force_disable_content_based_path
     archive_output = ctx.actions.declare_output(name, has_content_based_path = has_content_based_path)
     command = cmd_args(toolchain.linker_info.archiver)
@@ -110,6 +119,7 @@ def _archive(
         env = env,
         prefer_local = prefer_local,
         allow_cache_upload = allow_cache_upload,
+        exec_group = MultiArchFatCompile if group_toolchain != None else None,
     )
     return archive_output
 

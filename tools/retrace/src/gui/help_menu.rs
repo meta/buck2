@@ -263,6 +263,13 @@ fn show_topic(ctx: &egui::Context, topic: Topic) {
     widgets::popup_raise(ctx, KEY);
 }
 
+/// Opens the Help window on the page to start with.
+pub fn show_start(ctx: &egui::Context) {
+    if let Some(start) = pages().iter().position(|page| page.part == Part::Start) {
+        show_topic(ctx, Topic::Page(start));
+    }
+}
+
 /// Closes the Help window.
 pub fn close(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove_temp::<Shown>(shown_id()));

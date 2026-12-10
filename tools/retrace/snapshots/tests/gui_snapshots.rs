@@ -2992,7 +2992,7 @@ struct DemoCheckout {
 
 const DEMO_BUILD: &str = "Yesterday 9:18 PM, me, build, Failed, 12 minutes, 8f1c0e2a\u{2026}, \
                           fbcode//demo:lib, opt, 5.0 MiB, fbcode";
-const DEMO_TEST: &str = "Today 5:53 PM, me, test, Success, 45 s, 9a2d1f3b\u{2026}, \
+const DEMO_TEST: &str = "6 min ago, me, test, Success, 45 s, 9a2d1f3b\u{2026}, \
                          fbcode//demo:lib-unittest, 300.0 KiB, checkout root";
 
 impl DemoCheckout {
@@ -3086,6 +3086,358 @@ impl Drop for DemoCheckout {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.root).ok();
     }
+}
+
+/// What opens the file dialog is called, on the start page and in the popup over a command.
+const FILE_DIALOG: &str = "Log or trace file\u{2026}";
+
+/// The window with no command in it starts with what there is to do: a tile for each way to
+/// open a command, above the list of them.
+#[test]
+fn the_start_page_has_a_tile_for_each_way_to_open_a_command() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label("Start");
+    assert!(
+        h.query_by_label_contains("tile").is_none(),
+        "nothing on the page is called a tile, so its words do not speak of one"
+    );
+
+    // The first tile says which command it opens: the newest one listed.
+    let latest = h.get_by_role_and_label(Role::Button, "Latest command");
+    assert_eq!(
+        latest.value().as_deref(),
+        Some("6 min ago \u{00b7} test fbcode//demo:lib-unittest")
+    );
+    // a command run since the list was read: it is listed once something is opened
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    latest.click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.test, "the command the tile named");
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("the tile did not open the newest command's log"),
+    }
+    // as after any Open, the list is read again for whoever comes back to it
+    h.get_by_label_contains("audit, ");
+
+    // The second puts the keyboard in the box, where a Command ID is pasted.
+    assert!(!h.get_by_role(Role::TextInput).is_focused());
+    h.get_by_role_and_label(Role::Button, "Command by its ID")
+        .click();
+    settle(&mut h);
+    assert!(h.get_by_role(Role::TextInput).is_focused());
+
+    // The third opens the file dialog. The page has the one button for it: the row of the box
+    // has none of its own.
+    assert_eq!(
+        h.query_all_by_role_and_label(Role::Button, FILE_DIALOG)
+            .count(),
+        1
+    );
+
+    // The last opens the page of the Help window that a newcomer starts with.
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+    h.get_by_role_and_label(Role::Button, "New to retrace?")
+        .click();
+    settle(&mut h);
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
+}
+
+/// One file dialog at a time: the start page's tile waits for the one that is up. An event log
+/// picked in it is opened as a log, and not taken for a trace.
+#[test]
+fn the_start_pages_file_tile_waits_for_the_dialog_and_opens_the_log_picked_in_it() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let (dialog, picking) = std::sync::mpsc::channel();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).with_dialog_up(picking);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    let waits = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_role_and_label(Role::Button, FILE_DIALOG)
+            .accesskit_node()
+            .is_disabled()
+    };
+    // While a dialog is up the window asks for another frame every tenth of a second, so it
+    // is stepped: it does not settle.
+    h.run_steps(4);
+    assert!(waits(&h));
+    // It says why to whoever rests the pointer on it.
+    h.get_by_role_and_label(Role::Button, FILE_DIALOG).hover();
+    h.run_steps(10);
+    h.get_by_label("a file dialog is already open");
+    h.event(egui::Event::PointerGone);
+
+    dialog.send(Some(checkout.build.clone())).unwrap();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("an event log picked in the dialog was not opened as a log"),
+    }
+    assert!(!waits(&h));
+}
+
+/// An event log picked in the dialog that the Open menu puts up is opened as a log.
+#[test]
+fn a_log_picked_from_the_open_menus_dialog_opens_as_a_log() {
+    let checkout = DemoCheckout::new();
+    let mut h = harness(ready());
+    let (dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    dialog.send(Some(checkout.build.clone())).unwrap();
+    h.run();
+    match &h.state().open.req {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(*path, checkout.build);
+        }
+        _ => panic!("an event log picked in the dialog was not opened as a log"),
+    }
+}
+
+/// With no command to offer, the first tile says so and cannot be pressed.
+#[test]
+fn the_start_page_says_when_there_is_no_command_to_open_yet() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "retrace-empty-checkout-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(root.join("buck-out/v2/log")).unwrap();
+    std::fs::write(root.join(".buckconfig"), b"").unwrap();
+    let mut h = empty_window_harness(root.clone(), None);
+    settle(&mut h);
+    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest command");
+    assert!(latest.accesskit_node().is_disabled());
+    assert_eq!(latest.value().as_deref(), Some("none listed yet"));
+    drop(h);
+
+    // Outside a checkout no command will be listed, however long the window is open.
+    std::fs::remove_file(root.join(".buckconfig")).unwrap();
+    let mut h = empty_window_harness(root.clone(), None);
+    settle(&mut h);
+    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest command");
+    assert!(latest.accesskit_node().is_disabled());
+    assert_eq!(
+        latest.value().as_deref(),
+        Some("no Buck checkout here to list the commands of")
+    );
+    drop(h);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A dialog that is cancelled opens nothing, and the start page's tile for it is free again in
+/// the very frame the dialog is done: with nothing else going on, no later frame is drawn.
+#[test]
+fn the_start_pages_file_tile_is_free_again_in_the_frame_its_dialog_is_cancelled() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let (dialog, picking) = std::sync::mpsc::channel();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).with_dialog_up(picking);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    let waits = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_role_and_label(Role::Button, FILE_DIALOG)
+            .accesskit_node()
+            .is_disabled()
+    };
+    h.run_steps(4);
+    assert!(waits(&h));
+
+    dialog.send(None).unwrap();
+    h.step();
+    assert!(!waits(&h), "free in the frame that took the cancel in");
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "nothing was picked");
+    assert!(!waits(&h));
+}
+
+/// A file picked on the start page that is neither an event log nor a trace is not opened: the
+/// page says so in a sentence, under the box.
+#[test]
+fn the_start_page_says_when_a_picked_file_is_neither_a_log_nor_a_trace() {
+    let checkout = DemoCheckout::new();
+    let notes = checkout.root.join("notes.txt");
+    std::fs::write(&notes, "a list of things to do\n").unwrap();
+    let (dialog, picking) = std::sync::mpsc::channel();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).with_dialog_up(picking);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    h.run_steps(4);
+    dialog.send(Some(notes)).unwrap();
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "there is nothing in it to open");
+    h.get_by_label("notes.txt is neither an event log nor a retrace trace.");
+    snapshot(&mut h, "empty_window_file_not_opened");
+}
+
+/// Picked from the Open menu's dialog, such a file gets the same sentence, in the window that
+/// says why an Open did not happen.
+#[test]
+fn a_file_that_is_neither_a_log_nor_a_trace_is_not_opened_over_a_command() {
+    let checkout = DemoCheckout::new();
+    let notes = checkout.root.join("notes.txt");
+    std::fs::write(&notes, "a list of things to do\n").unwrap();
+    let mut h = harness(ready());
+    let (dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    dialog.send(Some(notes)).unwrap();
+    h.run();
+    assert!(h.state().open.req.is_none(), "nothing is loaded");
+    h.get_by_label("notes.txt is neither an event log nor a retrace trace.");
+    h.get_by_label("The command already open is untouched.");
+}
+
+/// Whether the record that answers late may answer.
+static THE_LATE_RECORD_MAY_ANSWER: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// A record of commands that answers only once it may: with one command of the asker's own,
+/// run on another machine a minute before [`demo_now`].
+fn record_that_answers_late(
+    query: &retrace::remote::Query,
+    unwanted: &AtomicBool,
+) -> retrace::remote::Answer {
+    let (may, told) = &THE_LATE_RECORD_MAY_ANSWER;
+    let mut may = may.lock().unwrap();
+    while !*may {
+        may = told.wait(may).unwrap();
+    }
+    drop(may);
+    let mut found = made_up_record(query, unwanted)?;
+    found.commands.truncate(1);
+    for command in &mut found.commands {
+        command.started = Some(demo_now() - Duration::from_secs(60));
+    }
+    Ok(found)
+}
+
+/// A press on the tile for the latest command opens the command the tile showed when it was
+/// pressed, and not one that became the newest in what was read after the tile was drawn.
+#[test]
+fn a_press_on_the_latest_command_opens_the_one_its_tile_showed() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_answers_late);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    let tile_says = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_role_and_label(Role::Button, "Latest command")
+            .value()
+            .unwrap_or_default()
+    };
+    // Draws frames until `done`: the window does not settle while it waits for the record.
+    let draw_until =
+        |h: &mut egui_kittest::Harness<'_, EmptyWindow>,
+         done: &dyn Fn(&egui_kittest::Harness<'_, EmptyWindow>) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                h.step();
+                if done(h) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "the window never got there");
+            }
+        };
+    let local = "6 min ago \u{00b7} test fbcode//demo:lib-unittest";
+    draw_until(&mut h, &|h| tile_says(h) == local);
+
+    // The record answers. The frame that takes its answer in had drawn the tile before that.
+    let (may, told) = &THE_LATE_RECORD_MAY_ANSWER;
+    *may.lock().unwrap() = true;
+    told.notify_all();
+    draw_until(&mut h, &|h| {
+        h.query_by_label_contains("your commands of the last 7 days")
+            .is_some()
+    });
+    assert_eq!(tile_says(&h), local);
+
+    // The press comes in the next frame, where the newest command is the record's. It is
+    // one event, so that it takes one frame: a pointer's press is three.
+    h.get_by_role_and_label(Role::Button, "Latest command")
+        .click_accesskit();
+    h.step();
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(path, checkout.test, "the command the tile showed");
+        }
+        Some(other) => panic!("the press opened {}", other.label()),
+        None => panic!("the press opened nothing"),
+    }
+    // The list was read again for the Open, and the tile now has the record's command: it
+    // says which machine that ran on.
+    draw_until(&mut h, &|h| tile_says(h).contains(" on devvm7 "));
+    assert_eq!(
+        tile_says(&h),
+        "1 min ago on devvm7 \u{00b7} build fbcode//elsewhere:target"
+    );
+}
+
+/// The names of the start page's four tiles, in the order they are drawn.
+const TILES: [&str; 4] = [
+    "Latest command",
+    "Command by its ID",
+    FILE_DIALOG,
+    "New to retrace?",
+];
+
+/// Four tiles that share a row stay in one row, whatever fraction of a point is left over:
+/// their widths and the gaps between them never add up to more than the row.
+#[test]
+fn four_tiles_that_fill_their_row_stay_in_one_row() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let mut wrapped = Vec::new();
+    // every tenth of a point, from the narrowest window that has four tiles across
+    for tenths in 7820..=8400_u16 {
+        let width = f32::from(tenths) / 10.0;
+        h.set_size(egui::vec2(width, 400.0));
+        h.run();
+        let tops: Vec<f32> = TILES
+            .iter()
+            .map(|name| h.get_by_role_and_label(Role::Button, name).rect().top())
+            .collect();
+        if tops.iter().any(|top| *top != tops[0]) {
+            wrapped.push(width);
+        }
+    }
+    assert!(wrapped.is_empty(), "not in one row at {wrapped:?}");
+}
+
+/// What a tile has no room for in its two lines is said in full to whoever rests the pointer
+/// on the tile. A tile that shows all its words says nothing more.
+#[test]
+fn a_tile_says_the_words_it_cut_off_under_the_pointer() {
+    use egui::accesskit::Role;
+
+    let whole = "Getting started: how to open a command and read the window";
+    let checkout = DemoCheckout::new();
+    let hovered = |width: f32| {
+        let size = egui::vec2(width, 400.0);
+        let chooser = gui::open::Chooser::at_utc(demo_now());
+        let mut h = empty_window_harness_sized(chooser, checkout.root.clone(), None, size);
+        settle(&mut h);
+        h.get_by_role_and_label(Role::Button, "New to retrace?")
+            .hover();
+        h.run_steps(10);
+        h.query_by_label(whole).is_some()
+    };
+    assert!(
+        hovered(782.0),
+        "four narrow tiles across: the words are cut"
+    );
+    assert!(!hovered(1100.0), "all the words are on the tile");
 }
 
 /// A bare `retrace` at a terminal opens on this window. Each recent command is a row of the
@@ -3404,13 +3756,13 @@ fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
     );
 }
 
-/// One file dialog at a time: while the window has one up, the popup's Trace file… waits.
+/// One file dialog at a time: while the window has one up, the popup's button for one waits.
 #[test]
 fn the_commands_popup_opens_no_file_dialog_while_another_is_up() {
     let checkout = DemoCheckout::new();
     let mut h = commands_popup_harness(&checkout);
     let waits = |h: &egui_kittest::Harness<'_, gui::Ready>| {
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Trace file\u{2026}")
+        h.get_by_role_and_label(egui::accesskit::Role::Button, FILE_DIALOG)
             .accesskit_node()
             .is_disabled()
     };

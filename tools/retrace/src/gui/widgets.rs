@@ -29,6 +29,99 @@ pub fn fail_color() -> egui::Color32 {
     config::ui_color(config::UI_FAILURE)
 }
 
+/// How tall a tile is: its name, and two lines under it.
+const TILE_HEIGHT: f32 = 68.0;
+
+/// What a tile is painted in: its fill, the ink of its name, and the ink of the lines under
+/// it. The fill is the same at rest, under the pointer and pressed, so that both inks stay
+/// readable on it; the outline is what changes.
+fn tile_colors(visuals: &egui::Visuals) -> (egui::Color32, egui::Color32, egui::Color32) {
+    (
+        visuals.extreme_bg_color,
+        visuals.strong_text_color(),
+        visuals.text_color(),
+    )
+}
+
+/// A large button for one of the things a page offers to begin with: its `name`, and under it
+/// up to two lines that say what it does or what it would open: what is cut off there is said
+/// in full to whoever rests the pointer on it. It is `width` wide. A screen
+/// reader, and a test, know it by its name, and have what it says as its value.
+pub fn tile(
+    ui: &mut egui::Ui,
+    name: &str,
+    says: &str,
+    enabled: bool,
+    width: f32,
+) -> egui::Response {
+    // Allocated in `ui` itself, and not in a scope of its own: in a row that wraps, a scope
+    // would wrap inside itself, and push the row past the edge of the window.
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, TILE_HEIGHT), sense);
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, name);
+        info.current_text_value = Some(says.to_owned());
+        info
+    });
+    let mut cut = false;
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
+        let (fill, name_ink, says_ink) = tile_colors(visuals);
+        let look = ui.style().interact(&response);
+        // a button at rest has no outline, and a tile is told from the page by one
+        let outline = if enabled && look.bg_stroke.width > 0.0 {
+            look.bg_stroke
+        } else {
+            visuals.widgets.noninteractive.bg_stroke
+        };
+        let mut painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        if !enabled {
+            painter.multiply_opacity(visuals.disabled_alpha());
+        }
+        painter.rect(
+            rect,
+            look.corner_radius,
+            fill,
+            outline,
+            egui::StrokeKind::Inside,
+        );
+        let inside = rect.shrink2(egui::vec2(12.0, 9.0));
+        painter.text(
+            inside.left_top(),
+            egui::Align2::LEFT_TOP,
+            name,
+            egui::FontId::proportional(14.0),
+            name_ink,
+        );
+        let mut job = egui::text::LayoutJob::simple(
+            says.to_owned(),
+            egui::FontId::proportional(11.5),
+            says_ink,
+            inside.width(),
+        );
+        // what does not fit in two lines ends in an ellipsis
+        job.wrap.max_rows = 2;
+        let galley = painter.layout_job(job);
+        cut = galley.elided;
+        painter.galley(inside.left_top() + egui::vec2(0.0, 20.0), galley, says_ink);
+    }
+    // the words that were cut off are there for whoever rests the pointer on the tile
+    let response = if cut {
+        response.on_hover_text(says)
+    } else {
+        response
+    };
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
 /// Diagonal hatching over a filled rect. Callers supply an explicit legend:
 /// the counter view marks missing measurements; the observed-activity view
 /// marks a canceled state with recorded boundaries (not unmeasured time).
@@ -765,6 +858,69 @@ pub fn act_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tiles_text_is_readable_on_it_in_both_themes() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let (fill, name, says) = tile_colors(&visuals);
+            assert!(
+                config::contrast(name, fill) >= 7.0,
+                "the name on a tile, dark mode {}",
+                visuals.dark_mode
+            );
+            assert!(
+                config::contrast(says, fill) >= 4.5,
+                "the lines under the name, dark mode {}: {}",
+                visuals.dark_mode,
+                config::contrast(says, fill)
+            );
+        }
+    }
+
+    /// Draws three tiles, each 200 wide, in a row that wraps, in a window 500 wide. Returns
+    /// where each tile is and whether it takes a press.
+    fn three_tiles(enabled: bool) -> Vec<(egui::Rect, bool)> {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut tiles = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for name in ["one", "two", "three"] {
+                        let tile = tile(ui, name, "what it does", enabled, 200.0);
+                        tiles.push((tile.rect, tile.sense.senses_click()));
+                    }
+                });
+            });
+        });
+        out.textures_delta.clear();
+        tiles
+    }
+
+    #[test]
+    fn tiles_in_a_row_that_wraps_stay_inside_the_window() {
+        let tiles = three_tiles(true);
+        let [(one, _), (two, _), (three, _)] = tiles[..] else {
+            panic!("three tiles: {tiles:?}");
+        };
+        assert_eq!(one.top(), two.top(), "two fit side by side");
+        assert!(three.top() >= one.bottom(), "the third starts a new row");
+        assert_eq!(three.left(), one.left(), "at the left edge");
+        assert!(
+            tiles.iter().all(|(tile, _)| tile.right() <= 500.0),
+            "{tiles:?}"
+        );
+    }
+
+    #[test]
+    fn a_tile_that_is_off_takes_no_press() {
+        assert!(three_tiles(true).iter().all(|(_, pressed)| *pressed));
+        assert!(three_tiles(false).iter().all(|(_, pressed)| !*pressed));
+    }
 
     #[test]
     fn action_start_uses_the_command_origin_not_first_action() {

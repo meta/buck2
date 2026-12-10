@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -51,7 +52,18 @@ const RECENT_LIMIT: usize = 20;
 
 /// What the list says where there is no checkout to list the commands of.
 const NO_CHECKOUT: &str = "no Buck checkout here, so there are no recent commands to list \u{2014} \
-                           paste a Command ID or a path above, or use Trace file\u{2026}";
+                           paste a Command ID or a path above, or open a file";
+
+/// What opens the file dialog is called, wherever it is: in the Open menu, beside the
+/// chooser's box, and on the start page.
+const A_FILE: &str = "Log or trace file\u{2026}";
+
+/// What the file dialog opens, for a hover.
+const A_FILE_OPENS: &str = "an event log, or a retrace `-trace.json`; the `-graph.json` beside a \
+                            trace is picked up too";
+
+/// Why what opens the file dialog is off, for a hover: there is one dialog at a time.
+const DIALOG_UP: &str = "a file dialog is already open";
 
 /// Commands buck2 runs on its own, to tidy up after the ones somebody asked for. Nobody looks
 /// for one in a list of what they ran, so the list leaves them out until the box is searching.
@@ -201,12 +213,9 @@ pub fn menu(app: &mut Ready, ui: &mut egui::Ui) {
     }
 
     if ui
-        .add_enabled(
-            !app.open.dialog_up(),
-            egui::Button::new("Trace file\u{2026}"),
-        )
-        .on_hover_text("a retrace `-trace.json`; the `-graph.json` beside it is picked up too")
-        .on_disabled_hover_text("a file dialog is already open")
+        .add_enabled(!app.open.dialog_up(), egui::Button::new(A_FILE))
+        .on_hover_text(A_FILE_OPENS)
+        .on_disabled_hover_text(DIALOG_UP)
         .clicked()
     {
         start_pick(app);
@@ -512,6 +521,15 @@ fn read_as(named: &remote::Named) -> String {
     format!("\"{}\" was read as {people}", named.words)
 }
 
+/// One of the commands a [`RecentList`] has, by where the list has it.
+#[derive(Clone, Copy)]
+enum Listed<'a> {
+    /// The log at this place among [`RecentList::logs`].
+    Log(usize),
+    /// One of the asker's own commands that has no log on this machine.
+    Elsewhere(&'a remote::Command),
+}
+
 /// One checkout's local logs as last listed, with what has been read from each so far.
 struct RecentList {
     /// Why there is no list, when there is none: the answer belongs where the list would be.
@@ -622,6 +640,40 @@ impl RecentList {
             .into_iter()
             .filter_map(|index| rows[index].take())
             .collect()
+    }
+
+    /// The newest of the commands that are listed with nothing in the box, and when it started:
+    /// of two that started together, or that do not say when, the one the table has first.
+    /// No row is made to find it: a list can hold thousands of commands, and the start page
+    /// asks on every frame.
+    fn newest(&self) -> Option<(Listed<'_>, Option<SystemTime>)> {
+        let listed = |command: &str| !HOUSEKEEPING.contains(&command);
+        let logs = self
+            .logs
+            .iter()
+            .flatten()
+            .zip(&self.invoked)
+            .enumerate()
+            .filter(|(_, (log, _))| listed(&log.command))
+            .map(|(index, (log, invoked))| {
+                let recorded_start = invoked.as_ref().and_then(|invoked| invoked.started);
+                (Listed::Log(index), recorded_start.or(log.modified))
+            });
+        // a command is listed once: by its log here when it has one
+        let here: HashSet<&str> = self
+            .logs
+            .iter()
+            .flatten()
+            .map(|log| log.trace_id.as_str())
+            .collect();
+        let mine = self
+            .elsewhere
+            .iter()
+            .flat_map(|elsewhere| &elsewhere.mine.found.commands)
+            .filter(|command| listed(&command.command) && !here.contains(command.id.as_str()))
+            .map(|command| (Listed::Elsewhere(command), command.started));
+        logs.chain(mine)
+            .reduce(|newest, next| if next.1 > newest.1 { next } else { newest })
     }
 
     /// The Command ID of the listed log at `path`, when it is listed and its name has one.
@@ -1191,6 +1243,15 @@ struct RecentRow {
     /// What the box searches, in lower case: the whole command line, options included, and the
     /// Command ID.
     searched: String,
+    /// Whether its time is told as how long ago it was. Such a text goes out of date as the
+    /// window sits.
+    ages: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many rows this thread has made, for a test that counts them.
+    static ROWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl RecentRow {
@@ -1201,6 +1262,8 @@ impl RecentRow {
         checkout: Option<&Path>,
         clock: &Clock,
     ) -> Self {
+        #[cfg(test)]
+        ROWS_MADE.with(|made| made.set(made.get() + 1));
         // the log's file name carries the subcommand, so it is there before the header is read
         let command = if log.command.is_empty() {
             log.path
@@ -1229,7 +1292,7 @@ impl RecentRow {
         set(
             Col::Timestamp,
             started
-                .and_then(|started| clock.day_and_time(started))
+                .and_then(|started| clock.when(started))
                 .unwrap_or_default(),
             started
                 .and_then(|started| started.duration_since(std::time::UNIX_EPOCH).ok())
@@ -1272,6 +1335,7 @@ impl RecentRow {
 
         Self {
             searched: format!("{command_line}\n{}", log.trace_id).to_lowercase(),
+            ages: started.is_some_and(|started| clock.told_as_ago(started).is_some()),
             cells,
             keys,
             outcome,
@@ -1281,7 +1345,7 @@ impl RecentRow {
     /// The row of a command that has no log on this machine. Where it was started is the
     /// machine and the checkout there.
     fn elsewhere(command: &remote::Command, clock: &Clock) -> Self {
-        let machine = command.host.split('.').next().unwrap_or_default();
+        let machine = machine_of(&command.host);
         let log = ingest::RecentLog {
             path: PathBuf::new(),
             trace_id: command.id.clone(),
@@ -1366,6 +1430,11 @@ fn short_id(id: &str) -> String {
     }
 }
 
+/// The name the list calls a machine by: its host name up to the first dot.
+fn machine_of(host: &str) -> &str {
+    host.split('.').next().unwrap_or_default()
+}
+
 /// Where a command was started, for the table: relative to `checkout` when it is inside it,
 /// spelled out for the checkout's own root, and as recorded otherwise.
 fn started_in(working_dir: &str, checkout: Option<&Path>) -> String {
@@ -1376,6 +1445,9 @@ fn started_in(working_dir: &str, checkout: Option<&Path>) -> String {
         None => working_dir.to_owned(),
     }
 }
+
+/// How far back a time is told as how long ago it was: see [`Clock::when`].
+const TOLD_AS_AGO: Duration = Duration::from_secs(3600);
 
 /// What time it is, and the time zone that times of day are told in.
 #[derive(Clone)]
@@ -1399,7 +1471,33 @@ impl Clock {
         Some(timestamp.to_zoned_datetime(self.zone.clone()))
     }
 
-    /// `time` the way a list of recent commands tells it: `Today 5:53 PM`, `Yesterday 9:18 PM`,
+    /// `time` the way a list of recent commands tells it. Someone looking for the command they
+    /// have just run goes by how long ago it was, so a time within the last hour is told that
+    /// way: `just now`, `7 min ago`. Any other is told by its day and its time of day.
+    fn when(&self, time: SystemTime) -> Option<String> {
+        match self.told_as_ago(time) {
+            Some(ago) => Some(humanize::ago(ago)),
+            None => self.day_and_time(time),
+        }
+    }
+
+    /// How long ago `time` was, when [`Self::when`] tells it that way: it is within the last
+    /// hour, and not ahead of this clock.
+    fn told_as_ago(&self, time: SystemTime) -> Option<Duration> {
+        let ago = self.now.duration_since(time).ok()?;
+        (ago < TOLD_AS_AGO).then_some(ago)
+    }
+
+    /// How long until [`Self::when`] tells `time` in other words, for a time it tells as how
+    /// long ago it was: until the next whole minute of its age. At the last of them the time
+    /// is an hour old, and is told by its day and time of day from then on.
+    fn retold_in(&self, time: SystemTime) -> Option<Duration> {
+        let ago = self.told_as_ago(time)?;
+        let into_the_minute = Duration::new(ago.as_secs() % 60, ago.subsec_nanos());
+        Some(Duration::from_secs(60) - into_the_minute)
+    }
+
+    /// `time` by its day and its time of day: `Today 5:53 PM`, `Yesterday 9:18 PM`,
     /// `Nov 3 2:10 PM` and, for another year, `Nov 3, 2025 2:10 PM`.
     fn day_and_time(&self, time: SystemTime) -> Option<String> {
         let (at, now) = (self.zoned(time)?, self.zoned(self.now)?);
@@ -1428,14 +1526,67 @@ fn start_pick(app: &mut Ready) {
     app.open.picking = Some(spawn_picker(start));
 }
 
+/// The last part of the names of the files the dialog offers first: event logs as buck2 names
+/// them, and traces.
+const PICKED_EXTENSIONS: [&str; 6] = ["zst", "gz", "pb", "proto", "json-lines", "json"];
+
+/// What a file picked in the dialog opens as: an event log when its name is one's, and
+/// otherwise a trace. A dependency graph opens the trace it is beside. `root` is the checkout
+/// to go by. A file that does not begin as a trace does is neither, and is given back:
+/// [`neither`] says so of it.
+fn picked_request(path: PathBuf, root: &Path) -> Result<Request, PathBuf> {
+    if let Some(ingest::Source::Path(_)) = ingest::classify_source(&path.to_string_lossy()) {
+        // the path as it was picked: a name that is not UTF-8 is the file's name all the same
+        return Ok(Request::Ingest(ingest::Source::Path(path), root.to_owned()));
+    }
+    let trace = trace_beside(&path).unwrap_or(path);
+    match begins_as_a_trace(&trace) {
+        Some(false) => Err(trace),
+        // a file that cannot be read is left to the load, which says why
+        Some(true) | None => Ok(Request::Trace(trace)),
+    }
+}
+
+/// The trace beside the dependency graph at `graph`, going by their names: `x-graph.json` and
+/// `x-graph.jsonl` are beside `x-trace.json`. `None` when the file is not named as a graph
+/// is, or has no trace beside it.
+fn trace_beside(graph: &Path) -> Option<PathBuf> {
+    let name = graph.file_name()?.to_str()?;
+    let command = name
+        .strip_suffix("-graph.json")
+        .or_else(|| name.strip_suffix("-graph.jsonl"))?;
+    let trace = graph.with_file_name(format!("{command}-trace.json"));
+    trace.is_file().then_some(trace)
+}
+
+/// Whether the file at `path` begins as a trace does: with the `[` that opens its list of
+/// events. `None` when the file cannot be read.
+fn begins_as_a_trace(path: &Path) -> Option<bool> {
+    let mut head = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(4096).read_to_end(&mut head).ok()?;
+    let text = head.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&head);
+    let begins = text.iter().find(|byte| !byte.is_ascii_whitespace());
+    Some(begins == Some(&b'['))
+}
+
+/// What the window says of a picked file that is neither an event log nor a trace.
+fn neither(file: &Path) -> String {
+    let name = file.file_name().unwrap_or(file.as_os_str());
+    format!(
+        "{} is neither an event log nor a retrace trace.",
+        name.to_string_lossy()
+    )
+}
+
 /// Runs the file dialog on its own thread, starting in `start` if given. The receiver yields
 /// the picked file, or `None` if the dialog was cancelled.
 fn spawn_picker(start: Option<PathBuf>) -> mpsc::Receiver<Option<PathBuf>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut d = rfd::FileDialog::new()
-            .set_title("Open a retrace trace")
-            .add_filter("retrace trace", &["json"])
+            .set_title("Open an event log or a retrace trace")
+            .add_filter("event logs and traces", &PICKED_EXTENSIONS)
             .add_filter("any file", &["*"]);
         if let Some(p) = start {
             d = d.set_directory(p);
@@ -1464,7 +1615,10 @@ fn take_picked(picking: &mut Option<mpsc::Receiver<Option<PathBuf>>>) -> Option<
 pub fn poll(app: &mut Ready) {
     match take_picked(&mut app.open.picking) {
         None => {}
-        Some(Some(p)) => app.open.req = Some(Request::Trace(p)),
+        Some(Some(p)) => match picked_request(p, &typed_root(app)) {
+            Ok(request) => app.open.req = Some(request),
+            Err(file) => app.open.err = Some(neither(&file)),
+        },
         Some(None) => app.toast = Some(("open cancelled".to_owned(), Instant::now())),
     }
 }
@@ -1539,6 +1693,11 @@ pub struct Chooser {
     /// The file dialog the chooser has up. When a command opens, the dialog goes with the
     /// window, so that what is picked in it still opens.
     pub(super) picking: Option<mpsc::Receiver<Option<PathBuf>>>,
+    /// What the chooser says of the file last picked in its dialog, when that was neither an
+    /// event log nor a trace. It stands until a dialog of the chooser's next ends.
+    not_opened: Option<String>,
+    /// What the start page's tile for the latest command would open when it was last drawn.
+    latest_shown: Option<Opens>,
     /// Puts the caret in the box on the next frame.
     focus: bool,
     /// The order the table is in.
@@ -1579,6 +1738,197 @@ impl Chooser {
         self.elsewhere = Some(source);
         self
     }
+
+    /// The same chooser with a file dialog up, for a test: `dialog` yields what is picked in
+    /// it, or `None` when it is cancelled.
+    pub fn with_dialog_up(mut self, dialog: mpsc::Receiver<Option<PathBuf>>) -> Self {
+        self.picking = Some(dialog);
+        self
+    }
+}
+
+/// The commands to list, read the first time they are asked for: see [`Chooser::recent`].
+/// `given` is the record of commands a test has the chooser ask.
+fn listed<'a>(
+    recent: &'a mut Option<RecentList>,
+    given: Option<remote::Source>,
+    root: &Path,
+) -> &'a mut RecentList {
+    // the record is looked for here, when the list is read: not on every frame
+    recent.get_or_insert_with(|| RecentList::read(root, given.or_else(remote::source)))
+}
+
+/// Takes in what the chooser's file dialog ended with, if it is done: what to load, or what
+/// the chooser is to say of a file that is not one to open.
+fn take_pick(chooser: &mut Chooser, root: &Path) -> Option<Request> {
+    let picked = take_picked(&mut chooser.picking)?;
+    chooser.not_opened = None;
+    match picked_request(picked?, root) {
+        Ok(request) => Some(request),
+        Err(file) => {
+            chooser.not_opened = Some(neither(&file));
+            None
+        }
+    }
+}
+
+/// The newest listed command, as the start page's tile for it has it.
+#[derive(Debug, PartialEq)]
+struct Latest {
+    opens: Opens,
+    /// What the tile says of it: when it ran, and on which machine when it has no log on this
+    /// one, then what was run. The time is first, where a tile too narrow for all of it still
+    /// shows it.
+    says: String,
+    /// How long until `says` tells its time in other words. `None` when it will not.
+    retold_in: Option<Duration>,
+}
+
+/// The newest listed command: see [`Latest`].
+fn latest(list: &RecentList, clock: &Clock) -> Option<Latest> {
+    let (newest, started) = list.newest()?;
+    let (opens, row, machine) = match newest {
+        Listed::Log(index) => {
+            let log = list.logs.as_ref().ok()?.get(index)?;
+            let invoked = list.invoked.get(index)?.as_ref();
+            let outcome = *list.outcomes.get(index)?;
+            let checkout = list.checkout.as_deref();
+            let row = RecentRow::new(log, invoked, outcome, checkout, clock);
+            (Opens::Log(log.path.clone()), row, "")
+        }
+        Listed::Elsewhere(command) => {
+            let row = RecentRow::elsewhere(command, clock);
+            let machine = machine_of(&command.host);
+            (Opens::Elsewhere(command.id.clone()), row, machine)
+        }
+    };
+    let cell = |column: Col| row.cells[column as usize].as_str();
+    let said = |parts: &[&str], between: &str| {
+        let parts: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|part| !part.is_empty())
+            .collect();
+        parts.join(between)
+    };
+    let on = if machine.is_empty() {
+        String::new()
+    } else {
+        format!("on {machine}")
+    };
+    let ran = said(&[cell(Col::Command), cell(Col::Target)], " ");
+    let when = said(&[cell(Col::Timestamp), &on], " ");
+    Some(Latest {
+        opens,
+        says: said(&[&when, &ran], " \u{00b7} "),
+        retold_in: started.and_then(|started| clock.retold_in(started)),
+    })
+}
+
+/// What the start page is headed, and the line under that.
+const START: &str = "Start";
+const START_SAYS: &str = "Open a Buck2 command to see where its time went: start with one of \
+                          these, or pick a command from the list.";
+
+/// The start page's tiles, each by its name and what it says under it. The first says which
+/// command it opens, and what [`no_latest`] gives when there is none.
+const LATEST: &str = "Latest command";
+const NO_LATEST: &str = "none listed yet";
+const NO_LATEST_HERE: &str = "no Buck checkout here to list the commands of";
+const BY_ID: (&str, &str) = ("Command by its ID", "paste its Command ID, or a link to it");
+const A_FILE_SAYS: &str = "an event log, or a trace that retrace saved";
+const TOUR: (&str, &str) = (
+    "New to retrace?",
+    "Getting started: how to open a command and read the window",
+);
+
+/// How wide a tile of the start page is at most and at least, and the room between two of
+/// them.
+const TILE_WIDEST: f32 = 250.0;
+const TILE_NARROWEST: f32 = 180.0;
+const TILE_GAP: f32 = 10.0;
+
+/// What the tile for the latest command says when there is none to open. With no checkout to
+/// list the commands of, and no record of commands to ask, none will be listed later either.
+fn no_latest(list: &RecentList) -> &'static str {
+    if list.checkout.is_none() && list.elsewhere.is_none() {
+        NO_LATEST_HERE
+    } else {
+        NO_LATEST
+    }
+}
+
+/// How wide each of the start page's four tiles is in a row `available` wide: four across
+/// where there is room for them, else two rows of two, else one under the other. A whole
+/// number, so that the tiles of a row never add up to more than the row by a rounding.
+fn tile_width(available: f32) -> f32 {
+    let across = |tiles: f32| (available - (tiles - 1.0) * TILE_GAP) / tiles;
+    [4.0, 2.0]
+        .into_iter()
+        .map(across)
+        .find(|width| *width >= TILE_NARROWEST)
+        .unwrap_or(available)
+        .min(TILE_WIDEST)
+        .floor()
+}
+
+/// The top of the window that has no command in it: what retrace is for, and a tile for each
+/// way to open a command. Returns what to load, if a tile chose it this frame.
+fn start_page(chooser: &mut Chooser, root: &Path, ui: &mut egui::Ui) -> Option<Request> {
+    // Taken in before the tiles are drawn: the tile for the dialog is free again in the frame
+    // the dialog is done, and nothing may draw the window again after that one.
+    let mut req = take_pick(chooser, root);
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(START).size(20.0).strong());
+    ui.weak(START_SAYS);
+    ui.add_space(8.0);
+    let clock = chooser.clock.clone().unwrap_or_else(Clock::system);
+    let list = listed(&mut chooser.recent, chooser.elsewhere, root);
+    let latest = latest(list, &clock);
+    let no_latest = no_latest(list);
+    if let Some(retold_in) = latest.as_ref().and_then(|latest| latest.retold_in) {
+        // nothing else draws the window again when the tile's words go out of date
+        ui.ctx().request_repaint_after(retold_in);
+    }
+    // A press is for the command the tile had when it was pressed: the one it was last drawn
+    // with. What has been read since can make another command the newest.
+    let now = latest.as_ref().map(|latest| latest.opens.clone());
+    let pressed = std::mem::replace(&mut chooser.latest_shown, now.clone()).or(now);
+    let width = tile_width(ui.available_width());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(TILE_GAP, TILE_GAP);
+        let says = latest.as_ref().map_or(no_latest, |latest| &*latest.says);
+        if widgets::tile(ui, LATEST, says, latest.is_some(), width).clicked()
+            && let Some(opens) = pressed
+        {
+            req = Some(opens.request(root));
+        }
+        if widgets::tile(ui, BY_ID.0, BY_ID.1, true, width).clicked() {
+            chooser.focus = true;
+        }
+        // one file dialog at a time
+        let free = chooser.picking.is_none();
+        let file = widgets::tile(ui, A_FILE, A_FILE_SAYS, free, width);
+        if !free {
+            file.on_hover_text(DIALOG_UP);
+        } else if file.clicked() {
+            chooser.picking = Some(spawn_picker(None));
+        }
+        if widgets::tile(ui, TOUR.0, TOUR.1, true, width).clicked() {
+            super::help_menu::show_start(ui.ctx());
+        }
+    });
+    req
+}
+
+/// Where the button for the file dialog is, as the chooser is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum FileButton {
+    /// On the page around the chooser, which draws it.
+    OnThePage,
+    /// Beside the chooser's box. It is `free` unless the window around the chooser has a
+    /// dialog up.
+    BesideTheBox { free: bool },
 }
 
 /// The whole window when there is no command in it: retrace was started with no input, or the
@@ -1622,8 +1972,15 @@ pub fn empty_screen(
             ui.label(egui::RichText::new(said).size(13.0));
             ui.separator();
         }
-        // nothing else in a window with no command opens a file dialog
-        req = show_chooser(chooser, root, true, ui);
+        let from_the_page = start_page(chooser, root, ui);
+        ui.add_space(6.0);
+        ui.separator();
+        req = show_chooser(chooser, root, FileButton::OnThePage, ui).or(from_the_page);
+        if req.is_some() {
+            // as after any Open: coming back to the list reads it again. Not before the list
+            // is drawn, which would read it again now.
+            chooser.recent = None;
+        }
     });
     super::help_menu::window(&ctx, config::native_popups());
     req
@@ -1736,26 +2093,20 @@ fn find(
 }
 
 /// Draws the chooser into `ui`: the box, then the commands of the checkout around `root`.
-/// `can_pick` is whether the chooser may open a file dialog: not while the window around it
-/// has one up. Returns what to load, if anything was chosen this frame.
+/// `file_button` is where the button for the file dialog is. Returns what to load, if anything
+/// was chosen this frame.
 fn show_chooser(
     chooser: &mut Chooser,
     root: &Path,
-    can_pick: bool,
+    file_button: FileButton,
     ui: &mut egui::Ui,
 ) -> Option<Request> {
-    let mut req = take_picked(&mut chooser.picking)
-        .flatten()
-        .map(Request::Trace);
+    let mut req = take_pick(chooser, root);
     if chooser.picking.is_some() {
         // nothing else wakes the window when the dialog's thread finishes
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
-    let given = chooser.elsewhere;
-    let list = chooser
-        .recent
-        // the record is looked for here, when the list is read: not on every frame
-        .get_or_insert_with(|| RecentList::read(root, given.or_else(remote::source)));
+    let list = listed(&mut chooser.recent, chooser.elsewhere, root);
     list.poll(ui.ctx());
     let clock = chooser.clock.clone().unwrap_or_else(Clock::system);
     let sort = chooser.sort;
@@ -1811,21 +2162,24 @@ fn show_chooser(
                 // Enter takes the keyboard from the box, and whoever searches goes on typing
                 input.request_focus();
             }
-            if ui
-                .add_enabled(
-                    can_pick && chooser.picking.is_none(),
-                    egui::Button::new("Trace file\u{2026}"),
-                )
-                .on_hover_text(
-                    "a retrace `-trace.json`; the `-graph.json` beside it is picked up too",
-                )
-                .clicked()
+            if let FileButton::BesideTheBox { free } = file_button
+                && ui
+                    .add_enabled(free && chooser.picking.is_none(), egui::Button::new(A_FILE))
+                    .on_hover_text(A_FILE_OPENS)
+                    .clicked()
             {
                 chooser.picking = Some(spawn_picker(None));
             }
             found
         })
         .inner;
+    if let Some(not_opened) = &chooser.not_opened {
+        ui.label(not_opened);
+    }
+    if found.rows.iter().any(|(_, row)| row.ages) {
+        // nothing else draws the window again as the minutes go by
+        ui.ctx().request_repaint_after(Duration::from_secs(20));
+    }
     // what the text leaves in the list, whatever the filters on the headings make of it
     let listable = found.rows.len() + found.left_out;
     let nothing_listed = match &list.logs {
@@ -1888,7 +2242,9 @@ fn show_chooser(
 pub fn chooser_window(app: &mut Ready, ctx: &egui::Context) {
     let root = typed_root(app);
     let native = app.native_popups;
-    let can_pick = !app.open.dialog_up();
+    let file_button = FileButton::BesideTheBox {
+        free: !app.open.dialog_up(),
+    };
     let Some(chooser) = &mut app.open.chooser else {
         return;
     };
@@ -1903,7 +2259,7 @@ pub fn chooser_window(app: &mut Ready, ctx: &egui::Context) {
         &mut open,
         CHOOSER_SIZE,
         |ui| {
-            req = show_chooser(chooser, &root, can_pick, ui);
+            req = show_chooser(chooser, &root, file_button, ui);
             // read here, because a popup in a window of its own has the keyboard to itself: the
             // main window never sees a key pressed in it
             escaped = ui.input(|i| i.key_pressed(egui::Key::Escape) && !i.modifiers.shift);
@@ -2413,7 +2769,12 @@ mod tests {
         let mut chooser = Chooser::default();
         let draw = |chooser: &mut Chooser| {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                show_chooser(chooser, &root(), true, ui);
+                show_chooser(
+                    chooser,
+                    &root(),
+                    FileButton::BesideTheBox { free: true },
+                    ui,
+                );
             });
             out.textures_delta.clear();
         };
@@ -2869,6 +3230,466 @@ mod tests {
     }
 
     #[test]
+    fn a_command_of_the_last_hour_is_told_by_how_long_ago_it_ran() {
+        let clock = noon();
+        let ago = |secs: u64| clock.when(clock.now - Duration::from_secs(secs));
+        assert_eq!(ago(20).as_deref(), Some("just now"));
+        assert_eq!(ago(7 * 60 + 30).as_deref(), Some("7 min ago"));
+        assert_eq!(ago(59 * 60 + 59).as_deref(), Some("59 min ago"));
+        // from an hour on, by its day and its time of day
+        assert_eq!(ago(3600).as_deref(), Some("Today 11:00 AM"));
+        // A clock that runs ahead of this one gives a time that is yet to come: not "ago".
+        let ahead = clock.now + Duration::from_secs(90);
+        assert_eq!(clock.when(ahead).as_deref(), Some("Today 12:01 PM"));
+
+        // A row knows whether its time is told that way, which is what has the window drawn
+        // again as the minutes go by.
+        let mut ran = log("test", "a");
+        let row = |ran: &ingest::RecentLog| RecentRow::new(ran, None, None, None, &clock);
+        assert!(!row(&ran).ages, "a log that says nothing of when");
+        ran.modified = Some(clock.now - Duration::from_secs(300));
+        assert!(row(&ran).ages);
+        assert_eq!(row(&ran).cells[Col::Timestamp as usize], "5 min ago");
+        ran.modified = Some(clock.now - Duration::from_secs(3600));
+        assert!(!row(&ran).ages);
+        ran.modified = Some(ahead);
+        assert!(!row(&ran).ages);
+    }
+
+    #[test]
+    fn the_latest_command_is_the_newest_listed_one_and_says_what_was_run() {
+        let clock = noon();
+        let ago = |secs: u64| Some(clock.now - Duration::from_secs(secs));
+        // what the tile opens, and what it says
+        let tile =
+            |list: &RecentList| latest(list, &clock).map(|latest| (latest.opens, latest.says));
+        assert_eq!(tile(&unread(Vec::new())), None);
+
+        let mut older = log("build", "a");
+        older.modified = ago(2 * 3600);
+        let mut newer = log("test", "b");
+        newer.modified = ago(300);
+        // buck2's own housekeeping is newer still, and is not what anyone means by their
+        // latest command
+        let mut housekeeping = log("clean-stale", "c");
+        housekeeping.modified = ago(60);
+        let mut list = unread(vec![older, newer, housekeeping]);
+        assert_eq!(
+            tile(&list),
+            Some((
+                Opens::Log(PathBuf::from("/tmp/test.pb.zst")),
+                "5 min ago \u{00b7} test".to_owned()
+            )),
+            "before its log is read, a command says what its file's name does"
+        );
+        list.invoked[1] = Some(ingest::Invoked {
+            args: ["test", "//demo:lib-unittest"].map(str::to_owned).to_vec(),
+            command_line: "test //demo:lib-unittest".to_owned(),
+            working_dir: String::new(),
+            started: ago(360),
+            user: None,
+        });
+        assert_eq!(
+            tile(&list).map(|(_, says)| says).as_deref(),
+            Some("6 min ago \u{00b7} test //demo:lib-unittest")
+        );
+
+        // The asker's own command on another machine counts, when it is the newest. The tile
+        // says which machine, by the name the table has for it: opening it fetches its log.
+        let mut list = with_commands_from_elsewhere();
+        let Some(elsewhere) = &mut list.elsewhere else {
+            panic!("the list has commands from elsewhere");
+        };
+        elsewhere.mine.found.commands[1].started = ago(120);
+        assert_eq!(
+            tile(&list),
+            Some((
+                Opens::Elsewhere("there".to_owned()),
+                "2 min ago on devvm7 \u{00b7} build //a:b".to_owned()
+            ))
+        );
+        let table = list.rows("", &clock, Sort::default());
+        assert!(
+            table[0].1.cells[Col::StartedIn as usize].starts_with("devvm7: "),
+            "the table's name for the machine"
+        );
+    }
+
+    #[test]
+    fn finding_the_latest_command_makes_a_row_for_that_command_alone() {
+        let clock = noon();
+        let ago = |secs: u64| Some(clock.now - Duration::from_secs(secs));
+        let made = || ROWS_MADE.with(std::cell::Cell::get);
+        // The command the tile opens is the one the table has first, in the order it starts in.
+        let agrees = |list: &RecentList| {
+            let before = made();
+            let latest = latest(list, &clock).map(|latest| latest.opens);
+            let rows_made = made() - before;
+            let table = list.rows("", &clock, Sort::default());
+            assert_eq!(latest, table.into_iter().next().map(|(opens, _)| opens));
+            rows_made
+        };
+
+        let logs = (0..40).map(|n| {
+            let mut ran = log("build", &format!("here-{n}"));
+            ran.path = PathBuf::from(format!("/tmp/{n}.pb.zst"));
+            ran.modified = ago(1800 + 60 * n);
+            ran
+        });
+        let mut list = unread(logs.collect());
+        let commands = (0..400).map(|n| {
+            let mut command = elsewhere(&format!("there-{n}"), "me", "devvm7.example.com");
+            command.started = ago(600 + 60 * n);
+            command
+        });
+        // The record has a command that has a log here too, and says it started later than
+        // the log's header does: the command is listed once, by its log.
+        let mut also_here = elsewhere("here-3", "me", "laptop.example.com");
+        also_here.started = ago(10);
+        list.elsewhere = Some(Elsewhere {
+            source: |_, _| Ok(remote::Found::default()),
+            mine: answered(remote::Query::mine(), commands.chain([also_here]).collect()),
+            search: None,
+        });
+        assert_eq!(
+            agrees(&list),
+            1,
+            "one row, for the newest of 440 listed commands"
+        );
+        assert_eq!(
+            latest(&list, &clock).map(|latest| latest.opens),
+            Some(Opens::Elsewhere("there-0".to_owned()))
+        );
+
+        // Of two commands that started together the table has the first above the other, and
+        // so it does where neither says when it started.
+        let mut one = log("build", "a");
+        one.path = PathBuf::from("/tmp/one.pb.zst");
+        let mut other = log("test", "b");
+        let neither_says = unread(vec![one.clone(), other.clone()]);
+        assert_eq!(agrees(&neither_says), 1);
+        (one.modified, other.modified) = (ago(300), ago(300));
+        assert_eq!(agrees(&unread(vec![one.clone(), other.clone()])), 1);
+        // a command that says when is newer than one that does not
+        one.modified = None;
+        let list = unread(vec![one, other]);
+        assert_eq!(agrees(&list), 1);
+        assert_eq!(
+            latest(&list, &clock).map(|latest| latest.opens),
+            Some(Opens::Log(PathBuf::from("/tmp/test.pb.zst")))
+        );
+    }
+
+    #[test]
+    fn the_start_page_is_drawn_again_when_the_words_of_its_tile_go_out_of_date() {
+        let clock = noon();
+        let retold =
+            |secs: u64, nanos: u32| clock.retold_in(clock.now - Duration::new(secs, nanos));
+        assert_eq!(retold(0, 0), Some(Duration::from_secs(60)), "just now");
+        assert_eq!(retold(340, 0), Some(Duration::from_secs(20)));
+        assert_eq!(retold(59, 750_000_000), Some(Duration::from_millis(250)));
+        // an hour old, it is told by its day and time of day: those are other words too
+        assert_eq!(retold(3599, 0), Some(Duration::from_secs(1)));
+        assert_eq!(retold(3600, 0), None);
+        assert_eq!(clock.retold_in(clock.now + Duration::from_secs(90)), None);
+
+        // How long the start page waits before it is drawn again, with nobody touching it.
+        let waits = |age: u64| {
+            let mut ran = log("test", "a");
+            ran.modified = Some(clock.now - Duration::from_secs(age));
+            let mut chooser = Chooser {
+                recent: Some(unread(vec![ran])),
+                clock: Some(clock.clone()),
+                ..Default::default()
+            };
+            let ctx = egui::Context::default();
+            let mut delay = Duration::ZERO;
+            // the first frames lay the page out, and each asks for the next at once
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    start_page(&mut chooser, &root(), ui);
+                });
+                out.textures_delta.clear();
+                delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay
+        };
+        // egui asks for the frame a little early, by the time it takes to draw one
+        let waits_about = |age: u64, secs: u64| {
+            let (waits, wanted) = (waits(age), Duration::from_secs(secs));
+            assert!(
+                wanted - Duration::from_millis(100) < waits && waits <= wanted,
+                "{waits:?} for a command {age} s old"
+            );
+        };
+        // "5 min ago" until the command is six minutes old
+        waits_about(340, 20);
+        waits_about(59 * 60 + 50, 10);
+        let settled = waits(2 * 3600);
+        assert!(settled > Duration::from_secs(3600), "{settled:?}");
+    }
+
+    #[test]
+    fn the_latest_tile_says_why_it_has_no_command() {
+        let nowhere = crate::temp_path("no-checkout-for-a-tile");
+        std::fs::create_dir_all(&nowhere).unwrap();
+        let mut list = RecentList::read(&nowhere, None);
+        std::fs::remove_dir_all(&nowhere).unwrap();
+        assert_eq!(no_latest(&list), NO_LATEST_HERE);
+        // a record of commands can still answer with commands to list
+        list.elsewhere = with_commands_from_elsewhere().elsewhere;
+        assert_eq!(no_latest(&list), NO_LATEST);
+        // and a checkout can have a command run in it
+        let mut list = unread(Vec::new());
+        list.checkout = Some(root());
+        assert_eq!(no_latest(&list), NO_LATEST);
+    }
+
+    #[test]
+    fn the_start_pages_tiles_are_four_across_or_two_by_two_or_one_under_the_other() {
+        // four across, each as wide as a tile gets
+        assert_eq!(tile_width(1084.0), TILE_WIDEST);
+        // four across, sharing the row
+        assert_eq!(tile_width(790.0), 190.0);
+        // a whole number, so that four tiles and their gaps add up to no more than the row
+        assert_eq!(tile_width(791.5), 190.0);
+        assert_eq!(tile_width(750.0), TILE_NARROWEST);
+        // too narrow for four: two rows of two, and a third never fits beside them
+        let two_by_two = tile_width(749.0);
+        assert_eq!(two_by_two, TILE_WIDEST);
+        assert!(3.0 * two_by_two + 2.0 * TILE_GAP > 749.0);
+        assert_eq!(tile_width(400.0), 195.0);
+        // too narrow for two
+        assert_eq!(tile_width(300.0), TILE_WIDEST);
+        assert_eq!(tile_width(200.0), 200.0);
+    }
+
+    #[test]
+    fn a_picked_file_opens_as_an_event_log_when_its_name_is_ones() {
+        let root = root();
+        let log = PathBuf::from(
+            "/logs/20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb.zst",
+        );
+        assert!(matches!(
+            picked_request(log.clone(), &root),
+            Ok(Request::Ingest(ingest::Source::Path(path), from)) if path == log && from == root
+        ));
+        let trace = PathBuf::from("/traces/9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94-trace.json");
+        assert!(matches!(
+            picked_request(trace.clone(), &root),
+            Ok(Request::Trace(path)) if path == trace
+        ));
+        // A file is a file, whatever its name reads as: one named as a Command ID is loaded,
+        // and no command of that ID is looked for.
+        let named_as_an_id = PathBuf::from("9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94");
+        assert!(matches!(
+            picked_request(named_as_an_id.clone(), &root),
+            Ok(Request::Trace(path)) if path == named_as_an_id
+        ));
+    }
+
+    /// A log's name that is not UTF-8 is still the name of the file to open.
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_log_is_opened_by_its_own_name_when_that_is_not_utf_8() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let name = b"/logs/caf\xe9_events.pb.zst".to_vec();
+        let log = PathBuf::from(std::ffi::OsString::from_vec(name));
+        assert!(log.to_str().is_none());
+        assert!(matches!(
+            picked_request(log.clone(), &root()),
+            Ok(Request::Ingest(ingest::Source::Path(path), _)) if path == log
+        ));
+    }
+
+    /// The files of a directory made for a test of what a picked file opens as.
+    fn picked_files(dir: &Path) -> impl Fn(&str, &[u8]) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let dir = dir.to_owned();
+        move |name, contents| {
+            let file = dir.join(name);
+            std::fs::write(&file, contents).unwrap();
+            file
+        }
+    }
+
+    #[test]
+    fn a_picked_dependency_graph_opens_the_trace_beside_it() {
+        let dir = crate::temp_path("picked-graph");
+        let file = picked_files(&dir);
+        let trace = file("x-trace.json", b"[\n]\n");
+        let opens = |picked: PathBuf| match picked_request(picked, &root()) {
+            Ok(Request::Trace(trace)) => Ok(trace),
+            Ok(other) => panic!("{} is no event log", other.label()),
+            Err(neither) => Err(neither),
+        };
+        assert_eq!(opens(trace.clone()), Ok(trace.clone()));
+        assert_eq!(opens(file("x-graph.json", b"{}")), Ok(trace.clone()));
+        assert_eq!(opens(file("x-graph.jsonl", b"{}")), Ok(trace));
+        // a graph with no trace beside it is not a trace itself
+        let alone = file("y-graph.json", b"{\"graph\": {}}");
+        assert_eq!(opens(alone.clone()), Err(alone));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picked_file_that_is_neither_a_log_nor_a_trace_is_not_opened() {
+        let dir = crate::temp_path("picked-neither");
+        let file = picked_files(&dir);
+        let opens = |picked: &Path| picked_request(picked.to_owned(), &root()).is_ok();
+        for (name, contents) in [
+            ("notes.txt", &b"a list of things to do\n"[..]),
+            ("logs.tar.gz", &[0x1f, 0x8b, 0x08, 0x00]),
+            ("one-object.json", b"  {\"header\": 1}"),
+            ("empty.json", b""),
+        ] {
+            assert!(!opens(&file(name, contents)), "{name}");
+        }
+        // a trace is told by how it begins, whatever it is called
+        assert!(opens(&file("saved", b"[\n]\n")));
+        assert!(opens(&file("with-a-mark.json", b"\xef\xbb\xbf\n [\n]\n")));
+        // a file that is not there is left to the load, which says so
+        assert!(opens(&dir.join("gone.json")));
+
+        let said = neither(&dir.join("notes.txt"));
+        assert_eq!(
+            said,
+            "notes.txt is neither an event log nor a retrace trace."
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_picked_in_the_popups_dialog_that_is_neither_is_said_and_not_opened() {
+        let dir = crate::temp_path("picked-in-the-popup");
+        let notes = picked_files(&dir)("notes.txt", b"a list of things to do\n");
+        let mut chooser = Chooser::default();
+        let mut picks = |picked: Option<PathBuf>| {
+            let (dialog, picking) = mpsc::channel();
+            dialog.send(picked).unwrap();
+            chooser.picking = Some(picking);
+            let ctx = egui::Context::default();
+            let mut req = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let beside = FileButton::BesideTheBox { free: true };
+                req = show_chooser(&mut chooser, &root(), beside, ui);
+            });
+            out.textures_delta.clear();
+            assert!(chooser.picking.is_none(), "the dialog is done");
+            (req.map(|req| req.label()), chooser.not_opened.clone())
+        };
+        let said = "notes.txt is neither an event log nor a retrace trace.";
+        assert_eq!(picks(Some(notes)), (None, Some(said.to_owned())));
+        // it stands until a dialog next ends, here with nothing picked
+        assert_eq!(picks(None), (None, None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_log_picked_in_the_popups_dialog_opens_as_a_log() {
+        let log = PathBuf::from(
+            "/logs/20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb.zst",
+        );
+        let (dialog, picking) = mpsc::channel();
+        dialog.send(Some(log.clone())).unwrap();
+        let mut chooser = Chooser {
+            picking: Some(picking),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut req = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let beside = FileButton::BesideTheBox { free: true };
+            req = show_chooser(&mut chooser, &root(), beside, ui);
+        });
+        out.textures_delta.clear();
+        assert!(
+            matches!(&req, Some(Request::Ingest(ingest::Source::Path(path), _)) if *path == log),
+            "{:?}",
+            req.map(|req| req.label())
+        );
+        assert!(chooser.picking.is_none(), "the dialog is done");
+    }
+
+    #[test]
+    fn the_file_dialog_offers_every_kind_of_file_it_opens() {
+        let logs = [
+            "a.pb.zst",
+            "a.pb.gz",
+            "a.pb",
+            "a.proto",
+            "a.json-lines.zst",
+            "a.json-lines.gz",
+            "a.json-lines",
+        ];
+        for name in logs {
+            assert!(
+                matches!(ingest::classify_source(name), Some(ingest::Source::Path(_))),
+                "{name} is an event log's name"
+            );
+        }
+        for name in logs.into_iter().chain(["a-trace.json"]) {
+            let last = name.rsplit('.').next().unwrap();
+            assert!(PICKED_EXTENSIONS.contains(&last), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_list_that_tells_a_time_as_ago_is_drawn_again_before_it_goes_out_of_date() {
+        let clock = noon();
+        let listing = |age: u64| {
+            let mut ran = log("test", "a");
+            ran.modified = Some(clock.now - Duration::from_secs(age));
+            Chooser {
+                recent: Some(unread(vec![ran])),
+                clock: Some(clock.clone()),
+                ..Default::default()
+            }
+        };
+        // How long the window waits before it draws itself again, with nobody touching it.
+        let waits = |mut chooser: Chooser| {
+            let ctx = egui::Context::default();
+            let mut delay = Duration::ZERO;
+            // the first frames lay the table out, and each asks for the next at once
+            for _ in 0..4 {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    show_chooser(&mut chooser, &root(), FileButton::OnThePage, ui);
+                });
+                out.textures_delta.clear();
+                delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            delay
+        };
+        let aging = waits(listing(300));
+        assert!(aging <= Duration::from_secs(20), "{aging:?}");
+        let settled = waits(listing(2 * 3600));
+        assert!(
+            settled > Duration::from_secs(3600),
+            "nothing on screen goes out of date: {settled:?}"
+        );
+    }
+
+    #[test]
+    fn the_start_page_reads_the_list_once_for_its_tile_and_its_table() {
+        let looked = || remote::LOOKED_FOR.with(std::cell::Cell::get);
+        let ctx = egui::Context::default();
+        let mut chooser = Chooser::default();
+        let before = looked();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                empty_screen(&mut chooser, None, &root(), ui);
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            looked() - before,
+            1,
+            "once, though the tile and the table both go by the list"
+        );
+    }
+
+    #[test]
     fn a_time_is_told_by_its_day_and_its_time_of_day() {
         let clock = noon();
         let ago = |secs: u64| clock.day_and_time(clock.now - Duration::from_secs(secs));
@@ -2989,7 +3810,7 @@ mod tests {
         let row = RecentRow::new(&full, None, None, None, &clock);
         assert_eq!(
             row.label(),
-            "Today 11:54 AM, build, 8f1c0e2a\u{2026}, 5.0 MiB",
+            "5 min ago, build, 8f1c0e2a\u{2026}, 5.0 MiB",
             "before anything is read from it, a log still has what its name and file say, and \
              the time it was last written stands in for the time its command started"
         );

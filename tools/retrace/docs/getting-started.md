@@ -6,8 +6,12 @@ ran, when each ran and for how long, and what each was waiting for.
 ## Open a command
 
 Start `retrace` in a checkout with nothing else on the command line. The window
-opens on a table of the checkout's recent commands.
+opens on a start page: a tile for each way to open a command, and under them a
+table of the checkout's recent commands.
 
+- **Latest command** opens the newest command the list has, and says which
+  that is.
+- **Log or trace file…** opens a file dialog, for an event log or a trace.
 - Click a row to open that command.
 - Type in the box above the table to narrow it, by command line or Command ID.
 - The box also opens what is not in the table: paste a Command ID, a link with

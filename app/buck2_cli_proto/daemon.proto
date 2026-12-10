@@ -511,6 +511,12 @@ message CommonBuildOptions {
   /// Record the action graph in the event log (`--log-action-graph`).
   bool log_action_graph = 21;
 
+  /// Keep the stdout of successful commands in `ActionExecutionEnd` events,
+  /// because the console prints it (`-v stdout`). By default it is only kept
+  /// for failed commands; the daemon also keeps it for
+  /// `event_log.success_stdout`.
+  bool keep_action_stdout = 22;
+
   // These should possibly be deleted and never become real options. Let's not
   // pollute the low ids (and then forever need a comment about them). The only
   // one of these that might stick around is print_build_report, it's unclear if

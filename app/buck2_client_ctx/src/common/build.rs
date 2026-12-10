@@ -11,6 +11,7 @@
 use buck2_cli_proto::common_build_options::ExecutionStrategy;
 use buck2_core::buck2_env_name;
 use buck2_error::conversion::clap::buck_error_clap_parser;
+use buck2_event_observer::verbosity::Verbosity;
 use clap::ArgGroup;
 use clap::builder::FalseyValueParser;
 
@@ -222,7 +223,9 @@ impl CommonBuildOptions {
         }
     }
 
-    pub fn to_proto(&self) -> buck2_cli_proto::CommonBuildOptions {
+    /// `verbosity` is the console verbosity: asking the console to print the stdout of successful
+    /// actions (`-v stdout`) requires the daemon to keep it.
+    pub fn to_proto(&self, verbosity: Verbosity) -> buck2_cli_proto::CommonBuildOptions {
         let (unstable_print_build_report, unstable_build_report_filename) = self.build_report();
         let unstable_streaming_build_report_filename =
             self.streaming_build_report.clone().unwrap_or_default();
@@ -275,6 +278,7 @@ impl CommonBuildOptions {
             eager_dep_files: self.eager_dep_files,
             log_action_graph: self.log_action_graph,
             upload_all_actions: self.upload_all_actions,
+            keep_action_stdout: verbosity.print_success_stdout(),
             skip_cache_read: self.no_remote_cache,
             skip_cache_write: self.no_remote_cache && !self.write_to_cache_anyway,
             fail_fast: self.fail_fast,
@@ -361,12 +365,30 @@ mod tests {
     #[test]
     fn test_log_action_graph_is_opt_in() {
         let default = CommonBuildOptions::try_parse_from(["build"]).unwrap();
-        assert!(!default.to_proto().log_action_graph);
+        assert!(!default.to_proto(Verbosity::default()).log_action_graph);
 
         let enabled = CommonBuildOptions::try_parse_from(["build", "--log-action-graph"]).unwrap();
         assert!(
-            enabled.to_proto().log_action_graph,
+            enabled.to_proto(Verbosity::default()).log_action_graph,
             "the option works when typed"
+        );
+    }
+
+    #[test]
+    fn test_stdout_verbosity_keeps_action_stdout() {
+        let options = CommonBuildOptions::try_parse_from(["build"]).unwrap();
+        assert!(!options.to_proto(Verbosity::default()).keep_action_stdout);
+        assert!(
+            !options
+                .to_proto(Verbosity::try_from_cli("4").unwrap())
+                .keep_action_stdout,
+            "no level prints stdout, so none keeps it"
+        );
+        assert!(
+            options
+                .to_proto(Verbosity::try_from_cli("1,stdout").unwrap())
+                .keep_action_stdout,
+            "the console can only print stdout the daemon keeps"
         );
     }
 }

@@ -16,6 +16,7 @@ use egui_extras::Column;
 use egui_extras::TableBuilder;
 
 use super::Ready;
+use super::looks;
 use super::widgets;
 use crate::command_profile::BuckCriticalPath;
 use crate::command_profile::CriticalPathEntry;
@@ -385,6 +386,7 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 (ui.available_height() - heading_height - ui.spacing().item_spacing.y).max(0.0);
             // room between the columns: a number ends where the next column's begins
             ui.spacing_mut().item_spacing.x = 16.0;
+            let under_pointer = looks::RowUnderPointer::of(ui, egui::Id::new("reported path"));
             let mut table = TableBuilder::new(ui)
                 .id_salt("reported_path_rows")
                 .striped(true)
@@ -422,6 +424,7 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         let row = &rows[step.index];
                         let selected = state.step == Some(step.index);
                         line.set_selected(selected);
+                        let fill = looks::Row::of(selected, under_pointer.is(line.index()));
                         line.col(|ui| {
                             let (bar, _) = ui.allocate_exact_size(
                                 egui::vec2(BAR, row_height * 0.6),
@@ -447,12 +450,11 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                         for column in Col::ALL {
                             line.col(|ui| {
                                 let cell = &step.cells[column as usize];
-                                let color = if selected {
-                                    ui.visuals().selection.stroke.color
-                                } else if row.act.is_none() {
-                                    ui.visuals().weak_text_color()
+                                // what is no action cannot be opened, and is an aside
+                                let color = if row.act.is_none() {
+                                    fill.aside(ui)
                                 } else {
-                                    ui.visuals().text_color()
+                                    fill.words(ui)
                                 };
                                 if column.right_aligned() {
                                     number(ui, cell, color);
@@ -468,6 +470,7 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                                 }
                             });
                         }
+                        under_pointer.drew(line.index(), &line.response());
                         let says = if row.act.is_some() {
                             "Open this action in the timeline"
                         } else if row.entry.kind == "ActionExecution" {

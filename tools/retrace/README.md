@@ -382,6 +382,16 @@ the file, comments too, as it is. A file that is written in a way it cannot
 change safely is left alone, and the window then says what to change in it by
 hand. A file that is read-only is left alone too.
 
+The window is dark or light as the system is. Both looks are made so that
+words are at a contrast of 4.5:1 or more against what they are written on,
+which is what the Web Content Accessibility Guidelines ask of text. The picture
+tests hold the window to that as far as they go: the words of each scene they
+draw are measured in both looks with the built-in colours, and a timeline and
+an action's detail are measured under the ready-made palette below as well.
+They do not measure a state of the window that no scene draws, text with no
+letter or digit in it (an arrow on a button, a dash), the words of a part that
+takes no press, or words that something else is drawn over.
+
 The settings file is an optional TOML file that retrace reads at startup:
 `$RETRACE_CONFIG` if set, otherwise `retrace/config.toml` in the platform's
 config directory (`~/.config/retrace/` on Linux,
@@ -396,10 +406,11 @@ config directory (`~/.config/retrace/` on Linux,
 Without a `build` setting, a Meta build links to the Buck UI and an
 open-source build shows no link.
 
-For people with a colour-vision deficiency there is a ready-made palette:
+There is a ready-made palette for colour vision deficiency. People who cannot
+tell certain colours apart can still tell its colours apart:
 
     [colors]
-    scheme = "colorblind"
+    scheme = "color-vision-deficiency"
 
 It recolours the action classes, the stages, failure and success with hues that
 stay apart without red-green or blue-yellow vision, and greys that differ in

@@ -113,13 +113,18 @@ fn snapshot_options() -> egui_kittest::SnapshotOptions {
     opts.output_path(dir)
 }
 
-fn snapshot<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+/// Whether this run draws the scenes and compares them with their pictures.
+fn pictures_are_compared() -> bool {
     let opted_in = match std::env::var("RETRACE_PIXEL_SNAPSHOTS").ok().as_deref() {
         None | Some("0") => false,
         Some("1") => true,
         Some(_) => panic!("RETRACE_PIXEL_SNAPSHOTS must be 0 or 1"),
     };
-    if !(cfg!(fbcode_build) || opted_in) {
+    cfg!(fbcode_build) || opted_in
+}
+
+fn snapshot<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+    if !pictures_are_compared() {
         static NOTICE: std::sync::Once = std::sync::Once::new();
         NOTICE.call_once(|| eprintln!("GUI semantic assertions are enabled; Linux/Mesa pixel comparisons require RETRACE_PIXEL_SNAPSHOTS=1 outside Buck."));
         return;
@@ -136,11 +141,323 @@ fn snapshot<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
                 });
                 std::panic::resume_unwind(failure);
             }
+            every_word_reads(h, name);
         }
         _ => panic!(
             "Pixel baselines require Linux/Mesa; run the portable semantic tests without RETRACE_PIXEL_SNAPSHOTS."
         ),
     }
+}
+
+/// Something a scene painted, in the order it was painted.
+enum Painted {
+    Words(egui::Rect, egui::epaint::TextShape),
+    /// A filled box. One that is not `solid` lets what is under it show, dimmed.
+    Fill {
+        rect: egui::Rect,
+        solid: bool,
+    },
+}
+
+fn painted_by(shape: &egui::Shape, clip: egui::Rect, all: &mut Vec<Painted>) {
+    match shape {
+        egui::Shape::Vec(shapes) => {
+            for shape in shapes {
+                painted_by(shape, clip, all);
+            }
+        }
+        egui::Shape::Text(text) => all.push(Painted::Words(
+            text.visual_bounding_rect().intersect(clip),
+            text.clone(),
+        )),
+        egui::Shape::Rect(filled) if filled.fill.a() > 0 => all.push(Painted::Fill {
+            rect: filled.rect.intersect(clip),
+            solid: filled.fill.a() == 255,
+        }),
+        _ => {}
+    }
+}
+
+thread_local! {
+    /// How many scenes this test has had the words of read: see [`every_word_reads`].
+    static SCENES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Every word that the scene in `h` shows is read easily, in the dark look and in the light
+/// one: see [`hard_to_read`].
+fn every_word_reads<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+    SCENES_READ.set(SCENES_READ.get() + 1);
+    let wrong = words_read(h).wrong_in(name);
+    assert!(wrong.is_none(), "{}", wrong.unwrap_or_default());
+}
+
+/// What reading the words of a scene came to.
+struct WordsRead {
+    /// A line for each run of words that is hard to read, in each look.
+    hard: Vec<String>,
+    /// How many runs of words had their ink measured against their ground, in both looks
+    /// together.
+    measured: usize,
+}
+
+impl WordsRead {
+    /// What is wrong with the scene called `name`, if anything is: words that are hard to
+    /// read, or no words measured at all, which says nothing of the scene.
+    fn wrong_in(&self, name: &str) -> Option<String> {
+        if self.measured == 0 {
+            return Some(format!(
+                "In the scene \u{201c}{name}\u{201d} no words were measured: every one was \
+                 left out, as hidden, dimmed or part of what takes no press. A scene that is \
+                 put through this check has words to read."
+            ));
+        }
+        (!self.hard.is_empty()).then(|| {
+            format!(
+                "In the scene \u{201c}{name}\u{201d} these words are hard to read: their ink \
+                 is under {}:1 against the ground they are on. Give them an ink of the look \
+                 (`gui::looks`), or one that is made for their ground (`gui::looks::on`, \
+                 `gui::looks::ink`).\n{}",
+                gui::looks::READABLE,
+                self.hard.join("\n")
+            )
+        })
+    }
+}
+
+/// The words of the scene in `h` whose ink is under [`gui::looks::READABLE`] against the
+/// ground they are on, in the dark look and in the light one: a line for each.
+///
+/// The ink is the one the words were painted in. The ground is the most common color of
+/// the picture inside the box of the words. Left out are words that something painted later
+/// hides or dims, and the words of a part that takes no press now, which are faint to say
+/// so.
+fn hard_to_read<State>(h: &mut egui_kittest::Harness<'_, State>) -> Vec<String> {
+    words_read(h).hard
+}
+
+/// The words of the scene in `h` that are hard to read, as [`hard_to_read`] says, and how
+/// many were measured.
+fn words_read<State>(h: &mut egui_kittest::Harness<'_, State>) -> WordsRead {
+    use std::collections::HashMap;
+
+    let was = h.ctx.theme();
+    let mut hard = Vec::new();
+    let mut measured = 0;
+    for (look, theme) in [("dark", egui::Theme::Dark), ("light", egui::Theme::Light)] {
+        h.ctx.set_theme(theme);
+        h.run_steps(3);
+        let picture = h.render().expect("the scene is drawn");
+        let (width, height) = (picture.width() as usize, picture.height() as usize);
+        let pixels = picture.as_raw();
+        let scale = h.ctx.pixels_per_point();
+        let mut all = Vec::new();
+        for clipped in &h.output().shapes {
+            painted_by(&clipped.shape, clipped.clip_rect, &mut all);
+        }
+        let takes_no_press: Vec<egui::Rect> = h
+            .query_all(egui_kittest::kittest::By::new().include_labels())
+            .filter(|part| part.accesskit_node().is_disabled())
+            .map(|part| part.rect())
+            .collect();
+        for (index, piece) in all.iter().enumerate() {
+            let Painted::Words(rect, text) = piece else {
+                continue;
+            };
+            if !rect.is_positive() {
+                continue;
+            }
+            let under = |least: f32, solid_only: bool| {
+                all[index + 1..].iter().any(|later| match later {
+                    Painted::Fill { rect: over, solid } => {
+                        (*solid || !solid_only)
+                            && over.intersect(*rect).area() >= least * rect.area()
+                    }
+                    Painted::Words(..) => false,
+                })
+            };
+            // hidden for a quarter or more, or dimmed for half or more
+            if under(0.25, true) || under(0.5, false) {
+                continue;
+            }
+            if takes_no_press
+                .iter()
+                .any(|part| part.contains(rect.center()))
+            {
+                continue;
+            }
+            let x0 = (rect.min.x * scale).floor().max(0.0) as usize;
+            let y0 = (rect.min.y * scale).floor().max(0.0) as usize;
+            let x1 = ((rect.max.x * scale).ceil().max(0.0) as usize).min(width);
+            let y1 = ((rect.max.y * scale).ceil().max(0.0) as usize).min(height);
+            if x1 <= x0 + 2 || y1 <= y0 + 2 {
+                continue;
+            }
+            let mut colors: HashMap<[u8; 3], usize> = HashMap::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = (y * width + x) * 4;
+                    *colors
+                        .entry([pixels[at], pixels[at + 1], pixels[at + 2]])
+                        .or_default() += 1;
+                }
+            }
+            let [red, green, blue] = colors
+                .iter()
+                .max_by_key(|(color, pixels)| (**pixels, **color))
+                .map(|(color, _)| *color)
+                .expect("the box has pixels");
+            let ground = egui::Color32::from_rgb(red, green, blue);
+            for section in &text.galley.job.sections {
+                let range = section.byte_range.start.0..section.byte_range.end.0;
+                let said = text.galley.job.text.get(range).unwrap_or_default().trim();
+                // a square of color is not a word
+                if !said.chars().any(char::is_alphanumeric) {
+                    continue;
+                }
+                let mut ink = text.override_text_color.unwrap_or(section.format.color);
+                if ink == egui::Color32::PLACEHOLDER {
+                    ink = text.fallback_color;
+                }
+                let [r, g, b, a] = ink
+                    .gamma_multiply(text.opacity_factor)
+                    .to_srgba_unmultiplied();
+                // an ink that lets the ground through is the two mixed
+                let mixed = |ink: u8, ground: u8| {
+                    let alpha = f32::from(a) / 255.0;
+                    (f32::from(ink) * alpha + f32::from(ground) * (1.0 - alpha)).round() as u8
+                };
+                let ink = egui::Color32::from_rgb(mixed(r, red), mixed(g, green), mixed(b, blue));
+                let contrast = retrace::config::contrast(ink, ground);
+                measured += 1;
+                if contrast < gui::looks::READABLE {
+                    let said: String = said.chars().take(60).collect();
+                    hard.push(format!(
+                        "  {look}: {contrast:.2}:1  \u{201c}{said}\u{201d}  ink {:?} on {:?}, at {:.0},{:.0}",
+                        ink.to_array(),
+                        ground.to_array(),
+                        rect.min.x,
+                        rect.min.y,
+                    ));
+                }
+            }
+        }
+    }
+    h.ctx.set_theme(was);
+    h.run_steps(3);
+    WordsRead { hard, measured }
+}
+
+/// A scene of words that are read easily in both looks. With `faint` it also has words
+/// that are hard to read in one look each, and words that only seem to be: a square of
+/// color, a button that takes no press, and words that something is painted over.
+fn scene_of_words(faint: bool) -> egui_kittest::Harness<'static> {
+    let pale = egui::Color32::from_rgb(0xf1, 0xce, 0x63);
+    let dim = egui::Color32::from_gray(95);
+    let h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(360.0, 170.0))
+        .with_options(snapshot_options())
+        .build_ui(move |ui| {
+            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.label("read easily in both looks");
+                ui.weak("an aside, read easily too");
+                if !faint {
+                    return;
+                }
+                ui.label(egui::RichText::new("faint in the dark look").color(dim));
+                ui.label(egui::RichText::new("faint in the light look").color(pale));
+                ui.label(egui::RichText::new("\u{25a0}").color(pale));
+                ui.add_enabled(false, egui::Button::new("takes no press"));
+                let hidden = ui.label(egui::RichText::new("under something").color(dim));
+                ui.painter()
+                    .rect_filled(hidden.rect.expand(2.0), 0.0, ui.visuals().panel_fill);
+            });
+        });
+    gui::set_up(&h.ctx);
+    h
+}
+
+/// The check that every picture is put through finds the words that are hard to read, in
+/// the look they are hard to read in, and nothing else.
+#[test]
+fn the_check_of_every_word_finds_the_words_that_are_hard_to_read() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut h = scene_of_words(true);
+    h.run();
+    let hard = hard_to_read(&mut h);
+    let found = |look: &str, said: &str| {
+        hard.iter()
+            .filter(|line| line.starts_with(&format!("  {look}: ")) && line.contains(said))
+            .count()
+    };
+    assert_eq!(found("dark", "faint in the dark look"), 1, "{hard:#?}");
+    assert_eq!(found("light", "faint in the light look"), 1, "{hard:#?}");
+    assert_eq!(hard.len(), 2, "{hard:#?}");
+    assert_eq!(h.ctx.theme(), egui::Theme::Dark, "the look is as it was");
+    // and without them, nothing
+    let mut h = scene_of_words(false);
+    h.run();
+    let read = words_read(&mut h);
+    assert_eq!(read.hard, Vec::<String>::new());
+    assert_eq!(
+        read.measured, 4,
+        "two lines of words, in each of the two looks"
+    );
+    assert_eq!(read.wrong_in("a scene"), None);
+}
+
+/// A scene whose words are all left out of the check has had nothing read, and is not passed
+/// as one that reads easily.
+#[test]
+fn a_scene_with_no_words_that_are_measured_is_not_passed() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(360.0, 170.0))
+        .with_options(snapshot_options())
+        .build_ui(|ui| {
+            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                ui.add_enabled(false, egui::Button::new("takes no press"));
+                ui.label("\u{25a0} \u{2014}");
+            });
+        });
+    gui::set_up(&h.ctx);
+    h.run();
+    let read = words_read(&mut h);
+    assert_eq!(read.measured, 0);
+    assert_eq!(read.hard, Vec::<String>::new());
+    let wrong = read.wrong_in("nothing to read").unwrap_or_default();
+    assert!(
+        wrong.contains("no words were measured"),
+        "the scene is passed, or is failed for another reason: {wrong}"
+    );
+}
+
+/// Every scene that is compared with its picture has its words read too: no picture is
+/// passed of a scene that was not looked at.
+#[test]
+fn a_scene_that_is_compared_with_its_picture_has_its_words_read() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut h = scene_of_words(false);
+    h.run();
+    let read = SCENES_READ.get();
+    snapshot(&mut h, "words_read_easily");
+    assert_eq!(SCENES_READ.get(), read + 1);
+}
+
+/// The picture of the scene in `h` in the light look, which is what a person whose system
+/// is set to light sees. The other pictures are of the dark look.
+fn snapshot_in_light<State>(h: &mut egui_kittest::Harness<'_, State>, name: &str) {
+    h.ctx.set_theme(egui::Theme::Light);
+    h.run_steps(3);
+    snapshot(h, name);
+    h.ctx.set_theme(egui::Theme::Dark);
+    h.run_steps(3);
 }
 
 /// A deterministic Ready over the smoke fixture: graph + DAG loaded
@@ -200,7 +517,7 @@ fn harness_sized(app: gui::Ready, size: egui::Vec2) -> egui_kittest::Harness<'st
         .build_ui_state(|ui, app| gui::update_ready(app, ui), app);
     // kittest builds its own context, so it does not pass through the
     // window's setup and would render arrows as the replacement square
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     // a few frames: windows lay out on the second pass
     h.run();
     h
@@ -344,7 +661,7 @@ fn command_timeline_without_positions_has_no_fabricated_axis() {
             },
             (profile, gui::command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label("Recorded window unavailable");
     h.get_by_label(
@@ -382,7 +699,7 @@ fn command_timeline_discloses_cropped_observations_and_unpositioned_phases() {
             },
             (profile, gui::command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label("Some observations predate the recorded origin. They are cropped at zero in this chart; their original offsets remain in the evidence tables.");
     assert!(h.state().0.phases[0].union_intervals.is_empty());
@@ -464,7 +781,7 @@ fn command_only_harness(failed: bool) -> egui_kittest::Harness<'static, gui::Rea
             |ui, app| gui::update_ready(app, ui),
             command_only_ready(failed),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h
 }
@@ -576,7 +893,7 @@ fn command_timeline_and_phase_selection() {
             },
             state,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     snapshot(&mut h, "command_timeline");
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Analysis")
@@ -618,7 +935,7 @@ fn command_path_inspection_keeps_clock_scope() {
             },
             state,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     assert_eq!(h.state().1.selection, command_ui::Selection::Command);
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Next step")
@@ -711,7 +1028,7 @@ fn incomplete_command_keeps_cancellation_partial_coverage_and_missing_end() {
             },
             (profile, command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label("Command end was not recorded. The chart ends at the latest retained observation, not a claimed command completion.");
     assert!(h.query_by_label("Command end marker").is_none());
@@ -1927,7 +2244,7 @@ fn a_help_page_draws_every_kind_of_block() {
             },
             state,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     for text in [
         "A page",
@@ -2177,6 +2494,300 @@ fn detail_popup_and_cp_walker() {
     let mut h = harness(app);
     h.run();
     snapshot(&mut h, "detail_and_walker");
+}
+
+/// The Critical Path window over the smoke fixture, with step `step` of the path, counted from
+/// 0, made a failed action: the window, and the step's name. The window opens with the first
+/// step selected.
+fn critical_path_with_a_failed_step(
+    step: usize,
+) -> (egui_kittest::Harness<'static, gui::Ready>, String) {
+    let mut app = ready();
+    let step = app.cp_list[step];
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    tr.acts[step].flags |= retrace::types::F_FAILED;
+    let name = tr.names[tr.acts[step].name as usize].clone();
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    (h, name)
+}
+
+/// A failed action's name is in the failure color. The table fills the row under the pointer
+/// with a color of its own, and the name is in an ink that is read on that too.
+#[test]
+fn a_failed_actions_name_is_read_on_the_row_under_the_pointer() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, name) = critical_path_with_a_failed_step(1);
+    // The table fills the row that the pointer is over where no cell's words take the pointer
+    // for themselves: here, to the right of the name.
+    let named = h.get_by_label(&name).rect();
+    let beside = egui::pos2(named.right() + 150.0, named.center().y);
+    h.event(egui::Event::PointerMoved(beside));
+    // the row is filled in the frame after the pointer came over it
+    h.run_steps(4);
+    snapshot(&mut h, "cp_failed_step_under_pointer");
+}
+
+/// A selected row is filled with the color of what is selected, and a failed action's name is
+/// in an ink that is read on that.
+#[test]
+fn a_failed_actions_name_is_read_on_a_selected_row() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (mut h, name) = critical_path_with_a_failed_step(0);
+    // the first step is the selected one: the line above the table names it too
+    assert_eq!(h.query_all_by_label(&name).count(), 2);
+    snapshot(&mut h, "cp_failed_step_selected");
+}
+
+/// A step of the reported path that is no action is written as an aside. It is read on the row
+/// under the pointer and on a selected row, as on any other.
+#[test]
+fn the_asides_of_the_reported_path_are_read_on_the_row_under_the_pointer_and_when_selected() {
+    use egui::accesskit::Role;
+    if !pictures_are_compared() {
+        return;
+    }
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run();
+    h.get_by_label("buckd_command_init").hover();
+    h.run_steps(4);
+    every_word_reads(
+        &mut h,
+        "the reported path, with the pointer over a step that is no action",
+    );
+    h.get_by_label("buckd_command_init").click();
+    h.run();
+    h.event(egui::Event::PointerGone);
+    h.run();
+    every_word_reads(
+        &mut h,
+        "the reported path, with a step that is no action selected",
+    );
+}
+
+/// Gives the thread of the test that calls it the second color scheme, the one for color
+/// vision deficiency. The scenes that the test then draws are in that scheme's colors, and
+/// no other test's are.
+fn under_the_second_scheme() {
+    let (settings, warnings) =
+        retrace::config::parse("[colors]\nscheme = \"color-vision-deficiency\"\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    retrace::config::on_this_thread(settings);
+    assert_eq!(
+        retrace::config::get().scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
+}
+
+/// A bar's name starts on its bar and runs on over what follows the bar on its row. Under the
+/// second scheme the bars of one class are a blue that the usual dark ink is hard to read on,
+/// and the part of a name that lies over such a bar is in the light ink, whichever bar the name
+/// belongs to.
+#[test]
+fn a_bars_name_is_in_the_ink_for_what_is_under_it_past_the_end_of_its_bar() {
+    const NAME: &str = "a_library_with_a_name_that_runs_on_past_its_bar";
+    if !pictures_are_compared() {
+        return;
+    }
+    under_the_second_scheme();
+    let class = |name: &str| {
+        retrace::types::CLASS_NAMES
+            .iter()
+            .position(|class| *class == name)
+            .unwrap() as u8
+    };
+    let mut app = ready_over("chain");
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    assert!(tr.acts[..9].iter().all(|act| act.lane == 0));
+    // The first bar of the row is wide enough to have its name on it. The eight after it
+    // are of the blue class, end to end with it and with each other, and each too narrow to
+    // have stages drawn in it: such a bar is its class's color all over.
+    let (wide, narrow) = (250, 28);
+    tr.acts[0].ts = 0;
+    tr.acts[0].dur = wide;
+    tr.acts[0].color = class("library");
+    let name = tr.acts[0].name as usize;
+    tr.names[name] = NAME.to_owned();
+    for (nth, act) in tr.acts[1..9].iter_mut().enumerate() {
+        act.ts = wide + narrow * nth as i64;
+        act.dur = narrow;
+        act.color = class("object");
+    }
+    let mut h = harness(app);
+    h.run();
+
+    let at = |ts: i64| {
+        let app = h.state();
+        app.canvas_x0 + ((ts as f64 - app.t_left) / app.upp) as f32
+    };
+    let blue = egui::Rangef::new(at(wide), at(wide + 8 * narrow));
+    let mut painted = Vec::new();
+    for clipped in &h.output().shapes {
+        painted_by(&clipped.shape, clipped.clip_rect, &mut painted);
+    }
+    let mut runs: Vec<(egui::Rangef, egui::Color32)> = painted
+        .iter()
+        .filter_map(|piece| match piece {
+            Painted::Words(rect, text) if text.galley.job.text == NAME => {
+                Some((rect.x_range(), text.fallback_color))
+            }
+            _ => None,
+        })
+        .collect();
+    runs.sort_by(|a, b| a.0.min.total_cmp(&b.0.min));
+    let inks: Vec<egui::Color32> = runs.iter().map(|(_, ink)| *ink).collect();
+    assert_eq!(
+        inks,
+        [
+            egui::Color32::BLACK,
+            egui::Color32::WHITE,
+            egui::Color32::BLACK
+        ],
+        "the name is dark on its own bar, light over the blue bars, and dark past them: {runs:?}"
+    );
+    let light = runs[1].0;
+    assert!(
+        (light.min - blue.min).abs() <= 1.0 && (light.max - blue.max).abs() <= 1.0,
+        "the light part of the name is {light:?}, and the blue bars are {blue:?}"
+    );
+    every_word_reads(
+        &mut h,
+        "the timeline under the second scheme, with a name that runs over bars after its own",
+    );
+}
+
+/// The piece for the upload of inputs is painted darker where the upload waited for a slot,
+/// and the name on the piece lies across both parts. Under the second scheme no one ink is
+/// read on both, and each part of the name is in the ink for what is under it.
+#[test]
+fn a_name_on_a_piece_is_read_on_the_darker_part_of_the_piece_too() {
+    if !pictures_are_compared() {
+        return;
+    }
+    under_the_second_scheme();
+    let mut app = select_fixture_action("activity", "input_setup (cxx_compile)");
+    let detail = app.detail.as_mut().expect("the action's detail is open");
+    // 200 s of the action went to the upload of its inputs, and 120 s of that to a wait
+    detail.rec["args"]["stages"]["input_upload_us"] = 200_000_000.into();
+    detail.rec["args"]["re"]["iu_sem_wait_us"] = 120_000_000.into();
+    let mut h = harness(app);
+    h.run();
+    let bar = h
+        .get_by_label("Stage totals \u{2014} show stages")
+        .value()
+        .unwrap_or_default();
+    assert!(
+        bar.contains("inputs upload 31%"),
+        "the piece is wide enough to be named: {bar}"
+    );
+    every_word_reads(
+        &mut h,
+        "an action's detail under the second scheme, with a wait in its upload of inputs",
+    );
+}
+
+/// The overview says in its corner how long the build was and how many lanes it has. The
+/// words lie over the picture of the build, which can be any color there: they are read over
+/// a busy stretch of it as over an empty one.
+#[test]
+fn what_the_overview_says_of_its_size_is_read_over_a_busy_stretch_of_the_build() {
+    if !pictures_are_compared() {
+        return;
+    }
+    // A build of 64 lanes, each with one action that runs through its second half: the
+    // corner of the overview that the words are in is all of that action's color, as it is
+    // for a build that is busy to its end.
+    const LANES: usize = 64;
+    let mut tr = parse::parse(&testdata("chain-trace.json")).unwrap();
+    tr.parse_ms = 7;
+    tr.index_ms = 3;
+    let prototype = tr.acts[0];
+    let half = tr.span / 2;
+    tr.names = (0..LANES).map(|lane| format!("busy {lane:02}")).collect();
+    tr.acts = (0..LANES)
+        .map(|lane| retrace::types::Act {
+            name: lane as u32,
+            lane: lane as u32,
+            ts: half,
+            dur: half,
+            color: 0,
+            seq: lane as u32,
+            ..prototype
+        })
+        .collect();
+    tr.lanes = (0..LANES)
+        .map(|lane| retrace::types::Lane {
+            start: lane as u32,
+            end: lane as u32 + 1,
+            max_dur: half,
+        })
+        .collect();
+    for band in &mut tr.bands {
+        band.base = 0;
+        band.nrows = LANES as u32;
+    }
+    tr.bands.truncate(1);
+    let app = gui::Ready::new(tr, Some("aaaa-bbbb".to_owned()));
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label_contains("overview");
+    every_word_reads(&mut h, "the overview of a build that is busy to its end");
+}
+
+/// A settings file can make the gutter and the ground of the strip of warnings any color.
+/// What is written on them is then in inks that are read there.
+#[test]
+fn what_is_written_on_a_ground_that_a_settings_file_set_is_read() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let (settings, warnings) =
+        retrace::config::parse("[colors.ui]\ngutter = \"#303030\"\ncaution_fill = \"#808080\"\n")
+            .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    retrace::config::on_this_thread(settings);
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .health
+        .warnings
+        .push("2 lines of the log could not be read".to_owned());
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("\u{25b2} capture: 2 lines of the log could not be read");
+    every_word_reads(
+        &mut h,
+        "a timeline with a dark gutter and a strip of warnings on a mid gray",
+    );
+}
+
+/// A command in the list has asides: its Command ID, the size of its log, where it was
+/// started. The list fills the row under the pointer, and they are read there too.
+#[test]
+fn the_asides_of_a_listed_command_are_read_on_the_row_under_the_pointer() {
+    if !pictures_are_compared() {
+        return;
+    }
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD).hover();
+    settle(&mut h);
+    every_word_reads(&mut h, "the list of commands, with the pointer over one");
 }
 
 /// An action's name is drawn on its bar, over stretches of the bar's own colour and over the
@@ -3122,6 +3733,7 @@ fn cp_walker_scenario_list_scrolls() {
         "scenario rows must not hide the step controls"
     );
     snapshot(&mut h, "cp_scenario_list");
+    snapshot_in_light(&mut h, "cp_scenario_list_light");
 }
 
 #[test]
@@ -3288,7 +3900,7 @@ fn action_table_harness(rows: usize) -> egui_kittest::Harness<'static, ActionTab
             },
             app,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.state_mut().reveal = Some(h.state().selected);
     h.run();
@@ -3444,13 +4056,20 @@ fn stage_glossary() {
     app.panels.glossary = true;
     let mut h = harness(app);
     h.run();
-    h.get_by_label(&format!("■ {}", retrace::detail::STAGE_LABEL[0]));
-    h.get_by_label(&format!(
-        "■ {}",
-        retrace::detail::STAGE_LABEL[retrace::detail::STAGE_N - 1]
-    ));
+    // Each stage's name is beside a square of its color, and is not written in that color:
+    // the check of every picture finds a name in a pale color hard to read in the light look.
+    for stage in [0, retrace::detail::STAGE_N - 1] {
+        let name = h.get_by_label(retrace::detail::STAGE_LABEL[stage]).rect();
+        let square = h
+            .query_all_by_label("■")
+            .map(|square| square.rect())
+            .find(|square| (square.center().y - name.center().y).abs() < 4.0)
+            .expect("the stage has a square of its color");
+        assert!(square.right() <= name.left(), "{square:?} {name:?}");
+    }
     assert!(h.state().panels.glossary);
     snapshot(&mut h, "stage_glossary");
+    snapshot_in_light(&mut h, "stage_glossary_light");
 }
 
 /// The head — time ruler and in-flight strip — is fixed, and the plot below
@@ -3570,7 +4189,7 @@ fn empty_window_harness_sized(
             },
             state,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h
 }
 
@@ -4640,6 +5259,7 @@ fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
     let mut h = commands_popup_harness(&checkout);
     h.get_by_label(DEMO_TEST);
     snapshot(&mut h, "commands_window");
+    snapshot_in_light(&mut h, "commands_window_light");
 
     h.get_by_label(DEMO_BUILD).click();
     settle(&mut h);
@@ -5344,6 +5964,30 @@ fn the_view_menu_closes_every_popup() {
     );
 }
 
+/// The chips on the bar say what is wrong with a capture in a few words each, on a ground that
+/// says how bad it is: a warning's, a plain one, a failure's. A capture with warnings has them
+/// in a strip across the window too, on the ground of a warning.
+#[test]
+fn the_bar_has_a_chip_on_its_own_ground_for_each_thing_wrong_with_the_capture() {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .health
+        .warnings
+        .push("2 lines of the log could not be read".to_owned());
+    app.gstate = gui::GState::Failed("no such file".to_owned());
+    let mut h = harness_sized(app, egui::vec2(1450.0, 150.0));
+    h.get_by_label("\u{25b2} capture: 2 lines of the log could not be read");
+    let x = [
+        "\u{25b2} 1 warning(s)",
+        "stages 2/3",
+        "graph: failed (no such file)",
+    ]
+    .map(|chip| h.get_by_label(chip).rect().center().x);
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+    snapshot(&mut h, "bar_chips");
+}
+
 /// Presses the "i" that is about `about`, and checks that words that hold `says` show then,
 /// and did not before.
 fn press_the_i<State>(h: &mut egui_kittest::Harness<'_, State>, about: &str, says: &str) {
@@ -5373,7 +6017,7 @@ fn an_i_beside_a_label_says_what_the_label_means_when_it_is_pressed() {
             ui.add_space(70.0);
             ui.label("something else");
         });
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     press_the_i(&mut h, "the path cost", SAYS);
     snapshot(&mut h, "info_pressed");
@@ -5410,7 +6054,7 @@ fn an_i_in_a_window(size: egui::Vec2, says: &'static str) -> egui_kittest::Harne
             },
             false,
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h
 }
@@ -5458,7 +6102,7 @@ fn an_i_about_the_same_thing_in_two_windows_has_a_box_in_each() {
                     });
             }
         });
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     for (pressed, other) in [(0, 1), (1, 0)] {
         let mut each: Vec<_> = h.query_all_by_label("About the path cost").collect();
@@ -5584,7 +6228,7 @@ fn the_buck_path_cost_has_an_i_beside_it() {
             },
             (profile, gui::command_ui::State::default()),
         );
-    gui::install_fonts(&h.ctx);
+    gui::set_up(&h.ctx);
     h.run();
     h.get_by_label_contains("Buck path cost ");
     press_the_i(
@@ -5721,7 +6365,7 @@ fn type_in_place(h: &mut egui_kittest::Harness<'_, gui::Ready>, label: &str, tex
     h.run();
 }
 
-const FOR_COLOR_VISION: &str = "For people with a color-vision deficiency";
+const FOR_COLOR_VISION: &str = "For color vision deficiency";
 const IN_FLIGHT_STRIP: &str = "In-flight strip under the ruler";
 const LANE_GUTTER: &str = "Lane gutter, the numbered column at the left";
 const POPUPS_INSIDE: &str = "Inside the main window";
@@ -5730,7 +6374,7 @@ const POPUPS_INSIDE: &str = "Inside the main window";
 #[test]
 fn the_preferences_window_shows_what_the_settings_file_says() {
     let settings = SettingsFile::new(Some(
-        "[colors]\nscheme = \"colorblind\"\n[appearance]\nrow_height = 20.0\n\
+        "[colors]\nscheme = \"color-vision-deficiency\"\n[appearance]\nrow_height = 20.0\n\
          lane_gutter = false\n[cache]\nmax_gb = 2.5\n",
     ));
     let mut h = preferences_over(ready_over("chain"), &settings);
@@ -5784,11 +6428,14 @@ fn saving_preferences_writes_the_file_and_puts_the_settings_in_use() {
     assert_eq!(
         settings.text(),
         "# mine\n[appearance]\nrow_height = 20.0 # tall\nlane_gutter = false\n\n[colors]\n\
-         scheme = \"colorblind\"\n"
+         scheme = \"color-vision-deficiency\"\n"
     );
     let in_use = settings_put_in_use();
     assert_eq!(in_use.len(), 1);
-    assert_eq!(in_use[0].scheme, retrace::config::Scheme::Colorblind);
+    assert_eq!(
+        in_use[0].scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
     assert_eq!(in_use[0].appearance.row_height, Some(20.0));
     assert_eq!(in_use[0].appearance.lane_gutter, Some(false));
     assert_eq!(in_use[0].source.as_deref(), Some(settings.file.as_path()));
@@ -5808,6 +6455,52 @@ fn saving_preferences_writes_the_file_and_puts_the_settings_in_use() {
         "the file now says what the window shows"
     );
     assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+}
+
+/// A settings file may also call the scheme `colorblind`. The window shows the scheme, and a
+/// save that does not change the scheme leaves the file calling it that.
+#[test]
+fn a_settings_file_that_calls_the_scheme_colorblind_is_left_to_say_so() {
+    let settings = SettingsFile::new(Some(
+        "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 12.0\n",
+    ));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert!(is_ticked(&h, FOR_COLOR_VISION));
+    assert!(!is_ticked(&h, "Built-in"));
+    assert!(
+        !is_offered(&h, "Save"),
+        "the window shows what the file says, so there is nothing to save"
+    );
+
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(
+        settings.text(),
+        "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 20.0\n"
+    );
+    let in_use = settings_put_in_use();
+    assert_eq!(in_use.len(), 1);
+    assert_eq!(
+        in_use[0].scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
+    assert!(is_ticked(&h, FOR_COLOR_VISION));
+
+    // a scheme that is changed is written by its name
+    h.get_by_label("Built-in").click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label(FOR_COLOR_VISION).click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(
+        settings.text(),
+        "[colors]\nscheme = \"color-vision-deficiency\" # mine\n[appearance]\n\
+         row_height = 20.0\n"
+    );
 }
 
 /// A setting that a save leaves alone stays as it is in the window: a row height set with the
@@ -5915,7 +6608,7 @@ fn a_window_takes_up_only_what_a_save_changed() {
     assert_eq!(
         take_up(Prefs {
             cache_max_gb: 5.0,
-            scheme: retrace::config::Scheme::Colorblind,
+            scheme: retrace::config::Scheme::ColorVisionDeficiency,
             ..before
         }),
         untouched
@@ -6241,10 +6934,16 @@ fn the_window_with_no_command_has_the_preferences_window() {
     settle(&mut h);
     h.get_by_label("Save").click();
     settle(&mut h);
-    assert_eq!(settings.text(), "[colors]\nscheme = \"colorblind\"\n");
+    assert_eq!(
+        settings.text(),
+        "[colors]\nscheme = \"color-vision-deficiency\"\n"
+    );
     let in_use = settings_put_in_use();
     assert_eq!(in_use.len(), 1);
-    assert_eq!(in_use[0].scheme, retrace::config::Scheme::Colorblind);
+    assert_eq!(
+        in_use[0].scheme,
+        retrace::config::Scheme::ColorVisionDeficiency
+    );
     h.get_by_label("Saved, and in use from now on.");
 
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);

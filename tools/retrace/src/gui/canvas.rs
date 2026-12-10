@@ -20,8 +20,10 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::Ready;
+use super::colors;
 use super::keys::ViewAct;
 use super::load_full;
+use super::looks;
 use super::widgets;
 use super::widgets::fail_color;
 use crate::config;
@@ -66,17 +68,47 @@ pub fn unmeasured_color() -> egui::Color32 {
 /// Minimum bar width that gets activity coverage.
 const SEG_MIN_PX: f32 = 8.0;
 
-/// The ink of an action's name on its bar.
-const LABEL_INK: egui::Color32 = egui::Color32::from_gray(0x28);
-/// The ink that takes its place over a stretch of a bar colour it is hard to read on.
-const LABEL_INK_LIGHT: egui::Color32 = egui::Color32::WHITE;
-
 /// An action's name, to be drawn on its bar once the bars are painted.
 struct BarLabel {
     pos: egui::Pos2,
     text: String,
-    /// The bar, when its colour is one on which the light ink reads better than the usual one.
-    light_on: Option<usize>,
+    /// The row of the timeline that the bar is on.
+    row: usize,
+}
+
+/// Where the usual ink of a bar's name is hard to read: the stretches of each row of the
+/// timeline that are painted in a colour on which the light ink is read more easily. A name
+/// starts on its own bar and runs on past the bar's end, over whatever comes after it on the
+/// row, so the stretches are kept by row and not by bar.
+#[derive(Default)]
+struct WantLight(HashMap<usize, Vec<egui::Rangef>>);
+
+impl WantLight {
+    /// Whether a name over `colour` is to be in the light ink.
+    fn on(colour: egui::Color32) -> bool {
+        config::readable_on(colour, colors::BAR_NAME, colors::BAR_NAME_LIGHT)
+            == colors::BAR_NAME_LIGHT
+    }
+
+    /// Notes that `stretch` of row `row` is painted in a colour that wants the light ink.
+    fn painted(&mut self, row: usize, stretch: egui::Rangef) {
+        self.0.entry(row).or_default().push(stretch);
+    }
+
+    /// The runs of a name that lies across `words` of row `row`, each with whether it is to
+    /// be in the light ink. Stretches that meet end to end are one run.
+    fn runs(&self, row: usize, words: egui::Rangef) -> Vec<(egui::Rangef, bool)> {
+        let mut runs: Vec<(egui::Rangef, bool)> = Vec::new();
+        for (run, light) in label_runs(words, self.0.get(&row).map_or(&[], Vec::as_slice)) {
+            match runs.last_mut() {
+                Some((last, as_last)) if *as_last == light && last.max >= run.min => {
+                    last.max = run.max;
+                }
+                _ => runs.push((run, light)),
+            }
+        }
+        runs
+    }
 }
 
 /// Splits `extent`, the words of a bar's label from left to right, into runs by whether a
@@ -144,6 +176,29 @@ pub const GUTTER_W: f32 = 54.0;
 /// the window rather than two panels that happen to agree.
 pub fn gutter_fill() -> egui::Color32 {
     config::ui_color(config::UI_GUTTER)
+}
+
+/// The inks of what is written on the gutter. A settings file can make the gutter any color,
+/// so each is the ink the window has for it where that can be read on the gutter, and
+/// otherwise the nearest to it that can.
+struct GutterInks {
+    /// What the gutter numbers, and what the strip beside the overview is.
+    caption: egui::Color32,
+    /// The name of a group of lanes.
+    group: egui::Color32,
+    /// The number of a lane.
+    number: egui::Color32,
+}
+
+impl GutterInks {
+    fn on(gutter: egui::Color32) -> Self {
+        let ink = |color| looks::ink_for(gutter, color);
+        Self {
+            caption: ink(colors::CAPTION),
+            group: ink(colors::GROUP_NAME),
+            number: ink(colors::LANE_NUMBER),
+        }
+    }
 }
 
 /// Width of a scrollbar; the plot stops one of these short of the right
@@ -293,7 +348,7 @@ pub fn build_minimap(app: &mut Ready, ctx: &egui::Context) {
     const W: usize = 1024;
     const H: usize = 128;
     let map = lane_time_map(&app.tr, W, H);
-    let bg = egui::Color32::from_rgb(0xea, 0xe8, 0xe5);
+    let bg = colors::INSET;
     let mut px = vec![bg; W * H];
     for c in 0..W {
         for row in 0..H {
@@ -556,15 +611,36 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
                 egui::Align2::LEFT_CENTER,
                 "overview\nright-click",
                 egui::FontId::proportional(9.0),
-                egui::Color32::from_gray(0x60),
+                GutterInks::on(gutter_fill()).caption,
             );
             painter.image(
                 tex,
                 rect,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
+                colors::NO_TINT,
             );
             let span = app.tr.span.max(1) as f64;
+            // The two numbers the strip cannot show by shape are written in its corner, over
+            // the picture of the build, which can be any color there. They get the ground
+            // that their ink is for, under the veil as the picture is.
+            let lanes_say = painter.layout_no_wrap(
+                format!(
+                    "{} \u{d7} {} lanes",
+                    fmt_us(span),
+                    humanize::count(app.tr.lanes.len() as u64)
+                ),
+                egui::FontId::proportional(9.0),
+                colors::RULER_INK,
+            );
+            let lanes_at = egui::Align2::RIGHT_BOTTOM.anchor_size(
+                egui::pos2(rect.right() - 3.0, panel.bottom() - 1.0),
+                lanes_say.size(),
+            );
+            painter.rect_filled(
+                lanes_at.expand2(egui::vec2(2.0, 0.0)),
+                0.0,
+                colors::INSET,
+            );
             let (t0, t1) = view_window(app);
             let x0 = rect.left() + (t0 / span).clamp(0.0, 1.0) as f32 * rect.width();
             let x1 =
@@ -579,7 +655,7 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
             // rather than the thing that is outlined. The veil is on time
             // only — the lanes off screen are still worth reading, and
             // that is the whole point of showing them.
-            let veil = egui::Color32::from_rgba_unmultiplied(0xf6, 0xf5, 0xf3, 0x90);
+            let veil = colors::veil();
             for side in [
                 egui::Rect::from_min_max(rect.left_top(), egui::pos2(x0, rect.bottom())),
                 egui::Rect::from_min_max(egui::pos2(x1, rect.top()), rect.right_bottom()),
@@ -591,23 +667,12 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
             painter.rect_stroke(
                 egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)),
                 0.0,
-                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(0xe8, 0x3e, 0x8e)),
+                egui::Stroke::new(1.5_f32, colors::IN_VIEW),
                 egui::StrokeKind::Outside,
             );
-            // The two numbers the strip cannot show by shape: how much
-            // wall the whole width stands for, and how many lanes the
-            // whole height does.
-            painter.text(
-                egui::pos2(rect.right() - 3.0, panel.bottom() - 1.0),
-                egui::Align2::RIGHT_BOTTOM,
-                format!(
-                    "{} \u{d7} {} lanes",
-                    fmt_us(span),
-                    humanize::count(app.tr.lanes.len() as u64)
-                ),
-                egui::FontId::proportional(9.0),
-                egui::Color32::from_gray(0x50),
-            );
+            // how much wall the whole width stands for, and how many lanes the whole height
+            // does
+            painter.galley(lanes_at.min, lanes_say, colors::RULER_INK);
             // Clicking anywhere on the strip centres the view on that
             // point of the build — in both axes, since the strip has both.
             let resp = ui.allocate_rect(panel, egui::Sense::click_and_drag());
@@ -642,7 +707,7 @@ pub fn show_minimap(app: &mut Ready, root: &mut egui::Ui) {
 pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
     let ctx = &root.ctx().clone();
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(0xf2, 0xf1, 0xef)))
+        .frame(egui::Frame::NONE.fill(colors::PLOT))
         .show(root, |ui| {
             let full = ui.available_rect_before_wrap();
             let sb = SB_W;
@@ -800,7 +865,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::vec2(width, ruler_h),
                 ),
                 0.0,
-                egui::Color32::from_rgb(0xe4, 0xe2, 0xdf),
+                colors::RULER,
             );
             let raw = app.upp * 120.0;
             let mag = 10f64.powf(raw.log10().floor());
@@ -818,14 +883,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     painter.vline(
                         x,
                         egui::Rangef::new(rect.top(), rect.bottom()),
-                        egui::Stroke::new(0.5_f32, egui::Color32::from_gray(0xd8)),
+                        egui::Stroke::new(0.5_f32, colors::RULER_LINE),
                     );
                     painter.text(
                         egui::pos2(x + 3.0, rect.top() + 3.0),
                         egui::Align2::LEFT_TOP,
                         fmt_us(t),
                         egui::FontId::proportional(10.0),
-                        egui::Color32::from_gray(0x50),
+                        colors::RULER_INK,
                     );
                 }
             }
@@ -837,7 +902,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(plot_left, top),
                     egui::pos2(rect.right(), top + conc_h),
                 );
-                painter.rect_filled(strip, 0.0, egui::Color32::from_rgb(0xea, 0xe8, 0xe5));
+                painter.rect_filled(strip, 0.0, colors::INSET);
                 let span = app.tr.span.max(1) as f64;
                 let n = app.conc.len();
                 let step_px = 2.0f32;
@@ -859,7 +924,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             egui::pos2(x + step_px - 0.4, strip.bottom() - 1.0),
                         ),
                         0.0,
-                        egui::Color32::from_rgb(0x7a, 0x9c, 0xc4),
+                        colors::IN_FLIGHT,
                     );
                 }
                 // The lane range belongs on this line because it is the
@@ -881,7 +946,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         humanize::count(n_lanes as u64),
                     ),
                     egui::FontId::proportional(9.0),
-                    egui::Color32::from_gray(0x60),
+                    colors::CAPTION,
                 );
             }
 
@@ -907,11 +972,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             let row_h = app.row_h;
             let label_font_size = action_label_font_size(row_h);
             let mut labels: Vec<BarLabel> = Vec::new();
-            // For a bar whose label may need the light ink: the stretches of the bar that are
-            // painted in its own colour.
-            let mut in_own_colour: HashMap<usize, Vec<egui::Rangef>> = HashMap::new();
-            // idx, x0, x1, y, base color (the exec segment's own color)
-            let mut wide: Vec<(usize, f32, f32, f32, egui::Color32)> = Vec::new();
+            let mut want_light = WantLight::default();
+            // which colour of a bar wants the light ink: worked out once, not for every bar
+            let light_class: [bool; config::CLASS_N] =
+                std::array::from_fn(|class| WantLight::on(config::class_color(class)));
+            let light_failed = WantLight::on(fail_color());
+            // idx, x0, x1, y, base color (the exec segment's own color), row, and whether
+            // that colour wants the light ink
+            let mut wide: Vec<(usize, f32, f32, f32, egui::Color32, usize, bool)> = Vec::new();
             let acts = &app.tr.acts;
             let names = &app.tr.names;
             let (painted, _merged) = cull(
@@ -930,7 +998,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     }
                     let dimmed = matches.map(|m| !m[idx]).unwrap_or(false);
                     if dimmed {
-                        c = c.gamma_multiply(0.22);
+                        c = colors::left_out(c);
                     }
                     let r = egui::Rect::from_min_max(
                         egui::pos2(plot_left + x0, y),
@@ -945,7 +1013,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                 egui::pos2(r.right(), r.top() + 2.0),
                             ),
                             0.0,
-                            egui::Color32::from_white_alpha(160),
+                            colors::cache_hit_sheen(),
                         );
                     }
                     if a.flags & F_CACHE_HIT != 0 && x1 - x0 > 2.0 {
@@ -979,7 +1047,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     if selected == Some(idx) {
                         // tint the WHOLE extent: pale leading stage
                         // segments otherwise read as background
-                        plot_painter.rect_filled(r, 1.0, flash_color().gamma_multiply(0.15));
+                        plot_painter.rect_filled(r, 1.0, colors::selected_tint(flash_color()));
                         plot_painter.rect_stroke(
                             r.expand(1.5),
                             1.0,
@@ -998,20 +1066,21 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             egui::StrokeKind::Inside,
                         );
                     }
+                    // A dimmed bar is all but see-through: what is under a name there is the
+                    // plot's own background.
+                    let light = !dimmed
+                        && if a.flags & F_FAILED != 0 {
+                            light_failed
+                        } else {
+                            light_class[(a.color as usize).min(config::CLASS_N - 1)]
+                        };
                     if seg_ok {
-                        wide.push((idx, plot_left + x0, plot_left + x1, y, c));
+                        wide.push((idx, plot_left + x0, plot_left + x1, y, c, row, light));
+                    } else if light {
+                        // a bar with no stages drawn in it is its own colour from end to end
+                        want_light.painted(row, r.x_range());
                     }
                     if x1 - x0 > 48.0 && label_font_size.is_some() {
-                        // A dimmed bar is all but see-through: what is under its label is the
-                        // plot's own background.
-                        let light = !dimmed
-                            && config::readable_on(c, LABEL_INK, LABEL_INK_LIGHT)
-                                == LABEL_INK_LIGHT;
-                        if light {
-                            // a bar with no stages drawn in it is its own colour from end to end
-                            let whole = if seg_ok { None } else { Some(r.x_range()) };
-                            in_own_colour.insert(idx, whole.into_iter().collect());
-                        }
                         labels.push(BarLabel {
                             pos: egui::pos2(r.left() + 3.0, r.center().y),
                             text: names[a.name as usize]
@@ -1019,7 +1088,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                 .next()
                                 .unwrap_or("")
                                 .to_owned(),
-                            light_on: light.then_some(idx),
+                            row,
                         });
                     }
                 },
@@ -1031,7 +1100,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 let since = std::time::Instant::now();
                 let mut need_repaint = false;
                 let on_screen: HashSet<_> = wide.iter().map(|&(idx, ..)| idx).collect();
-                for &(idx, _x0, _x1, y, base) in &wide {
+                for &(idx, _x0, _x1, y, base, row, light) in &wide {
                     if app.activity_state[idx] == 0 && budget > 0 && since.elapsed() < std::time::Duration::from_millis(2) {
                         budget -= 1;
                         let a = app.tr.acts[idx];
@@ -1067,8 +1136,8 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                         if canceled { widgets::hatch(&plot_painter, rect); }
                         else {
                             plot_painter.rect_filled(rect, 0.0, base);
-                            if let Some(own) = in_own_colour.get_mut(&idx) {
-                                own.push(rect.x_range());
+                            if light {
+                                want_light.painted(row, rect.x_range());
                             }
                         }
                     }
@@ -1079,23 +1148,20 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             }
             for label in labels {
                 let font = egui::FontId::proportional(label_font_size.expect("labels require readable row height"));
-                let own = label
-                    .light_on
-                    .and_then(|bar| in_own_colour.get(&bar))
-                    .filter(|own| !own.is_empty());
-                let Some(own) = own else {
-                    plot_painter.text(label.pos, egui::Align2::LEFT_CENTER, label.text, font, LABEL_INK);
-                    continue;
-                };
-                // The words lie over stretches of the bar's own colour, on which the usual ink
-                // is hard to read, and over the paler stretches between them. Each run of the
-                // words is drawn in the ink that suits what is under it.
+                // The words lie over stretches of a bar's colour on which the usual ink is hard
+                // to read, and over the paler stretches between them. Each run of the words is
+                // drawn in the ink that suits what is under it.
                 let galley = plot_painter.layout_no_wrap(label.text, font, egui::Color32::PLACEHOLDER);
                 let at = egui::Align2::LEFT_CENTER.anchor_size(label.pos, galley.size());
-                for (run, light) in label_runs(at.x_range(), own) {
+                let runs = want_light.runs(label.row, at.x_range());
+                if runs.iter().all(|(_, light)| !light) {
+                    plot_painter.galley(at.min, galley, colors::BAR_NAME);
+                    continue;
+                }
+                for (run, light) in runs {
                     plot_painter
                         .with_clip_rect(egui::Rect::from_x_y_ranges(run, at.y_range()))
-                        .galley(at.min, galley.clone(), if light { LABEL_INK_LIGHT } else { LABEL_INK });
+                        .galley(at.min, galley.clone(), if light { colors::BAR_NAME_LIGHT } else { colors::BAR_NAME });
                 }
             }
             app.painted = painted;
@@ -1107,10 +1173,11 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     egui::pos2(plot_left, rect.bottom()),
                 );
                 plot_painter.rect_filled(g, 0.0, gutter_fill());
+                let inks = GutterInks::on(gutter_fill());
                 painter.vline(
                     plot_left,
                     egui::Rangef::new(rect.top(), rect.bottom()),
-                    egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xc8)),
+                    egui::Stroke::new(1.0_f32, colors::GUTTER_EDGE),
                 );
                 let label_every = if app.row_h >= 11.0 { 1 } else { 4 };
                 for row in 0..rows {
@@ -1134,14 +1201,14 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                             plot_painter.hline(
                                 egui::Rangef::new(rect.left(), rect.right()),
                                 y,
-                                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xcc)),
+                                egui::Stroke::new(1.0_f32, colors::GROUP_LINE),
                             );
                             plot_painter.text(
                                 num_pos,
                                 egui::Align2::RIGHT_CENTER,
                                 &b.gutter,
                                 num_font,
-                                egui::Color32::from_gray(0x38),
+                                inks.group,
                             );
                         }
                         None => {
@@ -1153,17 +1220,19 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                                 egui::Align2::RIGHT_CENTER,
                                 format!("{li}"),
                                 num_font,
-                                egui::Color32::from_gray(0x78),
+                                inks.number,
                             );
                         }
                     }
                 }
+                // The corner above the gutter is not the gutter: it is the timeline's own
+                // ground, which no settings file changes, so this caption has the usual ink.
                 painter.text(
                     egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
                     egui::Align2::LEFT_TOP,
                     "lane (packed)",
                     egui::FontId::proportional(9.0),
-                    egui::Color32::from_gray(0x60),
+                    colors::CAPTION,
                 );
             }
 
@@ -1173,7 +1242,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             painter.hline(
                 egui::Rangef::new(rect.left(), rect.right()),
                 plot_top,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0xc4)),
+                egui::Stroke::new(1.0_f32, colors::HEAD_LINE),
             );
 
             // scroll bars
@@ -1182,7 +1251,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 egui::pos2(full.right() - sb, full.top() + head_h),
                 egui::pos2(full.right(), full.bottom() - sb),
             );
-            painter.rect_filled(vtrack, 0.0, egui::Color32::from_gray(0xe0));
+            painter.rect_filled(vtrack, 0.0, colors::SCROLL_TRACK);
             let (vpos, vfrac) = thumb(
                 f64::from(app.scroll),
                 f64::from(view_h),
@@ -1205,7 +1274,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     app.scroll = f * total_h;
                 }
             }
-            painter.rect_filled(vthumb, 3.0, egui::Color32::from_gray(0xa8));
+            painter.rect_filled(vthumb, 3.0, colors::SCROLL_THUMB);
 
             let total_w_us = app.tr.span as f64;
             // Same rule as the minimap: `hpos`/`hfrac` are fractions of
@@ -1216,7 +1285,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 egui::pos2(plot_left, full.bottom() - sb),
                 egui::pos2(rect.right(), full.bottom()),
             );
-            painter.rect_filled(htrack, 0.0, egui::Color32::from_gray(0xe0));
+            painter.rect_filled(htrack, 0.0, colors::SCROLL_TRACK);
             let view_us = app.upp * width as f64;
             let (hpos, hfrac) = thumb(app.t_left, view_us, total_w_us, 0.005, -0.5);
             let hthumb = egui::Rect::from_min_max(
@@ -1239,7 +1308,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     app.t_left = f as f64 * total_w_us;
                 }
             }
-            painter.rect_filled(hthumb, 3.0, egui::Color32::from_gray(0xa8));
+            painter.rect_filled(hthumb, 3.0, colors::SCROLL_THUMB);
 
             // hover / click
             if let Some(p) = pointer {
@@ -1371,6 +1440,71 @@ mod tests {
     use super::*;
     use crate::parse;
 
+    /// A name runs on past the end of its bar. What it is to be read on is kept by row, so
+    /// that the part of it over a later bar of the row is in the ink for that bar.
+    #[test]
+    fn a_name_is_light_over_any_bar_of_its_row_that_wants_the_light_ink() {
+        let r = egui::Rangef::new;
+        let blue = egui::Color32::from_rgb(0x00, 0x72, 0xb2);
+        let pale = egui::Color32::from_rgb(0xcc, 0x79, 0xa7);
+        assert!(WantLight::on(blue));
+        assert!(!WantLight::on(pale));
+        assert!(!WantLight::on(colors::PLOT));
+        let mut want_light = WantLight::default();
+        // row 3: a pale bar from 100 to 160, which is not noted, and then two blue bars end
+        // to end
+        want_light.painted(3, r(160.0, 200.0));
+        want_light.painted(3, r(200.0, 240.0));
+        assert_eq!(
+            want_light.runs(3, r(103.0, 300.0)),
+            [
+                (r(103.0, 160.0), false),
+                (r(160.0, 240.0), true),
+                (r(240.0, 300.0), false),
+            ],
+            "the name of the pale bar is light over the blue bars after it, in one run"
+        );
+        assert_eq!(
+            want_light.runs(4, r(103.0, 300.0)),
+            [(r(103.0, 300.0), false)],
+            "another row has nothing that wants the light ink"
+        );
+    }
+
+    /// A settings file can make the gutter any colour. What is written on it is read there.
+    #[test]
+    fn what_is_written_on_the_gutter_is_read_on_a_gutter_of_any_colour() {
+        let [red, green, blue] = config::UI_COLORS[config::UI_GUTTER].1;
+        let built_in = GutterInks::on(egui::Color32::from_rgb(red, green, blue));
+        assert_eq!(
+            [built_in.caption, built_in.group, built_in.number],
+            [colors::CAPTION, colors::GROUP_NAME, colors::LANE_NUMBER],
+            "on the built-in gutter each ink is the one the window has for it"
+        );
+        for gutter in [
+            egui::Color32::from_gray(0x30),
+            egui::Color32::from_gray(0x80),
+            egui::Color32::BLACK,
+            egui::Color32::WHITE,
+            egui::Color32::from_rgb(0xcc, 0x33, 0x33),
+        ] {
+            let inks = GutterInks::on(gutter);
+            for (ink, what) in [
+                (inks.caption, "a caption"),
+                (inks.group, "the name of a group"),
+                (inks.number, "the number of a lane"),
+            ] {
+                let contrast = config::contrast(ink, gutter);
+                assert!(
+                    contrast >= looks::READABLE,
+                    "{what} on a gutter of {gutter:?} is {ink:?}, at {contrast:.2}"
+                );
+            }
+        }
+        // the window's own ink for a caption is the very colour of a gutter that dark
+        assert_eq!(colors::CAPTION, egui::Color32::from_gray(0x30));
+    }
+
     #[test]
     fn a_label_is_split_where_the_bars_own_colour_starts_and_ends() {
         let r = egui::Rangef::new;
@@ -1408,11 +1542,14 @@ mod tests {
     fn a_bars_label_is_readable_on_every_class_colour() {
         for (scheme, palette) in [
             ("default", config::Palette::builtin()),
-            ("colorblind", config::Palette::colorblind()),
+            (
+                "color-vision-deficiency",
+                config::Palette::color_vision_deficiency(),
+            ),
         ] {
             for (class, [r, g, b]) in palette.class.into_iter().enumerate() {
                 let colour = egui::Color32::from_rgb(r, g, b);
-                let ink = config::readable_on(colour, LABEL_INK, LABEL_INK_LIGHT);
+                let ink = config::readable_on(colour, colors::BAR_NAME, colors::BAR_NAME_LIGHT);
                 assert!(
                     config::contrast(ink, colour) >= 4.0,
                     "{scheme}: a label on class {class} is {:.1} to 1",

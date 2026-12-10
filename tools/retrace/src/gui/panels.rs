@@ -14,12 +14,13 @@
 
 use super::GState;
 use super::Ready;
+use super::colors;
+use super::looks;
 use super::widgets::ActTableOpts;
 use super::widgets::TRow;
 use super::widgets::Tbl;
 use super::widgets::act_table;
 use super::widgets::draw_tbl;
-use super::widgets::fail_color;
 use super::widgets::popup;
 use crate::analyses;
 use crate::humanize;
@@ -145,7 +146,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
     let retry = std::cell::Cell::new(false);
     let spin = |ui: &mut egui::Ui| match &an_err {
         Some(e) => {
-            ui.colored_label(fail_color(), format!("analysis failed: {e}"));
+            ui.colored_label(looks::failure(ui), format!("analysis failed: {e}"));
             if ui.button("Retry").clicked() {
                 retry.set(true);
             }
@@ -191,10 +192,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 let unknown = r.key == "Result" && r.value.starts_with("unknown");
                                 let mut text = egui::RichText::new(&r.value).monospace().size(11.0);
                                 if failed {
-                                    text = text.color(fail_color());
+                                    text = text.color(looks::failure(ui));
                                 } else if unknown {
-                                    text = text
-                                        .color(crate::config::ui_color(crate::config::UI_CAUTION));
+                                    text = text.color(looks::caution(ui));
                                 }
                                 ui.scope(|ui| {
                                     ui.set_min_width(val_w);
@@ -578,7 +578,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 app.cp_overrides.len()
                             ))
                             .size(11.0)
-                            .color(crate::config::ui_color(crate::config::UI_CAUTION)),
+                            .color(looks::caution(ui)),
                         );
                     }
                     ui.label(
@@ -768,7 +768,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                     egui::pos2(x, brect.top()),
                                     egui::vec2(w, brect.height()),
                                 );
-                                p.rect_filled(seg, 0.0, egui::Color32::from_rgb(cr, cg, cb));
+                                p.rect_filled(seg, 0.0, colors::rgb([cr, cg, cb]));
                                 x += w;
                             }
                             ui.horizontal_wrapped(|ui| {
@@ -778,10 +778,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                     .zip(&crate::upload::SUB_COLOR)
                                     .zip(crate::upload::SUB_CHIP)
                                 {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(cr, cg, cb),
-                                        "\u{25a0}",
-                                    );
+                                    ui.colored_label(colors::rgb([cr, cg, cb]), "\u{25a0}");
                                     ui.label(if s.n_measured == 0 {
                                         format!("{chip} unavailable")
                                     } else {
@@ -1537,7 +1534,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(format!("graph load failed: {e}"))
-                                .color(fail_color()),
+                                .color(looks::failure(ui)),
                         );
                     }
                     GState::Ready { g, quality, .. } => {
@@ -1722,15 +1719,16 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         for si in 0..crate::detail::STAGE_N {
                             let c = crate::config::stage_color(si)
-                                .unwrap_or(egui::Color32::from_gray(0x60));
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "\u{25a0} {}",
-                                    crate::detail::STAGE_LABEL[si]
-                                ))
-                                .strong()
-                                .color(c),
-                            );
+                                .unwrap_or(colors::CLASS_COLORED_MARK);
+                            // The square is in the stage's color. Its name is in the look's
+                            // ink: many of the colors are too pale to write in.
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(egui::RichText::new("\u{25a0}").color(c));
+                                ui.label(
+                                    egui::RichText::new(crate::detail::STAGE_LABEL[si]).strong(),
+                                );
+                            });
                             // same order as the row hovers everywhere
                             // else: who measured it, what it is, then
                             // the caveat
@@ -1812,7 +1810,7 @@ fn savings_conditional_note(ui: &mut egui::Ui, gstate: &GState) {
         ui.label(
             egui::RichText::new(format!("▲ {}", crate::quality::SAVINGS_CONDITIONAL))
                 .size(11.0)
-                .color(crate::config::ui_color(crate::config::UI_CAUTION)),
+                .color(looks::caution(ui)),
         );
     }
 }

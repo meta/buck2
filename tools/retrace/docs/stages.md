@@ -88,9 +88,9 @@ not gain invented zeros or intervals; a new conversion cannot recover unrecorded
 `execute_us` paints in the action's build-type colour where one action is drawn:
 in the timeline and in the action's detail popup. In the critical path's strip,
 legend and composition bar it is read against the other stages, and paints in one
-green (`[colors.ui] execution_total`). Under the `colorblind` scheme it has that one
-colour in the action's detail popup too, because a build type's colour there is
-also a stage's; `execution_total` names it, unless `[colors.stage] execute_us`
+green (`[colors.ui] execution_total`). Under the `color-vision-deficiency` scheme it
+has that one colour in the action's detail popup too, because a build type's colour
+there is also a stage's; `execution_total` names it, unless `[colors.stage] execute_us`
 does. For the same reason a step of the critical path that has no stage counters,
 which the strip otherwise fills with its build type's colour, is hatched as "not
 measured" under that scheme. It measures command

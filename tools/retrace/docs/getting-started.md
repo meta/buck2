@@ -48,8 +48,8 @@ glossary** says what each stage of an action means.
 
 ## Make it yours
 
-- **View → Preferences…** sets the color scheme, one of which is for people
-  with a color-vision deficiency, the height of a timeline row, the size limit
+- **View → Preferences…** sets the color scheme, one of which is for color
+  vision deficiency, the height of a timeline row, the size limit
   of the local cache and more. They are kept in a settings file, which sets
   more than the window does: see [Settings](../README.md#settings).
 - Retrace keeps its conversion of every command it opens, so that opening the

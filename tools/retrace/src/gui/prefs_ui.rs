@@ -215,7 +215,7 @@ pub fn menu_item(ui: &mut egui::Ui) {
 fn scheme_says(scheme: Scheme) -> &'static str {
     match scheme {
         Scheme::Default => "Built-in",
-        Scheme::Colorblind => "For people with a color-vision deficiency",
+        Scheme::ColorVisionDeficiency => "For color vision deficiency",
     }
 }
 

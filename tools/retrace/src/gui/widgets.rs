@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use egui_extras::Column;
 use egui_extras::TableBuilder;
 
+use super::colors;
+use super::looks;
 use crate::analyses::Columns;
 use crate::analyses::fmt_bytes_f;
 use crate::config;
@@ -122,6 +124,15 @@ pub fn tile(
     }
 }
 
+/// A chip: a few words on a ground of their own, `fill`, in black or white, whichever is
+/// read more easily on it.
+pub fn chip(text: impl Into<String>, fill: egui::Color32) -> egui::RichText {
+    egui::RichText::new(text)
+        .background_color(fill)
+        .color(config::black_or_white_on(fill))
+        .size(10.0)
+}
+
 /// How wide the box of an [`info`] is before its words wrap, in points. In a window with less
 /// room than this, the box is as wide as the window.
 const INFO_WIDTH: f32 = 420.0;
@@ -187,7 +198,7 @@ pub fn info(ui: &mut egui::Ui, about: &str, says: &str) -> egui::Response {
 /// the counter view marks missing measurements; the observed-activity view
 /// marks a canceled state with recorded boundaries (not unmeasured time).
 pub fn hatch(p: &egui::Painter, r: egui::Rect) {
-    let stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(0x70));
+    let stroke = egui::Stroke::new(1.0, colors::HATCH);
     let mut x = r.left() - r.height();
     while x < r.right() {
         let a = egui::pos2(x.max(r.left()), r.bottom() - (r.left() - x).max(0.0));
@@ -710,9 +721,16 @@ pub fn act_table(
             });
         }
     };
+    // a failed action's name is in the failure color, as an ink on what its row is filled with
+    let failure = [
+        looks::Row::Plain,
+        looks::Row::UnderPointer,
+        looks::Row::Selected,
+    ]
+    .map(|row| (row, row.failure(ui)));
     // Both table layouts use exactly the same cell values, accessibility,
     // hover explanations and action identity. Only their geometry differs.
-    let cells = |pos: usize, clipped: bool| {
+    let cells = |pos: usize, clipped: bool, row: looks::Row| {
         let idx = items[pos];
         let a = tr.acts[idx];
         let label =
@@ -782,8 +800,10 @@ pub fn act_table(
         }
         let name = &tr.names[a.name as usize];
         let mut text = egui::RichText::new(name).monospace().size(11.0);
-        if a.flags & F_FAILED != 0 {
-            text = text.color(fail_color());
+        if a.flags & F_FAILED != 0
+            && let Some((_, failure)) = failure.iter().find(|(filled, _)| *filled == row)
+        {
+            text = text.color(*failure);
         }
         cells.push(ActionCell {
             label: if clipped {
@@ -811,6 +831,7 @@ pub fn act_table(
         let header_height = ui.text_style_height(&egui::TextStyle::Body);
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::monospace(11.0)));
         let body_height = (max_height - header_height - ui.spacing().item_spacing.y).max(0.0);
+        let under_pointer = looks::RowUnderPointer::of(ui, egui::Id::new((id, "bounded")));
         let mut table = TableBuilder::new(ui)
             .id_salt((id, "bounded"))
             .striped(true)
@@ -838,7 +859,8 @@ pub fn act_table(
                     let idx = items[pos];
                     let is_selected = selected == Some(idx);
                     row.set_selected(is_selected);
-                    for cell in cells(pos, true) {
+                    let filled = looks::Row::of(is_selected, under_pointer.is(row.index()));
+                    for cell in cells(pos, true, filled) {
                         row.col(|ui| {
                             if is_selected {
                                 ui.visuals_mut().override_text_color =
@@ -848,6 +870,7 @@ pub fn act_table(
                             accept_click(idx, response);
                         });
                     }
+                    under_pointer.drew(row.index(), &row.response());
                     accept_click(idx, row.response());
                 });
             });
@@ -888,7 +911,9 @@ pub fn act_table(
                             Some(ui.visuals().selection.stroke.color);
                     }
                     let mut response: Option<egui::Response> = None;
-                    for cell in cells(pos, virtualized) {
+                    // a grid fills no row for the pointer
+                    let filled = looks::Row::of(is_selected, false);
+                    for cell in cells(pos, virtualized, filled) {
                         let cell = cell.show(ui, selected.map(|_| is_selected));
                         response = Some(match response {
                             Some(previous) => previous.union(cell),
@@ -924,6 +949,84 @@ pub fn act_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window of its own is made by [`popup`], which gives every one of them the same
+    /// title bar, the same place among the others and the same way to close.
+    #[test]
+    fn a_window_of_its_own_is_made_by_popup() {
+        /// How a window is made, or a box that lies over the window as one does.
+        const MAKES_A_WINDOW: [&str; 5] = [
+            "Window::new(",
+            "show_viewport_immediate(",
+            "show_viewport_deferred(",
+            "Area::new(",
+            "Modal::new(",
+        ];
+        /// Every place in the window's code that makes one: the file, how, how many times,
+        /// and what it is. In this file that is `popup` and the one menu; anywhere else it
+        /// is something that is no window to keep.
+        const KNOWN: &[(&str, &str, usize, &str)] = &[
+            (
+                "gui.rs",
+                "Area::new(",
+                2,
+                "The box that Find types into, which lies over the timeline while it is used, \
+                 and the message that goes away by itself. Neither has a title bar or a place \
+                 among the windows.",
+            ),
+            (
+                "gui/open.rs",
+                "Window::new(",
+                1,
+                "The notice that a failed Open leaves over the command on screen. It is no \
+                 window to keep: it has one thing to say, and a button that takes it away.",
+            ),
+            (
+                "gui/widgets.rs",
+                "Window::new(",
+                1,
+                "`popup`, for a window that is drawn inside the main window.",
+            ),
+            (
+                "gui/widgets.rs",
+                "show_viewport_immediate(",
+                1,
+                "`popup`, for a window of its own.",
+            ),
+            (
+                "gui/widgets.rs",
+                "Area::new(",
+                1,
+                "`ctx_menu`, the menu that a right click opens where the pointer is.",
+            ),
+        ];
+        // no file is left out: this one is counted too
+        let mut found: Vec<(&str, &str, usize)> = MAKES_A_WINDOW
+            .iter()
+            .flat_map(|made| {
+                crate::gui::scanned::written_outside("", made)
+                    .into_iter()
+                    .map(|(file, times)| (file, *made, times))
+            })
+            .collect();
+        found.sort();
+        let mut known: Vec<(&str, &str, usize)> = KNOWN
+            .iter()
+            .map(|(file, made, times, _)| (*file, *made, *times))
+            .collect();
+        known.sort();
+        assert_eq!(
+            found, known,
+            "The window's code makes a window of its own here, or a box over the window, or \
+             no longer does. A window is made with `widgets::popup`, so that every window has \
+             the same title bar, opens clear of the others and closes with them. What is not \
+             such a window is listed in `KNOWN`, with what it is."
+        );
+        assert!(
+            KNOWN.iter().all(|(_, _, _, what)| !what.is_empty()),
+            "each known place says what it is"
+        );
+    }
 
     #[test]
     fn a_tiles_text_is_readable_on_it_in_both_themes() {

@@ -28,8 +28,10 @@ use super::canvas::stage_color;
 use super::canvas::stage_tail;
 use super::canvas::stages_from_record;
 use super::canvas::unmeasured_color;
+use super::colors;
 use super::execution_ui::ExecutionUi;
 use super::load_full;
+use super::looks;
 use super::stagebar;
 use super::widgets;
 use super::widgets::ActTableOpts;
@@ -47,9 +49,6 @@ use crate::types::Trace;
 fn flash_color() -> egui::Color32 {
     config::ui_color(config::UI_FLASH)
 }
-
-/// A span whose duration came from a what-if rather than a measurement.
-const SIM_COLOR: egui::Color32 = egui::Color32::from_rgb(0x9c, 0xb8, 0xdc);
 
 /// Execution where it is read against the stages around it and not against the timeline: summed
 /// over many actions, or as one step of a path. An action drawn on its own keeps its class
@@ -278,7 +277,7 @@ fn shares_bar(
         painter.rect_stroke(
             whole,
             0.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x28)),
+            egui::Stroke::new(1.0_f32, colors::PIECE_EDGE),
             egui::StrokeKind::Inside,
         );
         let share = stagebar::share(piece.us, bar_total);
@@ -304,11 +303,7 @@ fn shares_bar(
 /// Text colour for a label painted on `bg`: near-black or near-white, whichever
 /// contrasts more with it.
 fn ink_on(bg: egui::Color32) -> egui::Color32 {
-    config::readable_on(
-        bg,
-        egui::Color32::from_gray(0x10),
-        egui::Color32::from_gray(0xf0),
-    )
+    config::readable_on(bg, colors::PIECE_NAME, colors::PIECE_NAME_LIGHT)
 }
 
 /// One open action-detail popup: the raw record plus everything derived
@@ -534,7 +529,7 @@ fn det_row_cells(ui: &mut egui::Ui, row: &detail::Row) {
     });
     let mut text = egui::RichText::new(&row.value).monospace().size(11.0);
     if row.failed {
-        text = text.color(fail_color());
+        text = text.color(looks::failure(ui));
     }
     ui.add(egui::Label::new(text).wrap());
 }
@@ -548,7 +543,7 @@ fn det_command_cells(ui: &mut egui::Ui, d: &Detail, row: &detail::Row) {
     });
     let mut text = egui::RichText::new(&row.value).monospace().size(11.0);
     if row.failed {
-        text = text.color(fail_color());
+        text = text.color(looks::failure(ui));
     }
     egui::ScrollArea::vertical()
         .id_salt(("cmd", d.idx))
@@ -599,9 +594,13 @@ fn det_stages_cells(ui: &mut egui::Ui, tr: &Trace, d: &Detail, row: &detail::Row
             let selected = l.chip
                 && l.stage
                     .is_some_and(|si| d.timing.selected_stage == Some(StageFocus::Stage(si)));
+            // A selected line is on the look's ground for what is selected, and in the look's
+            // ink for that ground: no other is sure to be read there, the failure color least.
+            let selection = ui.visuals().selection;
+            let selected_ink = selected.then_some(selection.stroke.color);
             egui::Frame::NONE
                 .fill(if selected {
-                    ui.visuals().selection.bg_fill
+                    selection.bg_fill
                 } else {
                     egui::Color32::TRANSPARENT
                 })
@@ -612,15 +611,18 @@ fn det_stages_cells(ui: &mut egui::Ui, tr: &Trace, d: &Detail, row: &detail::Row
                             let chip = match l.stage {
                                 Some(si) => stage_color(si)
                                     .unwrap_or(config::class_color(tr.acts[d.idx].color as usize)),
-                                None => egui::Color32::from_gray(0x9a),
+                                None => colors::REMAINDER_MARK,
                             };
                             ui.label(egui::RichText::new("\u{25a0}").color(chip).size(11.0));
                         }
                         let mut text = egui::RichText::new(&l.text).monospace().size(11.0);
-                        if l.slow {
-                            text = text.color(fail_color()).strong();
-                        } else if l.bold {
+                        if l.slow || l.bold {
                             text = text.strong();
+                        }
+                        if let Some(ink) = selected_ink {
+                            text = text.color(ink);
+                        } else if l.slow {
+                            text = text.color(looks::failure(ui));
                         }
                         let r = ui.add(egui::Label::new(text).wrap());
                         if let Some(h) = &l.hover {
@@ -818,13 +820,16 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
                 });
             }
         }
+        // the part of the piece that is painted darker, where it has one
+        let mut darker: Option<egui::Rect> = None;
         if si == Some(detail::STAGE_IU_IDX) && sem_wait > 0 {
             let frac = (sem_wait as f32 / v as f32).clamp(0.0, 1.0);
             let sub =
                 egui::Rect::from_min_max(whole_piece.min, egui::pos2(x + w * frac, brect.bottom()))
                     .intersect(brect);
             if sub.is_positive() {
-                p.rect_filled(sub, 0.0, darken(c));
+                p.rect_filled(sub, 0.0, colors::darkened(c));
+                darker = Some(sub);
             }
             if let Some(pos) = resp.hover_pos() {
                 if sub.contains(pos) {
@@ -843,7 +848,7 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
                 // the red list line's bar segment agrees with the list
                 egui::Stroke::new(2.0_f32, fail_color())
             } else {
-                egui::Stroke::new(1.0_f32, egui::Color32::from_gray(0x28))
+                egui::Stroke::new(1.0_f32, colors::PIECE_EDGE)
             },
             egui::StrokeKind::Inside,
         );
@@ -854,14 +859,29 @@ fn det_stage_bar(ui: &mut egui::Ui, tr: &Trace, d: &mut Detail) -> StageBarActiv
             // zoomed in, a piece is named once what is in view of it holds its name
             share_label(lbl, &stagebar::share(v, whole), r.width(), width_of)
         };
-        if let Some(label) = label {
-            p.text(
-                r.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                font.clone(),
-                ink_on(c),
-            );
+        if let Some(name) = label {
+            match darker {
+                // The name lies across both parts of the piece, and no one ink is sure to
+                // be read on both: each part of it is in the ink for what is under it.
+                Some(sub) if ink_on(colors::darkened(c)) != ink_on(c) => {
+                    let galley = p.layout_no_wrap(name, font.clone(), egui::Color32::PLACEHOLDER);
+                    let at = egui::Align2::CENTER_CENTER.anchor_size(r.center(), galley.size());
+                    let rest = egui::Rect::from_min_max(egui::pos2(sub.right(), r.top()), r.max);
+                    for (part, under) in [(sub, colors::darkened(c)), (rest, c)] {
+                        p.with_clip_rect(part)
+                            .galley(at.min, galley.clone(), ink_on(under));
+                    }
+                }
+                _ => {
+                    p.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        font.clone(),
+                        ink_on(c),
+                    );
+                }
+            }
         }
     }
     if resp.has_focus() {
@@ -963,16 +983,6 @@ fn stage_widths(values: &[i64], width: f32) -> Vec<f32> {
         total -= values[i] as f64;
     }
     result
-}
-
-/// The permit-wait sub-shade: the segment's own color, dimmed enough to
-/// read as "the dead part of this stage" in color and grayscale alike.
-fn darken(c: egui::Color32) -> egui::Color32 {
-    egui::Color32::from_rgb(
-        (c.r() as f32 * 0.70) as u8,
-        (c.g() as f32 * 0.70) as u8,
-        (c.b() as f32 * 0.70) as u8,
-    )
 }
 
 /// What a popup body reads, as against the surface it paints on and the
@@ -2246,7 +2256,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 // the simulated CP exactly
                 if !s.has_consistent_duration() {
                     ui.colored_label(
-                        config::ui_color(config::UI_CAUTION),
+                        looks::caution(ui),
                         "The simulated path and its duration disagree; reset the scenario to retry.",
                     );
                     if ui.button("Reset scenario").clicked() {
@@ -2277,9 +2287,10 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     None => String::new(),
                 };
                 egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0xdc, 0xe8, 0xf8))
+                    .fill(colors::SIMULATION_GROUND)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
+                        looks::on(ui, colors::SIMULATION_GROUND);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(egui::RichText::new("SIMULATION").strong().size(11.5));
                             // a scenario nobody built out of overrides —
@@ -2442,7 +2453,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     // composition; segmenting it would scale measured stages
                     // to a duration they never had
                     _ if overridden[k] => {
-                        p.rect_filled(r, 1.0, SIM_COLOR);
+                        p.rect_filled(r, 1.0, colors::SIMULATED);
                     }
                     Some(st) => {
                         let st = cp_stage_counters(st, free_admission);
@@ -2489,7 +2500,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     1.0,
                     egui::Stroke::new(
                         if r.width() >= 4.0 { 1.5_f32 } else { 1.0_f32 },
-                        egui::Color32::from_gray(0x10),
+                        colors::STEP_EDGE,
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -2543,18 +2554,13 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     ui,
                     '\u{25a0}',
                     "unaccounted",
-                    egui::Color32::from_gray(0xa0),
+                    colors::UNACCOUNTED_MARK,
                 ))
                 .on_hover_text(detail::UNACCOUNTED_HELP);
-                ui.label(legend_entry(
-                    ui,
-                    '\u{25a7}',
-                    "not measured",
-                    egui::Color32::from_gray(0x70),
-                ))
-                .on_hover_text(NOT_MEASURED_HELP);
+                ui.label(legend_entry(ui, '\u{25a7}', "not measured", colors::HATCH))
+                    .on_hover_text(NOT_MEASURED_HELP);
                 if sim.is_some() {
-                    ui.label(legend_entry(ui, '\u{25a0}', "simulated", SIM_COLOR));
+                    ui.label(legend_entry(ui, '\u{25a0}', "simulated", colors::SIMULATED));
                 }
             });
             ui.horizontal(|ui| {
@@ -2811,7 +2817,7 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     },
                     SharePiece {
                         us: sim_us,
-                        color: SIM_COLOR,
+                        color: colors::SIMULATED,
                         name: "simulated",
                         hatched: false,
                         kind: ShareKind::Simulated,
@@ -3384,7 +3390,7 @@ mod tests {
     fn bar_labels_stay_readable_on_every_colour_they_are_painted_on() {
         let mut backgrounds = vec![
             exec_total_color(),
-            SIM_COLOR,
+            colors::SIMULATED,
             stage_tail(),
             unmeasured_color(),
             egui::Color32::BLACK,
@@ -3393,11 +3399,14 @@ mod tests {
         backgrounds.extend((0..detail::STAGE_N).filter_map(stage_color));
         backgrounds.extend((0..config::CLASS_N).map(config::class_color));
         for bg in backgrounds {
-            assert!(config::contrast(ink_on(bg), bg) >= 4.0, "label on {bg:?}");
+            assert!(
+                config::contrast(ink_on(bg), bg) >= looks::READABLE,
+                "label on {bg:?}"
+            );
         }
         assert_eq!(
             ink_on(egui::Color32::from_gray(0x30)),
-            egui::Color32::from_gray(0xf0),
+            colors::PIECE_NAME_LIGHT,
             "a dark segment gets light text"
         );
     }

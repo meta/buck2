@@ -549,7 +549,7 @@ mod tests {
             }
         );
         let (said, _) = config::parse(
-            "[colors]\nscheme = \"colorblind\"\n[appearance]\nrow_height = 20\n\
+            "[colors]\nscheme = \"color-vision-deficiency\"\n[appearance]\nrow_height = 20\n\
              concurrency_strip = false\nlane_gutter = false\n[behavior]\nnative_popups = false\n\
              [cache]\nmax_gb = 2.5\n",
         )
@@ -557,7 +557,7 @@ mod tests {
         assert_eq!(
             Prefs::of(&said),
             Prefs {
-                scheme: Scheme::Colorblind,
+                scheme: Scheme::ColorVisionDeficiency,
                 row_height: 20.0,
                 concurrency_strip: false,
                 lane_gutter: false,
@@ -572,20 +572,20 @@ mod tests {
         let before = builtin();
         assert!(before.changes(&before).is_empty());
         let wanted = Prefs {
-            scheme: Scheme::Colorblind,
+            scheme: Scheme::ColorVisionDeficiency,
             popups_inside: true,
             ..before
         };
         assert_eq!(
             wanted.changes(&before),
             [
-                change("colors", "scheme", "\"colorblind\""),
+                change("colors", "scheme", "\"color-vision-deficiency\""),
                 // the file says it the other way round
                 change("behavior", "native_popups", "false"),
             ]
         );
         let all = Prefs {
-            scheme: Scheme::Colorblind,
+            scheme: Scheme::ColorVisionDeficiency,
             row_height: 20.0,
             concurrency_strip: false,
             lane_gutter: false,
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(
             all.changes(&before),
             [
-                change("colors", "scheme", "\"colorblind\""),
+                change("colors", "scheme", "\"color-vision-deficiency\""),
                 // a number is written with its decimal point
                 change("appearance", "row_height", "20.0"),
                 change("appearance", "concurrency_strip", "false"),
@@ -626,14 +626,14 @@ mod tests {
                     lane_gutter = false\n\
                     \n\
                     [colors]\n\
-                    scheme = 'default'  # not \"colorblind\" # yet\n\
+                    scheme = 'default'  # not \"color-vision-deficiency\" # yet\n\
                     [links]\n\
                     build = \"https://example.com/#{id}\" # a `#` in a value\n";
         let new = edited(
             text,
             &[
                 change("appearance", "row_height", "20.0"),
-                change("colors", "scheme", "\"colorblind\""),
+                change("colors", "scheme", "\"color-vision-deficiency\""),
             ],
         );
         assert_eq!(
@@ -644,7 +644,7 @@ mod tests {
              lane_gutter = false\n\
              \n\
              [colors]\n\
-             scheme = \"colorblind\"  # not \"colorblind\" # yet\n\
+             scheme = \"color-vision-deficiency\"  # not \"color-vision-deficiency\" # yet\n\
              [links]\n\
              build = \"https://example.com/#{id}\" # a `#` in a value\n"
         );
@@ -707,8 +707,11 @@ mod tests {
     #[test]
     fn a_section_that_is_not_there_is_added_at_the_end() {
         assert_eq!(
-            edited("", &[change("colors", "scheme", "\"colorblind\"")]),
-            "[colors]\nscheme = \"colorblind\"\n"
+            edited(
+                "",
+                &[change("colors", "scheme", "\"color-vision-deficiency\"")]
+            ),
+            "[colors]\nscheme = \"color-vision-deficiency\"\n"
         );
         // set off by an empty line, after a last line that is given its ending
         assert_eq!(
@@ -729,14 +732,18 @@ mod tests {
         // A table inside the section is not the section. What is added reads as the section
         // of a file that has only the table.
         let text = "[colors.class]\nobject = \"#010203\"\n";
-        let new = edited(text, &[change("colors", "scheme", "\"colorblind\"")]);
+        let new = edited(
+            text,
+            &[change("colors", "scheme", "\"color-vision-deficiency\"")],
+        );
         assert_eq!(
             new,
-            "[colors.class]\nobject = \"#010203\"\n\n[colors]\nscheme = \"colorblind\"\n"
+            "[colors.class]\nobject = \"#010203\"\n\n[colors]\n\
+             scheme = \"color-vision-deficiency\"\n"
         );
         let (settings, warnings) = config::parse(&new).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(settings.scheme, Scheme::Colorblind);
+        assert_eq!(settings.scheme, Scheme::ColorVisionDeficiency);
         assert_eq!(settings.palette.class[0], [1, 2, 3]);
     }
 
@@ -799,14 +806,15 @@ mod tests {
         let before = read(&file).unwrap();
         assert_eq!(before.row_height, 12.0);
         let wanted = Prefs {
-            scheme: Scheme::Colorblind,
+            scheme: Scheme::ColorVisionDeficiency,
             row_height: 20.0,
             ..before
         };
         let settings = save(&file, &before, &wanted).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "# mine\n[appearance]\nrow_height = 20.0 # tall\n\n[colors]\nscheme = \"colorblind\"\n"
+            "# mine\n[appearance]\nrow_height = 20.0 # tall\n\n[colors]\n\
+             scheme = \"color-vision-deficiency\"\n"
         );
         assert_eq!(Prefs::of(&settings), wanted);
         assert_eq!(settings.source.as_deref(), Some(file.as_path()));
@@ -860,17 +868,60 @@ mod tests {
         )
         .unwrap();
         let wanted = Prefs {
-            scheme: Scheme::Colorblind,
+            scheme: Scheme::ColorVisionDeficiency,
             ..before
         };
         let settings = save(&file, &before, &wanted).unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "[appearance]\nrow_height = 30.0\nlane_gutter = false\n\n[colors]\n\
-             scheme = \"colorblind\"\n"
+             scheme = \"color-vision-deficiency\"\n"
         );
         assert_eq!(settings.appearance.row_height, Some(30.0));
-        assert_eq!(settings.scheme, Scheme::Colorblind);
+        assert_eq!(settings.scheme, Scheme::ColorVisionDeficiency);
+    }
+
+    /// A file may also call the scheme `colorblind`. It is left to call it that for as long as
+    /// the scheme is not changed, and a scheme that is changed is written by its name.
+    #[test]
+    fn a_file_that_calls_the_scheme_colorblind_says_so_until_the_scheme_is_changed() {
+        let scratch = Scratch::new();
+        let text = "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 12.0\n";
+        let file = scratch.file(text);
+        let said = || std::fs::read_to_string(&file).unwrap();
+        let before = read(&file).unwrap();
+        assert_eq!(before.scheme, Scheme::ColorVisionDeficiency);
+
+        // nothing is changed, and then another setting is
+        save(&file, &before, &before).unwrap();
+        assert_eq!(said(), text);
+        let taller = Prefs {
+            row_height: 20.0,
+            ..before
+        };
+        let settings = save(&file, &before, &taller).unwrap();
+        assert_eq!(
+            said(),
+            "[colors]\nscheme = \"colorblind\" # mine\n[appearance]\nrow_height = 20.0\n"
+        );
+        assert_eq!(settings.scheme, Scheme::ColorVisionDeficiency);
+
+        // the scheme is changed, and changed back
+        let built_in = Prefs {
+            scheme: Scheme::Default,
+            ..taller
+        };
+        save(&file, &taller, &built_in).unwrap();
+        assert_eq!(
+            said(),
+            "[colors]\nscheme = \"default\" # mine\n[appearance]\nrow_height = 20.0\n"
+        );
+        save(&file, &built_in, &taller).unwrap();
+        assert_eq!(
+            said(),
+            "[colors]\nscheme = \"color-vision-deficiency\" # mine\n[appearance]\n\
+             row_height = 20.0\n"
+        );
     }
 
     #[test]
@@ -935,7 +986,8 @@ mod tests {
             // the key in quotes
             "[appearance]\n\"row_height\" = 12.0\n",
             // a value that goes on over the next line
-            "[colors]\nscheme = \"\"\"\ncolorblind\"\"\"\n[appearance]\nrow_height = 12.0\n",
+            "[colors]\nscheme = \"\"\"\ncolor-vision-deficiency\"\"\"\n[appearance]\n\
+             row_height = 12.0\n",
         ] {
             let scratch = Scratch::new();
             let file = scratch.file(text);

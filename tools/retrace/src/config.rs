@@ -14,8 +14,8 @@
 //!
 //! ```toml
 //! [colors]
-//! # the palette for people with a colour-vision deficiency
-//! scheme = "colorblind"
+//! # the palette for colour vision deficiency
+//! scheme = "color-vision-deficiency"
 //! [appearance]
 //! row_height = 12.0
 //! [cache]
@@ -48,6 +48,7 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicU64;
@@ -80,6 +81,10 @@ pub const UI_COLORS: &[(&str, [u8; 3])] = &[
     ("caution", [0xd0, 0x8a, 0x1e]),
     ("success", [0x1a, 0x7f, 0x37]),
     ("execution_total", [0x2e, 0x8b, 0x57]),
+    ("neutral_fill", [0xe0, 0xe0, 0xe0]),
+    ("caution_fill", [0xf5, 0xe1, 0x9c]),
+    ("failure_fill", [0xf0, 0xc0, 0xc0]),
+    ("success_fill", [0xd2, 0xe8, 0xd2]),
 ];
 
 /// Number of entries in [`UI_COLORS`].
@@ -103,6 +108,16 @@ pub const UI_SUCCESS: usize = 10;
 /// Execution in the critical path's strip, legend and composition bar. An action drawn on its
 /// own keeps its class colour for it.
 pub const UI_EXECUTION_TOTAL: usize = 11;
+/// The ground of a chip on the bar that reports no trouble. The words on a chip are black or
+/// white, whichever is read more easily on its ground.
+pub const UI_NEUTRAL_FILL: usize = 12;
+/// The ground of a chip that warns of something, and of the strip of warnings across the
+/// window.
+pub const UI_CAUTION_FILL: usize = 13;
+/// The ground of a chip that reports a failure.
+pub const UI_FAILURE_FILL: usize = 14;
+/// The ground of a chip that reports that all is well.
+pub const UI_SUCCESS_FILL: usize = 15;
 
 /// The built-in timeline palette, indexed by `Act::color`
 /// (`parse::classify`), parallel to [`CLASS_NAMES`].
@@ -142,20 +157,20 @@ impl Palette {
         }
     }
 
-    /// The built-in palette with the `colorblind` scheme's colours over it.
-    pub(crate) fn colorblind() -> Self {
+    /// The built-in palette with the `color-vision-deficiency` scheme's colours over it.
+    pub(crate) fn color_vision_deficiency() -> Self {
         let mut palette = Self::builtin();
-        for (name, colour) in COLORBLIND_CLASS {
+        for (name, colour) in COLOR_VISION_DEFICIENCY_CLASS {
             if let Some(i) = CLASS_NAMES.iter().position(|n| n == name) {
                 palette.class[i] = *colour;
             }
         }
-        for (key, colour) in COLORBLIND_STAGE {
+        for (key, colour) in COLOR_VISION_DEFICIENCY_STAGE {
             if let Some(i) = STAGE_ORDER.iter().position(|k| k == key) {
                 palette.stage[i] = Some(*colour);
             }
         }
-        for (key, colour) in COLORBLIND_UI {
+        for (key, colour) in COLOR_VISION_DEFICIENCY_UI {
             if let Some(i) = UI_COLORS.iter().position(|(k, _)| k == key) {
                 palette.ui[i] = *colour;
             }
@@ -164,64 +179,68 @@ impl Palette {
     }
 }
 
-// The hues of the `colorblind` scheme are those of Okabe and Ito's colour-universal-design set,
-// which stay apart for people with any of the three common colour-vision deficiencies. The
-// greys are far enough apart in lightness to be told from each other and from the hues.
-const CB_BLUE: [u8; 3] = [0x00, 0x72, 0xb2];
-const CB_SKY_BLUE: [u8; 3] = [0x56, 0xb4, 0xe9];
-const CB_BLUISH_GREEN: [u8; 3] = [0x00, 0x9e, 0x73];
-const CB_YELLOW: [u8; 3] = [0xf0, 0xe4, 0x42];
-const CB_ORANGE: [u8; 3] = [0xe6, 0x9f, 0x00];
-const CB_VERMILLION: [u8; 3] = [0xd5, 0x5e, 0x00];
-const CB_REDDISH_PURPLE: [u8; 3] = [0xcc, 0x79, 0xa7];
-const CB_BROWN: [u8; 3] = [0x8c, 0x4a, 0x00];
-const CB_DARK_GREY: [u8; 3] = [0x48, 0x48, 0x48];
-const CB_GREY: [u8; 3] = [0x70, 0x70, 0x70];
-const CB_LIGHT_GREY: [u8; 3] = [0xc0, 0xc0, 0xc0];
+/// The colours of the `color-vision-deficiency` scheme. The hues are those of Okabe and Ito's
+/// colour-universal-design set, which stay apart under each of the three common kinds of colour
+/// vision deficiency. The greys are far enough apart in lightness to be told from each other
+/// and from the hues.
+mod hue {
+    pub(super) const BLUE: [u8; 3] = [0x00, 0x72, 0xb2];
+    pub(super) const SKY_BLUE: [u8; 3] = [0x56, 0xb4, 0xe9];
+    pub(super) const BLUISH_GREEN: [u8; 3] = [0x00, 0x9e, 0x73];
+    pub(super) const YELLOW: [u8; 3] = [0xf0, 0xe4, 0x42];
+    pub(super) const ORANGE: [u8; 3] = [0xe6, 0x9f, 0x00];
+    pub(super) const VERMILLION: [u8; 3] = [0xd5, 0x5e, 0x00];
+    pub(super) const REDDISH_PURPLE: [u8; 3] = [0xcc, 0x79, 0xa7];
+    pub(super) const BROWN: [u8; 3] = [0x8c, 0x4a, 0x00];
+    pub(super) const DARK_GREY: [u8; 3] = [0x48, 0x48, 0x48];
+    pub(super) const GREY: [u8; 3] = [0x70, 0x70, 0x70];
+    pub(super) const LIGHT_GREY: [u8; 3] = [0xc0, 0xc0, 0xc0];
+}
 
-/// The `colorblind` scheme's colour for each action class, by its [`CLASS_NAMES`] name.
-const COLORBLIND_CLASS: &[(&str, [u8; 3])] = &[
-    ("object", CB_BLUE),
-    ("library", CB_REDDISH_PURPLE),
-    ("binary", CB_BLUISH_GREEN),
-    ("generated", CB_YELLOW),
-    ("script", CB_ORANGE),
-    ("other", CB_LIGHT_GREY),
-    ("cache", CB_SKY_BLUE),
+/// The `color-vision-deficiency` scheme's colour for each action class, by its
+/// [`CLASS_NAMES`] name.
+const COLOR_VISION_DEFICIENCY_CLASS: &[(&str, [u8; 3])] = &[
+    ("object", hue::BLUE),
+    ("library", hue::REDDISH_PURPLE),
+    ("binary", hue::BLUISH_GREEN),
+    ("generated", hue::YELLOW),
+    ("script", hue::ORANGE),
+    ("other", hue::LIGHT_GREY),
+    ("cache", hue::SKY_BLUE),
 ];
 
-/// The `colorblind` scheme's colour for each stage, by its [`STAGE_ORDER`] key. Stages that
-/// share a built-in colour share one here too.
+/// The `color-vision-deficiency` scheme's colour for each stage, by its [`STAGE_ORDER`] key.
+/// Stages that share a built-in colour share one here too.
 ///
 /// Execution has a colour here, though it has no built-in one and takes the action's class
 /// colour. This scheme's classes and stages draw on the same few hues, so execution in its
 /// class colour would be the very colour of another stage of the same action.
-const COLORBLIND_STAGE: &[(&str, [u8; 3])] = &[
-    ("execute_us", CB_BLUISH_GREEN),
-    ("cache_query_us", CB_YELLOW),
-    ("cas_artifact_us", CB_YELLOW),
-    ("local_cache_check_us", CB_YELLOW),
-    ("input_upload_us", CB_REDDISH_PURPLE),
-    ("upload_us", CB_REDDISH_PURPLE),
-    ("exec_slot_wait_us", CB_DARK_GREY),
-    ("queue_us", CB_LIGHT_GREY),
-    ("materialize_us", CB_SKY_BLUE),
-    ("hashing_us", CB_ORANGE),
-    ("prepare_us", CB_ORANGE),
-    ("local_finalize_outputs_us", CB_ORANGE),
-    ("result_wait_us", CB_VERMILLION),
-    ("download_us", CB_BLUE),
-    ("cache_hit_us", CB_BLUE),
-    ("rtt_us", CB_BROWN),
-    ("daemon_us", CB_GREY),
+const COLOR_VISION_DEFICIENCY_STAGE: &[(&str, [u8; 3])] = &[
+    ("execute_us", hue::BLUISH_GREEN),
+    ("cache_query_us", hue::YELLOW),
+    ("cas_artifact_us", hue::YELLOW),
+    ("local_cache_check_us", hue::YELLOW),
+    ("input_upload_us", hue::REDDISH_PURPLE),
+    ("upload_us", hue::REDDISH_PURPLE),
+    ("exec_slot_wait_us", hue::DARK_GREY),
+    ("queue_us", hue::LIGHT_GREY),
+    ("materialize_us", hue::SKY_BLUE),
+    ("hashing_us", hue::ORANGE),
+    ("prepare_us", hue::ORANGE),
+    ("local_finalize_outputs_us", hue::ORANGE),
+    ("result_wait_us", hue::VERMILLION),
+    ("download_us", hue::BLUE),
+    ("cache_hit_us", hue::BLUE),
+    ("rtt_us", hue::BROWN),
+    ("daemon_us", hue::GREY),
 ];
 
-/// The `colorblind` scheme's window colours, by their [`UI_COLORS`] key: the ones that say
-/// something by being red or green.
-const COLORBLIND_UI: &[(&str, [u8; 3])] = &[
-    ("failure", CB_VERMILLION),
-    ("success", CB_BLUISH_GREEN),
-    ("execution_total", CB_BLUISH_GREEN),
+/// The `color-vision-deficiency` scheme's window colours, by their [`UI_COLORS`] key: the
+/// ones that say something by being red or green.
+const COLOR_VISION_DEFICIENCY_UI: &[(&str, [u8; 3])] = &[
+    ("failure", hue::VERMILLION),
+    ("success", hue::BLUISH_GREEN),
+    ("execution_total", hue::BLUISH_GREEN),
 ];
 
 /// A ready-made palette, which `[colors] scheme` names.
@@ -230,29 +249,38 @@ pub enum Scheme {
     /// The built-in colours.
     #[default]
     Default,
-    /// Hues that stay apart for people with a colour-vision deficiency.
-    Colorblind,
+    /// Colours that people who cannot tell certain colours apart can still tell apart.
+    ColorVisionDeficiency,
 }
 
+/// What a settings file may also call a scheme. Such a name is read as the scheme's own is.
+/// It is not what the scheme is written as, and no warning offers it.
+const ALSO_NAMED: &[(&str, Scheme)] = &[("colorblind", Scheme::ColorVisionDeficiency)];
+
 impl Scheme {
-    pub const ALL: [Self; 2] = [Self::Default, Self::Colorblind];
+    pub const ALL: [Self; 2] = [Self::Default, Self::ColorVisionDeficiency];
 
     /// The scheme's name in the settings file.
     pub fn name(self) -> &'static str {
         match self {
             Self::Default => "default",
-            Self::Colorblind => "colorblind",
+            Self::ColorVisionDeficiency => "color-vision-deficiency",
         }
     }
 
+    /// The scheme that a settings file calls `name`.
     fn named(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|scheme| scheme.name() == name)
+        Self::ALL
+            .into_iter()
+            .map(|scheme| (scheme.name(), scheme))
+            .chain(ALSO_NAMED.iter().copied())
+            .find_map(|(known, scheme)| (known == name).then_some(scheme))
     }
 
     fn palette(self) -> Palette {
         match self {
             Self::Default => Palette::builtin(),
-            Self::Colorblind => Palette::colorblind(),
+            Self::ColorVisionDeficiency => Palette::color_vision_deficiency(),
         }
     }
 }
@@ -624,14 +652,36 @@ static SETTINGS: InUse = InUse::new();
 thread_local! {
     /// What this thread last saw of the process-wide settings.
     static SEEN: Seen = const { Cell::new(None) };
+    /// Settings of this thread's own, which it uses in place of the process-wide ones: see
+    /// [`on_this_thread`].
+    static OWN: Cell<Option<&'static Settings>> = const { Cell::new(None) };
 }
+
+/// Every settings that a thread was given for its own. They are kept for as long as the
+/// process runs, as those in use are.
+static GIVEN: Mutex<Vec<&'static Settings>> = Mutex::new(Vec::new());
 
 /// The process-wide settings, defaulting to [`Settings::builtin`] for any
 /// caller that never installed a file — which is every test.
 pub fn get() -> &'static Settings {
+    if let Ok(Some(own)) = OWN.try_with(Cell::get) {
+        return own;
+    }
     SEEN.try_with(|seen| SETTINGS.get_seen(seen))
         // a thread that is ending no longer has what it last saw
         .unwrap_or_else(|_| SETTINGS.get())
+}
+
+/// Gives the calling thread `settings` of its own: from now on [`get`] answers with them on
+/// this thread, whatever is in use, and every other thread goes on as before. A test draws a
+/// scene under a color scheme this way, and changes nothing that another test sees.
+pub fn on_this_thread(settings: Settings) {
+    let settings: &'static Settings = Box::leak(Box::new(settings));
+    GIVEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(settings);
+    OWN.with(|own| own.set(Some(settings)));
 }
 
 /// Puts `settings` in use from now on, for everything that calls [`get`] after this. For the
@@ -702,6 +752,11 @@ pub fn readable_on(bg: egui::Color32, dark: egui::Color32, light: egui::Color32)
     } else {
         light
     }
+}
+
+/// Whether `bg` is a light ground: one that black is read on more easily than white.
+pub fn is_light(bg: egui::Color32) -> bool {
+    black_or_white_on(bg) == egui::Color32::BLACK
 }
 
 /// Black or white, for the words on a chip or a pill that is filled with `bg`.
@@ -840,6 +895,10 @@ mod tests {
             (UI_CAUTION, "caution"),
             (UI_SUCCESS, "success"),
             (UI_EXECUTION_TOTAL, "execution_total"),
+            (UI_NEUTRAL_FILL, "neutral_fill"),
+            (UI_CAUTION_FILL, "caution_fill"),
+            (UI_FAILURE_FILL, "failure_fill"),
+            (UI_SUCCESS_FILL, "success_fill"),
         ] {
             assert_eq!(UI_COLORS[i].0, key, "UI_COLORS[{i}] is not {key}");
         }
@@ -866,11 +925,11 @@ mod tests {
     }
 
     #[test]
-    fn the_colorblind_scheme_is_chosen_by_name_and_a_named_colour_still_wins() {
+    fn the_color_vision_deficiency_scheme_is_chosen_by_name_and_a_named_colour_still_wins() {
         let (s, w) = parse(
             r##"
             [colors]
-            scheme = "colorblind"
+            scheme = "color-vision-deficiency"
             [colors.class]
             binary = "#010203"
             "##,
@@ -879,17 +938,17 @@ mod tests {
         assert!(w.is_empty(), "{w:?}");
         let class =
             |name: &str| s.palette.class[CLASS_NAMES.iter().position(|n| *n == name).unwrap()];
-        assert_eq!(class("object"), CB_BLUE, "the scheme's colour");
+        assert_eq!(class("object"), hue::BLUE, "the scheme's colour");
         assert_eq!(
             class("binary"),
             [0x01, 0x02, 0x03],
             "a colour set by name is applied over the scheme"
         );
-        assert_eq!(s.palette.ui[UI_FAILURE], CB_VERMILLION);
+        assert_eq!(s.palette.ui[UI_FAILURE], hue::VERMILLION);
         let exec = STAGE_ORDER.iter().position(|n| *n == "execute_us").unwrap();
         assert_eq!(
             s.palette.stage[exec],
-            Some(CB_BLUISH_GREEN),
+            Some(hue::BLUISH_GREEN),
             "execution has a colour of its own in the scheme, not the action's class colour"
         );
 
@@ -899,10 +958,13 @@ mod tests {
     }
 
     #[test]
-    fn under_the_colorblind_scheme_execution_has_one_colour_whichever_name_sets_it() {
+    fn under_the_color_vision_deficiency_scheme_execution_has_one_colour_whichever_name_sets_it() {
         // the colour every stage bar draws execution in, and the one named `execution_total`
         let execution = |named: &str| {
-            let (s, w) = parse(&format!("[colors]\nscheme = \"colorblind\"\n{named}")).unwrap();
+            let (s, w) = parse(&format!(
+                "[colors]\nscheme = \"color-vision-deficiency\"\n{named}"
+            ))
+            .unwrap();
             assert!(w.is_empty(), "{w:?}");
             (
                 s.palette.stage[STAGE_EXEC_IDX],
@@ -910,7 +972,7 @@ mod tests {
             )
         };
         const MAGENTA: [u8; 3] = [0xff, 0x00, 0xff];
-        assert_eq!(execution(""), (Some(CB_BLUISH_GREEN), CB_BLUISH_GREEN));
+        assert_eq!(execution(""), (Some(hue::BLUISH_GREEN), hue::BLUISH_GREEN));
         assert_eq!(
             execution("[colors.ui]\nexecution_total = \"#ff00ff\"\n"),
             (Some(MAGENTA), MAGENTA),
@@ -933,7 +995,7 @@ mod tests {
 
         // an `execute_us` that is no colour is not applied, so it must not stand in the way
         let (s, w) = parse(
-            "[colors]\nscheme = \"colorblind\"\n\
+            "[colors]\nscheme = \"color-vision-deficiency\"\n\
              [colors.stage]\nexecute_us = \"green\"\n\
              [colors.ui]\nexecution_total = \"#ff00ff\"\n",
         )
@@ -953,6 +1015,20 @@ mod tests {
         assert_eq!(s.palette.ui[UI_EXECUTION_TOTAL], MAGENTA);
     }
 
+    /// The grounds of the bar's chips are window colours like any other: a settings file
+    /// changes one by its name, and leaves the others as they are.
+    #[test]
+    fn a_settings_file_changes_the_ground_of_a_chip() {
+        let (s, w) = parse("[colors.ui]\ncaution_fill = \"#102030\"\n").unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.palette.ui[UI_CAUTION_FILL], [0x10, 0x20, 0x30]);
+        let built_in = Palette::builtin();
+        for unchanged in [UI_NEUTRAL_FILL, UI_FAILURE_FILL, UI_SUCCESS_FILL] {
+            assert_eq!(s.palette.ui[unchanged], built_in.ui[unchanged]);
+        }
+        assert_eq!(built_in.ui[UI_CAUTION_FILL], [0xf5, 0xe1, 0x9c]);
+    }
+
     #[test]
     fn a_class_colour_that_a_stage_has_too_is_not_used_among_the_stages() {
         let built_in = Palette::builtin();
@@ -963,7 +1039,7 @@ mod tests {
                 "no built-in class colour is a stage's too"
             );
         }
-        let scheme = Palette::colorblind();
+        let scheme = Palette::color_vision_deficiency();
         for (i, class) in CLASS_NAMES.into_iter().enumerate() {
             assert_eq!(
                 class_among_stages(&scheme, i),
@@ -995,7 +1071,10 @@ mod tests {
         let colour = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
         for (scheme, palette) in [
             ("default", Palette::builtin()),
-            ("colorblind", Palette::colorblind()),
+            (
+                "color-vision-deficiency",
+                Palette::color_vision_deficiency(),
+            ),
         ] {
             let chips = palette.class.into_iter().map(colour);
             let pills = [UI_SUCCESS, UI_FAILURE].map(|i| colour(palette.ui[i]));
@@ -1008,10 +1087,10 @@ mod tests {
         }
         // The legend chip that black is hard to read on: the scheme's strong blue.
         assert_eq!(
-            black_or_white_on(colour(CB_BLUE)),
+            black_or_white_on(colour(hue::BLUE)),
             egui::Color32::WHITE,
             "black on this blue is {:.1} to 1",
-            contrast(egui::Color32::BLACK, colour(CB_BLUE))
+            contrast(egui::Color32::BLACK, colour(hue::BLUE))
         );
         // Every built-in class keeps the black it had.
         for bg in Palette::builtin().class.into_iter().map(colour) {
@@ -1033,11 +1112,39 @@ mod tests {
         let (s, w) = parse("[colors]\nscheme = \"sepia\"\n").unwrap();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(
-            w[0].contains("sepia") && w[0].contains("default, colorblind"),
-            "the warning should name the scheme asked for and the ones there are: {w:?}"
+            w[0].contains("sepia") && w[0].ends_with("(known: default, color-vision-deficiency)"),
+            "the warning should name the scheme asked for and the ones on offer: {w:?}"
         );
         assert_eq!(s.palette, Palette::builtin());
         assert_eq!(s.scheme, Scheme::Default);
+    }
+
+    /// A settings file that calls the scheme `colorblind` is read as one that calls it by its
+    /// name, without a word of complaint.
+    #[test]
+    fn a_settings_file_may_also_call_the_scheme_colorblind() {
+        let named = "[colors]\nscheme = \"color-vision-deficiency\"\n";
+        let also = "[colors]\nscheme = \"colorblind\"\n";
+        let over_it = "[colors.class]\nbinary = \"#010203\"\n";
+        for rest in ["", over_it] {
+            let (by_name, w) = parse(&format!("{named}{rest}")).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            let (also_named, w) = parse(&format!("{also}{rest}")).unwrap();
+            assert!(w.is_empty(), "the other name should draw no warning: {w:?}");
+            assert_eq!(also_named.scheme, Scheme::ColorVisionDeficiency);
+            assert_eq!(also_named.palette, by_name.palette);
+        }
+        // it is a name that is read, and not the one that is written
+        assert_eq!(
+            Scheme::ColorVisionDeficiency.name(),
+            "color-vision-deficiency"
+        );
+        // only that word, whole and in small letters
+        for unknown in ["Colorblind", "colorblind ", "colourblind", "color-blind"] {
+            let (s, w) = parse(&format!("[colors]\nscheme = \"{unknown}\"\n")).unwrap();
+            assert_eq!(w.len(), 1, "{unknown}: {w:?}");
+            assert_eq!(s.scheme, Scheme::Default, "{unknown}");
+        }
     }
 
     #[test]
@@ -1051,7 +1158,32 @@ mod tests {
         }
         let (unsaid, _) = parse("").unwrap();
         assert_eq!(unsaid.scheme, Scheme::Default);
-        assert_ne!(Scheme::Colorblind.palette(), Scheme::Default.palette());
+        assert_ne!(
+            Scheme::ColorVisionDeficiency.palette(),
+            Scheme::Default.palette()
+        );
+    }
+
+    /// A thread that is given settings of its own uses them, and no other thread does.
+    #[test]
+    fn settings_given_to_a_thread_are_that_threads_alone() {
+        let own = std::thread::spawn(|| {
+            let before = get().appearance.row_height;
+            on_this_thread(with_height(41.0));
+            (before, get().appearance.row_height)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(own, (None, Some(41.0)));
+        assert_eq!(
+            get().appearance.row_height,
+            None,
+            "this thread has the built-in ones"
+        );
+        let other = std::thread::spawn(|| get().appearance.row_height)
+            .join()
+            .unwrap();
+        assert_eq!(other, None, "and so has a thread that starts afterwards");
     }
 
     fn with_height(height: f32) -> Settings {
@@ -1130,26 +1262,28 @@ mod tests {
     }
 
     #[test]
-    fn the_colorblind_scheme_covers_every_class_and_every_coloured_stage() {
+    fn the_color_vision_deficiency_scheme_covers_every_class_and_every_coloured_stage() {
         for name in CLASS_NAMES {
             assert!(
-                COLORBLIND_CLASS.iter().any(|(n, _)| *n == name),
+                COLOR_VISION_DEFICIENCY_CLASS
+                    .iter()
+                    .any(|(n, _)| *n == name),
                 "class {name} has no colour in the scheme"
             );
         }
         for key in STAGE_ORDER {
             assert!(
-                COLORBLIND_STAGE.iter().any(|(k, _)| *k == key),
+                COLOR_VISION_DEFICIENCY_STAGE.iter().any(|(k, _)| *k == key),
                 "stage {key} has no colour in the scheme"
             );
         }
-        for (key, _) in COLORBLIND_STAGE {
+        for (key, _) in COLOR_VISION_DEFICIENCY_STAGE {
             assert!(STAGE_ORDER.contains(key), "{key} is not a stage");
         }
-        for (name, _) in COLORBLIND_CLASS {
+        for (name, _) in COLOR_VISION_DEFICIENCY_CLASS {
             assert!(CLASS_NAMES.contains(name), "{name} is not a class");
         }
-        for (key, _) in COLORBLIND_UI {
+        for (key, _) in COLOR_VISION_DEFICIENCY_UI {
             assert!(
                 UI_COLORS.iter().any(|(k, _)| k == key),
                 "{key} is not a window colour"
@@ -1240,8 +1374,8 @@ mod tests {
     }
 
     #[test]
-    fn the_colorblind_scheme_keeps_its_colours_apart_for_every_kind_of_colour_vision() {
-        let scheme = Palette::colorblind();
+    fn the_color_vision_deficiency_scheme_keeps_its_colours_apart_for_each_kind_of_colour_vision() {
+        let scheme = Palette::color_vision_deficiency();
         let built_in = Palette::builtin();
 
         // what is drawn side by side on the timeline: an action of each class, and a failed one

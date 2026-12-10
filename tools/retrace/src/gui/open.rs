@@ -36,6 +36,7 @@ use std::time::SystemTime;
 
 use super::Ready;
 use super::Worker;
+use super::looks;
 use super::widgets;
 use crate::analyses;
 use crate::command_line;
@@ -1390,10 +1391,13 @@ impl RecentRow {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, self.label())
         });
         if ui.is_rect_visible(line) {
+            // what the row is filled with while the pointer or the keyboard is on it
+            let mut lit = None;
             if response.hovered() || response.has_focus() {
                 let visuals = ui.style().interact(&response);
                 ui.painter()
                     .rect_filled(line, visuals.corner_radius, visuals.weak_bg_fill);
+                lit = Some(visuals.weak_bg_fill);
             }
             for (column, cell) in Col::ALL.into_iter().zip(layout.cells(ui, line)) {
                 if !layout.shown[column as usize] {
@@ -1402,13 +1406,14 @@ impl RecentRow {
                 let text = &self.cells[column as usize];
                 match (column, self.outcome) {
                     (Col::Outcome, Some(outcome)) => paint_outcome(ui, cell, text, outcome),
-                    _ => paint_cell(
-                        ui,
-                        cell,
-                        column.right_aligned(),
-                        text,
-                        column.text_color(ui.visuals()),
-                    ),
+                    _ => {
+                        let ink = column.text_color(ui.visuals());
+                        // an aside's ink is made for the look's ground, not for this fill
+                        let ink = lit.map_or(ink, |fill| {
+                            looks::ink_on(fill, ink, ui.visuals().strong_text_color())
+                        });
+                        paint_cell(ui, cell, column.right_aligned(), text, ink)
+                    }
                 }
             }
             ui.painter().hline(

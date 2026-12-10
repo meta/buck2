@@ -16,18 +16,22 @@
 pub mod cache_ui;
 pub mod canvas;
 pub mod cascade;
+pub mod colors;
 pub mod command_ui;
 pub mod detail_ui;
 pub mod execution_ui;
 pub mod help_menu;
 pub mod keys;
 mod load_pipeline;
+pub mod looks;
 pub mod markdown;
 pub mod open;
 pub mod panels;
 pub mod prefs_ui;
 pub mod reported_path;
 pub mod rerun_ui;
+#[cfg(test)]
+mod scanned;
 pub mod stagebar;
 pub mod widgets;
 
@@ -101,12 +105,19 @@ impl<T> Drop for Worker<T> {
 /// bytes and changes no glyph Ubuntu-Light already covers. Every
 /// `egui::Context` the crate draws into needs this — the snapshot
 /// harness builds its own.
-pub fn install_fonts(ctx: &egui::Context) {
+fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     if let Some(proportional) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         proportional.push("Hack".to_owned());
     }
     ctx.set_fonts(fonts);
+}
+
+/// What every `egui::Context` that the crate draws into is given before its first frame: the
+/// fonts, and the two looks. The picture tests build their own context, and give it the same.
+pub fn set_up(ctx: &egui::Context) {
+    install_fonts(ctx);
+    looks::install(ctx);
 }
 
 /// Load one action's full record back from the trace file.
@@ -541,7 +552,7 @@ pub enum GState {
 /// an unrecorded outcome, and a graph that is not whole. Empty when
 /// there is nothing to say.
 pub(crate) fn quality_chips(q: &quality::Quality) -> Vec<(String, egui::Color32)> {
-    let amber = egui::Color32::from_rgb(0xf5, 0xe1, 0x9c);
+    let amber = config::ui_color(config::UI_CAUTION_FILL);
     let mut chips = Vec::new();
     if !q.capture_complete() {
         chips.push(("capture: incomplete".to_owned(), amber));
@@ -2492,13 +2503,11 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
         }
     }
     if !app.tr.health.warnings.is_empty() {
+        let ground = config::ui_color(config::UI_CAUTION_FILL);
         egui::Panel::top("health")
-            .frame(
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(0xf5, 0xe1, 0x9c))
-                    .inner_margin(4.0),
-            )
+            .frame(egui::Frame::NONE.fill(ground).inner_margin(4.0))
             .show(root, |ui| {
+                looks::on(ui, ground);
                 for w in &app.tr.health.warnings {
                     ui.label(egui::RichText::new(format!("▲ capture: {w}")).size(11.0));
                 }
@@ -2560,14 +2569,10 @@ fn show_toast(app: &mut Ready, ctx: &egui::Context) {
             egui::Area::new(egui::Id::new("toast"))
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -70.0))
                 .show(ctx, |ui| {
-                    egui::Frame::popup(ui.style())
-                        .fill(egui::Color32::from_black_alpha((200.0 * a) as u8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(msg)
-                                    .color(egui::Color32::from_white_alpha((235.0 * a) as u8)),
-                            );
-                        });
+                    let (ground, ink) = colors::toast(a);
+                    egui::Frame::popup(ui.style()).fill(ground).show(ui, |ui| {
+                        ui.label(egui::RichText::new(msg).color(ink));
+                    });
                 });
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         } else {
@@ -2852,12 +2857,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 if app.selected_class_count[c] == 0 {
                     continue;
                 }
-                ui.label(
-                    egui::RichText::new(*name)
-                        .background_color(config::class_color(c))
-                        .color(config::black_or_white_on(config::class_color(c)))
-                        .size(10.0),
-                );
+                ui.label(widgets::chip(*name, config::class_color(c)));
             }
             ui.separator();
 
@@ -2866,14 +2866,14 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
             if !app.tr.health.warnings.is_empty() {
                 chips.push((
                     format!("▲ {} warning(s)", app.tr.health.warnings.len()),
-                    egui::Color32::from_rgb(0xf5, 0xe1, 0x9c),
+                    config::ui_color(config::UI_CAUTION_FILL),
                 ));
             }
             if let Some(an) = &app.an {
                 if an.extras_unmatched > 0 {
                     chips.push((
                         format!("args {} unmatched", an.extras_unmatched),
-                        egui::Color32::from_rgb(0xf5, 0xe1, 0x9c),
+                        config::ui_color(config::UI_CAUTION_FILL),
                     ));
                 }
                 let st = &an.stall;
@@ -2884,7 +2884,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                             humanize::count(st.with_stages as u64),
                             humanize::count(st.nacts as u64)
                         ),
-                        egui::Color32::from_gray(0xe0),
+                        config::ui_color(config::UI_NEUTRAL_FILL),
                     ));
                 }
             }
@@ -2896,20 +2896,24 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 GState::Absent => match &app.graph_warning {
                     Some(w) => (
                         format!("graph: ignored ({w})"),
-                        egui::Color32::from_rgb(0xf5, 0xe1, 0x9c),
+                        config::ui_color(config::UI_CAUTION_FILL),
                     ),
-                    None => ("graph: none".to_owned(), egui::Color32::from_gray(0xe0)),
+                    None => (
+                        "graph: none".to_owned(),
+                        config::ui_color(config::UI_NEUTRAL_FILL),
+                    ),
                 },
-                GState::Loading(_) => {
-                    ("graph: loading…".to_owned(), egui::Color32::from_gray(0xe0))
-                }
+                GState::Loading(_) => (
+                    "graph: loading…".to_owned(),
+                    config::ui_color(config::UI_NEUTRAL_FILL),
+                ),
                 GState::Building(_) => (
                     "graph: stitching…".to_owned(),
-                    egui::Color32::from_gray(0xe0),
+                    config::ui_color(config::UI_NEUTRAL_FILL),
                 ),
                 GState::Failed(e) => (
                     format!("graph: failed ({e})"),
-                    egui::Color32::from_rgb(0xf0, 0xc0, 0xc0),
+                    config::ui_color(config::UI_FAILURE_FILL),
                 ),
                 // a graph with a known gap never reads green
                 GState::Ready { g, dag, quality } if !quality.graph_complete() => {
@@ -2922,7 +2926,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                                     "graph: PARTIAL {} edges",
                                     humanize::count(g.n_edges as u64)
                                 ),
-                                egui::Color32::from_rgb(0xf5, 0xe1, 0x9c),
+                                config::ui_color(config::UI_CAUTION_FILL),
                             )
                         });
                     match dag {
@@ -2938,7 +2942,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                             humanize::count(g.n_edges as u64),
                             humanize::dur(b.dag.cp as f64),
                         ),
-                        egui::Color32::from_rgb(0xd2, 0xe8, 0xd2),
+                        config::ui_color(config::UI_SUCCESS_FILL),
                     ),
                     None => (
                         format!(
@@ -2946,22 +2950,14 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                             quality.graph_label(),
                             humanize::count(g.n_edges as u64)
                         ),
-                        egui::Color32::from_gray(0xe0),
+                        config::ui_color(config::UI_NEUTRAL_FILL),
                     ),
                 },
             };
             chips.push(gchip);
             for (text, color) in chips {
                 if ui
-                    .add(
-                        egui::Label::new(
-                            egui::RichText::new(text)
-                                .background_color(color)
-                                .color(config::black_or_white_on(color))
-                                .size(10.0),
-                        )
-                        .sense(egui::Sense::click()),
-                    )
+                    .add(egui::Label::new(widgets::chip(text, color)).sense(egui::Sense::click()))
                     .on_hover_text("click for capture health detail")
                     .clicked()
                 {
@@ -3096,7 +3092,7 @@ pub fn run_request(
         &title,
         native,
         Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx);
+            set_up(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     );
@@ -4289,8 +4285,17 @@ mod tests {
     /// JSON unescaping with `\u{fffd}` and `\u{000c}`, `ingest` writes
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
-    /// and `help` prints to the terminal.
-    const NO_DRAWN_TEXT: &[&str] = &["build_id", "config", "graph", "help", "ingest", "interrupt"];
+    /// `help` prints to the terminal, and `colors` names colours and draws nothing.
+    const NO_DRAWN_TEXT: &[&str] = &[
+        "build_id",
+        "colors",
+        "config",
+        "graph",
+        "looks",
+        "help",
+        "ingest",
+        "interrupt",
+    ];
 
     /// Every source that produces text the window draws. A symbol is
     /// only ever a `\u{...}` escape or a literal in one of these, so
@@ -4418,7 +4423,7 @@ mod tests {
         assert!(syms.len() > 8, "the source scan found nothing to check");
 
         let ctx = egui::Context::default();
-        super::install_fonts(&ctx);
+        super::set_up(&ctx);
         // fonts do not exist until a pass has run; the pass's texture
         // deltas must be consumed before drop (epaint asserts on it)
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});

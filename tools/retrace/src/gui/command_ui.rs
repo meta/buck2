@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use super::Ready;
+use super::colors;
 use super::widgets;
 use crate::command_profile::CommandProfile;
 use crate::command_profile::CriticalPathEntry;
@@ -389,7 +390,7 @@ fn chart(ui: &mut egui::Ui, profile: &CommandProfile, state: &mut State) {
                     end,
                 );
                 ui.painter()
-                    .rect_filled(r, 2.0, config::class_color(0).gamma_multiply(0.5));
+                    .rect_filled(r, 2.0, colors::envelope(config::class_color(0)));
                 ui.interact(r, ui.id().with("action_window"), egui::Sense::hover())
                 .on_hover_text("First action start to last action end. This is an envelope, not continuous execution, CPU use, or the critical path.");
             });

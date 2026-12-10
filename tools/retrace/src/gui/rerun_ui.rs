@@ -22,6 +22,7 @@ use super::GState;
 use super::Ready;
 use super::Worker;
 use super::command_ui::profile_run;
+use super::looks;
 use super::widgets;
 use crate::rerun;
 
@@ -215,10 +216,7 @@ fn run_elsewhere(
     let request = match (runner.request)(again, state.fresh) {
         Ok(request) => request,
         Err(why) => {
-            ui.colored_label(
-                crate::config::ui_color(crate::config::UI_CAUTION),
-                why.to_string(),
-            );
+            ui.colored_label(looks::caution(ui), why.to_string());
             return;
         }
     };
@@ -252,7 +250,7 @@ fn run_elsewhere(
             );
         }
         Some(Start::Failed(why)) => {
-            ui.colored_label(widgets::fail_color(), format!("It did not start: {why}"));
+            ui.colored_label(looks::failure(ui), format!("It did not start: {why}"));
             ui.weak("It may have started all the same: look before you try again.");
         }
         None => {}
@@ -292,7 +290,7 @@ fn body(state: &mut State, again: &Result<rerun::Again, rerun::NotAgain>, ui: &m
         });
     if again.local_changes == Some(true) {
         ui.colored_label(
-            crate::config::ui_color(crate::config::UI_CAUTION),
+            looks::caution(ui),
             "It ran with uncommitted changes. No log holds those: running it again runs the \
              commit alone, which can build something else.",
         );

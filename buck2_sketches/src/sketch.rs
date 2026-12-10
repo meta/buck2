@@ -70,53 +70,48 @@ impl Sketch {
         })
     }
 
-    /// Decodes what [`to_base64`](Self::to_base64) encodes. Both padded and unpadded base64 are
-    /// accepted.
+    /// Encodes the sketch as its version, a `:`, and the unpadded base64 of
+    /// [`to_bytes`](Self::to_bytes), e.g. `"V1:AAAA..."`.
+    pub fn to_base64(&self) -> String {
+        let mut encoded = format!("{}:", self.version);
+        base64::engine::general_purpose::STANDARD_NO_PAD
+            .encode_string(self.to_bytes(), &mut encoded);
+        encoded
+    }
+
+    /// Decodes what [`to_base64`](Self::to_base64) encodes. Padded base64 is accepted too.
     pub fn from_base64(encoded: &str) -> Result<Self, SketchDecodeError> {
         let (version, data) = encoded
             .split_once(':')
             .ok_or(SketchDecodeError::MissingVersionPrefix)?;
-        let version: SketchVersion = version.parse()?;
         let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
             .decode(data.trim())
             .map_err(SketchDecodeError::Base64)?;
-
-        if bytes.len() % 2 != 0 {
-            return Err(SketchDecodeError::OddByteCount(bytes.len()));
-        }
-
-        let registers: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_ne_bytes(*chunk))
-            .collect();
-
-        Self::from_registers(version, registers)
+        Self::from_bytes(version.parse()?, &bytes)
     }
 
-    /// Create from raw register bytes (8192 bytes = 4096 × u16).
-    pub fn from_bytes(version: SketchVersion, bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() != 8192 {
-            return Err(format!("Expected 8192 bytes, got {}", bytes.len()));
-        }
-        let registers: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| u16::from_ne_bytes(*chunk))
-            .collect();
-        Self::from_registers(version, registers).map_err(|e| e.to_string())
-    }
-
-    /// Serialize to raw register bytes.
+    /// The registers as little-endian `u16`s.
+    ///
+    /// This and the [`version`](Self::version) make up the binary encoding of a sketch, which
+    /// [`from_bytes`](Self::from_bytes) decodes. Send the version as
+    /// [`SketchVersion::as_str`], and parse it on the other side.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.sketch
-            .get_registers()
+        self.registers()
             .iter()
-            .copied()
-            .flat_map(|v| v.to_ne_bytes())
+            .flat_map(|register| register.to_le_bytes())
             .collect()
+    }
+
+    /// Decodes what [`to_bytes`](Self::to_bytes) encodes for a sketch of the given version.
+    pub fn from_bytes(version: SketchVersion, bytes: &[u8]) -> Result<Self, SketchDecodeError> {
+        let (registers, []) = bytes.as_chunks::<2>() else {
+            return Err(SketchDecodeError::OddByteCount(bytes.len()));
+        };
+        let registers = registers
+            .iter()
+            .map(|register| u16::from_le_bytes(*register))
+            .collect();
+        Self::from_registers(version, registers)
     }
 
     /// The underlying sketch, for combining it with a sketch of the given version.
@@ -157,24 +152,6 @@ impl Sketch {
     /// Returns the cardinality estimate as an `i64`, truncating toward zero.
     pub fn get_size_approx(&self) -> i64 {
         self.sketch.get_size_approx()
-    }
-
-    /// Encodes the sketch as its version, a `:`, and the base64 of the registers as
-    /// native-endian `u16`s, e.g. `"V1:AAAA..."`.
-    pub fn to_base64(&self) -> String {
-        let registers = self.sketch.get_registers();
-        let mut res = format!("{}:", self.version).into_bytes();
-        let mut enc = base64::write::EncoderWriter::new(
-            &mut res,
-            &base64::engine::general_purpose::STANDARD_NO_PAD,
-        );
-        for v in registers {
-            use std::io::Write;
-            enc.write_all(&v.to_ne_bytes()).unwrap();
-        }
-        enc.finish().unwrap();
-        drop(enc);
-        String::from_utf8(res).unwrap()
     }
 }
 
@@ -230,6 +207,28 @@ mod tests {
         let decoded = Sketch::from_base64(&encoded).unwrap();
         assert_eq!(decoded.version(), SketchVersion::V1);
         assert_eq!(decoded.registers(), sketch.registers());
+    }
+
+    #[test]
+    fn test_bytes_round_trip() {
+        let sketch = sketch();
+        let bytes = sketch.to_bytes();
+        assert_eq!(bytes[..6], [0, 0, 1, 0, 2, 0]);
+        assert_eq!(bytes[0x0102 * 2..][..2], [0x02, 0x01]);
+        let decoded = Sketch::from_bytes(sketch.version().as_str().parse().unwrap(), &bytes);
+        assert_eq!(decoded.unwrap().registers(), sketch.registers());
+
+        assert!(matches!(
+            Sketch::from_bytes(SketchVersion::V1, &bytes[1..]),
+            Err(SketchDecodeError::OddByteCount(8191))
+        ));
+        assert!(matches!(
+            Sketch::from_bytes(SketchVersion::V1, &bytes[2..]),
+            Err(SketchDecodeError::WrongRegisterCount {
+                expected: 4096,
+                actual: 4095
+            })
+        ));
     }
 
     #[test]

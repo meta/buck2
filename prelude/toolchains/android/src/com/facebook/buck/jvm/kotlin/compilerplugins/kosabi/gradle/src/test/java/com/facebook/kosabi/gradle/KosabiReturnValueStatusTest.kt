@@ -15,7 +15,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.jar.JarEntry
 import java.util.jar.JarOutputStream
+import org.gradle.api.DefaultTask
 import org.gradle.api.GradleException
+import org.gradle.testfixtures.ProjectBuilder
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
@@ -330,5 +332,15 @@ class KosabiReturnValueStatusTest {
     assertEquals(1, warnings.size)
     assertTrue(warnings[0].contains("passing the option"))
     KosabiReturnValueNotices.clearForTests()
+  }
+
+  @Test
+  fun isKosabiAbiTaskMatchesGradleDecoratedTask(@TempDir tmp: Path) {
+    val project = ProjectBuilder.builder().withProjectDir(tmp.toFile()).build()
+    val abiTask = project.tasks.register("kosabiAbi", KosabiAbiTask::class.java).get()
+    val plainTask = project.tasks.register("plain", DefaultTask::class.java).get()
+    assertNotEquals(KosabiAbiTask::class.java.name, abiTask.javaClass.name)
+    assertTrue(KosabiReturnValueStatus.isKosabiAbiTask(abiTask))
+    assertFalse(KosabiReturnValueStatus.isKosabiAbiTask(plainTask))
   }
 }

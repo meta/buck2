@@ -48,7 +48,15 @@ internal object ProcessorTaskGuard {
       compileClasspath: Configuration,
       stock: LibraryElements,
       reasons: Map<String, String> = mainTasks,
+      guardKsp: Boolean = true,
   ) {
+    val activeReasons =
+        if (guardKsp) {
+          reasons
+        } else {
+          reasons.filterKeys { !it.startsWith("ksp") }
+        }
+    if (activeReasons.isEmpty()) return
     val logger = project.logger
     val real =
         compileClasspath.incoming
@@ -59,7 +67,7 @@ internal object ProcessorTaskGuard {
     // kapt and KSP fill these classpaths in their own after-evaluate actions.
     project.afterEvaluate {
       project.tasks
-          .matching { it.name in reasons }
+          .matching { it.name in activeReasons }
           .configureEach { t ->
             val classpath = processorClasspath(t)
             if (classpath == null) {
@@ -71,7 +79,7 @@ internal object ProcessorTaskGuard {
             logger.lifecycle(
                 "kosabi: {} reads the real classes, not ABIs: {}",
                 t.path,
-                reasons.getValue(t.name),
+                activeReasons.getValue(t.name),
             )
           }
     }

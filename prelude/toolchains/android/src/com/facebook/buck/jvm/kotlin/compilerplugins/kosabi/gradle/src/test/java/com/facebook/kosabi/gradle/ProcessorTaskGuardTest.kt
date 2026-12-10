@@ -79,4 +79,14 @@ class ProcessorTaskGuardTest {
     val files = kapt.classpath.files.map { it.path }
     assertTrue(files.any { it.endsWith("lib/build/libs/lib.jar") }, "$files")
   }
+
+  @Test
+  fun kspUseAbiSkipsKspGuardWhileKeepingKaptGuarded() {
+    val app = app("kosabi.kspUseAbi=true")
+    val kapt = app.tasks.getByName("kaptKotlin") as BaseKapt
+    assertTrue(waitsFor(kapt, kapt.classpath).contains(":lib:jar"))
+    val kspReasons = ProcessorTaskGuard.mainTasks.filterKeys { !it.startsWith("ksp") }
+    assertTrue("kaptKotlin" in kspReasons)
+    assertFalse("kspKotlin" in kspReasons)
+  }
 }

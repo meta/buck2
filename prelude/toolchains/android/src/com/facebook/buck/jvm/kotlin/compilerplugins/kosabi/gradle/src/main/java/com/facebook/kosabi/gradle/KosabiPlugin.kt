@@ -77,6 +77,8 @@ abstract class KosabiPlugin : Plugin<Project> {
 
     const val UNREADABLE_DECLARATIONS = "kosabi.unreadableDeclarations"
 
+    const val KSP_USE_ABI = "kosabi.kspUseAbi"
+
     const val STAND_IN_SELECTION = "kosabi.standInSelection"
 
     const val SKELETON_STAND_INS = "kosabi.skeletonStandIns"
@@ -166,7 +168,7 @@ abstract class KosabiPlugin : Plugin<Project> {
       return modes.getProperty(project.path.substring(1), "flat").trim()
     }
 
-    /** The root's kosabi-modes.properties, or null when there is none. */
+    /** The root's kosabi-modes.properties, or null when there is none. Cached on rootProject. */
     private fun modesFile(project: Project): java.util.Properties? {
       val f =
           project.rootProject.file(
@@ -175,15 +177,35 @@ abstract class KosabiPlugin : Plugin<Project> {
                   .getOrElse("kosabi-modes.properties"),
           )
       if (!f.isFile) return null
-      val modes = java.util.Properties()
-      try {
-        Files.newBufferedReader(f.toPath()).use { r ->
-          modes.load(r)
+      val length = f.length()
+      val modified = f.lastModified()
+      val extra = project.rootProject.extensions.extraProperties
+      val key = "kosabi.modesFileCache:${f.absolutePath}"
+      // Store JDK types only so per-project plugin classloaders share the cached entry.
+      synchronized(extra) {
+        if (extra.has(key)) {
+          val cached = extra.get(key) as? Array<*>
+          if (
+              cached != null &&
+                  cached.size == 3 &&
+                  cached[0] == length &&
+                  cached[1] == modified &&
+                  cached[2] is java.util.Properties
+          ) {
+            return cached[2] as java.util.Properties
+          }
         }
-      } catch (e: IOException) {
-        throw UncheckedIOException(e)
+        val modes = java.util.Properties()
+        try {
+          Files.newBufferedReader(f.toPath()).use { r ->
+            modes.load(r)
+          }
+        } catch (e: IOException) {
+          throw UncheckedIOException(e)
+        }
+        extra.set(key, arrayOf<Any>(length, modified, modes))
+        return modes
       }
-      return modes
     }
 
     /**
@@ -1000,6 +1022,8 @@ abstract class KosabiPlugin : Plugin<Project> {
     if (declarationCompilations(project)[project.path] != null && unit.declarations.isEmpty()) {
       throw declarationUnused(project, kotlin.target.compilations)
     }
+    val guardKsp =
+        !project.providers.gradleProperty(KSP_USE_ABI).map { it.toBoolean() }.getOrElse(false)
     consume(ext, unit.compileClasspath) { stock ->
       JavaCompileGuard.guard(
           project,
@@ -1008,7 +1032,7 @@ abstract class KosabiPlugin : Plugin<Project> {
           stock,
           main.java,
       )
-      ProcessorTaskGuard.guard(project, unit.compileClasspath, stock)
+      ProcessorTaskGuard.guard(project, unit.compileClasspath, stock, guardKsp = guardKsp)
     }
     substituteCompileClasspaths(project)
     val abiTask = configureUnit(project, ext, kotlin, unit, mode, emptyList()) ?: return
@@ -1079,6 +1103,8 @@ abstract class KosabiPlugin : Plugin<Project> {
       val abis = ArrayList<Pair<KotlinCompilation<*>, TaskProvider<KosabiAbiTask>>>()
       val declaration = declarationCompilation(project, target.compilations, listOf(main) + extras)
       var mainUnit: AbiUnit? = null
+      val guardKsp =
+          !project.providers.gradleProperty(KSP_USE_ABI).map { it.toBoolean() }.getOrElse(false)
       for (c in listOf(main) + extras) {
         val compileClasspath =
             project.configurations.getByName(c.compileDependencyConfigurationName)
@@ -1089,6 +1115,7 @@ abstract class KosabiPlugin : Plugin<Project> {
               compileClasspath,
               stock,
               ProcessorTaskGuard.multiplatformTasks(target.name, c.name),
+              guardKsp = guardKsp,
           )
         }
         // Without the main compilation's ABI, the others would compile against nothing.
@@ -1276,16 +1303,13 @@ abstract class KosabiPlugin : Plugin<Project> {
       associated: List<TaskProvider<KosabiAbiTask>>,
   ): TaskProvider<KosabiAbiTask>? {
     val kotlinSources = unit.kotlinSources
-    val hasJava = !unit.javaSources.isEmpty
     val compileClasspath = unit.compileClasspath
 
     // Every Kotlin module publishes its public typealiases for flat consumers.
     val aliases =
         project.tasks.register(unit.tasks + "Aliases", KosabiAliasesTask::class.java) { t ->
           t.sources.from(kotlinSources)
-          if (hasJava) {
-            t.javaSources.from(unit.javaSources)
-          }
+          t.javaSources.from(unit.javaSources)
           t.outputDir.set(project.layout.buildDirectory.dir(unit.dir + "/aliases"))
           t.topLevels.set(project.layout.buildDirectory.file(unit.dir + "/top-levels.txt"))
           t.skeletonsDir.set(project.layout.buildDirectory.dir(unit.dir + "/skeletons"))
@@ -1614,12 +1638,13 @@ abstract class KosabiPlugin : Plugin<Project> {
         project.getKotlinPluginVersion(),
         project.providers.gradleProperty("kosabi.compilerClasspath").orNull,
     )
-    val compiler =
-        project.configurations.detachedConfiguration(
-            project.dependencies.create(
-                "org.jetbrains.kotlin:kotlin-compiler-embeddable:" + kotlinVersion,
-            ),
-        )
+    val compiler: Configuration by lazy {
+      project.configurations.detachedConfiguration(
+          project.dependencies.create(
+              "org.jetbrains.kotlin:kotlin-compiler-embeddable:" + kotlinVersion,
+          ),
+      )
+    }
     val kmpFeature =
         when {
           unit.declarations.isNotEmpty() -> DECLARATION_COMPILATIONS
@@ -1642,7 +1667,20 @@ abstract class KosabiPlugin : Plugin<Project> {
 
     // kosabi.maxParallelAbis=N: at most N Kosabi ABI tasks of the build run at once (unset: one
     // per 3 GiB of daemon heap for ABIs in the daemon, no bound for ABIs in worker processes).
-    val daemonMaxHeap = project.providers.of(DaemonMaxHeap::class.java) {}.get()
+    val rootExtra = project.rootProject.extensions.extraProperties
+    val daemonMaxHeap =
+        synchronized(rootExtra) {
+          if (rootExtra.has("kosabi.cachedDaemonMaxHeap")) {
+            rootExtra.get("kosabi.cachedDaemonMaxHeap") as Long
+          } else {
+            project.providers
+                .of(DaemonMaxHeap::class.java) {}
+                .get()
+                .also {
+                  rootExtra.set("kosabi.cachedDaemonMaxHeap", it)
+                }
+          }
+        }
     val isolation =
         project.providers
             .gradleProperty("kosabi.isolation")
@@ -1650,7 +1688,22 @@ abstract class KosabiPlugin : Plugin<Project> {
     val outOfDaemon = isolation == "process" || isolation == "worker"
     // Read only outside the daemon: the machine's memory is then a configuration input.
     val physicalMemory =
-        if (outOfDaemon) project.providers.of(PhysicalMemory::class.java) {}.get() else 0L
+        if (!outOfDaemon) {
+          0L
+        } else {
+          synchronized(rootExtra) {
+            if (rootExtra.has("kosabi.cachedPhysicalMemory")) {
+              rootExtra.get("kosabi.cachedPhysicalMemory") as Long
+            } else {
+              project.providers
+                  .of(PhysicalMemory::class.java) {}
+                  .get()
+                  .also {
+                    rootExtra.set("kosabi.cachedPhysicalMemory", it)
+                  }
+            }
+          }
+        }
     val boundProperty = project.providers.gradleProperty(KosabiAbiSlots.PROPERTY).orNull
     val maxWorkers = project.gradle.startParameter.maxWorkerCount
     val abiBound =
@@ -1677,13 +1730,11 @@ abstract class KosabiPlugin : Plugin<Project> {
           if (abiSlots != null) t.usesService(abiSlots)
           t.group = "kosabi"
           t.sources.from(kotlinSources)
-          if (hasJava) {
-            t.javaSources.from(unit.javaSources)
-          }
+          t.javaSources.from(unit.javaSources)
           t.javacArgs.set(
               project.provider {
                 val javaCompile = unit.javaCompile
-                if (hasJava && javaCompile != null) {
+                if (javaCompile != null && !unit.javaSources.isEmpty) {
                   javacArgs(javaCompile.get())
                 } else {
                   emptyList()

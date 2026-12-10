@@ -78,7 +78,28 @@ internal object KosabiReturnValueStatus {
     if (root.extensions.extraProperties.has(HOOK_KEY)) return
     checkerRecordFile(root)
     root.extensions.extraProperties.set(HOOK_KEY, true)
-    root.gradle.taskGraph.whenReady { recordCheckerModules(root) }
+    root.gradle.taskGraph.whenReady { graph ->
+      val explicit = System.getProperty(KosabiPlugin.UNKNOWN_RETURN_VALUE_STATUS)
+      if (!explicit.isNullOrEmpty()) return@whenReady
+      if (graph.allTasks.none(::isKosabiAbiTask)) {
+        return@whenReady
+      }
+      recordCheckerModules(root)
+    }
+  }
+
+  /**
+   * Matches [KosabiAbiTask] across Gradle's generated `_Decorated` subclasses and per-project
+   * plugin classloaders by walking the superclass chain by name.
+   */
+  internal fun isKosabiAbiTask(task: Task): Boolean {
+    val target = KosabiAbiTask::class.java.name
+    var current: Class<*>? = task.javaClass
+    while (current != null) {
+      if (current.name == target) return true
+      current = current.superclass
+    }
+    return false
   }
 
   /**
@@ -149,17 +170,28 @@ internal object KosabiReturnValueStatus {
     val found = sortedSetOf<String>()
     // The project set is fixed at settings time; the Kotlin check skips Java-only modules
     // without touching their loaders.
+    val baseByLoader = java.util.IdentityHashMap<ClassLoader, Class<*>?>()
+    val getOptionsByClass = java.util.IdentityHashMap<Class<*>, java.lang.reflect.Method>()
+    val getFreeArgsByClass = java.util.IdentityHashMap<Class<*>, java.lang.reflect.Method>()
     for (p in root.allprojects) {
       if (CHECKED_PLUGIN_IDS.none { p.pluginManager.hasPlugin(it) }) continue
+      val cl = p.buildscript.classLoader
       val base =
-          try {
-            p.buildscript.classLoader.loadClass(KOTLIN_COMPILE_TASK)
-          } catch (e: ClassNotFoundException) {
-            continue
-          }
+          if (baseByLoader.containsKey(cl)) {
+            baseByLoader[cl]
+          } else {
+            val loaded =
+                try {
+                  cl.loadClass(KOTLIN_COMPILE_TASK)
+                } catch (e: ClassNotFoundException) {
+                  null
+                }
+            baseByLoader[cl] = loaded
+            loaded
+          } ?: continue
       @Suppress("UNCHECKED_CAST")
       for (t in p.tasks.withType(base as Class<Task>)) {
-        if (taskHasCheckerFlag(t)) found.add(t.project.path)
+        if (taskHasCheckerFlag(t, getOptionsByClass, getFreeArgsByClass)) found.add(t.project.path)
       }
     }
     // A unique temp name per recording: concurrent same-checkout builds must not share it.
@@ -192,10 +224,19 @@ internal object KosabiReturnValueStatus {
    * per-project classloaders), but every iterated task is an `AbstractKotlinCompile`, so the
    * methods exist by construction.
    */
-  private fun taskHasCheckerFlag(t: Task): Boolean {
-    @Suppress("UNCHECKED_CAST") val options = t.javaClass.getMethod("getCompilerOptions").invoke(t)
-    val freeArgs =
-        options.javaClass.getMethod("getFreeCompilerArgs").invoke(options) as ListProperty<String>
+  private fun taskHasCheckerFlag(
+      t: Task,
+      getOptionsByClass: java.util.IdentityHashMap<Class<*>, java.lang.reflect.Method>,
+      getFreeArgsByClass: java.util.IdentityHashMap<Class<*>, java.lang.reflect.Method>,
+  ): Boolean {
+    val getOptions =
+        getOptionsByClass.computeIfAbsent(t.javaClass) { it.getMethod("getCompilerOptions") }
+    val options = getOptions.invoke(t)
+    val getFreeArgs =
+        getFreeArgsByClass.computeIfAbsent(options.javaClass) {
+          it.getMethod("getFreeCompilerArgs")
+        }
+    @Suppress("UNCHECKED_CAST") val freeArgs = getFreeArgs.invoke(options) as ListProperty<String>
     return hasCheckerFlag(freeArgs.get())
   }
 

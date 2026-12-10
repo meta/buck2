@@ -715,6 +715,12 @@ pub trait PagableStorage: Send + Sync + 'static {
         Ok(())
     }
 
+    /// [`flush`](Self::flush) that gives up after `timeout`: the rows not committed by then
+    /// stay buffered, or are being written. For a caller that would rather drop them
+    /// ([`discard_unwritten`](Self::discard_unwritten)) than wait for all of them. Backends
+    /// that write through have nothing buffered.
+    fn flush_within(&self, _timeout: Duration) {}
+
     /// Release memory held by the storage backend (e.g. SQLite page cache).
     fn release_memory(&self) {}
 

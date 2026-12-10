@@ -982,11 +982,20 @@ impl Drop for Shard {
 
 impl ShardInner {
     fn flush(&self) -> anyhow::Result<()> {
+        self.flush_until(None)
+    }
+
+    /// Hands what is buffered to the writer and waits for it to commit, until `deadline` if
+    /// there is one. What has not committed by then is still buffered, or being written.
+    fn flush_until(&self, deadline: Option<Instant>) -> anyhow::Result<()> {
         let mut state = self.write_state.lock().expect("lock poisoned");
         Self::check_error(&state)?;
         if !state.active_buffer.is_empty() {
             while !state.can_publish() {
-                state = self.write_state_changed.wait(state).expect("lock poisoned");
+                let Some(changed) = self.wait_for_change(state, deadline) else {
+                    return Ok(());
+                };
+                state = changed;
                 Self::check_error(&state)?;
             }
             if !state.active_buffer.is_empty() {
@@ -995,12 +1004,35 @@ impl ShardInner {
             }
         }
         while !state.pending_buffers.is_empty() || state.writing {
-            state = self.write_state_changed.wait(state).expect("lock poisoned");
+            let Some(changed) = self.wait_for_change(state, deadline) else {
+                return Ok(());
+            };
+            state = changed;
             Self::check_error(&state)?;
         }
         Self::check_error(&state)?;
         state.trim_idle_write_buffers();
         Ok(())
+    }
+
+    /// Waits for the write state to change: for as long as that takes, or until `deadline`.
+    /// `None` once the deadline has passed.
+    fn wait_for_change<'a>(
+        &self,
+        state: MutexGuard<'a, ShardWriteState>,
+        deadline: Option<Instant>,
+    ) -> Option<MutexGuard<'a, ShardWriteState>> {
+        let Some(deadline) = deadline else {
+            return Some(self.write_state_changed.wait(state).expect("lock poisoned"));
+        };
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())?;
+        let (state, _timed_out) = self
+            .write_state_changed
+            .wait_timeout(state, left)
+            .expect("lock poisoned");
+        Some(state)
     }
 
     fn release_memory(&self) {
@@ -1561,6 +1593,16 @@ impl PagableStorage for SqliteBackedPagableStorage {
             anyhow::Ok(())
         })?;
         Ok(())
+    }
+
+    fn flush_within(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        std::thread::scope(|scope| {
+            for shard in &self.shards {
+                // A writer that has failed says so to the flush that waits for all of it.
+                scope.spawn(move || drop(shard.inner.flush_until(Some(deadline))));
+            }
+        });
     }
 
     fn release_memory(&self) {
@@ -2283,6 +2325,33 @@ mod tests {
             assert_eq!(shard.enqueue((key(n), b"row".to_vec()))?.0, id, "row {n}");
         }
         assert_eq!(shard.enqueue((key(rows), b"row".to_vec()))?.0, later);
+        Ok(())
+    }
+
+    /// A flush with a deadline commits what is queued if the writer is done by then, and
+    /// otherwise returns with the rows still on their way. The writer cannot commit while
+    /// the test holds the connections that look keys up.
+    #[test]
+    fn sqlite_flush_within_gives_up_at_its_deadline() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("flush_within")?;
+        let storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        let (key, ticket) = storage.store_data_ticketed(pagable_data(b"queued", Vec::new()))?;
+
+        let lookups: Vec<_> = storage
+            .shards
+            .iter()
+            .map(|shard| shard.inner.conns.lookup.lock().expect("lock poisoned"))
+            .collect();
+        storage.flush_within(Duration::from_millis(50));
+        assert!(
+            !storage.commit_frontier().covers(&ticket),
+            "the writer is held up"
+        );
+        drop(lookups);
+
+        storage.flush_within(Duration::from_secs(60));
+        assert!(storage.commit_frontier().covers(&ticket));
+        assert_eq!(storage.fetch_data_blocking(&key)?.data, b"queued");
         Ok(())
     }
 

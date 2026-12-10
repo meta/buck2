@@ -103,8 +103,8 @@ Buck settings changed (hydration.enable_paging: null -> true); restarting daemon
 ## Where a setting may be overridden
 
 The repository's `.bucksettings.toml` can set every setting. Each setting then
-lists which of the other sources may override it: the local files, the command
-line, both or neither.
+lists which of the other sources may override it: the home local file, the
+repository local file, the command line, any combination of them, or none.
 
 Setting a key from a source it does not allow fails the command:
 
@@ -155,8 +155,8 @@ its value and where the value came from:
 ```
 Layers, lowest priority first:
   repository  /repo/.bucksettings.toml
-  local       /home/user/.bucksettings.local.toml
-  local       /repo/.bucksettings.local.toml  (absent)
+  home local  /home/user/.bucksettings.local.toml
+  repo local  /repo/.bucksettings.local.toml  (absent)
 
 [http]  daemon scope, version 0
   connect_timeout_ms = 2000       (repository)
@@ -168,7 +168,7 @@ Layers, lowest priority first:
   proxy_env_allowlist = null      (unset)
 
 [event_log]  invocation scope, version 0
-  retained_logs = 20    (local /home/user/.bucksettings.local.toml)
+  retained_logs = 20    (home local /home/user/.bucksettings.local.toml)
   action_graph = false  (default)
 ```
 

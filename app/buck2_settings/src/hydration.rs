@@ -50,7 +50,7 @@ pub struct Hydration {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     enable_paging: Option<bool>,
     /// Allow paging on devservers whose Fog template indicates that their root disk is a
@@ -58,7 +58,7 @@ pub struct Hydration {
     #[setting(
         internal_default = false,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_on_remote_volume: Option<bool>,
     /// Whether the daemon is replaced when a command pages values in slowly while memory is
@@ -68,7 +68,7 @@ pub struct Hydration {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     restart_on_page_in: Option<bool>,
     /// The least time, in seconds, spent deserializing the values paged in during the
@@ -76,7 +76,7 @@ pub struct Hydration {
     #[setting(
         internal_default = 30,
         oss_default = 30,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_in_restart_deser_secs: Option<u64>,
     /// The memory, in MiB, that the values paged in took up once rebuilt, per second of
@@ -84,7 +84,7 @@ pub struct Hydration {
     #[setting(
         internal_default = 2,
         oss_default = 2,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_in_restart_mb_per_sec: Option<u64>,
     /// The least memory pressure: the percentage of the last 60 seconds in which every task
@@ -93,7 +93,7 @@ pub struct Hydration {
     #[setting(
         internal_default = 20,
         oss_default = 20,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_in_restart_pressure_percent: Option<u64>,
     /// Whether values read back from disk (registered actions, analysis
@@ -102,14 +102,14 @@ pub struct Hydration {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     defer_field_reads: Option<bool>,
     /// Whether the daemon pages DICE out when it goes idle.
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_on_idle: Option<bool>,
     /// Which daemons page out when idle: `all`, or `non_default` to leave the
@@ -117,14 +117,14 @@ pub struct Hydration {
     #[setting(
         internal_default = PageOutOnIdleIsolationDirScope::All,
         oss_default = PageOutOnIdleIsolationDirScope::All,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_on_idle_isolation_dir_scope: Option<PageOutOnIdleIsolationDirScope>,
     /// Idle page-out runs only when at least this many GiB of disk are free.
     #[setting(
         internal_default = 100,
         oss_default = 100,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_min_free_disk_gb: Option<u64>,
     /// Which values a page-out writes. `once_per_value` writes each value
@@ -135,7 +135,7 @@ pub struct Hydration {
     #[setting(
         internal_default = PageOutPolicy::OncePerValue,
         oss_default = PageOutPolicy::OncePerValue,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     page_out_policy: Option<PageOutPolicy>,
     /// When the values a page-out writes leave memory. `on_idle` evicts them
@@ -147,7 +147,7 @@ pub struct Hydration {
     #[setting(
         internal_default = EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
         oss_default = EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default),
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     eviction_policy: Option<EvictionPolicy>,
     /// The on-disk backend for pagable DICE storage: `sqlite`, `sled`, or
@@ -155,7 +155,7 @@ pub struct Hydration {
     #[setting(
         internal_default = PagableStorageBackend::Sqlite,
         oss_default = PagableStorageBackend::Sqlite,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     pagable_storage_backend: Option<PagableStorageBackend>,
     /// Whether the SQLite backend reads a shard's key file into the page cache
@@ -163,7 +163,7 @@ pub struct Hydration {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     key_read_ahead: Option<bool>,
     /// Whether a page-out stores a fingerprint with the values of a transitive
@@ -172,7 +172,7 @@ pub struct Hydration {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     projection_fingerprints: Option<bool>,
     /// Whether a page-out and an eviction also move what stays in memory out
@@ -181,7 +181,7 @@ pub struct Hydration {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     compact_retained_memory: Option<bool>,
 }

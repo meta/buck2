@@ -55,7 +55,8 @@ fn overridable_cell(key: &SettingKeyMetadata) -> String {
         .iter()
         .map(|source| match source {
             OverrideSource::CommandLine => "`--setting`",
-            OverrideSource::LocalSettings => "local files",
+            OverrideSource::HomeLocalSettings => "home local file",
+            OverrideSource::RepoLocalSettings => "repo local file",
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -115,8 +116,9 @@ fn render_sections(sections: &[SectionMetadata]) -> String {
          a new daemon, an `invocation` setting is read by every command, and a `dice` setting is \
          read by every command and a change to it recomputes what read it. The Overridable \
          column lists the sources that may set a key besides the repository's \
-         `.bucksettings.toml`: `--setting` on the command line, the `.bucksettings.local.toml` \
-         files, or neither. Values are written as TOML, so strings are quoted.\n",
+         `.bucksettings.toml`: `--setting` on the command line, the home \
+         `~/.bucksettings.local.toml` file, the repository `.bucksettings.local.toml` file, or \
+         none. Values are written as TOML, so strings are quoted.\n",
     );
     for section in sections {
         write_section(&mut out, section);
@@ -157,7 +159,11 @@ mod tests {
                 name: "backend",
                 doc: "Where values go:\n`sqlite` | `noop`.",
                 type_name: "Backend",
-                overridable_in: &[OverrideSource::CommandLine, OverrideSource::LocalSettings],
+                overridable_in: &[
+                    OverrideSource::CommandLine,
+                    OverrideSource::HomeLocalSettings,
+                    OverrideSource::RepoLocalSettings,
+                ],
                 internal_default: text,
                 oss_default: text,
                 internal_e2e_test_default: unset,
@@ -182,7 +188,7 @@ mod tests {
                 name: "url",
                 doc: "Where logs are uploaded.",
                 type_name: "String",
-                overridable_in: &[OverrideSource::LocalSettings],
+                overridable_in: &[OverrideSource::RepoLocalSettings],
                 internal_default: unset,
                 oss_default: unset,
                 internal_e2e_test_default: unset,
@@ -218,9 +224,9 @@ Scope: `daemon`.
 
 | Key | Type | Default | Overridable | Description |
 | --- | --- | --- | --- | --- |
-| `backend` | `Backend` | `\"sqlite\"` | `--setting`, local files | Where values go: `sqlite` \\| `noop`. |
+| `backend` | `Backend` | `\"sqlite\"` | `--setting`, home local file, repo local file | Where values go: `sqlite` \\| `noop`. |
 | `upload` | `bool` | `false`; `true` in Meta-internal builds | no | Whether logs are uploaded. Falls back to `buck2.upload` in `.buckconfig`. |
-| `url` | `String` |  | local files | Where logs are uploaded. In open source builds, falls back to `buck2.url` in `.buckconfig`. |
+| `url` | `String` |  | repo local file | Where logs are uploaded. In open source builds, falls back to `buck2.url` in `.buckconfig`. |
 
 ## [zeta]
 

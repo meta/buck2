@@ -20,7 +20,7 @@ pub struct Source {
         buckconfig_fallback = "buck2.use_correct_source_symlink_reading",
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     correct_symlink_reading: Option<bool>,
 }

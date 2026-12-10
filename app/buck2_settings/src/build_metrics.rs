@@ -70,7 +70,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_configured_graph_size",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     configured_graph_size: Option<bool>,
     /// For each top-level target, a sketch of its configured dependency
@@ -79,7 +79,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_configured_graph_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     configured_graph_sketch: Option<bool>,
     /// One sketch of the configured dependency graph of all top-level
@@ -88,7 +88,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_total_configured_graph_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     total_configured_graph_sketch: Option<bool>,
     /// A sketch of the memory that analysis retains.
@@ -96,7 +96,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_retained_analysis_memory_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     retained_analysis_memory_sketch: Option<bool>,
     /// A sketch of the peak memory of analysis.
@@ -104,7 +104,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_peak_analysis_memory_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     peak_analysis_memory_sketch: Option<bool>,
     /// A sketch of the peak memory of loading build files.
@@ -112,7 +112,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_peak_load_memory_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     peak_load_memory_sketch: Option<bool>,
     /// For each top-level target, a sketch of its action graph.
@@ -120,7 +120,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_action_graph_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     action_graph_sketch: Option<bool>,
     /// For each top-level target, a sketch of its artifacts by count.
@@ -128,7 +128,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_artifact_count_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     artifact_count_sketch: Option<bool>,
     /// For each top-level target, a sketch of its artifacts by size.
@@ -136,14 +136,14 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_artifact_size_sketch",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     artifact_size_sketch: Option<bool>,
     /// The outputs of a top-level target that the artifact sketches leave
     /// out: any of `build`, `run` and `test`.
     #[setting(
         buckconfig_fallback = "buck2.providers_to_skip_in_artifact_path_sketch",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     artifact_sketch_skip_providers: Option<Vec<SketchedProvider>>,
     /// Whether each sketch in the build report comes with a
@@ -152,7 +152,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.log_sketch_cardinalities",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     sketch_cardinalities: Option<bool>,
     /// Aggregated metrics of the actions behind each top-level target and
@@ -161,7 +161,7 @@ pub struct BuildMetrics {
         buckconfig_fallback = "buck2.detailed_aggregated_metrics",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     detailed_aggregated: Option<bool>,
 }

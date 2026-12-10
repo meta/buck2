@@ -20,7 +20,7 @@ pub struct EventLog {
     #[setting(
         internal_default = 12,
         oss_default = 12,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     retained_logs: Option<usize>,
     /// Whether the log records each executed action's direct dependencies,
@@ -29,7 +29,7 @@ pub struct EventLog {
         buckconfig_fallback = "buck2.log_action_graph",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     action_graph: Option<bool>,
     /// Whether the daemon writes the event log. The client otherwise does,
@@ -37,7 +37,7 @@ pub struct EventLog {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     written_by_daemon: Option<bool>,
 }

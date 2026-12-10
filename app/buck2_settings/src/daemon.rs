@@ -51,14 +51,14 @@ pub struct Daemon {
     // FIXME(jakobdegen): drop the fallback once fbsource sets this in `.bucksettings.toml`.
     #[setting(
         buckconfig_fallback = "buck2.daemon_buster",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     buster: Option<String>,
     /// Seconds without a command after which the daemon exits; 4 days
     /// (`345600`) when unset.
     #[setting(
         buckconfig_fallback = "buck2.daemon_idle_timeout_s",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     idle_timeout_s: Option<u64>,
     /// Worker threads of the daemon's tokio runtime; `0` or unset lets tokio
@@ -66,7 +66,7 @@ pub struct Daemon {
     // FIXME(jakobdegen): drop the fallback once Sandcastle passes this as a setting.
     #[setting(
         buckconfig_fallback = "build.num_tokio_workers",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     num_tokio_workers: Option<usize>,
     /// The macOS QoS class the daemon lowers itself to when it starts:
@@ -75,7 +75,7 @@ pub struct Daemon {
     // FIXME(jakobdegen): drop the fallback once fbsource sets this in `.bucksettings.toml`.
     #[setting(
         buckconfig_fallback = "buck2.macos_qos_class",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     macos_qos_class: Option<MacosQosClass>,
 }

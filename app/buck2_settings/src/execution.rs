@@ -17,7 +17,7 @@ pub struct Execution {
     /// `-j` on the command line wins.
     #[setting(
         buckconfig_fallback = "build.threads",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     threads: Option<u32>,
     /// Seconds a persistent worker gets to exit after `SIGTERM` at shutdown
@@ -26,7 +26,7 @@ pub struct Execution {
         buckconfig_fallback = "build.persistent_worker_shutdown_timeout_s",
         internal_default = 10,
         oss_default = 10,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     persistent_worker_shutdown_timeout_s: Option<u32>,
     /// Whether a persistent worker outlives the command that started it and
@@ -36,7 +36,7 @@ pub struct Execution {
         buckconfig_fallback = "buck2.persistent_workers_across_commands",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     persistent_workers_across_commands: Option<bool>,
     /// Seconds a persistent worker kept across commands waits for its next
@@ -45,7 +45,7 @@ pub struct Execution {
         buckconfig_fallback = "buck2.persistent_worker_idle_timeout_s",
         internal_default = 900,
         oss_default = 900,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     persistent_worker_idle_timeout_s: Option<u32>,
     /// Whether local actions run under miniperf, which counts the instructions
@@ -55,7 +55,7 @@ pub struct Execution {
         buckconfig_fallback = "buck2.miniperf2",
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     miniperf: Option<bool>,
 }

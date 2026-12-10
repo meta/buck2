@@ -19,7 +19,7 @@ pub struct TargetPlatforms {
     /// entry winning. Unset means such targets get no platform.
     #[setting(
         buckconfig_fallback = "parser.target_platform_detector_spec",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     detector_spec: Option<String>,
 }

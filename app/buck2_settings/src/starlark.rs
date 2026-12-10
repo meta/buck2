@@ -18,7 +18,7 @@ pub struct Starlark {
     // FIXME(jakobdegen): drop the fallback once fbsource sets this in `.bucksettings.toml`.
     #[setting(
         buckconfig_fallback = "buck2.starlark_max_callstack_size",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     max_callstack_size: Option<usize>,
 }

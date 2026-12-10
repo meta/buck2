@@ -22,7 +22,8 @@ use crate::buckconfig::BuckconfigSource;
 #[serde(rename_all = "snake_case")]
 pub enum OverrideSource {
     CommandLine,
-    LocalSettings,
+    HomeLocalSettings,
+    RepoLocalSettings,
 }
 
 /// Classifies a setting's source for policy validation.

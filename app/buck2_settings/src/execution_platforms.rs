@@ -19,7 +19,7 @@ pub struct ExecutionPlatforms {
     /// the target's own configuration.
     #[setting(
         buckconfig_fallback = "build.execution_platforms",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     target: Option<String>,
     /// Whether the marker constraint the registration declares stays a
@@ -29,7 +29,7 @@ pub struct ExecutionPlatforms {
         buckconfig_fallback = "buck2.preserve_exec_platform_marker",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     preserve_marker: Option<bool>,
 }

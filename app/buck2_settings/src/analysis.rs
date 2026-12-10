@@ -17,7 +17,7 @@ pub struct Analysis {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     record_requested_anon_targets: Option<bool>,
 }

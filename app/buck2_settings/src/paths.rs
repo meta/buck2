@@ -19,7 +19,7 @@ pub struct Paths {
     /// file.
     #[setting(
         buckconfig_fallback = "buck2.directories_to_allow_relative_paths",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     allow_relative_in: Option<Vec<String>>,
 }

@@ -18,14 +18,14 @@ pub struct LogDownload {
         buckconfig_fallback = "buck2.log_use_manifold",
         internal_default = true,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     log_use_manifold: Option<bool>,
     /// With `log_use_manifold` off, the base URL such logs are fetched from,
     /// as `<log_url>/v1/logs/get/<trace id>`.
     #[setting(
         buckconfig_fallback = "buck2.log_url",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     log_url: Option<String>,
 }

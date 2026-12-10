@@ -17,7 +17,7 @@ pub struct RemoteExecution {
     /// will wait in the queue exceed this.
     #[setting(
         buckconfig_fallback = "build.remote_execution_cancel_on_estimated_queue_time_exceeds_s",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     cancel_on_estimated_queue_time_exceeds_s: Option<u64>,
     /// Lets an action that may also run locally start locally once the
@@ -26,14 +26,14 @@ pub struct RemoteExecution {
     /// `remote_execution_queue_time_threshold_s`.
     #[setting(
         buckconfig_fallback = "build.remote_execution_fallback_on_estimated_queue_time_exceeds_s",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     fallback_on_estimated_queue_time_exceeds_s: Option<u64>,
     /// Bytes of output directory listings a command downloads at once; a
     /// download that would exceed this waits. Unset for no limit.
     #[setting(
         buckconfig_fallback = "buck2.output_trees_download_semaphore_size",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     output_trees_download_max_concurrent_bytes: Option<u32>,
 }

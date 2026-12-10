@@ -22,7 +22,7 @@ pub struct Test {
     #[setting(
         buckconfig_fallback = "test.v2_test_executor",
         internal_default = INTERNAL_DEFAULT_EXECUTOR.to_owned(),
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     executor: Option<String>,
     /// Which tests buck2 runs itself instead of handing them to the executor:
@@ -30,7 +30,7 @@ pub struct Test {
     /// none, or a comma-separated list of test frameworks.
     #[setting(
         buckconfig_fallback = "test.use_internal_runner",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     internal_runner: Option<String>,
     /// Seconds a test that buck2 runs itself may take.
@@ -38,7 +38,7 @@ pub struct Test {
         buckconfig_fallback = "test.timeout_default_s",
         internal_default = 600,
         oss_default = 600,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     default_timeout_s: Option<u64>,
     /// Whether `buck2 test` also builds the default outputs and the run info
@@ -47,7 +47,7 @@ pub struct Test {
         buckconfig_fallback = "buck2.test_builds_targets",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     build_targets: Option<bool>,
     /// Seconds a local test that hit its timeout gets to exit after `SIGTERM`
@@ -55,7 +55,7 @@ pub struct Test {
     /// or `0` kills at once.
     #[setting(
         buckconfig_fallback = "buck2.test_timeout_grace_period_s",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     timeout_grace_period_s: Option<u64>,
     /// On Linux, whether killing a local test also kills the processes it
@@ -64,7 +64,7 @@ pub struct Test {
         buckconfig_fallback = "buck2.kill_detached_test_processes",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     kill_detached_processes: Option<bool>,
     /// On Linux, whether a local resource's setup command is handed a way to
@@ -73,7 +73,7 @@ pub struct Test {
         buckconfig_fallback = "buck2.local_resource_cleanup_registration",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     local_resource_cleanup_registration: Option<bool>,
     /// Whether local tests see the `CODING_AGENT_METADATA` of the client that
@@ -82,7 +82,7 @@ pub struct Test {
         buckconfig_fallback = "buck2.tests_inherit_client_coding_agent_metadata",
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     inherit_client_coding_agent_metadata: Option<bool>,
 }

@@ -126,7 +126,8 @@ impl SettingsReport {
         for layer in &self.layers {
             let (kind, path) = match &layer.origin {
                 SettingOrigin::Repository(path) => ("repository", Some(path)),
-                SettingOrigin::Local(path) => ("local", Some(path)),
+                SettingOrigin::HomeLocal(path) => ("home local", Some(path)),
+                SettingOrigin::RepoLocal(path) => ("repo local", Some(path)),
                 SettingOrigin::Rollout(path) => ("rollouts", Some(path)),
                 SettingOrigin::CommandLine => ("--setting", None),
                 // Not a layer.
@@ -176,7 +177,12 @@ impl SettingsReport {
             for (setting, assignment) in section.settings.iter().zip(&assignments) {
                 let origin = match &setting.origin {
                     Some(SettingOrigin::Repository(_)) => "repository".to_owned(),
-                    Some(SettingOrigin::Local(path)) => format!("local {}", path.display()),
+                    Some(SettingOrigin::HomeLocal(path)) => {
+                        format!("home local {}", path.display())
+                    }
+                    Some(SettingOrigin::RepoLocal(path)) => {
+                        format!("repo local {}", path.display())
+                    }
                     Some(SettingOrigin::Rollout(_)) => "rollouts".to_owned(),
                     Some(SettingOrigin::CommandLine) => "--setting".to_owned(),
                     Some(SettingOrigin::Buckconfig(key)) => format!("buckconfig {key}"),
@@ -193,7 +199,8 @@ impl SettingsReport {
                         .iter()
                         .map(|source| match source {
                             OverrideSource::CommandLine => "--setting",
-                            OverrideSource::LocalSettings => "local files",
+                            OverrideSource::HomeLocalSettings => "home local file",
+                            OverrideSource::RepoLocalSettings => "repo local file",
                         })
                         .collect();
                     let policy = if policy.is_empty() {

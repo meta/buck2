@@ -24,7 +24,7 @@ pub struct DepFiles {
         buckconfig_fallback = "buck2.cross_config_lookup_on_stale_entry",
         internal_default = false,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     cross_config_lookup_on_stale_entry: Option<bool>,
 }

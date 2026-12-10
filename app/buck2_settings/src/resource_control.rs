@@ -20,14 +20,14 @@ pub struct ResourceControl {
     /// `required`. Unset defers to `min_version_for_gated_status`.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.status",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     status: Option<String>,
     /// Where the daemon's cgroup comes from: `systemd`, or `cgroup:<path>`
     /// for one that already exists. `systemd` when unset.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.init",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     init: Option<String>,
     /// Memory limit for everything buck2 manages, as bytes or as a percentage
@@ -35,37 +35,37 @@ pub struct ResourceControl {
     /// no limit when that cgroup has none.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_max",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_max: Option<String>,
     /// Like `memory_max`, for cgroup v2's `memory.high`.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_high",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_high: Option<String>,
     /// Has no effect at present.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_max_per_action",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_max_per_action: Option<String>,
     /// Memory any one action may reach before it is throttled.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_high_per_action",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_high_per_action: Option<String>,
     /// `memory.high` for all actions together. Mainly for tests.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_high_actions",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_high_actions: Option<String>,
     /// `memory.max` for all actions together. Mainly for tests.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_max_actions",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_max_actions: Option<String>,
     /// `memory.swap.max` for all actions together, as bytes or `max`. `0`
@@ -74,13 +74,13 @@ pub struct ResourceControl {
     /// tests.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.memory_swap_max_actions",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_swap_max_actions: Option<String>,
     /// Whether actions are suspended under memory pressure.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.enable_suspension",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     enable_suspension: Option<bool>,
     /// Also enables suspension when the binary's suspension algorithm is at
@@ -88,14 +88,14 @@ pub struct ResourceControl {
     /// binaries that lack it.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.enable_suspension_if_min_algo_version",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     enable_suspension_if_min_algo_version: Option<u32>,
     /// Selects an experimental variant of the suspension algorithm. There is
     /// none at present, so it has no effect.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.experimental_suspension_algo_variant",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     experimental_suspension_algo_variant: Option<u8>,
     /// Whether the daemon reports its memory on a slow cadence while no
@@ -105,28 +105,28 @@ pub struct ResourceControl {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(LocalSettings)
+        overridable_in(HomeLocalSettings, RepoLocalSettings)
     )]
     enable_daemon_heartbeat: Option<bool>,
     /// How an action is suspended: `kill_and_retry` (the default when unset)
     /// or `cgroup_freeze`.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.preferred_action_suspend_strategy",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     preferred_action_suspend_strategy: Option<String>,
     /// With `status` unset, binaries whose daemon cgroup logic is at least
     /// this version use `version_gated_default_status`; older ones stay off.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.min_version_for_gated_status",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     min_version_for_gated_status: Option<u32>,
     /// The status a binary new enough for `min_version_for_gated_status`
     /// takes; `if_available` when unset.
     #[setting(
         buckconfig_fallback = "buck2_resource_control.version_gated_default_status",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     version_gated_default_status: Option<String>,
     /// Whether the daemon is replaced when memory pressure reaches
@@ -138,7 +138,7 @@ pub struct ResourceControl {
     #[setting(
         internal_default = true,
         oss_default = true,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     restart_on_memory_pressure: Option<bool>,
     /// The least memory pressure: the percentage of the last 60 seconds in
@@ -147,7 +147,7 @@ pub struct ResourceControl {
     #[setting(
         internal_default = 50,
         oss_default = 50,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_pressure_restart_percent: Option<u64>,
     /// How long, in seconds, a command has to have run for
@@ -157,7 +157,7 @@ pub struct ResourceControl {
     #[setting(
         internal_default = 60,
         oss_default = 60,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_pressure_restart_min_command_secs: Option<u64>,
     /// How old, in seconds, the daemon has to be when a command starts for
@@ -167,7 +167,7 @@ pub struct ResourceControl {
     #[setting(
         internal_default = 600,
         oss_default = 600,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     memory_pressure_restart_min_daemon_age_secs: Option<u64>,
     /// The daemon is replaced for memory pressure, or for
@@ -179,7 +179,7 @@ pub struct ResourceControl {
     #[setting(
         internal_default = 20,
         oss_default = 20,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     restart_max_actions_memory_percent: Option<u64>,
 }

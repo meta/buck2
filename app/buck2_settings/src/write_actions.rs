@@ -51,14 +51,14 @@ pub struct WriteActions {
     #[setting(
         internal_default = false,
         oss_default = false,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     cas_probe: Option<bool>,
     /// How write actions use the action cache: `off`, `verify` or `use`.
     #[setting(
         internal_default = WriteActionCacheMode::Off,
         oss_default = WriteActionCacheMode::Off,
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     cache: Option<WriteActionCacheMode>,
     /// The share of write keys, from 0 to 1, whose misses are recorded in the
@@ -68,7 +68,7 @@ pub struct WriteActions {
     #[setting(
         internal_default = RolloutFraction::none(),
         oss_default = RolloutFraction::none(),
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     cache_populate: Option<RolloutFraction>,
 }

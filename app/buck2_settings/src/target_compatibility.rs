@@ -19,20 +19,20 @@ pub struct TargetCompatibility {
     /// skipped as incompatible, with a soft error.
     #[setting(
         buckconfig_fallback = "buck2.error_on_dep_only_incompatible",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     error_on_dep_only_incompatible: Option<Vec<String>>,
     /// Target patterns taken back out of `error_on_dep_only_incompatible`.
     #[setting(
         buckconfig_fallback = "buck2.error_on_dep_only_incompatible_excluded",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     error_on_dep_only_incompatible_excluded: Option<Vec<String>>,
     /// A target whose `DepOnlyIncompatibleInfo` names further soft errors to
     /// report for such a target, each for its own target patterns.
     #[setting(
         buckconfig_fallback = "buck2.dep_only_incompatible_info",
-        overridable_in(CommandLine, LocalSettings)
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     dep_only_incompatible_info: Option<String>,
 }

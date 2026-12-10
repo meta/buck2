@@ -43,7 +43,7 @@ use syn::spanned::Spanned;
 ///     #[setting(
 ///         internal_default = false,
 ///         oss_default = false,
-///         overridable_in(CommandLine, LocalSettings)
+///         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
 ///     )]
 ///     defer_field_reads: Option<bool>,
 /// }
@@ -55,9 +55,9 @@ use syn::spanned::Spanned;
 /// `#[setting(...)]` with:
 ///
 /// - `overridable_in(...)`, required: which override sources may set the
-///   key, from `CommandLine` and `LocalSettings`. The repository file and
-///   rollouts always may. `overridable_in()` makes the key an enforcement
-///   control nothing local can change.
+///   key, from `CommandLine`, `HomeLocalSettings`, and `RepoLocalSettings`.
+///   The repository file and rollouts always may. `overridable_in()` makes the
+///   key an enforcement control nothing local can change.
 /// - `internal_default = <expr>` and `oss_default = <expr>`: the values when
 ///   no layer set the key, for internal and OSS builds respectively. Fill
 ///   them out separately: the two builds migrate differently, so an internal
@@ -229,10 +229,13 @@ fn parse_setting_args(attrs: &[Attribute], field: &Ident) -> syn::Result<Setting
                         syn::parenthesized!(content in input);
                         let sources = content.parse_terminated(Ident::parse, Token![,])?;
                         for source in &sources {
-                            if source != "CommandLine" && source != "LocalSettings" {
+                            if source != "CommandLine"
+                                && source != "HomeLocalSettings"
+                                && source != "RepoLocalSettings"
+                            {
                                 return Err(syn::Error::new(
                                     source.span(),
-                                    "expected `CommandLine` or `LocalSettings`",
+                                    "expected `CommandLine`, `HomeLocalSettings`, or `RepoLocalSettings`",
                                 ));
                             }
                         }

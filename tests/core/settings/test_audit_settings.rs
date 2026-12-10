@@ -78,7 +78,7 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
         .map(|layer| (&layer["origin"]["kind"], &layer["applied"]))
         .collect();
     assert!(layers.contains(&(&json!("repository"), &json!(true))));
-    assert!(layers.contains(&(&json!("local"), &json!(true))));
+    assert!(layers.contains(&(&json!("repo_local"), &json!(true))));
     assert!(layers.contains(&(&json!("command_line"), &json!(true))));
 
     let entries = entries(&report);
@@ -89,7 +89,7 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
 
     let log_url = entries["log_download.log_url"];
     assert_eq!(log_url["value"], "https://repo-local/");
-    assert_eq!(log_url["origin"]["kind"], "local");
+    assert_eq!(log_url["origin"]["kind"], "repo_local");
     assert_eq!(
         log_url["origin"]["path"],
         repo_local.to_string_lossy().as_ref()

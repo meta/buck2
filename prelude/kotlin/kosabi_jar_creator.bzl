@@ -1,0 +1,815 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is dual-licensed under either the MIT license found in the
+# LICENSE-MIT file in the root directory of this source tree or the Apache
+# License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+# of this source tree. You may select, at your option, one of the
+# above-listed licenses.
+
+"""Standalone native Kosabi source-only ABI Buck2 action creator.
+
+Supports two execution tiers behind `[rokoko_kosabi] mode`:
+- Tier 1 (`native` / `fallback`): runs native `rokoko-kosabi` directly in a
+  `kosabi` action with zero JDK, `kotlinc`, `kotlincd`, or plugin JAR inputs
+  in `native` mode (and transparent exit-code-3 fallback to `kotlincd` in
+  `fallback` mode).
+- Tier 2 (`ksp2_native`): runs `rokoko-stubgen -> Ksp2Runner(:ksp2_aot) ->
+  rokoko-kosabi` inside a single Remote Execution `kosabi` action (zero extra
+  RE hops, zero `kotlinc`/`javac`/`JarDirectoryStep` JVM).
+
+Kept standalone and opt-in so default `library` and `kotlincd` action keys are
+unaffected until explicitly routed.
+"""
+
+load(
+    "@prelude//java:compiler_depth.bzl",
+    "JavaCompilerDepth",  # @unused Used as type
+    "compiler_depth_for_action",
+)
+load(
+    "@prelude//java:java_providers.bzl",
+    "JavaCompilingDepsTSet",  # @unused Used as type
+)
+load(
+    "@prelude//java/plugins:java_annotation_processor.bzl",
+    "AnnotationProcessorProperties",
+    "abi_affecting_annotation_processors",
+    "abi_affecting_ksp_processors",
+    "is_ksp_processor",
+    "source_only_abi_annotation_processor_properties",
+)
+load(
+    "@prelude//jvm:cd_jar_creator_util.bzl",
+    "SourceOnlyAbiCompilingDepsTSet",  # @unused Used as type
+)
+load(
+    "@prelude//jvm:launcher_runtime.bzl",
+    "JvmAotCacheInfo",  # @unused Used as type
+    "JvmLauncherRuntimeInfo",  # @unused Used as type
+    "KSP2_RUNNER_JVM_ARGS",
+    "KSP2_RUNNER_MAIN_CLASS",
+    "jvm_tool_command",
+)
+load(
+    "@prelude//kotlin:kotlin_compiler_plugin_info.bzl",
+    "abi_affecting_plugins",
+)
+
+# Rollout salt strictly orthogonal to `in_aot_cache_arm` (no salt) and `C1-100` (`"kotlincd_jit:"`).
+ROKOKO_KOSABI_ROLLOUT_SALT = "rokoko_kosabi_v1:"
+
+KosabiMode = enum(
+    "off",
+    "native",
+    "fallback",
+    "ksp2_native",
+)
+
+KosabiTier = enum(
+    "tier1",
+    "tier2_ksp2",
+    "ineligible",
+)
+
+KosabiActionOutputs = record(
+    abi_jar = Artifact,
+    abi_as_dir = Artifact | None,
+    dep_file = Artifact | None,
+    used_classes_json = Artifact | None,
+    compiler_depth = JavaCompilerDepth,
+)
+
+def parse_kosabi_mode(mode: str | None) -> KosabiMode:
+    """Parses `[rokoko_kosabi] mode` (`off`, `native`, `fallback`, `ksp2_native`)."""
+    if not mode:
+        return KosabiMode("off")
+    return KosabiMode(mode)
+
+def in_rokoko_kosabi_arm(
+    ctx: AnalysisContext,
+    rollout_pct: int,
+    salt: str = ROKOKO_KOSABI_ROLLOUT_SALT,
+) -> bool:
+    """Deterministic target-hash rollout gate orthogonal to `in_aot_cache_arm` and `C1-100`."""
+    if rollout_pct <= 0:
+        return False
+    if rollout_pct >= 100:
+        return True
+    return hash(salt + str(ctx.label.raw_target())) % 100 < rollout_pct
+
+def _has_kotlin_source(srcs: list[Artifact]) -> bool:
+    for src in srcs:
+        if src.extension == ".kt":
+            return True
+    return False
+
+def classify_kosabi_tier(
+    srcs: list[Artifact],
+    annotation_processor_properties: AnnotationProcessorProperties | None = None,
+    kotlin_compiler_plugins: list[(Dependency, dict[str, typing.Any])] = [],
+    supported_compiler_plugin_labels: list[str] = [],
+) -> KosabiTier:
+    """Classifies a target into native Tier 1, single-action Tier 2 (KSP2), or ineligible.
+
+    Targets whose only processors declare `does_not_affect_abi = True` (e.g., IG JSON KSP)
+    and whose non-ABI compiler plugins declare `KotlinCompilerPluginInfo(does_not_affect_abi = True)`
+    are classified as zero-JVM `tier1`. Any ABI-affecting compiler plugin not explicitly listed in
+    `supported_compiler_plugin_labels` fails closed as `ineligible`.
+    """
+    if not _has_kotlin_source(srcs):
+        return KosabiTier("ineligible")
+
+    abi_plugins = abi_affecting_plugins(kotlin_compiler_plugins)
+    for plugin, _options in abi_plugins:
+        if str(plugin.label.raw_target()) not in supported_compiler_plugin_labels:
+            return KosabiTier("ineligible")
+
+    if annotation_processor_properties == None:
+        return KosabiTier("tier1")
+
+    abi_aps = abi_affecting_annotation_processors(annotation_processor_properties)
+    if not abi_aps:
+        return KosabiTier("tier1")
+
+    for ap in abi_aps:
+        if not is_ksp_processor(ap):
+            return KosabiTier("ineligible")
+    return KosabiTier("tier2_ksp2")
+
+def _module_name_for_label(label: Label) -> str:
+    parts = [part for part in label.package.split("/") if part]
+    parts.append(label.name)
+    return ".".join(parts)
+
+def _build_classpath_and_map(
+    actions: AnalysisActions,
+    identifier: str,
+    compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None,
+    classpath_jars_tag: ArtifactTag | None,
+    bootclasspath_entries: list[Artifact],
+    extra_classpaths: list[Artifact],
+    uses_content_based_paths: bool,
+) -> (cmd_args, Artifact | None, list[typing.Any]):
+    """Builds colon-separated classpath args, jar->jar_dir map file, and hidden dep inputs."""
+    cp_entries = cmd_args(delimiter = ":")
+    hidden_inputs = []
+    jar_map_file = None
+
+    if compiling_deps != None:
+        abi_jars = compiling_deps.project_as_args("source_only_abi_jars")
+        if classpath_jars_tag != None:
+            cp_entries.add(classpath_jars_tag.tag_artifacts(abi_jars))
+            abi_and_dir = compiling_deps.project_as_args("source_only_abi_and_dir")
+            jar_map_file = actions.write_json(
+                "{}/kosabi_jar_to_jar_dir_map.json".format(identifier),
+                abi_and_dir,
+                has_content_based_path = uses_content_based_paths,
+            )
+            hidden_inputs.append(classpath_jars_tag.tag_artifacts(abi_and_dir))
+        else:
+            cp_entries.add(abi_jars)
+
+    for entry in bootclasspath_entries:
+        cp_entries.add(entry)
+    for entry in extra_classpaths:
+        cp_entries.add(entry)
+
+    return cp_entries, jar_map_file, hidden_inputs
+
+def _build_kosabi_argfile(
+    actions: AnalysisActions,
+    identifier: str,
+    label: Label,
+    srcs: list[Artifact],
+    output_jar: Artifact,
+    classpath_args: cmd_args,
+    friend_jars: list[Artifact],
+    language_version: str,
+    api_version: str | None,
+    jvm_target: str,
+    jvm_default_mode: str | None,
+    kotlinc_version: str | None,
+    certify_language_version_2_4: bool,
+    no_jdk: bool,
+    jdk_home: Artifact | None,
+    extra_args: list[typing.Any],
+    uses_content_based_paths: bool,
+) -> (Artifact, list[typing.Any]):
+    """Writes a kotlinc-style argfile consumed directly by `rokoko-kosabi`."""
+    arg_lines = cmd_args(
+        "-d",
+        output_jar.as_output(),
+        "-module-name",
+        _module_name_for_label(label),
+        "-no-stdlib",
+        "-no-reflect",
+        "-jvm-target",
+        jvm_target,
+        "-language-version",
+        language_version,
+        "-api-version",
+        api_version or language_version,
+    )
+    if no_jdk or jdk_home == None:
+        arg_lines.add("-no-jdk")
+    else:
+        arg_lines.add("-jdk-home", jdk_home)
+    if jvm_default_mode:
+        arg_lines.add("-jvm-default={}".format(jvm_default_mode))
+    if kotlinc_version:
+        arg_lines.add("-P", "plugin:com.facebook.k2.jvm.abi.gen:kotlincVersion={}".format(kotlinc_version))
+    if certify_language_version_2_4:
+        arg_lines.add("-P", "plugin:com.facebook.k2.jvm.abi.gen:certifyLanguageVersion24=true")
+    arg_lines.add(cmd_args("-classpath=", classpath_args, delimiter = ""))
+    if friend_jars:
+        arg_lines.add(cmd_args("-Xfriend-paths=", cmd_args(friend_jars, delimiter = ","), delimiter = ""))
+    for extra in extra_args:
+        arg_lines.add(extra)
+    for src in srcs:
+        arg_lines.add(src)
+
+    return actions.write(
+        "{}/kosabi.argfile".format(identifier),
+        arg_lines,
+        allow_args = True,
+        has_content_based_path = uses_content_based_paths,
+    )
+
+def create_native_kosabi_abi_jar(
+    ctx: AnalysisContext,
+    kosabi_runner: RunInfo,
+    kosabi_binary: RunInfo,
+    srcs: list[Artifact],
+    compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None,
+    bootclasspath_entries: list[Artifact] = [],
+    extra_classpaths: list[Artifact] = [],
+    friend_jars: list[Artifact] = [],
+    language_version: str = "2.4",
+    api_version: str | None = None,
+    jvm_target: str = "11",
+    jvm_default_mode: str | None = "no-compatibility",
+    kotlinc_version: str | None = None,
+    certify_language_version_2_4: bool = True,
+    no_jdk: bool = True,
+    jdk_home: Artifact | None = None,
+    extra_kosabi_args: list[typing.Any] = [],
+    identifier: str = "source_only_abi",
+    track_class_usage: bool = True,
+    emit_abi_as_dir: bool = True,
+    uses_content_based_paths: bool = True,
+    output_jar: Artifact | None = None,
+    output_dir: Artifact | None = None,
+    dep_file: Artifact | None = None,
+    classpath_jars_tag: ArtifactTag | None = None,
+    fallback_cmd: cmd_args | None = None,
+    fallback_env: dict[str, typing.Any] | None = None,
+    fallback_exit_codes: list[int] = [3],
+    additional_compiler_depth: JavaCompilerDepth | None = None,
+) -> KosabiActionOutputs:
+    """Creates a Tier 1 `kosabi` action (`native` or `fallback`).
+
+    In `native` mode (`fallback_cmd == None`), the action registers zero JDK,
+    `kotlinc`, `kotlincd`, KSP, or compiler plugin JAR inputs. Callers supplying
+    `fallback_cmd` may pass pre-declared `output_jar`, `output_dir`, `dep_file`,
+    and `classpath_jars_tag` (or use `__KOSABI_OUTPUT_JAR__`,
+    `__KOSABI_OUTPUT_DIR__`, and `__KOSABI_DEP_FILE__` placeholders) so the
+    fallback command writes directly to the declared outputs.
+    """
+    actions = ctx.actions
+    if output_jar == None:
+        output_jar = actions.declare_output(
+            "{}/{}-source-only-abi.jar".format(identifier, ctx.label.name),
+            has_content_based_path = uses_content_based_paths,
+        )
+    if output_dir == None and emit_abi_as_dir:
+        output_dir = actions.declare_output(
+            "{}/dir".format(identifier),
+            dir = True,
+            has_content_based_path = uses_content_based_paths,
+        )
+
+    if classpath_jars_tag == None and track_class_usage and compiling_deps != None:
+        classpath_jars_tag = actions.artifact_tag()
+    if dep_file == None and classpath_jars_tag != None:
+        dep_file = actions.declare_output(
+            "{}/dep-file.txt".format(identifier),
+            has_content_based_path = uses_content_based_paths,
+        )
+
+    cp_args, jar_map_file, hidden_inputs = _build_classpath_and_map(
+        actions = actions,
+        identifier = identifier,
+        compiling_deps = compiling_deps,
+        classpath_jars_tag = classpath_jars_tag,
+        bootclasspath_entries = bootclasspath_entries,
+        extra_classpaths = extra_classpaths,
+        uses_content_based_paths = uses_content_based_paths,
+    )
+
+    argfile, argfile_hidden = _build_kosabi_argfile(
+        actions = actions,
+        identifier = identifier,
+        label = ctx.label,
+        srcs = srcs,
+        output_jar = output_jar,
+        classpath_args = cp_args,
+        friend_jars = friend_jars,
+        language_version = language_version,
+        api_version = api_version,
+        jvm_target = jvm_target,
+        jvm_default_mode = jvm_default_mode,
+        kotlinc_version = kotlinc_version,
+        certify_language_version_2_4 = certify_language_version_2_4,
+        no_jdk = no_jdk,
+        jdk_home = jdk_home,
+        extra_args = extra_kosabi_args,
+        uses_content_based_paths = uses_content_based_paths,
+    )
+
+    kosabi_cmd_file = actions.write_json(
+        "{}/kosabi_cmd.json".format(identifier),
+        cmd_args(kosabi_binary),
+        has_content_based_path = uses_content_based_paths,
+    )
+
+    runner_cmd = cmd_args(
+        kosabi_runner,
+        "--kosabi-cmd-file",
+        kosabi_cmd_file,
+        "--kosabi-argfile",
+        argfile,
+        "--output-jar",
+        output_jar.as_output(),
+        hidden = [kosabi_binary, argfile_hidden] + hidden_inputs,
+    )
+    if output_dir != None:
+        runner_cmd.add("--output-dir", output_dir.as_output())
+    if dep_file != None and classpath_jars_tag != None:
+        runner_cmd.add("--dep-file", classpath_jars_tag.tag_artifacts(dep_file.as_output()))
+        if jar_map_file != None:
+            runner_cmd.add("--jar-to-jar-dir-map", jar_map_file)
+
+    if fallback_cmd != None:
+        fallback_cmd_file = actions.write_json(
+            "{}/fallback_cmd.json".format(identifier),
+            fallback_cmd,
+            has_content_based_path = uses_content_based_paths,
+        )
+        runner_cmd.add(
+            "--fallback-cmd-file",
+            fallback_cmd_file,
+            "--fallback-exit-codes",
+            ",".join([str(c) for c in fallback_exit_codes]),
+        )
+        runner_cmd.add(cmd_args(hidden = fallback_cmd))
+        if fallback_env:
+            fallback_env_file = actions.write_json(
+                "{}/fallback_env.json".format(identifier),
+                fallback_env,
+                has_content_based_path = uses_content_based_paths,
+            )
+            runner_cmd.add("--fallback-env-file", fallback_env_file, cmd_args(hidden = list(fallback_env.values())))
+
+    dep_files_map = {"source_only_abi_classpath_jars": classpath_jars_tag} if classpath_jars_tag != None else {}
+    actions.run(
+        runner_cmd,
+        category = "kosabi",
+        identifier = identifier,
+        dep_files = dep_files_map,
+    )
+
+    compiler_depth = compiler_depth_for_action(
+        ctx.label,
+        "kosabi",
+        compiling_deps,
+        identifier = identifier,
+        source_only = True,
+        additional_depth = additional_compiler_depth,
+    )
+    return KosabiActionOutputs(
+        abi_jar = output_jar,
+        abi_as_dir = output_dir,
+        dep_file = dep_file,
+        used_classes_json = None,
+        compiler_depth = compiler_depth,
+    )
+
+def create_ksp2_native_kosabi_abi_jar(
+    ctx: AnalysisContext,
+    kosabi_runner: RunInfo,
+    kosabi_binary: RunInfo,
+    launcher_runtime: JvmLauncherRuntimeInfo,
+    ksp2_runner_jar: Artifact,
+    srcs: list[Artifact],
+    annotation_processor_properties: AnnotationProcessorProperties,
+    compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None,
+    ksp2_aot_cache: JvmAotCacheInfo | None = None,
+    stubgen_binary: RunInfo | None = None,
+    bootclasspath_entries: list[Artifact] = [],
+    extra_classpaths: list[Artifact] = [],
+    friend_jars: list[Artifact] = [],
+    ksp_options: list[str] = [],
+    language_version: str = "2.4",
+    api_version: str | None = None,
+    jvm_target: str = "11",
+    jvm_default_mode: str | None = "no-compatibility",
+    ksp2_jvm_default_mode: str = "all",
+    kotlinc_version: str | None = None,
+    certify_language_version_2_4: bool = True,
+    no_jdk: bool = True,
+    jdk_home: Artifact | None = None,
+    extra_kosabi_args: list[typing.Any] = [],
+    identifier: str = "source_only_abi",
+    track_class_usage: bool = True,
+    emit_abi_as_dir: bool = True,
+    uses_content_based_paths: bool = True,
+    output_jar: Artifact | None = None,
+    output_dir: Artifact | None = None,
+    dep_file: Artifact | None = None,
+    classpath_jars_tag: ArtifactTag | None = None,
+    fallback_cmd: cmd_args | None = None,
+    fallback_env: dict[str, typing.Any] | None = None,
+    fallback_exit_codes: list[int] = [3],
+    additional_compiler_depth: JavaCompilerDepth | None = None,
+) -> KosabiActionOutputs:
+    """Creates a single RE `kosabi` action for Tier 2 (`ksp2_native`).
+
+    Statically excludes `does_not_affect_abi = True` KSP processors first; when none
+    remain, delegates straight to zero-JVM `create_native_kosabi_abi_jar`. Otherwise
+    orchestrates optional `rokoko-stubgen -> Ksp2Runner(:ksp2_aot) -> rokoko-kosabi`
+    inside a single RE action with zero `kotlinc`/`javac`/`JarDirectoryStep` JVM.
+    """
+    filtered_ap_props = source_only_abi_annotation_processor_properties(annotation_processor_properties)
+    abi_ksp_processors = abi_affecting_ksp_processors(filtered_ap_props)
+    if not abi_ksp_processors:
+        return create_native_kosabi_abi_jar(
+            ctx = ctx,
+            kosabi_runner = kosabi_runner,
+            kosabi_binary = kosabi_binary,
+            srcs = srcs,
+            compiling_deps = compiling_deps,
+            bootclasspath_entries = bootclasspath_entries,
+            extra_classpaths = extra_classpaths,
+            friend_jars = friend_jars,
+            language_version = language_version,
+            api_version = api_version,
+            jvm_target = jvm_target,
+            jvm_default_mode = jvm_default_mode,
+            kotlinc_version = kotlinc_version,
+            certify_language_version_2_4 = certify_language_version_2_4,
+            no_jdk = no_jdk,
+            jdk_home = jdk_home,
+            extra_kosabi_args = extra_kosabi_args,
+            identifier = identifier,
+            track_class_usage = track_class_usage,
+            emit_abi_as_dir = emit_abi_as_dir,
+            uses_content_based_paths = uses_content_based_paths,
+            output_jar = output_jar,
+            output_dir = output_dir,
+            dep_file = dep_file,
+            classpath_jars_tag = classpath_jars_tag,
+            fallback_cmd = fallback_cmd,
+            fallback_env = fallback_env,
+            fallback_exit_codes = fallback_exit_codes,
+            additional_compiler_depth = additional_compiler_depth,
+        )
+
+    actions = ctx.actions
+    if output_jar == None:
+        output_jar = actions.declare_output(
+            "{}/{}-source-only-abi.jar".format(identifier, ctx.label.name),
+            has_content_based_path = uses_content_based_paths,
+        )
+    if output_dir == None and emit_abi_as_dir:
+        output_dir = actions.declare_output(
+            "{}/dir".format(identifier),
+            dir = True,
+            has_content_based_path = uses_content_based_paths,
+        )
+
+    if classpath_jars_tag == None and track_class_usage and compiling_deps != None:
+        classpath_jars_tag = actions.artifact_tag()
+    if dep_file == None and classpath_jars_tag != None:
+        dep_file = actions.declare_output(
+            "{}/dep-file.txt".format(identifier),
+            has_content_based_path = uses_content_based_paths,
+        )
+
+    cp_args, jar_map_file, hidden_inputs = _build_classpath_and_map(
+        actions = actions,
+        identifier = identifier,
+        compiling_deps = compiling_deps,
+        classpath_jars_tag = classpath_jars_tag,
+        bootclasspath_entries = bootclasspath_entries,
+        extra_classpaths = extra_classpaths,
+        uses_content_based_paths = uses_content_based_paths,
+    )
+
+    argfile, argfile_hidden = _build_kosabi_argfile(
+        actions = actions,
+        identifier = identifier,
+        label = ctx.label,
+        srcs = srcs,
+        output_jar = output_jar,
+        classpath_args = cp_args,
+        friend_jars = friend_jars,
+        language_version = language_version,
+        api_version = api_version,
+        jvm_target = jvm_target,
+        jvm_default_mode = jvm_default_mode,
+        kotlinc_version = kotlinc_version,
+        certify_language_version_2_4 = certify_language_version_2_4,
+        no_jdk = no_jdk,
+        jdk_home = jdk_home,
+        extra_args = extra_kosabi_args,
+        uses_content_based_paths = uses_content_based_paths,
+    )
+
+    # Write Ksp2Runner input list files.
+    sources_file, sources_hidden = actions.write(
+        "{}/ksp2_sources.txt".format(identifier),
+        cmd_args(srcs),
+        allow_args = True,
+        has_content_based_path = uses_content_based_paths,
+    )
+
+    ksp2_cp_lines = cmd_args()
+    if compiling_deps != None:
+        abi_jars = compiling_deps.project_as_args("source_only_abi_jars")
+        ksp2_cp_lines.add(classpath_jars_tag.tag_artifacts(abi_jars) if classpath_jars_tag != None else abi_jars)
+    for entry in bootclasspath_entries:
+        ksp2_cp_lines.add(entry)
+    for entry in extra_classpaths:
+        ksp2_cp_lines.add(entry)
+    ksp2_cp_file, ksp2_cp_hidden = actions.write(
+        "{}/ksp2_classpath.txt".format(identifier),
+        ksp2_cp_lines,
+        allow_args = True,
+        has_content_based_path = uses_content_based_paths,
+    )
+
+    friends_file, friends_hidden = actions.write(
+        "{}/ksp2_friends.txt".format(identifier),
+        cmd_args(friend_jars),
+        allow_args = True,
+        has_content_based_path = uses_content_based_paths,
+    )
+
+    proc_cp_lines = cmd_args()
+    proc_names = []
+    for ap in abi_ksp_processors:
+        if ap.deps != None:
+            proc_cp_lines.add(ap.deps.project_as_args("full_jar_args"))
+        proc_names.extend(ap.processors)
+    proc_cp_file, proc_cp_hidden = actions.write(
+        "{}/ksp2_processor_classpath.txt".format(identifier),
+        proc_cp_lines,
+        allow_args = True,
+        has_content_based_path = uses_content_based_paths,
+    )
+    proc_names_file = actions.write(
+        "{}/ksp2_processor_names.txt".format(identifier),
+        "\n".join(proc_names) + ("\n" if proc_names else ""),
+        has_content_based_path = uses_content_based_paths,
+    )
+    ap_options_file = actions.write(
+        "{}/ksp2_ap_options.txt".format(identifier),
+        "\n".join(filtered_ap_props.annotation_processor_params) + ("\n" if filtered_ap_props.annotation_processor_params else ""),
+        has_content_based_path = uses_content_based_paths,
+    )
+    ksp_options_file = actions.write(
+        "{}/ksp2_ksp_options.txt".format(identifier),
+        "\n".join(ksp_options) + ("\n" if ksp_options else ""),
+        has_content_based_path = uses_content_based_paths,
+    )
+
+    # Launch standalone Ksp2Runner through bootstrapper_runtime + :ksp2_aot (`training_data = False`).
+    ksp2_base_cmd, ksp2_env = jvm_tool_command(
+        launcher_runtime = launcher_runtime,
+        tool_jar = ksp2_runner_jar,
+        main_class = KSP2_RUNNER_MAIN_CLASS,
+        jvm_args = KSP2_RUNNER_JVM_ARGS,
+        aot_cache = ksp2_aot_cache,
+    )
+    ksp2_full_cmd = cmd_args(
+        ksp2_base_cmd,
+        "--module_name",
+        _module_name_for_label(ctx.label),
+        "--jvm_target",
+        jvm_target,
+        "--language_version",
+        language_version,
+        "--jvm_default_mode",
+        ksp2_jvm_default_mode,
+        "--sources",
+        sources_file,
+        "--classpath",
+        "__KSP2_CLASSPATH_FILE__",
+        "--friends",
+        friends_file,
+        "--processor_classpath",
+        proc_cp_file,
+        "--processor_names",
+        proc_names_file,
+        "--ap_options",
+        ap_options_file,
+        "--ksp_options",
+        ksp_options_file,
+        "--is_source_only_abi",
+        "--ksp_dep_file",
+        "__KSP2_DEP_FILE__",
+        "--generated_sources_zip",
+        "__KSP2_GENERATED_ZIP__",
+        "--classes_and_resources_output",
+        "__KSP2_CLASSES_OUT__",
+    )
+    if no_jdk or jdk_home == None:
+        ksp2_full_cmd.add("--no_jdk")
+    else:
+        ksp2_full_cmd.add("--jdk_home", jdk_home)
+
+    ksp2_cmd_file = actions.write_json(
+        "{}/ksp2_cmd.json".format(identifier),
+        ksp2_full_cmd,
+        has_content_based_path = uses_content_based_paths,
+    )
+    ksp2_env_file = actions.write_json(
+        "{}/ksp2_env.json".format(identifier),
+        ksp2_env,
+        has_content_based_path = uses_content_based_paths,
+    )
+    kosabi_cmd_file = actions.write_json(
+        "{}/kosabi_cmd.json".format(identifier),
+        cmd_args(kosabi_binary),
+        has_content_based_path = uses_content_based_paths,
+    )
+
+    all_hidden = (
+        [
+            kosabi_binary,
+            argfile_hidden,
+            ksp2_full_cmd,
+            sources_hidden,
+            ksp2_cp_hidden,
+            friends_hidden,
+            proc_cp_hidden,
+        ]
+        + list(ksp2_env.values())
+        + hidden_inputs
+    )
+
+    runner_cmd = cmd_args(
+        kosabi_runner,
+        "--kosabi-cmd-file",
+        kosabi_cmd_file,
+        "--kosabi-argfile",
+        argfile,
+        "--output-jar",
+        output_jar.as_output(),
+        "--ksp2-cmd-file",
+        ksp2_cmd_file,
+        "--ksp2-env-file",
+        ksp2_env_file,
+        "--ksp2-classpath-file",
+        ksp2_cp_file,
+        hidden = all_hidden,
+    )
+    if stubgen_binary != None:
+        stubgen_cmd = cmd_args(
+            stubgen_binary,
+            "--sources",
+            cmd_args(srcs, delimiter = ","),
+            "--classes-out",
+            "__KOSABI_STUBS_DIR__",
+            "--classpath",
+            cp_args,
+        )
+        stubgen_cmd_file = actions.write_json(
+            "{}/stubgen_cmd.json".format(identifier),
+            stubgen_cmd,
+            has_content_based_path = uses_content_based_paths,
+        )
+        runner_cmd.add("--stubgen-cmd-file", stubgen_cmd_file, cmd_args(hidden = [stubgen_binary, stubgen_cmd]))
+    if output_dir != None:
+        runner_cmd.add("--output-dir", output_dir.as_output())
+    if dep_file != None and classpath_jars_tag != None:
+        runner_cmd.add("--dep-file", classpath_jars_tag.tag_artifacts(dep_file.as_output()))
+        if jar_map_file != None:
+            runner_cmd.add("--jar-to-jar-dir-map", jar_map_file)
+
+    if fallback_cmd != None:
+        fallback_cmd_file = actions.write_json(
+            "{}/fallback_cmd.json".format(identifier),
+            fallback_cmd,
+            has_content_based_path = uses_content_based_paths,
+        )
+        runner_cmd.add(
+            "--fallback-cmd-file",
+            fallback_cmd_file,
+            "--fallback-exit-codes",
+            ",".join([str(c) for c in fallback_exit_codes]),
+        )
+        runner_cmd.add(cmd_args(hidden = fallback_cmd))
+        if fallback_env:
+            fallback_env_file = actions.write_json(
+                "{}/fallback_env.json".format(identifier),
+                fallback_env,
+                has_content_based_path = uses_content_based_paths,
+            )
+            runner_cmd.add("--fallback-env-file", fallback_env_file, cmd_args(hidden = list(fallback_env.values())))
+
+    dep_files_map = {"source_only_abi_classpath_jars": classpath_jars_tag} if classpath_jars_tag != None else {}
+    actions.run(
+        runner_cmd,
+        category = "kosabi",
+        identifier = identifier,
+        dep_files = dep_files_map,
+    )
+
+    compiler_depth = compiler_depth_for_action(
+        ctx.label,
+        "kosabi",
+        compiling_deps,
+        identifier = identifier,
+        source_only = True,
+        additional_depth = additional_compiler_depth,
+    )
+    return KosabiActionOutputs(
+        abi_jar = output_jar,
+        abi_as_dir = output_dir,
+        dep_file = dep_file,
+        used_classes_json = None,
+        compiler_depth = compiler_depth,
+    )
+
+def create_kosabi_abi_jar(
+    ctx: AnalysisContext,
+    mode: KosabiMode,
+    kosabi_runner: RunInfo,
+    kosabi_binary: RunInfo,
+    srcs: list[Artifact],
+    compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None,
+    annotation_processor_properties: AnnotationProcessorProperties | None = None,
+    kotlin_compiler_plugins: list[(Dependency, dict[str, typing.Any])] = [],
+    supported_compiler_plugin_labels: list[str] = [],
+    launcher_runtime: JvmLauncherRuntimeInfo | None = None,
+    ksp2_runner_jar: Artifact | None = None,
+    ksp2_aot_cache: JvmAotCacheInfo | None = None,
+    stubgen_binary: RunInfo | None = None,
+    ksp_options: list[str] = [],
+    ksp2_jvm_default_mode: str = "all",
+    fallback_cmd: cmd_args | None = None,
+    fallback_env: dict[str, typing.Any] | None = None,
+    **kwargs,
+) -> KosabiActionOutputs | None:
+    """Unified opt-in dispatcher for Tier 1 (`native`/`fallback`) and Tier 2 (`ksp2_native`).
+
+    Returns `None` when `mode == KosabiMode("off")` or the target is ineligible so the
+    caller keeps the existing `kotlincd` path untouched.
+    """
+    if mode == KosabiMode("off"):
+        return None
+
+    tier = classify_kosabi_tier(
+        srcs = srcs,
+        annotation_processor_properties = annotation_processor_properties,
+        kotlin_compiler_plugins = kotlin_compiler_plugins,
+        supported_compiler_plugin_labels = supported_compiler_plugin_labels,
+    )
+    if tier == KosabiTier("ineligible"):
+        return None
+
+    if tier == KosabiTier("tier1"):
+        return create_native_kosabi_abi_jar(
+            ctx = ctx,
+            kosabi_runner = kosabi_runner,
+            kosabi_binary = kosabi_binary,
+            srcs = srcs,
+            compiling_deps = compiling_deps,
+            fallback_cmd = fallback_cmd if mode == KosabiMode("fallback") else None,
+            fallback_env = fallback_env if mode == KosabiMode("fallback") else None,
+            **kwargs,
+        )
+
+    if mode != KosabiMode("ksp2_native"):
+        return None
+    if launcher_runtime == None or ksp2_runner_jar == None or annotation_processor_properties == None:
+        return None
+
+    return create_ksp2_native_kosabi_abi_jar(
+        ctx = ctx,
+        kosabi_runner = kosabi_runner,
+        kosabi_binary = kosabi_binary,
+        launcher_runtime = launcher_runtime,
+        ksp2_runner_jar = ksp2_runner_jar,
+        srcs = srcs,
+        annotation_processor_properties = annotation_processor_properties,
+        compiling_deps = compiling_deps,
+        ksp2_aot_cache = ksp2_aot_cache,
+        stubgen_binary = stubgen_binary,
+        ksp_options = ksp_options,
+        ksp2_jvm_default_mode = ksp2_jvm_default_mode,
+        fallback_cmd = None,
+        fallback_env = None,
+        **kwargs,
+    )

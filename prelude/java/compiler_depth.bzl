@@ -40,7 +40,7 @@ def compiler_depth_for_action(
     ])
 
     # Class ABI extraction and other non-compiling actions add zero.
-    if category not in ("javacd_jar", "kotlincd_jar", "source_abi_javacd_jar", "source_only_abi_javacd_jar", "source_only_abi_kotlincd_jar"):
+    if category not in ("javacd_jar", "kotlincd_jar", "kosabi", "source_abi_javacd_jar", "source_only_abi_javacd_jar", "source_only_abi_kotlincd_jar"):
         return dependency
     return JavaCompilerDepth(
         depth = _compiler_depth_value(dependency) + 1,

@@ -122,6 +122,67 @@ pub fn tile(
     }
 }
 
+/// How wide the box of an [`info`] is before its words wrap, in points. In a window with less
+/// room than this, the box is as wide as the window.
+const INFO_WIDTH: f32 = 420.0;
+
+/// An "i" in a circle, to set after a label: a press shows `says`, what the label means, in a
+/// box that stays up until a press elsewhere. A screen reader, and a test, know it as "About"
+/// and then `about`. It is for what a reader needs once. Words that show only while the
+/// pointer rests on a label are found by chance, and get in the way of whoever knows them.
+///
+/// `about` is also what tells it from the other parts of `ui`: no two in one `ui` are about the
+/// same thing.
+pub fn info(ui: &mut egui::Ui, about: &str, says: &str) -> egui::Response {
+    let side = ui.text_style_height(&egui::TextStyle::Body);
+    let size = egui::Vec2::splat(side);
+    let (_, space) = ui.allocate_space(size);
+    let rect = ui.layout().align_size_within_rect(size, space);
+    // Known by what it is about, and not by how many parts `ui` draws before it: its box
+    // stays open while those come and go.
+    let id = ui.id().with(("info", about));
+    let response = ui.interact(space, id, egui::Sense::click());
+    let enabled = ui.is_enabled();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, format!("About {about}"))
+    });
+    if ui.is_rect_visible(rect) {
+        // fainter than the label it follows, until the pointer is on it
+        let ink = if response.hovered() || response.has_focus() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let painter = ui.painter();
+        painter.circle_stroke(rect.center(), side / 2.0 - 1.5, egui::Stroke::new(1.0, ink));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "i",
+            egui::FontId::proportional(side * 0.62),
+            ink,
+        );
+    }
+    // A press in another window of the program's is not seen here. This window loses the
+    // focus by it.
+    let lost_focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(false));
+    if ui.input(|i| i.events.iter().any(lost_focus)) {
+        egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&response));
+    }
+    egui::Popup::menu(&response)
+        // a menu's own layout stretches the words of a wrapped line to both edges
+        .layout(egui::Layout::top_down(egui::Align::Min))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            // the box is the words and a margin around them
+            let margin = egui::Frame::popup(ui.style()).total_margin().sum().x;
+            let room = ui.ctx().content_rect().width() - margin;
+            ui.set_max_width(INFO_WIDTH.min(room));
+            ui.label(says);
+        });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Diagonal hatching over a filled rect. Callers supply an explicit legend:
 /// the counter view marks missing measurements; the observed-activity view
 /// marks a canceled state with recorded boundaries (not unmeasured time).

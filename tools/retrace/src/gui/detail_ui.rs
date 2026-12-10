@@ -1344,8 +1344,12 @@ fn det_layout(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &mut Detail, out: &mut DetO
         .show(ui, |ui| det_activity(ui, d, out));
     ui.horizontal_wrapped(|ui| {
         ui.strong("Stage totals");
-        ui.weak("Counter allocation, not event order").on_hover_text(
-            "Counters can overlap and come from different measurement sources. A counter residual is not an observed wait or daemon CPU work. Open Chronological activity for recorded intervals.");
+        ui.weak("Counter allocation, not event order");
+        widgets::info(
+            ui,
+            "the stage totals",
+            "Counters can overlap and come from different measurement sources. A counter residual is not an observed wait or daemon CPU work. Open Chronological activity for recorded intervals.",
+        );
         ui.weak(SHARES_GESTURES);
     });
     let activation = det_stage_bar(ui, tr, d);
@@ -1360,7 +1364,10 @@ fn det_layout(ui: &mut egui::Ui, cx: &DetCtx<'_>, d: &mut Detail, out: &mut DetO
             det_rows_grid(ui, tr, d, "accounting", &RowFilter::In(&DET_ACCOUNTING));
             if d.timing.selected_stage == Some(StageFocus::Remainder) {
                 egui::Frame::NONE.fill(ui.visuals().selection.bg_fill).show(ui, |ui| {
-                    ui.label("Counter remainder: wall time not covered by these totals; not an observed wait.").on_hover_text(detail::UNACCOUNTED_HELP);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Counter remainder: wall time not covered by these totals; not an observed wait.");
+                        widgets::info(ui, "the counter remainder", detail::UNACCOUNTED_HELP);
+                    });
                 });
             }
             det_stage_pointer(ui, d, out);
@@ -2249,12 +2256,14 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                     return;
                 }
             }
-            ui.label(format!(
-                "{} steps · {} dependency-model duration",
-                list.len(),
-                humanize::dur(total as f64),
-            ))
-            .on_hover_text("Longest weighted chain in the recorded dependency model. Other branches may become critical after a change; this is not a whole-command wall-time prediction.");
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "{} steps · {} dependency-model duration",
+                    list.len(),
+                    humanize::dur(total as f64),
+                ));
+                widgets::info(ui, "the path's duration", "Longest weighted chain in the recorded dependency model. Other branches may become critical after a change; this is not a whole-command wall-time prediction.");
+            });
             if sim.is_none() && total > app.tr.selected_summary(app.run_id.as_deref()).span_us {
                 ui.weak("The model chain exceeds the observed action window: recorded dependencies or modeled serialization overlap in time.");
             }
@@ -2751,12 +2760,17 @@ pub fn show_cp_walker(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 // there to back it: past a fifth of the path uninstrumented
                 // it says more about the capture, and under a sim it is not
                 // a measurement at all
-                ui.label(text).on_hover_text(
-                "Residual is summed after clamping wall minus stage counters separately for each \
-                 action. Excess is the opposite difference, also clamped per action. Excess may \
-                 reflect overlapping or inconsistent counters; neither quantity measures idle \
-                 time or an exact interval union.",
-            );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text);
+                    widgets::info(
+                        ui,
+                        "the path's residual and excess",
+                        "Residual is summed after clamping wall minus stage counters separately \
+                         for each action. Excess is the opposite difference, also clamped per \
+                         action. Excess may reflect overlapping or inconsistent counters; neither \
+                         quantity measures idle time or an exact interval union.",
+                    );
+                });
                 if sim_us > 0 {
                     ui.label(
                         egui::RichText::new(format!(

@@ -1102,7 +1102,8 @@ pub fn contents(
         });
         if let Some(cost) = path_cost(profile) {
             ui.separator();
-            ui.label(format!("Buck path cost {}", duration(cost))).on_hover_text("Sum of the reported CriticalPathEntry2 duration weights. This is not necessarily client wall time or the action-only graph model.");
+            ui.label(format!("Buck path cost {}", duration(cost)));
+            widgets::info(ui, "the Buck path cost", "Sum of the reported CriticalPathEntry2 duration weights. This is not necessarily client wall time or the action-only graph model.");
         }
         if let Some(cost) = action_cp {
             ui.separator();

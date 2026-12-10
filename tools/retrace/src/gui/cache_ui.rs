@@ -297,8 +297,7 @@ fn short_id(id: &str) -> String {
     }
 }
 
-/// What the popup says about the limit. Where the settings file is goes in the hover text: it
-/// is a long path, and a different one on every machine.
+/// What the popup says about the limit.
 fn limit_text(limit: Option<u64>) -> String {
     match limit {
         Some(limit) => format!(
@@ -346,14 +345,15 @@ fn show(
         1 => format!("{} in 1 command", size(total)),
         n => format!("{} in {n} commands", size(total)),
     };
-    ui.label(egui::RichText::new(headline).size(13.0).strong())
-        .on_hover_text(view.dir.display().to_string());
-    let settings = config::config_path().map_or_else(
-        || "there is no settings file on this platform".to_owned(),
-        |path| format!("the settings file is {}", path.display()),
-    );
-    ui.label(egui::RichText::new(limit_text(limit)).size(10.5))
-        .on_hover_text(settings);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(headline).size(13.0).strong());
+        // a long path, and a different one on every machine: said when it is asked for, and
+        // not asked for while it is the headline
+        if view.listed {
+            widgets::info(ui, "where the cache is", &view.dir.display().to_string());
+        }
+    });
+    ui.label(egui::RichText::new(limit_text(limit)).size(10.5));
     ui.horizontal(|ui| {
         let over = limit.filter(|limit| total > *limit);
         let trim = ui
@@ -664,6 +664,47 @@ mod tests {
             asking_all: false,
             now: None,
         }
+    }
+
+    /// What a screen reader is told of the parts the popup draws: the name of each, or its words.
+    fn parts_drawn(view: &mut CacheView) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                show(view, None, None, ui);
+            });
+        });
+        out.textures_delta.clear();
+        let told = out.platform_output.accesskit_update.take();
+        let told = told.expect("a screen reader is told what was drawn");
+        told.nodes
+            .iter()
+            .filter_map(|(_, node)| node.label().or_else(|| node.value()))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn where_the_cache_is_can_be_asked_for_once_the_headline_is_not_that_place() {
+        const ASK: &str = "About where the cache is";
+        let place = "/a/place/for/the/cache".to_owned();
+        let mut view = popup_over(PathBuf::from(&place));
+        view.listed = false;
+        let parts = parts_drawn(&mut view);
+        assert!(
+            parts.contains(&place),
+            "the headline is the place: {parts:?}"
+        );
+        assert!(
+            !parts.iter().any(|part| part == ASK),
+            "an \u{201c}i\u{201d} would say the headline over again: {parts:?}"
+        );
+
+        view.listed = true;
+        let parts = parts_drawn(&mut view);
+        assert!(!parts.contains(&place), "{parts:?}");
+        assert!(parts.iter().any(|part| part == ASK), "{parts:?}");
     }
 
     #[test]

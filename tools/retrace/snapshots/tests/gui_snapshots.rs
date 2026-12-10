@@ -4830,6 +4830,280 @@ fn the_view_menu_closes_every_popup() {
     );
 }
 
+/// Presses the "i" that is about `about`, and checks that words that hold `says` show then,
+/// and did not before.
+fn press_the_i<State>(h: &mut egui_kittest::Harness<'_, State>, about: &str, says: &str) {
+    assert!(
+        h.query_by_label_contains(says).is_none(),
+        "{says} shows before it is asked for"
+    );
+    h.get_by_label(&format!("About {about}")).click();
+    settle(h);
+    h.get_by_label_contains(says);
+}
+
+/// An "i" after a label shows what the label means when it is pressed, until a press elsewhere
+/// or a second press of it.
+#[test]
+fn an_i_beside_a_label_says_what_the_label_means_when_it_is_pressed() {
+    const SAYS: &str =
+        "The sum of what the steps of the path took. It is not the time the command took.";
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(520.0, 150.0))
+        .with_options(snapshot_options())
+        .build_ui(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Path cost 12 s");
+                gui::widgets::info(ui, "the path cost", SAYS);
+            });
+            ui.add_space(70.0);
+            ui.label("something else");
+        });
+    gui::install_fonts(&h.ctx);
+    h.run();
+    press_the_i(&mut h, "the path cost", SAYS);
+    snapshot(&mut h, "info_pressed");
+
+    h.get_by_label("something else").click();
+    h.run();
+    assert!(
+        h.query_by_label(SAYS).is_none(),
+        "a press elsewhere takes it away"
+    );
+    press_the_i(&mut h, "the path cost", SAYS);
+    h.get_by_label("About the path cost").click();
+    h.run();
+    assert!(
+        h.query_by_label(SAYS).is_none(),
+        "a second press takes it away"
+    );
+}
+
+/// A window that holds a label and, after it, an "i" that says `says`. Once its state is true
+/// it has a line above them too.
+fn an_i_in_a_window(size: egui::Vec2, says: &'static str) -> egui_kittest::Harness<'static, bool> {
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(size)
+        .build_ui_state(
+            move |ui, line_above: &mut bool| {
+                if *line_above {
+                    ui.label("a line that came later");
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Path cost 12 s");
+                    gui::widgets::info(ui, "the path cost", says);
+                });
+            },
+            false,
+        );
+    gui::install_fonts(&h.ctx);
+    h.run();
+    h
+}
+
+/// The box of an "i" stays open while the lines above it come and go: the "i" is known by what
+/// it is about, and not by where it is drawn.
+#[test]
+fn the_box_of_an_i_stays_open_while_what_is_above_it_changes() {
+    const SAYS: &str = "The sum of what the steps of the path took.";
+    let mut h = an_i_in_a_window(egui::vec2(520.0, 200.0), SAYS);
+    press_the_i(&mut h, "the path cost", SAYS);
+    for line_above in [true, false] {
+        *h.state_mut() = line_above;
+        h.run();
+        assert_eq!(
+            h.query_by_label("a line that came later").is_some(),
+            line_above
+        );
+        assert!(
+            h.query_by_label(SAYS).is_some(),
+            "the box closed when the line above it {}",
+            if line_above { "came" } else { "went" }
+        );
+    }
+}
+
+/// Two labels about the same thing, in two windows, have a box each.
+#[test]
+fn an_i_about_the_same_thing_in_two_windows_has_a_box_in_each() {
+    const WINDOWS: [(&str, f32, &str); 2] = [
+        ("One", 20.0, "what the first window says"),
+        ("Two", 500.0, "what the second window says"),
+    ];
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1000.0, 300.0))
+        .build_ui(|ui| {
+            for (title, left, says) in WINDOWS {
+                egui::Window::new(title)
+                    .default_pos([left, 20.0])
+                    .show(ui.ctx(), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Path cost 12 s");
+                            gui::widgets::info(ui, "the path cost", says);
+                        });
+                    });
+            }
+        });
+    gui::install_fonts(&h.ctx);
+    h.run();
+    for (pressed, other) in [(0, 1), (1, 0)] {
+        let mut each: Vec<_> = h.query_all_by_label("About the path cost").collect();
+        each.sort_by(|a, b| a.rect().left().total_cmp(&b.rect().left()));
+        assert_eq!(each.len(), 2, "each window has an \u{201c}i\u{201d}");
+        each[pressed].click();
+        settle(&mut h);
+        h.get_by_label(WINDOWS[pressed].2);
+        assert!(
+            h.query_by_label(WINDOWS[other].2).is_none(),
+            "a press in one window opened the box of the other"
+        );
+    }
+}
+
+/// In a window with less room than the box of an "i" takes, the box is as wide as the window,
+/// and none of it is cut off.
+#[test]
+fn the_box_of_an_i_is_never_wider_than_its_window() {
+    const SAYS: &str = "The sum of what the steps of the path took. It is not the time the \
+                        command took, and it is not what the command would take with one step \
+                        less.";
+    let window = egui::vec2(300.0, 200.0);
+    let mut h = an_i_in_a_window(window, SAYS);
+    press_the_i(&mut h, "the path cost", SAYS);
+    let words = h.get_by_label(SAYS).rect();
+    // the box is the words and a margin around them
+    let margin = egui::Frame::popup(&h.ctx.global_style()).total_margin();
+    let (left, right) = (words.left() - margin.left, words.right() + margin.right);
+    assert!(
+        left >= 0.0 && right <= window.x,
+        "the box is from {left} to {right}, in a window {} wide",
+        window.x
+    );
+    assert!(
+        words.width() > window.x / 2.0,
+        "the box has the room of the window to use, and its words are {} wide",
+        words.width()
+    );
+}
+
+/// A press in another window of the program's takes the box away too. The window with the box
+/// sees no such press: it loses the focus by it.
+#[test]
+fn the_box_of_an_i_goes_when_its_window_loses_the_focus() {
+    const SAYS: &str = "The sum of what the steps of the path took.";
+    let mut h = an_i_in_a_window(egui::vec2(520.0, 200.0), SAYS);
+    press_the_i(&mut h, "the path cost", SAYS);
+    h.event(egui::Event::WindowFocused(false));
+    h.run();
+    assert!(
+        h.query_by_label(SAYS).is_none(),
+        "the box stayed when the focus went to another window"
+    );
+    h.event(egui::Event::WindowFocused(true));
+    h.run();
+    press_the_i(&mut h, "the path cost", SAYS);
+}
+
+/// What used to show only while the pointer rested on a label is said by an "i" beside it.
+#[test]
+fn labels_that_need_explaining_have_an_i_beside_them() {
+    // the Critical Path window: what the path's duration is, and how its time is counted
+    let mut app = ready_over("chain");
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    press_the_i(
+        &mut h,
+        "the path's duration",
+        "Longest weighted chain in the recorded dependency model.",
+    );
+    press_the_i(
+        &mut h,
+        "the path's residual and excess",
+        "Residual is summed after clamping wall minus stage counters",
+    );
+
+    // an action's detail: its stage totals, and the remainder once that piece is pressed
+    let mut h = harness(select_fixture_action("activity", "fallback (rustc)"));
+    h.run();
+    press_the_i(
+        &mut h,
+        "the stage totals",
+        "Counters can overlap and come from different measurement sources.",
+    );
+    // its box lies over the bar below it: a second press takes it away
+    h.get_by_label("About the stage totals").click();
+    h.run();
+    // nearly all of this action's bar is its counter remainder
+    h.get_by_label("Stage totals \u{2014} show stages").click();
+    h.run();
+    h.get_by_label_contains("Counter remainder: wall time not covered by these totals");
+    press_the_i(
+        &mut h,
+        "the counter remainder",
+        retrace::detail::UNACCOUNTED_HELP,
+    );
+}
+
+/// The command profile says what the Buck path cost is when its "i" is pressed.
+#[test]
+fn the_buck_path_cost_has_an_i_beside_it() {
+    use retrace::command_profile::BuckCriticalPath;
+    use retrace::command_profile::CommandProfile;
+    use retrace::command_profile::CriticalPathEntry;
+    let profile = CommandProfile {
+        critical_path: Some(BuckCriticalPath {
+            entries: vec![CriticalPathEntry {
+                duration_us: Some(100),
+                total_us: Some(100),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1100.0, 900.0))
+        .build_ui_state(
+            |ui, (profile, state)| {
+                gui::command_ui::contents(ui, profile, state, None);
+            },
+            (profile, gui::command_ui::State::default()),
+        );
+    gui::install_fonts(&h.ctx);
+    h.run();
+    h.get_by_label_contains("Buck path cost ");
+    press_the_i(
+        &mut h,
+        "the Buck path cost",
+        "Sum of the reported CriticalPathEntry2 duration weights.",
+    );
+}
+
+/// The list of commands says what a search finds, and the Local cache popup where the cache
+/// is, each when its "i" is pressed.
+#[test]
+fn the_list_and_the_local_cache_say_more_when_asked() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    press_the_i(
+        &mut h,
+        "what a search finds",
+        "A search finds the commands anyone ran in the last week",
+    );
+
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    h.get_by_label("12.2 MiB in 3 commands");
+    press_the_i(
+        &mut h,
+        "where the cache is",
+        &cache.dir.display().to_string(),
+    );
+}
+
 thread_local! {
     /// The settings that a Preferences window of this thread's test has put in use.
     static PUT_IN_USE: std::cell::RefCell<Vec<retrace::config::Settings>> =
@@ -4958,14 +5232,14 @@ fn the_preferences_window_shows_what_the_settings_file_says() {
     // nothing differs from the file yet
     assert!(!is_offered(&h, "Save"));
     assert!(!is_offered(&h, "Undo changes"));
-    // where the file is: in the hover text, as it differs from machine to machine
-    h.get_by_label("Save writes to the settings file. Point here to see where it is.")
-        .hover();
-    h.run_steps(10);
-    h.get_by_label(&settings.file.display().to_string());
-    h.remove_cursor();
-    h.run_steps(10);
+    h.get_by_label("Save writes to the settings file.");
     snapshot(&mut h, "preferences");
+    // where the file is differs from machine to machine: it is said when it is asked for
+    press_the_i(
+        &mut h,
+        "where the settings file is",
+        &settings.file.display().to_string(),
+    );
 }
 
 /// A save writes the lines that changed, puts the file's settings in use, and the window takes
@@ -5031,7 +5305,7 @@ fn a_save_leaves_what_it_did_not_change_as_it_is_in_the_window() {
     app.row_h = 30.0;
     app.native_popups = false;
     let mut h = preferences_over(app, &settings);
-    h.get_by_label("Save makes the settings file. Point here to see where.");
+    h.get_by_label("Save makes the settings file.");
     type_in_place(&mut h, "Limit", "5");
     h.get_by_label("Save").click();
     h.run();
@@ -5039,7 +5313,7 @@ fn a_save_leaves_what_it_did_not_change_as_it_is_in_the_window() {
     assert_eq!(settings_put_in_use()[0].cache.max_gb, Some(5.0));
     assert_eq!(h.state().row_h, 30.0);
     assert!(!h.state().native_popups);
-    h.get_by_label("Save writes to the settings file. Point here to see where it is.");
+    h.get_by_label("Save writes to the settings file.");
 
     // popups, which the file says the other way round
     h.get_by_label(POPUPS_INSIDE).click();

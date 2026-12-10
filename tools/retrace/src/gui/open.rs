@@ -470,8 +470,8 @@ fn enter_says(typed: &str, does: Enter, searched: Searched, opens: bool) -> Opti
     }
 }
 
-/// What a search of everyone's commands looks for, for whoever rests the pointer on what the
-/// list says of its commands.
+/// What a search of everyone's commands looks for, for whoever asks beside what the list says
+/// of its commands.
 const SEARCHED_BY: &str = "A search finds the commands anyone ran in the last week that have \
     every word in the box: in the command line or the machine's name, or as the Command ID or \
     the login name of who ran it. Two or three words in a row can be the first and last name of \
@@ -2215,7 +2215,8 @@ fn show_chooser(
                     says.push_str(" \u{00b7} ");
                     says.push_str(enter);
                 }
-                ui.weak(says).on_hover_text(SEARCHED_BY);
+                ui.weak(says);
+                widgets::info(ui, "what a search finds", SEARCHED_BY);
             }
             None if matches!(&list.logs, Ok(logs) if !logs.is_empty()) => {
                 ui.weak(THIS_CHECKOUT);

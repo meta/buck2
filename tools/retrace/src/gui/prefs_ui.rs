@@ -301,15 +301,20 @@ fn contents(ui: &mut egui::Ui, shown: &mut Shown) -> Option<Applied> {
     ui.add_space(8.0);
     ui.separator();
     let file = shown.target.file.clone();
-    // Where the file is goes in the hover text: it is a long path, and a different one on
-    // every machine.
     if let Some(file) = &file {
-        let saved_in = if file.exists() {
-            "Save writes to the settings file. Point here to see where it is."
-        } else {
-            "Save makes the settings file. Point here to see where."
-        };
-        ui.weak(saved_in).on_hover_text(file.display().to_string());
+        ui.horizontal(|ui| {
+            ui.weak(if file.exists() {
+                "Save writes to the settings file."
+            } else {
+                "Save makes the settings file."
+            });
+            // a long path, and a different one on every machine: said when it is asked for
+            widgets::info(
+                ui,
+                "where the settings file is",
+                &file.display().to_string(),
+            );
+        });
     }
     ui.weak("The file sets more than this window: Help \u{2192} Settings has the rest.");
 

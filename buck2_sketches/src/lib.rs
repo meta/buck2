@@ -8,16 +8,10 @@
  * above-listed licenses.
  */
 
-//! Type-safe wrappers around [`SetSketch`](setsketch::SetSketch) that distinguish between different
-//! semantic uses of sketches.
+//! [`Sketch`]: a [`SetSketch`](setsketch::SetSketch) together with the encodings that buck2 writes
+//! sketches in.
 
-mod typed;
+mod sketch;
 
-pub use typed::ActionGraphSketch;
-pub use typed::ArtifactCountSketch;
-pub use typed::ArtifactSizeSketch;
-pub use typed::DependencyGraph;
-pub use typed::DependencyGraphSketch;
-pub use typed::MemoryUsageSketch;
-pub use typed::Sketch;
-pub use typed::TypedSketch;
+pub use sketch::Sketch;
+pub use sketch::TypedSketch;

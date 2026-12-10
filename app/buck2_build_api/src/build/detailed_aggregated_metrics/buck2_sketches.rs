@@ -31,11 +31,6 @@ use buck2_interpreter::load_module::InterpreterCalculation;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
 use buck2_node::nodes::configured_frontend::ConfiguredTargetNodeCalculation;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
-use buck2_sketches::ActionGraphSketch;
-use buck2_sketches::ArtifactCountSketch;
-use buck2_sketches::ArtifactSizeSketch;
-use buck2_sketches::DependencyGraphSketch;
-use buck2_sketches::MemoryUsageSketch;
 use dice::CancellationContext;
 use dice::DiceComputations;
 use dice::DiceKeyDyn;
@@ -73,7 +68,7 @@ use crate::deferred::calculation::OwnedDeferredHolder;
 pub fn compute_action_graph_sketch<'a>(
     root_artifacts: impl IntoIterator<Item = &'a ArtifactGroup>,
     state: &buck2_hash::BuckMutMap<DeferredHolderKey, OwnedDeferredHolder>,
-) -> buck2_error::Result<(bool, MergeableGraphSketch<ActionKey, ActionGraphSketch>)> {
+) -> buck2_error::Result<(bool, MergeableGraphSketch<ActionKey>)> {
     let mut sketcher = DEFAULT_SKETCH_VERSION.create_sketcher();
     let complete = compute_action_graph_sketch_impl(root_artifacts, state, &mut sketcher)?;
     Ok((complete, sketcher.into_mergeable_graph_sketch()))
@@ -102,12 +97,8 @@ pub fn compute_configured_graph_sketch(
     node: ConfiguredTargetNode,
     compute_sketch: bool,
 ) -> ConfiguredGraphPropertiesValues {
-    let mut sketcher: Option<VersionedSketcher<ConfiguredTargetLabel, DependencyGraphSketch>> =
-        if compute_sketch {
-            Some(DEFAULT_SKETCH_VERSION.create_sketcher())
-        } else {
-            None
-        };
+    let mut sketcher: Option<VersionedSketcher<ConfiguredTargetLabel>> =
+        compute_sketch.then(|| DEFAULT_SKETCH_VERSION.create_sketcher());
     let size = compute_configured_graph_sketch_impl(&node, &mut sketcher);
     ConfiguredGraphPropertiesValues {
         configured_graph_size: size as _,
@@ -138,14 +129,14 @@ fn compute_configured_graph_sketch_impl<'a>(
 }
 
 type AnalysisHeapSketches = (
-    Option<MergeableGraphSketch<StarlarkEvalKind, MemoryUsageSketch>>,
-    Option<MergeableGraphSketch<StarlarkEvalKind, MemoryUsageSketch>>,
+    Option<MergeableGraphSketch<StarlarkEvalKind>>,
+    Option<MergeableGraphSketch<StarlarkEvalKind>>,
 );
 
 /// Holds optional size and count sketches for artifact paths.
 pub(crate) struct ArtifactPathSketches {
-    pub(crate) size: Option<MergeableGraphSketch<ProjectRelativePathBuf, ArtifactSizeSketch>>,
-    pub(crate) count: Option<MergeableGraphSketch<ProjectRelativePathBuf, ArtifactCountSketch>>,
+    pub(crate) size: Option<MergeableGraphSketch<ProjectRelativePathBuf>>,
+    pub(crate) count: Option<MergeableGraphSketch<ProjectRelativePathBuf>>,
 }
 
 impl ArtifactPathSketches {
@@ -176,12 +167,10 @@ pub(crate) fn compute_artifact_path_sketches(
     }
     let builder = builder.finalize()?;
 
-    let mut size_sketcher = sketch_size.then(|| {
-        DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf, ArtifactSizeSketch>()
-    });
-    let mut count_sketcher = sketch_count.then(|| {
-        DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf, ArtifactCountSketch>()
-    });
+    let mut size_sketcher =
+        sketch_size.then(|| DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf>());
+    let mut count_sketcher =
+        sketch_count.then(|| DEFAULT_SKETCH_VERSION.create_sketcher::<ProjectRelativePathBuf>());
 
     compute_artifact_path_sketches_impl(&builder, size_sketcher.as_mut(), count_sketcher.as_mut());
 
@@ -346,9 +335,7 @@ fn collect_transitive_packages(root: &ConfiguredTargetNode) -> BuckMutSet<Packag
 
 #[async_trait]
 impl Key for LoadGraphPropertiesKey {
-    type Value = buck2_error::Result<
-        MaybeCompatible<MergeableGraphSketch<StarlarkEvalKind, MemoryUsageSketch>>,
-    >;
+    type Value = buck2_error::Result<MaybeCompatible<MergeableGraphSketch<StarlarkEvalKind>>>;
 
     async fn compute(
         &self,

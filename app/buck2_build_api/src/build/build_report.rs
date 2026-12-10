@@ -60,7 +60,6 @@ use buck2_hash::BuckMutInsertionSet;
 use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use buck2_settings::dice::HasInvocationBuckSettings;
-use buck2_sketches::DependencyGraphSketch;
 use buck2_wrapper_common::invocation_id::TraceId;
 use derivative::Derivative;
 use dice::DiceComputations;
@@ -337,8 +336,7 @@ pub struct BuildReportCollector<'a> {
     exclude_action_error_diagnostics: bool,
     truncate_error_content: bool,
     graph_properties_opts: GraphPropertiesOptions,
-    total_configured_graph_sketch:
-        Option<VersionedSketcher<ConfiguredTargetLabel, DependencyGraphSketch>>,
+    total_configured_graph_sketch: Option<VersionedSketcher<ConfiguredTargetLabel>>,
     /// Set on every streaming line, never on the final report. Entries not in it read
     /// `IN_PROGRESS` rather than `SUCCESS`.
     finished_builds: Option<&'a FinishedBuilds>,

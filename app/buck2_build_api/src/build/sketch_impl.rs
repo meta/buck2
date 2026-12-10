@@ -13,6 +13,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use allocative::Allocative;
+use buck2_sketches::Sketch;
 use buck2_sketches::TypedSketch;
 use buck2_util::strong_hasher::Blake3StrongHasher;
 use derivative::Derivative;
@@ -40,23 +41,18 @@ pub(crate) trait Sketcher<T> {
 /// so by holding directly onto the `SetSketch` type.
 /// (2) It implements Dupe, Hash, and Eq. Hash and Eq are implemented by precomputing and holding
 /// onto a signature of the sketch.
-///
-/// The type parameter `S` is a [`TypedSketch`] marker that determines what kind
-/// of typed sketch this mergeable sketch represents (e.g. `DependencyGraphSketch`,
-/// `MemoryUsageSketch`, `ActionGraphSketch`).  The marker is used by `serialize`
-/// to produce a correctly-typed versioned base64 string.
 #[derive(Derivative)]
 #[derivative(Debug)]
-pub struct MergeableGraphSketch<T: StrongHash, S: TypedSketch> {
+pub struct MergeableGraphSketch<T: StrongHash> {
     version: SketchVersion,
     #[derivative(Debug = "ignore", PartialEq = "ignore", Hash = "ignore")]
-    sketch: Arc<S>,
+    sketch: Arc<Sketch>,
     #[derivative(Debug = "ignore", PartialEq = "ignore", Hash = "ignore")]
-    _phantom: PhantomData<fn(T) -> S>,
+    _phantom: PhantomData<fn(T)>,
 }
 
-// Manual impl because Allocative derive adds S: Allocative bound
-impl<T: StrongHash, S: TypedSketch> Allocative for MergeableGraphSketch<T, S> {
+// Manual impl because Allocative derive adds T: Allocative bound
+impl<T: StrongHash> Allocative for MergeableGraphSketch<T> {
     fn visit<'a, 'b: 'a>(&self, visitor: &'a mut allocative::Visitor<'b>) {
         let mut visitor = visitor.enter_self_sized::<Self>();
         visitor.visit_field(allocative::Key::new("version"), &self.version);
@@ -65,7 +61,7 @@ impl<T: StrongHash, S: TypedSketch> Allocative for MergeableGraphSketch<T, S> {
     }
 }
 
-impl<T: StrongHash, S: TypedSketch> Clone for MergeableGraphSketch<T, S> {
+impl<T: StrongHash> Clone for MergeableGraphSketch<T> {
     fn clone(&self) -> Self {
         Self {
             version: self.version,
@@ -75,7 +71,7 @@ impl<T: StrongHash, S: TypedSketch> Clone for MergeableGraphSketch<T, S> {
     }
 }
 
-impl<T: StrongHash, S: TypedSketch> PagableSerialize for MergeableGraphSketch<T, S> {
+impl<T: StrongHash> PagableSerialize for MergeableGraphSketch<T> {
     fn pagable_serialize(&self, serializer: &mut dyn PagableSerializer) -> pagable::Result<()> {
         self.version.pagable_serialize(serializer)?;
         self.sketch
@@ -86,13 +82,13 @@ impl<T: StrongHash, S: TypedSketch> PagableSerialize for MergeableGraphSketch<T,
     }
 }
 
-impl<'de, T: StrongHash, S: TypedSketch> PagableDeserialize<'de> for MergeableGraphSketch<T, S> {
+impl<'de, T: StrongHash> PagableDeserialize<'de> for MergeableGraphSketch<T> {
     fn pagable_deserialize<D: PagableDeserializer<'de> + ?Sized>(
         deserializer: &mut D,
     ) -> pagable::Result<Self> {
         let version = SketchVersion::pagable_deserialize(deserializer)?;
         let registers: Vec<u16> = PagableDeserialize::pagable_deserialize(deserializer)?;
-        let sketch = Arc::new(S::from_recommended_registers(registers));
+        let sketch = Arc::new(Sketch::from_recommended_registers(registers));
         Ok(Self {
             version,
             sketch,
@@ -101,23 +97,23 @@ impl<'de, T: StrongHash, S: TypedSketch> PagableDeserialize<'de> for MergeableGr
     }
 }
 
-impl<T: StrongHash, S: TypedSketch> Dupe for MergeableGraphSketch<T, S> {}
+impl<T: StrongHash> Dupe for MergeableGraphSketch<T> {}
 
-impl<T: StrongHash, S: TypedSketch> PartialEq for MergeableGraphSketch<T, S> {
+impl<T: StrongHash> PartialEq for MergeableGraphSketch<T> {
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
             && self.sketch.inner().get_registers() == other.sketch.inner().get_registers()
     }
 }
 
-impl<T: StrongHash, S: TypedSketch> Eq for MergeableGraphSketch<T, S> {}
+impl<T: StrongHash> Eq for MergeableGraphSketch<T> {}
 
-impl<T: StrongHash, S: TypedSketch> MergeableGraphSketch<T, S> {
+impl<T: StrongHash> MergeableGraphSketch<T> {
     pub(crate) fn new(
         version: SketchVersion,
         sketcher: SetSketcher<UseStrongHashing<T>, Blake3StrongHasher>,
     ) -> Self {
-        let sketch = Arc::new(S::from_inner(sketcher.into_sketch()));
+        let sketch = Arc::new(Sketch::from_inner(sketcher.into_sketch()));
         Self {
             version,
             sketch,
@@ -164,7 +160,7 @@ pub(crate) enum SketchVersion {
 pub(crate) static DEFAULT_SKETCH_VERSION: SketchVersion = SketchVersion::V1;
 
 impl SketchVersion {
-    pub(crate) fn create_sketcher<T: StrongHash, S: TypedSketch>(self) -> VersionedSketcher<T, S> {
+    pub(crate) fn create_sketcher<T: StrongHash>(self) -> VersionedSketcher<T> {
         let sketcher = match self {
             Self::V1 => SetSketcher::new(
                 SetSketchParams::recommended(),
@@ -175,18 +171,16 @@ impl SketchVersion {
         VersionedSketcher {
             version: self,
             sketcher,
-            _phantom: PhantomData,
         }
     }
 }
 
-pub(crate) struct VersionedSketcher<T: StrongHash, S: TypedSketch> {
+pub(crate) struct VersionedSketcher<T: StrongHash> {
     version: SketchVersion,
     sketcher: SetSketcher<UseStrongHashing<T>, Blake3StrongHasher>,
-    _phantom: PhantomData<fn() -> S>,
 }
 
-impl<T: StrongHash, S: TypedSketch> Sketcher<T> for VersionedSketcher<T, S> {
+impl<T: StrongHash> Sketcher<T> for VersionedSketcher<T> {
     fn sketch(&mut self, t: &T) {
         self.sketcher.sketch(UseStrongHashing::ref_cast(t));
     }
@@ -211,12 +205,12 @@ impl<T, S: Sketcher<T>> Sketcher<T> for Option<S> {
     }
 }
 
-impl<T: StrongHash, S: TypedSketch> VersionedSketcher<T, S> {
-    pub(crate) fn into_mergeable_graph_sketch(self) -> MergeableGraphSketch<T, S> {
+impl<T: StrongHash> VersionedSketcher<T> {
+    pub(crate) fn into_mergeable_graph_sketch(self) -> MergeableGraphSketch<T> {
         MergeableGraphSketch::new(self.version, self.sketcher)
     }
 
-    pub(crate) fn merge(&mut self, other: &MergeableGraphSketch<T, S>) -> buck2_error::Result<()> {
+    pub(crate) fn merge(&mut self, other: &MergeableGraphSketch<T>) -> buck2_error::Result<()> {
         if self.version == other.version {
             self.sketcher.merge(&other.sketch.inner());
             Ok(())

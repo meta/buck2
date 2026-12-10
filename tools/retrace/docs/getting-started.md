@@ -41,7 +41,8 @@ bar name.
   longest and its failed actions, and the what-if scenarios.
 
 **Help → Parts of the window, and keys** names every part of the window and
-lists what the mouse and the keys do; the `?` key opens it too. **Help → Stage
+lists what the mouse and the keys do; the `?` key opens it too. The **View**
+menu has what the timeline does at a key, each with its key beside it. **Help → Stage
 glossary** says what each stage of an action means.
 
 ## Make it yours

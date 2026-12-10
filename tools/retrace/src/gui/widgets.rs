@@ -216,9 +216,9 @@ pub fn popup(
                 ctx.data_mut(|d| d.insert_temp(gen_id, generation + 1));
             }
             if !ctx.egui_wants_keyboard_input()
-                && ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape))
+                && ctx.input(|i| super::keys::ViewAct::CloseEveryPopup.is_pressed(i))
             {
-                ctx.data_mut(|d| d.insert_temp(close_all_req_id(), true));
+                ask_close_all(ctx);
             }
         });
     } else {
@@ -255,6 +255,11 @@ pub fn popup(
 /// while it is in front, so the root viewport never sees the press.
 fn close_all_req_id() -> egui::Id {
     egui::Id::new("close_all_popups")
+}
+
+/// Asks for every popup to be closed: the window does it the next time it is drawn.
+pub fn ask_close_all(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(close_all_req_id(), true));
 }
 
 /// Takes the pending "close every popup" request, if one was raised.

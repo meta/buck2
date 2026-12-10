@@ -281,7 +281,7 @@ pub fn close(ctx: &egui::Context) {
 /// the Help window itself, and either way it is used up here.
 pub fn close_on_shift_escape(ctx: &egui::Context) -> bool {
     let pressed = widgets::take_close_all(ctx)
-        | ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape));
+        | ctx.input(|i| super::keys::ViewAct::CloseEveryPopup.is_pressed(i));
     if pressed {
         close(ctx);
     }
@@ -306,7 +306,10 @@ pub fn menu(ui: &mut egui::Ui, app: Option<&mut Ready>) {
     };
     pages_of(ui, Part::Start);
     if let Some(app) = app {
-        if ui.button("Parts of the window, and keys  ?").clicked() {
+        // its key beside it, in the ink of the item's name, as in the View menu
+        let key = egui::RichText::new("?").color(ui.visuals().widgets.inactive.text_color());
+        let parts = egui::Button::new("Parts of the window, and keys").shortcut_text(key);
+        if ui.add(parts).clicked() {
             app.panels.help = true;
             ui.close();
         }

@@ -439,7 +439,7 @@ fn command_only_profile_is_main_content_without_action_controls() {
     h.run();
     h.get_by_label("Help").click();
     h.run();
-    h.get_by_label("Parts of the window, and keys  ?").click();
+    h.get_by_label("Parts of the window, and keys ?").click();
     h.run();
     assert!(h.state().panels.help);
 }
@@ -1253,7 +1253,7 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
     h.run();
     let y = [
         "Getting started",
-        "Parts of the window, and keys  ?",
+        "Parts of the window, and keys ?",
         "Stage glossary",
         "Overview",
         "Input",
@@ -1284,7 +1284,7 @@ fn the_keys_and_the_stage_glossary_open_from_the_help_menu() {
     view.get_by_label_contains("Find action");
     assert!(view.query_by_label("Stage glossary").is_none());
     assert!(
-        view.query_by_label("Parts of the window, and keys  ?")
+        view.query_by_label("Parts of the window, and keys ?")
             .is_none()
     );
 
@@ -1294,7 +1294,7 @@ fn the_keys_and_the_stage_glossary_open_from_the_help_menu() {
     // a popup inside the main window can lie over the menu bar, so the first is closed
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
     h.run();
-    choose_help(&mut h, "Parts of the window, and keys  ?");
+    choose_help(&mut h, "Parts of the window, and keys ?");
     assert!(h.state().panels.help);
 }
 
@@ -3344,7 +3344,7 @@ fn the_window_with_no_command_has_the_help_menu() {
     h.get_by_label("Getting started");
     assert!(h.query_by_label("Stage glossary").is_none());
     assert!(
-        h.query_by_label("Parts of the window, and keys  ?")
+        h.query_by_label("Parts of the window, and keys ?")
             .is_none()
     );
     h.get_by_label("About retrace").click();
@@ -4440,6 +4440,394 @@ fn a_checkout_with_nothing_but_housekeeping_says_so() {
     input.type_text("stale");
     settle(&mut h);
     h.get_by_label_contains("clean-stale, 4e5f6071");
+}
+
+/// The timeline of the chain fixture, zoomed in and with taller rows, so that fitting it again
+/// is seen.
+fn zoomed_timeline() -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.key_press(egui::Key::Plus);
+    h.key_press(egui::Key::CloseBracket);
+    h.run();
+    h
+}
+
+/// What a screen reader, and a test, calls an item of the View menu: its name, then its key.
+fn view_item(act: gui::keys::ViewAct) -> String {
+    format!("{} {}", act.name(), act.key())
+}
+
+/// What of the timeline its keys move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TimelineView {
+    /// How much time a point across stands for: less of it is a closer look.
+    time_per_point: f64,
+    left: f64,
+    row_height: f32,
+    scroll: f32,
+    outlined: bool,
+}
+
+fn timeline_view(h: &egui_kittest::Harness<'_, gui::Ready>) -> TimelineView {
+    let app = h.state();
+    TimelineView {
+        time_per_point: app.upp,
+        left: app.t_left,
+        row_height: app.row_h,
+        scroll: app.scroll,
+        outlined: app.cp_on,
+    }
+}
+
+/// The View menu offers what the timeline does at a key: each of its items leaves the timeline
+/// as its key does.
+#[test]
+fn the_view_menu_does_what_the_timelines_keys_do() {
+    use gui::keys::ViewAct;
+    let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    // each with what it does to the timeline: `(before, after)`
+    type Does = fn(TimelineView, TimelineView) -> bool;
+    let closer: Does = |before, after| after.time_per_point < before.time_per_point;
+    let further: Does = |before, after| after.time_per_point > before.time_per_point;
+    let taller: Does = |before, after| after.row_height > before.row_height;
+    let shorter: Does = |before, after| after.row_height < before.row_height;
+    let fits_time: Does = |before, after| {
+        after.time_per_point > before.time_per_point
+            && after.left == 0.0
+            && after.row_height == before.row_height
+    };
+    let fits_all: Does = |before, after| {
+        after.time_per_point > before.time_per_point
+            && after.left == 0.0
+            && after.row_height == gui::canvas::ROW_H_MAX
+            && after.row_height != before.row_height
+            && after.scroll == 0.0
+    };
+    let outlines: Does = |before, after| after.outlined != before.outlined;
+    for (act, modifiers, key, does) in [
+        (ViewAct::ZoomIn, plain, egui::Key::Plus, closer),
+        (ViewAct::ZoomOut, plain, egui::Key::Minus, further),
+        (ViewAct::TallerRows, plain, egui::Key::CloseBracket, taller),
+        (ViewAct::ShorterRows, plain, egui::Key::OpenBracket, shorter),
+        (ViewAct::FitTime, plain, egui::Key::F, fits_time),
+        (ViewAct::FitAll, shift, egui::Key::F, fits_all),
+        (ViewAct::OutlineCriticalPath, plain, egui::Key::C, outlines),
+    ] {
+        let mut by_key = zoomed_timeline();
+        let before = timeline_view(&by_key);
+        by_key.key_press_modifiers(modifiers, key);
+        by_key.run();
+        let after = timeline_view(&by_key);
+        assert!(
+            does(before, after),
+            "{act:?} by its key: {before:?} became {after:?}"
+        );
+
+        let mut by_menu = zoomed_timeline();
+        assert_eq!(timeline_view(&by_menu), before);
+        by_menu.get_by_label("View").click();
+        by_menu.run();
+        by_menu.get_by_label(&view_item(act)).click();
+        by_menu.run();
+        assert_eq!(timeline_view(&by_menu), timeline_view(&by_key), "{act:?}");
+    }
+}
+
+/// The View menu steps through the matches of Find and goes back, as the keys do.
+#[test]
+fn the_view_menu_steps_through_find_matches_and_goes_back() {
+    use gui::keys::ViewAct;
+    let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    // three matches of a Find, and an action that was selected before
+    let with_matches = || {
+        let mut app = ready_over("chain");
+        app.match_list = vec![0, 2, 4];
+        app.hist.push(3);
+        let mut h = harness(app);
+        h.run();
+        h
+    };
+    for (act, modifiers, key, selected) in [
+        (ViewAct::NextMatch, plain, egui::Key::N, 2),
+        (ViewAct::PreviousMatch, shift, egui::Key::N, 4),
+        (ViewAct::Back, plain, egui::Key::Backspace, 3),
+    ] {
+        let mut by_key = with_matches();
+        by_key.key_press_modifiers(modifiers, key);
+        by_key.run();
+        assert_eq!(
+            by_key.state().selected,
+            Some(selected),
+            "{act:?} by its key"
+        );
+
+        let mut by_menu = with_matches();
+        by_menu.get_by_label("View").click();
+        by_menu.run();
+        by_menu.get_by_label(&view_item(act)).click();
+        by_menu.run();
+        assert_eq!(
+            by_menu.state().selected,
+            Some(selected),
+            "{act:?} from the menu"
+        );
+    }
+}
+
+/// Each item of the View menu has its key beside it, and the keys page of Help lists the same
+/// names by the same keys.
+#[test]
+fn the_view_menu_shows_each_key_beside_what_it_does() {
+    use gui::keys::ViewAct;
+    let mut app = ready_over("chain");
+    app.panels.help = true;
+    let mut h = harness(app);
+    h.run();
+    // on the keys page, with the menu shut
+    for act in ViewAct::ALL {
+        h.get_by_label(act.name());
+        assert!(h.query_all_by_label(act.key()).count() >= 1, "{act:?}");
+    }
+    h.state_mut().panels.help = false;
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        h.get_by_label(&view_item(act));
+    }
+    h.get_by_label_contains("Find action\u{2026} ");
+    snapshot(&mut h, "view_menu");
+}
+
+/// An item of the View menu is offered only when what it does can be done.
+#[test]
+fn the_view_menu_offers_only_what_can_be_done() {
+    use gui::keys::ViewAct;
+    let offered = |h: &egui_kittest::Harness<'_, gui::Ready>, act: ViewAct| {
+        !h.get_by_label(&view_item(act))
+            .accesskit_node()
+            .is_disabled()
+    };
+    let outline = ViewAct::OutlineCriticalPath;
+    let close = ViewAct::CloseEveryPopup;
+    let steps = [ViewAct::NextMatch, ViewAct::PreviousMatch];
+    let back = ViewAct::Back;
+    let with_all = || {
+        let mut app = ready_over("chain");
+        app.match_list = vec![0, 2, 4];
+        app.hist.push(3);
+        app
+    };
+
+    // A command with actions and a critical path, matches of a Find and an action that was
+    // selected before: every item.
+    let mut h = harness(with_all());
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert!(offered(&h, act), "{act:?}");
+    }
+
+    // No critical path: nothing to outline.
+    let mut app = with_all();
+    app.cp_set = None;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), act != outline, "{act:?}");
+    }
+
+    // No match of a Find: none to step to.
+    let mut app = with_all();
+    app.match_list.clear();
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), !steps.contains(&act), "{act:?}");
+    }
+
+    // No action was selected before: none to go back to.
+    let mut app = with_all();
+    app.hist.clear();
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), act != back, "{act:?}");
+    }
+
+    // A command with no actions has no timeline, but its popups can still be closed.
+    let mut h = command_only_harness(false);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    for act in ViewAct::ALL {
+        assert_eq!(offered(&h, act), act == close, "{act:?}");
+    }
+}
+
+/// The View menu's item for the outline of the critical path is ticked while the outline is on.
+#[test]
+fn the_view_menu_ticks_the_outline_while_it_is_on() {
+    let item = view_item(gui::keys::ViewAct::OutlineCriticalPath);
+    let ticked = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_label(&item).accesskit_node().toggled()
+    };
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    assert_eq!(ticked(&h), Some(egui::accesskit::Toggled::False));
+    h.get_by_label(&item).click();
+    h.run();
+    assert!(h.state().cp_on, "the item turns the outline on");
+    h.get_by_label("View").click();
+    h.run();
+    assert_eq!(ticked(&h), Some(egui::accesskit::Toggled::True));
+    h.get_by_label(&item).click();
+    h.run();
+    assert!(!h.state().cp_on, "the item turns the outline off again");
+}
+
+/// The Find box names the keys that step through its matches as the View menu shows them.
+#[test]
+fn the_find_box_names_the_keys_that_the_view_menu_shows() {
+    use gui::keys::ViewAct;
+    let keys = format!(
+        "{} / {} cycle",
+        ViewAct::NextMatch.key(),
+        ViewAct::PreviousMatch.key()
+    );
+    let mut app = ready_over("chain");
+    app.find_open = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label(&format!("type to match action names; {keys} matches"));
+
+    let app = h.state_mut();
+    app.filter = app.tr.names[app.tr.acts[0].name as usize].clone();
+    app.apply_filter();
+    h.run();
+    h.get_by_label_contains(&format!("Enter jumps to the first, {keys}"));
+}
+
+/// The timeline's keys with what each press could change: three matches of a Find, an action
+/// that was selected before, and a timeline that is zoomed in.
+fn timeline_with_something_for_every_key() -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = zoomed_timeline();
+    h.state_mut().match_list = vec![0, 2, 4];
+    h.state_mut().hist.push(3);
+    h.run();
+    h
+}
+
+/// A key that is typed into a box is not also taken by the timeline.
+#[test]
+fn a_key_typed_into_the_find_box_leaves_the_timeline_as_it_is() {
+    let (plain, shift) = (egui::Modifiers::NONE, egui::Modifiers::SHIFT);
+    let mut h = timeline_with_something_for_every_key();
+    h.get_by_label("View").click();
+    h.run();
+    h.get_by_label_contains("Find action\u{2026} ").click();
+    h.run();
+    assert!(
+        h.ctx.memory(|memory| memory.focused().is_some()),
+        "the Find box has the keyboard"
+    );
+    let before = (timeline_view(&h), h.state().selected);
+    for (modifiers, key) in [
+        (plain, egui::Key::Plus),
+        (plain, egui::Key::Minus),
+        (plain, egui::Key::CloseBracket),
+        (plain, egui::Key::OpenBracket),
+        (plain, egui::Key::F),
+        (shift, egui::Key::F),
+        (plain, egui::Key::C),
+        (plain, egui::Key::N),
+        (shift, egui::Key::N),
+        (plain, egui::Key::Backspace),
+    ] {
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+        assert_eq!(
+            (timeline_view(&h), h.state().selected),
+            before,
+            "{modifiers:?} {key:?}"
+        );
+    }
+}
+
+/// Ctrl or Command with F opens Find. It does not also fit the timeline, as F by itself does.
+#[test]
+fn the_key_for_find_does_not_fit_the_timeline() {
+    for held in [egui::Modifiers::COMMAND, egui::Modifiers::CTRL] {
+        let mut h = zoomed_timeline();
+        let before = timeline_view(&h);
+        h.key_press_modifiers(held, egui::Key::F);
+        h.run();
+        assert!(h.state().find_open, "{held:?} with F opens Find");
+        assert_eq!(timeline_view(&h), before, "{held:?}");
+    }
+}
+
+/// A key with Ctrl or Command asks for something else than the timeline's own. Alt is left
+/// alone.
+#[test]
+fn a_key_with_ctrl_or_command_leaves_the_timeline_as_it_is() {
+    for held in [
+        egui::Modifiers::CTRL,
+        egui::Modifiers::COMMAND,
+        egui::Modifiers::MAC_CMD,
+    ] {
+        let mut h = timeline_with_something_for_every_key();
+        let before = (timeline_view(&h), h.state().selected);
+        for key in [
+            egui::Key::CloseBracket,
+            egui::Key::OpenBracket,
+            egui::Key::C,
+            egui::Key::N,
+            egui::Key::Backspace,
+        ] {
+            h.key_press_modifiers(held, key);
+            h.run();
+            assert_eq!(
+                (timeline_view(&h), h.state().selected),
+                before,
+                "{held:?} {key:?}"
+            );
+        }
+    }
+
+    let mut h = timeline_with_something_for_every_key();
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::N);
+    h.run();
+    assert_eq!(h.state().selected, Some(2), "Alt with N");
+}
+
+/// The View menu's last item closes every popup, as Shift+Esc does.
+#[test]
+fn the_view_menu_closes_every_popup() {
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    // Opened under the menu: a popup drawn inside the window lies over the menu bar.
+    h.state_mut().panels.cp = true;
+    h.run();
+    h.get_by_label(&view_item(gui::keys::ViewAct::CloseEveryPopup))
+        .click();
+    h.run();
+    assert!(
+        !h.state().panels.cp,
+        "the Critical Path popup is still open"
+    );
 }
 
 /// Gives the fixture's run the name of the machine it ran on, as the trace of a real build has.

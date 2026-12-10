@@ -20,6 +20,7 @@ pub mod command_ui;
 pub mod detail_ui;
 pub mod execution_ui;
 pub mod help_menu;
+pub mod keys;
 mod load_pipeline;
 pub mod markdown;
 pub mod open;
@@ -767,6 +768,8 @@ pub struct Ready {
     pub match_cursor: usize,
     /// the Find overlay is open (Cmd/Ctrl+F, View menu)
     pub find_open: bool,
+    /// What the View menu asked of the timeline since the timeline was last drawn.
+    pub view_acts: Vec<keys::ViewAct>,
     /// focus the Find input on the frame it opens
     pub find_focus: bool,
     // ---- lazily built render data ----
@@ -1035,6 +1038,7 @@ impl Ready {
             match_list: Vec::new(),
             match_cursor: 0,
             find_open: false,
+            view_acts: Vec::new(),
             find_focus: false,
             minimap: None,
             conc: Vec::new(),
@@ -2172,7 +2176,7 @@ impl eframe::App for App {
 }
 
 /// The Find overlay: the input that feeds the existing match set
-/// (`filter` / `match_list`, navigated by n/N). Cmd/Ctrl+F and the View
+/// (`filter` / `match_list`, navigated by N / Shift+N). Cmd/Ctrl+F and the View
 /// menu open it, Esc closes it and keeps the selection.
 fn show_find(app: &mut Ready, ctx: &egui::Context) {
     app.poll_digest_index(ctx);
@@ -2230,14 +2234,20 @@ fn show_find(app: &mut Ready, ctx: &egui::Context) {
                         }
                     }
                 });
+                // by the keys the View menu shows for them
+                let cycle = format!(
+                    "{} / {} cycle",
+                    keys::ViewAct::NextMatch.key(),
+                    keys::ViewAct::PreviousMatch.key()
+                );
                 ui.label(
                     egui::RichText::new(if app.filter.is_empty() {
-                        "type to match action names; n / N cycle matches".to_owned()
+                        format!("type to match action names; {cycle} matches")
                     } else if app.match_list.is_empty() {
                         "no matches".to_owned()
                     } else {
                         format!(
-                            "{} matches \u{2014} Enter jumps to the first, n / N cycle",
+                            "{} matches \u{2014} Enter jumps to the first, {cycle}",
                             humanize::count(app.match_list.len() as u64)
                         )
                     })
@@ -2331,8 +2341,8 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     // Both halves of ⇧Esc land here: the root viewport only sees the press
     // while the main window has OS keyboard focus, so a popup in front
     // raises the same request from its own viewport.
-    let close_all = widgets::take_close_all(ctx)
-        | ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape));
+    let close_all =
+        widgets::take_close_all(ctx) | ctx.input(|i| keys::ViewAct::CloseEveryPopup.is_pressed(i));
     if close_all {
         app.close_all_popups();
         help_menu::close(ctx);
@@ -2713,16 +2723,65 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 } else {
                     "Ctrl+F"
                 };
+                let timeline = app.command_view.actions.is_some();
+                // A key beside an item is in the ink of the item's name: the fainter ink that
+                // a menu gives it by default is hard to read.
+                let ink = ui.visuals().widgets.inactive.text_color();
+                let key = |key: &str| egui::RichText::new(key).color(ink);
                 if ui
                     .add_enabled(
-                        app.command_view.actions.is_some(),
-                        egui::Button::new(format!("Find action\u{2026}  {chord}")),
+                        timeline,
+                        egui::Button::new("Find action\u{2026}").shortcut_text(key(chord)),
                     )
                     .clicked()
                 {
                     app.find_open = true;
                     app.find_focus = true;
                     ui.close();
+                }
+                ui.separator();
+                // what the timeline does at a key, each with its key beside it
+                for act in keys::ViewAct::ALL {
+                    let offered = match act {
+                        keys::ViewAct::CloseEveryPopup => true,
+                        keys::ViewAct::OutlineCriticalPath => timeline && app.cp_set.is_some(),
+                        keys::ViewAct::NextMatch | keys::ViewAct::PreviousMatch => {
+                            timeline && !app.match_list.is_empty()
+                        }
+                        keys::ViewAct::Back => timeline && !app.hist.is_empty(),
+                        _ => timeline,
+                    };
+                    let clicked = match act {
+                        // ticked while the outline is on
+                        keys::ViewAct::OutlineCriticalPath => {
+                            let mut outlined = app.cp_on && app.cp_set.is_some();
+                            let item = egui::Checkbox::new(
+                                &mut outlined,
+                                (act.name(), egui::Atom::grow(), key(act.key())),
+                            );
+                            // as far from the edge of the menu as a button keeps its key
+                            let edge = ui.spacing().button_padding.x
+                                - ui.visuals().widgets.inactive.bg_stroke.width;
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    right: edge.round() as i8,
+                                    ..Default::default()
+                                })
+                                .show(ui, |ui| ui.add_enabled(offered, item).clicked())
+                                .inner
+                        }
+                        _ => {
+                            let item = egui::Button::new(act.name()).shortcut_text(key(act.key()));
+                            ui.add_enabled(offered, item).clicked()
+                        }
+                    };
+                    if clicked {
+                        match act {
+                            keys::ViewAct::CloseEveryPopup => widgets::ask_close_all(ui.ctx()),
+                            _ => app.view_acts.push(act),
+                        }
+                        ui.close();
+                    }
                 }
             });
             if app.command_view.actions.is_none() {
@@ -4206,6 +4265,7 @@ mod tests {
         ("gui/detail_ui.rs", include_str!("gui/detail_ui.rs")),
         ("gui/execution_ui.rs", include_str!("gui/execution_ui.rs")),
         ("gui/help_menu.rs", include_str!("gui/help_menu.rs")),
+        ("gui/keys.rs", include_str!("gui/keys.rs")),
         ("gui/markdown.rs", include_str!("gui/markdown.rs")),
         // the Help menu's pages
         ("README.md", include_str!("../README.md")),

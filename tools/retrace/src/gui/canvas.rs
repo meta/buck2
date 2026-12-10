@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::Ready;
+use super::keys::ViewAct;
 use super::load_full;
 use super::widgets;
 use super::widgets::fail_color;
@@ -715,6 +716,8 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
             );
             let mut jump = 0isize;
             let mut back = false;
+            // what the View menu asked for since the last frame, and then what the keys ask
+            let mut acts = std::mem::take(&mut app.view_acts);
             let typing = ctx.egui_wants_keyboard_input() && ctx.memory(|m| m.focused().is_some());
             ui.input(|i| {
                 // Every timeline binding is a bare character, and the Find
@@ -724,37 +727,7 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 if typing {
                     return;
                 }
-                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                    app.zoom_at(1.6, width / 2.0);
-                }
-                if i.key_pressed(egui::Key::Minus) {
-                    app.zoom_at(1.0 / 1.6, width / 2.0);
-                }
-                // the vertical pair: `+`/`-` stretch time, `]`/`[`
-                // stretch the lanes. Anchored at the middle of the lane
-                // area so the rows under the eye stay put.
-                if i.key_pressed(egui::Key::CloseBracket) {
-                    app.zoom_rows_at(1.3, view_h / 2.0);
-                }
-                if i.key_pressed(egui::Key::OpenBracket) {
-                    app.zoom_rows_at(1.0 / 1.3, view_h / 2.0);
-                }
-                if i.key_pressed(egui::Key::F) {
-                    app.t_left = 0.0;
-                    app.upp = app.tr.span as f64 / f64::from(width.max(100.0));
-                }
-                // ⇧F fits vertically too: the row height that puts every
-                // lane on screen at once, floored so the bars stay
-                // visible on a 57k-lane trace rather than collapsing to
-                // nothing.
-                if i.key_pressed(egui::Key::F) && i.modifiers.shift {
-                    app.scroll = 0.0;
-                    app.row_h =
-                        (view_h / app.tr.lanes.len().max(1) as f32).clamp(ROW_H_MIN, ROW_H_MAX);
-                }
-                if i.key_pressed(egui::Key::C) && app.cp_set.is_some() {
-                    app.cp_on = !app.cp_on;
-                }
+                acts.extend(ViewAct::pressed(i));
                 // `key_pressed` ignores modifiers, so without the carve-out
                 // the ⇧Esc that closes every popup would also drop the
                 // selection the popups were opened from.
@@ -765,12 +738,6 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                 }
                 if i.key_pressed(egui::Key::Questionmark) || i.key_pressed(egui::Key::Slash) {
                     app.panels.help = true;
-                }
-                if i.key_pressed(egui::Key::N) {
-                    jump = if i.modifiers.shift { -1 } else { 1 };
-                }
-                if i.key_pressed(egui::Key::Backspace) {
-                    back = true;
                 }
                 if i.key_pressed(egui::Key::ArrowLeft) {
                     app.t_left -= app.upp * width as f64 / 3.0;
@@ -785,6 +752,39 @@ pub fn show_canvas(app: &mut Ready, root: &mut egui::Ui, nav: Option<usize>) {
                     app.scroll += app.row_h * 6.0;
                 }
             });
+            for act in acts {
+                match act {
+                    ViewAct::ZoomIn => app.zoom_at(1.6, width / 2.0),
+                    ViewAct::ZoomOut => app.zoom_at(1.0 / 1.6, width / 2.0),
+                    // the vertical pair: `+`/`-` stretch time, `]`/`[` stretch the lanes.
+                    // Anchored at the middle of the lane area so the rows under the eye stay
+                    // put.
+                    ViewAct::TallerRows => app.zoom_rows_at(1.3, view_h / 2.0),
+                    ViewAct::ShorterRows => app.zoom_rows_at(1.0 / 1.3, view_h / 2.0),
+                    ViewAct::FitTime | ViewAct::FitAll => {
+                        app.t_left = 0.0;
+                        app.upp = app.tr.span as f64 / f64::from(width.max(100.0));
+                        // fits vertically too: the row height that puts every lane on screen
+                        // at once, floored so the bars stay visible on a 57k-lane trace rather
+                        // than collapsing to nothing
+                        if act == ViewAct::FitAll {
+                            app.scroll = 0.0;
+                            app.row_h = (view_h / app.tr.lanes.len().max(1) as f32)
+                                .clamp(ROW_H_MIN, ROW_H_MAX);
+                        }
+                    }
+                    ViewAct::OutlineCriticalPath => {
+                        if app.cp_set.is_some() {
+                            app.cp_on = !app.cp_on;
+                        }
+                    }
+                    ViewAct::NextMatch => jump = 1,
+                    ViewAct::PreviousMatch => jump = -1,
+                    ViewAct::Back => back = true,
+                    // the window closes its popups itself
+                    ViewAct::CloseEveryPopup => {}
+                }
+            }
             if jump != 0 {
                 app.jump_match(jump, width, view_h);
             }

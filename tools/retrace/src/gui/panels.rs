@@ -1651,23 +1651,15 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                     .num_columns(2)
                     .striped(true)
                     .show(ui, |ui| {
-                        for (k, d) in [
+                        let gestures = [
                             ("drag", "pan"),
                             ("scroll / two-finger swipe", "pan vertically / horizontally"),
                             ("\u{21e7}scroll", "pan horizontally (either scroll axis)"),
                             (
-                                "Ctrl+Shift+scroll, Cmd+scroll, pinch, or +/-",
+                                "Ctrl+Shift+scroll, Cmd+scroll or pinch",
                                 "zoom time, at the cursor",
                             ),
-                            (
-                                "Ctrl+scroll or ] / [",
-                                "taller / shorter lane rows, at the cursor",
-                            ),
-                            ("f", "fit the whole trace across the width"),
-                            (
-                                "\u{21e7}f",
-                                "fit its height too \u{2014} every lane on screen",
-                            ),
+                            ("Ctrl+scroll", "taller / shorter lane rows, at the cursor"),
                             (
                                 "right-click overview \u{25b8} Reset view",
                                 "fit time, restore lane height and scroll to the top",
@@ -1676,15 +1668,16 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 "Cmd/Ctrl+F",
                                 "find an action by name, or paste a digest prefix",
                             ),
-                            ("n / N", "next / previous Find match"),
                             ("left / right", "pan by a third of a screen"),
                             ("up / down", "scroll lanes"),
-                            ("c", "toggle critical-path outline"),
-                            ("Backspace", "back to the previously selected action"),
                             ("Esc", "clear selection / close menu"),
-                            ("\u{21e7}Esc", "close every popup"),
                             ("? or /", "this window"),
-                        ] {
+                        ];
+                        // then the keys of the View menu, as the menu has them
+                        let keys = super::keys::ViewAct::ALL
+                            .iter()
+                            .map(|act| (act.key(), act.name()));
+                        for (k, d) in gestures.into_iter().chain(keys) {
                             ui.label(egui::RichText::new(k).monospace().strong());
                             ui.label(d);
                             ui.end_row();

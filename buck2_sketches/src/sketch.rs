@@ -149,9 +149,9 @@ impl Sketch {
             .approx_proportion_not_included(other.comparable_to(self.version))
     }
 
-    /// Returns the cardinality estimate as an `i64`, truncating toward zero.
+    /// The [`cardinality`](Self::cardinality), truncated toward zero.
     pub fn get_size_approx(&self) -> i64 {
-        self.sketch.get_size_approx()
+        self.cardinality() as i64
     }
 }
 

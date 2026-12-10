@@ -206,11 +206,6 @@ impl SetSketch {
             });
         CONF_INTERVALS[p_a][p_i]
     }
-
-    /// Returns the cardinality estimate as an `i64`, truncating toward zero.
-    pub fn get_size_approx(&self) -> i64 {
-        self.cardinality() as i64
-    }
 }
 
 /// For a set of Bernoulli samples with `s` successes and `f` failures, returns a confidence

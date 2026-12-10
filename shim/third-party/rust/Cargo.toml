@@ -26,7 +26,7 @@ test = false
 [dependencies]
 annotate-snippets = "0.12.17"
 anstyle-parse = "1.0.0"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 anymap3 = "1.1.0"
 arc-swap = { version = "1.9.4", features = ["weak"] }
 argfile = "1.0.0"
@@ -50,11 +50,11 @@ buck-resources = "1"
 bumpalo = { version = "3.20.3", features = ["allocator_api", "collections"] }
 bytemuck = { version = "1.25", features = ["const_zeroed", "derive", "min_const_generics", "must_cast", "nightly_portable_simd", "nightly_stdsimd"] }
 byteorder = "1.5"
-bytes = { version = "1.12.1", features = ["serde"] }
+bytes = { version = "1.12.2", features = ["serde"] }
 bytesize = "2.7.0"
 chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
-clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 common-path = "1.0.0"
 compact_str = { version = "0.10.0", features = ["serde"] }
 console = "0.16.4"
@@ -162,7 +162,7 @@ plist = "1.10.3"
 postcard = { version = "1.0.8", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
-prost = { version = "0.14.4", default-features = false }
+prost = { version = "0.14.6", default-features = false }
 prost-build = { version = "0.14.4", features = ["cleanup-markdown"] }
 prost-types = { version = "0.14.4", features = ["std"], default-features = false }
 protoc-bin-vendored = "3.3.0"
@@ -263,7 +263,7 @@ winapi = { version = "0.3", features = ["everything", "std"] }
 x509-parser = "0.18.1"
 xattr = "1.7.0"
 zip = { version = "9.4.1", features = ["aes-crypto", "bzip2", "deflate", "time"], default-features = false }
-zstd = { version = "0.14.3", features = ["experimental", "zstdmt"] }
+zstd = { version = "0.14.5", features = ["experimental", "zstdmt"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Environment", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_Rpc", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_TpmBaseServices", "Win32_UI_Shell"] }

@@ -12,7 +12,7 @@ license.workspace = true
 
 [dependencies]
 allocative_derive.workspace = true
-anyhow = { version = "1.0.104", optional = true }
+anyhow = { version = "1.0.105", optional = true }
 bumpalo = { version = "3.20.3", optional = true }
 compact_str = { version = "0.10.0", optional = true }
 ctor.workspace = true

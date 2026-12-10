@@ -54,6 +54,18 @@ object Ksp2Runner {
   private const val KSP_GENERATED_OUT_PATH_OPTION =
       "com.facebook.buck.kotlin.ksp_generated_out_path"
   private const val INSIDE_RE_WORKER_ENV = "INSIDE_RE_WORKER"
+  private const val IDE_PROPAGATE_CONTEXT_PROPERTY = "ide.propagate.context"
+
+  init {
+    // KSP2's embedded IntelliJ platform propagates thread contexts unless this is false, and
+    // that path requires kotlinx.coroutines.internal.intellij.IntellijCoroutines, which this
+    // runtime does not bundle. Set it in static initialization before KSP2 reads it in Holder.
+    disableIdeContextPropagation()
+  }
+
+  private fun disableIdeContextPropagation() {
+    System.setProperty(IDE_PROPAGATE_CONTEXT_PROPERTY, "false")
+  }
 
   private val PROCESSORS_USING_FINAL_ROUND_PLACEHOLDER = setOf(
       "KSP:com.facebook.annotationprocessors.inject.ksp.InjectorKspProcessorProvider",
@@ -97,6 +109,7 @@ object Ksp2Runner {
 
   /** Executes KSP2 with intermediate files in [workDir] and returns the process exit code. */
   fun execute(argv: Array<String>, workDir: File): Int {
+    disableIdeContextPropagation()
     val parsed = parseArgs(argv)
     val moduleName = parsed.require("module_name")
     return Ksp2Step.onOwnThread("ksp2 $moduleName") { run(parsed, workDir) }

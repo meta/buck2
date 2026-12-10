@@ -141,6 +141,42 @@ def _module_name_for_label(label: Label) -> str:
     parts.append(label.name)
     return ".".join(parts)
 
+def resolve_source_only_abi_ksp_options(
+    source_only_abi_ksp_options: dict[str, list[str]],
+    annotation_processor_properties: AnnotationProcessorProperties | None,
+) -> list[str]:
+    """Resolves toolchain `source_only_abi_ksp_options` for a target's ABI-affecting KSP processors.
+
+    Matches `kotlincd_jar_creator.bzl`'s `_ksp_options` (`KSP:<provider>` -> `["option=value", ...]`),
+    scoped to `abi_affecting_ksp_processors` so non-ABI KSP processors and non-matching targets
+    receive no options and keep unchanged action keys.
+    """
+    if not source_only_abi_ksp_options or annotation_processor_properties == None:
+        return []
+    options = []
+    for ap in abi_affecting_ksp_processors(annotation_processor_properties):
+        for name in ap.processors:
+            options.extend(source_only_abi_ksp_options.get(name, []))
+    return options
+
+def _encode_abi_compiler_plugin_args(
+    kotlin_compiler_plugins: list[(Dependency, dict[str, typing.Any])],
+) -> list[typing.Any]:
+    """Encodes ABI-affecting Kotlin compiler plugins for `rokoko-kosabi`.
+
+    Filters out `KotlinCompilerPluginInfo(does_not_affect_abi = True)` plugins via
+    `abi_affecting_plugins` so non-ABI plugins never enter `kosabi` action inputs.
+    """
+    args = []
+    for plugin, plugin_options in abi_affecting_plugins(kotlin_compiler_plugins):
+        plugin_jar = plugin[DefaultInfo].default_outputs[0]
+        args.append(cmd_args("-Xplugin=", plugin_jar, delimiter = ""))
+        if plugin_options:
+            option_parts = [cmd_args(key, "=", value, delimiter = "") for key, value in plugin_options.items()]
+            args.append("-P")
+            args.append(cmd_args(option_parts, delimiter = ","))
+    return args
+
 def _build_classpath_and_map(
     actions: AnalysisActions,
     identifier: str,
@@ -194,6 +230,8 @@ def _build_kosabi_argfile(
     jdk_home: Artifact | None,
     extra_args: list[typing.Any],
     uses_content_based_paths: bool,
+    kotlin_compiler_plugins: list[(Dependency, dict[str, typing.Any])] = [],
+    track_class_usage_plugin: Artifact | None = None,
 ) -> (Artifact, list[typing.Any]):
     """Writes a kotlinc-style argfile consumed directly by `rokoko-kosabi`."""
     arg_lines = cmd_args(
@@ -223,6 +261,10 @@ def _build_kosabi_argfile(
     arg_lines.add(cmd_args("-classpath=", classpath_args, delimiter = ""))
     if friend_jars:
         arg_lines.add(cmd_args("-Xfriend-paths=", cmd_args(friend_jars, delimiter = ","), delimiter = ""))
+    for plugin_arg in _encode_abi_compiler_plugin_args(kotlin_compiler_plugins):
+        arg_lines.add(plugin_arg)
+    if track_class_usage_plugin != None:
+        arg_lines.add(cmd_args("-Xplugin=", track_class_usage_plugin, delimiter = ""))
     for extra in extra_args:
         arg_lines.add(extra)
     for src in srcs:
@@ -241,6 +283,7 @@ def create_native_kosabi_abi_jar(
     kosabi_binary: RunInfo,
     srcs: list[Artifact],
     compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None,
+    kotlin_compiler_plugins: list[(Dependency, dict[str, typing.Any])] = [],
     bootclasspath_entries: list[Artifact] = [],
     extra_classpaths: list[Artifact] = [],
     friend_jars: list[Artifact] = [],
@@ -255,6 +298,7 @@ def create_native_kosabi_abi_jar(
     extra_kosabi_args: list[typing.Any] = [],
     identifier: str = "source_only_abi",
     track_class_usage: bool = True,
+    track_class_usage_plugin: Artifact | None = None,
     emit_abi_as_dir: bool = True,
     uses_content_based_paths: bool = True,
     output_jar: Artifact | None = None,
@@ -269,11 +313,13 @@ def create_native_kosabi_abi_jar(
     """Creates a Tier 1 `kosabi` action (`native` or `fallback`).
 
     In `native` mode (`fallback_cmd == None`), the action registers zero JDK,
-    `kotlinc`, `kotlincd`, KSP, or compiler plugin JAR inputs. Callers supplying
-    `fallback_cmd` may pass pre-declared `output_jar`, `output_dir`, `dep_file`,
-    and `classpath_jars_tag` (or use `__KOSABI_OUTPUT_JAR__`,
-    `__KOSABI_OUTPUT_DIR__`, and `__KOSABI_DEP_FILE__` placeholders) so the
-    fallback command writes directly to the declared outputs.
+    `kotlinc`, `kotlincd`, KSP, or non-ABI compiler plugin JAR inputs. Class-usage
+    tracking is enabled only when `track_class_usage` is true and
+    `track_class_usage_plugin != None` (matching `kotlincd_jar_creator.bzl`).
+    Callers supplying `fallback_cmd` may pass pre-declared `output_jar`,
+    `output_dir`, `dep_file`, and `classpath_jars_tag` (or use
+    `__KOSABI_OUTPUT_JAR__`, `__KOSABI_OUTPUT_DIR__`, and `__KOSABI_DEP_FILE__`
+    placeholders) so the fallback command writes directly to the declared outputs.
     """
     actions = ctx.actions
     if output_jar == None:
@@ -288,7 +334,11 @@ def create_native_kosabi_abi_jar(
             has_content_based_path = uses_content_based_paths,
         )
 
-    if classpath_jars_tag == None and track_class_usage and compiling_deps != None:
+    effective_track_class_usage = track_class_usage and track_class_usage_plugin != None
+    if not effective_track_class_usage:
+        classpath_jars_tag = None
+        dep_file = None
+    if classpath_jars_tag == None and effective_track_class_usage and compiling_deps != None:
         classpath_jars_tag = actions.artifact_tag()
     if dep_file == None and classpath_jars_tag != None:
         dep_file = actions.declare_output(
@@ -324,6 +374,8 @@ def create_native_kosabi_abi_jar(
         jdk_home = jdk_home,
         extra_args = extra_kosabi_args,
         uses_content_based_paths = uses_content_based_paths,
+        kotlin_compiler_plugins = kotlin_compiler_plugins,
+        track_class_usage_plugin = track_class_usage_plugin if dep_file != None else None,
     )
 
     kosabi_cmd_file = actions.write_json(
@@ -403,12 +455,14 @@ def create_ksp2_native_kosabi_abi_jar(
     srcs: list[Artifact],
     annotation_processor_properties: AnnotationProcessorProperties,
     compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None,
+    kotlin_compiler_plugins: list[(Dependency, dict[str, typing.Any])] = [],
     ksp2_aot_cache: JvmAotCacheInfo | None = None,
     stubgen_binary: RunInfo | None = None,
     bootclasspath_entries: list[Artifact] = [],
     extra_classpaths: list[Artifact] = [],
     friend_jars: list[Artifact] = [],
     ksp_options: list[str] = [],
+    source_only_abi_ksp_options: dict[str, list[str]] = {},
     language_version: str = "2.4",
     api_version: str | None = None,
     jvm_target: str = "11",
@@ -421,6 +475,7 @@ def create_ksp2_native_kosabi_abi_jar(
     extra_kosabi_args: list[typing.Any] = [],
     identifier: str = "source_only_abi",
     track_class_usage: bool = True,
+    track_class_usage_plugin: Artifact | None = None,
     emit_abi_as_dir: bool = True,
     uses_content_based_paths: bool = True,
     output_jar: Artifact | None = None,
@@ -438,6 +493,9 @@ def create_ksp2_native_kosabi_abi_jar(
     remain, delegates straight to zero-JVM `create_native_kosabi_abi_jar`. Otherwise
     orchestrates optional `rokoko-stubgen -> Ksp2Runner(:ksp2_aot) -> rokoko-kosabi`
     inside a single RE action with zero `kotlinc`/`javac`/`JarDirectoryStep` JVM.
+    Forwards toolchain `source_only_abi_ksp_options` (e.g., `ultralight`/`metagen`
+    inert shortcut options, including `skip` mode) for the target's ABI-affecting KSP
+    processors to `Ksp2Runner`.
     """
     filtered_ap_props = source_only_abi_annotation_processor_properties(annotation_processor_properties)
     abi_ksp_processors = abi_affecting_ksp_processors(filtered_ap_props)
@@ -448,6 +506,7 @@ def create_ksp2_native_kosabi_abi_jar(
             kosabi_binary = kosabi_binary,
             srcs = srcs,
             compiling_deps = compiling_deps,
+            kotlin_compiler_plugins = kotlin_compiler_plugins,
             bootclasspath_entries = bootclasspath_entries,
             extra_classpaths = extra_classpaths,
             friend_jars = friend_jars,
@@ -462,6 +521,7 @@ def create_ksp2_native_kosabi_abi_jar(
             extra_kosabi_args = extra_kosabi_args,
             identifier = identifier,
             track_class_usage = track_class_usage,
+            track_class_usage_plugin = track_class_usage_plugin,
             emit_abi_as_dir = emit_abi_as_dir,
             uses_content_based_paths = uses_content_based_paths,
             output_jar = output_jar,
@@ -487,7 +547,11 @@ def create_ksp2_native_kosabi_abi_jar(
             has_content_based_path = uses_content_based_paths,
         )
 
-    if classpath_jars_tag == None and track_class_usage and compiling_deps != None:
+    effective_track_class_usage = track_class_usage and track_class_usage_plugin != None
+    if not effective_track_class_usage:
+        classpath_jars_tag = None
+        dep_file = None
+    if classpath_jars_tag == None and effective_track_class_usage and compiling_deps != None:
         classpath_jars_tag = actions.artifact_tag()
     if dep_file == None and classpath_jars_tag != None:
         dep_file = actions.declare_output(
@@ -523,6 +587,8 @@ def create_ksp2_native_kosabi_abi_jar(
         jdk_home = jdk_home,
         extra_args = extra_kosabi_args,
         uses_content_based_paths = uses_content_based_paths,
+        kotlin_compiler_plugins = kotlin_compiler_plugins,
+        track_class_usage_plugin = track_class_usage_plugin if dep_file != None else None,
     )
 
     # Write Ksp2Runner input list files.
@@ -577,9 +643,10 @@ def create_ksp2_native_kosabi_abi_jar(
         "\n".join(filtered_ap_props.annotation_processor_params) + ("\n" if filtered_ap_props.annotation_processor_params else ""),
         has_content_based_path = uses_content_based_paths,
     )
+    effective_ksp_options = resolve_source_only_abi_ksp_options(source_only_abi_ksp_options, filtered_ap_props) + ksp_options
     ksp_options_file = actions.write(
         "{}/ksp2_ksp_options.txt".format(identifier),
-        "\n".join(ksp_options) + ("\n" if ksp_options else ""),
+        "\n".join(effective_ksp_options) + ("\n" if effective_ksp_options else ""),
         has_content_based_path = uses_content_based_paths,
     )
 
@@ -616,13 +683,13 @@ def create_ksp2_native_kosabi_abi_jar(
         "--ksp_options",
         ksp_options_file,
         "--is_source_only_abi",
-        "--ksp_dep_file",
-        "__KSP2_DEP_FILE__",
         "--generated_sources_zip",
         "__KSP2_GENERATED_ZIP__",
         "--classes_and_resources_output",
         "__KSP2_CLASSES_OUT__",
     )
+    if dep_file != None:
+        ksp2_full_cmd.add("--ksp_dep_file", "__KSP2_DEP_FILE__")
     if no_jdk or jdk_home == None:
         ksp2_full_cmd.add("--no_jdk")
     else:
@@ -757,7 +824,9 @@ def create_kosabi_abi_jar(
     ksp2_aot_cache: JvmAotCacheInfo | None = None,
     stubgen_binary: RunInfo | None = None,
     ksp_options: list[str] = [],
+    source_only_abi_ksp_options: dict[str, list[str]] = {},
     ksp2_jvm_default_mode: str = "all",
+    track_class_usage_plugin: Artifact | None = None,
     fallback_cmd: cmd_args | None = None,
     fallback_env: dict[str, typing.Any] | None = None,
     **kwargs,
@@ -786,6 +855,8 @@ def create_kosabi_abi_jar(
             kosabi_binary = kosabi_binary,
             srcs = srcs,
             compiling_deps = compiling_deps,
+            kotlin_compiler_plugins = kotlin_compiler_plugins,
+            track_class_usage_plugin = track_class_usage_plugin,
             fallback_cmd = fallback_cmd if mode == KosabiMode("fallback") else None,
             fallback_env = fallback_env if mode == KosabiMode("fallback") else None,
             **kwargs,
@@ -805,10 +876,13 @@ def create_kosabi_abi_jar(
         srcs = srcs,
         annotation_processor_properties = annotation_processor_properties,
         compiling_deps = compiling_deps,
+        kotlin_compiler_plugins = kotlin_compiler_plugins,
         ksp2_aot_cache = ksp2_aot_cache,
         stubgen_binary = stubgen_binary,
         ksp_options = ksp_options,
+        source_only_abi_ksp_options = source_only_abi_ksp_options,
         ksp2_jvm_default_mode = ksp2_jvm_default_mode,
+        track_class_usage_plugin = track_class_usage_plugin,
         fallback_cmd = None,
         fallback_env = None,
         **kwargs,

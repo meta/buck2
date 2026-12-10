@@ -239,6 +239,140 @@ class Ksp2RunnerTest {
     )
   }
 
+  @Test
+  fun disablesIdeContextPropagationBeforeKsp2Execution() {
+    // Class initialization of Ksp2Runner sets ide.propagate.context=false immediately.
+    assertEquals("false", System.getProperty("ide.propagate.context"))
+
+    val root = tempFolder.newFolder("ide_ctx")
+    val srcFile = File(root, "Sample.kt").apply { writeText("package com.example\nclass Sample\n") }
+    val processorJar = buildTestProcessorJar(File(root, "processor.jar"), withShortcut = false)
+    val sourcesFile = File(root, "sources.txt").apply { writeText("${srcFile.absolutePath}\n") }
+    val classpathFile = File(root, "classpath.txt").apply { writeText("") }
+    val processorClasspathFile =
+        File(root, "proc_cp.txt").apply { writeText("${processorJar.absolutePath}\n") }
+    val generatedZip = File(root, "out/generated.src.zip")
+    val classesOut = File(root, "out/classes_and_resources")
+    val workDir = File(root, "work").apply { mkdirs() }
+
+    System.clearProperty("ide.propagate.context")
+    try {
+      val rc =
+          Ksp2Runner.execute(
+              arrayOf(
+                  "--module_name",
+                  "com.example.idectx",
+                  "--language_version",
+                  "2.4",
+                  "--sources",
+                  sourcesFile.absolutePath,
+                  "--classpath",
+                  classpathFile.absolutePath,
+                  "--processor_classpath",
+                  processorClasspathFile.absolutePath,
+                  "--generated_sources_zip",
+                  generatedZip.absolutePath,
+                  "--classes_and_resources_output",
+                  classesOut.absolutePath,
+              ),
+              workDir,
+          )
+      assertEquals(0, rc)
+      assertEquals("false", System.getProperty("ide.propagate.context"))
+      val generatedKt = readZipEntries(generatedZip).getValue("com/example/Generated.kt")
+      assertTrue(
+          "ide.propagate.context must be false during KSP2 execution: $generatedKt",
+          "ide.propagate.context=false" in generatedKt,
+      )
+    } finally {
+      System.setProperty("ide.propagate.context", "false")
+    }
+  }
+
+  @Test
+  fun forwardsKspOptionsSkipModeToInertShortcut() {
+    val root = tempFolder.newFolder("shortcut_opt")
+    val srcFile = File(root, "Empty.kt").apply { writeText("package com.example\n") }
+    val processorJar =
+        buildOptionGatedShortcutProcessorJar(File(root, "opt-shortcut-processor.jar"))
+    val sourcesFile = File(root, "sources.txt").apply { writeText("${srcFile.absolutePath}\n") }
+    val classpathFile = File(root, "classpath.txt").apply { writeText("") }
+    val processorClasspathFile =
+        File(root, "proc_cp.txt").apply { writeText("${processorJar.absolutePath}\n") }
+    val kspOptionsFile =
+        File(root, "ksp_options.txt").apply { writeText("com.facebook.metagen.native=skip\n") }
+    val generatedZip = File(root, "out/generated.src.zip")
+    val classesOut = File(root, "out/classes_and_resources")
+    val kspDepFile = File(root, "out/ksp_dep_file.txt")
+    val workDir = File(root, "work").apply { mkdirs() }
+
+    val rc =
+        Ksp2Runner.execute(
+            arrayOf(
+                "--module_name",
+                "com.example.metagen.skip",
+                "--language_version",
+                "2.4",
+                "--sources",
+                sourcesFile.absolutePath,
+                "--classpath",
+                classpathFile.absolutePath,
+                "--processor_classpath",
+                processorClasspathFile.absolutePath,
+                "--ksp_options",
+                kspOptionsFile.absolutePath,
+                "--is_source_only_abi",
+                "--ksp_dep_file",
+                kspDepFile.absolutePath,
+                "--executes_remotely",
+                "--generated_sources_zip",
+                generatedZip.absolutePath,
+                "--classes_and_resources_output",
+                classesOut.absolutePath,
+            ),
+            workDir,
+        )
+
+    assertEquals(0, rc)
+    val zipEntries = readZipEntries(generatedZip)
+    assertEquals(
+        mapOf("com/example/SkipOptGen.kt" to "package com.example\nclass SkipOptGen\n"),
+        zipEntries,
+    )
+  }
+
+  private fun buildOptionGatedShortcutProcessorJar(dest: File): File {
+    val providerClass = FailingIfInvokedProvider::class.java
+    val classesToInclude =
+        listOf(FailingIfInvokedProvider::class.java, OptionGatedSkipShortcut::class.java)
+
+    ZipOutputStream(Files.newOutputStream(dest.toPath())).use { zos ->
+      zos.putNextEntry(ZipEntry("META-INF/services/${SymbolProcessorProvider::class.java.name}"))
+      zos.write("${providerClass.name}\n".toByteArray(StandardCharsets.UTF_8))
+      zos.closeEntry()
+
+      zos.putNextEntry(ZipEntry("META-INF/kotlincd/ksp-inert-shortcut"))
+      zos.write(
+          "provider=${providerClass.name}\nshortcut=${OptionGatedSkipShortcut::class.java.name}\nmode=skip\n"
+              .toByteArray(StandardCharsets.UTF_8),
+      )
+      zos.closeEntry()
+
+      for (clazz in classesToInclude) {
+        val resourcePath = clazz.name.replace('.', '/') + ".class"
+        val bytes =
+            requireNotNull(clazz.classLoader.getResourceAsStream(resourcePath)) {
+                  "missing class bytes for $resourcePath"
+                }
+                .use { it.readBytes() }
+        zos.putNextEntry(ZipEntry(resourcePath))
+        zos.write(bytes)
+        zos.closeEntry()
+      }
+    }
+    return dest
+  }
+
   private fun buildTestProcessorJar(dest: File, withShortcut: Boolean): File {
     val providerClass =
         if (withShortcut) FailingIfInvokedProvider::class.java
@@ -309,6 +443,7 @@ class SampleKspProcessor(private val environment: SymbolProcessorEnvironment) : 
               // generating_abi=${opts["com.facebook.buck.kotlin.generating_abi"]}
               // custom.opt=${opts["custom.opt"]}
               // keep.opt=${opts["keep.opt"]}
+              // ide.propagate.context=${System.getProperty("ide.propagate.context")}
               // files=$files
               class Generated
               """
@@ -355,4 +490,20 @@ object SampleInertShortcut {
           ),
       "depFile" to "jar:file:///fake.jar!/com/example/Used.class\n",
   )
+}
+
+object OptionGatedSkipShortcut {
+  @JvmStatic
+  fun inertOutputs(sources: List<String>, options: Map<String, String>): Map<String, Any> {
+    if (options["com.facebook.metagen.native"] != "skip") {
+      return mapOf("declined" to "option not set to skip")
+    }
+    return mapOf(
+        "outputs" to
+            mapOf(
+                "ksp-kotlin-sources:com/example/SkipOptGen.kt" to
+                    "package com.example\nclass SkipOptGen\n".toByteArray(StandardCharsets.UTF_8),
+            ),
+    )
+  }
 }

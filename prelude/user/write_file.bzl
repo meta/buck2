@@ -57,7 +57,7 @@ registration_spec = RuleRegistrationSpec(
     impl = _impl,
     attrs = buck.labels_arg()
     | buck.contacts_arg()
-    | buck.has_content_based_path_attr()
+    | buck.optional_has_content_based_path_attr()
     | {
         # API based on https://github.com/bazelbuild/bazel-skylib/blob/main/docs/write_file_doc.md.
         "content": attrs.list(

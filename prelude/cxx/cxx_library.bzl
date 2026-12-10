@@ -1578,9 +1578,10 @@ def _get_library_compile_output(
     extra_link_input: list[Artifact],
     supports_stripping: bool,
     has_content_based_path: bool,
+    group_toolchain_info: CxxToolchainInfo | None = None,
 ) -> _CxxLibraryCompileOutput:
     objects = [out.object for out in outs]
-    stripped_objects = _strip_objects(actions, cxx_toolchain_info, outs, supports_stripping, has_content_based_path)
+    stripped_objects = _strip_objects(actions, cxx_toolchain_info, outs, supports_stripping, has_content_based_path, group_toolchain_info)
 
     pch_object_output = [out.pch_object for out in outs if out.pch_object]
 
@@ -1649,6 +1650,10 @@ def cxx_compile_srcs(
     Compile objects we'll need for archives and shared libraries.
     """
 
+    group_toolchain_info = None
+    if impl_params._cxx_exec_group != None and impl_params._cxx_exec_group.cxx_toolchain != None:
+        group_toolchain_info = impl_params._cxx_exec_group.cxx_toolchain[CxxToolchainInfo]
+
     # Create the commands and argsfiles to use for compiling each source file
     compile_cmd_output = create_compile_cmds(
         actions = actions,
@@ -1702,6 +1707,7 @@ def cxx_compile_srcs(
         extra_link_input = impl_params.extra_link_input,
         supports_stripping = impl_params.supports_stripping,
         has_content_based_path = impl_params.use_content_based_paths,
+        group_toolchain_info = group_toolchain_info,
     )
 
     non_pic = None
@@ -2176,7 +2182,12 @@ def _form_library_outputs(
     )
 
 def _strip_objects(
-    actions: AnalysisActions, cxx_toolchain_info: CxxToolchainInfo, outs: list[CxxCompileOutput], supports_stripping: bool, has_content_based_path: bool
+    actions: AnalysisActions,
+    cxx_toolchain_info: CxxToolchainInfo,
+    outs: list[CxxCompileOutput],
+    supports_stripping: bool,
+    has_content_based_path: bool,
+    group_toolchain_info: CxxToolchainInfo | None = None,
 ) -> list[Artifact]:
     """
     Return new objects with debug info stripped.
@@ -2206,7 +2217,11 @@ def _strip_objects(
             continue
         base, ext = paths.split_extension(obj.short_path)
         expect(ext == ".o")
-        stripped_objects.append(strip_debug_info(actions, base + ".stripped.o", obj, cxx_toolchain_info, has_content_based_path = has_content_based_path))
+        stripped_objects.append(
+            strip_debug_info(
+                actions, base + ".stripped.o", obj, cxx_toolchain_info, has_content_based_path = has_content_based_path, group_toolchain_info = group_toolchain_info
+            )
+        )
 
     return stripped_objects
 

@@ -12,6 +12,7 @@ load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
     "CxxToolchainInfo",
     "LinkerType",
+    "MultiArchFatCompile",
 )
 load("@prelude//os_lookup:defs.bzl", "Os", "OsLookup")
 
@@ -373,6 +374,7 @@ def _create_symbols_file_from_script(
     prefer_local: bool,
     weight_percentage: int,
     identifier: [str, None] = None,
+    exec_group = None,
 ) -> Artifact:
     """
     Generate a symbols file from from the given objects and
@@ -397,12 +399,17 @@ def _create_symbols_file_from_script(
         prefer_local = prefer_local,
         weight_percentage = weight_percentage,
         identifier = identifier,
+        exec_group = exec_group,
     )
     return output
 
 def get_undefined_symbols_args(
     ctx: AnalysisContext, name: str, symbol_files: list[Artifact], category: [str, None] = None, identifier: [str, None] = None, prefer_local: bool = False
 ) -> cmd_args:
+    # The argsfile is produced by a host-agnostic shell script (sort/sed over
+    # symbol-name text files), so route it through the fat exec group when
+    # the target opted into one; the output is identical on either host arch.
+    exec_group = MultiArchFatCompile if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) != None else None
     argsfile = create_undefined_symbols_argsfile(
         ctx.actions,
         name,
@@ -410,11 +417,18 @@ def get_undefined_symbols_args(
         category,
         identifier,
         prefer_local,
+        exec_group = exec_group,
     )
     return cmd_args(argsfile, format = "@{}")
 
 def create_undefined_symbols_argsfile(
-    actions: AnalysisActions, name: str, symbol_files: list[Artifact], category: [str, None] = None, identifier: [str, None] = None, prefer_local: bool = False
+    actions: AnalysisActions,
+    name: str,
+    symbol_files: list[Artifact],
+    category: [str, None] = None,
+    identifier: [str, None] = None,
+    prefer_local: bool = False,
+    exec_group = None,
 ) -> Artifact:
     """
     Combine files with sorted lists of symbols names into an argsfile to pass
@@ -433,6 +447,7 @@ LC_ALL=C sort -S 10% -u -m --files0-from="$2.files0.txt" | sed "s/^/-u/" > "$2"
         identifier = identifier,
         prefer_local = prefer_local,
         weight_percentage = 15,  # 10% + a little padding
+        exec_group = exec_group,
     )
 
 def create_undefined_symbols_linker_script(

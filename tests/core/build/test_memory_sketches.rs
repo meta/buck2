@@ -42,13 +42,7 @@ async fn sketch_size(input: String) -> anyhow::Result<f64> {
 
 /// Get the cardinality of a single sketch string.
 async fn get_sketch_cardinality(sketch_str: &str) -> anyhow::Result<f64> {
-    let base64_str = sketch_str.strip_prefix("V1:").with_context(|| {
-        format!(
-            "Unexpected sketch version: {}",
-            sketch_str.chars().take(10).collect::<String>()
-        )
-    })?;
-    sketch_size(base64_str.to_owned()).await
+    sketch_size(sketch_str.to_owned()).await
 }
 
 /// Verify that merged sketch cardinality matches expected value within 10% tolerance.
@@ -57,20 +51,7 @@ async fn get_sketch_cardinality(sketch_str: &str) -> anyhow::Result<f64> {
 ///     sketch_strs: List of sketch strings to merge
 ///     expected: Expected cardinality value
 async fn check_merged_cardinality(sketch_strs: &[&str], expected: f64) -> anyhow::Result<()> {
-    // Remove version prefixes
-    let base64_strs = sketch_strs
-        .iter()
-        .map(|sketch_str| {
-            sketch_str.strip_prefix("V1:").with_context(|| {
-                format!(
-                    "Unexpected sketch version: {}",
-                    sketch_str.chars().take(10).collect::<String>()
-                )
-            })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-
-    let cardinality = sketch_size(base64_strs.join("\n")).await?;
+    let cardinality = sketch_size(sketch_strs.join("\n")).await?;
 
     let tolerance = 0.05;
     let lower_bound = expected * (1.0 - tolerance);

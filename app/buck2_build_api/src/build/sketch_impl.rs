@@ -136,7 +136,7 @@ impl<T: StrongHash> MergeableGraphSketch<T> {
     }
 
     pub fn serialize(&self) -> String {
-        self.sketch.to_base64_versioned()
+        self.sketch.to_base64()
     }
 }
 

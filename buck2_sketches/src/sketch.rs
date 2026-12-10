@@ -25,17 +25,12 @@ impl Sketch {
         &self.0
     }
 
-    /// Decode from a base64 string that may or may not have a version prefix.
+    /// Decodes what [`to_base64`](Self::to_base64) encodes. Both padded and unpadded base64 are
+    /// accepted.
     pub fn from_base64(encoded: &str) -> Result<Self, SketchDecodeError> {
-        match encoded.split_once(':') {
-            Some((_version, data)) => Self::from_unversioned_base64(data),
-            None => Self::from_unversioned_base64(encoded),
-        }
-    }
-
-    /// Decodes base64 of the registers as native-endian `u16`s. Both padded and unpadded base64
-    /// are accepted.
-    fn from_unversioned_base64(data: &str) -> Result<Self, SketchDecodeError> {
+        let (_version, data) = encoded
+            .split_once(':')
+            .ok_or(SketchDecodeError::MissingVersionPrefix)?;
         let params = SetSketchParams::recommended();
         let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
             .decode(data.trim())
@@ -117,16 +112,9 @@ impl Sketch {
         Self(SetSketch::from_recommended_registers(registers))
     }
 
-    /// Decode from a base64 string with a required version prefix (e.g. `"V1:..."`).
-    pub fn decode_base64_versioned(encoded: &str) -> Result<Self, SketchDecodeError> {
-        let (_version, data) = encoded
-            .split_once(':')
-            .ok_or(SketchDecodeError::MissingVersionPrefix)?;
-        Self::from_unversioned_base64(data)
-    }
-
-    /// Encode to a versioned base64 string (e.g. `"V1:<base64_data>"`).
-    pub fn to_base64_versioned(&self) -> String {
+    /// Encodes the sketch as a version, a `:`, and the base64 of the registers as native-endian
+    /// `u16`s, e.g. `"V1:AAAA..."`.
+    pub fn to_base64(&self) -> String {
         let registers = self.0.get_registers();
         let mut res = b"V1:".to_vec();
         let mut enc = base64::write::EncoderWriter::new(

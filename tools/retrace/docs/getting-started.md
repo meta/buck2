@@ -47,13 +47,14 @@ glossary** says what each stage of an action means.
 
 ## Make it yours
 
-- Colours, a colour scheme for people with a colour-vision deficiency and
-  other preferences are read from a settings file: see
-  [Settings](../README.md#settings).
+- **View → Preferences…** sets the color scheme, one of which is for people
+  with a color-vision deficiency, the height of a timeline row, the size limit
+  of the local cache and more. They are kept in a settings file, which sets
+  more than the window does: see [Settings](../README.md#settings).
 - Retrace keeps its conversion of every command it opens, so that opening the
   command again skips the conversion. **Open → Local cache…** shows what is
   kept and removes what is no longer wanted. The cache is held to 10 GiB unless
-  the settings file says otherwise.
+  the Preferences say otherwise.
 - The title bar names the command on screen by its Command ID.
   `retrace --version` and **Help → About retrace** say which build of retrace
   is running: see [Window title and version](../README.md#window-title-and-version).

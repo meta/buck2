@@ -303,11 +303,10 @@ fn limit_text(limit: Option<u64>) -> String {
     match limit {
         Some(limit) => format!(
             "Limit: {}. When a command is opened and the cache is over the limit, the least \
-             recently used commands are removed. To change it, set `max_gb` under `[cache]` in \
-             the settings file; 0 is no limit.",
+             recently used commands are removed. View \u{2192} Preferences changes the limit.",
             size(limit)
         ),
-        None => "No limit: `max_gb` under `[cache]` in the settings file is 0.".to_owned(),
+        None => "No limit. View \u{2192} Preferences sets one.".to_owned(),
     }
 }
 
@@ -740,7 +739,13 @@ mod tests {
     fn the_limit_is_explained_with_how_to_change_it() {
         let limited = limit_text(Some(10 << 30));
         assert!(limited.starts_with("Limit: 10.0 GiB."), "{limited}");
-        assert!(limited.contains("`max_gb` under `[cache]`"), "{limited}");
-        assert!(limit_text(None).starts_with("No limit"));
+        assert!(
+            limited.ends_with("View \u{2192} Preferences changes the limit."),
+            "{limited}"
+        );
+        assert_eq!(
+            limit_text(None),
+            "No limit. View \u{2192} Preferences sets one."
+        );
     }
 }

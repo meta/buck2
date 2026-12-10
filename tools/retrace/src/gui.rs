@@ -25,6 +25,7 @@ mod load_pipeline;
 pub mod markdown;
 pub mod open;
 pub mod panels;
+pub mod prefs_ui;
 pub mod reported_path;
 pub mod rerun_ui;
 pub mod stagebar;
@@ -1028,7 +1029,10 @@ impl Ready {
             t_left: 0.0,
             upp,
             scroll: 0.0,
-            row_h: config::get().appearance.row_height.unwrap_or(11.0),
+            row_h: config::get()
+                .appearance
+                .row_height
+                .unwrap_or(config::BUILTIN_ROW_HEIGHT),
             show_conc: config::get().appearance.concurrency_strip.unwrap_or(true),
             show_gutter: config::get().appearance.lane_gutter.unwrap_or(true),
             cp_on: false,
@@ -1119,6 +1123,31 @@ impl Ready {
         self.find_open = false;
         self.open.close_chooser();
         self.open.cache = None;
+    }
+
+    /// Takes up the settings that a save in the Preferences window changed, of those this
+    /// window was started with. One that the save left alone stays as it is here: a row height
+    /// set with the keys is not put back because another setting was saved.
+    pub fn take_up(&mut self, applied: &prefs_ui::Applied) {
+        let (before, now) = (&applied.before, &applied.now);
+        if now.row_height != before.row_height {
+            // the lane at the top of the view stays at its top
+            self.scroll *= now.row_height / self.row_h.max(0.01);
+            self.row_h = now.row_height;
+        }
+        if now.concurrency_strip != before.concurrency_strip {
+            self.show_conc = now.concurrency_strip;
+        }
+        if now.lane_gutter != before.lane_gutter {
+            self.show_gutter = now.lane_gutter;
+        }
+        if now.popups_inside != before.popups_inside {
+            self.native_popups = !now.popups_inside;
+        }
+        if applied.recolored {
+            // the overview is a picture in the colors that were in use when it was made
+            self.minimap = None;
+        }
     }
 
     /// Open the action-detail popup on act `idx`: re-read its record
@@ -2346,6 +2375,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     if close_all {
         app.close_all_popups();
         help_menu::close(ctx);
+        prefs_ui::close(ctx);
     }
     app.poll_graph();
     app.cascade.poll();
@@ -2488,6 +2518,9 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     open::chooser_window(app, ctx);
     cache_ui::window(app, ctx);
     help_menu::window(ctx, app.native_popups);
+    if let Some(applied) = prefs_ui::window(ctx, app.native_popups) {
+        app.take_up(&applied);
+    }
     if app.command_view.actions.is_none() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
@@ -2783,6 +2816,8 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         ui.close();
                     }
                 }
+                ui.separator();
+                prefs_ui::menu_item(ui);
             });
             if app.command_view.actions.is_none() {
                 ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
@@ -4266,6 +4301,8 @@ mod tests {
         ("gui/execution_ui.rs", include_str!("gui/execution_ui.rs")),
         ("gui/help_menu.rs", include_str!("gui/help_menu.rs")),
         ("gui/keys.rs", include_str!("gui/keys.rs")),
+        ("gui/prefs_ui.rs", include_str!("gui/prefs_ui.rs")),
+        ("prefs.rs", include_str!("prefs.rs")),
         ("gui/markdown.rs", include_str!("gui/markdown.rs")),
         // the Help menu's pages
         ("README.md", include_str!("../README.md")),

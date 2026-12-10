@@ -38,15 +38,20 @@
 //! `[colors.ui]` exactly those in [`UI_COLORS`], so adding a stage or a
 //! window colour makes it configurable with no edit here.
 //!
-//! **Settings are process-wide and installed once.** Only a binary's
-//! startup calls [`install_from_disk`]; nothing else reads the user's
-//! home directory. Tests therefore see [`Settings::builtin`], which is
-//! what keeps the snapshot suite from rendering a developer's personal
-//! palette.
+//! **Settings are process-wide.** A binary's startup calls
+//! [`install_from_disk`], and the Preferences window calls [`replace`] when
+//! the person saves; nothing else reads the user's home directory or
+//! changes the settings in use. Tests therefore see [`Settings::builtin`],
+//! which is what keeps the snapshot suite from rendering a developer's
+//! personal palette.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::PoisonError;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 
@@ -219,8 +224,38 @@ const COLORBLIND_UI: &[(&str, [u8; 3])] = &[
     ("execution_total", CB_BLUISH_GREEN),
 ];
 
-/// The names `[colors] scheme` takes.
-const SCHEMES: [&str; 2] = ["default", "colorblind"];
+/// A ready-made palette, which `[colors] scheme` names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scheme {
+    /// The built-in colours.
+    #[default]
+    Default,
+    /// Hues that stay apart for people with a colour-vision deficiency.
+    Colorblind,
+}
+
+impl Scheme {
+    pub const ALL: [Self; 2] = [Self::Default, Self::Colorblind];
+
+    /// The scheme's name in the settings file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Colorblind => "colorblind",
+        }
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|scheme| scheme.name() == name)
+    }
+
+    fn palette(self) -> Palette {
+        match self {
+            Self::Default => Palette::builtin(),
+            Self::Colorblind => Palette::colorblind(),
+        }
+    }
+}
 
 /// Row-height limits, shared with the ctrl-scroll zoom
 /// (`canvas::ROW_H_MIN`/`ROW_H_MAX` alias these). One pair of numbers, so
@@ -228,6 +263,9 @@ const SCHEMES: [&str; 2] = ["default", "colorblind"];
 /// actually hold.
 pub const ROW_HEIGHT_MIN: f32 = 3.0;
 pub const ROW_HEIGHT_MAX: f32 = 48.0;
+
+/// The height of a timeline row when the config file does not say, in points.
+pub const BUILTIN_ROW_HEIGHT: f32 = 11.0;
 
 /// View defaults. `None` means "the code's own default" — an absent key
 /// and an explicitly-set one are different things, and collapsing them
@@ -284,6 +322,8 @@ pub const BUILTIN_CACHE_MAX_GB: f64 = 10.0;
 /// Everything the config file can say, resolved.
 #[derive(Clone, Debug)]
 pub struct Settings {
+    /// The ready-made palette that [`Settings::palette`] starts from.
+    pub scheme: Scheme,
     pub palette: Palette,
     pub appearance: Appearance,
     pub behavior: Behavior,
@@ -298,6 +338,7 @@ impl Settings {
     /// config file sees.
     pub fn builtin() -> Self {
         Self {
+            scheme: Scheme::default(),
             palette: Palette::builtin(),
             appearance: Appearance::default(),
             behavior: Behavior::default(),
@@ -313,7 +354,8 @@ impl Settings {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileColors {
-    /// A ready-made palette, one of [`SCHEMES`]. Colours set by name are applied over it.
+    /// A ready-made palette, by the name of a [`Scheme`]. Colours set by name are applied over
+    /// it.
     scheme: Option<String>,
     #[serde(default)]
     class: BTreeMap<String, String>,
@@ -395,14 +437,16 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
     let mut s = Settings::builtin();
     let mut warnings = Vec::new();
 
-    match root.colors.scheme.as_deref() {
-        None | Some("default") => {}
-        Some("colorblind") => s.palette = Palette::colorblind(),
-        Some(other) => warnings.push(format!(
-            "[colors] scheme: no such scheme `{other}` (known: {})",
-            SCHEMES.join(", ")
-        )),
+    if let Some(name) = root.colors.scheme.as_deref() {
+        match Scheme::named(name) {
+            Some(scheme) => s.scheme = scheme,
+            None => warnings.push(format!(
+                "[colors] scheme: no such scheme `{name}` (known: {})",
+                Scheme::ALL.map(Scheme::name).join(", ")
+            )),
+        }
     }
+    s.palette = s.scheme.palette();
     let scheme_colours_execution = s.palette.stage[STAGE_EXEC_IDX].is_some();
 
     apply(
@@ -488,12 +532,112 @@ pub fn parse(text: &str) -> anyhow::Result<(Settings, Vec<String>)> {
 
 // ------------------------------------------------------- the singleton
 
-static SETTINGS: OnceLock<Settings> = OnceLock::new();
+/// The settings in use, which can be replaced. What [`InUse::get`] gives is good for as long as
+/// the program runs, so settings that are replaced are kept and not freed: one more of them, a
+/// few hundred bytes, each time a person saves their preferences.
+struct InUse {
+    all: RwLock<Vec<&'static Settings>>,
+    /// How often the settings in use were replaced.
+    changes: AtomicU64,
+    /// How often [`InUse::get`] was called, and so the lock taken.
+    #[cfg(test)]
+    locked: AtomicU64,
+}
+
+/// What a thread last saw of the settings in use: how often they had been replaced by then,
+/// and the settings.
+type Seen = Cell<Option<(u64, &'static Settings)>>;
+
+impl InUse {
+    const fn new() -> Self {
+        Self {
+            all: RwLock::new(Vec::new()),
+            changes: AtomicU64::new(0),
+            #[cfg(test)]
+            locked: AtomicU64::new(0),
+        }
+    }
+
+    /// The settings in use: the built-in ones, where none were put in use.
+    fn get(&self) -> &'static Settings {
+        #[cfg(test)]
+        self.locked.fetch_add(1, Ordering::Relaxed);
+        // A thread that panicked while it held the lock left the list whole.
+        let in_use = self
+            .all
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()
+            .copied();
+        if let Some(settings) = in_use {
+            return settings;
+        }
+        let mut all = self.all.write().unwrap_or_else(PoisonError::into_inner);
+        // another thread may have put some in use between the two locks
+        match all.last() {
+            Some(settings) => settings,
+            None => {
+                let builtin: &'static Settings = Box::leak(Box::new(Settings::builtin()));
+                all.push(builtin);
+                builtin
+            }
+        }
+    }
+
+    /// The settings in use, for a thread that keeps what it last saw of them in `seen`. Such a
+    /// thread takes the lock only once they have been replaced: the timeline asks for a
+    /// colour for every bar it draws.
+    fn get_seen(&self, seen: &Seen) -> &'static Settings {
+        // Read before the settings are: a replacement that comes between the two is then
+        // looked for once more by the next call, and never missed.
+        let changes = self.changes.load(Ordering::Acquire);
+        if let Some((at, settings)) = seen.get()
+            && at == changes
+        {
+            return settings;
+        }
+        let settings = self.get();
+        seen.set(Some((changes, settings)));
+        settings
+    }
+
+    /// Puts `settings` in use where none are yet, and says whether it did.
+    fn start_with(&self, settings: Settings) -> bool {
+        let mut all = self.all.write().unwrap_or_else(PoisonError::into_inner);
+        if !all.is_empty() {
+            return false;
+        }
+        all.push(Box::leak(Box::new(settings)));
+        true
+    }
+
+    /// Puts `settings` in use in place of any that are.
+    fn replace(&self, settings: Settings) {
+        let mut all = self.all.write().unwrap_or_else(PoisonError::into_inner);
+        all.push(Box::leak(Box::new(settings)));
+        self.changes.fetch_add(1, Ordering::Release);
+    }
+}
+
+static SETTINGS: InUse = InUse::new();
+
+thread_local! {
+    /// What this thread last saw of the process-wide settings.
+    static SEEN: Seen = const { Cell::new(None) };
+}
 
 /// The process-wide settings, defaulting to [`Settings::builtin`] for any
 /// caller that never installed a file — which is every test.
 pub fn get() -> &'static Settings {
-    SETTINGS.get_or_init(Settings::builtin)
+    SEEN.try_with(|seen| SETTINGS.get_seen(seen))
+        // a thread that is ending no longer has what it last saw
+        .unwrap_or_else(|_| SETTINGS.get())
+}
+
+/// Puts `settings` in use from now on, for everything that calls [`get`] after this. For the
+/// Preferences window, when the person saves.
+pub fn replace(settings: Settings) {
+    SETTINGS.replace(settings);
 }
 
 /// The resolved palette, for the common case.
@@ -624,7 +768,7 @@ pub fn install_from_disk() -> Vec<String> {
         Err(e) => return vec![format!("{}: {e:#}", path.display())],
     };
     settings.source = Some(path);
-    if SETTINGS.set(settings).is_err() {
+    if !SETTINGS.start_with(settings) {
         warnings.push("settings were already in use; config file ignored".to_owned());
     }
     warnings
@@ -893,6 +1037,96 @@ mod tests {
             "the warning should name the scheme asked for and the ones there are: {w:?}"
         );
         assert_eq!(s.palette, Palette::builtin());
+        assert_eq!(s.scheme, Scheme::Default);
+    }
+
+    #[test]
+    fn the_settings_say_which_scheme_their_palette_starts_from() {
+        for scheme in Scheme::ALL {
+            let text = format!("[colors]\nscheme = \"{}\"\n", scheme.name());
+            let (s, w) = parse(&text).unwrap();
+            assert!(w.is_empty(), "{w:?}");
+            assert_eq!(s.scheme, scheme);
+            assert_eq!(s.palette, scheme.palette());
+        }
+        let (unsaid, _) = parse("").unwrap();
+        assert_eq!(unsaid.scheme, Scheme::Default);
+        assert_ne!(Scheme::Colorblind.palette(), Scheme::Default.palette());
+    }
+
+    fn with_height(height: f32) -> Settings {
+        let mut settings = Settings::builtin();
+        settings.appearance.row_height = Some(height);
+        settings
+    }
+
+    /// A thread that keeps what it last saw of the settings takes the lock again only once
+    /// they have been replaced.
+    #[test]
+    fn a_thread_takes_the_lock_only_after_the_settings_were_replaced() {
+        static IN_USE: InUse = InUse::new();
+        let locked = || IN_USE.locked.load(Ordering::Relaxed);
+        let seen = Seen::new(None);
+        let first = IN_USE.get_seen(&seen);
+        assert_eq!(first.appearance.row_height, None);
+        assert_eq!(locked(), 1);
+        for _ in 0..3 {
+            assert!(std::ptr::eq(IN_USE.get_seen(&seen), first));
+        }
+        assert_eq!(locked(), 1, "what the thread last saw is still in use");
+
+        IN_USE.replace(with_height(30.0));
+        assert_eq!(IN_USE.get_seen(&seen).appearance.row_height, Some(30.0));
+        assert_eq!(locked(), 2);
+        assert_eq!(IN_USE.get_seen(&seen).appearance.row_height, Some(30.0));
+        assert_eq!(locked(), 2);
+
+        // a thread that has seen nothing yet gets the settings that are in use now
+        let unseen = Seen::new(None);
+        assert_eq!(IN_USE.get_seen(&unseen).appearance.row_height, Some(30.0));
+    }
+
+    /// The process's own settings are read by way of what the thread last saw of them.
+    #[test]
+    fn the_settings_of_the_process_are_kept_by_the_thread_that_read_them() {
+        let read = get();
+        let (_, kept) = SEEN
+            .with(Cell::get)
+            .expect("this thread has read the settings");
+        assert!(std::ptr::eq(kept, read));
+    }
+
+    /// The settings in use are the built-in ones until some are put in use, and those can be
+    /// replaced. This is of settings of the test's own: no test changes the process's.
+    #[test]
+    fn settings_in_use_can_be_replaced() {
+        // In statics, as the settings of a process are: what they keep then always has an
+        // owner, and a check for leaked memory has nothing to report.
+        static IN_USE: InUse = InUse::new();
+        static FRESH: InUse = InUse::new();
+        let (in_use, fresh) = (&IN_USE, &FRESH);
+        assert_eq!(
+            in_use.get().appearance.row_height,
+            None,
+            "the built-in ones"
+        );
+        assert!(
+            !in_use.start_with(with_height(20.0)),
+            "settings that were read are in use"
+        );
+        assert_eq!(in_use.get().appearance.row_height, None);
+        let before = in_use.get();
+        in_use.replace(with_height(30.0));
+        assert_eq!(in_use.get().appearance.row_height, Some(30.0));
+        assert_eq!(
+            before.appearance.row_height, None,
+            "a reader keeps the settings it was given"
+        );
+
+        assert!(fresh.start_with(with_height(20.0)));
+        assert_eq!(fresh.get().appearance.row_height, Some(20.0));
+        fresh.replace(with_height(30.0));
+        assert_eq!(fresh.get().appearance.row_height, Some(30.0));
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub mod interrupt;
 pub mod lanes;
 mod parallelism;
 pub mod parse;
+pub mod prefs;
 pub mod quality;
 pub mod remote;
 pub mod rerun;

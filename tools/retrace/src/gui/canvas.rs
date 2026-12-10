@@ -397,7 +397,7 @@ fn reset_view(app: &mut Ready) {
     app.row_h = config::get()
         .appearance
         .row_height
-        .unwrap_or(11.0)
+        .unwrap_or(config::BUILTIN_ROW_HEIGHT)
         .clamp(ROW_H_MIN, ROW_H_MAX);
     app.scroll = 0.0;
     app.clamp_view(size.x, size.y);
@@ -1807,7 +1807,10 @@ mod tests {
         assert_eq!(app.scroll, 0.0);
         assert_eq!(
             app.row_h,
-            config::get().appearance.row_height.unwrap_or(11.0)
+            config::get()
+                .appearance
+                .row_height
+                .unwrap_or(config::BUILTIN_ROW_HEIGHT)
         );
         assert_eq!(app.selected, Some(0));
         assert_eq!(app.hist, [0]);

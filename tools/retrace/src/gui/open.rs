@@ -1942,10 +1942,14 @@ pub fn empty_screen(
 ) -> Option<Request> {
     let mut req = None;
     let ctx = ui.ctx().clone();
-    // ⇧Esc closes every popup, and the Help window is the one this window can have.
-    super::help_menu::close_on_shift_escape(&ctx);
+    // ⇧Esc closes every popup: the Help window and the Preferences window are the ones this
+    // window can have.
+    if super::help_menu::close_on_shift_escape(&ctx) {
+        super::prefs_ui::close(&ctx);
+    }
     egui::Panel::top("bar").show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.menu_button("View", super::prefs_ui::menu_item);
             ui.menu_button("Help", |ui| super::help_menu::menu(ui, None));
         });
     });
@@ -1983,6 +1987,8 @@ pub fn empty_screen(
         }
     });
     super::help_menu::window(&ctx, config::native_popups());
+    // A save puts the settings in use, and this window keeps none of its own to take them up.
+    super::prefs_ui::window(&ctx, config::native_popups());
     req
 }
 

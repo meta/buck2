@@ -207,11 +207,11 @@ Older outputs without a receipt need one conversion to establish safe automatic
 reuse; opening their trace JSON directly still works. `retrace ingest LOG
 --out=DIR` always reconverts and refreshes the receipt. These files have no
 Retrace TTL and survive exiting or interrupting the viewer. The cache has a size
-limit: 10 GiB, unless `[cache] max_gb` in the settings file says otherwise (0 is
-no limit). When a command is opened into the cache and the cache is over the
-limit, the least recently used commands are removed. A command that a retrace has
-on screen, or is converting or downloading, is never removed; if that leaves the
-cache over its limit, retrace says so. **Open → Local
+limit: 10 GiB, unless the Preferences, or `[cache] max_gb` in the settings file,
+say otherwise (0 is no limit). When a command is opened into the cache and the
+cache is over the limit, the least recently used commands are removed. A command
+that a retrace has on screen, or is converting or downloading, is never removed;
+if that leaves the cache over its limit, retrace says so. **Open → Local
 cache…** lists what the cache holds and removes commands by hand. **Open** in a
 row shows that command in the window as the cache holds it, to see what it is
 before it is removed; the list stays up for the next one. An external
@@ -373,12 +373,21 @@ library. A build that was given its source revision at compile time, in
 
 ## Settings
 
-Retrace reads an optional TOML file at startup: `$RETRACE_CONFIG` if set,
-otherwise `retrace/config.toml` in the platform's config directory
-(`~/.config/retrace/` on Linux, `~/Library/Application Support/retrace/` on
-macOS). It sets colours (`[colors.class]`,
-`[colors.stage]`, `[colors.ui]`), view defaults (`[appearance]`,
-`[behavior]`) and where the command profile's build link goes:
+**View → Preferences…** sets what people change most: the color scheme, the
+height of a timeline row, whether the in-flight strip and the lane gutter are
+drawn, whether popups open inside the main window, and the size limit of the
+local cache. **Save** writes them to the settings file and puts them in use at
+once. It changes only the lines that say those settings and leaves the rest of
+the file, comments too, as it is. A file that is written in a way it cannot
+change safely is left alone, and the window then says what to change in it by
+hand. A file that is read-only is left alone too.
+
+The settings file is an optional TOML file that retrace reads at startup:
+`$RETRACE_CONFIG` if set, otherwise `retrace/config.toml` in the platform's
+config directory (`~/.config/retrace/` on Linux,
+`~/Library/Application Support/retrace/` on macOS). It sets colours
+(`[colors.class]`, `[colors.stage]`, `[colors.ui]`), view defaults
+(`[appearance]`, `[behavior]`) and where the command profile's build link goes:
 
     [links]
     # `{id}` is replaced with the build ID; "" removes the link.

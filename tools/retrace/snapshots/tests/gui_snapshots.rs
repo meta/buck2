@@ -4830,6 +4830,640 @@ fn the_view_menu_closes_every_popup() {
     );
 }
 
+thread_local! {
+    /// The settings that a Preferences window of this thread's test has put in use.
+    static PUT_IN_USE: std::cell::RefCell<Vec<retrace::config::Settings>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps the settings a Preferences window would put in use. A test never puts settings in use
+/// for its process: every window drawn in the process reads them.
+fn put_in_use(settings: retrace::config::Settings) {
+    PUT_IN_USE.with(|kept| kept.borrow_mut().push(settings));
+}
+
+fn settings_put_in_use() -> Vec<retrace::config::Settings> {
+    PUT_IN_USE.with(|kept| kept.borrow().clone())
+}
+
+/// The settings that are in use as this thread's test has it: the last that a Preferences
+/// window put in use, and the built-in ones until then.
+fn settings_in_use() -> retrace::config::Settings {
+    settings_put_in_use()
+        .pop()
+        .unwrap_or_else(retrace::config::Settings::builtin)
+}
+
+/// A settings file of the test's own, in a directory that is removed when this is dropped.
+struct SettingsFile {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl SettingsFile {
+    /// A settings file that holds `text`, or none yet.
+    fn new(text: Option<&str>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "retrace-settings-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        if let Some(text) = text {
+            std::fs::write(&file, text).unwrap();
+        }
+        Self { dir, file }
+    }
+
+    /// Has the Preferences window of `ctx` save to this file and keep what it would put in use.
+    fn used_in(&self, ctx: &egui::Context) {
+        gui::prefs_ui::save_to(
+            ctx,
+            gui::prefs_ui::Target {
+                file: Some(self.file.clone()),
+                in_use: settings_in_use,
+                install: put_in_use,
+            },
+        );
+    }
+
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.file).unwrap()
+    }
+}
+
+impl Drop for SettingsFile {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// A window over the chain fixture with the Preferences window open on `settings`.
+fn preferences_over(
+    app: gui::Ready,
+    settings: &SettingsFile,
+) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut h = harness(app);
+    settings.used_in(&h.ctx);
+    h.run();
+    h.get_by_label("View").click();
+    h.run();
+    h.get_by_label(gui::prefs_ui::ITEM).click();
+    h.run();
+    h
+}
+
+fn is_ticked(h: &egui_kittest::Harness<'_, gui::Ready>, label: &str) -> bool {
+    h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+}
+
+fn is_offered(h: &egui_kittest::Harness<'_, gui::Ready>, label: &str) -> bool {
+    !h.get_by_label(label).accesskit_node().is_disabled()
+}
+
+/// Types `text` in the box named `label`, in place of what is in it.
+fn type_in_place(h: &mut egui_kittest::Harness<'_, gui::Ready>, label: &str, text: &str) {
+    h.get_by_label(label).focus();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_label(label).type_text(text);
+    h.run();
+}
+
+const FOR_COLOR_VISION: &str = "For people with a color-vision deficiency";
+const IN_FLIGHT_STRIP: &str = "In-flight strip under the ruler";
+const LANE_GUTTER: &str = "Lane gutter, the numbered column at the left";
+const POPUPS_INSIDE: &str = "Inside the main window";
+
+/// The Preferences window opens from the View menu on what the settings file says.
+#[test]
+fn the_preferences_window_shows_what_the_settings_file_says() {
+    let settings = SettingsFile::new(Some(
+        "[colors]\nscheme = \"colorblind\"\n[appearance]\nrow_height = 20.0\n\
+         lane_gutter = false\n[cache]\nmax_gb = 2.5\n",
+    ));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    assert!(is_ticked(&h, FOR_COLOR_VISION));
+    assert!(!is_ticked(&h, "Built-in"));
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("2.5"));
+    assert!(is_ticked(&h, IN_FLIGHT_STRIP));
+    assert!(!is_ticked(&h, LANE_GUTTER));
+    // the file does not say where popups go, so they are windows of their own
+    assert!(!is_ticked(&h, POPUPS_INSIDE));
+    // nothing differs from the file yet
+    assert!(!is_offered(&h, "Save"));
+    assert!(!is_offered(&h, "Undo changes"));
+    // where the file is: in the hover text, as it differs from machine to machine
+    h.get_by_label("Save writes to the settings file. Point here to see where it is.")
+        .hover();
+    h.run_steps(10);
+    h.get_by_label(&settings.file.display().to_string());
+    h.remove_cursor();
+    h.run_steps(10);
+    snapshot(&mut h, "preferences");
+}
+
+/// A save writes the lines that changed, puts the file's settings in use, and the window takes
+/// up what changed.
+#[test]
+fn saving_preferences_writes_the_file_and_puts_the_settings_in_use() {
+    let settings = SettingsFile::new(Some("# mine\n[appearance]\nrow_height = 12.0 # tall\n"));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    let overview = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.state().minimap.as_ref().map(egui::TextureHandle::id)
+    };
+    let overview_before = overview(&h);
+    assert!(overview_before.is_some());
+    assert!(h.state().show_gutter);
+
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label(LANE_GUTTER).click();
+    h.get_by_label(FOR_COLOR_VISION).click();
+    h.run();
+    assert!(is_offered(&h, "Save"));
+    assert!(
+        settings_put_in_use().is_empty(),
+        "nothing is in use before a save"
+    );
+    h.get_by_label("Save").click();
+    h.run();
+
+    assert_eq!(
+        settings.text(),
+        "# mine\n[appearance]\nrow_height = 20.0 # tall\nlane_gutter = false\n\n[colors]\n\
+         scheme = \"colorblind\"\n"
+    );
+    let in_use = settings_put_in_use();
+    assert_eq!(in_use.len(), 1);
+    assert_eq!(in_use[0].scheme, retrace::config::Scheme::Colorblind);
+    assert_eq!(in_use[0].appearance.row_height, Some(20.0));
+    assert_eq!(in_use[0].appearance.lane_gutter, Some(false));
+    assert_eq!(in_use[0].source.as_deref(), Some(settings.file.as_path()));
+
+    // the window takes up what the save changed
+    assert_eq!(h.state().row_h, 20.0);
+    assert!(!h.state().show_gutter);
+    assert!(h.state().show_conc, "what was not changed stays");
+    assert_ne!(
+        overview(&h),
+        overview_before,
+        "the overview is to be drawn again in the scheme's colors"
+    );
+    h.get_by_label("Saved, and in use from now on.");
+    assert!(
+        !is_offered(&h, "Save"),
+        "the file now says what the window shows"
+    );
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+}
+
+/// A setting that a save leaves alone stays as it is in the window: a row height set with the
+/// keys is not put back because the cache limit was saved.
+#[test]
+fn a_save_leaves_what_it_did_not_change_as_it_is_in_the_window() {
+    let settings = SettingsFile::new(None);
+    let mut app = ready_over("chain");
+    app.row_h = 30.0;
+    app.native_popups = false;
+    let mut h = preferences_over(app, &settings);
+    h.get_by_label("Save makes the settings file. Point here to see where.");
+    type_in_place(&mut h, "Limit", "5");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings.text(), "[cache]\nmax_gb = 5.0\n");
+    assert_eq!(settings_put_in_use()[0].cache.max_gb, Some(5.0));
+    assert_eq!(h.state().row_h, 30.0);
+    assert!(!h.state().native_popups);
+    h.get_by_label("Save writes to the settings file. Point here to see where it is.");
+
+    // popups, which the file says the other way round
+    h.get_by_label(POPUPS_INSIDE).click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(
+        settings.text(),
+        "[cache]\nmax_gb = 5.0\n\n[behavior]\nnative_popups = false\n"
+    );
+    assert!(!h.state().native_popups);
+    assert_eq!(settings_put_in_use().len(), 2);
+}
+
+/// What a window takes up of a save, setting by setting: only what the save changed.
+#[test]
+fn a_window_takes_up_only_what_a_save_changed() {
+    use retrace::prefs::Prefs;
+    let before = Prefs::of(&retrace::config::Settings::builtin());
+    let take_up = |now: Prefs| {
+        let mut app = ready_over("chain");
+        // as a person left the window: not as the settings file has it
+        app.row_h = 30.0;
+        app.show_conc = false;
+        app.show_gutter = false;
+        app.native_popups = false;
+        app.take_up(&gui::prefs_ui::Applied {
+            before,
+            now,
+            recolored: false,
+        });
+        (app.row_h, app.show_conc, app.show_gutter, app.native_popups)
+    };
+    let untouched = (30.0, false, false, false);
+    assert_eq!(take_up(before), untouched);
+    assert_eq!(
+        take_up(Prefs {
+            row_height: 20.0,
+            ..before
+        }),
+        (20.0, false, false, false)
+    );
+    // the file's settings are taken up, whichever way they changed
+    let off = Prefs {
+        concurrency_strip: false,
+        lane_gutter: false,
+        popups_inside: true,
+        ..before
+    };
+    assert_eq!(take_up(off), untouched);
+    // and back: each is taken up from a window that has it the other way
+    let mut app = ready_over("chain");
+    app.show_conc = false;
+    app.show_gutter = false;
+    app.native_popups = false;
+    app.take_up(&gui::prefs_ui::Applied {
+        before: off,
+        now: before,
+        recolored: false,
+    });
+    assert!(app.show_conc, "the in-flight strip is drawn again");
+    assert!(app.show_gutter, "the lane gutter is drawn again");
+    assert!(app.native_popups, "popups are windows of their own again");
+    // one of them alone
+    let mut app = ready_over("chain");
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            concurrency_strip: false,
+            ..before
+        },
+        recolored: false,
+    });
+    assert!(!app.show_conc && app.show_gutter);
+    let mut app = ready_over("chain");
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            lane_gutter: false,
+            ..before
+        },
+        recolored: false,
+    });
+    assert!(app.show_conc && !app.show_gutter);
+    assert_eq!(
+        take_up(Prefs {
+            cache_max_gb: 5.0,
+            scheme: retrace::config::Scheme::Colorblind,
+            ..before
+        }),
+        untouched
+    );
+}
+
+/// The settings file can say more than is in use: another retrace saved to it, or it was
+/// changed by hand. A save puts all it says in use, and the window takes up all of that, and
+/// not only what was changed in the Preferences window.
+#[test]
+fn a_save_takes_up_what_the_file_says_that_was_not_in_use() {
+    let settings = SettingsFile::new(Some(
+        "[appearance]\nrow_height = 20.0\n[colors.class]\nobject = \"#ff0000\"\n",
+    ));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    let overview = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.state().minimap.as_ref().map(egui::TextureHandle::id)
+    };
+    let overview_before = overview(&h);
+    assert!(overview_before.is_some());
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+    assert_eq!(h.state().row_h, 11.0, "what the file says is not in use");
+
+    type_in_place(&mut h, "Limit", "5");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings_put_in_use().len(), 1);
+    assert_eq!(h.state().row_h, 20.0, "the file's row height is in use now");
+    assert_ne!(
+        overview(&h),
+        overview_before,
+        "the overview is to be drawn again: a class has another color, in the same scheme"
+    );
+
+    // a second save finds all of that in use, and changes the limit alone
+    h.state_mut().row_h = 30.0;
+    let overview_then = overview(&h);
+    type_in_place(&mut h, "Limit", "6");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings_put_in_use().len(), 2);
+    assert_eq!(h.state().row_h, 30.0);
+    assert_eq!(overview(&h), overview_then);
+}
+
+/// A saved row height leaves the lane that is at the top of the view at its top: the person
+/// goes on looking at the lanes they were looking at.
+#[test]
+fn a_saved_row_height_keeps_the_place_in_the_lanes() {
+    use retrace::prefs::Prefs;
+    let before = Prefs::of(&retrace::config::Settings::builtin());
+    let mut app = ready_over("chain");
+    // lane 40 is at the top of the view, in rows that the keys made lower than the file's
+    app.row_h = 10.0;
+    app.scroll = 400.0;
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            row_height: 20.0,
+            ..before
+        },
+        recolored: false,
+    });
+    assert_eq!(app.row_h, 20.0);
+    assert_eq!(app.scroll, 800.0, "lane 40 is still at the top");
+
+    // a save of something else leaves the place as it is
+    app.take_up(&gui::prefs_ui::Applied {
+        before,
+        now: Prefs {
+            cache_max_gb: 5.0,
+            ..before
+        },
+        recolored: false,
+    });
+    assert_eq!((app.row_h, app.scroll), (20.0, 800.0));
+}
+
+/// With the window open, the View menu's item leaves it as it is: what was typed and not yet
+/// saved is still there.
+#[test]
+fn the_menu_item_leaves_an_open_preferences_window_as_it_is() {
+    let settings = SettingsFile::new(None);
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label(LANE_GUTTER).click();
+    h.run();
+    // the window lies over the menu bar here, so the menu is opened as a screen reader
+    // opens it
+    h.get_by_label("View").click_accesskit();
+    h.run();
+    h.get_by_label(gui::prefs_ui::ITEM).click();
+    h.run();
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("20"));
+    assert!(!is_ticked(&h, LANE_GUTTER));
+    assert!(is_offered(&h, "Save"));
+}
+
+/// A number that cannot be is said under the buttons, and is not saved.
+#[test]
+fn a_number_that_cannot_be_a_setting_is_said_and_not_saved() {
+    let text = "[appearance]\nrow_height = 12.0\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    for (typed, said) in [
+        ("100", "The row height is a number from 3 to 48."),
+        ("2.9", "The row height is a number from 3 to 48."),
+        ("tall", "The row height is a number from 3 to 48."),
+        ("", "The row height is a number from 3 to 48."),
+        (
+            "12,5",
+            "The row height is a number from 3 to 48. It is written without a comma: 2.5 for two \
+             and a half.",
+        ),
+    ] {
+        type_in_place(&mut h, "Row height", typed);
+        h.get_by_label(said);
+        assert!(!is_offered(&h, "Save"), "{typed}");
+    }
+    type_in_place(&mut h, "Row height", "48");
+    assert!(is_offered(&h, "Save"));
+    for typed in ["-1", "inf", "lots"] {
+        type_in_place(&mut h, "Limit", typed);
+        h.get_by_label("The cache limit is a number of GiB, 0 or more.");
+        assert!(!is_offered(&h, "Save"), "{typed}");
+    }
+    type_in_place(&mut h, "Limit", "2,5");
+    h.get_by_label(
+        "The cache limit is a number of GiB, 0 or more. It is written without a comma: 2.5 for \
+         two and a half.",
+    );
+    assert!(!is_offered(&h, "Save"));
+    type_in_place(&mut h, "Limit", "0");
+    assert!(is_offered(&h, "Save"));
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+}
+
+/// A limit typed as "-0" is 0, which is no limit: it is written as 0 and shown as 0.
+#[test]
+fn a_limit_of_minus_zero_is_saved_as_zero() {
+    let settings = SettingsFile::new(Some("[cache]\nmax_gb = 5\n"));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Limit", "-0");
+    h.get_by_label("Save").click();
+    h.run();
+    assert_eq!(settings.text(), "[cache]\nmax_gb = 0.0\n");
+    assert_eq!(h.get_by_label("Limit").value().as_deref(), Some("0"));
+    h.get_by_label("Saved, and in use from now on.");
+}
+
+/// Undo changes shows again what the file says, and what a save came to is said only until a
+/// setting is changed again.
+#[test]
+fn undo_changes_shows_again_what_the_settings_file_says() {
+    let settings = SettingsFile::new(None);
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(LANE_GUTTER).click();
+    type_in_place(&mut h, "Row height", "20");
+    assert!(is_offered(&h, "Undo changes"));
+    h.get_by_label("Undo changes").click();
+    h.run();
+    assert!(is_ticked(&h, LANE_GUTTER));
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("11"));
+    assert!(!is_offered(&h, "Save"));
+    assert!(!settings.file.exists());
+
+    h.get_by_label(LANE_GUTTER).click();
+    h.run();
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label("Saved, and in use from now on.");
+    h.get_by_label(LANE_GUTTER).click();
+    h.run();
+    assert!(
+        h.query_by_label("Saved, and in use from now on.").is_none(),
+        "the window no longer shows what was saved"
+    );
+}
+
+/// A settings file that has an error is shown as one, and nothing can be set over it.
+#[test]
+fn a_settings_file_with_an_error_cannot_be_saved_over() {
+    let text = "[appearance\nrow_height = 12.0\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    // where the error is, on one line
+    h.get_by_label(
+        "The settings file has an error, so it is left as it is: TOML parse error at line 1, \
+         column 12. Put that right, or remove the file, and open Preferences again.",
+    );
+    for control in [
+        "Built-in",
+        "Row height",
+        LANE_GUTTER,
+        "Limit",
+        "Save",
+        "Undo changes",
+    ] {
+        assert!(!is_offered(&h, control), "{control}");
+    }
+    assert_eq!(settings.text(), text);
+    // why comes first: all the window has under it is greyed
+    let why = h
+        .get_by_label_contains("The settings file has an error")
+        .rect();
+    assert!(why.bottom() <= h.get_by_label("Colors").rect().top());
+    h.remove_cursor();
+    h.run();
+    snapshot(&mut h, "preferences_file_with_an_error");
+}
+
+/// A settings file that cannot be read at all is said to be that, and not to have an error.
+#[test]
+fn a_settings_file_that_cannot_be_read_is_said_to_be_that() {
+    let settings = SettingsFile::new(None);
+    std::fs::write(&settings.file, [b'[', 0xff, 0xfe, b']']).unwrap();
+    let h = preferences_over(ready_over("chain"), &settings);
+    h.get_by_label(
+        "The settings file cannot be read, so it is left as it is: it holds something that is \
+         not text. Put that right, or remove the file, and open Preferences again.",
+    );
+    assert!(!is_offered(&h, "Row height"));
+    assert!(!is_offered(&h, "Save"));
+}
+
+/// A settings file that is read-only is left as it is, and the window says why.
+#[test]
+fn a_read_only_settings_file_is_left_alone_and_the_window_says_why() {
+    let text = "[cache]\nmax_gb = 5\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut read_only = std::fs::metadata(&settings.file).unwrap().permissions();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&settings.file, read_only).unwrap();
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    type_in_place(&mut h, "Limit", "6");
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label(&format!(
+        "The settings file could not be written: {}: it is read-only.",
+        settings.file.display()
+    ));
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+    assert!(
+        is_offered(&h, "Save"),
+        "what was asked is still there to save"
+    );
+}
+
+/// A file that the change cannot safely be made to is left as it is, and the window says what
+/// to set by hand.
+#[test]
+fn a_save_that_cannot_be_made_says_what_to_set_by_hand() {
+    let text = "appearance = { row_height = 12.0 }\n";
+    let settings = SettingsFile::new(Some(text));
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert_eq!(h.get_by_label("Row height").value().as_deref(), Some("12"));
+    type_in_place(&mut h, "Row height", "20");
+    h.get_by_label("Save").click();
+    h.run();
+    h.get_by_label(
+        "The settings file is written in a way that cannot be changed safely from here, so it \
+         is left as it is. To make the change, edit it by hand:\nIt already sets row_height of \
+         appearance, where this window cannot reach it. Change it there to 20.0.",
+    );
+    // all of it is in view, though it is longer than the window was made for
+    let said = h.get_by_label_contains("To make the change").rect();
+    let window = h
+        .get_by_role_and_label(egui::accesskit::Role::Window, gui::prefs_ui::TITLE)
+        .rect();
+    assert!(
+        window.contains_rect(said),
+        "{said:?} is not all in {window:?}"
+    );
+    assert_eq!(settings.text(), text);
+    assert!(settings_put_in_use().is_empty());
+    assert_eq!(
+        h.state().row_h,
+        11.0,
+        "the window keeps the row height it has"
+    );
+    assert!(
+        is_offered(&h, "Save"),
+        "what was asked is still there to save"
+    );
+}
+
+/// Shift+Esc closes the Preferences window with the other popups.
+#[test]
+fn shift_escape_closes_the_preferences_window() {
+    let settings = SettingsFile::new(None);
+    let mut h = preferences_over(ready_over("chain"), &settings);
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert!(!gui::prefs_ui::is_open(&h.ctx));
+    assert!(h.query_by_label("Row height").is_none());
+}
+
+/// The window with no command has the Preferences window too, under the same menu.
+#[test]
+fn the_window_with_no_command_has_the_preferences_window() {
+    let settings = SettingsFile::new(None);
+    let checkout = DemoCheckout::new();
+    // tall enough for the whole Preferences window: a click on what is off the screen does
+    // nothing
+    let mut h = empty_window_harness_sized(
+        gui::open::Chooser::at_utc(demo_now()),
+        checkout.root.clone(),
+        None,
+        egui::vec2(1100.0, 800.0),
+    );
+    settings.used_in(&h.ctx);
+    settle(&mut h);
+    h.get_by_label("View").click();
+    settle(&mut h);
+    h.get_by_label(gui::prefs_ui::ITEM).click();
+    settle(&mut h);
+    assert!(gui::prefs_ui::is_open(&h.ctx));
+    h.get_by_label(FOR_COLOR_VISION).click();
+    settle(&mut h);
+    h.get_by_label("Save").click();
+    settle(&mut h);
+    assert_eq!(settings.text(), "[colors]\nscheme = \"colorblind\"\n");
+    let in_use = settings_put_in_use();
+    assert_eq!(in_use.len(), 1);
+    assert_eq!(in_use[0].scheme, retrace::config::Scheme::Colorblind);
+    h.get_by_label("Saved, and in use from now on.");
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    settle(&mut h);
+    assert!(!gui::prefs_ui::is_open(&h.ctx));
+}
+
 /// Gives the fixture's run the name of the machine it ran on, as the trace of a real build has.
 fn name_the_build_machine(app: &mut gui::Ready, machine: &str) {
     let tr = Arc::get_mut(&mut app.tr).expect("nothing else holds the trace yet");

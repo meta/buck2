@@ -10,6 +10,8 @@
 
 package com.facebook.kotlin.compilerplugins.kosabi.stubsgen.util
 
+import com.facebook.kotlin.compilerplugins.kosabi.common.CachedJarIndex
+import com.facebook.kotlin.compilerplugins.kosabi.common.ClasspathJarIndex
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.File
@@ -36,12 +38,14 @@ import org.jetbrains.org.objectweb.asm.Opcodes
 class KotlinClasspathDeclarations(
     private val classpath: List<File>,
     private val maxOpenJars: Int = DEFAULT_MAX_OPEN_JARS,
-    private val openJarFile: (File) -> JarFile = ::JarFile,
+    private val openJarFile: (File) -> JarFile = DEFAULT_OPEN_JAR,
 ) : AutoCloseable {
   init {
     require(maxOpenJars >= 1) { "maxOpenJars must be at least 1: $maxOpenJars" }
   }
 
+  private val useStaticCache: Boolean = openJarFile === DEFAULT_OPEN_JAR
+  private val jarIndexCache = mutableMapOf<String, CachedJarIndex?>()
   private val jarEntriesCache = mutableMapOf<String, Set<String>>()
   private val facadeNamesCache = mutableMapOf<String, Set<String>>()
 
@@ -114,14 +118,50 @@ class KotlinClasspathDeclarations(
   fun binaryNamesOfOneName(qualifiedName: String): Set<String> {
     val segments = qualifiedName.split('.')
     if (segments.any { it.isEmpty() }) return emptySet()
-    return (0 until segments.size)
-        .mapNotNull { packageSize ->
-          val pkgPath = segments.take(packageSize).joinToString("/")
-          val cls = segments.drop(packageSize).joinToString("$")
-          val binaryName = if (pkgPath.isEmpty()) cls else "$pkgPath/$cls"
-          binaryName.takeIf { hasClassEntry("$binaryName.class") }
+    var result: MutableSet<String>? = null
+    val sb = StringBuilder(qualifiedName.length + 6)
+    if (useStaticCache) {
+      val exactMap = jarsByExactPackage
+      for (packageSize in 0 until segments.size) {
+        sb.setLength(0)
+        for (i in 0 until packageSize) {
+          if (i > 0) sb.append('/')
+          sb.append(segments[i])
         }
-        .toSortedSet()
+        val pkgPath = sb.toString()
+        val candidates = exactMap[pkgPath] ?: continue
+        if (packageSize > 0) sb.append('/')
+        for (i in packageSize until segments.size) {
+          if (i > packageSize) sb.append('$')
+          sb.append(segments[i])
+        }
+        val binaryNameLen = sb.length
+        sb.append(".class")
+        val entry = sb.toString()
+        for (c in candidates) {
+          if (c.second.classEntries.contains(entry)) {
+            if (result == null) result = sortedSetOf()
+            result.add(entry.substring(0, binaryNameLen))
+            break
+          }
+        }
+      }
+      return result ?: emptySet()
+    }
+    for (packageSize in 0 until segments.size) {
+      sb.setLength(0)
+      for (i in segments.indices) {
+        if (i > 0) sb.append(if (i <= packageSize) '/' else '$')
+        sb.append(segments[i])
+      }
+      val binaryNameLen = sb.length
+      sb.append(".class")
+      if (hasClassEntry(sb.toString())) {
+        if (result == null) result = sortedSetOf()
+        result.add(sb.substring(0, binaryNameLen))
+      }
+    }
+    return result ?: emptySet()
   }
 
   /**
@@ -171,7 +211,39 @@ class KotlinClasspathDeclarations(
       }
 
   /** True when a class entry of the classpath lies in package [pkgPath] (`a/b`) or below it. */
-  fun hasPackage(pkgPath: String): Boolean = pkgPath in packageIndex
+  fun hasPackage(pkgPath: String): Boolean =
+      if (useStaticCache) {
+        pkgPath in staticPackageIndex
+      } else {
+        pkgPath in packageIndex
+      }
+
+  /**
+   * Maps each exact package path (`a/b`, or `""` for the default package) to the classpath jars
+   * that contain at least one `.class` entry directly in that package. Built once from
+   * [ClasspathJarIndex] so lookups across ~1,000-jar classpaths inspect only 0–2 jars instead of
+   * scanning the entire classpath.
+   */
+  private val jarsByExactPackage: Map<String, List<Pair<File, CachedJarIndex>>> by lazy {
+    val map = HashMap<String, MutableList<Pair<File, CachedJarIndex>>>()
+    for (jar in classpath) {
+      val index = cachedIndexOf(jar) ?: continue
+      val pair = Pair(jar, index)
+      for (pkg in index.exactPackages) {
+        map.getOrPut(pkg) { ArrayList(2) }.add(pair)
+      }
+    }
+    map
+  }
+
+  private val staticPackageIndex: Set<String> by lazy {
+    val packages = HashSet<String>()
+    for (jar in classpath) {
+      val index = cachedIndexOf(jar) ?: continue
+      packages.addAll(index.packages)
+    }
+    packages
+  }
 
   private val packageIndex: Set<String> by lazy {
     val packages = mutableSetOf<String>()
@@ -205,7 +277,14 @@ class KotlinClasspathDeclarations(
 
   private fun classBytes(binaryName: String): ByteArray? {
     val entry = "$binaryName.class"
-    val jar = classpath.firstOrNull { entriesOf(it).contains(entry) } ?: return null
+    val jar =
+        if (useStaticCache) {
+          val lastSlash = binaryName.lastIndexOf('/')
+          val pkg = if (lastSlash > 0) binaryName.substring(0, lastSlash) else ""
+          jarsByExactPackage[pkg]?.firstOrNull { it.second.classEntries.contains(entry) }?.first
+        } else {
+          classpath.firstOrNull { entriesOf(it).contains(entry) }
+        } ?: return null
     return try {
       readJar(jar) { jarFile ->
         jarFile.getInputStream(jarFile.getJarEntry(entry)).use { it.readBytes() }
@@ -215,28 +294,64 @@ class KotlinClasspathDeclarations(
     }
   }
 
+  private fun cachedIndexOf(jar: File): CachedJarIndex? {
+    val key = jar.path
+    if (jarIndexCache.containsKey(key)) return jarIndexCache[key]
+    val index = ClasspathJarIndex.get(jar)
+    jarIndexCache[key] = index
+    return index
+  }
+
   private fun entriesOf(jar: File): Set<String> {
     val key = jar.path
     return jarEntriesCache.getOrPut(key) {
-      try {
-        readJar(jar) { jarFile -> jarFile.entries().asSequence().map { it.name }.toSet() }
-      } catch (e: Exception) {
-        emptySet()
+      if (useStaticCache) {
+        cachedIndexOf(jar)?.classEntries ?: emptySet()
+      } else {
+        try {
+          readJar(jar) { jarFile -> jarFile.entries().asSequence().map { it.name }.toSet() }
+        } catch (e: Exception) {
+          emptySet()
+        }
       }
     }
   }
 
-  private fun hasClassEntry(pkgPath: String, name: String): Boolean =
-      hasClassEntry("$pkgPath/$name.class")
-
-  private fun hasClassEntry(entry: String): Boolean = classpath.any { jar ->
-    entriesOf(jar).contains(entry)
+  private fun hasClassEntry(pkgPath: String, name: String): Boolean {
+    val entry = "$pkgPath/$name.class"
+    if (useStaticCache) {
+      val candidates = jarsByExactPackage[pkgPath] ?: return false
+      return candidates.any { it.second.classEntries.contains(entry) }
+    }
+    return hasClassEntry(entry)
   }
 
-  private fun hasKotlinTopLevelName(pkgPath: String, name: String): Boolean =
-      facadesByPackage[pkgPath].orEmpty().any { (jar, facade) ->
-        facadeD2Names(jar, facade).contains(name)
+  private fun hasClassEntry(entry: String): Boolean {
+    if (useStaticCache) {
+      val lastSlash = entry.lastIndexOf('/')
+      val pkg = if (lastSlash > 0) entry.substring(0, lastSlash) else ""
+      val candidates = jarsByExactPackage[pkg] ?: return false
+      return candidates.any { it.second.classEntries.contains(entry) }
+    }
+    return classpath.any { jar -> entriesOf(jar).contains(entry) }
+  }
+
+  private fun hasKotlinTopLevelName(pkgPath: String, name: String): Boolean {
+    if (useStaticCache) {
+      val candidates = jarsByExactPackage[pkgPath] ?: return false
+      for ((jar, index) in candidates) {
+        val facades = index.facadesByPackage[pkgPath] ?: continue
+        for (facade in facades) {
+          val names = index.getOrLoadFacadeD2(facade) { readFacadeD2Uncached(jar, facade) }
+          if (names.contains(name)) return true
+        }
       }
+      return false
+    }
+    return facadesByPackage[pkgPath].orEmpty().any { (jar, facade) ->
+      facadeD2Names(jar, facade).contains(name)
+    }
+  }
 
   /**
    * The file facades of every classpath entry, keyed by their exact package path (`a/b`): a facade
@@ -263,9 +378,7 @@ class KotlinClasspathDeclarations(
     return simple.endsWith("Kt.class")
   }
 
-  private fun facadeD2Names(jar: File, entry: String): Set<String> {
-    val key = "${jar.path}!$entry"
-    return facadeNamesCache.getOrPut(key) {
+  private fun readFacadeD2Uncached(jar: File, entry: String): Set<String>? =
       try {
         readMetadataD2(
             readJar(jar) { jarFile ->
@@ -273,9 +386,17 @@ class KotlinClasspathDeclarations(
             },
         )
       } catch (e: Exception) {
-        emptySet()
+        null
       }
+
+  private fun facadeD2Names(jar: File, entry: String): Set<String> {
+    val key = "${jar.path}!$entry"
+    facadeNamesCache[key]?.let {
+      return it
     }
+    val loaded = readFacadeD2Uncached(jar, entry) ?: return emptySet()
+    facadeNamesCache[key] = loaded
+    return loaded
   }
 
   /**
@@ -416,5 +537,7 @@ class KotlinClasspathDeclarations(
   companion object {
     /** Well below common per-process file descriptor limits. */
     const val DEFAULT_MAX_OPEN_JARS = 64
+
+    private val DEFAULT_OPEN_JAR: (File) -> JarFile = ::JarFile
   }
 }

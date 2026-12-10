@@ -81,7 +81,7 @@ class StubShadowGuard(
       drops: MutableList<Drop>,
   ): Boolean {
     val qualifiedName = qualifiedName(binaryName)
-    val readings = declarations.binaryNamesOf(qualifiedName)
+    val readings = declarations.binaryNamesOfOneName(qualifiedName)
     val acting = readings.filter { isStrictPrefix(packageOf(it), pkg) }
     if (acting.isEmpty()) {
       stub.innerStubs.toList().forEach { inner ->
@@ -120,7 +120,7 @@ class StubShadowGuard(
   private fun checkNestedInReal(stub: KStub, outer: String) {
     val nested = "$outer\$${stub.name}"
     val qualifiedName = qualifiedName(nested)
-    val readings = declarations.binaryNamesOf(qualifiedName)
+    val readings = declarations.binaryNamesOfOneName(qualifiedName)
     if (readings.size > 1) {
       refuse(
           "the classpath declares ${quoted(readings)} with the qualified name `$qualifiedName`, " +

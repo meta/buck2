@@ -864,6 +864,360 @@ fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
     assert!(!h.state().panels.cp && !h.state().panels.reported_cp);
 }
 
+/// The commit the captures of the tests below were made at.
+const MADE_UP_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The smoke fixture's trace without its dependency graph. Its header says `line` was typed by
+/// a made-up person at the root of a checkout, with uncommitted changes.
+fn ready_without_a_graph(line: &[&str]) -> gui::Ready {
+    let mut app = ready();
+    let run = &mut Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0];
+    run.user = Some("pexample".to_owned());
+    run.hostname = Some("devvm7.example.com".to_owned());
+    run.recorded = retrace::rerun::Recorded {
+        line: line.iter().map(|word| (*word).to_owned()).collect(),
+        commit: Some(retrace::rerun::Commit::Sapling(MADE_UP_COMMIT.to_owned())),
+        local_changes: Some(true),
+        project_root: Some("/repo".to_owned()),
+    };
+    app.cp_list.clear();
+    app.cp_set = None;
+    app.an = Some(Box::new(
+        gui::compute_analysis(&app.tr, None, None, app.run_id.as_deref()).expect("analysis"),
+    ));
+    // the overview must not depend on the machine: see `shell_with_overview`
+    if let Some(an) = &mut app.an {
+        for r in &mut an.ov_rows {
+            match r.key {
+                "Date" => r.value = fmt_when_utc(1_000_000),
+                "Trace file" => r.value = "<fixtures>/smoke-trace.json".to_owned(),
+                _ => {}
+            }
+        }
+    }
+    app.gstate = gui::GState::Absent;
+    app
+}
+
+/// The commands that run the fixture's build again with `line`, as the window shows them.
+fn commands_that_run_it_again(line: &str) -> String {
+    // the daemon that is stopped first is the one of the isolation directory `line` names
+    let isolated = line
+        .split_once("--isolation-dir ")
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .map(|dir| format!(" --isolation-dir {dir}"))
+        .unwrap_or_default();
+    format!(
+        "# It ran with uncommitted changes. No log holds those: this runs the commit alone.\n\
+         sl goto {MADE_UP_COMMIT}\n\
+         # Run from the root of the checkout.\n\
+         # A Buck2 daemon that has built this before leaves a run nothing to record. This stops \
+         it, and with it any other command it is running.\n\
+         buck2 --client-metadata id=retrace{isolated} kill\n\
+         {line}"
+    )
+}
+
+/// How often the made-up way to run a command was asked to start one.
+static MADE_UP_RUNS_STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// A made-up way to run a command on a machine of its own. It starts nothing.
+fn made_up_runner() -> retrace::rerun::Runner {
+    retrace::rerun::Runner {
+        label: "Run it on a machine of its own",
+        about: "A made-up way to run the command, for the tests. It starts nothing.",
+        request: |again, fresh| Ok(format!("Please run:\n{}", again.script(fresh))),
+        start: |_, _, _| {
+            MADE_UP_RUNS_STARTED.fetch_add(1, Ordering::SeqCst);
+            Ok(retrace::rerun::Started {
+                says: "A machine is running it.".to_owned(),
+                link: Some("https://example.com/runs/1".to_owned()),
+            })
+        },
+    }
+}
+
+/// A build with no dependency graph is offered to be run again, from its overview. The window
+/// shows the commands to copy. A build of retrace with no way to run them elsewhere, as the
+/// open-source one is, shows nothing more.
+#[test]
+fn a_build_without_a_graph_is_offered_to_be_run_again_and_the_window_gives_the_commands() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "@mode/opt", "fbcode//x:y"]);
+    app.panels.overview = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("This command was run without recording its action graph.");
+    snapshot(&mut h, "overview_offers_to_run_again");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+        .click();
+    h.run();
+    assert!(h.state().panels.rerun);
+    h.state_mut().panels.overview = false;
+    h.run();
+    h.get_by_label(&commands_that_run_it_again(
+        "buck2 --client-metadata id=retrace build @mode/opt fbcode//x:y --log-action-graph",
+    ));
+    h.get_by_label("by pexample on devvm7.example.com");
+    h.get_by_label("the root of the checkout");
+    h.get_by_label(
+        "It ran with uncommitted changes. No log holds those: running it again runs the commit \
+         alone, which can build something else.",
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY);
+    assert!(
+        h.query_by_label("What is sent, word for word").is_none(),
+        "no test allows the window to reach outside the process"
+    );
+
+    // building everything again is the same command in an isolation directory of its own
+    h.get_by_label("Build everything again").click();
+    h.run();
+    h.get_by_label(&commands_that_run_it_again(
+        "buck2 --client-metadata id=retrace --isolation-dir retrace-aaaabbbb build @mode/opt \
+         fbcode//x:y --log-action-graph",
+    ));
+}
+
+/// Where there is a way to run the command on a machine of its own, the window says what is
+/// sent, word for word, and starts nothing until its button is pressed.
+#[test]
+fn the_window_says_what_is_sent_and_starts_a_run_only_when_asked() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "@mode/opt", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(made_up_runner());
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    h.get_by_label("A made-up way to run the command, for the tests. It starts nothing.");
+    h.get_by_label(&format!(
+        "Please run:\n{}",
+        commands_that_run_it_again(
+            "buck2 --client-metadata id=retrace build @mode/opt fbcode//x:y --log-action-graph"
+        )
+    ));
+    assert_eq!(
+        MADE_UP_RUNS_STARTED.load(Ordering::SeqCst),
+        0,
+        "showing the window starts nothing"
+    );
+    snapshot(&mut h, "rerun_window");
+
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    h.get_by_label("A machine is running it.");
+    h.get_by_label("https://example.com/runs/1");
+    assert_eq!(MADE_UP_RUNS_STARTED.load(Ordering::SeqCst), 1);
+    assert!(
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Run it on a machine of its own"
+        )
+        .is_none(),
+        "what is running is not started a second time"
+    );
+
+    // Building everything again is another request, which nothing was started for yet.
+    h.get_by_label("Build everything again").click();
+    settle(&mut h);
+    assert!(h.query_by_label("A machine is running it.").is_none());
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    );
+    assert_eq!(MADE_UP_RUNS_STARTED.load(Ordering::SeqCst), 1);
+
+    // Back on the first request, what was started for it is still said: it is not started twice.
+    h.get_by_label("Build everything again").click();
+    settle(&mut h);
+    h.get_by_label("A machine is running it.");
+    assert!(
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Run it on a machine of its own"
+        )
+        .is_none()
+    );
+}
+
+/// While a start is under way, the other run cannot be asked for: the answer that comes is
+/// about the run that was started, and the window shows the request of the run it is on.
+#[test]
+fn the_other_run_cannot_be_asked_for_while_a_start_is_under_way() {
+    static ANSWER: AtomicBool = AtomicBool::new(false);
+    let runner = retrace::rerun::Runner {
+        // answers once the test lets it, and says which run it was started for
+        start: |_, fresh, _| {
+            let since = Instant::now();
+            while !ANSWER.load(Ordering::SeqCst) && since.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(retrace::rerun::Started {
+                says: format!("A machine is running it. Everything again: {fresh}."),
+                link: None,
+            })
+        },
+        ..made_up_runner()
+    };
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    let request = format!(
+        "Please run:\n{}",
+        commands_that_run_it_again(
+            "buck2 --client-metadata id=retrace build fbcode//x:y --log-action-graph"
+        )
+    );
+    h.get_by_label(&request);
+    assert!(
+        !h.get_by_label("Build everything again")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    h.step();
+    h.step();
+    h.get_by_label("starting\u{2026}");
+    let everything = h.get_by_label("Build everything again");
+    assert!(
+        everything.accesskit_node().is_disabled(),
+        "the other run cannot be asked for while a start is under way"
+    );
+    everything.click();
+    h.step();
+    h.step();
+    h.get_by_label(&request);
+
+    ANSWER.store(true, Ordering::SeqCst);
+    settle(&mut h);
+    h.get_by_label("A machine is running it. Everything again: false.");
+    h.get_by_label(&request);
+    assert!(
+        !h.get_by_label("Build everything again")
+            .accesskit_node()
+            .is_disabled(),
+        "once the start has answered, the other run can be asked for"
+    );
+}
+
+/// A start that fails says why, and can be tried again.
+#[test]
+fn a_run_that_does_not_start_says_why_and_can_be_tried_again() {
+    static TRIED: AtomicU64 = AtomicU64::new(0);
+    let runner = retrace::rerun::Runner {
+        start: |_, _, _| {
+            if TRIED.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(std::io::Error::other("no answer in 60 seconds").into());
+            }
+            Ok(retrace::rerun::Started {
+                says: "A machine is running it.".to_owned(),
+                link: None,
+            })
+        },
+        ..made_up_runner()
+    };
+    let mut app = ready_without_a_graph(&["buck2", "test", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    h.get_by_label("It did not start: no answer in 60 seconds");
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Run it on a machine of its own",
+    )
+    .click();
+    settle(&mut h);
+    h.get_by_label("A machine is running it.");
+    assert_eq!(TRIED.load(Ordering::SeqCst), 2);
+}
+
+/// A way to run the command elsewhere that cannot send this command line says so, and has no
+/// button to start it. The commands can still be copied.
+#[test]
+fn a_command_line_that_cannot_be_sent_has_no_button_to_send_it() {
+    let runner = retrace::rerun::Runner {
+        request: |_, _| Err(retrace::rerun::Unsendable::CommandLine),
+        ..made_up_runner()
+    };
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    app.rerun = gui::rerun_ui::State::running_with(runner);
+    app.panels.rerun = true;
+    let mut h = harness(app);
+    settle(&mut h);
+    h.get_by_label(
+        "A word of the command line holds a space, a backquote or a character outside \
+         printable ASCII, which a request cannot hold safely. Copy the commands and run them \
+         yourself.",
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::COPY);
+    assert!(
+        h.query_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Run it on a machine of its own"
+        )
+        .is_none()
+    );
+}
+
+/// The window with the path buck2 reported, which a build without a graph falls back to, offers
+/// it too.
+#[test]
+fn the_reported_path_offers_to_run_the_build_again() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.panels.reported_cp = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+        .click();
+    h.run();
+    assert!(h.state().panels.rerun);
+}
+
+/// Running again is offered for what it helps: not where the graph was recorded, and not for a
+/// command whose second run would do more than build.
+#[test]
+fn running_again_is_not_offered_with_a_graph_or_for_a_command_that_is_not_a_build() {
+    let offered = |app: gui::Ready| {
+        let mut h = harness(app);
+        h.run();
+        h.query_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+            .is_some()
+    };
+    let mut with_a_graph = ready();
+    with_a_graph.panels.overview = true;
+    assert!(!offered(with_a_graph));
+
+    let mut a_run = ready_without_a_graph(&["buck2", "run", "fbcode//x:y"]);
+    a_run.panels.overview = true;
+    assert!(!offered(a_run));
+
+    let mut a_test = ready_without_a_graph(&["buck2", "test", "fbcode//x:y"]);
+    a_test.panels.overview = true;
+    assert!(offered(a_test));
+}
+
 /// Opens the Help menu of the window `h` drives and chooses `item` in it.
 fn choose_help<State>(h: &mut egui_kittest::Harness<'_, State>, item: &str) {
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")

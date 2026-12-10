@@ -37,6 +37,7 @@ mod parallelism;
 pub mod parse;
 pub mod quality;
 pub mod remote;
+pub mod rerun;
 pub mod sim;
 pub mod transfer;
 pub mod types;

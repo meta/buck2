@@ -67,7 +67,7 @@ const SUBCOMMANDS: &[&str] = &[
 
 /// The arguments buck2 reads itself: those before a lone `--`, which hands the rest to the
 /// program being run or tested.
-fn own(args: &[String]) -> &[String] {
+pub fn own(args: &[String]) -> &[String] {
     let end = args
         .iter()
         .position(|arg| arg == "--")

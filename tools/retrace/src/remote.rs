@@ -158,12 +158,17 @@ thread_local! {
     pub(crate) static LOOKED_FOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether [`allow`] was called: whether this process may reach outside itself.
+pub(crate) fn allowed() -> bool {
+    ALLOWED.load(Ordering::Relaxed)
+}
+
 /// The record of commands to ask: `None` unless this build has one and [`allow`] was called.
 /// Where there is one, looking for it reads directories: once for a list, not once a frame.
 pub fn source() -> Option<Source> {
     #[cfg(test)]
     LOOKED_FOR.with(|looked| looked.set(looked.get() + 1));
-    if !ALLOWED.load(Ordering::Relaxed) {
+    if !allowed() {
         return None;
     }
     record()
@@ -172,7 +177,7 @@ pub fn source() -> Option<Source> {
 // The file is not part of the open-source tree, so the lines that name it are not either.
 // @oss-disable: #[cfg(fbcode_build)]
 // @oss-disable: #[path = "facebook/builds.rs"]
-// @oss-disable: mod builds;
+// @oss-disable: pub(crate) mod builds;
 
 #[cfg(fbcode_build)]
 fn record() -> Option<Source> {

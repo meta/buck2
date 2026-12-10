@@ -232,6 +232,37 @@ bytes with old offsets. A graph with a dependency cycle
 is refused; `--repair-cycles` analyses it with the cycle edges dropped,
 and everything computed on it is marked partial and is not a bound.
 
+## Running a command again with its graph recorded
+
+A build or a test that was run without `--log-action-graph` has no dependency graph: the
+critical path buck2 reported is all there is, and nothing can be replayed. Its log still
+says what was typed, in which directory and at which commit. Where a capture has no graph,
+the Build overview and the window with the reported critical path offer **Run again with
+the graph recorded…**.
+
+The window shows the commands that run it again: check the commit out, change to the
+directory, stop the Buck2 daemon the run would use, and the command line with
+`--log-action-graph` added. A run records the actions it runs or looks up itself. A daemon
+that has built the command before, or is building it for another command, leaves it nothing
+to record, so that daemon is stopped first, and with it any other command it is running.
+The command line also says that retrace wrote it (`--client-metadata id=retrace`), in place
+of the tool that first wrote it; buck2 records that with the command.
+
+**Copy the commands** copies them. **Build everything again** gives the run an isolation
+directory of its own, so that nothing an earlier build left is reused and the timings are
+those of building. Without it, what was built before is looked up in the cache: the log
+holds every action, and the timings are those of looking things up.
+
+What no log holds is said, and not made up: uncommitted changes the command first ran with,
+a commit the log does not name, a directory the log does not place in its checkout. The
+Build overview has a **Commit** row where the log names one.
+
+A build of retrace that has a way to run the commands on a machine of its own offers that in
+the same window. It shows what it would send, word for word, and starts nothing until its
+button is pressed. The open-source build has no such way.
+
+Only `build` and `test` are run again: a second `run` or `install` does more than build.
+
 ## Loading concurrency
 
 Ingestion parallelizes full protobuf decoding, independent action projection,

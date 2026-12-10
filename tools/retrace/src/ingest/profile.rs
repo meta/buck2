@@ -342,6 +342,7 @@ impl Collector {
                     | InstantKind::ActionGraphStart
                     | InstantKind::ActionGraphFooter
                     | InstantKind::ConcurrentCommands
+                    | InstantKind::VersionControlRevision
                     | InstantKind::Ignored => false,
                 },
                 _ => false,
@@ -561,6 +562,7 @@ impl Collector {
                 | InstantKind::ActionGraphStart
                 | InstantKind::ActionGraphFooter
                 | InstantKind::ConcurrentCommands
+                | InstantKind::VersionControlRevision
                 | InstantKind::Ignored => {}
             },
             _ => {}

@@ -1893,6 +1893,21 @@ pub fn overview_rows(
             link: None,
         });
     }
+    // The commit goes under the directory it was checked out in: only where the log names one.
+    if let Some(commit) = crate::rerun::Recorded::read(sa).commit_says() {
+        let at = rows
+            .iter()
+            .position(|r| r.key == "Directory")
+            .map_or(rows.len(), |i| i + 1);
+        rows.insert(
+            at,
+            OverviewRow {
+                key: "Commit",
+                value: commit,
+                link: None,
+            },
+        );
+    }
     let idx = rows
         .iter()
         .position(|r| r.key == "Build tool")
@@ -3314,6 +3329,52 @@ mod tests {
             result.value
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn overview_names_the_commit_only_where_the_capture_does() {
+        let smoke = std::fs::read_to_string(fixture("smoke-trace.json")).unwrap();
+        let commit = |keys: &str| {
+            let edited: String = smoke
+                .split_inclusive('\n')
+                .map(|line| {
+                    if line.contains(r#""name":"run_start""#) {
+                        line.replace(r#""tool":"buck2","#, &format!(r#""tool":"buck2",{keys}"#))
+                    } else {
+                        line.to_owned()
+                    }
+                })
+                .collect();
+            let path = crate::temp_path("smoke-commit.json");
+            std::fs::write(&path, edited).unwrap();
+            let tr = parse::parse(&path.to_string_lossy()).unwrap();
+            let x = load_extras(&tr);
+            let f = Facts::for_run(&tr, &x, None).unwrap();
+            let rows = overview_rows(&f, &overview_facts(&f), None, &fmt_when_utc);
+            std::fs::remove_file(path).unwrap();
+            let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
+            let at = keys.iter().position(|key| *key == "Commit");
+            // it goes under the directory it was checked out in
+            if let Some(at) = at {
+                assert_eq!(keys[at - 1], "Directory", "{keys:?}");
+            }
+            at.map(|at| rows[at].value.clone())
+        };
+        assert_eq!(commit(""), None, "the fixture's header names no commit");
+        assert_eq!(
+            commit(r#""vcs":"hg","commit":"0123456789abcdef","local_changes":true,"#).as_deref(),
+            Some("0123456789abcdef \u{2014} with uncommitted changes, which no log holds")
+        );
+        assert_eq!(
+            commit(r#""vcs":"git","commit":"fedcba","local_changes":false,"#).as_deref(),
+            Some("fedcba \u{2014} nothing uncommitted")
+        );
+        assert_eq!(
+            commit(r#""vcs":"hg","commit":"0123456789abcdef","#).as_deref(),
+            Some("0123456789abcdef")
+        );
+        // whether anything was uncommitted, without a commit to have changed, says nothing
+        assert_eq!(commit(r#""local_changes":true,"#), None);
     }
 
     #[test]

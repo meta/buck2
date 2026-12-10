@@ -127,6 +127,8 @@ pub struct RunInfo {
     /// the workspace root; popups confine trace-named paths to it
     pub cwd: Option<String>,
     pub argv: Option<String>,
+    /// What the run header says that running the command again takes.
+    pub recorded: crate::rerun::Recorded,
     /// stamp of the capture this trace was written from; the graph
     /// beside it must carry the same one (`graph::check_pair`)
     pub capture: Option<String>,

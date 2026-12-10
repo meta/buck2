@@ -237,6 +237,7 @@ fn merge_run_info(r: &mut RunInfo, v: &serde_json::Value, ts: i64, end: bool) {
             .and_then(|v| serde_json::from_value(v.clone()).ok());
         r.tool = s("tool");
         r.cwd = s("cwd");
+        r.recorded = crate::rerun::Recorded::read(a);
         r.git = s("git");
         r.argv = a.get("argv").map(|x| match x {
             serde_json::Value::Array(items) => items

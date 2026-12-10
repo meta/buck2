@@ -383,12 +383,51 @@ impl FileWatcherSummary {
     }
 }
 
+/// The commit a command ran at, as its log says it. The commit and whether anything was left
+/// uncommitted come in events of their own, in either order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Checkout {
+    /// The commit's hash where the checkout is a Sapling or Mercurial one.
+    pub hg: Option<String>,
+    /// The commit's hash where the checkout is a git one.
+    pub git: Option<String>,
+    /// Whether files were changed and not committed. `None` when the log does not say.
+    pub local_changes: Option<bool>,
+}
+
+impl Checkout {
+    fn take_in(&mut self, said: &mut buck2_data::VersionControlRevision) {
+        if let Some(hg) = said.hg_revision.take() {
+            self.hg = Some(hg);
+        }
+        if let Some(git) = said.git_revision.take() {
+            self.git = Some(git);
+        }
+        if let Some(changes) = said.has_local_changes {
+            self.local_changes = Some(changes);
+        }
+    }
+
+    /// The kind of checkout and the commit, when the log names one.
+    pub fn commit(&self) -> Option<(&'static str, &str)> {
+        match (&self.hg, &self.git) {
+            (Some(hg), _) if !hg.is_empty() => Some(("hg", hg)),
+            (_, Some(git)) if !git.is_empty() => Some(("git", git)),
+            _ => None,
+        }
+    }
+}
+
 /// Everything one scan of the log yields.
 pub struct Scan {
     pub trace_id: String,
     pub start_time_us: i64,
     pub working_dir: String,
+    /// The command line with its argument files read into it, where the log has that.
     pub argv: Vec<String>,
+    /// The command line as it was typed.
+    pub typed_argv: Vec<String>,
+    pub checkout: Checkout,
     pub actions: Vec<ActionRec>,
     /// The distinct values of the two strings every action repeats;
     /// [`ActionRec::cfg`] and [`ActionRec::category`] index into these.
@@ -962,6 +1001,8 @@ async fn scan_input_with_details_cancellable(
         start_time_us,
         working_dir: invocation.working_dir.clone(),
         argv,
+        typed_argv: invocation.command_line_args.clone(),
+        checkout: Checkout::default(),
         actions: Vec::new(),
         cfg_names: Vec::new(),
         category_names: Vec::new(),
@@ -1242,6 +1283,15 @@ async fn scan_input_with_details_cancellable(
                             unreachable!("instant classifier preserves payload kind")
                         };
                         out.concurrent_commands.append(&mut c.trace_ids);
+                        continue;
+                    }
+                    InstantKind::VersionControlRevision => {
+                        let Some(buck2_data::instant_event::Data::VersionControlRevision(said)) =
+                            &mut i.data
+                        else {
+                            unreachable!("instant classifier preserves payload kind")
+                        };
+                        out.checkout.take_in(said);
                         continue;
                     }
                     InstantKind::ReSession
@@ -1623,6 +1673,7 @@ async fn scan_input_with_details_cancellable(
                         | InstantKind::ActionGraphLambdaInputs
                         | InstantKind::ConcurrentCommands
                         | InstantKind::InstallFinished
+                        | InstantKind::VersionControlRevision
                         | InstantKind::Ignored => {}
                     }
                 }

@@ -469,6 +469,7 @@ mod tests {
             [
                 "Overview",
                 "Input",
+                "Running a command again with its graph recorded",
                 "Loading concurrency",
                 "Sequential critical-path experiments",
                 "Timeline navigation",

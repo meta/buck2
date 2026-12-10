@@ -25,6 +25,7 @@ pub mod markdown;
 pub mod open;
 pub mod panels;
 pub mod reported_path;
+pub mod rerun_ui;
 pub mod stagebar;
 pub mod widgets;
 
@@ -592,6 +593,8 @@ pub struct Panels {
     pub cp: bool,
     /// Buck's reported path, for captures without a dependency graph.
     pub reported_cp: bool,
+    /// Running the command again with its graph recorded.
+    pub rerun: bool,
     pub cascade: bool,
     pub health: bool,
     pub help: bool,
@@ -735,6 +738,7 @@ pub fn cp_walk_steps(
 pub struct Ready {
     pub command_view: command_ui::State,
     pub reported_path: reported_path::State,
+    pub rerun: rerun_ui::State,
     pub tr: Arc<Trace>,
     pub run_id: Option<String>,
     /// the status-bar line, also quoted into the analysis prompt
@@ -1010,6 +1014,7 @@ impl Ready {
         Ready {
             command_view,
             reported_path: Default::default(),
+            rerun: Default::default(),
             tr: Arc::new(tr),
             run_id,
             summary,
@@ -2493,6 +2498,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     if let Some(n) = reported_path::show(app, ctx) {
         app.nav_req = Some(n);
     }
+    rerun_ui::show(app, ctx);
     let nav = app.nav_req.take();
     canvas::show_minimap(app, root);
     canvas::show_canvas(app, root, nav);
@@ -4215,6 +4221,8 @@ mod tests {
         ),
         ("docs/stages.md", include_str!("../docs/stages.md")),
         ("gui/reported_path.rs", include_str!("gui/reported_path.rs")),
+        ("gui/rerun_ui.rs", include_str!("gui/rerun_ui.rs")),
+        ("rerun.rs", include_str!("rerun.rs")),
         ("gui/open.rs", include_str!("gui/open.rs")),
         // why a record of commands gave no answer is said in the list
         ("remote.rs", include_str!("remote.rs")),

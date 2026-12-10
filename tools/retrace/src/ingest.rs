@@ -2792,6 +2792,137 @@ mod tests {
     }
 
     #[test]
+    fn a_converted_log_says_what_it_takes_to_run_its_command_again() {
+        use buck2_cli_proto::command_progress::Progress;
+        use prost::Message as _;
+
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+        let dir = tmp("run-again");
+        let log = demo_log(&dir, Some(1), true, true);
+        // What was typed named an argument file, which the log also holds read out.
+        let bytes = std::fs::read(&log).unwrap();
+        let mut rest = bytes.as_slice();
+        let mut invocation = buck2_data::Invocation::decode_length_delimited(&mut rest).unwrap();
+        invocation.command_line_args = ["buck2", "build", "@mode/opt", "//demo:lib"]
+            .map(str::to_owned)
+            .to_vec();
+        invocation.expanded_command_line_args = ["buck2", "build", "--modifier=opt", "//demo:lib"]
+            .map(str::to_owned)
+            .to_vec();
+        invocation.working_dir = "/repo/fbcode".to_owned();
+        let mut rewritten = invocation.encode_length_delimited_to_vec();
+        rewritten.extend_from_slice(rest);
+        std::fs::write(&log, rewritten).unwrap();
+        // The commit and whether anything was left uncommitted come in events of their own.
+        // Neither depends on when its event came, so one of them has no time.
+        testlog::rewrite(&log, |records| {
+            let said = |revision: buck2_data::VersionControlRevision, timed: bool| {
+                buck2_cli_proto::CommandProgress {
+                    progress: Some(Progress::Event(Box::new(buck2_data::BuckEvent {
+                        timestamp: timed.then_some(prost_types::Timestamp {
+                            seconds: 1_700_000_001,
+                            nanos: 0,
+                        }),
+                        data: Some(buck2_data::buck_event::Data::Instant(
+                            buck2_data::InstantEvent {
+                                data: Some(
+                                    buck2_data::instant_event::Data::VersionControlRevision(
+                                        revision,
+                                    ),
+                                ),
+                            },
+                        )),
+                        ..Default::default()
+                    }))),
+                }
+            };
+            records.insert(
+                1,
+                said(
+                    buck2_data::VersionControlRevision {
+                        has_local_changes: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                ),
+            );
+            records.insert(
+                1,
+                said(
+                    buck2_data::VersionControlRevision {
+                        hg_revision: Some(COMMIT.to_owned()),
+                        ..Default::default()
+                    },
+                    true,
+                ),
+            );
+        });
+
+        let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
+        let rows: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out.trace_path).unwrap()).unwrap();
+        let header = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "run_start")
+            .unwrap();
+        assert_eq!(
+            header["args"]["argv"],
+            serde_json::json!(["buck2", "build", "--modifier=opt", "//demo:lib"]),
+            "the command line that is shown is still the one with its argument files read out"
+        );
+        assert_eq!(
+            header["args"]["typed"],
+            serde_json::json!(["buck2", "build", "@mode/opt", "//demo:lib"])
+        );
+        assert_eq!(header["args"]["vcs"], "hg");
+        assert_eq!(header["args"]["commit"], COMMIT);
+        assert_eq!(header["args"]["local_changes"], true);
+        assert_eq!(header["args"]["project_root"], "/repo");
+
+        // and the capture that is read back gives the commands
+        let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
+        let again = crate::rerun::Again::of(&trace.runs[0]).unwrap();
+        assert_eq!(
+            again.script(false),
+            format!(
+                "# It ran with uncommitted changes. No log holds those: this runs the commit \
+                 alone.\n\
+                 sl goto {COMMIT}\n\
+                 cd fbcode\n\
+                 # A Buck2 daemon that has built this before leaves a run nothing to record. \
+                 This stops it, and with it any other command it is running.\n\
+                 buck2 --client-metadata id=retrace kill\n\
+                 buck2 --client-metadata id=retrace build @mode/opt //demo:lib \
+                 --log-action-graph"
+            )
+        );
+    }
+
+    #[test]
+    fn a_log_that_names_no_commit_gives_a_run_header_without_one() {
+        let dir = tmp("run-again-unsaid");
+        let log = demo_log(&dir, Some(1), true, true);
+        let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
+        let rows: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out.trace_path).unwrap()).unwrap();
+        let header = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "run_start")
+            .unwrap();
+        for unsaid in ["commit", "vcs", "local_changes", "typed"] {
+            assert!(header["args"].get(unsaid).is_none(), "{unsaid}");
+        }
+        let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
+        let again = crate::rerun::Again::of(&trace.runs[0]).unwrap();
+        assert_eq!(again.commit, None);
+        assert_eq!(again.local_changes, None);
+    }
+
+    #[test]
     fn missing_machine_memory_is_not_emitted_as_zero() {
         use buck2_cli_proto::command_progress::Progress;
         use buck2_data::buck_event::Data;

@@ -42,6 +42,7 @@ pub(super) enum InstantKind {
     ActionGraphFooter,
     ConcurrentCommands,
     InstallFinished,
+    VersionControlRevision,
     Ignored,
 }
 
@@ -60,6 +61,7 @@ pub(super) fn instant_kind(data: Option<&buck2_data::instant_event::Data>) -> In
         Some(Data::ActionGraphFooter(_)) => InstantKind::ActionGraphFooter,
         Some(Data::ConcurrentCommands(_)) => InstantKind::ConcurrentCommands,
         Some(Data::InstallFinished(_)) => InstantKind::InstallFinished,
+        Some(Data::VersionControlRevision(_)) => InstantKind::VersionControlRevision,
         _ => InstantKind::Ignored,
     }
 }
@@ -391,6 +393,10 @@ mod tests {
             ),
             (InstantKind::Snapshot, Instant::Snapshot(Default::default())),
             (
+                InstantKind::VersionControlRevision,
+                Instant::VersionControlRevision(Default::default()),
+            ),
+            (
                 InstantKind::BuildGraphInfo,
                 Instant::BuildGraphInfo(Default::default()),
             ),
@@ -465,6 +471,11 @@ mod tests {
             Instant::Snapshot(Default::default()),
             Instant::BuildGraphInfo(Default::default()),
             Instant::InstallFinished(Default::default()),
+            Instant::VersionControlRevision(buck2_data::VersionControlRevision {
+                hg_revision: Some("0123456789abcdef".to_owned()),
+                has_local_changes: Some(true),
+                ..Default::default()
+            }),
             Instant::TransitiveSetProjectionDef(Default::default()),
             Instant::ActionGraphStart(buck2_data::ActionGraphStart { schema: 999 }),
             Instant::ActionGraphFooter(Default::default()),

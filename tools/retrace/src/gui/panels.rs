@@ -161,6 +161,8 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
     // ---- Build overview ----
     let mut open = app.panels.overview;
     if open {
+        let offer_rerun = super::rerun_ui::offered(app);
+        let mut rerun = false;
         popup(
             ctx,
             app.native_popups,
@@ -202,6 +204,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 ui.end_row();
                             }
                         });
+                    if offer_rerun && super::rerun_ui::offer(ui) {
+                        rerun = true;
+                    }
                     if let Some((q, act, name)) = &an.queue {
                         ui.separator();
                         ui.label(
@@ -225,6 +230,9 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
             },
         );
         app.panels.overview = open;
+        if rerun {
+            super::rerun_ui::open(app, ctx);
+        }
     }
 
     // ---- breakdown by type ----

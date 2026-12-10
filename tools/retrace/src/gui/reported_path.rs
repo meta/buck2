@@ -304,6 +304,8 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
         app.reported_path.rows = Some(build_rows(app));
     }
     let backend = reported(app).and_then(|p| p.backend.clone());
+    let offer_rerun = super::rerun_ui::offered(app);
+    let mut rerun = false;
     let mut open = true;
     let mut nav = None;
     let state = &mut app.reported_path;
@@ -337,6 +339,9 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                  step to open it in the timeline. What-if replays, the cascade and rankings need \
                  the recorded graph.",
             );
+            if offer_rerun && super::rerun_ui::offer_button(ui) {
+                rerun = true;
+            }
             let weight: i64 = rows.iter().filter_map(|r| r.entry.duration_us).sum();
             let linked = rows.iter().filter(|r| r.act.is_some()).count();
             ui.weak(format!(
@@ -483,6 +488,9 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
         },
     );
     app.panels.reported_cp = open;
+    if rerun {
+        super::rerun_ui::open(app, ctx);
+    }
     nav
 }
 

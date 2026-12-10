@@ -2618,6 +2618,21 @@ fn emit_with_options_and_execution(
     sargs.insert("tool".to_owned(), json!("buck2"));
     sargs.insert("cwd".to_owned(), json!(scan.working_dir));
     sargs.insert("argv".to_owned(), json!(scan.argv));
+    // What it takes to run the command again: what was typed, where the checkout's root was,
+    // and the commit. Each only where the log says it.
+    if !scan.typed_argv.is_empty() && scan.typed_argv != scan.argv {
+        sargs.insert("typed".to_owned(), json!(scan.typed_argv));
+    }
+    if let Some(root) = &scan.project_root {
+        sargs.insert("project_root".to_owned(), json!(root));
+    }
+    if let Some((vcs, commit)) = scan.checkout.commit() {
+        sargs.insert("vcs".to_owned(), json!(vcs));
+        sargs.insert("commit".to_owned(), json!(commit));
+    }
+    if let Some(changes) = scan.checkout.local_changes {
+        sargs.insert("local_changes".to_owned(), json!(changes));
+    }
     if !scan.target_patterns.is_empty() {
         sargs.insert("targets".to_owned(), json!(scan.target_patterns));
     }

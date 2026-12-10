@@ -10,6 +10,7 @@ load("@prelude//:artifact_tset.bzl", "make_artifact_tset")
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
 load("@prelude//cxx:cxx_library.bzl", "cxx_compile_srcs")
 load("@prelude//cxx:cxx_sources.bzl", "CxxSrcWithFlags")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "MultiArchFatCompile")
 load("@prelude//cxx:cxx_types.bzl", "CxxRuleConstructorParams")
 load("@prelude//cxx:headers.bzl", "CxxHeadersLayout", "CxxHeadersNaming")
 load("@prelude//cxx:link.bzl", "cxx_link_shared_library")
@@ -191,6 +192,10 @@ def _generate_build_info_data(
             identifier = output_suffix.removeprefix("-") if output_suffix else None,
             local_only = spec["local_only"],
             allow_cache_upload = spec["allow_cache_upload"],
+            # The generator only transforms the JSON spec (its tool is an
+            # exec dep), so it can run on the fat exec group when the target
+            # opted into one; the output depends only on the spec.
+            exec_group = MultiArchFatCompile if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) != None else None,
         )
     return GeneratedBuildInfoData(
         json = json,

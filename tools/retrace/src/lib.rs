@@ -38,6 +38,7 @@ pub mod parse;
 pub mod prefs;
 pub mod quality;
 pub mod remote;
+pub mod report;
 pub mod rerun;
 pub mod sim;
 pub mod transfer;

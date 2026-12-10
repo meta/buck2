@@ -60,6 +60,15 @@ glossary** says what each stage of an action means.
   `retrace --version` and **Help → About retrace** say which build of retrace
   is running: see [Window title and version](../README.md#window-title-and-version).
 
+## When something goes wrong
+
+**Report a problem**, under **Help** and at the right end of the bar in a window
+wide enough for it, starts a report: it shows the lines a report begins with,
+which say which retrace this is and which command is on screen, copies them,
+and links to where reports go. The lines can be copied once retrace has read
+which build it is, which takes a moment. The word beside the button is this
+retrace's version, and opens **Help → About retrace**.
+
 ## Read more
 
 The [README](../README.md) is retrace's manual. [The stage taxonomy](stages.md)

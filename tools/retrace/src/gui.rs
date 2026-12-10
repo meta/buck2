@@ -2173,7 +2173,8 @@ impl eframe::App for App {
                 let native = prev
                     .as_ref()
                     .map_or_else(config::native_popups, |ready| ready.native_popups);
-                help_menu::window(ui.ctx(), native);
+                // no command is on screen while one loads
+                help_menu::window(ui.ctx(), native, None);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
@@ -2517,7 +2518,11 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     show_toast(app, ctx);
     open::chooser_window(app, ctx);
     cache_ui::window(app, ctx);
-    help_menu::window(ctx, app.native_popups);
+    help_menu::window(
+        ctx,
+        app.native_popups,
+        command_id_of(&app.tr, app.run_id.as_deref()),
+    );
     if let Some(applied) = prefs_ui::window(ctx, app.native_popups) {
         app.take_up(&applied);
     }
@@ -2828,6 +2833,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 if let GState::Failed(error) = &app.gstate {
                     ui.label(format!("Graph unavailable: {error}"));
                 }
+                help_menu::bar_end(ui);
                 return;
             }
             critical_path_button(app, ui, ctx, "Critical path");
@@ -2964,6 +2970,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     app.ensure_analysis();
                 }
             }
+            help_menu::bar_end(ui);
         });
     });
 }
@@ -4303,6 +4310,7 @@ mod tests {
         ("gui/keys.rs", include_str!("gui/keys.rs")),
         ("gui/prefs_ui.rs", include_str!("gui/prefs_ui.rs")),
         ("prefs.rs", include_str!("prefs.rs")),
+        ("report.rs", include_str!("report.rs")),
         ("gui/markdown.rs", include_str!("gui/markdown.rs")),
         // the Help menu's pages
         ("README.md", include_str!("../README.md")),

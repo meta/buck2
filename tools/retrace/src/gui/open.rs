@@ -1951,6 +1951,7 @@ pub fn empty_screen(
         ui.horizontal(|ui| {
             ui.menu_button("View", super::prefs_ui::menu_item);
             ui.menu_button("Help", |ui| super::help_menu::menu(ui, None));
+            super::help_menu::bar_end(ui);
         });
     });
     egui::CentralPanel::default().show(ui, |ui| {
@@ -1986,7 +1987,7 @@ pub fn empty_screen(
             chooser.recent = None;
         }
     });
-    super::help_menu::window(&ctx, config::native_popups());
+    super::help_menu::window(&ctx, config::native_popups(), None);
     // A save puts the settings in use, and this window keeps none of its own to take them up.
     super::prefs_ui::window(&ctx, config::native_popups());
     req

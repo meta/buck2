@@ -1228,7 +1228,8 @@ fn choose_help<State>(h: &mut egui_kittest::Harness<'_, State>, item: &str) {
 }
 
 /// Help is the last menu on the bar. It has the page to start with, what explains the window,
-/// the manual's sections, the reference documents and what this retrace is.
+/// the manual's sections, the reference documents and what this retrace is. After it, at the
+/// right end of the bar, come the button that starts a report and the version.
 #[test]
 fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
     let mut h = harness(ready());
@@ -1239,6 +1240,8 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
         "Critical path",
         "Build timeline",
         "Help",
+        "Report a problem",
+        gui::help_menu::VERSION,
     ]
     .map(|label| {
         h.get_by_role_and_label(egui::accesskit::Role::Button, label)
@@ -1261,6 +1264,7 @@ fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
         "Settings",
         "The stage taxonomy",
         "The honesty contract",
+        "Report a problem\u{2026}",
         "About retrace",
     ]
     .map(|item| h.get_by_label(item).rect().center().y);
@@ -1337,13 +1341,523 @@ fn about_retrace_names_the_build_and_where_things_are_kept() {
         "Settings file",
         "Local cache",
         "Buck2",
-        "Source and bug reports",
+        "Source",
+        "Problems",
     ] {
         h.get_by_label(name);
     }
     // the links say where they lead
     h.get_by_label("buck2.build");
     h.get_by_label("github.com/facebook/buck2");
+    h.get_by_label(retrace::report::place().shown);
+}
+
+/// What the window handed the system to copy in the frames that `steps` draws.
+fn copied_in<State>(h: &mut egui_kittest::Harness<'_, State>, steps: usize) -> Option<String> {
+    for _ in 0..steps {
+        h.step();
+        let copied = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            });
+        if copied.is_some() {
+            return copied;
+        }
+    }
+    None
+}
+
+/// What the windows of these tests are told their build is known by. Left to itself a window
+/// reads the file that holds the program, and has the answer at a moment no test can choose.
+const BUILD: &str = "build 0123456789ab";
+
+fn build_known() -> Option<String> {
+    Some(BUILD.to_owned())
+}
+
+fn build_not_known_yet() -> Option<String> {
+    None
+}
+
+/// Chooses the page `title` in the box at the top of the Help window that `h` has open.
+fn choose_help_page<State>(h: &mut egui_kittest::Harness<'_, State>, title: &str) {
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    // the box's list is drawn below whatever else has the page's name
+    let lowest = h
+        .query_all_by_label(title)
+        .max_by(|a, b| a.rect().center().y.total_cmp(&b.rect().center().y));
+    lowest
+        .unwrap_or_else(|| panic!("no page is {title}"))
+        .click();
+    h.run();
+}
+
+/// The button at the end of the bar starts a report of a problem: the lines a report starts
+/// with, which name this retrace and the command on screen, a button that copies them, and
+/// where the report goes.
+#[test]
+fn report_a_problem_starts_a_report_that_names_this_retrace_and_the_command() {
+    use egui::accesskit::Role;
+    let version = gui::help_menu::VERSION;
+    let mut h = harness(ready_over("chain"));
+    // the lines can be copied once the build is known
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+    h.get_by_role_and_label(Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("What I did:\n\nWhat I expected:\n\nWhat happened:\n\n");
+    h.get_by_label_contains(&format!("retrace {version} ("));
+    h.get_by_label_contains(&format!(
+        ", {} {}\nCommand ID: aaaa-bbbb",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    h.get_by_label("Then fill them in and send them to");
+    h.get_by_label(retrace::report::place().shown);
+    h.get_by_label("Read the lines over first, and take out what you would rather not share.");
+    assert!(h.query_by_label("Copied.").is_none());
+
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(
+        copied.starts_with(&format!(
+            "What I did:\n\nWhat I expected:\n\nWhat happened:\n\nretrace {version} ("
+        )),
+        "{copied}"
+    );
+    assert!(copied.ends_with("\nCommand ID: aaaa-bbbb\n"), "{copied}");
+    h.run();
+    h.get_by_label("Copied.");
+
+    // opened again, the page starts over
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+    choose_help(&mut h, "Report a problem\u{2026}");
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("Command ID: aaaa-bbbb");
+    assert!(h.query_by_label("Copied.").is_none());
+}
+
+/// The version at the end of the bar opens the page that says what this retrace is.
+#[test]
+fn the_version_on_the_bar_opens_the_about_page() {
+    let mut h = harness(ready_over("chain"));
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::VERSION)
+        .click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("A viewer for Buck2 build traces.");
+
+    // the chooser of pages at the top of the Help window has the page that starts a report
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    assert_eq!(
+        h.query_all_by_label(gui::help_menu::REPORT).count(),
+        2,
+        "the button on the bar, and the page among the chooser's"
+    );
+
+    // a command that ran no actions has a bar of its own, which ends the same way
+    let h = command_only_harness(false);
+    for label in [gui::help_menu::REPORT, gui::help_menu::VERSION] {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label);
+    }
+}
+
+/// A command like the fixture's whose Command ID is `id`.
+fn ready_with_command(id: &str) -> gui::Ready {
+    let mut app = ready_over("chain");
+    let tr = Arc::get_mut(&mut app.tr).expect("fixture trace is uniquely owned");
+    for run in &mut tr.runs {
+        run.run = id.to_owned();
+    }
+    tr.run_ids = vec![id.to_owned()];
+    app.run_id = Some(id.to_owned());
+    app
+}
+
+/// The page that starts a report names the command on screen whichever way the page was
+/// reached: from the box at the top of the Help window too, which no press of "Report a
+/// problem" came before.
+#[test]
+fn a_report_names_the_command_on_screen_when_its_page_is_chosen_in_the_help_window() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::VERSION)
+        .click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    choose_help_page(&mut h, gui::help_menu::REPORT);
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("\nCommand ID: aaaa-bbbb");
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: aaaa-bbbb\n"), "{copied}");
+}
+
+/// The page that starts a report stays up while another command is opened, and then names
+/// that command: on the page, in what is copied, and in the link of a build that starts a
+/// report with the lines in it.
+#[test]
+fn a_report_names_the_command_that_is_on_screen_now() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label_contains("\nCommand ID: aaaa-bbbb");
+
+    *h.state_mut() = ready_with_command("cccc-dddd");
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("\nCommand ID: cccc-dddd");
+    assert!(h.query_by_label_contains("aaaa-bbbb").is_none());
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: cccc-dddd\n"), "{copied}");
+    h.run();
+    if let Some(start) = retrace::report::start() {
+        h.get_by_label(start.shown).click();
+        assert_eq!(opened_in(&mut h, 5), Some((start.link)(&copied)));
+    }
+}
+
+/// "Copied." is said of a copy made since the page was chosen, whichever way it was chosen.
+#[test]
+fn copied_is_said_only_of_a_copy_since_the_page_that_starts_a_report_was_chosen() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label("Copy these lines").click();
+    copied_in(&mut h, 5).expect("the lines are copied");
+    h.run();
+    h.get_by_label("Copied.");
+
+    choose_help_page(&mut h, "About retrace");
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    choose_help_page(&mut h, gui::help_menu::REPORT);
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label("Copy these lines");
+    assert!(h.query_by_label("Copied.").is_none());
+}
+
+/// "Copied." is said of the lines on the page. Once another command is on screen the page
+/// shows other lines, which nothing has copied.
+#[test]
+fn copied_is_not_said_of_lines_that_were_not_copied() {
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label("Copy these lines").click();
+    copied_in(&mut h, 5).expect("the lines are copied");
+    h.run();
+    h.get_by_label("Copied.");
+
+    *h.state_mut() = ready_with_command("cccc-dddd");
+    h.run();
+    h.get_by_label_contains("\nCommand ID: cccc-dddd");
+    assert!(
+        h.query_by_label("Copied.").is_none(),
+        "the lines of this command were not copied"
+    );
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(copied.ends_with("\nCommand ID: cccc-dddd\n"), "{copied}");
+    h.run();
+    h.get_by_label("Copied.");
+}
+
+/// Until the build is known the lines say that it is still being read, which tells whoever
+/// looks into a report nothing. So until then they cannot be copied, and the link of a build
+/// that starts a report with the lines in it cannot be followed, on this page or on the About
+/// page. A link that has no lines in it can.
+#[test]
+fn a_report_is_not_copied_or_sent_before_the_build_is_known() {
+    const NOT_YET: &str = "They can be copied once this build has been read, which takes a moment.";
+    let disabled = |h: &egui_kittest::Harness<'_, gui::Ready>, label: &str| {
+        h.get_by_label(label).accesskit_node().is_disabled()
+    };
+    let start = retrace::report::start();
+    let place = retrace::report::place();
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_not_known_yet);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    h.get_by_label_contains("(the build is still being read)");
+    h.get_by_label(NOT_YET);
+    assert!(disabled(&h, "Copy these lines"));
+    h.get_by_label("Copy these lines").click();
+    assert_eq!(copied_in(&mut h, 3), None);
+    assert!(h.query_by_label("Copied.").is_none());
+    if let Some(start) = start {
+        assert!(disabled(&h, start.shown));
+        h.get_by_label(start.shown).click();
+        assert_eq!(opened_in(&mut h, 3), None);
+    }
+    // the build's place has no lines in it
+    assert!(!disabled(&h, place.shown));
+    h.get_by_label(place.shown).click();
+    assert_eq!(opened_in(&mut h, 5).as_deref(), Some(place.url));
+    h.run();
+    choose_help_page(&mut h, "About retrace");
+    if let Some(start) = start {
+        assert!(disabled(&h, start.shown));
+    }
+    for link in ["buck2.build", "github.com/facebook/buck2", place.shown] {
+        assert!(!disabled(&h, link), "{link}");
+    }
+
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    if let Some(start) = start {
+        assert!(!disabled(&h, start.shown));
+    }
+    choose_help_page(&mut h, gui::help_menu::REPORT);
+    assert!(h.query_by_label(NOT_YET).is_none());
+    assert!(!disabled(&h, "Copy these lines"));
+    if let Some(start) = start {
+        assert!(!disabled(&h, start.shown));
+    }
+    h.get_by_label("Copy these lines").click();
+    let copied = copied_in(&mut h, 5).expect("the lines are copied");
+    let names_the_build = format!("\nretrace {} ({BUILD}), ", gui::help_menu::VERSION);
+    assert!(copied.contains(&names_the_build), "{copied}");
+}
+
+/// The button that starts a report and the version are at the end of the bar only in a window
+/// with room for them after the rest of the bar. In a narrower window with a command on screen
+/// they are left off, so that they are drawn over nothing else on the bar and never outside
+/// the window. Both are in the Help menu too.
+#[test]
+fn the_end_of_the_bar_is_drawn_only_where_there_is_room_for_it() {
+    use egui::accesskit::Role;
+    let ends = [gui::help_menu::REPORT, gui::help_menu::VERSION];
+    let mut drawn = Vec::new();
+    for width in (400..=1500).step_by(50) {
+        let h = harness_sized(ready_over("chain"), egui::vec2(width as f32, 600.0));
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, 600.0));
+        let bar = h.get_by_role_and_label(Role::Button, "Open").rect();
+        let on_the_bar = |rect: &egui::Rect| bar.y_range().contains(rect.center().y);
+        // everything else on the bar: its menus and buttons, and the chips after them
+        let others: Vec<(String, egui::Rect)> = [Role::Button, Role::Label]
+            .into_iter()
+            .flat_map(|role| h.query_all_by_role(role))
+            .filter_map(|node| {
+                let said = node.accesskit_node();
+                Some((said.label().or_else(|| said.value())?, node.rect()))
+            })
+            .filter(|(label, rect)| on_the_bar(rect) && !ends.contains(&label.as_str()))
+            .collect();
+        assert!(others.len() > 8, "{width}: the rest of the bar: {others:?}");
+        let rects = ends.map(|end| {
+            h.query_by_role_and_label(Role::Button, end)
+                .map(|node| node.rect())
+        });
+        match rects {
+            [Some(report), Some(version)] => {
+                for (end, rect) in [(ends[0], report), (ends[1], version)] {
+                    assert!(
+                        window.contains_rect(rect),
+                        "{width}: \"{end}\" is outside the window: {rect:?}"
+                    );
+                    for (label, other) in &others {
+                        assert!(
+                            !rect.intersects(*other),
+                            "{width}: \"{end}\" at {rect:?} is drawn over \"{label}\" at {other:?}"
+                        );
+                    }
+                }
+                assert!(report.right() <= version.left(), "{width}");
+                drawn.push(true);
+            }
+            [None, None] => {
+                let rest_ends = others
+                    .iter()
+                    .map(|(_, rect)| rect.right())
+                    .fold(0.0, f32::max);
+                assert!(
+                    width as f32 - rest_ends < 170.0,
+                    "{width}: neither is drawn although the rest of the bar ends at {rest_ends}"
+                );
+                drawn.push(false);
+            }
+            _ => panic!("{width}: one of the two is drawn without the other"),
+        }
+    }
+    assert_eq!(drawn.first(), Some(&false), "the narrowest has no room");
+    assert_eq!(drawn.last(), Some(&true), "the widest has room");
+    assert!(
+        drawn.windows(2).all(|pair| pair[0] <= pair[1]),
+        "a wider window has them where a narrower one has: {drawn:?}"
+    );
+}
+
+/// The window with no command has both at the end of its bar. Its report names no command.
+#[test]
+fn the_window_with_no_command_starts_a_report_that_names_no_command() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness_sized(
+        gui::open::Chooser::at_utc(demo_now()),
+        checkout.root.clone(),
+        None,
+        egui::vec2(1100.0, 800.0),
+    );
+    settle(&mut h);
+    let x = [
+        "View",
+        "Help",
+        gui::help_menu::REPORT,
+        gui::help_menu::VERSION,
+    ]
+    .map(|label| {
+        h.get_by_role_and_label(Role::Button, label)
+            .rect()
+            .center()
+            .x
+    });
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+
+    h.get_by_role_and_label(Role::Button, gui::help_menu::REPORT)
+        .click();
+    settle(&mut h);
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some(gui::help_menu::REPORT)
+    );
+    h.get_by_label_contains("What happened:");
+    // the list of commands has a column of that name: the line of a report ends in a colon
+    assert!(h.query_by_label_contains("Command ID:").is_none());
+}
+
+/// Where the window sent the system's browser in the frames that `steps` draws.
+fn opened_in<State>(h: &mut egui_kittest::Harness<'_, State>, steps: usize) -> Option<String> {
+    for _ in 0..steps {
+        h.step();
+        let opened = h
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                _ => None,
+            });
+        if opened.is_some() {
+            return opened;
+        }
+    }
+    None
+}
+
+/// Whether the link that shows `link` is on the line of `words`, after them.
+#[cfg(fbcode_build)]
+fn leads_to<State>(h: &egui_kittest::Harness<'_, State>, words: &str, link: &str) -> bool {
+    let words = h.get_by_label(words).rect();
+    let link = h.get_by_label(link).rect();
+    words.right() <= link.left() && (words.center().y - link.center().y).abs() < 4.0
+}
+
+/// A build with a way of its own to start a report sends a report that way: the link on the
+/// page that starts a report holds the lines the page shows, the page says what the link
+/// opens and what is left for the person to do, and the build's place is where a question
+/// goes.
+#[cfg(fbcode_build)]
+#[test]
+fn a_build_with_its_own_way_to_start_a_report_offers_it_with_the_lines_in_it() {
+    let start = retrace::report::start().expect("this build has a way to start a report");
+    let place = retrace::report::place();
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::help_menu::REPORT)
+        .click();
+    h.run();
+    let y = [
+        "Copy these lines",
+        "Then fill them in and send them to",
+        start.says,
+        "A question goes to",
+        "Read the lines over first, and take out what you would rather not share.",
+    ]
+    .map(|label| h.get_by_label(label).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert!(leads_to(
+        &h,
+        "Then fill them in and send them to",
+        start.shown
+    ));
+    assert!(leads_to(&h, "A question goes to", place.shown));
+
+    h.get_by_label("Copy these lines").click();
+    let lines = copied_in(&mut h, 5).expect("the lines are copied");
+    assert!(lines.ends_with("\nCommand ID: aaaa-bbbb\n"), "{lines}");
+    h.run();
+    h.get_by_label(start.shown).click();
+    assert_eq!(opened_in(&mut h, 5), Some((start.link)(&lines)));
+    h.run();
+    h.get_by_label(place.shown).click();
+    assert_eq!(opened_in(&mut h, 5).as_deref(), Some(place.url));
+}
+
+/// In such a build the About page starts a report too, in its row for problems: with lines
+/// that name this retrace and no command. A row for questions leads to the build's place.
+#[cfg(fbcode_build)]
+#[test]
+fn about_retrace_starts_a_report_in_a_build_with_its_own_way_to_start_one() {
+    let start = retrace::report::start().expect("this build has a way to start a report");
+    let place = retrace::report::place();
+    let version = format!("{} ({BUILD})", gui::help_menu::VERSION);
+    let lines = retrace::report::template(&version, None);
+    let mut h = harness(ready_over("chain"));
+    gui::help_menu::build_told_by(&h.ctx, build_known);
+    choose_help(&mut h, "About retrace");
+    let y = ["Source", "Problems", "Questions"].map(|row| h.get_by_label(row).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert!(leads_to(&h, "Problems", start.shown));
+    assert!(leads_to(&h, "Questions", place.shown));
+
+    h.get_by_label(start.shown).click();
+    assert_eq!(opened_in(&mut h, 5), Some((start.link)(&lines)));
+    h.run();
+    h.get_by_label(place.shown).click();
+    assert_eq!(opened_in(&mut h, 5).as_deref(), Some(place.url));
 }
 
 /// ⇧Esc closes the Help window with the other popups.

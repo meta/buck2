@@ -888,7 +888,7 @@ fn an_explicit_graph_for_another_run_exits_2_and_a_discovered_one_is_dropped_wit
     ]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(
-        stderr(&o).contains("ignoring the graph beside this trace"),
+        stderr(&o).contains("warning: ignoring the graph beside this trace: "),
         "{}",
         stderr(&o)
     );

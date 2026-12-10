@@ -21,6 +21,20 @@ timeout, cancellation and byte limits use local fake processes, not services.
 Adding another remote backend should preserve explicit consent, provenance,
 size/time limits and process cleanup; a generic shell executor is not needed.
 
+## Calling retrace from another program
+
+`retrace::loading::load` is the one function that makes a build ready for the
+analyses; `--json`, `--stats` and `--summary` go through it. A Rust program that
+links the `retrace` library gives it a request (a converted trace, or an event
+log and the directory to convert it into; where the dependency graph comes
+from; which run; whether the per-action table is wanted) and gets back the
+trace, the graph where one can be used, and the table, or the reason there is
+none. From there `analyses::Facts::for_run` and `export::export` give what
+`--json` prints. `load` prints nothing itself: status lines and warnings are
+handed to the caller as they arise. A program in another language runs the
+`retrace` binary and reads `--json` from its stdout; exit codes are in
+`docs/contract.md`.
+
 Conversion artifacts can contain commands, paths, explicit environment values
 and program output. Newly created artifacts and saved outputs use private Unix
 permissions. On other platforms, the user's filesystem ACLs apply. Copying a

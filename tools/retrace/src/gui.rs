@@ -4664,7 +4664,9 @@ mod tests {
     /// `help` prints to the terminal, `colors` and `looks` name colours and
     /// draw nothing, `picture` writes an image file, `offscreen` draws
     /// what the others put out and words nothing of its own for the window,
-    /// and `pair` reads files for the output modes that have no window.
+    /// `pair` reads files for the output modes that have no window, and
+    /// `loading` hands what it has to say to its caller, which is the
+    /// command line.
     const NO_DRAWN_TEXT: &[&str] = &[
         "build_id",
         "colors",
@@ -4673,6 +4675,7 @@ mod tests {
         "help",
         "ingest",
         "interrupt",
+        "loading",
         "looks",
         "offscreen",
         "pair",

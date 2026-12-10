@@ -15,7 +15,7 @@
 use retrace::analyses;
 use retrace::config;
 use retrace::export;
-use retrace::graph;
+use retrace::loading;
 use retrace::parse;
 use retrace::types::F_NOT_RECIPE;
 use retrace::types::Trace;
@@ -280,23 +280,22 @@ fn ingest_main(args: &[String]) -> ! {
             None => refuse("ingest wants an event-log path, a Command ID, or --last"),
         }
     };
-    let out = run_ingest(&source, args, std::path::Path::new("."), false);
+    let out = run_ingest(&source, args, std::path::Path::new("."));
     for line in &out.status_lines {
         println!("{line}");
     }
     std::process::exit(0);
 }
 
-/// Shared ingest driver: resolves `--out=`/`--phases`, refuses on
+/// The `ingest` verb's conversion: resolves `--out=`/`--phases`, refuses on
 /// error, and reports warnings on stderr.  `default_out` is the verb's
-/// own: an explicit `retrace ingest` exports where it is invoked, the
-/// viewer auto-route does not (see `ingest::default_out_dir`).
-/// Only the viewer auto-route reuses completed conversions.
+/// own: an explicit `retrace ingest` exports where it is invoked, and always
+/// converts. Opening an event log goes through `loading::load`, which
+/// reuses a completed conversion.
 fn run_ingest(
     source: &retrace::ingest::Source,
     args: &[String],
     default_out: &std::path::Path,
-    reuse: bool,
 ) -> retrace::ingest::IngestOutput {
     let out_dir = args
         .iter()
@@ -306,12 +305,7 @@ fn run_ingest(
     // a command line names the checkout by being run inside it, so the
     // working directory is the right place to start looking for its logs
     let from = std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}")));
-    let ingest = if reuse {
-        retrace::ingest::run_cached
-    } else {
-        retrace::ingest::run
-    };
-    let out = match ingest(source, &out_dir, &from, phases) {
+    let out = match retrace::ingest::run(source, &out_dir, &from, phases) {
         Ok(out) => out,
         Err(e) => refuse(&format!("{e:#}")),
     };
@@ -676,97 +670,52 @@ fn main() {
 
     // Headless output remains synchronous. The GUI sends the unresolved
     // request to its cancellable loader before doing any conversion or I/O.
-    // `_viewing` holds the command in the local cache until this process is done with it.
-    let (path, _viewing) = match ingest_source {
-        Some(source) => {
-            let out = run_ingest(&source, &args, &retrace::ingest::default_out_dir(), true);
-            for line in &out.status_lines {
-                eprintln!("{line}");
-            }
-            if let Some(limit) = config::cache_limit()
-                && let Some(removed) = retrace::ingest::store::keep_under(limit, &out.trace_path)
-            {
-                eprintln!(
-                    "retrace: {}",
-                    retrace::ingest::store::trimmed_note(removed, limit)
-                );
-            }
-            // the conversion took the hold before it let go of its own lock
-            (out.trace_path.to_string_lossy().into_owned(), out.viewing)
-        }
-        // a trace of the local cache that is opened by its path is held too
-        None => {
-            let viewing = retrace::ingest::store::Viewing::of_trace(std::path::Path::new(&path));
-            (path, viewing)
-        }
+    let cache =
+        value("--out=").map_or_else(retrace::ingest::default_out_dir, std::path::PathBuf::from);
+    // a command line names the checkout by being run inside it, so the
+    // working directory is the right place to start looking for its logs
+    let from = match &ingest_source {
+        Some(_) => std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}"))),
+        None => std::path::PathBuf::new(),
     };
-
-    let explicit = args
-        .iter()
-        .find_map(|a| a.strip_prefix("--graph=").map(|s| s.to_owned()));
-    let discovered = explicit.is_none();
-    let gp = explicit.or_else(|| {
-        (!no_extras)
-            .then(|| graph::sibling_graph_path(&path))
-            .flatten()
-    });
-    // The graph is read for the trace, and beside it where that is sooner. It is taken, and
-    // says what it has to say, only once the trace and the run are settled.
-    let run_sel = args.iter().find_map(|a| a.strip_prefix("--run="));
-    let (settled, graph_read) = retrace::pair::read(
-        &path,
-        &opts,
-        run_sel,
-        gp.as_deref(),
-        graph::GraphLoadOpts {
-            max_input_bytes: opts.max_input_bytes,
-            repair_cycles: args.iter().any(|a| a == "--repair-cycles"),
-            ..Default::default()
+    let request = loading::Request {
+        input: match &ingest_source {
+            Some(source) => loading::Input::Log {
+                source,
+                from: &from,
+                cache: &cache,
+                phases: has("--phases"),
+            },
+            None => loading::Input::Trace(&path),
         },
-    );
-    let (mut tr, run_id) = match settled {
-        Ok(settled) => settled,
-        // {:#} renders the whole context chain on one line
-        Err(e) => refuse(&format!("{e:#}")),
+        graph: match value("--graph=") {
+            Some(named) => loading::GraphFrom::File(named),
+            None if no_extras => loading::GraphFrom::Nowhere,
+            None => loading::GraphFrom::Beside,
+        },
+        extras: (json_want.is_some() && !no_extras) || has("--stats"),
+        run: value("--run="),
+        repair_cycles: has("--repair-cycles"),
+        limits: &opts,
+        cache_limit: config::cache_limit(),
+        cancel: None,
     };
-
-    let g = match graph_read.map(retrace::pair::GraphRead::into_graph) {
-        // an AUTO-DISCOVERED sidecar must not take down analyses that
-        // never asked for a graph; an explicitly named one is the
-        // user's input and refuses loudly (docs/contract.md). The pair
-        // check follows the same policy.
-        Some(Ok(g)) => {
-            let pairing = graph::check_trace_pair(&tr, run_id.as_deref(), &g.meta);
-            match pairing {
-                Ok(()) => Some(g),
-                Err(e) if discovered => {
-                    eprintln!("warning: ignoring the graph beside this trace: {e:#}");
-                    tr.health.graph_warning =
-                        Some(format!("auto-discovered graph rejected: {e:#}"));
-                    None
-                }
-                Err(e) => refuse(&format!("{e:#}")),
-            }
-        }
-        Some(Err(e)) if discovered => {
-            eprintln!("warning: ignoring auto-discovered graph sidecar: {e:#}");
-            tr.health.graph_warning = Some(format!("auto-discovered graph rejected: {e:#}"));
-            None
-        }
-        Some(Err(e)) => refuse(&format!("{e:#}")),
-        None => None,
+    // Status goes to stderr so that stdout stays what was asked for.
+    let loaded = loading::load(&request, &mut |note| match note {
+        loading::Note::Status(line) => eprintln!("{line}"),
+        loading::Note::Warning(warning) => eprintln!("warning: {warning}"),
+    });
+    // `loaded` also holds the command in the local cache until this process is done with it.
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(refusal) => refuse(&refusal.to_string()),
     };
+    let (tr, x) = (&loaded.trace, &loaded.extras);
+    let g = loaded.graph.as_ref();
+    let run_id = loaded.run.as_deref();
 
     if let Some(want) = json_want {
-        let x = if no_extras {
-            analyses::Extras::default()
-        } else {
-            analyses::load_extras(&tr)
-        };
-        if let Some(e) = &x.source_error {
-            refuse(e);
-        }
-        let f = match analyses::Facts::for_run(&tr, &x, run_id.as_deref()) {
+        let f = match analyses::Facts::for_run(tr, x, run_id) {
             Ok(f) => f,
             Err(e) => refuse(&format!("{e:#}")),
         };
@@ -798,7 +747,7 @@ fn main() {
             action: args.iter().find_map(|a| a.strip_prefix("--action=")),
             cprank,
         };
-        let v = export::export(&tr, &f, g.as_ref(), run_id.as_deref(), &want, topk, &ta);
+        let v = export::export(tr, &f, g, run_id, &want, topk, &ta);
         let pretty = !args.iter().any(|a| a == "--compact");
         println!(
             "{}",
@@ -812,23 +761,16 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--stats") {
-        let x = analyses::load_extras(&tr);
-        if let Some(e) = &x.source_error {
-            refuse(e);
-        }
-        let f = match analyses::Facts::for_run(&tr, &x, run_id.as_deref()) {
+        let f = match analyses::Facts::for_run(tr, x, run_id) {
             Ok(f) => f,
             Err(e) => refuse(&format!("{e:#}")),
         };
-        print!(
-            "{}",
-            export::stats_text(&tr, &f, g.as_ref(), run_id.as_deref())
-        );
+        print!("{}", export::stats_text(tr, &f, g, run_id));
         return;
     }
 
     // Load summary; the GUI lands with its diffs.
-    let selected = tr.selected_summary(run_id.as_deref());
+    let selected = tr.selected_summary(run_id);
     println!(
         "{}: {} actions ({} cache hits, {} failed) | span {:.1}s | {} lanes{}",
         tr.path,
@@ -837,7 +779,7 @@ fn main() {
         retrace::humanize::count(selected.failed as u64),
         selected.span_us as f64 / 1e6,
         selected.lanes,
-        match &run_id {
+        match run_id {
             Some(r) => format!(" | run {r}"),
             None => String::new(),
         }
@@ -845,7 +787,7 @@ fn main() {
     for w in &tr.health.warnings {
         println!("warning: {w}");
     }
-    if let Some(g) = &g {
+    if let Some(g) = g {
         println!(
             "{}: {} nodes ({} joins) | {} edges | load {:.2}s{}{}{}{}{}",
             g.path,
@@ -898,7 +840,7 @@ fn main() {
             },
         );
         let t = std::time::Instant::now();
-        match retrace::dag::build_full(&tr, g, run_id.as_deref()) {
+        match retrace::dag::build_full(tr, g, run_id) {
             Some((b, st)) => {
                 println!(
                     "stitch {:.2}s | {} nodes | {} edges | T1 {:.1}s | CP {:.6}s | \
@@ -947,6 +889,6 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--bench") {
-        bench(&tr);
+        bench(tr);
     }
 }

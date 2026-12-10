@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.MoreFiles;
 import com.google.common.io.RecursiveDeleteOption;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -46,6 +47,7 @@ public class ApkBuilderExecutableMain {
   private static final int MAX_COMPRESSION_THREADS = 16;
   private static final String V1_SIGNING_ALWAYS = "always";
   private static final String V1_SIGNING_MIN_SDK = "min-sdk";
+  private static final String V1_SIGNING_NEVER = "never";
 
   @Option(name = "--output-apk", required = true)
   private String outputApk;
@@ -102,7 +104,7 @@ public class ApkBuilderExecutableMain {
       name = "--v1-signing-policy",
       usage =
           "always: sign with v1 and v2. min-sdk: sign with v1 only when the manifest's"
-              + " minSdkVersion is below 24")
+              + " minSdkVersion is below 24. never: sign with v2 only (requires API 24+ devices)")
   private String v1SigningPolicy = V1_SIGNING_ALWAYS;
 
   public static void main(String[] args) throws IOException {
@@ -126,12 +128,7 @@ public class ApkBuilderExecutableMain {
               "--compression-threads must be between 1 and %d, but was %d",
               MAX_COMPRESSION_THREADS, compressionThreads));
     }
-    if (!V1_SIGNING_ALWAYS.equals(v1SigningPolicy) && !V1_SIGNING_MIN_SDK.equals(v1SigningPolicy)) {
-      throw new IllegalArgumentException(
-          String.format(
-              "--v1-signing-policy must be %s or %s, but was %s",
-              V1_SIGNING_ALWAYS, V1_SIGNING_MIN_SDK, v1SigningPolicy));
-    }
+    validateV1SigningPolicy(v1SigningPolicy);
 
     String scratchPath = System.getenv("BUCK_SCRATCH_PATH");
     if (scratchPath == null || scratchPath.isEmpty()) {
@@ -237,9 +234,7 @@ public class ApkBuilderExecutableMain {
 
       ImmutableList<ApkSigner.SignerConfig> signerConfigs =
           ApkSignerUtils.getSignerConfigs(keystoreProperties, Files.newInputStream(keystorePath));
-      boolean v1SigningEnabled =
-          V1_SIGNING_ALWAYS.equals(v1SigningPolicy)
-              || ApkSignerUtils.needsV1Signature(zipalignApk.toFile());
+      boolean v1SigningEnabled = resolveV1SigningEnabled(v1SigningPolicy, zipalignApk.toFile());
       ApkSignerUtils.signApkFile(
           zipalignApk.toFile(), Paths.get(outputApk).toFile(), signerConfigs, v1SigningEnabled);
     } catch (UnrecoverableKeyException
@@ -300,6 +295,28 @@ public class ApkBuilderExecutableMain {
     } catch (IOException e) {
       // Best-effort cleanup.
     }
+  }
+
+  static void validateV1SigningPolicy(String policy) {
+    if (!V1_SIGNING_ALWAYS.equals(policy)
+        && !V1_SIGNING_MIN_SDK.equals(policy)
+        && !V1_SIGNING_NEVER.equals(policy)) {
+      throw new IllegalArgumentException(
+          String.format(
+              "--v1-signing-policy must be %s, %s, or %s, but was %s",
+              V1_SIGNING_ALWAYS, V1_SIGNING_MIN_SDK, V1_SIGNING_NEVER, policy));
+    }
+  }
+
+  static boolean resolveV1SigningEnabled(String policy, File apk) {
+    validateV1SigningPolicy(policy);
+    if (V1_SIGNING_ALWAYS.equals(policy)) {
+      return true;
+    }
+    if (V1_SIGNING_NEVER.equals(policy)) {
+      return false;
+    }
+    return ApkSignerUtils.needsV1Signature(apk);
   }
 
   private static boolean matchesAny(ImmutableSet<Pattern> patterns, String archivePath) {

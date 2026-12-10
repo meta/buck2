@@ -310,7 +310,7 @@ def build_apk(
         str(compression_threads),
     )
     v1_signing_policy = android_toolchain.apk_v1_signing_policy
-    if v1_signing_policy not in ("always", "min-sdk", "min-sdk-non-release"):
+    if v1_signing_policy not in ("always", "min-sdk", "min-sdk-non-release", "never"):
         fail("Invalid apk_v1_signing_policy: {}".format(v1_signing_policy))
     if v1_signing_policy == "min-sdk-non-release":
         v1_signing_policy = "always" if is_release else "min-sdk"

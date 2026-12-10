@@ -119,6 +119,10 @@ pub struct ArcSerCache {
     /// with it on every arc. `take_covered` moves entries to `waiting` before it scans
     /// them, so a scan of everything waiting never holds up a worker.
     unbound: Box<[IsolatedCacheLine<Mutex<Vec<UnboundArc>>>]>,
+    /// How many arcs `unbound` holds, so that `take_covered` locks its lists only if
+    /// they hold any. A worker counts an arc as it pushes it, so whoever sees an item
+    /// handed back also sees the arcs that the item's row points to counted.
+    unbound_len: AtomicUsize,
     /// The list of `unbound` that the next worker pushes to.
     next_unbound: AtomicUsize,
     waiting: Mutex<Vec<UnboundArc>>,
@@ -159,6 +163,7 @@ impl ArcSerCache {
             unbound: (0..UNBOUND_LISTS)
                 .map(|_| IsolatedCacheLine(Mutex::new(Vec::new())))
                 .collect(),
+            unbound_len: AtomicUsize::new(0),
             next_unbound: AtomicUsize::new(0),
             waiting: Mutex::new(Vec::new()),
             shared: Mutex::new(SharedTasks::default()),
@@ -171,8 +176,12 @@ impl ArcSerCache {
     /// the caller to bind with [`PagableStorage::associate_arc_with_data_key`].
     pub fn take_covered(&self, frontier: &CommitFrontier) -> Vec<(Box<dyn ArcEraseDyn>, DataKey)> {
         let mut waiting = self.waiting.lock();
-        for unbound in &self.unbound {
-            waiting.append(&mut unbound.0.lock());
+        if self.unbound_len.load(Ordering::Relaxed) > 0 {
+            for unbound in &self.unbound {
+                let mut unbound = unbound.0.lock();
+                self.unbound_len.fetch_sub(unbound.len(), Ordering::Relaxed);
+                waiting.append(&mut unbound);
+            }
         }
         waiting
             .extract_if(.., |(_, _, ticket)| frontier.covers(ticket))
@@ -247,7 +256,9 @@ impl ArcSerCache {
     /// rows are being discarded.
     pub fn discard_unbound(&self) {
         for unbound in &self.unbound {
-            unbound.0.lock().clear();
+            let mut unbound = unbound.0.lock();
+            self.unbound_len.fetch_sub(unbound.len(), Ordering::Relaxed);
+            unbound.clear();
         }
         self.waiting.lock().clear();
     }
@@ -319,6 +330,13 @@ impl<'a> ArcSerCacheLocal<'a> {
                 [shared.next_unbound.fetch_add(1, Ordering::Relaxed) % UNBOUND_LISTS]
                 .0,
         }
+    }
+
+    /// Queues a written arc to be bound to its key.
+    fn push_unbound(&self, arc: UnboundArc) {
+        let mut unbound = self.unbound.lock();
+        unbound.push(arc);
+        self.shared.unbound_len.fetch_add(1, Ordering::Relaxed);
     }
 
     fn get_or_insert(&mut self, arc: &dyn ArcEraseDyn) -> Arc<ArcSerSlot> {
@@ -1098,7 +1116,7 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                             // Binding an arc that keeps no key does nothing, and most arcs
                             // keep none.
                             if arc.keeps_data_key() {
-                                cache.unbound.lock().push((arc, key, ticket));
+                                cache.push_unbound((arc, key, ticket));
                             }
                         }
                         complete(&slot, written, tasks);

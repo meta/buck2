@@ -289,14 +289,6 @@ impl PagableStorage for CountingStorage {
     }
 }
 
-/// How many items the dedup tests page in parallel. Miri interprets every
-/// instruction, so 100 parallel 1KB items take ~400s and hit the 600s
-/// timeout; a handful still exercises the dedup gates.
-#[cfg(miri)]
-const DEDUP_TEST_NUM_ITEMS: usize = 8;
-#[cfg(not(miri))]
-const DEDUP_TEST_NUM_ITEMS: usize = 100;
-
 fn serialize_shared_arc_items(
     storage: &CountingStorage,
     num_items: usize,
@@ -305,10 +297,12 @@ fn serialize_shared_arc_items(
     let finished = ArcSerCache::new();
     let mut keys = Vec::with_capacity(num_items);
     for i in 0..num_items {
+        // Each item holds the arc, so that page-out sees it shared and writes it once.
+        let item_arc = shared_arc.clone();
         let storage_context = storage.storage_context();
         let mut ser = SerializerForPaging::new(storage_context);
         (i as u8).pagable_serialize(&mut ser)?;
-        shared_arc.pagable_serialize(&mut ser)?;
+        item_arc.pagable_serialize(&mut ser)?;
         let (data, arcs) = ser.finish();
         keys.push(
             storage
@@ -968,7 +962,7 @@ async fn deserialize_arc_does_not_duplicate() -> anyhow::Result<()> {
     let mem = InMemoryPagableStorage::new();
     let storage = Arc::new(CountingStorage::new(mem.handle()));
 
-    let num_items = DEDUP_TEST_NUM_ITEMS;
+    let num_items = 100usize;
     let item_keys = serialize_shared_arc_items(&storage, num_items)?;
     storage.fetch_count.store(0, Ordering::SeqCst);
 
@@ -1307,7 +1301,7 @@ async fn page_out_does_not_duplicate_arc_serialization() -> anyhow::Result<()> {
     let shared_arc: Arc<Vec<u8>> = Arc::new(vec![0xAB; 1000]);
     let finished = Arc::new(ArcSerCache::new());
 
-    let num_items = DEDUP_TEST_NUM_ITEMS;
+    let num_items = 100usize;
     let handles: Vec<_> = (0..num_items)
         .map(|i| {
             let storage = storage.clone();

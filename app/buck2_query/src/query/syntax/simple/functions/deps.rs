@@ -19,6 +19,7 @@ use variant_name::VariantName;
 use crate::query::environment::QueryEnvironment;
 use crate::query::environment::QueryTarget;
 use crate::query::environment::TraversalFilter;
+use crate::query::graph::node::LabeledNode;
 use crate::query::syntax::simple::eval::error::QueryError;
 use crate::query::syntax::simple::eval::evaluator::QueryEvaluator;
 use crate::query::syntax::simple::eval::regexes::FilterRegexes;
@@ -41,46 +42,58 @@ impl<'a, Env: QueryEnvironment> Debug for DepsContextFunctions<'a, Env> {
     }
 }
 
+impl<'a, Env: QueryEnvironment> DepsContextFunctions<'a, Env> {
+    async fn resolve_deps<'d>(
+        &self,
+        env: &Env,
+        labels: impl Iterator<Item = &'d <Env::Target as LabeledNode>::Key>,
+    ) -> buck2_error::Result<TargetSet<Env::Target>> {
+        let mut deps = TargetSet::new();
+        for label in labels {
+            match env.get_node_from(label, Some(self.target.node_key())).await {
+                Ok(dep) => {
+                    deps.insert(dep);
+                }
+                Err(e) if env.allow_partial_graph() => {
+                    tracing::warn!(
+                        "query allow-partial-graph: skipping `{label}` due to error: {e:#}"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(deps)
+    }
+}
+
 #[query_module(Env)]
 impl<'a, Env: QueryEnvironment> DepsContextFunctions<'a, Env> {
     async fn first_order_deps(&self, env: &Env) -> Result<QueryValue<Env::Target>, QueryError> {
-        let mut deps = TargetSet::new();
-        for dep in self.target.deps() {
-            deps.insert(env.get_node(dep).await?);
-        }
-        Ok(QueryValue::TargetSet(deps))
+        Ok(self.resolve_deps(env, self.target.deps()).await?.into())
     }
-
     async fn exec_deps(&self, env: &Env) -> Result<QueryValue<Env::Target>, QueryError> {
-        let mut deps = TargetSet::new();
-        for dep in self.target.exec_deps() {
-            deps.insert(env.get_node(dep).await?);
-        }
-        Ok(QueryValue::TargetSet(deps))
+        Ok(self
+            .resolve_deps(env, self.target.exec_deps())
+            .await?
+            .into())
     }
-
     async fn target_deps(&self, env: &Env) -> Result<QueryValue<Env::Target>, QueryError> {
-        let mut deps = TargetSet::new();
-        for dep in self.target.target_deps() {
-            deps.insert(env.get_node(dep).await?);
-        }
-        Ok(QueryValue::TargetSet(deps))
+        Ok(self
+            .resolve_deps(env, self.target.target_deps())
+            .await?
+            .into())
     }
-
     async fn configuration_deps(&self, env: &Env) -> Result<QueryValue<Env::Target>, QueryError> {
-        let mut deps = TargetSet::new();
-        for dep in self.target.configuration_deps() {
-            deps.insert(env.get_node(dep).await?);
-        }
-        Ok(QueryValue::TargetSet(deps))
+        Ok(self
+            .resolve_deps(env, self.target.configuration_deps())
+            .await?
+            .into())
     }
-
     async fn toolchain_deps(&self, env: &Env) -> Result<QueryValue<Env::Target>, QueryError> {
-        let mut deps = TargetSet::new();
-        for dep in self.target.toolchain_deps() {
-            deps.insert(env.get_node(dep).await?);
-        }
-        Ok(QueryValue::TargetSet(deps))
+        Ok(self
+            .resolve_deps(env, self.target.toolchain_deps())
+            .await?
+            .into())
     }
 }
 

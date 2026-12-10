@@ -80,19 +80,19 @@ impl QueryTarget for TestTarget {
     }
 
     fn exec_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn target_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn configuration_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn toolchain_deps<'a>(&'a self) -> impl Iterator<Item = &'a Self::Key> + Send + 'a {
-        Box::new(std::iter::empty())
+        self.deps.iter()
     }
 
     fn attr_any_matches(
@@ -890,4 +890,61 @@ mod query_function_args {
         }
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn native_dependency_filters_keep_healthy_siblings() -> buck2_error::Result<()> {
+    use buck2_query_parser::parse_expr;
+
+    use crate::query::syntax::simple::functions::DefaultQueryFunctions;
+    use crate::query::syntax::simple::functions::DefaultQueryFunctionsModule;
+    use crate::query::syntax::simple::functions::helpers::CapturedExpr;
+
+    let env = env_with_dangling_deps(&[(0, &[9, 1]), (1, &[2]), (2, &[])]);
+    let roots = env.set("0")?;
+    let partial = PartialTestEnv(env);
+    let partial_functions = DefaultQueryFunctionsModule::<PartialTestEnv>::new();
+    let strict_functions = DefaultQueryFunctionsModule::<TestEnv>::new();
+    for name in [
+        "first_order_deps",
+        "exec_deps",
+        "target_deps",
+        "configuration_deps",
+        "toolchain_deps",
+    ] {
+        let expression = format!("{name}()");
+        let filter = parse_expr(&expression)?;
+        for depth in [QueryValueDepth::Unbounded, QueryValueDepth::Bounded(1)] {
+            let result = DefaultQueryFunctions::<PartialTestEnv>::new()
+                .deps(
+                    &partial,
+                    &partial_functions,
+                    &roots,
+                    depth,
+                    Some(&CapturedExpr { expr: &filter }),
+                )
+                .await?;
+            assert_eq!(
+                sorted_ids(&result),
+                if matches!(depth, QueryValueDepth::Unbounded) {
+                    vec![0, 1, 2]
+                } else {
+                    vec![0, 1]
+                }
+            );
+        }
+        assert!(
+            DefaultQueryFunctions::<TestEnv>::new()
+                .deps(
+                    &partial.0,
+                    &strict_functions,
+                    &roots,
+                    QueryValueDepth::Unbounded,
+                    Some(&CapturedExpr { expr: &filter }),
+                )
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
 }

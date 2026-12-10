@@ -49,7 +49,7 @@ buck_rust_binary(
         "fbsource//third-party/rust:serde_json",
         "fbsource//third-party/rust:thiserror",
         "fbsource//third-party/rust:tower-lsp-server",
-        "fbsource//third-party/rust:walkdir",
+        "fbsource//third-party/rust:walkdir-2",
         "//buck2/gazebo/dupe:dupe",
         "//buck2/starlark-rust/starlark:starlark",
         "//buck2/starlark-rust/starlark_lsp:starlark_lsp",

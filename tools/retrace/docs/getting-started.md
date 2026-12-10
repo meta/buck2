@@ -34,7 +34,9 @@ bar name.
 - Click a bar for the action's details: its target, how long it took and the
   stages its time went to.
 - **Critical path** opens the longest chain of actions that each had to wait
-  for the one before. Start there to see what made a command slow.
+  for the one before. Start there to see what made a command slow. While the
+  dependency graph of a large build is still being read, it shows the path
+  that buck2 reported, and changes over once the graph is read.
 - **Build timeline** shows the whole command on one clock: startup, analysis,
   actions and installation.
 - **Analysis** has the other reports, among them an overview of the build, its
@@ -54,7 +56,7 @@ glossary** says what each stage of an action means.
   more than the window does: see [Settings](../README.md#settings).
 - Retrace keeps its conversion of every command it opens, so that opening the
   command again skips the conversion. **Open → Local cache…** shows what is
-  kept and removes what is no longer wanted. The cache is held to 10 GiB unless
+  kept and removes what is no longer wanted. The cache is held to 20 GiB unless
   the Preferences say otherwise.
 - The title bar names the command on screen by its Command ID.
   `retrace --version` and **Help → About retrace** say which build of retrace

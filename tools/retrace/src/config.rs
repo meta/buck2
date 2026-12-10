@@ -20,7 +20,7 @@
 //! row_height = 12.0
 //! [cache]
 //! # the most the local cache may hold, in GiB; 0 is no limit
-//! max_gb = 10
+//! max_gb = 20
 //! [commands]
 //! # the most commands the list asks a record of commands for
 //! max_listed = 1000
@@ -353,7 +353,7 @@ pub struct Cache {
 }
 
 /// The most the local cache may hold when the config file does not say, in GiB.
-pub const BUILTIN_CACHE_MAX_GB: f64 = 10.0;
+pub const BUILTIN_CACHE_MAX_GB: f64 = 20.0;
 
 /// The list of commands.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -1609,8 +1609,8 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_limit_is_ten_gib_unless_the_file_says_otherwise() {
-        assert_eq!(cache_limit_in(&Cache::default()), Some(10 << 30));
+    fn the_cache_limit_is_twenty_gib_unless_the_file_says_otherwise() {
+        assert_eq!(cache_limit_in(&Cache::default()), Some(20 << 30));
 
         let (s, w) = parse("[cache]\nmax_gb = 2.5\n").unwrap();
         assert!(w.is_empty(), "{w:?}");
@@ -1625,7 +1625,7 @@ mod tests {
         assert!(w[0].contains("max_gb"), "{w:?}");
         assert_eq!(
             cache_limit_in(&s.cache),
-            Some(10 << 30),
+            Some(20 << 30),
             "a size that is not one falls back to the built-in limit"
         );
     }
@@ -1799,7 +1799,7 @@ mod tests {
         );
         assert_eq!(s.appearance.row_height, None);
         assert_eq!(s.appearance.concurrency_strip, Some(false));
-        assert_eq!(cache_limit_in(&s.cache), Some(10 << 30));
+        assert_eq!(cache_limit_in(&s.cache), Some(20 << 30));
         assert_eq!(s.commands.listed(), 250);
     }
 

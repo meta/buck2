@@ -574,7 +574,7 @@ mod tests {
                 concurrency_strip: true,
                 lane_gutter: true,
                 popups_inside: false,
-                cache_max_gb: 10.0,
+                cache_max_gb: 20.0,
                 max_listed: 1000,
             }
         );

@@ -71,7 +71,10 @@ pub struct Worker<T> {
 }
 
 impl<T> Worker<T> {
-    fn channel() -> (mpsc::Sender<T>, Self, Arc<AtomicBool>) {
+    /// A request for work that another thread does: what that thread sends its result
+    /// with, the request to wait for the result with, and the flag that is set once nobody
+    /// waits for it any more.
+    pub fn channel() -> (mpsc::Sender<T>, Self, Arc<AtomicBool>) {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         (
@@ -1719,7 +1722,8 @@ impl Ready {
                     // eternal spinner would hide it
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.reject_graph(
-                            "the graph worker stopped before producing a result; see stderr"
+                            "reading the graph stopped before it was done; the terminal may \
+                             say why"
                                 .to_owned(),
                         );
                     }
@@ -1768,7 +1772,8 @@ impl Ready {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.reject_graph(
-                        "the DAG stitch worker stopped before producing a result; see stderr"
+                        "joining the graph to the actions stopped before it was done; the \
+                         terminal may say why"
                             .to_owned(),
                     );
                 }
@@ -2477,6 +2482,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
         prefs_ui::close(ctx);
     }
     app.poll_graph();
+    reported_path::give_way(app, ctx);
     app.cascade.poll();
     if app.cascade.is_running() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));

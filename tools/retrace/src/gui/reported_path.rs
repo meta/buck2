@@ -8,15 +8,18 @@
  * above-listed licenses.
  */
 
-//! The critical path buck2 computed during a build, for captures recorded without
-//! `--log-action-graph`. There is no dependency graph to replay, but the path buck2 reported is
-//! in the log, and its action steps open the same details as the timeline.
+//! The critical path buck2 computed during a build, for a capture with no dependency graph to
+//! follow: one recorded without `--log-action-graph`, one whose graph is not there or cannot be
+//! used, or one whose graph is still being read. There is no graph to replay, but the path
+//! buck2 reported is in the log, and its action steps open the same details as the timeline.
 
 use egui_extras::Column;
 use egui_extras::TableBuilder;
 
+use super::GState;
 use super::Ready;
 use super::looks;
+use super::rerun_ui::GraphRecorded;
 use super::widgets;
 use crate::command_profile::BuckCriticalPath;
 use crate::command_profile::CriticalPathEntry;
@@ -116,6 +119,47 @@ fn reported(app: &Ready) -> Option<&BuckCriticalPath> {
 /// Whether the capture holds a path buck2 reported.
 pub fn available(app: &Ready) -> bool {
     reported(app).is_some_and(|path| !path.entries.is_empty())
+}
+
+/// Why the window shows the path that buck2 reported and not a path through the recorded
+/// dependency graph. `None` once there is such a path: the window then gives way to the one
+/// that shows it.
+fn stands_in_because(app: &Ready) -> Option<String> {
+    let why = match &app.gstate {
+        GState::Ready { dag: Some(_), .. } => return None,
+        GState::Loading(_) | GState::Building(_) => {
+            "Retrace is still reading this build's dependency graph, and this window gives way \
+             to Critical Path once it is read."
+                .to_owned()
+        }
+        // That none was recorded is said only where the trace says so: a graph can be missing
+        // for other reasons.
+        GState::Absent => match (&app.graph_warning, super::rerun_ui::graph_recorded(app)) {
+            (Some(ignored), _) => {
+                format!("Retrace has no dependency graph for this build ({ignored}).")
+            }
+            (None, GraphRecorded::No) => "This build was recorded without --log-action-graph, \
+                                          so Retrace has no dependency graph."
+                .to_owned(),
+            (None, GraphRecorded::Yes) => "This build's dependency graph was recorded, but its \
+                                           file is not beside the trace, so Retrace has no \
+                                           dependency graph."
+                .to_owned(),
+            (None, GraphRecorded::Unsaid) => "Retrace has no dependency graph for this build: \
+                                              no file of one is beside the trace, and the \
+                                              trace does not say whether one was recorded."
+                .to_owned(),
+        },
+        // The graph may have been read whole and be another build's, so this does not say
+        // that it could not be read.
+        GState::Failed(why) => {
+            format!("Retrace could not use the dependency graph ({why}).")
+        }
+        GState::Ready { dag: None, .. } => {
+            "Retrace could not join this build's dependency graph to its actions.".to_owned()
+        }
+    };
+    Some(why)
 }
 
 /// The trace action an entry names: its recorded position, confirmed against the span id in the
@@ -296,11 +340,26 @@ fn number(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     ui.painter().galley(at, number, color);
 }
 
+/// Gives way once there is a path through the graph: closes the window if it is open, and
+/// opens Critical Path in front, as every other way of opening it does. For the start of a
+/// frame, as soon as the graph has been asked for, so that no frame draws neither window.
+pub fn give_way(app: &mut Ready, ctx: &egui::Context) {
+    if app.panels.reported_cp && stands_in_because(app).is_none() {
+        app.panels.reported_cp = false;
+        app.panels.cp = true;
+        widgets::popup_raise(ctx, "Critical path (dependency graph)");
+    }
+}
+
 /// Shows the panel; returns an action to navigate to when a step that names one is chosen.
 pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
     if !app.panels.reported_cp {
         return None;
     }
+    let Some(why) = stands_in_because(app) else {
+        // nothing to stand in for: `give_way` closes the window
+        return None;
+    };
     if app.reported_path.rows.is_none() {
         app.reported_path.rows = Some(build_rows(app));
     }
@@ -334,12 +393,11 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
                 return;
             };
             ui.heading("The critical path buck2 reported");
-            ui.label(
-                "This build was recorded without --log-action-graph, so Retrace has no \
-                 dependency graph. buck2 computed this path during the build. Choose an action \
-                 step to open it in the timeline. What-if replays, the cascade and rankings need \
-                 the recorded graph.",
-            );
+            ui.label(format!(
+                "{why} buck2 computed this path during the build. Choose an action step to open \
+                 it in the timeline. What-if replays, the cascade and rankings need the recorded \
+                 graph."
+            ));
             if offer_rerun && super::rerun_ui::offer_button(ui) {
                 rerun = true;
             }
@@ -499,7 +557,227 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use super::super::GraphSummary;
+    use super::super::Worker;
     use super::*;
+    use crate::dag;
+    use crate::graph;
+    use crate::parse;
+    use crate::quality::Quality;
+    use crate::rerun;
+    use crate::types::CaptureState;
+    use crate::types::CaptureStatus;
+
+    /// The smoke fixture's build with no graph and none beside its trace, which says
+    /// `recorded` of whether one was recorded. Its header says enough to run it again.
+    fn without_a_graph(recorded: Option<CaptureState>) -> Ready {
+        let mut trace = parse::parse(&crate::testdata("smoke-trace.json")).unwrap();
+        trace.runs[0].dep_capture = recorded;
+        trace.runs[0].recorded = rerun::Recorded {
+            line: ["buck2", "build", "fbcode//x:y"].map(str::to_owned).into(),
+            ..Default::default()
+        };
+        let mut app = Ready::new(trace, None);
+        app.gstate = GState::Absent;
+        app
+    }
+
+    fn recorded_one() -> Option<CaptureState> {
+        Some(CaptureState::Started(CaptureStatus::default()))
+    }
+
+    /// A build is said to be recorded without its graph only where its trace says so. A trace
+    /// that says one was recorded is told that the graph's file is not beside it, and a trace
+    /// that does not say is told that.
+    #[test]
+    fn a_build_is_said_to_be_recorded_without_its_graph_only_where_its_trace_says_so() {
+        let says = |recorded| stands_in_because(&without_a_graph(recorded)).expect("it stands in");
+        assert_eq!(
+            says(Some(CaptureState::NotEnabled)),
+            "This build was recorded without --log-action-graph, so Retrace has no dependency \
+             graph."
+        );
+        let why = says(recorded_one());
+        assert!(
+            why.contains("was recorded, but its file is not beside the trace"),
+            "{why}"
+        );
+        assert!(!why.contains("without"), "{why}");
+        let why = says(None);
+        assert!(
+            why.contains("the trace does not say whether one was recorded"),
+            "{why}"
+        );
+        assert!(!why.contains("without"), "{why}");
+    }
+
+    /// Running the build again is for a graph that was not recorded. It is not offered for
+    /// one that was recorded and is not beside the trace, nor for one that was not used.
+    #[test]
+    fn running_again_is_not_offered_for_a_graph_that_was_recorded_or_was_not_used() {
+        let offered = |recorded, ignored: Option<&str>| {
+            let mut app = without_a_graph(recorded);
+            app.graph_warning = ignored.map(str::to_owned);
+            super::super::rerun_ui::offered(&mut app)
+        };
+        assert!(offered(Some(CaptureState::NotEnabled), None));
+        assert!(
+            offered(None, None),
+            "nothing says that a graph was recorded"
+        );
+        assert!(
+            !offered(Some(CaptureState::NotEnabled), Some("ignoring the graph")),
+            "the graph beside the trace was not used: there is one"
+        );
+        assert!(
+            !offered(None, Some("ignoring the graph")),
+            "the graph beside the trace was not used: there is one"
+        );
+        assert!(
+            !offered(recorded_one(), None),
+            "the graph was recorded: its file is somewhere"
+        );
+    }
+
+    /// A graph whose reading or joining stops says so in plain words, where the window says
+    /// why it has no graph. A graph that was given and cannot be used is not said to be
+    /// unreadable: it may have been read whole, and be another build's.
+    #[test]
+    fn a_graph_that_fails_is_told_of_in_plain_words() {
+        let fails = |joining: bool, given: bool| {
+            let mut app = without_a_graph(None);
+            app.graph_explicit = given;
+            if joining {
+                app.gstate = GState::Building(Worker::channel().1);
+            } else {
+                app.gstate = GState::Loading(Worker::channel().1);
+            }
+            // whoever was to send the graph is gone
+            app.poll_graph();
+            stands_in_because(&app).expect("it stands in")
+        };
+        for (joining, stopped) in [
+            (false, "reading the graph stopped before it was done"),
+            (
+                true,
+                "joining the graph to the actions stopped before it was done",
+            ),
+        ] {
+            let beside = fails(joining, false);
+            assert!(
+                beside.starts_with(&format!(
+                    "Retrace has no dependency graph for this build (ignoring the graph beside \
+                     this trace: {stopped}; "
+                )),
+                "{beside}"
+            );
+            let given = fails(joining, true);
+            assert!(
+                given.starts_with(&format!(
+                    "Retrace could not use the dependency graph ({stopped}; "
+                )),
+                "{given}"
+            );
+            for why in [beside, given] {
+                for jargon in ["worker", "stderr", "DAG", "stitch", "without"] {
+                    assert!(!why.contains(jargon), "{jargon}: {why}");
+                }
+            }
+        }
+    }
+
+    /// The window says why it shows the path that buck2 reported: the graph is still being
+    /// read, there is none, or the one there is cannot be used. With a path through the graph
+    /// to show, it gives way to the window that shows it, which comes to the front.
+    #[test]
+    fn the_window_says_why_it_stands_in_and_gives_way_to_the_path_through_the_graph() {
+        let trace = parse::parse(&crate::testdata("smoke-trace.json")).unwrap();
+        let graph = graph::load_graph(&crate::testdata("smoke-graph.jsonl")).unwrap();
+        let (bundle, stats) = dag::build_full(&trace, &graph, None).unwrap();
+        let summary = Arc::new(GraphSummary::new(
+            &graph,
+            Some(dag::chain_from_bundle(&bundle, &stats)),
+        ));
+        let quality = || Box::new(Quality::assess(&trace, None, Some(&graph)));
+        let bundle = Arc::new(bundle);
+        let mut app = Ready::new(
+            parse::parse(&crate::testdata("smoke-trace.json")).unwrap(),
+            None,
+        );
+        let mut says = |graph: GState, ignored: Option<&str>| {
+            app.gstate = graph;
+            app.graph_warning = ignored.map(str::to_owned);
+            stands_in_because(&app)
+        };
+
+        let (_being_read, reading, _) = Worker::channel();
+        let why = says(GState::Loading(reading), None).expect("it stands in");
+        assert!(why.contains("still reading"), "{why}");
+        assert!(why.contains("gives way"), "{why}");
+        assert!(!why.contains("without"), "{why}");
+        let (_being_joined, joining, _) = Worker::channel();
+        assert_eq!(says(GState::Building(joining), None), Some(why));
+
+        // The fixture's trace does not say whether a graph was recorded.
+        let why = says(GState::Absent, None).expect("it stands in");
+        assert!(why.contains("Retrace has no dependency graph"), "{why}");
+        assert!(!why.contains("without"), "{why}");
+        let why = says(
+            GState::Absent,
+            Some("ignoring the graph: it is of another build"),
+        )
+        .expect("it stands in");
+        assert!(why.contains("it is of another build"), "{why}");
+        assert!(!why.contains("without"), "{why}");
+        let why =
+            says(GState::Failed("it is of another build".to_owned()), None).expect("it stands in");
+        assert_eq!(
+            why,
+            "Retrace could not use the dependency graph (it is of another build)."
+        );
+        let unjoined = GState::Ready {
+            g: summary.clone(),
+            dag: None,
+            quality: quality(),
+        };
+        let why = says(unjoined, None).expect("it stands in");
+        assert!(why.contains("could not join"), "{why}");
+        assert!(!why.contains("without"), "{why}");
+
+        let joined = GState::Ready {
+            g: summary,
+            dag: Some(bundle),
+            quality: quality(),
+        };
+        assert_eq!(
+            says(joined, None),
+            None,
+            "there is a path through the graph"
+        );
+        // The window is not open: there is nothing to give way.
+        let ctx = egui::Context::default();
+        give_way(&mut app, &ctx);
+        assert!(!app.panels.cp && !app.panels.reported_cp);
+        // The window is open: it closes, and the one with the path through the graph opens.
+        app.panels.reported_cp = true;
+        give_way(&mut app, &ctx);
+        assert!(
+            !app.panels.reported_cp,
+            "the window that stood in is closed"
+        );
+        assert!(app.panels.cp, "the path through the graph is shown");
+        // the window that `widgets::popup` makes of Critical Path, which a raise asks to focus
+        let critical_path =
+            egui::ViewportId::from_hash_of(("popup", "Critical path (dependency graph)", 0u64));
+        assert!(
+            ctx.viewport_for(critical_path, |window| window
+                .commands
+                .contains(&egui::ViewportCommand::Focus)),
+            "Critical Path is brought to the front"
+        );
+    }
 
     fn entry(kind: &str, reused: Option<bool>) -> CriticalPathEntry {
         CriticalPathEntry {

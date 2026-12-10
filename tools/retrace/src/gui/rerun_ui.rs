@@ -10,10 +10,10 @@
 
 //! The window that offers to run a command again with its action graph recorded.
 //!
-//! It is offered where a capture has no dependency graph, for a build or a test. The window
-//! shows the commands that run it again, to copy. Where this build of retrace has a way to run
-//! them on a machine of its own, it shows what would be sent, word for word, and starts
-//! nothing until its button is pressed.
+//! It is offered where a capture has no dependency graph and nothing says that one was
+//! recorded, for a build or a test. The window shows the commands that run it again, to copy.
+//! Where this build of retrace has a way to run them on a machine of its own, it shows what
+//! would be sent, word for word, and starts nothing until its button is pressed.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -28,6 +28,7 @@ use super::widgets;
 use crate::drive::Outside;
 use crate::drive::Refused;
 use crate::rerun;
+use crate::types::CaptureState;
 
 pub const TITLE: &str = "Run again with the graph recorded";
 
@@ -138,10 +139,37 @@ fn again(app: &mut Ready) -> &Result<rerun::Again, rerun::NotAgain> {
         .expect("it was read on the lines above")
 }
 
-/// Whether running the command again is offered: the capture has no dependency graph, and
-/// says enough of a build or a test to run it again.
+/// What the capture's trace says of whether the command's dependency graph was recorded.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GraphRecorded {
+    /// It says that none was: the command was run without `--log-action-graph`.
+    No,
+    /// It says that one was.
+    Yes,
+    /// It does not say: it was written before traces said, or the command's end is not in it.
+    Unsaid,
+}
+
+/// What the capture's trace says of whether the command's dependency graph was recorded.
+pub fn graph_recorded(app: &Ready) -> GraphRecorded {
+    let said =
+        profile_run(&app.tr.runs, app.run_id.as_deref()).and_then(|run| run.dep_capture.as_ref());
+    match said {
+        Some(CaptureState::NotEnabled) => GraphRecorded::No,
+        Some(CaptureState::Started(_)) => GraphRecorded::Yes,
+        None => GraphRecorded::Unsaid,
+    }
+}
+
+/// Whether running the command again is offered: there is no dependency graph of it, nothing
+/// says that one was recorded, and the capture says enough of a build or a test to run it
+/// again. A graph that was recorded has a file somewhere: one that is not beside the trace, or
+/// that was not used, is not what a second run is for.
 pub fn offered(app: &mut Ready) -> bool {
-    matches!(app.gstate, GState::Absent) && again(app).is_ok()
+    matches!(app.gstate, GState::Absent)
+        && app.graph_warning.is_none()
+        && graph_recorded(app) != GraphRecorded::Yes
+        && again(app).is_ok()
 }
 
 /// The button that opens the window. Returns whether it was pressed.
@@ -154,12 +182,18 @@ pub fn offer_button(ui: &mut egui::Ui) -> bool {
         .clicked()
 }
 
-/// A line that says the capture has no graph, with the button that opens the window. Returns
-/// whether the button was pressed.
-pub fn offer(ui: &mut egui::Ui) -> bool {
+/// A line that says the capture has no graph, with the button that opens the window. It says
+/// that none was recorded only where the trace says so, which is what `recorded` holds.
+/// Returns whether the button was pressed.
+pub fn offer(ui: &mut egui::Ui, recorded: GraphRecorded) -> bool {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.label("This command was run without recording its action graph.");
+        ui.label(match recorded {
+            GraphRecorded::No => "This command was run without recording its action graph.",
+            GraphRecorded::Yes | GraphRecorded::Unsaid => {
+                "Retrace has no dependency graph of this command."
+            }
+        });
         offer_button(ui)
     })
     .inner
@@ -274,13 +308,25 @@ fn run_elsewhere(
     }
 }
 
-/// The window's contents.
-fn body(state: &mut State, again: &Result<rerun::Again, rerun::NotAgain>, ui: &mut egui::Ui) {
-    ui.label(
-        "This command was run without --log-action-graph, so there is no dependency graph to \
-         replay: no what-if replays, no cascade, no rankings. Running it again at the same \
-         commit with recording on gives one.",
-    );
+/// The window's contents. They say that the command was run without its graph recorded only
+/// where the trace says so, which is what `recorded` holds.
+fn body(
+    state: &mut State,
+    again: &Result<rerun::Again, rerun::NotAgain>,
+    recorded: GraphRecorded,
+    ui: &mut egui::Ui,
+) {
+    ui.label(match recorded {
+        GraphRecorded::No => {
+            "This command was run without --log-action-graph, so there is no dependency graph \
+             to replay: no what-if replays, no cascade, no rankings. Running it again at the \
+             same commit with recording on gives one."
+        }
+        GraphRecorded::Yes | GraphRecorded::Unsaid => {
+            "Running this command again at the same commit with --log-action-graph records \
+             its dependency graph. What-if replays, the cascade and rankings need one."
+        }
+    });
     let again = match again {
         Ok(again) => again,
         Err(why) => {
@@ -343,6 +389,7 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) {
         return;
     }
     let again = again(app).clone();
+    let recorded = graph_recorded(app);
     let native = app.native_popups;
     let state = &mut app.rerun;
     if state.runner.is_none() {
@@ -352,7 +399,7 @@ pub fn show(app: &mut Ready, ctx: &egui::Context) {
     state.poll(ctx);
     let mut open = true;
     widgets::popup(ctx, native, TITLE, TITLE, &mut open, SIZE, |ui| {
-        body(state, &again, ui)
+        body(state, &again, recorded, ui)
     });
     app.panels.rerun = open;
 }

@@ -44,8 +44,8 @@ use crate::types::Outcome;
 
 /// Bump when scan/emission semantics change, even if the wire format does
 /// not. This is deliberately independent of GUI-only binary rebuilds.
-/// Version 17 keeps what was typed, the checkout's root and the commit in the run header.
-const CONVERSION_VERSION: u32 = 17;
+/// Version 18 keeps who ran the command in the run header.
+const CONVERSION_VERSION: u32 = 18;
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 fn content_digest(path: &Path, cancel: Option<&AtomicBool>) -> anyhow::Result<[u8; 20]> {

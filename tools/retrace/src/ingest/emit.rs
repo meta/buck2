@@ -2617,6 +2617,9 @@ fn emit_with_options_and_execution(
     }
     sargs.insert("tool".to_owned(), json!("buck2"));
     sargs.insert("cwd".to_owned(), json!(scan.working_dir));
+    if let Some(user) = &scan.user {
+        sargs.insert("user".to_owned(), json!(user));
+    }
     sargs.insert("argv".to_owned(), json!(scan.argv));
     // What it takes to run the command again: what was typed, where the checkout's root was,
     // and the commit. Each only where the log says it.

@@ -1597,7 +1597,7 @@ pub fn overview_rows(
             jl,
             match s("user") {
                 Some(u) => u.to_owned(),
-                None => "(not recorded in the event log)".to_owned(),
+                None => "(not recorded)".to_owned(),
             },
             format!("buck2 — run {}", s("run").unwrap_or("?")),
             s("cwd").unwrap_or("?").to_owned(),
@@ -3413,6 +3413,9 @@ mod tests {
             "{}",
             get("Ran by").unwrap()
         );
+        // The fixture's trace does not say who ran it. That may be the log's doing or an older
+        // conversion's, so the report does not say which.
+        assert_eq!(get("Ran by").unwrap(), "(not recorded)");
     }
 
     #[test]

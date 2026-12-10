@@ -1222,6 +1222,56 @@ mod tests {
         d
     }
 
+    /// Who ran a command is in its log, and the conversion keeps it: the build report says
+    /// who ran a command from what the conversion kept.
+    #[test]
+    fn a_converted_log_says_who_ran_its_command() {
+        let ran_by = |name: &str, user: Option<&str>| {
+            let dir = tmp(name);
+            let log = dir.join("finished_events.pb");
+            let started = testlog::Start {
+                args: &["buck2", "build", "fbcode//demo:lib"],
+                working_dir: "/repo",
+                at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000),
+                user,
+            };
+            let end = testlog::End {
+                succeeded: true,
+                bytes: 4 << 10,
+            };
+            testlog::finished_log(&log, RUN_ID, &started, &end);
+            let out = run(&Source::Path(log), &dir, &dir, false).unwrap();
+            let trace = crate::parse::parse(&out.trace_path.to_string_lossy()).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            trace.runs[0].user.clone()
+        };
+        assert_eq!(
+            ran_by("ran-by", Some("someone")).as_deref(),
+            Some("someone")
+        );
+        assert_eq!(
+            ran_by("ran-by-nobody", None),
+            None,
+            "a log that does not say who ran it"
+        );
+        assert_eq!(ran_by("ran-by-unnamed", Some("")), None);
+        // The report prints the name on a line of its own. A name that is not one short line
+        // could pass for other lines of the report, so it is not kept.
+        assert_eq!(
+            ran_by("ran-by-lines", Some("someone\nResult             success")),
+            None,
+            "a name with a line break in it"
+        );
+        assert_eq!(ran_by("ran-by-escape", Some("some\u{1b}[2Jone")), None);
+        let longest = "n".repeat(64);
+        assert_eq!(
+            ran_by("ran-by-long-name", Some(&longest)).as_deref(),
+            Some(longest.as_str()),
+            "a name of 64 characters is short enough"
+        );
+        assert_eq!(ran_by("ran-by-longer", Some(&"n".repeat(65))), None);
+    }
+
     #[test]
     fn a_logs_outcome_is_what_its_recorded_result_says() {
         let dir = tmp("outcome");

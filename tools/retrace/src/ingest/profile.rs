@@ -29,7 +29,13 @@ use crate::command_profile::ObservedInterval;
 use crate::command_profile::PhaseSummary;
 use crate::command_profile::SnapshotSample;
 
-const MAX_OPEN_PHASES: usize = 131_072;
+/// The most phases followed while they are open at once. A large build has more than a
+/// hundred thousand materializations under way at a time. Memory is taken for the phases
+/// that are open, not for the limit. One open phase takes an entry of 64 bytes in a table
+/// that is up to half empty, and its label. A label is cut to `MAX_LABEL` bytes, and one
+/// that was cut holds twice that. That is about 1.2 KB a phase at the most: a log that opens
+/// as many phases as the limit and ends none takes about 1.2 GB.
+const MAX_OPEN_PHASES: usize = 1_048_576;
 const MAX_OPEN_LIFECYCLE: usize = 4_096;
 const MAX_LIFECYCLE: usize = 4_096;
 const MAX_UNION: usize = 4_096;
@@ -1511,6 +1517,33 @@ mod tests {
             "previous discarded evidence remains explicit"
         );
         assert_eq!(p.finish().retained_active_us(), Some(late + 1_765_055));
+    }
+
+    /// A large build has more than a hundred thousand materializations under way at once:
+    /// every one of them is followed.
+    #[test]
+    fn two_hundred_thousand_phases_that_are_open_at_once_are_all_followed() {
+        const OPEN: u64 = 200_000;
+        let mut c = Collector::new(Some(0), "run".to_owned());
+        for sid in 0..OPEN {
+            c.event(&start(sid, 0, Start::Analysis(Default::default())));
+        }
+        assert_eq!(c.open_counts, [0, OPEN as usize]);
+        for sid in 0..OPEN {
+            c.event(&end(sid, 10, Some(10), End::Analysis(Default::default())));
+        }
+        let p = c.finish(false).unwrap();
+        assert_eq!(p.rejected_records, 0);
+        assert_eq!(p.phases[0].count, OPEN);
+        assert_eq!(p.phases[0].rejected_intervals, 0);
+        assert_eq!(p.phases[0].open_at_eof, 0);
+        assert!(
+            !p.warnings
+                .iter()
+                .any(|said| said.contains("open-span limit")),
+            "{:?}",
+            p.warnings
+        );
     }
 
     #[test]

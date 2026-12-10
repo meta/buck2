@@ -1191,13 +1191,15 @@ fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
 /// The commit the captures of the tests below were made at.
 const MADE_UP_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-/// The smoke fixture's trace without its dependency graph. Its header says `line` was typed by
-/// a made-up person at the root of a checkout, with uncommitted changes.
+/// The smoke fixture's trace without its dependency graph, which it says was not recorded. Its
+/// header says `line` was typed by a made-up person at the root of a checkout, with
+/// uncommitted changes.
 fn ready_without_a_graph(line: &[&str]) -> gui::Ready {
     let mut app = ready();
     let run = &mut Arc::get_mut(&mut app.tr)
         .expect("fixture trace is uniquely owned")
         .runs[0];
+    run.dep_capture = Some(retrace::types::CaptureState::NotEnabled);
     run.user = Some("pexample".to_owned());
     run.hostname = Some("devvm7.example.com".to_owned());
     run.recorded = retrace::rerun::Recorded {
@@ -1302,6 +1304,39 @@ fn a_build_without_a_graph_is_offered_to_be_run_again_and_the_window_gives_the_c
         "buck2 --client-metadata id=retrace --isolation-dir retrace-aaaabbbb build @mode/opt \
          fbcode//x:y --log-action-graph",
     ));
+}
+
+/// A trace that was written before traces said whether the graph was recorded does not say.
+/// Such a build is still offered to be run again, and nothing says that it was run without
+/// its graph recorded: that is not known.
+#[test]
+fn a_build_whose_trace_does_not_say_is_not_said_to_be_run_without_its_graph() {
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .dep_capture = None;
+    app.panels.overview = true;
+    let mut h = harness(app);
+    h.run();
+    h.get_by_label("Retrace has no dependency graph of this command.");
+    assert!(
+        h.query_by_label_contains("run without").is_none(),
+        "the overview does not say what is not known"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, gui::rerun_ui::OFFER)
+        .click();
+    h.run();
+    h.state_mut().panels.overview = false;
+    h.run();
+    h.get_by_label_contains(
+        "Running this command again at the same commit with --log-action-graph records its \
+         dependency graph.",
+    );
+    assert!(
+        h.query_by_label_contains("run without").is_none(),
+        "the window does not say what is not known"
+    );
 }
 
 /// Where there is a way to run the command on a machine of its own, the window says what is
@@ -5730,6 +5765,11 @@ fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
         .runs[0]
         .command_profile = Some(command_profile_example());
     app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    // the trace says that no graph was recorded, which is what the window then says
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .dep_capture = Some(retrace::types::CaptureState::NotEnabled);
     app.gstate = gui::GState::Absent;
     let mut h = harness(app);
     h.get_by_role_and_label(Role::Button, "Critical path")
@@ -5769,6 +5809,148 @@ fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
     h.event(egui::Event::PointerGone);
     h.run();
     snapshot(&mut h, "reported_path_table");
+}
+
+/// The dependency graph of a large build takes a while to read. Until it is read, Critical
+/// path opens the path that buck2 reported, in a window that says the graph is still being
+/// read. Once the graph is in, that window gives way to the path through the graph.
+#[test]
+fn the_reported_path_stands_in_while_the_graph_is_read_and_then_gives_way() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    let mut h = harness(app);
+    // The graph is being read, and is not in yet.
+    let (graph_read, reading, _) = gui::Worker::channel();
+    h.state_mut().gstate = gui::GState::Loading(reading);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run_steps(3);
+    h.get_by_label("The critical path buck2 reported");
+    h.get_by_label_contains("still reading this build's dependency graph");
+    assert!(
+        h.query_by_label_contains("recorded without").is_none(),
+        "nothing says that the build was recorded without its graph"
+    );
+    assert!(
+        h.query_by_label_contains("dependency-model duration")
+            .is_none(),
+        "there is no path through the graph to show yet"
+    );
+    h.event(egui::Event::PointerGone);
+    h.run_steps(3);
+    snapshot(&mut h, "reported_path_graph_being_read");
+
+    // The graph is in: the window gives way to the path through it.
+    let graph = retrace::graph::load_graph(&testdata("smoke-graph.jsonl")).unwrap();
+    graph_read
+        .send(Ok(graph))
+        .expect("the window waits for the graph");
+    settle(&mut h);
+    assert!(
+        h.query_by_label("The critical path buck2 reported")
+            .is_none(),
+        "the window that stood in has gone"
+    );
+    h.get_by_label_contains("dependency-model duration");
+}
+
+/// The path through the graph is up in the very frame that the graph is in: no frame shows
+/// neither window.
+#[test]
+fn critical_path_is_up_in_the_frame_that_the_graph_is_in() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    let graph = Arc::new(retrace::graph::load_graph(&testdata("smoke-graph.jsonl")).unwrap());
+    let joined = retrace::dag::build_full(&app.tr, &graph, app.run_id.as_deref())
+        .map(|(bundle, stats)| (Arc::new(bundle), stats));
+    assert!(joined.is_some(), "the fixture's graph joins its actions");
+    let mut h = harness(app);
+    // The graph is read, and is being joined to the actions.
+    let (graph_joined, joining, _) = gui::Worker::channel();
+    h.state_mut().gstate = gui::GState::Building(joining);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run_steps(3);
+    h.get_by_label("The critical path buck2 reported");
+
+    graph_joined
+        .send((graph, joined))
+        .expect("the window waits for the graph");
+    h.step();
+    assert!(
+        matches!(h.state().gstate, gui::GState::Ready { dag: Some(_), .. }),
+        "the graph is in"
+    );
+    assert!(
+        h.query_by_label("The critical path buck2 reported")
+            .is_none(),
+        "the window that stood in has gone"
+    );
+    h.get_by_label_contains("dependency-model duration");
+}
+
+/// The graph beside a trace can turn out to be another build's after the window said that it
+/// is still being read. The window then says that the graph was not used, and why. Nothing
+/// says that the build was recorded without its graph, and running the build again is not
+/// offered: the build has a graph.
+#[test]
+fn a_graph_that_is_not_used_after_it_was_being_read_is_not_said_to_be_unrecorded() {
+    use egui::accesskit::Role;
+    let mut app = ready_without_a_graph(&["buck2", "build", "fbcode//x:y"]);
+    let run = &mut Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0];
+    // a trace from before traces said whether the graph was recorded
+    run.dep_capture = None;
+    run.command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    let mut h = harness(app);
+    let (graph_read, reading, _) = gui::Worker::channel();
+    h.state_mut().gstate = gui::GState::Loading(reading);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run_steps(3);
+    h.get_by_label_contains("still reading this build's dependency graph");
+
+    // The graph is read whole, and is of another build.
+    let another = retrace::graph::load_graph(&testdata("review-mismatched-run-graph.jsonl"));
+    graph_read
+        .send(another)
+        .expect("the window waits for the graph");
+    settle(&mut h);
+    assert!(matches!(h.state().gstate, gui::GState::Absent));
+    h.get_by_label("The critical path buck2 reported");
+    h.get_by_label_contains(
+        "Retrace has no dependency graph for this build (ignoring the graph beside this trace: \
+         the graph is for build another-run",
+    );
+    for unrecorded in ["recorded without", "run without"] {
+        assert!(
+            h.query_by_label_contains(unrecorded).is_none(),
+            "nothing says that the build was {unrecorded} its graph"
+        );
+    }
+    assert!(
+        h.query_by_role_and_label(Role::Button, gui::rerun_ui::OFFER)
+            .is_none(),
+        "the build has a graph: running it again is not what it takes"
+    );
+    h.event(egui::Event::PointerGone);
+    h.run_steps(3);
+    snapshot(&mut h, "reported_path_graph_not_used");
 }
 
 /// A click on a heading puts the table in that column's order, and a second click turns the

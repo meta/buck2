@@ -213,7 +213,7 @@ Older outputs without a receipt need one conversion to establish safe automatic
 reuse; opening their trace JSON directly still works. `retrace ingest LOG
 --out=DIR` always reconverts and refreshes the receipt. These files have no
 Retrace TTL and survive exiting or interrupting the viewer. The cache has a size
-limit: 10 GiB, unless the Preferences, or `[cache] max_gb` in the settings file,
+limit: 20 GiB, unless the Preferences, or `[cache] max_gb` in the settings file,
 say otherwise (0 is no limit). When a command is opened into the cache and the
 cache is over the limit, the least recently used commands are removed. A command
 that a retrace has on screen, or is converting or downloading, is never removed;
@@ -262,7 +262,9 @@ A build or a test that was run without `--log-action-graph` has no dependency gr
 critical path buck2 reported is all there is, and nothing can be replayed. Its log still
 says what was typed, in which directory and at which commit. Where a capture has no graph,
 the Build overview and the window with the reported critical path offer **Run again with
-the graph recorded…**.
+the graph recorded…**. They do not offer it for a graph that was recorded and is not beside
+the trace, nor for one that could not be used: the window with the reported critical path
+says which it is.
 
 The window shows the commands that run it again: check the commit out, change to the
 directory, stop the Buck2 daemon the run would use, and the command line with
@@ -461,7 +463,7 @@ colour set by name in the same file is applied over the scheme.
 The size limit of the local cache, in GiB (0 is no limit):
 
     [cache]
-    max_gb = 10
+    max_gb = 20
 
 The most commands that the list asks a record of commands for, from 10 to 5000:
 

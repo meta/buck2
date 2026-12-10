@@ -163,6 +163,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
     let mut open = app.panels.overview;
     if open {
         let offer_rerun = super::rerun_ui::offered(app);
+        let graph_recorded = super::rerun_ui::graph_recorded(app);
         let mut rerun = false;
         popup(
             ctx,
@@ -204,7 +205,7 @@ pub fn show_panels(app: &mut Ready, ctx: &egui::Context) {
                                 ui.end_row();
                             }
                         });
-                    if offer_rerun && super::rerun_ui::offer(ui) {
+                    if offer_rerun && super::rerun_ui::offer(ui, graph_recorded) {
                         rerun = true;
                     }
                     if let Some((q, act, name)) = &an.queue {

@@ -418,11 +418,24 @@ impl Checkout {
     }
 }
 
+/// The most characters of who ran a command that are kept.
+const MAX_USER: usize = 64;
+
+/// Who ran a command, where the log gives a name that can be shown as it is: reports print it
+/// on a line of its own, so it is kept only when it is short and holds no control character.
+fn named(user: &str) -> Option<String> {
+    let shown_as_it_is =
+        !user.is_empty() && user.chars().count() <= MAX_USER && !user.chars().any(char::is_control);
+    shown_as_it_is.then(|| user.to_owned())
+}
+
 /// Everything one scan of the log yields.
 pub struct Scan {
     pub trace_id: String,
     pub start_time_us: i64,
     pub working_dir: String,
+    /// Who ran the command, where the log says: buck2 records it as the command starts.
+    pub user: Option<String>,
     /// The command line with its argument files read into it, where the log has that.
     pub argv: Vec<String>,
     /// The command line as it was typed.
@@ -1000,6 +1013,7 @@ async fn scan_input_with_details_cancellable(
         trace_id: invocation.trace_id.to_string(),
         start_time_us,
         working_dir: invocation.working_dir.clone(),
+        user: None,
         argv,
         typed_argv: invocation.command_line_args.clone(),
         checkout: Checkout::default(),
@@ -1162,6 +1176,16 @@ async fn scan_input_with_details_cancellable(
                 continue;
             }
             command_profile.event(&event);
+            // Who ran the command does not depend on when its event came.
+            if out.user.is_none()
+                && let Some(buck2_data::buck_event::Data::SpanStart(start)) = &event.data
+                && let Some(buck2_data::span_start_event::Data::Command(command)) = &start.data
+            {
+                out.user = command
+                    .metadata
+                    .get("username")
+                    .and_then(|user| named(user));
+            }
             // Capture identity is independent of timestamps. In particular a
             // missing timestamp must not hide an unsupported schema.
             if let Some(buck2_data::buck_event::Data::Instant(i)) = &mut event.data {

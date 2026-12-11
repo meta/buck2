@@ -225,6 +225,17 @@ apple_asset_catalog = prelude_rule(
                  may be specified at most once in a given `apple_bundle`'s transitive dependencies.
             """,
             ),
+            "postprocessor": attrs.option(
+                attrs.exec_dep(providers = [RunInfo]),
+                default = None,
+                doc = """
+                An optional tool run on the bundle's compiled asset catalog after actool, on the same
+                 macOS executor, as `<tool> --catalog <dir> --output <dir>`. It writes the whole catalog
+                 to ship into `--output`. It is configured for this rule's execution platform, so use a
+                 platform-independent launcher such as an `sh_binary`. This parameter may be specified at
+                 most once in a given `apple_bundle`'s transitive dependencies.
+            """,
+            ),
         }
         | apple_common.skip_universal_resource_dedupe_arg()
     ),

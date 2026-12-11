@@ -21,6 +21,8 @@ AppleAssetCatalogSpec = record(
     dirs = field(list[Artifact]),
     # Same as `app_icon` but with an application launch image semantics.
     launch_image = field([StringWithSourceTarget, None]),
+    # At most one per given `apple_bundle`: a tool run on the compiled catalog.
+    postprocessor = field([RunInfo, None], None),
 )
 
 AppleAssetCatalogResult = record(

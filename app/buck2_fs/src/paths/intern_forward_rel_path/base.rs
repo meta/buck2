@@ -573,11 +573,10 @@ mod tests {
         assert_eq!(tail, IForwardRelativePath::intern_directly(&long_tail));
     }
 
+    // A contended `parking_lot` lock calls `GetModuleHandleA`, which Miri does not implement on
+    // Windows.
+    #[cfg(not(all(miri, windows)))]
     #[test]
-    #[cfg_attr(
-        all(miri, windows),
-        ignore = "reaches `GetModuleHandleA`, which Miri does not implement"
-    )]
     fn test_concurrent_interning_dedupes() {
         let paths: Vec<ForwardRelativePathBuf> = (0..64)
             .map(|i| ForwardRelativePathBuf::new(format!("conc_{i}/dir/file{i}.txt")).unwrap())

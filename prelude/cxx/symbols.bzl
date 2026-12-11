@@ -182,18 +182,16 @@ exit /b 1
             # processing patterns and 10s actually linking. We use sed instead
             # of grep -v here to avoid an error exit code when there's no input
             # symbols, which is not an error for us.
-            ' | sed "/__odr_asan_gen_.*/d"'
-            +
+            #
             # These symbols are meant to be weak locals in the binary, with
             # definitions found on the platform. When using open source
             # toolchain and declaring these symbols as weak, the symbols
             # get promoted to global weak and thus failed to link due to
             # undefined symbols.
-            ' | sed "/__gmon_start__/d"'
-            + ' | sed "/_ITM_deregisterTMCloneTable/d"'
-            + ' | sed "/_ITM_registerTMCloneTable/d"'
-            + ' | sed "/MallocExtension_Internal_GetNumericProperty/d"'
-            + ' | sed "/_ZTHN3c104impl26raw_local_dispatch_key_setE/d"'
+            #
+            # All filter patterns are in a single sed invocation (one pass
+            # over the symbol list), not one sed per pattern.
+            ' | sed -e "/__odr_asan_gen_.*/d" -e "/__gmon_start__/d" -e "/_ITM_deregisterTMCloneTable/d" -e "/_ITM_registerTMCloneTable/d" -e "/MallocExtension_Internal_GetNumericProperty/d" -e "/_ZTHN3c104impl26raw_local_dispatch_key_setE/d"'
             +
             # Sort and dedup symbols.  Use the `C` locale and do it in-memory to
             # make it significantly faster. CAUTION: if ten of these processes

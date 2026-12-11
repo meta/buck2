@@ -20,6 +20,8 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 
 use buck2_data::local_command::EnvironmentRule;
@@ -30,6 +32,7 @@ use serde_json::json;
 
 use crate::graph::UnwrittenRows;
 use crate::ingest::Staged;
+use crate::ingest::scan::ActionRec;
 use crate::ingest::scan::Scan;
 use crate::ingest::scan::StageDetails;
 use crate::ingest::scan::StageRec;
@@ -443,6 +446,165 @@ mod execution_tests {
             details: None,
             cache_timings_invalid: false,
         }
+    }
+
+    /// The actions of the demo log with the span `span` of one of its two actions (10, which
+    /// has no stages, or 20, which has) recorded a second time, as a scan gives them.
+    fn scan_with_a_repeated_span(name: &str, span: u64) -> Scan {
+        use buck2_cli_proto::command_progress::Progress;
+        use buck2_data::buck_event::Data;
+        let dir = crate::temp_path(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+        crate::ingest::testlog::rewrite(&log, |records| {
+            let of_the_span = |record: &buck2_cli_proto::CommandProgress, start: bool| {
+                matches!(&record.progress, Some(Progress::Event(event))
+                    if event.span_id == span
+                        && matches!(event.data, Some(Data::SpanStart(_))) == start
+                        && matches!(event.data, Some(Data::SpanStart(_) | Data::SpanEnd(_))))
+            };
+            let start_at = records.iter().position(|r| of_the_span(r, true)).unwrap();
+            let end_at = records.iter().position(|r| of_the_span(r, false)).unwrap();
+            let again = [records[start_at].clone(), records[end_at].clone()];
+            records.splice(end_at + 1..end_at + 1, again);
+        });
+        let scan = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(crate::ingest::scan::scan(
+                &crate::ingest::infer(&log).unwrap(),
+            ))
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        scan
+    }
+
+    #[test]
+    fn an_action_is_freed_once_its_row_is_made_and_keeps_what_the_graph_needs() {
+        struct Expected {
+            sid: u64,
+            stages: Vec<&'static str>,
+            name: String,
+            deps: (Vec<u64>, Vec<u128>, Vec<u64>),
+        }
+        for repeated in [10, 20] {
+            let mut scan = scan_with_a_repeated_span("emit-records", repeated);
+            // what the rows and the graph are to be given, read off the scan as it is
+            let mut met: FxHashMap<String, u32> = FxHashMap::default();
+            let ordinals: Vec<u32> = scan
+                .actions
+                .iter()
+                .map(|action| {
+                    let ordinal = met.entry(action.short().to_owned()).or_insert(0);
+                    *ordinal += 1;
+                    *ordinal
+                })
+                .collect();
+            let expected: Vec<Expected> = scan
+                .actions
+                .iter()
+                .zip(&ordinals)
+                .map(|(action, ordinal)| Expected {
+                    sid: action.sid,
+                    stages: scan
+                        .stages
+                        .get(&action.sid)
+                        .map(|stages| stages.iter().map(|stage| stage.name).collect())
+                        .unwrap_or_default(),
+                    name: display_name(action.short(), *ordinal),
+                    deps: (
+                        action.dep_span_ids.clone(),
+                        action.dep_action_keys.clone(),
+                        action.dep_tset_ids.clone(),
+                    ),
+                })
+                .collect();
+            let mut sids: Vec<u64> = expected.iter().map(|action| action.sid).collect();
+            sids.sort_unstable();
+            sids.dedup();
+            assert_eq!((sids, expected.len()), (vec![10, 20], 3), "two of one span");
+            for action in &expected {
+                assert_eq!(
+                    action.stages.is_empty(),
+                    action.sid == 10,
+                    "only 20 has stages"
+                );
+            }
+            assert!(ordinals.contains(&2), "the two of one span have one name");
+            assert!(expected.iter().any(|action| !action.deps.0.is_empty()));
+
+            let records = Records::take_from(&mut scan);
+            assert!(scan.actions.is_empty());
+            // The stages of a span that one action has went with the action; those of a
+            // span that two have stay where both find them.
+            let left: Vec<u64> = scan.stages.keys().copied().collect();
+            assert_eq!(left, if repeated == 20 { vec![20] } else { vec![] });
+
+            // The rows of two are made, the later one first. That of the second of the two
+            // that share a name never is.
+            for idx in (0..3).rev().filter(|idx| ordinals[*idx] == 1) {
+                let seen = records
+                    .row(idx, &scan, ordinals[idx], |action, stages| {
+                        let stages: Vec<_> = stages.iter().map(|stage| stage.name).collect();
+                        (action.sid, stages)
+                    })
+                    .unwrap();
+                assert_eq!(seen, (expected[idx].sid, expected[idx].stages.clone()));
+                // a row is made once: the action is gone
+                let again = records.row(idx, &scan, ordinals[idx], |_, _| ());
+                let error = again.unwrap_err().to_string();
+                assert_eq!(error, format!("the row of action {idx} was already made"));
+            }
+            let nodes: Vec<GraphNode> = records.into_graph_nodes(&ordinals).collect();
+            assert_eq!(nodes.len(), expected.len());
+            for (node, expected) in nodes.into_iter().zip(&expected) {
+                assert_eq!(node.name, expected.name);
+                let deps = (node.deps.span_ids, node.deps.keys, node.deps.tsets);
+                assert_eq!(deps, expected.deps, "{}", expected.name);
+            }
+        }
+    }
+
+    #[test]
+    fn two_actions_of_one_span_both_get_its_stages_in_their_rows() {
+        let dir = crate::temp_path("emit-repeated-span-out");
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = Staged::beside(dir.join("trace.json"));
+        for parallel in [
+            None,
+            Some(ParallelEmit {
+                workers: 2,
+                records_per_job: 1,
+                chunk_bytes: 64,
+            }),
+        ] {
+            let scan = scan_with_a_repeated_span("emit-repeated-span", 20);
+            emit_with_options(scan, &trace, None, false, parallel, None).unwrap();
+            let rows: Vec<Value> = std::fs::read_to_string(&trace.write_to)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
+                .filter(|row: &Value| row["ph"] == "X")
+                .collect();
+            assert_eq!(rows.len(), 3);
+            let of_span_20: Vec<&Value> = rows
+                .iter()
+                .filter(|row| row["args"]["span_id"] == 20)
+                .collect();
+            assert_eq!(of_span_20.len(), 2, "{rows:?}");
+            assert!(
+                of_span_20[0]["args"]["stages"].is_object(),
+                "{}",
+                of_span_20[0]
+            );
+            assert_eq!(
+                of_span_20[0]["args"]["stages"],
+                of_span_20[1]["args"]["stages"]
+            );
+            std::fs::remove_file(&trace.write_to).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The viewer says where an action ran from the name its kind is given here, so every
@@ -2063,7 +2225,7 @@ fn display_name(short: &str, ordinal: u32) -> String {
 /// action record). Lets a viewer open those actions when there is no dependency graph.
 fn link_reported_path(
     profile: &mut crate::command_profile::CommandProfile,
-    actions: &[super::scan::ActionRec],
+    actions: &[Box<ActionRec>],
     slots: &[EvSlot],
     order: &[usize],
 ) {
@@ -2085,17 +2247,27 @@ fn link_reported_path(
     }
 }
 
-fn slot_event(e: &EvSlot, scan: &Scan, ctx: &EventCtx<'_>, ordinals: &[u32]) -> Value {
+/// The row of the slot `e`. The row of an action is made once: making it gives up all of
+/// the action that the graph is not worked out from.
+fn slot_event(
+    e: &EvSlot,
+    records: &Records,
+    scan: &Scan,
+    ctx: &EventCtx<'_>,
+    ordinals: &[u32],
+) -> anyhow::Result<Value> {
     if e.recipe {
-        let a = &scan.actions[e.idx];
-        Value::Object(action_event(
-            a,
-            scan.stages.get(&a.sid).map(Vec::as_slice).unwrap_or(&[]),
-            ctx,
-            &display_name(a.short(), ordinals[e.idx]),
-            e.idx + 1,
-            e.lane,
-        ))
+        let ordinal = ordinals[e.idx];
+        records.row(e.idx, scan, ordinal, |a, stages| {
+            Value::Object(action_event(
+                a,
+                stages,
+                ctx,
+                &display_name(a.short(), ordinal),
+                e.idx + 1,
+                e.lane,
+            ))
+        })
     } else {
         let p = &scan.phases[e.idx];
         let mut obj = json!({
@@ -2110,7 +2282,124 @@ fn slot_event(e: &EvSlot, scan: &Scan, ctx: &EventCtx<'_>, ordinals: &[u32]) -> 
         if !p.rule.is_empty() {
             obj["args"]["rule"] = json!(p.rule);
         }
-        obj
+        Ok(obj)
+    }
+}
+
+/// The actions of a scan while the rows of the trace are made of them.
+///
+/// The records of a large build are most of what a conversion holds, and a row is made of
+/// each of them once. So the thread that makes an action's row frees its record and its
+/// stages there and then, and keeps the little that the graph is worked out from
+/// ([`GraphNode`]). What the rows are read into can then grow into the room they leave.
+struct Records {
+    /// One for each action, by its place in the scan. Each is written once, by whichever
+    /// worker is given the action's row, while the other workers write theirs: a lock of
+    /// its own for each is what lets them do so through a shared reference, with no
+    /// `unsafe`. No worker ever waits for one.
+    cells: Vec<Mutex<Record>>,
+}
+
+enum Record {
+    /// An action whose row is yet to be made, and the stages of its span unless more than
+    /// one action has that span: those are left where the scan put them, for all of them.
+    Whole(Box<ActionRec>, Vec<StageRec>),
+    RowMade(Box<GraphNode>),
+}
+
+/// What the graph pass needs from one action: its name in the graph, and its dependencies.
+struct GraphNode {
+    name: String,
+    deps: DepRec,
+}
+
+impl GraphNode {
+    /// Takes the node out of `action`, which is `ordinal`th among the actions of its name.
+    fn of(action: &mut ActionRec, ordinal: u32) -> Self {
+        // An undeduplicated name is moved straight out of `full_target` rather than copied.
+        let name = if ordinal > 1 {
+            display_name(action.short(), ordinal)
+        } else {
+            let mut name = std::mem::take(&mut action.full_target);
+            name.drain(..action.short_at as usize);
+            name
+        };
+        GraphNode {
+            name,
+            deps: DepRec {
+                span_ids: std::mem::take(&mut action.dep_span_ids),
+                keys: std::mem::take(&mut action.dep_action_keys),
+                tsets: std::mem::take(&mut action.dep_tset_ids),
+            },
+        }
+    }
+}
+
+impl Records {
+    /// Takes the actions out of `scan`, each with the stages of its span.
+    fn take_from(scan: &mut Scan) -> Self {
+        let mut seen = FxHashSet::default();
+        seen.reserve(scan.actions.len());
+        let shared: FxHashSet<u64> = scan
+            .actions
+            .iter()
+            .filter(|action| !seen.insert(action.sid))
+            .map(|action| action.sid)
+            .collect();
+        drop(seen);
+        let cells = std::mem::take(&mut scan.actions)
+            .into_iter()
+            .map(|action| {
+                let stages = if shared.contains(&action.sid) {
+                    Vec::new()
+                } else {
+                    scan.stages.remove(&action.sid).unwrap_or_default()
+                };
+                Mutex::new(Record::Whole(action, stages))
+            })
+            .collect();
+        // what is left is the stages of the spans that are shared, or that no action has
+        scan.stages.shrink_to_fit();
+        Self { cells }
+    }
+
+    /// Makes the row of the action `idx` with `make`, which is given the action and the
+    /// stages of its span, and frees what only the row needed. `ordinal` is the action's
+    /// place among the actions of its name.
+    fn row<R>(
+        &self,
+        idx: usize,
+        scan: &Scan,
+        ordinal: u32,
+        make: impl FnOnce(&ActionRec, &[StageRec]) -> R,
+    ) -> anyhow::Result<R> {
+        // no two threads make the same row, so this is not waited for
+        let mut cell = self.cells[idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Record::Whole(action, own) = &mut *cell else {
+            anyhow::bail!("the row of action {idx} was already made");
+        };
+        let stages = if own.is_empty() {
+            scan.stages.get(&action.sid).map_or(&[][..], Vec::as_slice)
+        } else {
+            own
+        };
+        let made = make(action, stages);
+        let node = Box::new(GraphNode::of(action, ordinal));
+        *cell = Record::RowMade(node);
+        Ok(made)
+    }
+
+    /// What the graph is worked out from, action by action. `ordinals` are the actions'
+    /// places among the actions of their names, for one whose row was never made.
+    fn into_graph_nodes(self, ordinals: &[u32]) -> impl Iterator<Item = GraphNode> {
+        self.cells.into_iter().zip(ordinals).map(|(cell, ordinal)| {
+            match cell.into_inner().unwrap_or_else(PoisonError::into_inner) {
+                Record::RowMade(node) => *node,
+                Record::Whole(mut action, _) => GraphNode::of(&mut action, *ordinal),
+            }
+        })
     }
 }
 
@@ -2607,6 +2896,7 @@ fn emit_with_options_and_execution(
         }
         dup_ordinal.push(*n);
     }
+    drop(name_count);
 
     let kept_phases: Vec<usize> = if want_phases {
         (0..scan.phases.len())
@@ -2806,6 +3096,9 @@ fn emit_with_options_and_execution(
         })
         .collect();
 
+    // From here on each action is freed as its row is made.
+    let records = Records::take_from(&mut scan);
+
     // Pass 2: write the trace, building each record at the moment it
     // is written and dropping it after.  Line-framed like the
     // converter's, but a closed JSON array (the readers accept both).
@@ -2830,7 +3123,8 @@ fn emit_with_options_and_execution(
         let total = 2 + slots.len() + counters.len() + 1;
         let mut i = 0usize;
         let row = |position: usize, bytes: &mut Vec<u8>| -> anyhow::Result<()> {
-            let obj = slot_event(&slots[order[position]], &scan, &ectx, &dup_ordinal);
+            let slot = &slots[order[position]];
+            let obj = slot_event(slot, &records, &scan, &ectx, &dup_ordinal)?;
             serde_json::to_writer(bytes, &obj)?;
             Ok(())
         };
@@ -2854,7 +3148,7 @@ fn emit_with_options_and_execution(
                     i += stats.records;
                 } else {
                     for &k in &order {
-                        let obj = slot_event(&slots[k], &scan, &ectx, &dup_ordinal);
+                        let obj = slot_event(&slots[k], &records, &scan, &ectx, &dup_ordinal)?;
                         put(&mut w, &obj, &mut i, total)?;
                     }
                 }
@@ -2945,40 +3239,19 @@ fn emit_with_options_and_execution(
         graph_to.filter(|_| (n_recipes != 0 || has_structural_graph) && scan.capture_started)
     {
         super::check_cancel(cancel)?;
-        // Nothing below reads an action's names, timings or stages —
-        // only its three dependency channels — so the trace-only two
-        // thirds of the scan is released here rather than at the end
-        // of `emit`.  On a 3.9M-action capture that is ~5 GiB that
-        // would otherwise sit under the graph pass, which is the peak.
-        drop(name_count);
+        // Nothing below reads an action's names, timings or stages, only its three
+        // dependency channels. The actions gave the rest up as their rows were made; what
+        // else only the trace needed is released here rather than at the end of `emit`.
         drop(slots);
         drop(order);
         drop(counters);
         scan.stages = FxHashMap::default();
         scan.phases = Vec::new();
         scan.snapshots = Vec::new();
-        // The graph's node names are materialised here, in the same
-        // walk that releases the records: an undeduplicated name is
-        // moved straight out of `full_target` rather than copied.
-        let mut scan_names: Vec<String> = Vec::with_capacity(scan.actions.len());
-        let deps_of: Vec<DepRec> = std::mem::take(&mut scan.actions)
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut a)| {
-                scan_names.push(if dup_ordinal[i] > 1 {
-                    display_name(a.short(), dup_ordinal[i])
-                } else {
-                    let mut s = std::mem::take(&mut a.full_target);
-                    s.drain(..a.short_at as usize);
-                    s
-                });
-                DepRec {
-                    span_ids: a.dep_span_ids,
-                    keys: a.dep_action_keys,
-                    tsets: a.dep_tset_ids,
-                }
-            })
-            .collect();
+        let (scan_names, deps_of): (Vec<String>, Vec<DepRec>) = records
+            .into_graph_nodes(&dup_ordinal)
+            .map(|node| (node.name, node.deps))
+            .unzip();
         drop(dup_ordinal);
         let tset_defs = std::mem::take(&mut scan.tset_defs);
 

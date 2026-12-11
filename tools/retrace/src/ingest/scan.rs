@@ -440,7 +440,9 @@ pub struct Scan {
     /// The command line as it was typed.
     pub typed_argv: Vec<String>,
     pub checkout: Checkout,
-    pub actions: Vec<ActionRec>,
+    /// Each on its own, so that the table of them never has to be copied to grow, and so
+    /// that one can be freed while the others are still in use.
+    pub actions: Vec<Box<ActionRec>>,
     /// The distinct values of the two strings every action repeats;
     /// [`ActionRec::cfg`] and [`ActionRec::category`] index into these.
     /// A real capture has tens of each against millions of actions.
@@ -1161,7 +1163,7 @@ async fn scan_input_with_details_cancellable(
                             .transpose()?;
                         let mut action = commit_normalized(start, *end, &mut interners)?;
                         action.execution = execution;
-                        out.actions.push(action);
+                        out.actions.push(Box::new(action));
                     } else {
                         out.integrity.orphan_action_ends += 1;
                     }
@@ -1493,7 +1495,7 @@ async fn scan_input_with_details_cancellable(
                                         )?,
                                     }
                                 };
-                                out.actions.push(action);
+                                out.actions.push(Box::new(action));
                             } else {
                                 out.integrity.orphan_action_ends += 1;
                             }

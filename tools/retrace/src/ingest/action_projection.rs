@@ -355,7 +355,7 @@ mod tests {
                 assert_eq!(projected.record.dep_tset_ids, expected.dep_tset_ids);
                 projected.record.cfg = expected.cfg;
                 projected.record.category = expected.category;
-                projected.record
+                Box::new(projected.record)
             })
             .collect();
         assert_eq!(

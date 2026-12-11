@@ -167,6 +167,24 @@ async fn test_covers_attribute_has_the_files_of_a_lean_target(buck: &Buck) -> an
     Ok(())
 }
 
+// prelude/lean/binary.bzl `lean_test`
+#[buck_test(inplace = false)]
+async fn test_lean_test_takes_network_access(buck: &Buck) -> anyhow::Result<()> {
+    let res = buck
+        .uquery(&[
+            "--output-attribute",
+            "^network_access$",
+            "root//lean_covers:spec_check",
+        ])
+        .await?;
+    let targets: Value = serde_json::from_str(&res.stdout)?;
+    assert_eq!(
+        targets,
+        serde_json::json!({"root//lean_covers:spec_check": {"network_access": "none"}})
+    );
+    Ok(())
+}
+
 // prelude/lean/library.bzl `lean_default_info`
 #[buck_test(inplace = false)]
 async fn test_covers_sub_target_is_a_directory_of_the_files(buck: &Buck) -> anyhow::Result<()> {

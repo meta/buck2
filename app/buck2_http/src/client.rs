@@ -297,6 +297,8 @@ fn is_hyper_error_due_to_timeout(e: &hyper_util::client::legacy::Error) -> bool 
 
 #[cfg(test)]
 mod tests {
+    use buck2_error::ErrorTag;
+    use buck2_error::Tier;
     use http::StatusCode;
     use httptest::Expectation;
     use httptest::matchers::*;
@@ -428,6 +430,57 @@ mod tests {
                 result.err().unwrap()
             );
         }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_connection_refused_is_environment_error() -> buck2_error::Result<()> {
+        buck2_certs::certs::maybe_setup_cryptography();
+        // Nothing listens on the port once the listener is dropped.
+        let port = std::net::TcpListener::bind("[::1]:0")?.local_addr()?.port();
+
+        let client = HttpClientBuilder::https_with_system_roots().await?.build();
+        let Err(error) = client.get(&format!("http://[::1]:{port}/foo")).await else {
+            panic!("expected the connection to be refused");
+        };
+        let error = buck2_error::Error::from(error);
+        assert!(error.has_tag(ErrorTag::HttpConnection), "{error:?}");
+        assert!(!error.has_tag(ErrorTag::CertUnknownIssuer), "{error:?}");
+        assert_eq!(error.get_tier(), Some(Tier::Environment));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_untrusted_server_cert_is_environment_error() -> buck2_error::Result<()> {
+        buck2_certs::certs::maybe_setup_cryptography();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["::1".to_owned()])
+                .expect("should generate a self-signed certificate");
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let tls_config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key.into())
+            .expect("should accept the generated certificate");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await?;
+        let port = listener.local_addr()?.port();
+        let _server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("should accept a connection");
+            // The client ends the handshake once it has seen the certificate.
+            let _handshake = acceptor.accept(stream).await;
+        });
+
+        let client = HttpClientBuilder::https_with_system_roots().await?.build();
+        let Err(error) = client.get(&format!("https://[::1]:{port}/foo")).await else {
+            panic!("expected the server certificate to be rejected");
+        };
+        let error = buck2_error::Error::from(error);
+        assert!(error.has_tag(ErrorTag::CertUnknownIssuer), "{error:?}");
+        assert!(error.has_tag(ErrorTag::HttpConnection), "{error:?}");
+        assert_eq!(error.best_tag(), Some(ErrorTag::CertUnknownIssuer));
+        assert_eq!(error.get_tier(), Some(Tier::Environment));
 
         Ok(())
     }

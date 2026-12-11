@@ -74,6 +74,9 @@ enum ErrorTag {
   // Server error (5xx).
   HTTP_SERVER = 302;
   HTTP_SERVICE_UNAVAILABLE = 3503;
+  // No connection to the server or proxy could be established: name lookup,
+  // TCP connect, proxy tunnel or TLS handshake failed.
+  HTTP_CONNECTION = 303;
   // gRPC protocol error between client and server from the client side.
   // - Protocol error (e.g. malformed frame, or too large frame)
   // - Transport error (e.g. connection closed)
@@ -460,6 +463,9 @@ enum ErrorTag {
   // No valid internal or VPNless certs could be found
   NO_VALID_CERTS = 25;
   CERT_EXPIRED = 22001;
+  // A server presented a certificate that no root certificate trusted on this
+  // host has issued.
+  CERT_UNKNOWN_ISSUER = 22002;
 
   // Causes external to buck2, not specific to any one subsystem. Pair these
   // with a tag identifying the subsystem that hit them.

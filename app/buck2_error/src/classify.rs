@@ -185,6 +185,7 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Environment errors
         ErrorTag::NoValidCerts => rank!(environment),
         ErrorTag::CertExpired => rank!(environment),
+        ErrorTag::CertUnknownIssuer => rank!(environment),
         ErrorTag::ServerSigterm => rank!(environment),
         ErrorTag::IoMaterializerFileBusy => rank!(environment),
         ErrorTag::IoEdenDaemonRestarted => rank!(environment),
@@ -214,6 +215,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // Http 4xx errors could be either systemic problems or caused by user input.
         // Treat them as environment errors for alerting and SLIs, but input errors so that they aren't ignored by CI.
         ErrorTag::HttpClient => rank!(environment).exit_code(ExitCode::UserError),
+        // The host cannot reach the server: its network, DNS, proxy or trusted certificates.
+        ErrorTag::HttpConnection => rank!(environment),
         // Mostly caused by network related operation being too slow/timeout.
         ErrorTag::IoEdenNetworkCurlTimedout => rank!(environment),
         ErrorTag::IoWindowsSharingViolation => rank!(environment),

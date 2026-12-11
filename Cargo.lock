@@ -2746,6 +2746,7 @@ dependencies = [
  "hyperlocal",
  "ipnetwork",
  "pin-project",
+ "rcgen",
  "rustls",
  "serde",
  "tempfile",

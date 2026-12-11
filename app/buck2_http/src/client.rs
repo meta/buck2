@@ -303,6 +303,8 @@ mod tests {
     use httptest::Expectation;
     use httptest::matchers::*;
     use httptest::responders;
+    use tokio::io;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
 
@@ -452,25 +454,38 @@ mod tests {
         Ok(())
     }
 
+    fn private_key(key: &rcgen::KeyPair) -> rustls::pki_types::PrivateKeyDer<'static> {
+        rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into()
+    }
+
+    /// Starts a TLS server on `[::1]` that attempts the handshake on one connection, and returns
+    /// its port.
+    async fn tls_server(config: rustls::ServerConfig) -> buck2_error::Result<u16> {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("[::1]:0").await?;
+        let port = listener.local_addr()?.port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("should accept a connection");
+            if let Err((_, mut stream)) = acceptor.accept(stream).into_fallible().await {
+                // Closing with unread client data can reset the connection before the alert arrives.
+                drop(stream.shutdown().await);
+                drop(io::copy(&mut stream, &mut io::sink()).await);
+            }
+        });
+        Ok(port)
+    }
+
     #[tokio::test]
     async fn test_untrusted_server_cert_is_environment_error() -> buck2_error::Result<()> {
         buck2_certs::certs::maybe_setup_cryptography();
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["::1".to_owned()])
                 .expect("should generate a self-signed certificate");
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-        let tls_config = rustls::ServerConfig::builder()
+        let server_config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], key.into())
+            .with_single_cert(vec![cert.der().clone()], private_key(&signing_key))
             .expect("should accept the generated certificate");
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
-        let listener = tokio::net::TcpListener::bind("[::1]:0").await?;
-        let port = listener.local_addr()?.port();
-        let _server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.expect("should accept a connection");
-            // The client ends the handshake once it has seen the certificate.
-            let _handshake = acceptor.accept(stream).await;
-        });
+        let port = tls_server(server_config).await?;
 
         let client = HttpClientBuilder::https_with_system_roots().await?.build();
         let Err(error) = client.get(&format!("https://[::1]:{port}/foo")).await else {
@@ -480,6 +495,62 @@ mod tests {
         assert!(error.has_tag(ErrorTag::CertUnknownIssuer), "{error:?}");
         assert!(error.has_tag(ErrorTag::HttpConnection), "{error:?}");
         assert_eq!(error.best_tag(), Some(ErrorTag::CertUnknownIssuer));
+        assert_eq!(error.get_tier(), Some(Tier::Environment));
+
+        Ok(())
+    }
+
+    /// The server checks the client's certificate after the client has finished the handshake,
+    /// so the client learns of the rejection from a TLS alert in place of the response.
+    #[tokio::test]
+    async fn test_expired_client_cert_is_environment_error() -> buck2_error::Result<()> {
+        buck2_certs::certs::maybe_setup_cryptography();
+        let ca_key = rcgen::KeyPair::generate().expect("should generate a key");
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .expect("should generate a CA certificate");
+        let ca = rcgen::Issuer::from_params(&ca_params, &ca_key);
+
+        let server_key = rcgen::KeyPair::generate().expect("should generate a key");
+        let server_cert = rcgen::CertificateParams::new(vec!["::1".to_owned()])
+            .and_then(|params| params.signed_by(&server_key, &ca))
+            .expect("should generate a server certificate");
+        let client_key = rcgen::KeyPair::generate().expect("should generate a key");
+        let mut client_params = rcgen::CertificateParams::default();
+        client_params.not_after = rcgen::date_time_ymd(2000, 1, 1);
+        let client_cert = client_params
+            .signed_by(&client_key, &ca)
+            .expect("should generate a client certificate");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(ca_cert.der().clone())
+            .expect("should accept the CA certificate");
+        let roots = Arc::new(roots);
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder(roots.dupe())
+            .build()
+            .expect("should build a client certificate verifier");
+        let server_config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(client_verifier)
+            .with_single_cert(vec![server_cert.der().clone()], private_key(&server_key))
+            .expect("should accept the server certificate");
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![client_cert.der().clone()], private_key(&client_key))
+            .expect("should accept the client certificate");
+        let port = tls_server(server_config).await?;
+
+        let client = HttpClientBuilder::https_with_system_roots()
+            .await?
+            .with_tls_config(client_config)
+            .build();
+        let Err(error) = client.get(&format!("https://[::1]:{port}/foo")).await else {
+            panic!("expected the client certificate to be rejected");
+        };
+        let error = buck2_error::Error::from(error);
+        assert!(error.has_tag(ErrorTag::CertExpired), "{error:?}");
         assert_eq!(error.get_tier(), Some(Tier::Environment));
 
         Ok(())

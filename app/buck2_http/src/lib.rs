@@ -56,10 +56,15 @@ fn tags_from_send_error(error: &hyper_util::client::legacy::Error) -> Vec<ErrorT
     if error.is_connect() {
         tags.push(ErrorTag::HttpConnection);
     }
-    if let Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) =
-        find_tls_error(error)
-    {
-        tags.push(ErrorTag::CertUnknownIssuer);
+    match find_tls_error(error) {
+        Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)) => {
+            tags.push(ErrorTag::CertUnknownIssuer);
+        }
+        // The server's answer to the certificate this client presented.
+        Some(rustls::Error::AlertReceived(rustls::AlertDescription::CertificateExpired)) => {
+            tags.push(ErrorTag::CertExpired);
+        }
+        _ => {}
     }
     tags
 }

@@ -112,6 +112,9 @@ def unsafe_memory_access_jvm_args(java_runtime_version: [int, None]) -> list[str
 JavaTestToolchainInfo = provider(
     doc = "Java test toolchain info",
     fields = {
+        # Whether tests build the merged class-to-source map that coverage tools read from
+        # `JACOCO_CLASSNAME_SOURCE_MAP`.
+        "generate_class_to_source_map": provider_field(bool, default = True),
         "junit5_test_runner_main_class_args": provider_field(typing.Any, default = None),
         "junit_test_runner_main_class_args": provider_field(typing.Any, default = None),
         "jvm_args": provider_field(typing.Any, default = None),

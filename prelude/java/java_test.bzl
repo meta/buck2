@@ -76,6 +76,8 @@ def build_junit_test(
 ) -> ExternalRunnerTestInfo:
     java_test_toolchain = ctx.attrs._java_test_toolchain[JavaTestToolchainInfo]
     java_toolchain = ctx.attrs._java_toolchain[JavaToolchainInfo]
+    if not java_test_toolchain.generate_class_to_source_map:
+        tests_class_to_source_info = None
 
     java = ctx.attrs.java[RunInfo] if ctx.attrs.java else java_toolchain.java_for_tests
 

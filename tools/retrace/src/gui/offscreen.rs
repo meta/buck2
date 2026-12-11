@@ -317,8 +317,7 @@ mod tests {
             "does not hand the picture back within {} seconds",
             PATIENCE.as_secs()
         );
-        // the manual's lines are broken where they are full
-        let manual = crate::drive::MANUAL.replace('\n', " ");
+        let manual = crate::drive::manual_in_a_line();
         assert!(manual.contains(&says), "docs/driving.md: {says}");
     }
 

@@ -4483,8 +4483,7 @@ mod tests {
     fn the_manual_says_how_long_a_picture_is_waited_for() {
         let seconds = waited_for(&Request::Shot).as_secs();
         let says = format!("After {seconds} seconds `shot` prints `not done: ");
-        // the manual's lines are broken where they are full
-        let manual = drive::MANUAL.replace('\n', " ");
+        let manual = drive::manual_in_a_line();
         assert!(manual.contains(&says), "docs/driving.md: {says}");
     }
 

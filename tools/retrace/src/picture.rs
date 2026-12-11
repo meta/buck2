@@ -593,8 +593,7 @@ mod tests {
             (most..most + most / 500).contains(&text),
             "four and a half bytes a pixel, and a fifth of a hundredth: {text}"
         );
-        // the manual's lines are broken where they are full
-        let manual = crate::drive::MANUAL.replace('\n', " ");
+        let manual = crate::drive::manual_in_a_line();
         assert!(manual.contains("about four and a half bytes for each point of the window"));
     }
 

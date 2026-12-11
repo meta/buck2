@@ -25,6 +25,7 @@ rust_library(
         "fbsource//third-party/rust:tokio",
         "fbsource//third-party/rust:uuid",
         ":buck2_e2e_macros",
+        "//buck2/app/buck2_certs:buck2_certs",
     ] + select({
         "DEFAULT": [],
         "ovr_config//os:linux": [

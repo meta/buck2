@@ -35,6 +35,11 @@ PRESSURE_REASON = "memory pressure was"
 ANY_ACTIONS_MEMORY = "[resource_control]\nrestart_max_actions_memory_percent = 101\n"
 
 
+def restarts(enabled: bool) -> str:
+    """Whether the daemon may be replaced under memory pressure at all."""
+    return f"[daemon]\nrestart_under_memory_pressure = {str(enabled).lower()}\n"
+
+
 def configure_page_in_restart(
     buck: Buck, *, pressure_percent: int, restart: bool
 ) -> None:
@@ -42,7 +47,7 @@ def configure_page_in_restart(
     once the memory pressure of its processes reaches `pressure_percent`, which 0 always
     does and 100 never does here."""
     (buck.cwd / ".bucksettings.local.toml").write_text(
-        "[hydration]\n"
+        restarts(True) + "[hydration]\n"
         "enable_paging = true\n"
         # The test pages on whatever volume its temporary directory is on.
         "page_on_remote_volume = true\n"
@@ -58,12 +63,17 @@ def configure_page_in_restart(
 
 
 def configure_memory_pressure_restart(
-    buck: Buck, *, min_daemon_age_secs: int = 0, min_command_secs: int = 0
+    buck: Buck,
+    *,
+    enabled: bool = True,
+    min_daemon_age_secs: int = 0,
+    min_command_secs: int = 0,
 ) -> None:
     """Replace the daemon at any memory pressure, for a command that starts once the daemon
-    is `min_daemon_age_secs` old, once that command has run for `min_command_secs`."""
+    is `min_daemon_age_secs` old, once that command has run for `min_command_secs`. Only
+    where `enabled` lets the daemon be replaced under memory pressure at all."""
     (buck.cwd / ".bucksettings.local.toml").write_text(
-        "[hydration]\n"
+        restarts(enabled) + "[hydration]\n"
         "restart_on_page_in = false\n"
         + ANY_ACTIONS_MEMORY
         + "restart_on_memory_pressure = true\n"
@@ -175,6 +185,13 @@ class MemoryPressureRestartTest(TestCase):
             result = await asyncio.wait_for(pending, TIMEOUT)
             self.assertNotIn(RETRY_NOTICE, result.stderr)
             self.assertEqual(await daemon_id(buck), old)
+
+    @buck_test(inplace=False, write_invocation_record=True)
+    async def test_daemon_is_kept_where_it_may_not_be_replaced(
+        self, buck: Buck
+    ) -> None:
+        configure_memory_pressure_restart(buck, enabled=False)
+        await self.assert_not_restarted(buck)
 
     @buck_test(inplace=False, write_invocation_record=True)
     async def test_command_that_starts_on_a_young_daemon_keeps_it(

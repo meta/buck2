@@ -1240,12 +1240,13 @@ impl BuckdServer {
                             // A restart interrupts this command too, and its client runs it
                             // again only where commands are restarted.
                             let restart_reason = async {
+                                let settings = &context.buck_settings().daemon;
                                 if in_process
                                     || !context.base_context.repo().restart_daemon_on_error
+                                    || !settings.daemon.restart_under_memory_pressure()
                                 {
                                     return std::future::pending().await;
                                 }
-                                let settings = &context.buck_settings().daemon;
                                 wait_for_restart_reason(
                                     &settings.resource_control,
                                     &settings.hydration,

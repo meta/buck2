@@ -1824,6 +1824,7 @@ prebuilt_cxx_library = prelude_rule(
         | cxx_common.local_linker_flags_arg()
         | cxx_common.local_linker_script_flags_arg()
         | cxx_common.version_arg()
+        | cxx_common.use_content_based_paths_arg()
         | {
             "can_be_asset": attrs.bool(default = False),
             "deffile": attrs.option(

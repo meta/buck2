@@ -69,6 +69,8 @@ use buck2_events::EventSink;
 use buck2_events::EventSinkWithStats;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
+use buck2_events::metadata;
+use buck2_events::schedule_type::SandcastleScheduleType;
 use buck2_events::sink::remote;
 use buck2_events::sink::tee::TeeSink;
 use buck2_events::source::ChannelEventSource;
@@ -121,6 +123,7 @@ use buck2_http::HttpClientBuilder;
 use buck2_re_configuration::RemoteExecutionStaticMetadata;
 use buck2_re_configuration::RemoteExecutionStaticMetadataImpl;
 use buck2_resource_control::buck_cgroup_tree::BuckCgroupTree;
+use buck2_resource_control::buck_cgroup_tree::read_current_cgroup;
 use buck2_resource_control::memory_tracker;
 use buck2_resource_control::memory_tracker::MemoryTrackerHandle;
 use buck2_server_ctx::concurrency::ConcurrencyHandler;
@@ -128,6 +131,7 @@ use buck2_server_ctx::ctx::LockedPreviousCommandData;
 use buck2_settings::DaemonBuckSettings;
 use buck2_settings::PackageVisibilityDefaultIntersection;
 use buck2_util::future::join_all;
+use buck2_util::system_stats::system_memory_stats;
 use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::invocation_id::TraceId;
 use dice::Dice;
@@ -2564,6 +2568,8 @@ impl DaemonState {
                 ),
                 None => EventDispatcher::null(),
             };
+            let resource_control_enabled = cgroup_tree.is_some();
+            let daemon_start_dispatcher = daemon_heartbeat_dispatcher.dupe();
             let memory_tracker = memory_tracker::create_memory_tracker(
                 cgroup_tree,
                 &init_ctx
@@ -2587,6 +2593,30 @@ impl DaemonState {
             .await?;
 
             let (init_ctx, daemon_originating_cgroup) = init_ctx.split();
+            if scribe_sink.is_some() {
+                let daemon_id = daemon_id.dupe();
+                let daemon_originating_cgroup = daemon_originating_cgroup.clone();
+                let repository = root_config
+                    .get(BuckconfigKeyRef {
+                        section: "log",
+                        property: "repository",
+                    })
+                    .map(str::to_owned);
+                let isolation_dir = invocation_paths.isolation.as_str().to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let daemon_start = build_daemon_start_event(
+                        &daemon_id,
+                        DaemonStartInfo {
+                            cgroup_path: read_current_cgroup(),
+                            daemon_originating_cgroup,
+                            repository,
+                            isolation_dir,
+                            resource_control_enabled,
+                        },
+                    );
+                    daemon_start_dispatcher.instant_event(Box::new(daemon_start));
+                });
+            }
             let unidaemon = init_ctx
                 .daemon_startup_config
                 .startup_options
@@ -2993,6 +3023,36 @@ async fn http_client_from_startup_config(
     Ok(builder)
 }
 
+struct DaemonStartInfo {
+    cgroup_path: Option<String>,
+    daemon_originating_cgroup: Option<String>,
+    repository: Option<String>,
+    isolation_dir: String,
+    resource_control_enabled: bool,
+}
+
+fn build_daemon_start_event(
+    daemon_id: &DaemonId,
+    info: DaemonStartInfo,
+) -> buck2_data::DaemonStart {
+    let mut event_metadata = metadata::collect(daemon_id);
+    if let Ok(schedule_type) = SandcastleScheduleType::new() {
+        if let Some(schedule_type_str) = schedule_type.as_str() {
+            event_metadata.insert("schedule_type".to_owned(), schedule_type_str.to_owned());
+        }
+    }
+    buck2_data::DaemonStart {
+        metadata: event_metadata,
+        pid: Some(std::process::id()),
+        cgroup_path: info.cgroup_path,
+        daemon_originating_cgroup: info.daemon_originating_cgroup,
+        repository: info.repository,
+        isolation_dir: Some(info.isolation_dir),
+        system_total_memory_bytes: Some(system_memory_stats()),
+        resource_control_enabled: info.resource_control_enabled,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -3231,5 +3291,49 @@ mod tests {
         assert_eq!(None, builder.write_timeout());
 
         Ok(())
+    }
+
+    #[test]
+    fn test_build_daemon_start_event() {
+        let daemon_id = DaemonId::new();
+        let event = build_daemon_start_event(
+            &daemon_id,
+            DaemonStartInfo {
+                cgroup_path: Some(
+                    "/sys/fs/cgroup/buck2_daemon.fbsource.v2.test/allprocs/daemon".to_owned(),
+                ),
+                daemon_originating_cgroup: Some("/sys/fs/cgroup/user/session".to_owned()),
+                repository: Some("fbsource".to_owned()),
+                isolation_dir: "v2".to_owned(),
+                resource_control_enabled: true,
+            },
+        );
+
+        assert_eq!(
+            event.metadata.get("daemon_uuid").map(String::as_str),
+            Some(daemon_id.to_string().as_str())
+        );
+        let sys_info = metadata::system_info();
+        assert_eq!(
+            event.metadata.get("hostname").map(String::as_str),
+            sys_info.hostname.as_deref()
+        );
+        assert_eq!(
+            event.metadata.get("username").map(String::as_str),
+            sys_info.username.as_deref()
+        );
+        assert_eq!(event.pid, Some(std::process::id()));
+        assert_eq!(
+            event.cgroup_path.as_deref(),
+            Some("/sys/fs/cgroup/buck2_daemon.fbsource.v2.test/allprocs/daemon")
+        );
+        assert_eq!(
+            event.daemon_originating_cgroup.as_deref(),
+            Some("/sys/fs/cgroup/user/session")
+        );
+        assert_eq!(event.repository.as_deref(), Some("fbsource"));
+        assert_eq!(event.isolation_dir.as_deref(), Some("v2"));
+        assert!(event.system_total_memory_bytes.is_some());
+        assert!(event.resource_control_enabled);
     }
 }

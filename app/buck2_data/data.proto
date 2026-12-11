@@ -376,6 +376,22 @@ message PageOutSummary {
   optional uint64 storage_finished_at_ms = 59;
 }
 
+/// Emitted once when a Buck2 daemon finishes initializing its core services.
+message DaemonStart {
+  map<string, string> metadata = 1;
+  optional uint32 pid = 2;
+  /// The daemon's own cgroup v2 path (under `/sys/fs/cgroup`), after resource
+  /// control moves the daemon into its managed cgroup when enabled.
+  optional string cgroup_path = 3;
+  /// The cgroup v2 path of the launching process before Buck2 moved the daemon
+  /// into its managed cgroup.
+  optional string daemon_originating_cgroup = 4;
+  optional string repository = 5;
+  optional string isolation_dir = 6;
+  optional uint64 system_total_memory_bytes = 7;
+  bool resource_control_enabled = 8;
+}
+
 // An event that represents a single point in time.
 message InstantEvent {
   reserved 2, 8, 9, 12, 13, 22, 24, 38, 41, 52, 53, 60;
@@ -539,6 +555,8 @@ message InstantEvent {
 
     // The critical path of one top-level target of the build.
     TopLevelTargetCriticalPath top_level_target_critical_path = 75;
+
+    DaemonStart daemon_start = 76;
   }
 }
 

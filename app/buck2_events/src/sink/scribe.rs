@@ -253,6 +253,7 @@ impl RemoteEventSink {
                     Some(Data::ActionDigestTrace(..)) => true,
                     Some(Data::BuckSettingsObserved(..)) => true,
                     Some(Data::TopLevelTargetCriticalPath(..)) => true,
+                    Some(Data::DaemonStart(..)) => true,
                     None => false,
                     _ => false,
                 }
@@ -757,5 +758,20 @@ mod tests {
             })),
             "a cache hit's worker details are cleared too"
         );
+    }
+
+    #[test]
+    fn test_should_send_daemon_start_event() {
+        let data = buck2_data::buck_event::Data::Instant(InstantEvent {
+            data: Some(buck2_data::instant_event::Data::DaemonStart(Box::default())),
+        });
+        assert!(RemoteEventSink::should_send_event(
+            &SandcastleScheduleType::testing_empty(),
+            &data,
+        ));
+        assert!(RemoteEventSink::should_send_event(
+            &SandcastleScheduleType::testing_new("diff"),
+            &data,
+        ));
     }
 }

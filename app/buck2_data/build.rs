@@ -355,6 +355,7 @@ fn main() -> io::Result<()> {
         .boxed("CommandEnd.data.clean")
         .boxed("InstantEvent.data.action_error")
         .boxed("InstantEvent.data.clean_stale_result")
+        .boxed("InstantEvent.data.daemon_start")
         .boxed("InstantEvent.data.page_out_summary")
         .boxed("InstantEvent.data.paging_summary")
         .boxed("InstantEvent.data.rage_result")

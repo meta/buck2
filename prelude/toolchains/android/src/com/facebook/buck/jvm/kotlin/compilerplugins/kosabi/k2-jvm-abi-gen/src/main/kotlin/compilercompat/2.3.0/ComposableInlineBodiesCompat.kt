@@ -23,6 +23,12 @@ import org.jetbrains.kotlin.ir.symbols.IrSymbol
  */
 internal const val COMPOSABLE_INLINE_BODIES_SUPPORTED = false
 
+/**
+ * Whether this compiler's Compose plugin treats an `IMPLICIT_CAST` as static when its argument is
+ * static (`AbstractComposeLowering.isStatic`). Added in Compose 2.5.0.
+ */
+internal const val COMPOSE_IS_STATIC_FOLLOWS_IMPLICIT_CAST = false
+
 @Suppress("UNUSED_PARAMETER")
 internal fun scratchModuleCompat(module: IrModuleFragment): IrModuleFragment =
     error("inline @Composable bodies are not supported on this compiler")

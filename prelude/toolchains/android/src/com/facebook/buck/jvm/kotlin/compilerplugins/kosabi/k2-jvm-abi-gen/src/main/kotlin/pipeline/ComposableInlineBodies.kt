@@ -472,8 +472,8 @@ internal class ComposableInlineBodies(
   /**
    * Why the lowering of [function] may decide a stability from a Kosabi stub or a stand-in, which
    * can differ from the full compile's; null when it cannot. It follows where the Compose plugin
-   * reads stability (`StabilityInferencer` callers, Compose 2.4.21) and the order in which it
-   * decides a class:
+   * reads stability (`StabilityInferencer` callers, Compose 2.4.21 and 2.5.0) and the order in
+   * which it decides a class:
    * - read sites: the arguments, receivers included, of composable calls (`isComposableCall`), with
    *   their sub-expressions and the initializers of the immutable variables they read (`isStatic`,
    *   `stabilityOf(IrExpression)`); the result of a `remember` call; the values a lambda captures
@@ -537,9 +537,16 @@ internal class ComposableInlineBodies(
       if (isStubOrStandIn(irClass)) return stubProblem(irClass)
       // Function types, composable ones included, are stable without their type arguments.
       if (irClass.isFunctionType()) return null
-      // A value class: by its own marker, else by its underlying values (any class, of any module).
+      // A value class: by its marker (including supertypes from Compose 2.5, own annotations only
+      // on earlier compilers), else by its underlying values (any class, of any module).
       if (irClass.isValue) {
-        when (val marker = ownMarkerOf(irClass)) {
+        val marker =
+            if (COMPOSE_VALUE_CLASS_MARKERS_INCLUDE_SUPERTYPES) {
+              markerOf(irClass, Collections.newSetFromMap(IdentityHashMap()))
+            } else {
+              ownMarkerOf(irClass)
+            }
+        when (marker) {
           Marker.Stable -> return null
           is Marker.Unknown -> return stubProblem(marker.irClass)
           Marker.None -> {}
@@ -606,7 +613,13 @@ internal class ComposableInlineBodies(
       if (isStubOrStandIn(irClass)) return false
       if (irClass.classId in SURELY_STABLE_CLASSES || irClass.isFunctionType()) return true
       if (irClass.isValue) {
-        if (ownMarkerOf(irClass) == Marker.Stable) return true
+        val marker =
+            if (COMPOSE_VALUE_CLASS_MARKERS_INCLUDE_SUPERTYPES) {
+              markerOf(irClass, Collections.newSetFromMap(IdentityHashMap()))
+            } else {
+              ownMarkerOf(irClass)
+            }
+        if (marker == Marker.Stable) return true
         val underlying = irClass.valueClassRepresentation?.underlyingPropertyNamesToTypes
         return simple.arguments.isEmpty() &&
             underlying != null &&
@@ -718,6 +731,13 @@ internal class ComposableInlineBodies(
                 ?.takeIf { !it.isVar }
                 ?.initializer
                 ?.let(::isStatic)
+        is IrTypeOperatorCall ->
+            if (
+                COMPOSE_IS_STATIC_FOLLOWS_IMPLICIT_CAST &&
+                    expression.operator == IrTypeOperator.IMPLICIT_CAST
+            ) {
+              isStatic(expression.argument)
+            }
         else -> {}
       }
     }

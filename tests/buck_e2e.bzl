@@ -39,7 +39,7 @@ def buck_e2e_test(
     ci_srcs = [],
     ci_deps = [],
     compatible_with = None,
-    heavyweight_threads = "4",
+    heavyweight_threads = "",
     remote_execution = None,
     network_access = None,
     visibility = None,
@@ -88,6 +88,7 @@ def buck_e2e_test(
         env["BUCK2_E2E_TEST_FLAVOR"] = "any"
         serialize_test_cases = serialize_test_cases if serialize_test_cases != None else True
     heavyweight_label = {
+        "": "",
         "4": "heavyweight",
         "8": "heavyweight8_experimental",
     }.get(heavyweight_threads)

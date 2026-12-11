@@ -117,8 +117,7 @@ load(
 load(
     ":symbols.bzl",
     "create_dynamic_list_version_script",
-    "extract_global_syms",
-    "extract_undefined_syms",
+    "extract_symbol_names_pair",
     "get_undefined_symbols_args",
 )
 
@@ -1151,8 +1150,8 @@ def _symbol_files_for_link_group(
     Find and return all undefined and global symbols form the given library.
     """
 
-    # Extract undefined symbols.
-    undefined_symfile = extract_undefined_syms(
+    # Extract undefined and global symbols in a single action.
+    undefined_symfile, global_symfile = extract_symbol_names_pair(
         ctx = ctx,
         cxx_toolchain = get_cxx_toolchain_info(ctx),
         output = lib.output,
@@ -1160,16 +1159,6 @@ def _symbol_files_for_link_group(
         prefer_local = prefer_local,
         anonymous = anonymous,
         hash_counter = hash_counter,
-    )
-
-    # Extract global symbols.
-    global_symfile = extract_global_syms(
-        ctx = ctx,
-        cxx_toolchain = get_cxx_toolchain_info(ctx),
-        output = lib.output,
-        category_prefix = "link_groups",
-        prefer_local = prefer_local,
-        anonymous = anonymous,
     )
 
     return undefined_symfile, global_symfile

@@ -631,7 +631,7 @@ fn main() {
                     ))
                 })
         })
-        .unwrap_or(retrace::sim::MAX_CASCADE_STEPS);
+        .unwrap_or(retrace::sim::DEFAULT_CASCADE_STEPS);
     let no_extras = json_want.as_ref().is_some_and(|w| {
         !w.is_empty()
             && w.iter()

@@ -928,8 +928,13 @@ impl ReplayScratch {
     }
 }
 
-/// A bounded exploration, not an optimal set of actions to change.
-pub const MAX_CASCADE_STEPS: usize = 20;
+/// A bounded exploration, not an optimal set of actions to change. The bound is on how
+/// long it runs: each removal is a pass over the whole graph. Steps that ran side by side
+/// come off the path one removal at a time, and a build can have hundreds of them.
+pub const MAX_CASCADE_STEPS: usize = 1000;
+
+/// How many removals the command line makes where it is not told how many.
+pub const DEFAULT_CASCADE_STEPS: usize = 20;
 
 /// One sequential removal, scored against both its immediately preceding
 /// scenario and the scenario that started the cascade. These are changes
@@ -971,8 +976,8 @@ pub struct CascadeStep {
 /// Tied durations choose the lower action index, then lower node id;
 /// tied paths retain `replay_path`'s stable predecessor/topological order.
 ///
-/// Run on a worker. There is one initial replay and at most twenty further
-/// O(V+E) passes, with one weight vector, reusable O(V) scratch, and only
+/// Run on a worker. There is one initial replay and at most [`MAX_CASCADE_STEPS`]
+/// further O(V+E) passes, with one weight vector, reusable O(V) scratch, and only
 /// the current path retained. Iteration emits compact progress rows; it
 /// does NOT recompute all prior overrides' leave-one-out marginals.
 pub struct GreedyCascade<'a> {
@@ -2280,15 +2285,30 @@ mod tests {
 
     #[test]
     fn cascade_limit_is_bounded_and_an_empty_or_zero_graph_has_no_removals() {
-        let pred_lists: Vec<Vec<u32>> = (0..24u32)
+        // a chain of four more steps than can be removed
+        let long = (MAX_CASCADE_STEPS + 4) as u32;
+        let pred_lists: Vec<Vec<u32>> = (0..long)
             .map(|n| n.checked_sub(1).into_iter().collect())
             .collect();
         let preds: Vec<&[u32]> = pred_lists.iter().map(Vec::as_slice).collect();
-        let dag = replay_dag(&[1; 24], &preds, &(0..24).collect::<Vec<_>>());
+        let dag = replay_dag(
+            &vec![1; long as usize],
+            &preds,
+            &(0..long).collect::<Vec<_>>(),
+        );
         let steps: Vec<_> = GreedyCascade::new(&dag, dag.weight_us.clone(), usize::MAX).collect();
         assert_eq!(steps.len(), MAX_CASCADE_STEPS);
         assert_eq!(steps.last().unwrap().cp_after_us, 4);
-        assert_eq!(steps.last().unwrap().cumulative_saved_us, 20);
+        assert_eq!(
+            steps.last().unwrap().cumulative_saved_us,
+            MAX_CASCADE_STEPS as i64
+        );
+        // more removals than the command line makes unasked can be asked for
+        let asked = DEFAULT_CASCADE_STEPS + 10;
+        assert_eq!(
+            GreedyCascade::new(&dag, dag.weight_us.clone(), asked).count(),
+            asked
+        );
         assert!(
             GreedyCascade::new(&dag, dag.weight_us.clone(), 0)
                 .next()

@@ -415,9 +415,18 @@ fn cp_cascade_json_recomputes_the_chain_and_honors_the_step_limit() {
     assert_eq!(d["final_cp_us"], 0);
     assert_eq!(d["total_saved_us"], 1300);
     assert_eq!(d["rows"][0], one["cp_cascade"]["data"]["rows"][0]);
-    let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=21"]);
+    // unasked, the experiment is twenty removals long; asked, it is up to a thousand
+    let unasked = run(&[&f, "--json=cp-cascade", "--compact"]);
+    assert_eq!(unasked.status.code(), Some(0), "{}", stderr(&unasked));
+    let unasked: serde_json::Value = serde_json::from_str(&stdout(&unasked)).unwrap();
+    assert_eq!(unasked["cp_cascade"]["data"]["step_limit"], 20);
+    let longer = run(&[&f, "--json=cp-cascade", "--cascade-steps=1000", "--compact"]);
+    assert_eq!(longer.status.code(), Some(0), "{}", stderr(&longer));
+    let longer: serde_json::Value = serde_json::from_str(&stdout(&longer)).unwrap();
+    assert_eq!(longer["cp_cascade"]["data"]["step_limit"], 1000);
+    let excessive = run(&[&f, "--json=cp-cascade", "--cascade-steps=1001"]);
     assert_eq!(excessive.status.code(), Some(2));
-    assert!(stderr(&excessive).contains("--cascade-steps wants an integer from 1 to 20"));
+    assert!(stderr(&excessive).contains("--cascade-steps wants an integer from 1 to 1000"));
 }
 
 #[test]

@@ -99,7 +99,7 @@ impl Default for TopicArgs<'_> {
             action: None,
             target: None,
             cprank: CpRankOpts::default(),
-            cascade_steps: 20,
+            cascade_steps: sim::DEFAULT_CASCADE_STEPS,
         }
     }
 }
@@ -394,8 +394,8 @@ fn data_moved_json(f: &Facts, e: u32) -> Value {
 }
 
 /// A reproducible counterpart to the GUI cascade, starting from recorded
-/// weights. Only twenty compact rows survive; graph edges and per-step
-/// weight/path snapshots are never copied into the output.
+/// weights. Only compact rows survive, [`sim::MAX_CASCADE_STEPS`] at most; graph
+/// edges and per-step weight/path snapshots are never copied into the output.
 fn cascade_json(tr: &Trace, b: &dag::DagBundle, requested: usize, topk: usize) -> Value {
     let limit = requested.min(sim::MAX_CASCADE_STEPS);
     let mut cascade = sim::GreedyCascade::new(&b.dag, b.dag.weight_us.clone(), limit);
@@ -2826,10 +2826,18 @@ mod tests {
         assert_eq!(one["cp_cascade"]["data"]["steps_completed"], 1);
         assert_eq!(one["cp_cascade"]["data"]["final_cp_us"], 800);
         assert_eq!(one["cp_cascade"]["data"]["stop_reason"], "step-limit");
-        let capped = get(999, CpRankOpts::default());
-        assert_eq!(capped["cp_cascade"]["data"]["requested_steps"], 999);
-        assert_eq!(capped["cp_cascade"]["data"]["step_limit"], 20);
-        assert!(has_lim(&capped["cp_cascade"], "capped at 20"));
+        let most = sim::MAX_CASCADE_STEPS;
+        let within = get(most - 1, CpRankOpts::default());
+        assert_eq!(within["cp_cascade"]["data"]["step_limit"], most - 1);
+        assert!(!has_lim(&within["cp_cascade"], "capped at"));
+        let capped = get(most + 1, CpRankOpts::default());
+        assert_eq!(capped["cp_cascade"]["data"]["requested_steps"], most + 1);
+        assert_eq!(capped["cp_cascade"]["data"]["step_limit"], most);
+        assert!(has_lim(&capped["cp_cascade"], &format!("capped at {most}")));
+        assert_eq!(
+            TopicArgs::default().cascade_steps,
+            sim::DEFAULT_CASCADE_STEPS
+        );
         for cprank in [
             CpRankOpts {
                 simulate: Some("z".to_owned()),

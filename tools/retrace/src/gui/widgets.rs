@@ -317,9 +317,9 @@ pub fn popup(
             window
         };
         // Keep the detail lanes, overview footer, CP controls, a help
-        // page's first screen, the button that starts a run and the one
-        // that saves the preferences visible on first open in
-        // embedded/fullscreen mode as in native mode.
+        // page's first screen, the button that starts a run, the one
+        // that saves the preferences and the cascade's rows visible on
+        // first open in embedded/fullscreen mode as in native mode.
         let window = if matches!(
             key,
             "detail"
@@ -328,6 +328,7 @@ pub fn popup(
                 | "Help"
                 | super::rerun_ui::TITLE
                 | super::prefs_ui::TITLE
+                | super::cascade::TITLE
         ) {
             window.default_height(size[1])
         } else {

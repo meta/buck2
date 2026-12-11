@@ -15,6 +15,8 @@
 use std::fmt::Write;
 
 use crate::export::TOPICS;
+#[cfg(test)]
+use crate::sim::DEFAULT_CASCADE_STEPS;
 use crate::sim::MAX_CASCADE_STEPS;
 
 /// One command-line option.
@@ -203,8 +205,9 @@ pub const SECTIONS: &[Section] = &[
                     "=<N>",
                     "With --json=cp-cascade: how many steps to take",
                 ),
-                "With --json=cp-cascade: how many steps to take, 1 to 20. Each step removes the \
-                 longest action on the current critical path and recomputes it. [default: 20]",
+                "With --json=cp-cascade: how many steps to take, 1 to 1000. Each step removes the \
+                 longest action on the current critical path and recomputes it, in a pass over \
+                 the whole graph. [default: 20]",
             ),
             with_details(
                 valued(
@@ -522,5 +525,23 @@ mod tests {
         for flag in INGEST_FLAGS {
             assert!(has(flag), "{flag} is also a main flag");
         }
+    }
+
+    #[test]
+    fn the_cascade_flag_says_what_the_cascade_takes() {
+        let details = SECTIONS
+            .iter()
+            .flat_map(|section| section.opts)
+            .find(|opt| opt.flag == "--cascade-steps")
+            .and_then(|opt| opt.details)
+            .expect("the flag has details");
+        assert!(
+            details.contains(&format!("1 to {MAX_CASCADE_STEPS}.")),
+            "{details}"
+        );
+        assert!(
+            details.ends_with(&format!("[default: {DEFAULT_CASCADE_STEPS}]")),
+            "{details}"
+        );
     }
 }

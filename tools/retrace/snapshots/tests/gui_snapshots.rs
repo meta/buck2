@@ -4094,6 +4094,103 @@ fn cp_greedy_cascade() {
     h.get_by_label("Apply first 2 removal(s) in experiment order");
 }
 
+/// Steps that ran side by side: forty-four removals that save next to nothing between
+/// them, the removals that then shorten the path, and a long tail that saves little. The
+/// table has a row for each run that saves little, and a row for every other removal.
+#[test]
+fn cp_cascade_folded() {
+    let mut app = ready_over("chain");
+    let actions = app.tr.acts.len() as u32;
+    let start = 401_736_748_i64;
+    let saved = [66_000_i64; 44]
+        .into_iter()
+        .chain([
+            71_350_000, 98_700_000, 40_000, 32_980_000, 11_960_000, 11_730_000, 3_690_000,
+            9_030_000, 5_600_000, 6_170_000,
+        ])
+        .chain([150_000; 30]);
+    let mut cp = start;
+    app.cascade.steps = saved
+        .enumerate()
+        .map(|(at, saved)| {
+            let before = cp;
+            cp -= saved;
+            retrace::sim::CascadeStep {
+                index: at + 1,
+                node: at as u32 % actions,
+                act: at as u32 % actions,
+                duration_us: saved.max(7_000_000),
+                cp_before_us: before,
+                cp_after_us: cp,
+                marginal_saved_us: saved,
+                cumulative_saved_us: start - cp,
+                total_saved_us: start - cp,
+                path_changed: true,
+                entered_actions: 1,
+                exited_actions: 1,
+            }
+        })
+        .collect();
+    app.cascade.measured_cp_us = Some(start);
+    app.cascade.start_cp_us = Some(start);
+    app.cascade.prefix = 45;
+    app.cascade.status = gui::cascade::Status::Complete;
+    app.panels.cascade = true;
+    let mut h = harness(app);
+    h.run();
+    // 44 removals save 2.9 s of 401.7 between them: one row. The tail's 30 save 4.5 s, so
+    // they are two rows: no row hides 1% of the path, which is 4.0 s.
+    h.get_by_label("1 to 44");
+    h.get_by_label("55 to 80");
+    h.get_by_label("81 to 84");
+    assert!(h.query_by_label("7").is_none(), "removal 7 is in the fold");
+    // the row of a run: what its removals are, the longest duration that one of them took
+    // out, which is not added up, and what they save between them
+    h.get_by_label("44 removals: 36 rustc, 4 cxx_compile, 4 more");
+    assert_eq!(h.query_all_by_label("up to 7.000s").count(), 3);
+    assert_eq!(h.query_all_by_label("2.904s").count(), 3);
+    // every removal that shortens the path has its row, and so has the one between two of
+    // them that saves 0.04 s: a run is three removals or more
+    for alone in 45..=54 {
+        h.get_by_label(&alone.to_string());
+    }
+    snapshot(&mut h, "cp_cascade_folded");
+    snapshot_in_light(&mut h, "cp_cascade_folded_light");
+    // a run's arrow lists its removals under it, and folds them again
+    h.get_by_label("List these removals: 81 to 84").click();
+    h.run();
+    let run = h.get_by_label("81 to 84").rect();
+    let listed = h.get_by_label("82").rect();
+    assert!(run.bottom() <= listed.top() && run.left() < listed.left());
+    h.get_by_label("Fold these removals into one row: 81 to 84")
+        .click();
+    h.run();
+    assert!(h.query_by_label("82").is_none());
+    // a click on a run selects the removals through its last
+    h.get_by_label("1 to 44").click();
+    h.run();
+    assert_eq!(h.state().cascade.prefix, 44);
+    h.get_by_label("Apply first 44 removal(s) in experiment order");
+    // in another order nothing is folded: the removals of a run are apart there
+    h.get_by_label("Marginal saving").click();
+    h.run();
+    assert!(h.query_by_label("1 to 44").is_none());
+    h.get_by_label("Step").click();
+    h.run();
+    h.get_by_label("1 to 44");
+    // and with the box unchecked every removal has its row
+    h.get_by_label("Fold runs that save little").click();
+    h.run();
+    assert!(h.query_by_label("1 to 44").is_none());
+    h.get_by_label("7");
+    // and the box stays as it is for the next experiment, which here is over the fixture
+    h.get_by_label("Run experiment").click();
+    settle(&mut h);
+    assert!(!h.state().cascade.fold);
+    assert_eq!(h.state().cascade.status, gui::cascade::Status::Complete);
+    assert!(h.state().cascade.steps.len() < 84);
+}
+
 #[test]
 fn stage_glossary() {
     let mut app = ready();

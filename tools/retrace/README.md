@@ -333,11 +333,21 @@ change huge-page policy or any system-wide memory setting.
 In **Critical path** (a button on the menu bar, also under **Analysis**), right-click a
 strip segment or table row and choose **Cascade…** below **Simulate as cache hit**. The
 companion window starts from the current manual overrides and
-repeats up to 20 times: find the current critical path, set its longest
-positive-duration action to zero, and recompute the path. It chooses from the
-new path at every step, not the original top 20 actions or the 20 actions with
-the largest standalone savings. A tied alternate path can make a removal save
-nothing; the next removal can still help.
+repeats up to 100 times, or as often as **Maximum removals** says, up to 1,000:
+find the current critical path, set its longest positive-duration action to
+zero, and recompute the path. It chooses from the new path at every step, not
+the original longest actions or the actions with the largest standalone
+savings. A tied alternate path can make a removal save nothing; the next
+removal can still help.
+
+Steps that ran side by side hold the path up together: removing all but the
+last of them saves next to nothing. With **Fold runs that save little** on, a
+run of three or more removals in a row that save under 1% of the starting path
+between them is one row. It says how many removals it holds and of which
+kinds, the longest duration that one of them took out, and what they save
+between them. So no row hides 1% or more, and the removals that shorten the
+path each keep a row. The arrow of a folded row lists its removals under it.
+Rows are folded in the order of the experiment only.
 
 The background experiment shows the chosen actions, CP after each removal,
 sequential marginal saving, and cumulative saving. It does not change the
@@ -349,8 +359,9 @@ unlimited resources, not forecasts of actual build wall time. Existing manual
 rows show leave-one-out marginal savings; those need not sum, unlike the
 cascade's sequential deltas.
 
-Column headers sort the displayed rows; horizontal scrolling keeps every column
-accessible in a narrow window. **Step** and **Apply first N** always refer to the
+Column headers sort the displayed rows; the rows scroll under them, and
+horizontal scrolling keeps every column accessible in a narrow window. **Step**
+and **Apply first N** always refer to the
 original experiment order, not the current sort. **Entered CP** / **Left CP**
 count actions entering/leaving the selected path after that removal, not work
 created or deleted; tied paths may produce another representative path.
@@ -362,7 +373,8 @@ For reproducible headless analysis starting with no manual overrides:
 
     retrace build-trace.json --json=cp-cascade --cascade-steps=20 --compact
 
-The default and maximum are 20 steps; `--cascade-steps` accepts 1–20. `--topk` limits
+The default is 20 steps; `--cascade-steps` accepts 1–1000, and each step is a
+pass over the whole graph. `--topk` limits
 displayed rows, not experiment length. This topic refuses `--simulate`, `--scale`
 and `--simulate-config` rather than silently ignoring them. Clear GUI overrides
 when comparing it with a GUI cascade.

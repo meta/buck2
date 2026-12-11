@@ -835,6 +835,23 @@ pub async fn scan_with_details_cancellable(
     .await
 }
 
+/// [`scan_with_details_cancellable`] with no record kept of what each action ran: the
+/// scan of a conversion that writes no execution store.
+pub(crate) async fn scan_without_details_cancellable(
+    log: &EventLogPathBuf,
+    phases: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Scan> {
+    scan_with_workers_and_details_cancellable(
+        log,
+        phases,
+        crate::parallelism::decode_workers(),
+        None,
+        cancel,
+    )
+    .await
+}
+
 async fn scan_with_workers(
     log: &EventLogPathBuf,
     phases: bool,

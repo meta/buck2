@@ -168,6 +168,69 @@ explicit `--graph=` refuses. Two unstamped files, written before the
 stamp existed, still load. A graph header naming a different run than
 the selected trace run is refused the same way.
 
+### One pass, with nothing written (`--no-cache`)
+
+`--no-cache` reads an event log, or the log of a Command ID, straight into the
+loaded build. It writes no trace, no graph, no record of what each action ran,
+no receipt and no lock in the cache, and it neither reads the cache nor adds to
+it. The rows are the rows a conversion writes, read by the readers of the
+converted files, so `--json`, `--stats` and `--summary` print what they print
+from converted files, and refuse what they refuse. What may differ, and nothing
+else:
+
+- What names the build. `trace.path` and `trace.graph.path` in `--json`, the
+  first word of the two `--summary` lines and the `Trace file` row of the
+  overview name the event log in place of the converted files: by the path
+  that was given, where one was; by the log's own path for `--last` and for a
+  Command ID whose log is in the checkout; and by the Command ID where the log
+  had to be downloaded.
+- How long things took: `parse_ms` and `index_ms` in `health`, the load, stitch
+  and chain times of `--summary`, and the lines that `--bench` adds, whose
+  parse time is then the time to make and read the rows.
+- What stderr says of the conversion. One line says that the log is read in one
+  pass; the lines that say a log is being converted or reused, and the line
+  that names the record of what each action ran, are not printed.
+- The record of what each action ran is not made, so the rows do not point into
+  one. Nothing that `--json`, `--stats` or `--summary` prints is read from it.
+- What `--max-input-bytes` is held against. It is held against the event log,
+  and then against the rows as they are made, which are the trace file a
+  conversion writes less each row's pointer into the record of what the action
+  ran (some 65 bytes a row, about a twentieth of the file). A build is refused
+  as soon as its rows pass the limit, without their size (`<log>: the trace is
+  over the N byte input cap`). So a limit refuses here what it refuses as a
+  converted file, but for a limit within that last twentieth of the file's
+  size. The dependency graph has no file to measure and is not held to the
+  limit, where a converted graph file over it is refused or left out.
+
+Words that speak of files stay as they are. A dependency graph that cannot be
+used is left out with the warning of the converting way (`ignoring
+auto-discovered graph sidecar: ...`), and a cycle is still said to mean that
+"the file is corrupt", though no sidecar and no file exist: the graph goes
+through the same checks, and says the same.
+
+`trace.capture` is the stamp a conversion of the same log with the same options
+carries.
+
+A log that has to be downloaded goes to a directory of this process's own under
+the system's temporary directory, which is removed once the log is read, or once
+reading it failed. A retrace that is killed removes nothing: its directory, with
+what was downloaded so far, stays until the next `--no-cache` run that downloads
+a log, which removes every such directory of the same user that no living
+retrace holds.
+
+It is refused, with exit code 2 and before anything is read:
+
+- with a trace JSON, which is read as it is;
+- with no `--json`, `--stats` or `--summary`: the window opens converted files;
+- with `--out=`, which names where files go, and with `retrace ingest`, which
+  writes files;
+- with `--graph=`: the dependency graph is the event log's own;
+- with `--action=action:N`: one pass keeps the whole row of one action, found
+  by its exact name, and `action:N` is a row number in a converted trace.
+  `--action=<exact name>` works. A name that several actions share is refused
+  as it is from converted files, and telling them apart then needs a
+  conversion.
+
 The parsed trace retains its source file handle. Later extras/detail
 reads use that same generation and independent read positions, not a
 fresh open of a mutable path. Atomic replacement therefore leaves an

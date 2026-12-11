@@ -1653,6 +1653,154 @@ pub fn reorder_log(dir: &Path) -> PathBuf {
     path
 }
 
+/// How many actions [`many_actions_log`] records.
+pub const MANY_ACTIONS: u64 = 1000;
+
+/// A build of [`MANY_ACTIONS`] actions: several times as many as the rows of a trace that
+/// one worker is given at a time, so that what reads it reads rows that several workers
+/// made. Each action depends on the one before it and on one further back. They are of
+/// five categories and nine hundred targets, so a hundred of them share a name with an
+/// earlier one, and they overlap in time. Complete log, footer schema 1.
+pub fn many_actions_log(dir: &Path) -> PathBuf {
+    let categories = ["rustc", "cxx_compile", "link", "genrule", "write"];
+    let key = |n: u64| buck2_data::ActionKey {
+        id: n.to_le_bytes().to_vec(),
+        owner: Some(buck2_data::action_key::Owner::TargetLabel(
+            buck2_data::ConfiguredTargetLabel {
+                label: Some(buck2_data::TargetLabel {
+                    package: "fbcode//many".to_owned(),
+                    name: format!("t{}", n % 900),
+                }),
+                configuration: Some(buck2_data::Configuration {
+                    full_name: "cfg:demo".to_owned(),
+                }),
+                ..Default::default()
+            },
+        )),
+        key: format!("k{n}"),
+    };
+    let name = |n: u64| buck2_data::ActionName {
+        category: categories[(n % 5) as usize].to_owned(),
+        identifier: String::new(),
+    };
+    let span = |n: u64| 100 + n;
+    let mut frames: Vec<Vec<u8>> = vec![
+        buck2_data::Invocation {
+            command_line_args: vec!["buck2".to_owned(), "build".to_owned()],
+            working_dir: "/repo".to_owned(),
+            trace_id: Some(RUN_ID.to_owned()),
+            start_time: Some(ts(0)),
+            ..Default::default()
+        }
+        .encode_length_delimited_to_vec(),
+    ];
+    frames.push(event(
+        500,
+        0,
+        0,
+        instant(buck2_data::instant_event::Data::ActionGraphStart(
+            buck2_data::ActionGraphStart { schema: 1 },
+        )),
+    ));
+    for n in 0..MANY_ACTIONS {
+        let started = 1_000 + 50 * n as i64;
+        let took = 200 + 100 * (n % 7) as i64;
+        let start = buck2_data::ActionExecutionStart {
+            key: Some(key(n)),
+            kind: 3,
+            name: Some(name(n)),
+        };
+        let start = buck2_data::span_start_event::Data::ActionExecution(start);
+        frames.push(event(started, span(n), 1, span_start(start)));
+        let mut producers = Vec::new();
+        if n > 0 {
+            producers.push(span(n - 1));
+        }
+        if n > 2 {
+            producers.push(span(n / 2));
+        }
+        let argv = [categories[(n % 5) as usize], "input"];
+        let end = buck2_data::ActionExecutionEnd {
+            key: Some(key(n)),
+            kind: 3,
+            name: Some(name(n)),
+            execution_kind: 1,
+            commands: vec![local_success(&argv, took - 100)],
+            graph_producers: Some(buck2_data::ActionGraphProducers {
+                span_ids: producers,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let end = buck2_data::span_end_event::Data::ActionExecution(Box::new(end));
+        frames.push(event(started + took, span(n), 1, span_end(took, end)));
+    }
+    let done = 2_000 + 50 * MANY_ACTIONS as i64;
+    frames.push(event(
+        done,
+        0,
+        0,
+        instant(buck2_data::instant_event::Data::ActionGraphFooter(
+            buck2_data::ActionGraphFooter {
+                schema: 1,
+                action_ends: MANY_ACTIONS,
+                ..Default::default()
+            },
+        )),
+    ));
+    frames.push(event(
+        done + 1_000,
+        2,
+        0,
+        span_end(
+            done + 1_000,
+            buck2_data::span_end_event::Data::Command(buck2_data::CommandEnd {
+                build_result: Some(buck2_data::BuildResult {
+                    build_completed: true,
+                }),
+                data: Some(buck2_data::command_end::Data::Build(Default::default())),
+                ..Default::default()
+            }),
+        ),
+    ));
+    frames.push(frame(buck2_cli_proto::command_progress::Progress::Result(
+        Box::new(buck2_cli_proto::CommandResult {
+            result: Some(buck2_cli_proto::command_result::Result::BuildResponse(
+                buck2_cli_proto::BuildResponse::default(),
+            )),
+            ..Default::default()
+        }),
+    )));
+    let path = dir.join("many_actions_events.pb");
+    std::fs::write(&path, frames.concat()).expect("test fixture dir must be writable");
+    path
+}
+
+/// [`reorder_log`] with each of its two actions recorded as depending on the other: a log
+/// whose dependency graph has a cycle.
+#[cfg(test)]
+pub(crate) fn cyclic_log(dir: &Path) -> PathBuf {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_data::buck_event::Data;
+    use buck2_data::span_end_event::Data as End;
+    let path = reorder_log(dir);
+    rewrite(&path, |records| {
+        for record in records {
+            if let Some(Progress::Event(event)) = &mut record.progress
+                && event.span_id == 10
+                && let Some(Data::SpanEnd(end)) = &mut event.data
+                && let Some(End::ActionExecution(action)) = &mut end.data
+            {
+                action.graph_producers = Some(buck2_data::ActionGraphProducers {
+                    span_ids: vec![20],
+                    ..Default::default()
+                });
+            }
+        }
+    });
+    path
+}
+
 /// One action over a diamond of eight tset defs.  Walking the join-row
 /// worklist their children seed is where map iteration order could
 /// reach the bytes of `graph.json`.  Complete log, footer schema 1.

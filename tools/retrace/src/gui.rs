@@ -125,7 +125,8 @@ pub fn set_up(ctx: &egui::Context) {
     looks::install(ctx);
 }
 
-/// Load one action's full record back from the trace file.
+/// Load one action's full record back from the trace file. There is none for a row that a
+/// build read in one pass did not keep, which has no length.
 pub fn load_full(tr: &Trace, off: u64, len: u32) -> Option<serde_json::Value> {
     use std::io::Read;
     use std::io::Seek;
@@ -206,6 +207,11 @@ fn load_digest_index(tr: &Trace, cancel: &AtomicBool) -> anyhow::Result<Vec<Opti
     struct Row {
         args: Option<Args>,
     }
+    anyhow::ensure!(
+        tr.rows_are_in_a_file(),
+        "{}: this build was read in one pass and has no trace file to read digests from",
+        tr.path
+    );
     let mut index = vec![None; tr.acts.len()];
     let mut reader = tr.source_reader()?;
     let mut order: Vec<_> = tr
@@ -3278,6 +3284,58 @@ mod tests {
         assert!(load_full(&app.tr, act.off, act.len).is_some());
         assert!(load_full(&app.tr, act.off, detail::MAX_DETAIL_RECORD_BYTES as u32 + 1).is_none());
         assert!(load_full(&app.tr, u64::MAX, 1).is_none());
+    }
+
+    #[test]
+    fn a_build_read_in_one_pass_gives_back_only_the_row_it_kept() {
+        use crate::loading;
+        let dir = crate::temp_path("gui-one-pass");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = crate::ingest::testlog::demo_log(&dir, Some(1), true, true);
+        let source = crate::ingest::Source::Path(log);
+        let limits = parse::LoadOpts::default();
+        let load = |keep| {
+            let request = loading::Request {
+                input: loading::Input::LogInOnePass {
+                    source: &source,
+                    from: &dir,
+                    phases: false,
+                    keep,
+                },
+                graph: loading::GraphFrom::Nowhere,
+                extras: false,
+                run: None,
+                repair_cycles: false,
+                limits: &limits,
+                cancel: None,
+            };
+            loading::load(&request, &mut |_| {}).unwrap().trace
+        };
+        let bare = load(None);
+        assert!(!bare.acts.is_empty());
+        for act in &bare.acts {
+            assert!(load_full(&bare, act.off, act.len).is_none());
+        }
+        let error = load_digest_index(&bare, &AtomicBool::new(false)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("read in one pass and has no trace file"),
+            "{error:#}"
+        );
+
+        let name = bare.names[bare.acts[0].name as usize].clone();
+        let kept = load(Some(&name));
+        let rows: Vec<_> = kept
+            .acts
+            .iter()
+            .filter_map(|act| load_full(&kept, act.off, act.len))
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["name"], name.as_str());
+        // no record was made of what the action ran, and its row does not point into one
+        assert!(crate::execution::load(&kept, &rows[0]).unwrap().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -12,15 +12,17 @@
 //! and for any other program that links retrace.
 //!
 //! [`load`] takes what names a build: a converted trace, or an event log, a
-//! Command ID or the newest local log, which it converts first. It hands back
-//! the trace, the dependency graph where there is a usable one, and the
-//! per-action table the analyses read beside them.
+//! Command ID or the newest local log. A log is converted into a cache first,
+//! or read in one pass with nothing written. `load` hands back the trace, the
+//! dependency graph where there is a usable one, and the per-action table the
+//! analyses read beside them.
 //!
 //! `load` prints nothing. What a person would be told on the way is handed to
 //! the caller as it arises, in the order it arises. Two layers below it still
-//! write to stderr themselves: the conversion of an event log into the cache
-//! says that it converts, and the reader of a graph file says how many of its
-//! lines were not JSON.
+//! write to stderr themselves where files are converted and read: the
+//! conversion of an event log into the cache says that it converts, and the
+//! reader of a graph file says how many of its lines were not JSON. A log
+//! that is read in one pass goes through neither.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -35,7 +37,10 @@ use crate::graph::Graph;
 use crate::graph::GraphLoadOpts;
 use crate::ingest;
 use crate::ingest::store;
+use crate::ingest::unwritten;
+use crate::ingest::unwritten::Want;
 use crate::pair;
+use crate::parse;
 use crate::parse::LoadOpts;
 use crate::types::Trace;
 
@@ -52,6 +57,27 @@ pub enum Input<'a> {
         cache: &'a Path,
         /// Whether the build's phases are kept as rows of the trace.
         phases: bool,
+        /// Where `cache` is the local cache: the size to bring it back under once the
+        /// command is in it.
+        cache_limit: Option<u64>,
+    },
+    /// An event log, read in one pass. Nothing is written and no cache is looked at: the
+    /// log is read again by every load. The loaded build is the one that `Log` gives, with
+    /// these differences: `Trace::path` and `Graph::path` name the log, since there are no
+    /// files to name; no record is made of what each action ran; and no row of the trace
+    /// can be read again later but the one that `keep` names.
+    ///
+    /// A log that has to be downloaded goes to a directory of its own, which is removed
+    /// once the log is read; the build is then called by its Command ID.
+    LogInOnePass {
+        source: &'a ingest::Source,
+        /// Where the search for the checkout's own logs starts.
+        from: &'a Path,
+        /// Whether the build's phases are kept as rows of the trace.
+        phases: bool,
+        /// The exact name of the one action whose whole row is kept, for
+        /// `--json=action-detail`.
+        keep: Option<&'a str>,
     },
 }
 
@@ -68,6 +94,8 @@ pub enum GraphFrom<'a> {
 
 pub struct Request<'a> {
     pub input: Input<'a>,
+    /// For a log that is read in one pass the graph is the log's own: `Beside` asks for
+    /// it, and a `File` is refused.
     pub graph: GraphFrom<'a>,
     /// Whether to read the per-action table that `--json` and `--stats` need.
     pub extras: bool,
@@ -75,12 +103,16 @@ pub struct Request<'a> {
     pub run: Option<&'a str>,
     /// Load a graph that has a cycle, with what every result then has to say about it.
     pub repair_cycles: bool,
+    /// The largest input that is read, the most threads that read it, and the smallest
+    /// piece of it that a thread reads. For a log that is read in one pass the input is
+    /// the log, the threads are those that make and read the rows, and the pieces are of
+    /// rows.
     pub limits: &'a LoadOpts,
-    /// For an event log converted into the local cache: the size to bring that cache back
-    /// under once the command is in it.
-    pub cache_limit: Option<u64>,
-    /// Set to stop the load. It is heeded while an event log is converted; reading
-    /// converted files is not interrupted.
+    /// Set to stop the load, which then ends with [`LoadError::Cancelled`]. It is heeded
+    /// while an event log is converted or read in one pass: between the steps, and within
+    /// the long ones every few thousand records or rows. The longest stretch with no look
+    /// at it is where the rows are put in order, a few seconds for a build of millions of
+    /// actions. Reading converted files is not interrupted.
     pub cancel: Option<&'a AtomicBool>,
 }
 
@@ -119,9 +151,32 @@ pub enum LoadError {
     Refused(anyhow::Error),
 }
 
+/// A trace with its run settled, and what was read for it, before the graph is admitted.
+struct Read {
+    trace: Trace,
+    run: Option<String>,
+    /// The graph, or why it cannot be used, where there is one.
+    graph: Option<anyhow::Result<Graph>>,
+    /// The per-action table, where it was made while the trace was.
+    table: Option<Extras>,
+    viewing: Option<store::Viewing>,
+    /// The graph is one the caller did not name.
+    discovered: bool,
+}
+
 /// Loads the build that `request` names. `tell` is given, in order, what a person would be
 /// told on the way; what it was given before a refusal still stands.
 pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded, LoadError> {
+    load_noting(request, tell, &|| {})
+}
+
+/// [`load`]. `graph_asks` is called each time the making of a graph from the rows of one
+/// pass asks whether to go on, before the answer is looked up.
+fn load_noting(
+    request: &Request<'_>,
+    tell: &mut dyn FnMut(Note),
+    graph_asks: &dyn Fn(),
+) -> Result<Loaded, LoadError> {
     let cancelled = || request.cancel.is_some_and(|c| c.load(Ordering::Relaxed));
     // Whatever went wrong after the caller asked to stop is the stop, not a refusal.
     let refusal = |error: anyhow::Error| {
@@ -131,17 +186,116 @@ pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded,
             LoadError::Refused(error)
         }
     };
-    let (path, viewing) = match &request.input {
+    // The trace at `path`, and the graph that the request asks for with it.
+    let read_files = |path: String, viewing: Option<store::Viewing>| {
+        // A conversion stops itself; a converted trace is not read for a caller that said
+        // stop.
+        if cancelled() {
+            return Err(LoadError::Cancelled);
+        }
+        let (graph_path, discovered) = match request.graph {
+            GraphFrom::Beside => (graph::sibling_graph_path(&path), true),
+            GraphFrom::File(graph) => (Some(graph.to_owned()), false),
+            GraphFrom::Nowhere => (None, true),
+        };
+        // The graph is read for the trace, and beside it where that is sooner. It is taken,
+        // and says what it has to say, only once the trace and the run are settled.
+        let (settled, graph_read) = pair::read(
+            &path,
+            request.limits,
+            request.run,
+            graph_path.as_deref(),
+            GraphLoadOpts {
+                max_input_bytes: request.limits.max_input_bytes,
+                repair_cycles: request.repair_cycles,
+                ..Default::default()
+            },
+        );
+        let (trace, run) = settled.map_err(refusal)?;
+        Ok(Read {
+            trace,
+            run,
+            graph: graph_read.map(pair::GraphRead::into_graph),
+            table: None,
+            viewing,
+            discovered,
+        })
+    };
+    let read = match &request.input {
+        Input::LogInOnePass {
+            source,
+            from,
+            phases,
+            keep,
+        } => {
+            let want = Want {
+                table: request.extras,
+                graph: match request.graph {
+                    GraphFrom::Beside => true,
+                    GraphFrom::Nowhere => false,
+                    GraphFrom::File(named) => {
+                        return Err(LoadError::Refused(anyhow::anyhow!(
+                            "{named}: a build that is read in one pass has the dependency \
+                             graph of its event log; no other graph can be named for it"
+                        )));
+                    }
+                },
+                keep: *keep,
+                threads: request.limits.threads,
+                chunk_bytes: request.limits.min_chunk_bytes,
+            };
+            let largest = request.limits.max_input_bytes;
+            let made = unwritten::run(source, from, *phases, want, largest, request.cancel)
+                .map_err(refusal)?;
+            for warning in made.warnings {
+                tell(Note::Warning(warning));
+            }
+            for line in made.status_lines {
+                tell(Note::Status(line));
+            }
+            // the graph is not made for a caller that said stop on the way
+            if cancelled() {
+                return Err(LoadError::Cancelled);
+            }
+            let run = parse::select_trace_run(&made.trace, request.run).map_err(refusal)?;
+            // What a load of the written graph would have given, a refusal included.
+            let graph = made.graph.map(|rows| {
+                let opts = GraphLoadOpts {
+                    repair_cycles: request.repair_cycles,
+                    ..Default::default()
+                };
+                rows.into_graph(opts, &|| {
+                    graph_asks();
+                    anyhow::ensure!(!cancelled(), "graph load stopped");
+                    Ok(())
+                })
+            });
+            // A stop while the graph was made is the stop. Without this the graph that was
+            // not made would pass for one that could not be used, and be left out.
+            if cancelled() {
+                return Err(LoadError::Cancelled);
+            }
+            Read {
+                trace: made.trace,
+                run,
+                graph,
+                table: made.table,
+                viewing: None,
+                // the caller named no graph
+                discovered: true,
+            }
+        }
         // a trace of the local cache that is opened by its path is held too
-        Input::Trace(path) => (
+        Input::Trace(path) => read_files(
             (*path).to_owned(),
             store::Viewing::of_trace(Path::new(path)),
-        ),
+        )?,
         Input::Log {
             source,
             from,
             cache,
             phases,
+            cache_limit,
         } => {
             let out = match request.cancel {
                 Some(cancel) => ingest::run_cached_cancellable(
@@ -161,7 +315,7 @@ pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded,
             for line in out.status_lines {
                 tell(Note::Status(line));
             }
-            if let Some(limit) = request.cache_limit
+            if let Some(limit) = *cache_limit
                 && let Some(removed) = store::keep_under(limit, &out.trace_path)
             {
                 tell(Note::Status(format!(
@@ -170,34 +324,17 @@ pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded,
                 )));
             }
             // the conversion took the hold before it let go of its own lock
-            (out.trace_path.to_string_lossy().into_owned(), out.viewing)
+            read_files(out.trace_path.to_string_lossy().into_owned(), out.viewing)?
         }
     };
-
-    // A conversion stops itself; a converted trace is not read for a caller that said stop.
-    if cancelled() {
-        return Err(LoadError::Cancelled);
-    }
-
-    let (graph_path, discovered) = match request.graph {
-        GraphFrom::Beside => (graph::sibling_graph_path(&path), true),
-        GraphFrom::File(graph) => (Some(graph.to_owned()), false),
-        GraphFrom::Nowhere => (None, true),
-    };
-    // The graph is read for the trace, and beside it where that is sooner. It is taken, and
-    // says what it has to say, only once the trace and the run are settled.
-    let (settled, graph_read) = pair::read(
-        &path,
-        request.limits,
-        request.run,
-        graph_path.as_deref(),
-        GraphLoadOpts {
-            max_input_bytes: request.limits.max_input_bytes,
-            repair_cycles: request.repair_cycles,
-            ..Default::default()
-        },
-    );
-    let (mut trace, run) = settled.map_err(refusal)?;
+    let Read {
+        mut trace,
+        run,
+        graph,
+        table,
+        viewing,
+        discovered,
+    } = read;
 
     // A graph that was found beside the trace must not take down analyses that never asked
     // for a graph; one that was named is the caller's input and refuses loudly
@@ -206,7 +343,7 @@ pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded,
         tell(Note::Warning(format!("{said}: {error:#}")));
         trace.health.graph_warning = Some(format!("auto-discovered graph rejected: {error:#}"));
     };
-    let graph = match graph_read.map(pair::GraphRead::into_graph) {
+    let graph = match graph {
         Some(Ok(graph)) => match graph::check_trace_pair(&trace, run.as_deref(), &graph.meta) {
             Ok(()) => Some(graph),
             Err(error) if discovered => {
@@ -225,15 +362,14 @@ pub fn load(request: &Request<'_>, tell: &mut dyn FnMut(Note)) -> Result<Loaded,
         None => None,
     };
 
-    let extras = if request.extras {
-        let extras = analyses::load_extras(&trace);
-        if let Some(error) = &extras.source_error {
-            return Err(refusal(anyhow::anyhow!("{error}")));
-        }
-        extras
-    } else {
-        Extras::default()
+    let extras = match table {
+        Some(made_with_the_trace) => made_with_the_trace,
+        None if request.extras => analyses::load_extras(&trace),
+        None => Extras::default(),
     };
+    if let Some(error) = &extras.source_error {
+        return Err(refusal(anyhow::anyhow!("{error}")));
+    }
     Ok(Loaded {
         trace,
         graph,
@@ -257,7 +393,6 @@ mod tests {
             run: None,
             repair_cycles: false,
             limits,
-            cache_limit: None,
             cancel: None,
         }
     }
@@ -419,6 +554,7 @@ mod tests {
                     from: &dir,
                     cache: &cache,
                     phases,
+                    cache_limit: None,
                 },
                 &limits,
             )
@@ -484,6 +620,7 @@ mod tests {
             from: &dir,
             cache: &cache,
             phases: false,
+            cache_limit: None,
         };
         let (result, notes) = loaded(&request(input, &limits));
         assert!(result.is_ok(), "the readable part of the log is loaded");
@@ -517,6 +654,7 @@ mod tests {
                     from: &dir,
                     cache: &cache,
                     phases: false,
+                    cache_limit: None,
                 },
                 &limits,
             )
@@ -540,6 +678,464 @@ mod tests {
             ..request(Input::Trace(&trace), &limits)
         };
         assert!(matches!(loaded(&stopped).0, Err(LoadError::Cancelled)));
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    fn in_one_pass<'a>(
+        source: &'a ingest::Source,
+        from: &'a Path,
+        keep: Option<&'a str>,
+    ) -> Input<'a> {
+        Input::LogInOnePass {
+            source,
+            from,
+            phases: false,
+            keep,
+        }
+    }
+
+    /// The names of what is in `dir`, in order.
+    fn listed(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("should list the directory")
+            .map(|entry| {
+                let entry = entry.expect("should read the entry");
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_event_log_is_read_in_one_pass_and_nothing_is_written() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let before = listed(&dir);
+        let source = ingest::Source::Path(log.clone());
+        let named = log.to_string_lossy().into_owned();
+
+        let (result, notes) = loaded(&Request {
+            extras: true,
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        });
+        let build = result.expect("should load the log");
+        assert_eq!(listed(&dir), before, "no file was made beside the log");
+        // the build is called by its log, there being no file to call it by
+        assert_eq!(build.trace.path, named);
+        let graph = build.graph.as_ref().expect("the log holds a graph");
+        assert_eq!(graph.path, named);
+        assert!(build._viewing.is_none(), "nothing in a cache is held");
+        assert_eq!(build.trace.acts.len(), build.extras.args.len());
+        assert!(build.extras.source_error.is_none());
+        assert_eq!(
+            build.run.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| matches!(note, Note::Status(line) if line.starts_with(&named))),
+            "{notes:?}"
+        );
+
+        // without the table and the graph, neither is made
+        let (result, _) = loaded(&Request {
+            graph: GraphFrom::Nowhere,
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        });
+        let bare = result.expect("should load the log");
+        assert!(bare.graph.is_none());
+        assert!(bare.extras.args.is_empty());
+        assert_eq!(bare.trace.acts.len(), build.trace.acts.len());
+        // and the table cannot be read afterwards, there being no file to read it from
+        let late = analyses::load_extras(&bare.trace);
+        let why = late.source_error.expect("should refuse");
+        assert!(
+            why.contains("loaded in one pass and has no trace file"),
+            "{why}"
+        );
+        assert_eq!(listed(&dir), before);
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    #[test]
+    fn one_pass_keeps_the_row_it_was_asked_for_and_no_other() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass-keep");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let source = ingest::Source::Path(log);
+        let cache = dir.join("cache");
+        let (cached, _) = loaded(&Request {
+            extras: true,
+            ..request(
+                Input::Log {
+                    source: &source,
+                    from: &dir,
+                    cache: &cache,
+                    phases: false,
+                    cache_limit: None,
+                },
+                &limits,
+            )
+        });
+        let cached = cached.expect("should convert the log");
+        let recipes: Vec<&str> = cached
+            .trace
+            .acts
+            .iter()
+            .filter(|act| act.flags & crate::types::F_NOT_RECIPE == 0)
+            .map(|act| cached.trace.names[act.name as usize].as_str())
+            .collect();
+        let [kept, other] = recipes[..] else {
+            panic!("the fixture has two actions: {recipes:?}");
+        };
+        assert_ne!(kept, other);
+
+        let detail = |build: &Loaded, action: &str| {
+            let facts = analyses::Facts::for_run(&build.trace, &build.extras, build.run.as_deref())
+                .expect("should select the run");
+            let asked = crate::export::TopicArgs {
+                action: Some(action),
+                ..Default::default()
+            };
+            let want = ["action-detail".to_owned()];
+            let run = build.run.as_deref();
+            crate::export::export(
+                &build.trace,
+                &facts,
+                build.graph.as_ref(),
+                run,
+                &want,
+                20,
+                &asked,
+            )["action_detail"]
+                .clone()
+        };
+        // each row read as a piece of its own, by the caller alone and by workers: the row
+        // that is kept is found by its place among all the rows
+        for (kept, other, threads) in [(kept, other, 0), (other, kept, 1), (other, kept, 3)] {
+            let pieces = LoadOpts {
+                threads,
+                min_chunk_bytes: usize::from(threads != 0),
+                ..LoadOpts::default()
+            };
+            let (once, _) = loaded(&Request {
+                extras: true,
+                ..request(in_one_pass(&source, &dir, Some(kept)), &pieces)
+            });
+            let once = once.expect("should load the log");
+            assert_eq!(
+                detail(&once, kept),
+                detail(&cached, kept),
+                "{threads} threads"
+            );
+            let refused = detail(&once, other).to_string();
+            assert!(refused.contains("read in one pass"), "{refused}");
+        }
+        let (once, _) = loaded(&Request {
+            extras: true,
+            ..request(in_one_pass(&source, &dir, Some(kept)), &limits)
+        });
+        let once = once.expect("should load the log");
+        let held: Vec<bool> = once
+            .trace
+            .acts
+            .iter()
+            .filter(|act| act.flags & crate::types::F_NOT_RECIPE == 0)
+            .map(|act| once.trace.holds_row(act))
+            .collect();
+        assert_eq!(
+            held.iter().filter(|held| **held).count(),
+            1,
+            "one row is kept"
+        );
+        // the detail of the kept action is the one a conversion gives
+        let (from_cache, from_one_pass) = (detail(&cached, kept), detail(&once, kept));
+        assert!(from_cache["data"].is_object(), "{from_cache}");
+        assert_eq!(from_one_pass, from_cache);
+        // and that of another action says why it is not there
+        let refused = detail(&once, other).to_string();
+        assert!(
+            refused.contains("read in one pass, which keeps the whole row of one action only"),
+            "{refused}"
+        );
+        assert!(detail(&cached, other)["data"].is_object());
+
+        // In a build of more rows than one worker is given at a time, the kept row is
+        // found by its place among the rows of all the workers.
+        let many = ingest::Source::Path(testlog::many_actions_log(&dir));
+        let many_cache = dir.join("cache-of-many");
+        let (cached_many, _) = loaded(&Request {
+            extras: true,
+            ..request(
+                Input::Log {
+                    source: &many,
+                    from: &dir,
+                    cache: &many_cache,
+                    phases: false,
+                    cache_limit: None,
+                },
+                &limits,
+            )
+        });
+        let cached_many = cached_many.expect("should convert the log");
+        let three_workers = LoadOpts {
+            threads: 3,
+            ..LoadOpts::default()
+        };
+        for row in [0, 255, 256, 700, testlog::MANY_ACTIONS as u32 - 1] {
+            let act = cached_many
+                .trace
+                .acts
+                .iter()
+                .find(|act| act.seq == row)
+                .expect("the trace has the row");
+            let name = cached_many.trace.names[act.name as usize].as_str();
+            let (once, _) = loaded(&Request {
+                extras: true,
+                ..request(in_one_pass(&many, &dir, Some(name)), &three_workers)
+            });
+            let once = once.expect("should load the log");
+            let from_cache = detail(&cached_many, name);
+            assert!(from_cache["data"].is_object(), "row {row}: {from_cache}");
+            assert_eq!(detail(&once, name), from_cache, "row {row}, {name}");
+            let held = once
+                .trace
+                .acts
+                .iter()
+                .filter(|act| once.trace.holds_row(act));
+            assert_eq!(held.count(), 1, "row {row}");
+        }
+
+        // a build that kept no row holds none
+        let (bare, _) = loaded(&request(in_one_pass(&source, &dir, None), &limits));
+        let bare = bare.expect("should load the log");
+        assert!(bare.trace.acts.iter().all(|act| !bare.trace.holds_row(act)));
+        assert!(!bare.trace.rows_are_in_a_file());
+        assert!(cached.trace.rows_are_in_a_file());
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    #[test]
+    fn one_pass_refuses_what_it_cannot_give() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass-refused");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let before = listed(&dir);
+        let source = ingest::Source::Path(log.clone());
+        let refused = |request: &Request<'_>| match loaded(request).0 {
+            Err(LoadError::Refused(error)) => format!("{error:#}"),
+            Err(LoadError::Cancelled) => panic!("should refuse, not stop"),
+            Ok(_) => panic!("should refuse"),
+        };
+
+        // a graph of the caller's own: the log's graph is the only one there is
+        let graph = fixture("smoke-graph.json");
+        let why = refused(&Request {
+            graph: GraphFrom::File(&graph),
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        });
+        assert!(
+            why.starts_with(&graph) && why.contains("no other graph can be named"),
+            "{why}"
+        );
+
+        // a log over the limit on the size of an input
+        let small = LoadOpts {
+            max_input_bytes: 16,
+            ..LoadOpts::default()
+        };
+        let why = refused(&request(in_one_pass(&source, &dir, None), &small));
+        assert!(why.contains("over the 16 byte input cap"), "{why}");
+        assert!(why.starts_with(&*log.to_string_lossy()), "{why}");
+
+        // a log that is not there
+        let missing = ingest::Source::Path(dir.join("no-such-log.pb.zst"));
+        let why = refused(&request(in_one_pass(&missing, &dir, None), &limits));
+        assert!(why.contains("no-such-log.pb.zst"), "{why}");
+
+        // a run that the log does not hold
+        let why = refused(&Request {
+            run: Some("99999999-9999-9999-9999-999999999999"),
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        });
+        assert!(
+            why.contains("99999999-9999-9999-9999-999999999999"),
+            "{why}"
+        );
+        assert_eq!(
+            listed(&dir),
+            before,
+            "a refusal leaves nothing behind either"
+        );
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    #[test]
+    fn one_pass_that_was_told_to_stop_says_so() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass-cancelled");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let source = ingest::Source::Path(log);
+
+        // told before it began: whatever goes wrong from then on is the stop, not a refusal
+        let stop = AtomicBool::new(true);
+        let missing = ingest::Source::Path(dir.join("no-such-log.pb.zst"));
+        for source in [&source, &missing] {
+            let stopped = Request {
+                cancel: Some(&stop),
+                ..request(in_one_pass(source, &dir, None), &limits)
+            };
+            let (result, notes) = loaded(&stopped);
+            assert!(matches!(result, Err(LoadError::Cancelled)));
+            assert_eq!(notes, Vec::new());
+        }
+
+        // told in the middle, once the rows were read and before the graph is made of them,
+        // or before the run is settled where no graph is asked for
+        let stop = AtomicBool::new(false);
+        for graph in [GraphFrom::Beside, GraphFrom::Nowhere] {
+            stop.store(false, Ordering::Relaxed);
+            let stopped = Request {
+                cancel: Some(&stop),
+                graph,
+                ..request(in_one_pass(&source, &dir, None), &limits)
+            };
+            let mut told = 0;
+            let result = load(&stopped, &mut |_| {
+                told += 1;
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert!(matches!(result, Err(LoadError::Cancelled)));
+            assert!(told >= 1, "it had got as far as saying what it read");
+        }
+        let stopped = Request {
+            cancel: Some(&stop),
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        };
+
+        // the same request, never told to stop
+        stop.store(false, Ordering::Relaxed);
+        let whole = load(&stopped, &mut |_| {}).expect("should load");
+        assert!(whole.graph.is_some());
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    #[test]
+    fn a_stop_while_the_graph_is_made_is_the_stop_and_not_a_graph_left_out() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass-cancelled-in-graph");
+        let log = testlog::many_actions_log(&dir);
+        let source = ingest::Source::Path(log);
+        let stop = AtomicBool::new(false);
+        let stopped = Request {
+            cancel: Some(&stop),
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        };
+        // the caller says stop the first time the making of the graph asks whether to go on
+        let asked = std::cell::Cell::new(0);
+        let mut notes = Vec::new();
+        let result = load_noting(&stopped, &mut |note| notes.push(note), &|| {
+            asked.set(asked.get() + 1);
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(asked.get() >= 1, "the graph was begun");
+        assert!(matches!(result, Err(LoadError::Cancelled)));
+        let warned = notes.iter().any(|note| matches!(note, Note::Warning(_)));
+        assert!(
+            !warned,
+            "nothing is said of a graph that was left out: {notes:?}"
+        );
+
+        // the same request, with nobody saying stop: the graph is asked about, and made
+        stop.store(false, Ordering::Relaxed);
+        asked.set(0);
+        let whole = load_noting(&stopped, &mut |_| {}, &|| asked.set(asked.get() + 1))
+            .expect("should load");
+        assert!(asked.get() >= 1);
+        assert!(whole.graph.is_some());
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    #[test]
+    fn one_pass_settles_the_run_by_its_place_and_by_its_id() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass-run");
+        let log = testlog::demo_log(&dir, Some(1), true, true);
+        let source = ingest::Source::Path(log);
+        for asked in [None, Some("1"), Some(testlog::RUN_ID)] {
+            let (build, _) = loaded(&Request {
+                run: asked,
+                ..request(in_one_pass(&source, &dir, None), &limits)
+            });
+            let build = build.expect("should load the log");
+            assert_eq!(build.run.as_deref(), Some(testlog::RUN_ID), "{asked:?}");
+            assert!(build.graph.is_some(), "{asked:?}");
+        }
+        // the log holds one run: there is no second
+        let (second, _) = loaded(&Request {
+            run: Some("2"),
+            ..request(in_one_pass(&source, &dir, None), &limits)
+        });
+        assert!(matches!(second, Err(LoadError::Refused(_))));
+        std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
+    }
+
+    #[test]
+    fn one_pass_repairs_a_graph_with_a_cycle_only_where_it_is_asked_to() {
+        let limits = LoadOpts::default();
+        let dir = scratch("loading-one-pass-cycle");
+        let log = testlog::cyclic_log(&dir);
+        let source = ingest::Source::Path(log);
+        let cache = dir.join("cache");
+        let both_ways = |repair_cycles: bool| {
+            [
+                in_one_pass(&source, &dir, None),
+                Input::Log {
+                    source: &source,
+                    from: &dir,
+                    cache: &cache,
+                    phases: false,
+                    cache_limit: None,
+                },
+            ]
+            .map(|input| {
+                let (build, notes) = loaded(&Request {
+                    repair_cycles,
+                    ..request(input, &limits)
+                });
+                let warnings: Vec<String> = notes
+                    .into_iter()
+                    .filter_map(|note| match note {
+                        Note::Warning(warning) => Some(warning),
+                        Note::Status(_) => None,
+                    })
+                    .collect();
+                (build.expect("should load the log"), warnings)
+            })
+        };
+
+        // not asked to: the graph is left out, and a warning says that it has a cycle
+        for (build, warnings) in both_ways(false) {
+            assert!(build.graph.is_none());
+            assert!(build.trace.health.graph_warning.is_some());
+            let said = warnings.join("\n");
+            assert!(
+                said.contains("ignoring auto-discovered graph sidecar") && said.contains("cycle"),
+                "{said}"
+            );
+        }
+        // asked to: the graph is there, and says how much of it is in a cycle
+        let in_cycles = both_ways(true).map(|(build, warnings)| {
+            assert_eq!(warnings, Vec::<String>::new());
+            build
+                .graph
+                .expect("the graph was repaired")
+                .targets_in_cycles
+        });
+        assert_eq!(in_cycles, [2, 2], "both actions, both ways");
         std::fs::remove_dir_all(dir).expect("should remove the scratch directory");
     }
 }

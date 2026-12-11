@@ -20,6 +20,7 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use buck2_data::local_command::EnvironmentRule;
 use fxhash::FxHashMap;
@@ -27,11 +28,13 @@ use fxhash::FxHashSet;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::graph::UnwrittenRows;
 use crate::ingest::Staged;
 use crate::ingest::scan::Scan;
 use crate::ingest::scan::StageDetails;
 use crate::ingest::scan::StageRec;
 use crate::ingest::scan::TsetDef;
+use crate::ingest::unwritten::InMemory;
 use crate::types::CaptureState;
 use crate::types::Finality;
 use crate::types::Outcome;
@@ -2141,23 +2144,27 @@ struct ParallelEmitStats {
     oversized_records: usize,
 }
 
-enum EmitChunk {
-    Data { bytes: Vec<u8>, records: usize },
+/// What a worker hands on: `made` is what it made of a chunk of rows that was `bytes` long
+/// and held `records` rows.
+enum EmitChunk<M> {
+    Data {
+        made: M,
+        bytes: usize,
+        records: usize,
+    },
     Done,
     Failed(anyhow::Error),
 }
 
+/// Renders the rows of `range` and gives them to `send`, a chunk at a time with the number
+/// of rows in it.
 fn serialize_job(
     range: std::ops::Range<usize>,
     options: ParallelEmit,
     separator: &[u8],
     render: &impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()>,
-    tx: &std::sync::mpsc::SyncSender<EmitChunk>,
+    send: &mut dyn FnMut(Vec<u8>, usize) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    let send = |bytes: Vec<u8>, records: usize| {
-        tx.send(EmitChunk::Data { bytes, records })
-            .map_err(|_| anyhow::anyhow!("parallel trace writer stopped"))
-    };
     let mut chunk = Vec::with_capacity(options.chunk_bytes);
     let mut records = 0;
     let mut row = Vec::new();
@@ -2188,21 +2195,27 @@ fn serialize_job(
     Ok(())
 }
 
-/// Fixed slots, not an unbounded completion-order map. Each worker has one
-/// queued output and one active chunk/record; the writer holds one more.
-/// Normal chunks are byte-capped and jobs are record-capped. A chunk may
-/// exceed the byte cap only when it consists of one oversized record. The
-/// current record's JSON object/scratch is additional per-worker memory;
-/// these bounds are not a claim about allocator overhead or process RSS.
+#[cfg(test)]
 fn write_parallel_records(
     w: &mut impl std::io::Write,
     count: usize,
     options: ParallelEmit,
     render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
 ) -> anyhow::Result<ParallelEmitStats> {
-    // Every action/phase is followed by run_end, even without snapshots.
-    write_parallel_records_delimited(w, count, options, b",\n", render)
+    write_parallel_records_delimited(w, count, options, ROW_SEPARATOR, render)
 }
+
+/// What follows each row of an action or a phase in a trace. Every one of them is followed
+/// by run_end, even without snapshots.
+const ROW_SEPARATOR: &[u8] = b",\n";
+
+/// The rows of a trace that goes to no file, where there are no workers to make them: the
+/// caller makes them, a chunk at a time.
+const ON_THE_CALLER: ParallelEmit = ParallelEmit {
+    workers: 0,
+    records_per_job: 256,
+    chunk_bytes: 256 * 1024,
+};
 
 fn write_parallel_records_delimited(
     w: &mut impl std::io::Write,
@@ -2210,6 +2223,76 @@ fn write_parallel_records_delimited(
     options: ParallelEmit,
     separator: &[u8],
     render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
+) -> anyhow::Result<ParallelEmitStats> {
+    let written = &mut |bytes: Vec<u8>| Ok(w.write_all(&bytes)?);
+    make_parallel_records(count, options, separator, render, &Ok, written, None)
+}
+
+impl ParallelEmitStats {
+    /// Counts a chunk of `records` rows that was `bytes` long.
+    fn count(&mut self, bytes: usize, records: usize, options: ParallelEmit) {
+        self.records += records;
+        self.chunks += 1;
+        self.bytes = self.bytes.saturating_add(bytes as u64);
+        self.max_chunk_bytes = self.max_chunk_bytes.max(bytes);
+        self.max_chunk_records = self.max_chunk_records.max(records);
+        self.oversized_records += usize::from(bytes > options.chunk_bytes);
+    }
+}
+
+/// Rows rendered a job at a time and taken in their order by the caller.
+///
+/// Each chunk of rendered rows is given to `make`, by the thread that rendered it, and
+/// `take` is given what that made of it, in the order of the rows, on the thread of the
+/// caller. For rows that go to a file, `make` hands the bytes on as they are and `take`
+/// writes them. `cancel` is looked at once for every job of rows.
+///
+/// With no workers in `options`, the caller renders the rows itself, in the same jobs.
+fn make_records<M: Send>(
+    count: usize,
+    options: ParallelEmit,
+    separator: &[u8],
+    render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
+    make: &(impl Fn(Vec<u8>) -> anyhow::Result<M> + Sync),
+    take: &mut dyn FnMut(M) -> anyhow::Result<()>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<ParallelEmitStats> {
+    if options.workers != 0 {
+        return make_parallel_records(count, options, separator, render, make, take, cancel);
+    }
+    anyhow::ensure!(
+        options.records_per_job != 0 && options.chunk_bytes != 0,
+        "invalid trace emission limits"
+    );
+    let mut stats = ParallelEmitStats::default();
+    for start in (0..count).step_by(options.records_per_job) {
+        super::check_cancel(cancel)?;
+        let job = start..start.saturating_add(options.records_per_job).min(count);
+        let taken = &mut |chunk: Vec<u8>, records: usize| {
+            stats.count(chunk.len(), records, options);
+            take(make(chunk)?)
+        };
+        serialize_job(job, options, separator, render, taken)?;
+    }
+    Ok(stats)
+}
+
+/// [`make_records`] by one worker or more.
+///
+/// Fixed slots, not an unbounded completion-order map. Each worker has one
+/// queued output and one active chunk/record; the caller holds one more.
+/// Normal chunks are byte-capped and jobs are record-capped. A chunk may
+/// exceed the byte cap only when it consists of one oversized record. The
+/// current record's JSON object/scratch is additional per-worker memory;
+/// these bounds are not a claim about allocator overhead or process RSS.
+fn make_parallel_records<M: Send>(
+    count: usize,
+    options: ParallelEmit,
+    separator: &[u8],
+    render: &(impl Fn(usize, &mut Vec<u8>) -> anyhow::Result<()> + Sync),
+    make: &(impl Fn(Vec<u8>) -> anyhow::Result<M> + Sync),
+    take: &mut dyn FnMut(M) -> anyhow::Result<()>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<ParallelEmitStats> {
     anyhow::ensure!(
         (1..=64).contains(&options.workers)
@@ -2227,9 +2310,20 @@ fn write_parallel_records_delimited(
             let handle = std::thread::Builder::new()
                 .name(format!("retrace-emit-{worker}"))
                 .spawn_scoped(scope, move || {
+                    let mut send = |chunk: Vec<u8>, records: usize| {
+                        let bytes = chunk.len();
+                        let made = make(chunk)?;
+                        result_tx
+                            .send(EmitChunk::Data {
+                                made,
+                                bytes,
+                                records,
+                            })
+                            .map_err(|_| anyhow::anyhow!("parallel trace writer stopped"))
+                    };
                     while let Ok(range) = job_rx.recv() {
                         if let Err(error) =
-                            serialize_job(range, options, separator, render, &result_tx)
+                            serialize_job(range, options, separator, render, &mut send)
                         {
                             drop(result_tx.send(EmitChunk::Failed(error)));
                             break;
@@ -2255,27 +2349,26 @@ fn write_parallel_records_delimited(
                 tx.send(job_range(job))?;
             }
             for job in 0..jobs {
+                super::check_cancel(cancel)?;
                 let (tx, rx, _) = &workers[job % n_workers];
                 loop {
                     let message = rx.recv();
                     match message.map_err(|_| {
                         anyhow::anyhow!("parallel trace worker stopped before completing its job")
                     })? {
-                        EmitChunk::Data { bytes, records } => {
+                        EmitChunk::Data {
+                            made,
+                            bytes,
+                            records,
+                        } => {
                             anyhow::ensure!(
                                 records != 0
                                     && records <= options.records_per_job
-                                    && (bytes.len() <= options.chunk_bytes || records == 1),
+                                    && (bytes <= options.chunk_bytes || records == 1),
                                 "parallel trace chunk exceeds its bounds"
                             );
-                            w.write_all(&bytes)?;
-                            stats.records += records;
-                            stats.chunks += 1;
-                            stats.bytes = stats.bytes.saturating_add(bytes.len() as u64);
-                            stats.max_chunk_bytes = stats.max_chunk_bytes.max(bytes.len());
-                            stats.max_chunk_records = stats.max_chunk_records.max(records);
-                            stats.oversized_records +=
-                                usize::from(bytes.len() > options.chunk_bytes);
+                            take(made)?;
+                            stats.count(bytes, records, options);
                         }
                         EmitChunk::Done => break,
                         EmitChunk::Failed(error) => return Err(error),
@@ -2331,6 +2424,26 @@ struct GraphCtx<'a> {
     names: &'a [&'a str],
 }
 
+/// Where what is emitted goes.
+enum To<'a, 'm> {
+    /// Into the files of a conversion: the trace, and the graph where one is wanted.
+    Files {
+        trace: &'a Staged,
+        graph: Option<&'a Staged>,
+    },
+    /// Nowhere: the rows are read where they are made, into the loaded build.
+    Memory(&'a mut InMemory<'m>),
+}
+
+/// The rows of a graph, once they are worked out.
+enum GraphRowsTo<'a> {
+    File(&'a Path, Option<ParallelEmit>),
+    /// Handed to the loader as they are, under the name that stands for a path.
+    Memory(&'a str, &'a mut Option<UnwrittenRows>),
+    /// The graph is only worked out, for what that refuses and warns of.
+    Nowhere,
+}
+
 /// Emit the trace (and optionally the graph) for one scanned log.
 ///
 /// Takes the scan by value: the graph pass is the run's peak, and it
@@ -2343,7 +2456,48 @@ pub(crate) fn emit(
     graph: Option<&Staged>,
     want_phases: bool,
 ) -> anyhow::Result<EmitSummary> {
-    emit_with_execution(scan, trace, graph, want_phases, TEST_CAPTURE, None)
+    emit_with_execution(scan, trace, graph, want_phases, TEST_CAPTURE, None, None)
+}
+
+/// Emits a scanned log into `memory` and writes nothing: its rows are read where they are
+/// made, by the readers of a trace file and of a graph file. `capture` is the stamp of
+/// the conversion, as for [`emit_with_execution`], and `cancel` stops it.
+pub(super) fn emit_unwritten(
+    scan: Scan,
+    want_phases: bool,
+    capture: &str,
+    memory: &mut InMemory<'_>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<EmitSummary> {
+    let want = memory.want();
+    let workers = match want.threads {
+        0 => crate::parallelism::trace_emit_workers(),
+        // one thread is the caller's own
+        1 => 0,
+        most => crate::parallelism::trace_emit_workers().min(most),
+    };
+    // The size asked for is a caller's, and each piece is allocated at its size: it only
+    // ever makes the pieces smaller.
+    let sized = |options: ParallelEmit| match want.chunk_bytes {
+        0 => options,
+        chunk_bytes => ParallelEmit {
+            chunk_bytes: chunk_bytes.min(options.chunk_bytes),
+            ..options
+        },
+    };
+    emit_with_options_and_execution(
+        scan,
+        To::Memory(memory),
+        want_phases,
+        // with no workers, the caller makes the rows in chunks of the same size
+        Some(sized(
+            parallel_emit_options(workers).unwrap_or(ON_THE_CALLER),
+        )),
+        None,
+        capture,
+        None,
+        cancel,
+    )
 }
 
 /// The stamp that the tests which emit a scan of their own give the conversion.
@@ -2358,16 +2512,17 @@ pub(crate) fn emit_with_execution(
     want_phases: bool,
     capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EmitSummary> {
     emit_with_options_and_execution(
         scan,
-        trace,
-        graph,
+        To::Files { trace, graph },
         want_phases,
         parallel_emit_options(crate::parallelism::trace_emit_workers()),
         parallel_emit_options(crate::parallelism::graph_emit_workers()),
         capture,
         execution,
+        cancel,
     )
 }
 
@@ -2382,26 +2537,31 @@ fn emit_with_options(
 ) -> anyhow::Result<EmitSummary> {
     emit_with_options_and_execution(
         scan,
-        trace,
-        graph,
+        To::Files { trace, graph },
         want_phases,
         parallel,
         graph_parallel,
         TEST_CAPTURE,
+        None,
         None,
     )
 }
 
 fn emit_with_options_and_execution(
     mut scan: Scan,
-    trace: &Staged,
-    graph: Option<&Staged>,
+    mut to: To<'_, '_>,
     want_phases: bool,
     parallel: Option<ParallelEmit>,
     graph_parallel: Option<ParallelEmit>,
     capture: &str,
     execution: Option<&crate::execution::StoreInfo>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EmitSummary> {
+    // What the trace is called where it is spoken of: its file, or what stands for one.
+    let trace_label = match &to {
+        To::Files { trace, .. } => trace.publish_at.display().to_string(),
+        To::Memory(memory) => memory.label().to_owned(),
+    };
     let mut warnings = Vec::new();
     let root = scan
         .project_root
@@ -2477,8 +2637,7 @@ fn emit_with_options_and_execution(
     }
     if slots.is_empty() && !scan.command_profile.has_evidence() {
         anyhow::bail!(
-            "{}: no completed actions or command-profile evidence were recorded",
-            trace.publish_at.display()
+            "{trace_label}: no completed actions or command-profile evidence were recorded"
         );
     }
     // Packing and file emission use the same stable timestamp order.
@@ -2668,37 +2827,80 @@ fn emit_with_options_and_execution(
             cfgs: &scan.cfg_names,
             categories: &scan.category_names,
         };
-        let mut w = artifact_writer(&trace.write_to)?;
         let total = 2 + slots.len() + counters.len() + 1;
         let mut i = 0usize;
-        writeln!(w, "[")?;
-        put(&mut w, &run_start, &mut i, total)?;
-        put(&mut w, &command_profile, &mut i, total)?;
-        if let Some(options) = parallel {
-            let stats =
-                write_parallel_records(&mut w, order.len(), options, &|position, bytes| {
-                    let obj = slot_event(&slots[order[position]], &scan, &ectx, &dup_ordinal);
-                    serde_json::to_writer(bytes, &obj)?;
-                    Ok(())
-                })?;
-            i += stats.records;
-        } else {
-            for &k in &order {
-                let obj = slot_event(&slots[k], &scan, &ectx, &dup_ordinal);
-                put(&mut w, &obj, &mut i, total)?;
+        let row = |position: usize, bytes: &mut Vec<u8>| -> anyhow::Result<()> {
+            let obj = slot_event(&slots[order[position]], &scan, &ectx, &dup_ordinal);
+            serde_json::to_writer(bytes, &obj)?;
+            Ok(())
+        };
+        match &mut to {
+            To::Files { trace, .. } => {
+                let mut w = artifact_writer(&trace.write_to)?;
+                writeln!(w, "[")?;
+                put(&mut w, &run_start, &mut i, total)?;
+                put(&mut w, &command_profile, &mut i, total)?;
+                if let Some(options) = parallel {
+                    let written = &mut |bytes: Vec<u8>| Ok(w.write_all(&bytes)?);
+                    let stats = make_records(
+                        order.len(),
+                        options,
+                        ROW_SEPARATOR,
+                        &row,
+                        &Ok,
+                        written,
+                        cancel,
+                    )?;
+                    i += stats.records;
+                } else {
+                    for &k in &order {
+                        let obj = slot_event(&slots[k], &scan, &ectx, &dup_ordinal);
+                        put(&mut w, &obj, &mut i, total)?;
+                    }
+                }
+                for c in &counters {
+                    put(&mut w, c, &mut i, total)?;
+                }
+                put(&mut w, &run_end, &mut i, total)?;
+                writeln!(w, "]")?;
+                finish_artifact(w)?;
+            }
+            // The same text, in the same pieces a file would be written in: what comes
+            // before the actions' rows, those rows a chunk at a time, and what comes after.
+            To::Memory(memory) => {
+                let want = memory.want();
+                memory.expect(order.len());
+                let mut head = Vec::new();
+                writeln!(head, "[")?;
+                put(&mut head, &run_start, &mut i, total)?;
+                put(&mut head, &command_profile, &mut i, total)?;
+                memory.take(want.read(head))?;
+                let stats = make_records(
+                    order.len(),
+                    parallel.unwrap_or(ON_THE_CALLER),
+                    ROW_SEPARATOR,
+                    &row,
+                    &|rows| Ok(want.read(rows)),
+                    &mut |read| memory.take(read),
+                    cancel,
+                )?;
+                i += stats.records;
+                let mut tail = Vec::new();
+                for c in &counters {
+                    put(&mut tail, c, &mut i, total)?;
+                }
+                put(&mut tail, &run_end, &mut i, total)?;
+                writeln!(tail, "]")?;
+                memory.take(want.read(tail))?;
+                super::check_cancel(cancel)?;
+                memory.rows_end(&|| super::check_cancel(cancel))?;
             }
         }
-        for c in &counters {
-            put(&mut w, c, &mut i, total)?;
-        }
-        put(&mut w, &run_end, &mut i, total)?;
-        writeln!(w, "]")?;
-        finish_artifact(w)?;
     }
 
     let mut status_lines = vec![format!(
         "{}: {} actions ({} cache hits), span {:.2}s, {} lanes, {} snapshots, run {}",
-        trace.publish_at.display(),
+        trace_label,
         n_recipes,
         n_hits,
         (span_max.saturating_sub(span_min)) as f64 / 1e6,
@@ -2725,9 +2927,24 @@ fn emit_with_options_and_execution(
             "Command profile retained; action graph and action analyses are unavailable because no completed actions were recorded."
         }.to_owned());
     }
-    if let Some(gp) =
-        graph.filter(|_| (n_recipes != 0 || has_structural_graph) && scan.capture_started)
+    // Where the graph's rows go, where the log holds a graph to work out, and what the
+    // graph is called where it is spoken of.
+    let graph_to = match &mut to {
+        To::Files { graph, .. } => graph.map(|graph| {
+            (
+                GraphRowsTo::File(&graph.write_to, graph_parallel),
+                graph.publish_at.display().to_string(),
+            )
+        }),
+        To::Memory(memory) => Some(match memory.label_and_graph() {
+            (label, Some(rows)) => (GraphRowsTo::Memory(label, rows), label.to_owned()),
+            (label, None) => (GraphRowsTo::Nowhere, label.to_owned()),
+        }),
+    };
+    if let Some((graph_rows_to, graph_label)) =
+        graph_to.filter(|_| (n_recipes != 0 || has_structural_graph) && scan.capture_started)
     {
+        super::check_cancel(cancel)?;
         // Nothing below reads an action's names, timings or stages —
         // only its three dependency channels — so the trace-only two
         // thirds of the scan is released here rather than at the end
@@ -2805,14 +3022,14 @@ fn emit_with_options_and_execution(
             tset_defs,
             std::mem::take(&mut scan.structures),
             std::mem::take(&mut scan.aliases),
-            &gp.write_to,
+            graph_rows_to,
             &mut warnings,
-            graph_parallel,
+            cancel,
         )?;
         graph_outcome = GraphOutcome::Written;
         status_lines.push(format!(
             "{}: {} dependency graph, {nodes} nodes, {edges} edges",
-            gp.publish_at.display(),
+            graph_label,
             if activity_scope {
                 // Complete for the actions that ran: only reused or source-only parts with
                 // nothing run below them are left out.
@@ -3211,10 +3428,14 @@ fn write_full_graph(
     mut tset_defs: FxHashMap<u64, TsetDef>,
     mut structures: FxHashMap<u128, crate::ingest::scan::StructureDef>,
     aliases: FxHashMap<u128, crate::ingest::scan::AliasDef>,
-    path: &Path,
+    to: GraphRowsTo<'_>,
     warnings: &mut Vec<String>,
-    parallel: Option<ParallelEmit>,
+    cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<(usize, usize)> {
+    let parallel = match &to {
+        GraphRowsTo::File(_, parallel) => *parallel,
+        GraphRowsTo::Memory(..) | GraphRowsTo::Nowhere => None,
+    };
     // A projection's identity is its command-local integer id: that is
     // what `dep_tset_ids` and `child_ids` join on.  Rows are named
     // `tset:<id>`; the graph reader keys on the `tset:` prefix alone.
@@ -3412,6 +3633,9 @@ fn write_full_graph(
     // as its row is built, so the resolved ids replace the raw ones
     // instead of stacking on top of them.
     for (i, a) in deps_of.into_iter().enumerate() {
+        if i & 0xfff == 0 {
+            super::check_cancel(cancel)?;
+        }
         let mut deps: Vec<u32> = Vec::new();
         for s in &a.span_ids {
             match ctx.by_sid.get(s) {
@@ -3466,7 +3690,12 @@ fn write_full_graph(
     // rows too. Dedup resolved nodes across channels without changing order;
     // raw-id sets also keep repeated unresolved references from inflating gaps.
     let mut queue: Vec<u32> = named_order.clone();
+    let mut joins = 0usize;
     while let Some(kid) = queue.pop() {
+        if joins & 0xfff == 0 {
+            super::check_cancel(cancel)?;
+        }
+        joins += 1;
         let m = defs
             .remove(&kid)
             .expect("each named definition is visited once");
@@ -3590,7 +3819,8 @@ fn write_full_graph(
             tset_name[&(id - n_act)].as_str()
         }
     };
-    let mut name_cache = node_id_space.and_then(|id_space| {
+    let to_a_file = matches!(to, GraphRowsTo::File(..));
+    let mut name_cache = node_id_space.filter(|_| to_a_file).and_then(|id_space| {
         graph_name_cache(
             id_space,
             ctx.names
@@ -3606,9 +3836,6 @@ fn write_full_graph(
         }
     }
 
-    // A collision on the staging name is a leftover from a dead
-    // process; it is refused, never truncated.
-    let mut w = artifact_writer(path)?;
     let mut header = json!({"graph": {
         "dir": ctx.root, "pid": PID, "makelevel": 0, "goals": ctx.goals,
         "kind": "full", "enc": 2, "run": ctx.trace_id, "capture": ctx.capture,
@@ -3628,6 +3855,33 @@ fn write_full_graph(
         header["graph"]["coverage"]["structural_rows"] = json!(structure_rows.len());
         header["graph"]["coverage"]["canonical_aliases"] = json!(alias_count);
     }
+    let counted = (rows.len() + structure_rows.len(), edges);
+    let path = match to {
+        GraphRowsTo::File(path, _) => path,
+        GraphRowsTo::Memory(label, unwritten) => {
+            // The rows as the file would have them, in its order: each is given to the
+            // loader and freed, so that the two tables are never both whole.
+            let names =
+                node_id_space.ok_or_else(|| anyhow::anyhow!("graph node index overflow"))?;
+            let header = serde_json::to_vec(&header)?;
+            let mut handed = UnwrittenRows::new(label, header, names, counted);
+            for (at, (target, deps, join)) in rows.into_iter().enumerate() {
+                if at & 0xffff == 0 {
+                    super::check_cancel(cancel)?;
+                }
+                handed.row(target, &deps, join, &nm)?;
+            }
+            for (target, deps, _) in structure_rows {
+                handed.row(target, &deps, true, &nm)?;
+            }
+            *unwritten = Some(handed);
+            return Ok(counted);
+        }
+        GraphRowsTo::Nowhere => return Ok(counted),
+    };
+    // A collision on the staging name is a leftover from a dead
+    // process; it is refused, never truncated.
+    let mut w = artifact_writer(path)?;
     writeln!(w, "{}", serde_json::to_string(&header)?)?;
     if let Some(options) = parallel {
         if let Some(cache) = &name_cache {
@@ -3671,7 +3925,7 @@ fn write_full_graph(
         w.write_all(b"\n")?;
     }
     finish_artifact(w)?;
-    Ok((rows.len() + structure_rows.len(), edges))
+    Ok(counted)
 }
 
 #[cfg(test)]
@@ -3719,6 +3973,60 @@ mod parallel_emit_tests {
             key_to_idx: &key_to_idx,
             names: &["producer", "other", "consumer"],
         };
+        // A caller that has said stop is heeded while the graph is worked out: where the
+        // actions' dependencies are resolved, and where the sets' are.
+        let no_deps = || DepRec {
+            span_ids: vec![],
+            keys: vec![],
+            tsets: vec![],
+        };
+        let one_set = || {
+            FxHashMap::from_iter([(
+                7,
+                TsetDef {
+                    own_keys: vec![],
+                    own_span_ids: vec![],
+                    child_ids: vec![],
+                    contents_omitted: false,
+                },
+            )])
+        };
+        // a capture of structure alone names its sets though no action refers to them
+        let structure_alone = json!({"structure": {}});
+        let no_names = GraphCtx {
+            names: &[],
+            dep_capture: &structure_alone,
+            ..ctx
+        };
+        let sets_only = || (&no_names, Vec::new(), one_set());
+        let actions_only = || {
+            (
+                &ctx,
+                vec![no_deps(), no_deps(), no_deps()],
+                FxHashMap::default(),
+            )
+        };
+        for stopped in [false, true] {
+            for (nth, (ctx, deps, defs)) in [actions_only(), sets_only()].into_iter().enumerate() {
+                let cancel = AtomicBool::new(stopped);
+                let result = write_full_graph(
+                    ctx,
+                    deps,
+                    defs,
+                    FxHashMap::default(),
+                    FxHashMap::default(),
+                    GraphRowsTo::Nowhere,
+                    &mut Vec::new(),
+                    Some(&cancel),
+                );
+                let said = result.map_err(|error| error.to_string());
+                if stopped {
+                    assert_eq!(said, Err("ingestion cancelled".to_owned()), "case {nth}");
+                } else {
+                    assert_eq!(said, Ok(([3, 1][nth], 0)), "case {nth}");
+                }
+            }
+        }
         // Fixed golden for the pre-dedup ordering, independent of the trace
         // stamp (unknown exits intentionally change trace serialization).
         let expected = concat!(
@@ -3779,9 +4087,9 @@ mod parallel_emit_tests {
                     defs,
                     FxHashMap::default(),
                     aliases,
-                    &staged.write_to,
+                    GraphRowsTo::File(&staged.write_to, parallel),
                     &mut warnings,
-                    parallel,
+                    None,
                 )
                 .expect("resolved graph should emit");
                 assert_eq!((nodes, edges), (5, 5));
@@ -3973,9 +4281,9 @@ mod parallel_emit_tests {
                 tset_defs,
                 structures,
                 aliases,
-                &staged.write_to,
+                GraphRowsTo::File(&staged.write_to, parallel),
                 &mut warnings,
-                parallel,
+                None,
             )
             .expect("graph should emit");
             std::fs::read(&staged.write_to).expect("should read graph")
@@ -4058,6 +4366,64 @@ mod parallel_emit_tests {
             workers,
             records_per_job,
             chunk_bytes,
+        }
+    }
+
+    #[test]
+    fn rows_stop_at_the_next_job_once_the_caller_says_stop() {
+        // 40 rows in jobs of 5, made by the caller alone and by three workers
+        for workers in [0, 3] {
+            let cancel = AtomicBool::new(false);
+            let mut taken = Vec::new();
+            let result = make_records(
+                40,
+                // every row a chunk of its own
+                options(workers, 5, 1),
+                b"\n",
+                &|row, bytes| {
+                    bytes.extend_from_slice(row.to_string().as_bytes());
+                    Ok(())
+                },
+                &|chunk| Ok(String::from_utf8(chunk)?),
+                &mut |chunk: String| {
+                    taken.extend(chunk.lines().map(str::to_owned));
+                    // the caller says stop in the middle of the third job
+                    if taken.len() >= 12 {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                },
+                Some(&cancel),
+            );
+            let error = result.expect_err("should stop");
+            assert_eq!(
+                error.to_string(),
+                "ingestion cancelled",
+                "{workers} workers"
+            );
+            // the job that was being taken is finished, in order, and no other is begun
+            let expected: Vec<String> = (0..15).map(|row| row.to_string()).collect();
+            assert_eq!(taken, expected, "{workers} workers");
+
+            // and a caller that never says stop gets every row
+            let mut all = 0;
+            let stats = make_records(
+                40,
+                options(workers, 5, 1 << 10),
+                b"\n",
+                &|row, bytes| {
+                    bytes.extend_from_slice(row.to_string().as_bytes());
+                    Ok(())
+                },
+                &Ok,
+                &mut |chunk: Vec<u8>| {
+                    all += chunk.iter().filter(|byte| **byte == b'\n').count();
+                    Ok(())
+                },
+                Some(&AtomicBool::new(false)),
+            )
+            .expect("should make every row");
+            assert_eq!((all, stats.records), (40, 40), "{workers} workers");
         }
     }
 

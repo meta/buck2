@@ -25,9 +25,10 @@ size/time limits and process cleanup; a generic shell executor is not needed.
 
 `retrace::loading::load` is the one function that makes a build ready for the
 analyses; `--json`, `--stats` and `--summary` go through it. A Rust program that
-links the `retrace` library gives it a request (a converted trace, or an event
-log and the directory to convert it into; where the dependency graph comes
-from; which run; whether the per-action table is wanted) and gets back the
+links the `retrace` library gives it a request (a converted trace, an event
+log and the directory to convert it into, or an event log to read in one pass
+with nothing written; where the dependency graph comes from; which run; whether
+the per-action table is wanted) and gets back the
 trace, the graph where one can be used, and the table, or the reason there is
 none. From there `analyses::Facts::for_run` and `export::export` give what
 `--json` prints. `load` prints nothing itself: status lines and warnings are

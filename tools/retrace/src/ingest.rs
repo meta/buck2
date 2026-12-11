@@ -45,6 +45,7 @@ pub mod scan;
 mod stamp;
 pub mod store;
 pub mod testlog;
+pub(crate) mod unwritten;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -481,19 +482,7 @@ fn run_with_cache(
     // A failed cache probe must not prevent normal ingestion. In particular,
     // a missing receipt from an older version is not proof of an equivalent
     // capture merely because the output names contain the same build UUID.
-    let id = trace_id(&log).map_err(|e| {
-        anyhow::anyhow!(
-            "{}: cannot read the invocation header; the log may be truncated before its \
-         first complete record or use an unsupported encoding: {e:#}",
-            log.path().display()
-        )
-    })?;
-    if let Source::TraceId(requested) = source {
-        anyhow::ensure!(
-            id.eq_ignore_ascii_case(requested),
-            "requested build {requested}, but the event log contains build {id}"
-        );
-    }
+    let id = command_of(&log, source)?;
     let writer_lock = match early_lock {
         Some(lock) => lock,
         None => WriterLock::acquire(out_dir, &id, "ingest", cancel)?,
@@ -576,6 +565,7 @@ fn run_with_cache(
         phases,
         &emitted_capture,
         Some(&execution_info),
+        cancel,
     )?;
     check_cancel(cancel)?;
     let mut status_lines = summary.status_lines;
@@ -617,36 +607,13 @@ fn run_with_cache(
             Err(e) => return Err(anyhow::anyhow!("{}: {e}", graph_path.display())),
         }
     }
-    match incomplete {
-        None => {}
-        Some(scan::Incomplete::NoResult) => status_lines.push(
-            "note: the log ends early (cancelled or still-running build); \
-             counts cover what was recorded"
-                .to_owned(),
-        ),
-        Some(scan::Incomplete::Undecodable { records, error }) => {
-            warnings.push(format!(
-                "the log stopped decoding {records} records in: {error}"
-            ));
-            warnings.push(
-                "Only the readable prefix is shown. A writer interrupted within a record, \
-                 damaged bytes, or an unsupported encoding can produce this error; the \
-                 log alone does not establish which occurred."
-                    .to_owned(),
-            );
-        }
-    }
-    // the console says what the artifacts record
-    for p in summary.dep_capture.problems() {
-        status_lines.push(format!("capture: {p}"));
-    }
-    if summary.outcome == crate::types::Outcome::Unknown {
-        status_lines.push(
-            "command outcome: unknown (the retained completion evidence does not establish \
-             success or failure)"
-                .to_owned(),
-        );
-    }
+    say_of_the_log(
+        incomplete,
+        &summary.dep_capture,
+        summary.outcome,
+        &mut status_lines,
+        &mut warnings,
+    );
     let mut out = IngestOutput {
         trace_path,
         graph_path,
@@ -686,6 +653,67 @@ fn run_with_cache(
         );
     }
     Ok(held(out, &writer_lock))
+}
+
+/// What a conversion says of its log beyond what the emission said: that the log is short
+/// of the whole build, what its dependency capture lacks, and that it does not say how the
+/// command ended.
+fn say_of_the_log(
+    incomplete: Option<scan::Incomplete>,
+    dep_capture: &crate::types::CaptureState,
+    outcome: crate::types::Outcome,
+    status_lines: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match incomplete {
+        None => {}
+        Some(scan::Incomplete::NoResult) => status_lines.push(
+            "note: the log ends early (cancelled or still-running build); \
+             counts cover what was recorded"
+                .to_owned(),
+        ),
+        Some(scan::Incomplete::Undecodable { records, error }) => {
+            warnings.push(format!(
+                "the log stopped decoding {records} records in: {error}"
+            ));
+            warnings.push(
+                "Only the readable prefix is shown. A writer interrupted within a record, \
+                 damaged bytes, or an unsupported encoding can produce this error; the \
+                 log alone does not establish which occurred."
+                    .to_owned(),
+            );
+        }
+    }
+    // the console says what the artifacts record
+    for p in dep_capture.problems() {
+        status_lines.push(format!("capture: {p}"));
+    }
+    if outcome == crate::types::Outcome::Unknown {
+        status_lines.push(
+            "command outcome: unknown (the retained completion evidence does not establish \
+             success or failure)"
+                .to_owned(),
+        );
+    }
+}
+
+/// The Command ID in the header of `log`, which has to be the one `source` asks for where
+/// it asks for one.
+fn command_of(log: &EventLogPathBuf, source: &Source) -> anyhow::Result<String> {
+    let id = trace_id(log).map_err(|e| {
+        anyhow::anyhow!(
+            "{}: cannot read the invocation header; the log may be truncated before its \
+         first complete record or use an unsupported encoding: {e:#}",
+            log.path().display()
+        )
+    })?;
+    if let Source::TraceId(requested) = source {
+        anyhow::ensure!(
+            id.eq_ignore_ascii_case(requested),
+            "requested build {requested}, but the event log contains build {id}"
+        );
+    }
+    Ok(id)
 }
 
 /// Read only the Invocation frame, before the event stream is decoded.
@@ -815,6 +843,8 @@ pub fn outcome(log: &Path, cancel: &AtomicBool) -> anyhow::Result<crate::types::
     Ok(crate::types::Outcome::from_recorded_result(ending.result_outcome()).unwrap_or_default())
 }
 
+/// The log that `source` names. Where it is not on this machine it is fetched into
+/// `out_dir`, if `fetch` allows that.
 fn resolve(
     source: &Source,
     out_dir: &Path,
@@ -822,15 +852,42 @@ fn resolve(
     fetch: Fetch,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EventLogPathBuf> {
+    match local_log(source, from)? {
+        Local::Here(log) => Ok(log),
+        Local::Nowhere(id) => match fetch {
+            Fetch::Allowed => fetch_log(&id, out_dir, &none_here(from), cancel),
+            Fetch::LocalOnly => {
+                // what an earlier fetch left in the cache is on this machine
+                let fetched = out_dir.join(format!("{id}.pb.zst"));
+                anyhow::ensure!(
+                    fetched.is_file(),
+                    "Command ID {id} has no event log on this machine. {}",
+                    crate::drive::Refused(crate::drive::Outside::FetchLog)
+                );
+                infer(&fetched)
+            }
+        },
+    }
+}
+
+/// Whether the log of a command is on this machine.
+enum Local {
+    Here(EventLogPathBuf),
+    /// A command named by this ID has no log in the checkout: its log has to be downloaded.
+    Nowhere(String),
+}
+
+fn local_log(source: &Source, from: &Path) -> anyhow::Result<Local> {
     match source {
-        Source::Path(p) => infer(p),
+        Source::Path(p) => infer(p).map(Local::Here),
         Source::Last => {
             let dir = local_log_dir(from)?;
             let logs = buck2_event_log::file_names::get_local_logs(&dir)
                 .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-            logs.into_iter().next_back().ok_or_else(|| {
+            let last = logs.into_iter().next_back().ok_or_else(|| {
                 anyhow::anyhow!("no event logs under {dir}; run a build first, or pass a path")
-            })
+            })?;
+            Ok(Local::Here(last))
         }
         Source::TraceId(id) => {
             let trace_id = buck2_wrapper_common::invocation_id::TraceId::from_str(id)
@@ -842,23 +899,7 @@ fn resolve(
                     .ok()
                     .flatten()
             });
-            if let Some(log) = here {
-                return Ok(log);
-            }
-            let id = trace_id.to_string();
-            match fetch {
-                Fetch::Allowed => fetch_log(&id, out_dir, &none_here(from), cancel),
-                Fetch::LocalOnly => {
-                    // what an earlier fetch left in the cache is on this machine
-                    let fetched = out_dir.join(format!("{id}.pb.zst"));
-                    anyhow::ensure!(
-                        fetched.is_file(),
-                        "Command ID {id} has no event log on this machine. {}",
-                        crate::drive::Refused(crate::drive::Outside::FetchLog)
-                    );
-                    infer(&fetched)
-                }
-            }
+            Ok(here.map_or_else(|| Local::Nowhere(trace_id.to_string()), Local::Here))
         }
     }
 }
@@ -2055,6 +2096,7 @@ mod tests {
                 emit_phases,
                 &capture,
                 Some(&info),
+                None,
             )
             .unwrap();
             crate::execution::stamp(&execution.write_to, &run, &capture, &info).unwrap();

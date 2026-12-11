@@ -1916,3 +1916,306 @@ fn control_is_refused_where_no_window_opens() {
     let help = stdout(&run(&["--help"]));
     assert!(help.contains("--control") && help.contains("retrace ctl help"));
 }
+
+/// Runs the binary with a cache and a settings file of its own under `dir`, so that no run
+/// can reach the cache or the settings of whoever runs the tests, whatever its arguments.
+fn run_apart(dir: &std::path::Path, args: &[&str]) -> Output {
+    let settings = dir.join("settings-of-the-test.toml");
+    std::fs::write(&settings, "").unwrap();
+    run_env(
+        args,
+        &[
+            (
+                "XDG_CACHE_HOME",
+                &dir.join("xdg-cache").display().to_string(),
+            ),
+            ("RETRACE_CONFIG", &settings.display().to_string()),
+        ],
+    )
+}
+
+/// What a run printed, with what may differ between a build read in one pass and one read
+/// by way of converted files put aside: the names of the files or of the log, how long
+/// things took, and the lines that speak of the conversion itself.
+fn build_printed(o: &Output, places: &[String]) -> (Option<i32>, String, String) {
+    let plain = |text: String| {
+        let text = places.iter().fold(text, |text, place| {
+            // also as JSON writes it, with each `\` of a Windows path doubled
+            let quoted = format!("{place:?}");
+            text.replace(&quoted[1..quoted.len() - 1], "<the build>")
+                .replace(place, "<the build>")
+        });
+        text.lines()
+            .filter(|line| {
+                !line.starts_with("retrace: converting ")
+                    && !line.starts_with("retrace: reading the event log in one pass")
+                    && !line.contains("recorded command/output evidence")
+            })
+            .map(|line| {
+                // the summary's `load 0.05s`, `stitch 0.03s` and `chain  0.00s`
+                line.split(" | ")
+                    .map(|part| {
+                        let timed = ["load ", "stitch ", "chain "].iter().any(|what| {
+                            part.strip_prefix(what)
+                                .and_then(|rest| rest.trim_start().strip_suffix('s'))
+                                .is_some_and(|number| number.parse::<f64>().is_ok())
+                        });
+                        if timed { "<a time>" } else { part }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let out = stdout(o);
+    let out = match serde_json::from_str::<serde_json::Value>(&out) {
+        Ok(mut json) => {
+            json["health"]["data"]["parse_ms"].take();
+            json["health"]["data"]["index_ms"].take();
+            serde_json::to_string_pretty(&json).unwrap()
+        }
+        Err(_) => out,
+    };
+    (o.status.code(), plain(out), plain(stderr(o)))
+}
+
+#[test]
+fn no_cache_prints_what_the_converted_files_print_and_writes_nothing() {
+    use retrace::ingest::testlog;
+    let d = ingest_dir("no-cache-equal");
+    let room = |name: &str| {
+        let room = d.join(name);
+        std::fs::create_dir_all(&room).unwrap();
+        room
+    };
+    // a plain build, one of cache hits, one whose log is torn, one with no graph recorded,
+    // and a command that ran no action, with its phases and without
+    let logs = [
+        testlog::demo_log(&room("plain"), Some(1), true, true),
+        testlog::cache_hit_log(&room("cache-hits")),
+        testlog::torn_log_with_start_stamp(&room("torn"), 1),
+        testlog::demo_log(&room("no-graph"), None, false, true),
+        testlog::command_only_log(&room("command"), testlog::CommandOnlyResult::Success, true),
+        testlog::command_only_log(&room("failed"), testlog::CommandOnlyResult::Error, false),
+    ];
+    for log in &logs {
+        let room = log.parent().unwrap();
+        let log_arg = log.display().to_string();
+        let out = room.join("converted");
+        let out_flag = format!("--out={}", out.display());
+        // the cache is this test's own, and --no-cache has to leave it alone
+        std::fs::write(room.join("settings-of-the-test.toml"), "").unwrap();
+        let before: Vec<_> = std::fs::read_dir(room)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        for mode in [
+            &["--summary"][..],
+            &["--stats"],
+            &["--json", "--compact"],
+            &["--json=overview,critical-path", "--phases"],
+        ] {
+            let mut args = vec![log_arg.as_str(), "--no-cache"];
+            args.extend_from_slice(mode);
+            let once = run_apart(room, &args);
+            assert!(
+                stderr(&once).starts_with("retrace: reading the event log in one pass"),
+                "{}",
+                stderr(&once)
+            );
+            let after: Vec<_> = std::fs::read_dir(room)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(
+                after, before,
+                "{log_arg} {mode:?}: --no-cache wrote something"
+            );
+
+            let mut args = vec![log_arg.as_str(), out_flag.as_str()];
+            args.extend_from_slice(mode);
+            let cached = run_apart(room, &args);
+            let mut places: Vec<String> = std::fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().path().display().to_string())
+                .collect();
+            places.sort_by_key(|place| std::cmp::Reverse(place.len()));
+            places.push(log_arg.clone());
+            let (once, cached) = (
+                build_printed(&once, &places),
+                build_printed(&cached, &places),
+            );
+            assert_eq!(once.0, Some(0), "{log_arg} {mode:?}: {}", once.2);
+            assert!(once.1.len() > 40, "{log_arg} {mode:?} printed: {}", once.1);
+            assert_eq!(once, cached, "{log_arg} {mode:?}");
+            std::fs::remove_dir_all(&out).unwrap();
+        }
+    }
+
+    // A log that cannot be converted is refused with the same words and the same exit code.
+    let only_started = room("only-started");
+    let id = testlog::RUN_ID;
+    let log = only_started.join(format!("20261120-090000_build_{id}_events.pb"));
+    let start = testlog::Start {
+        args: &["buck2", "build", "//demo:lib"],
+        working_dir: "/repo",
+        at: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        user: None,
+    };
+    testlog::invocation_only_log(&log, id, &start);
+    let log_arg = log.display().to_string();
+    let out = only_started.join("converted");
+    let out_flag = format!("--out={}", out.display());
+    let places = [
+        out.join(format!("{id}-trace.json")).display().to_string(),
+        log_arg.clone(),
+    ];
+    let once = run_apart(&only_started, &[&log_arg, "--summary", "--no-cache"]);
+    let cached = run_apart(&only_started, &[&log_arg, "--summary", &out_flag]);
+    let (once, cached) = (
+        build_printed(&once, &places),
+        build_printed(&cached, &places),
+    );
+    assert_eq!(once.0, Some(2), "{}", once.2);
+    assert!(
+        once.2.contains("<the build>: no completed actions"),
+        "{}",
+        once.2
+    );
+    assert_eq!(once, cached);
+
+    // A limit on the input that the log is under and its converted trace is over refuses
+    // the build both ways.
+    let over = room("over-the-limit");
+    let log = testlog::many_actions_log(&over);
+    let log_arg = log.display().to_string();
+    let out_flag = format!("--out={}", over.join("converted").display());
+    let limit = std::fs::metadata(&log).unwrap().len() + 1;
+    let limit_flag = format!("--max-input-bytes={limit}");
+    for (way, said) in [
+        (
+            "--no-cache",
+            format!(": the trace is over the {limit} byte input cap"),
+        ),
+        (
+            out_flag.as_str(),
+            format!("bytes, over the {limit} byte input cap"),
+        ),
+    ] {
+        let o = run_apart(&over, &[&log_arg, "--summary", &limit_flag, way]);
+        assert_eq!(o.status.code(), Some(2), "{way}: {}", stderr(&o));
+        assert!(stderr(&o).contains(&said), "{way}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "", "{way}");
+        // and without the limit, the same build is read
+        let o = run_apart(&over, &[&log_arg, "--summary", way]);
+        assert_eq!(o.status.code(), Some(0), "{way}: {}", stderr(&o));
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn no_cache_prints_the_stamp_and_the_action_that_a_conversion_does() {
+    let d = ingest_dir("no-cache-stamp");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let log_arg = log.display().to_string();
+    let out_flag = format!("--out={}", d.join("converted").display());
+    let json = |args: &[&str]| {
+        let o = run_apart(&d, args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", stderr(&o));
+        serde_json::from_str::<serde_json::Value>(&stdout(&o)).unwrap()
+    };
+    // the stamp is of the log and of how it is converted, so it is the same one
+    let cached = json(&[&log_arg, "--json=overview", &out_flag]);
+    let once = json(&[&log_arg, "--json=overview", "--no-cache"]);
+    let stamp = once["trace"]["capture"].as_str().unwrap();
+    assert!(stamp.starts_with("retrace-v2-"), "{stamp}");
+    assert_eq!(once["trace"]["capture"], cached["trace"]["capture"]);
+    let with_phases = json(&[&log_arg, "--json=overview", "--no-cache", "--phases"]);
+    assert_ne!(with_phases["trace"]["capture"], once["trace"]["capture"]);
+    // what stands for a path is the log, as it was named
+    assert_eq!(once["trace"]["path"], log_arg.as_str());
+    assert_eq!(once["trace"]["graph"]["path"], log_arg.as_str());
+
+    // one action's detail, asked for by its name
+    let name = cached["trace"]["path"].as_str().unwrap();
+    let trace = std::fs::read_to_string(name).unwrap();
+    let row: serde_json::Value = trace
+        .lines()
+        .filter_map(|line| serde_json::from_str(line.trim_end_matches(',')).ok())
+        .find(|row: &serde_json::Value| row["ph"] == "X" && row["cat"] != "phase")
+        .expect("the trace has an action");
+    let action = format!("--action={}", row["name"].as_str().unwrap());
+    let cached = json(&[&log_arg, "--json=action-detail", &action, &out_flag]);
+    let once = json(&[&log_arg, "--json=action-detail", &action, "--no-cache"]);
+    assert_eq!(once["action_detail"]["status"], "available", "{once}");
+    assert_eq!(once["action_detail"], cached["action_detail"]);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn no_cache_refuses_what_it_cannot_do_and_says_why() {
+    let d = ingest_dir("no-cache-refused");
+    let log = retrace::ingest::testlog::demo_log(&d, Some(1), true, true);
+    let log_arg = log.display().to_string();
+    let out_flag = format!("--out={}", d.join("converted").display());
+    let graph_flag = format!("--graph={}", fixture("smoke-graph.json"));
+    let trace = fixture("smoke-trace.json");
+    // made before the listing, so that the two listings can be held equal
+    run_apart(&d, &["--version"]);
+    let before: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    for (args, why) in [
+        (
+            &[trace.as_str(), "--summary", "--no-cache"][..],
+            "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
+        ),
+        (
+            &[&log_arg, "--no-cache"],
+            "--no-cache needs --json, --stats or --summary; the window opens converted files",
+        ),
+        (
+            &[&log_arg, "--summary", "--no-cache", &out_flag],
+            "--no-cache writes no files, so --out has nothing to name; choose one of them",
+        ),
+        (
+            &[&log_arg, "--summary", "--no-cache", &graph_flag],
+            "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
+        ),
+        (
+            &[
+                &log_arg,
+                "--json=action-detail",
+                "--action=action:0",
+                "--no-cache",
+            ],
+            "--no-cache finds an action by its exact name (--action=<name>); action:N is a row number in a converted trace",
+        ),
+        (
+            &["ingest", &log_arg, "--no-cache"],
+            "unknown option --no-cache (see 'retrace --help')",
+        ),
+    ] {
+        let o = run_apart(&d, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stderr(&o));
+        assert_eq!(stderr(&o).trim_end(), format!("retrace: {why}"), "{args:?}");
+        assert_eq!(stdout(&o), "", "{args:?}");
+    }
+    let after: Vec<_> = std::fs::read_dir(&d)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(after, before, "a refusal converts nothing");
+
+    // every one of them is in --help
+    let help = stdout(&run_apart(&d, &["--help"]));
+    let said = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains("Not with a trace JSON, --out, --graph or --action=action:N"),
+        "{said}"
+    );
+    assert!(said.contains("For --json, --stats and --summary"), "{said}");
+    std::fs::remove_dir_all(&d).ok();
+}

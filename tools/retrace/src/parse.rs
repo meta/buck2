@@ -56,6 +56,11 @@ pub struct LoadOpts {
     /// smallest input slice worth its own decode thread; 0 keeps the
     /// 4 MiB default. Tests lower it so a KB-scale fixture still
     /// exercises the multi-chunk decode-and-merge path.
+    ///
+    /// For an event log that is read in one pass (`loading::Input::LogInOnePass`) there is
+    /// no input to slice: this is then about how many bytes of rows a thread makes and
+    /// reads at a time, where that is less than the usual 256 KiB. A larger value is the
+    /// usual size.
     pub min_chunk_bytes: usize,
 }
 
@@ -319,10 +324,12 @@ struct ProfileRow {
     len: usize,
 }
 
+/// What [`parse_chunk`] makes of one piece of a trace's text: whole rows, in their order.
 #[derive(Default)]
-struct ChunkOut {
-    /// `name`/`dir`/`why`/`run` hold CHUNK-LOCAL table ids; `off` is
-    /// already absolute (the chunk knows its base offset).
+pub(crate) struct ChunkOut {
+    /// `name`/`dir`/`why`/`run` hold CHUNK-LOCAL table ids. `off` is counted from the
+    /// start of the file for a chunk of one, which knows where in the file it starts;
+    /// for a chunk of text that is in no file it is the row's place in that text.
     acts: Vec<Act>,
     names: Vec<String>,
     dirs: Vec<String>,
@@ -335,6 +342,125 @@ struct ChunkOut {
     rejected_fields: usize,
     min_ts: i64,
     max_end: i64,
+}
+
+impl ChunkOut {
+    /// The chunk's action rows, in the order they were read.
+    pub(crate) fn acts(&self) -> &[Act] {
+        &self.acts
+    }
+
+    /// The name of one of the chunk's own action rows.
+    pub(crate) fn name(&self, act: &Act) -> &str {
+        &self.names[act.name as usize]
+    }
+
+    /// Whether a command profile is among the chunk's rows. Such a row is read again from
+    /// the chunk's text: see [`RowsRead::take`].
+    pub(crate) fn has_profiles(&self) -> bool {
+        !self.profile_rows.is_empty() || self.profile_limit_exceeded
+    }
+
+    /// Forgets where each row was in the chunk's text, for rows whose text is not kept.
+    pub(crate) fn forget_text(&mut self) {
+        for act in &mut self.acts {
+            (act.off, act.len) = (0, 0);
+        }
+    }
+}
+
+/// The rows of a trace that were read so far, from its start, and the command profiles
+/// among them.
+#[derive(Default)]
+pub(crate) struct RowsRead {
+    chunks: Vec<ChunkOut>,
+    actions: usize,
+    profiles: Profiles,
+    profile_bytes: usize,
+    profile_count: usize,
+}
+
+impl RowsRead {
+    /// Takes the rows that follow those taken so far. `batch` is what [`parse_chunk`] made
+    /// of `data`, piece by piece in order, each piece told that `data` starts `offset`
+    /// bytes into the text. The command profiles among the rows are read from `data` here:
+    /// a chunk only says where they are.
+    pub(crate) fn take(&mut self, data: &[u8], offset: usize, batch: Vec<ChunkOut>) {
+        self.profile_count += batch.iter().map(|c| c.profile_rows.len()).sum::<usize>();
+        self.profile_bytes = self.profile_bytes.saturating_add(
+            batch
+                .iter()
+                .flat_map(|c| &c.profile_rows)
+                .map(|r| r.len)
+                .sum::<usize>(),
+        );
+        if !self.profiles.unavailable {
+            let mut batch_profiles = if self.profile_count
+                <= crate::command_profile::MAX_PROFILE_RECORDS
+                && self.profile_bytes <= 32 << 20
+            {
+                read_profiles(data, offset, &batch)
+            } else {
+                Profiles::refused("command-profile metadata exceeds reader limits; profiles are unavailable, action rows are retained".to_owned())
+            };
+            if batch_profiles.unavailable {
+                self.profiles = batch_profiles;
+            } else {
+                self.profiles.rows.append(&mut batch_profiles.rows);
+                self.profiles.warnings.append(&mut batch_profiles.warnings);
+            }
+        }
+        self.actions += batch.iter().map(|c| c.acts.len()).sum::<usize>();
+        self.chunks.extend(batch);
+    }
+
+    /// How many action rows were taken so far. The next one is this far into the trace's
+    /// action rows, which is what [`KeptRow::seq`] counts.
+    pub(crate) fn actions(&self) -> usize {
+        self.actions
+    }
+}
+
+/// Reads a piece of a trace's text that is whole rows and is in no file. Each action row's
+/// `off` is its place in `text`.
+pub(crate) fn rows_of(text: &[u8]) -> ChunkOut {
+    parse_chunk(text, 0)
+}
+
+/// An action row that is kept as text for a trace that is in no file.
+pub(crate) struct KeptRow {
+    /// The row's place among the trace's action rows, counted from its first.
+    pub(crate) seq: u32,
+    /// The row's whole line.
+    pub(crate) text: Vec<u8>,
+}
+
+/// The trace of rows that were read where they were made, and are in no file. `label`
+/// stands where the path of a trace file would, and `kept` are the only rows that can be
+/// read again later.
+pub(crate) fn trace_of_unwritten_rows(
+    label: &str,
+    rows: RowsRead,
+    kept: Vec<KeptRow>,
+    made_ms: u128,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<Trace> {
+    let mut text = Vec::new();
+    let mut places = fxhash::FxHashMap::default();
+    for row in kept {
+        places.insert(row.seq, (text.len() as u64, row.text.len() as u32));
+        text.extend_from_slice(&row.text);
+    }
+    let source = TraceSource::kept(text);
+    let mut trace = trace_from_chunks(label, source, rows.chunks, rows.profiles, made_ms, check)?;
+    if !places.is_empty() {
+        for act in &mut trace.acts {
+            if let Some(&(off, len)) = places.get(&act.seq) {
+                (act.off, act.len) = (off, len);
+            }
+        }
+    }
+    Ok(trace)
 }
 
 fn parse_chunk(buf: &[u8], base_off: u64) -> ChunkOut {
@@ -901,11 +1027,8 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // oversized record may extend a batch, and is still checked by its reader.
     let batch_bytes = threads.clamp(1, 16) * BATCH_BYTES_PER_THREAD;
     let mut input = std::io::BufReader::with_capacity(1 << 20, source.reader());
-    let mut chunks = Vec::new();
-    let mut profiles = Profiles::default();
+    let mut rows = RowsRead::default();
     let mut offset = 0usize;
-    let mut profile_bytes = 0usize;
-    let mut profile_count = 0usize;
     // One buffer for every batch. It grows as the first batch is read, so a two-line trace
     // asks for no more than it holds; the batches after it are read into the same memory.
     let mut data = Vec::new();
@@ -992,31 +1115,8 @@ pub(crate) fn parse_opts_with_threads_cancellable(
                     .collect()
             })
         };
-        profile_count += batch.iter().map(|c| c.profile_rows.len()).sum::<usize>();
-        profile_bytes = profile_bytes.saturating_add(
-            batch
-                .iter()
-                .flat_map(|c| &c.profile_rows)
-                .map(|r| r.len)
-                .sum::<usize>(),
-        );
-        if !profiles.unavailable {
-            let mut batch_profiles = if profile_count <= crate::command_profile::MAX_PROFILE_RECORDS
-                && profile_bytes <= 32 << 20
-            {
-                read_profiles(&data, offset, &batch)
-            } else {
-                Profiles::refused("command-profile metadata exceeds reader limits; profiles are unavailable, action rows are retained".to_owned())
-            };
-            if batch_profiles.unavailable {
-                profiles = batch_profiles;
-            } else {
-                profiles.rows.append(&mut batch_profiles.rows);
-                profiles.warnings.append(&mut batch_profiles.warnings);
-            }
-        }
+        rows.take(&data, offset, batch);
         offset += data.len();
-        chunks.extend(batch);
         check()?;
     }
     let parse_ms = t0.elapsed().as_millis();
@@ -1025,7 +1125,7 @@ pub(crate) fn parse_opts_with_threads_cancellable(
     // Full parse wall time includes this release; the internal decode and
     // index stopwatches intentionally do not include its intervening cost.
     drop(data);
-    let trace = trace_from_chunks(path, source, chunks, profiles, parse_ms, &check)?;
+    let trace = trace_from_chunks(path, source, rows.chunks, rows.profiles, parse_ms, &check)?;
     trace
         .source
         .validate()

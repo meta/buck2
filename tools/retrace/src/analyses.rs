@@ -642,6 +642,28 @@ pub struct Extras {
     pub load_ms: u128,
 }
 
+impl EvArgs {
+    /// Gives every index this holds into `Extras::srcs` and `Extras::labels` its number in
+    /// other tables: `srcs[old]` and `labels[old]` are the new numbers. A field that holds
+    /// such an index has to be renumbered here.
+    fn renumber(&mut self, srcs: &[u32], labels: &[u32]) {
+        let src = |old: &mut u32| *old = srcs[*old as usize];
+        if let Some(old) = &mut self.src {
+            src(old);
+        }
+        for attempt in &mut self.attempts {
+            src(&mut attempt.status);
+        }
+        if let Some(cancelled) = &mut self.cancelled {
+            src(&mut cancelled.phase);
+        }
+        self.attempt_status.iter_mut().for_each(src);
+        if let Some(old) = &mut self.label {
+            *old = labels[*old as usize];
+        }
+    }
+}
+
 impl Extras {
     /// Missing second-pass data remains unknown, including for callers that
     /// deliberately build an action-only view without loading extras.
@@ -1199,9 +1221,291 @@ fn args_of_row(r: &JRow<'_>, name: &str, named: &mut Interned) -> (EvArgs, Optio
     (e, ty)
 }
 
+impl Interned {
+    /// The names in the order of their numbers.
+    fn into_tables(self) -> (Vec<String>, Vec<String>) {
+        let in_order = |named: FxHashMap<String, u32>| {
+            let mut names = vec![String::new(); named.len()];
+            for (name, number) in named {
+                names[number as usize] = name;
+            }
+            names
+        };
+        (in_order(self.srcs), in_order(self.labels))
+    }
+}
+
+/// What a read of a trace's rows for the analyses has gathered so far, apart from the
+/// per-action entries themselves, which go where the reader of the rows keeps them.
+#[derive(Default)]
+struct RowsForAnalyses {
+    named: Interned,
+    meta: Vec<MetaRec>,
+    /// action rows that gave an entry
+    seen: usize,
+    rejected_fields: usize,
+    numeric_total: i128,
+}
+
+const COUNTERS_OUT_OF_RANGE: &str =
+    "recorded counters exceed the supported aggregate arithmetic range";
+
+impl RowsForAnalyses {
+    /// The counters read so far add up to more than the analyses' arithmetic holds: the
+    /// whole read is refused.
+    fn out_of_range(&self) -> bool {
+        self.numeric_total > i128::from(i64::MAX / 1000)
+    }
+
+    /// Reads one line of a trace, `raw`. For the row of an action it gives the action's
+    /// entry and, where the row says, what kind of thing the action built; `place` is
+    /// asked which action the line is the row of, and its answer comes back with them.
+    ///
+    /// Bytes, not text: one line that is not UTF-8 must lose only itself.
+    fn line<P>(
+        &mut self,
+        raw: &[u8],
+        place: impl FnOnce() -> Option<P>,
+    ) -> Option<(P, EvArgs, Option<&'static str>)> {
+        let line = String::from_utf8_lossy(raw);
+        let s = line
+            .trim()
+            .trim_start_matches('\u{feff}')
+            .trim_end_matches(',');
+        if s.len() <= 2 || !s.starts_with('{') {
+            return None;
+        }
+        let mut repaired = None;
+        let parsed = match serde_json::from_str::<JRow>(s) {
+            Ok(row) => Ok(row),
+            Err(error) => {
+                repaired = crate::parse::repair_optional_args(s);
+                if let Some(repaired) = &repaired {
+                    // sanitize counts durable RE rejection markers, including
+                    // those the repair just added. Count every field once.
+                    self.rejected_fields += repaired.unmarked_rejections;
+                    serde_json::from_str::<JRow>(&repaired.text)
+                } else {
+                    Err(error)
+                }
+            }
+        };
+        let mut r = parsed.ok()?;
+        if let Some(row_args) = &mut r.args {
+            self.rejected_fields += row_args.sanitize(&mut self.numeric_total);
+        }
+        if self.out_of_range() {
+            return None;
+        }
+        if r.ph == Some("X") && r.ts.is_some() {
+            let place = place();
+            let (place, name) = place.zip(r.name.as_deref())?;
+            self.seen += 1;
+            let (entry, kind) = args_of_row(&r, name, &mut self.named);
+            return Some((place, entry, kind));
+        }
+        if r.ph == Some("M") && matches!(r.cat, Some("run" | "command-profile")) {
+            // The same text the row was parsed from, repaired if it needed to be.
+            let text = repaired.as_ref().map_or(s, |fixed| fixed.text.as_str());
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
+                self.meta.push(MetaRec {
+                    name: r.name.as_deref().unwrap_or("").to_owned(),
+                    ts: r.ts.unwrap_or(0),
+                    args: v.get("args").cloned().unwrap_or(serde_json::Value::Null),
+                });
+            }
+        }
+        None
+    }
+}
+
+/// What the analyses keep of one piece of a trace's text, read where the text was made.
+pub(crate) struct ChunkForAnalyses {
+    /// One entry for each action row of the piece, in the rows' order.
+    args: Vec<EvArgs>,
+    ty: Vec<&'static str>,
+    /// The piece's own tables, which its entries index.
+    srcs: Vec<String>,
+    labels: Vec<String>,
+    meta: Vec<MetaRec>,
+    seen: usize,
+    rejected_fields: usize,
+    numeric_total: i128,
+}
+
+/// Reads a piece of a trace's text, whole rows, for the analyses. `acts` are the action
+/// rows that the trace's own reader made of the same text, in order, each with its place
+/// in the text as its `off`.
+pub(crate) fn chunk_for_analyses(text: &[u8], acts: &[crate::types::Act]) -> ChunkForAnalyses {
+    let mut rows = RowsForAnalyses::default();
+    let mut args = vec![EvArgs::default(); acts.len()];
+    let mut ty = vec!["other"; acts.len()];
+    let mut next = 0;
+    let mut offset = 0u64;
+    for raw in text.split_inclusive(|byte| *byte == b'\n') {
+        let place = || {
+            while acts.get(next).is_some_and(|act| act.off < offset) {
+                next += 1;
+            }
+            acts.get(next)
+                .is_some_and(|act| act.off == offset)
+                .then_some(next)
+        };
+        if let Some((i, entry, kind)) = rows.line(raw, place) {
+            args[i] = entry;
+            if let Some(kind) = kind {
+                ty[i] = kind;
+            }
+        }
+        offset += raw.len() as u64;
+    }
+    let (srcs, labels) = rows.named.into_tables();
+    ChunkForAnalyses {
+        args,
+        ty,
+        srcs,
+        labels,
+        meta: rows.meta,
+        seen: rows.seen,
+        rejected_fields: rows.rejected_fields,
+        numeric_total: rows.numeric_total,
+    }
+}
+
+/// The per-action table of a trace whose rows are read piece by piece where they are made.
+/// The pieces are taken in the order of the trace's text, and the table is the one that a
+/// read of the same text from a file gives.
+pub(crate) struct ExtrasFromChunks {
+    started: std::time::Instant,
+    /// The entries in the order of the rows.
+    args: Vec<EvArgs>,
+    ty: Vec<&'static str>,
+    rows: RowsForAnalyses,
+}
+
+impl ExtrasFromChunks {
+    /// A table for a trace of `actions` action rows.
+    pub(crate) fn new(actions: usize) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            // At its full size from the start: a table that grew as the pieces came would
+            // be copied, twice its size in memory, again and again.
+            args: Vec::with_capacity(actions),
+            ty: Vec::with_capacity(actions),
+            rows: RowsForAnalyses::default(),
+        }
+    }
+
+    /// Takes the piece that follows those taken so far.
+    pub(crate) fn take(&mut self, mut chunk: ChunkForAnalyses) {
+        // A name gets the number it would have got had the pieces been read as one text:
+        // names first met in an earlier piece come first, and a piece numbers its own in
+        // the order it met them.
+        let numbers = |names: Vec<String>, known: &mut FxHashMap<String, u32>| -> Vec<u32> {
+            names
+                .into_iter()
+                .map(|name| {
+                    let next = known.len() as u32;
+                    *known.entry(name).or_insert(next)
+                })
+                .collect()
+        };
+        let srcs = numbers(chunk.srcs, &mut self.rows.named.srcs);
+        let labels = numbers(chunk.labels, &mut self.rows.named.labels);
+        for entry in &mut chunk.args {
+            entry.renumber(&srcs, &labels);
+        }
+        self.args.append(&mut chunk.args);
+        self.ty.append(&mut chunk.ty);
+        self.rows.meta.append(&mut chunk.meta);
+        self.rows.seen += chunk.seen;
+        self.rows.rejected_fields += chunk.rejected_fields;
+        self.rows.numeric_total += chunk.numeric_total;
+    }
+
+    /// The table for `tr`, the trace that was made of the same pieces.
+    pub(crate) fn finish(self, tr: &Trace) -> Extras {
+        let Self {
+            started,
+            mut args,
+            ty,
+            rows,
+        } = self;
+        let n = tr.acts.len();
+        let refused = if rows.out_of_range() {
+            Some(COUNTERS_OUT_OF_RANGE)
+        } else if args.len() != n || !each_row_once(tr) {
+            Some("the rows read for the analyses are not the rows of the trace")
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            // the table of a read that failed: nothing of any action
+            drop(args);
+            return Extras {
+                args: vec![EvArgs::default(); n],
+                srcs: Vec::new(),
+                labels: Vec::new(),
+                ty: vec!["other"; n],
+                meta: Vec::new(),
+                unmatched: n,
+                rejected_fields: 0,
+                source_error: Some(why.to_owned()),
+                load_ms: started.elapsed().as_millis(),
+            };
+        }
+        // The trace keeps its actions lane by lane; the entries are in the order of the
+        // rows. Each entry is moved to its action's place, in place: a second table of
+        // this size would be the largest thing in memory. Every row is some action's,
+        // once, so each walk comes back to where it began.
+        let mut placed = vec![false; n];
+        for start in 0..n {
+            if placed[start] {
+                continue;
+            }
+            let mut at = start;
+            loop {
+                placed[at] = true;
+                let from = tr.acts[at].seq as usize;
+                if from == start {
+                    break;
+                }
+                args.swap(at, from);
+                at = from;
+            }
+        }
+        let ty = tr.acts.iter().map(|act| ty[act.seq as usize]).collect();
+        let (srcs, labels) = rows.named.into_tables();
+        Extras {
+            args,
+            srcs,
+            labels,
+            ty,
+            meta: rows.meta,
+            unmatched: n.saturating_sub(rows.seen),
+            rejected_fields: rows.rejected_fields,
+            source_error: None,
+            load_ms: started.elapsed().as_millis(),
+        }
+    }
+}
+
+/// Whether each row of the trace `tr` was read from is the row of one of its actions: their
+/// `seq` are the numbers from 0 up to how many there are, each once.
+fn each_row_once(tr: &Trace) -> bool {
+    let mut met = vec![false; tr.acts.len()];
+    tr.acts.iter().all(|act| {
+        met.get_mut(act.seq as usize)
+            .is_some_and(|met| !std::mem::replace(met, true))
+    })
+}
+
 /// Re-read the trace file for the analysis-only args. One sequential
 /// pass with a narrow serde struct; rows are matched to `Trace::acts`
 /// by the byte offset the first parse recorded.
+///
+/// A trace that is in no file was not read from one: its table is made while the trace is
+/// (`loading::load`), and asking here is refused in `Extras::source_error`.
 pub fn load_extras(tr: &Trace) -> Extras {
     load_extras_impl(tr, &|| false)
 }
@@ -1238,20 +1542,27 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
     };
     let mut args: Vec<EvArgs> = vec![EvArgs::default(); n];
     let mut ty: Vec<&'static str> = vec!["other"; n];
+    if !tr.rows_are_in_a_file() {
+        return failed(
+            args,
+            ty,
+            format!(
+                "{}: this build was loaded in one pass and has no trace file to read again; \
+                 the table the analyses need has to be asked for when the build is loaded",
+                tr.path
+            ),
+        );
+    }
     let f = match tr.source_reader() {
         Ok(f) => f,
         Err(e) => return failed(args, ty, format!("{e:#}")),
     };
-    let mut named = Interned::default();
-    let mut meta: Vec<MetaRec> = Vec::new();
+    let mut rows = RowsForAnalyses::default();
     let mut source_order = vec![0u32; n];
     for (i, a) in tr.acts.iter().enumerate() {
         source_order[a.seq as usize] = i as u32;
     }
     let mut next_action = 0;
-    let mut seen = 0usize;
-    let mut rejected_fields = 0usize;
-    let mut numeric_total = 0i128;
 
     let mut rd = std::io::BufReader::with_capacity(1 << 20, f);
     let mut raw: Vec<u8> = Vec::with_capacity(4096);
@@ -1261,99 +1572,45 @@ fn load_extras_impl(tr: &Trace, cancel: &dyn Fn() -> bool) -> Extras {
             return failed(args, ty, "analysis cancelled".to_owned());
         }
         raw.clear();
-        // Bytes, not read_line: one invalid-UTF-8 line must lose only
-        // itself, and only a byte read reports how far to advance the
-        // offset join past it.
+        // Only a byte read reports how far to advance the offset join past a line that
+        // is not UTF-8.
         let k = match rd.read_until(b'\n', &mut raw) {
             Ok(0) => break,
             Err(e) => return failed(args, ty, e.to_string()),
             Ok(k) => k,
         };
-        let line = String::from_utf8_lossy(&raw);
-        let s = line
-            .trim()
-            .trim_start_matches('\u{feff}')
-            .trim_end_matches(',');
-        if s.len() > 2 && s.starts_with('{') {
-            let mut repaired = None;
-            let parsed = match serde_json::from_str::<JRow>(s) {
-                Ok(row) => Ok(row),
-                Err(error) => {
-                    repaired = crate::parse::repair_optional_args(s);
-                    if let Some(repaired) = &repaired {
-                        // sanitize counts durable RE rejection markers, including
-                        // those the repair just added. Count every field once.
-                        rejected_fields += repaired.unmarked_rejections;
-                        serde_json::from_str::<JRow>(&repaired.text)
-                    } else {
-                        Err(error)
-                    }
-                }
-            };
-            if let Ok(mut r) = parsed {
-                if let Some(row_args) = &mut r.args {
-                    rejected_fields += row_args.sanitize(&mut numeric_total);
-                }
-                if numeric_total > i128::from(i64::MAX / 1000) {
-                    return failed(
-                        args,
-                        ty,
-                        "recorded counters exceed the supported aggregate arithmetic range"
-                            .to_owned(),
-                    );
-                }
-                if r.ph == Some("X") && r.ts.is_some() {
-                    while next_action < n
-                        && tr.acts[source_order[next_action] as usize].off < offset
-                    {
-                        next_action += 1;
-                    }
-                    let indexed = source_order
-                        .get(next_action)
-                        .filter(|&&i| tr.acts[i as usize].off == offset);
-                    if let (Some(&ai), Some(name)) = (indexed, r.name.as_deref()) {
-                        seen += 1;
-                        let i = ai as usize;
-                        let (e, kind) = args_of_row(&r, name, &mut named);
-                        if let Some(kind) = kind {
-                            ty[i] = kind;
-                        }
-                        args[i] = e;
-                    }
-                } else if r.ph == Some("M") && matches!(r.cat, Some("run" | "command-profile")) {
-                    // The same text the row was parsed from, repaired if it needed to be.
-                    let text = repaired.as_ref().map_or(s, |fixed| fixed.text.as_str());
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-                        meta.push(MetaRec {
-                            name: r.name.as_deref().unwrap_or("").to_owned(),
-                            ts: r.ts.unwrap_or(0),
-                            args: v.get("args").cloned().unwrap_or(serde_json::Value::Null),
-                        });
-                    }
-                }
+        let place = || {
+            while next_action < n && tr.acts[source_order[next_action] as usize].off < offset {
+                next_action += 1;
             }
+            source_order
+                .get(next_action)
+                .filter(|&&i| tr.acts[i as usize].off == offset)
+                .map(|&i| i as usize)
+        };
+        if let Some((i, entry, kind)) = rows.line(&raw, place) {
+            if let Some(kind) = kind {
+                ty[i] = kind;
+            }
+            args[i] = entry;
+        }
+        if rows.out_of_range() {
+            return failed(args, ty, COUNTERS_OUT_OF_RANGE.to_owned());
         }
         offset += k as u64;
     }
     if let Err(e) = tr.validate_source() {
         return failed(args, ty, format!("{e:#}"));
     }
-    let mut srcs = vec![String::new(); named.srcs.len()];
-    for (s, k) in named.srcs {
-        srcs[k as usize] = s;
-    }
-    let mut labels = vec![String::new(); named.labels.len()];
-    for (s, k) in named.labels {
-        labels[k as usize] = s;
-    }
+    let (srcs, labels) = rows.named.into_tables();
     Extras {
         args,
         srcs,
         labels,
         ty,
-        meta,
-        unmatched: n.saturating_sub(seen),
-        rejected_fields,
+        meta: rows.meta,
+        unmatched: n.saturating_sub(rows.seen),
+        rejected_fields: rows.rejected_fields,
         source_error: None,
         load_ms: t0.elapsed().as_millis(),
     }

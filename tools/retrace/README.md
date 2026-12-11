@@ -116,6 +116,7 @@ a start page, with a table of the checkout's recent commands to pick from:
     retrace                        # pick one of this checkout's recent commands
     retrace <trace-id>             # fetch, convert, open the window
     retrace BUILD.pb.zst --json=critical-path
+    retrace BUILD.pb.zst --stats --no-cache   # read once, write nothing
     retrace ingest --last --out=$DIR   # headless: for build pipelines
 
 The start page has a tile for each way to open a command. **Latest invocation** opens the
@@ -231,6 +232,20 @@ serializes publication and cache validation across processes, and a lock on the
 whole cache lets one retrace at a time remove from it. Publication still
 uses multiple renames; matching generation stamps detect interrupted writes.
 
+`--no-cache` reads an event log or a Command ID in one pass and writes nothing:
+no converted files are made, the cache is neither read nor added to, and the log
+is read again the next time. It is for `--json`, `--stats` and `--summary`, which
+print what they print from converted files, except that the build is called by
+its event log, there being no trace file to call it by. A log that has to be
+downloaded goes to a directory of its own under the system's temporary
+directory, which is removed as soon as the log has been read. A retrace that is
+killed leaves that directory behind; the next `--no-cache` run that downloads a
+log removes it. It is quicker than converting a log that will be looked at once,
+and slower than opening one that is already converted. It is refused with a
+trace JSON, with `--out=` and `--graph=`, with `--action=action:N` (an action's
+detail is asked for by its exact name), with `retrace ingest`, and for the
+window, which opens converted files. `docs/contract.md` says what may differ.
+
 Remote Command ID downloads and remote command-metadata lookup use Meta-only
 services and are disabled in open-source builds. Local logs, local Command ID
 resolution, recorded command/output evidence, and all offline analyses remain
@@ -303,8 +318,10 @@ trace and graph concurrently, then preserves the usual run/pairing checks
 before constructing the critical path. Graph-file generation checks guard
 against adopting a sidecar that changed during speculative loading. `--summary`,
 `--stats` and `--json` parse the two files concurrently too, and print what
-they print reading the trace first. The cache format and capture-quality rules
-are unchanged.
+they print reading the trace first. With `--no-cache` the threads that serialize
+the trace's rows read them too, each the rows it made, and the graph's rows go
+to the graph loader without being written. The cache format and capture-quality
+rules are unchanged.
 
 Worker counts adapt to available cores. The normal ceilings are four native
 decoders, twelve trace serializers, four graph serializers, sixteen graph

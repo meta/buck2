@@ -130,6 +130,16 @@ pub const SECTIONS: &[Section] = &[
             ),
             switch("--phases", "Print how long each conversion phase took"),
             with_details(
+                switch(
+                    "--no-cache",
+                    "Read an event log in one pass and write nothing",
+                ),
+                "Read an event log or a Command ID in one pass and write nothing: no converted \
+                 files are made, and the cache is neither read nor added to. For --json, --stats \
+                 and --summary, which print what they print without it. Not with a trace JSON, \
+                 --out, --graph or --action=action:N",
+            ),
+            with_details(
                 valued(
                     "--graph",
                     "=<PATH>",
@@ -160,7 +170,10 @@ pub const SECTIONS: &[Section] = &[
             with_details(
                 valued("--threads", "=<N>", "Trace-JSON parser workers"),
                 "Trace-JSON parser workers: 0 picks up to 16 within the available cores, 1 parses \
-                 inline. Converting an event log sizes its own pools. [default: 0]",
+                 inline. Converting an event log sizes its own pools. With --no-cache there is \
+                 no trace JSON: N is then the most threads that make and read the trace's rows \
+                 (twelve at most; 1 leaves them to the main thread), and the threads that \
+                 decode the event log are not counted. [default: 0]",
             ),
         ],
     },

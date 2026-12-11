@@ -632,6 +632,31 @@ fn main() {
                 })
         })
         .unwrap_or(retrace::sim::DEFAULT_CASCADE_STEPS);
+    if has("--no-cache") {
+        if ingest_source.is_none() {
+            refuse(
+                "--no-cache applies to event logs and Command IDs; a trace file is read as it is",
+            );
+        }
+        if !headless {
+            refuse(
+                "--no-cache needs --json, --stats or --summary; the window opens converted files",
+            );
+        }
+        if has("--out") {
+            refuse("--no-cache writes no files, so --out has nothing to name; choose one of them");
+        }
+        if has("--graph") {
+            refuse(
+                "--no-cache takes the dependency graph from the event log; --graph names a file to read instead",
+            );
+        }
+        if value("--action=").is_some_and(|action| action.starts_with("action:")) {
+            refuse(
+                "--no-cache finds an action by its exact name (--action=<name>); action:N is a row number in a converted trace",
+            );
+        }
+    }
     let no_extras = json_want.as_ref().is_some_and(|w| {
         !w.is_empty()
             && w.iter()
@@ -678,13 +703,25 @@ fn main() {
         Some(_) => std::env::current_dir().unwrap_or_else(|e| refuse(&format!("{e}"))),
         None => std::path::PathBuf::new(),
     };
+    if has("--no-cache") {
+        eprintln!(
+            "retrace: reading the event log in one pass (--no-cache): nothing is written, and nothing is kept for the next time"
+        );
+    }
     let request = loading::Request {
         input: match &ingest_source {
+            Some(source) if has("--no-cache") => loading::Input::LogInOnePass {
+                source,
+                from: &from,
+                phases: has("--phases"),
+                keep: value("--action="),
+            },
             Some(source) => loading::Input::Log {
                 source,
                 from: &from,
                 cache: &cache,
                 phases: has("--phases"),
+                cache_limit: config::cache_limit(),
             },
             None => loading::Input::Trace(&path),
         },
@@ -697,7 +734,6 @@ fn main() {
         run: value("--run="),
         repair_cycles: has("--repair-cycles"),
         limits: &opts,
-        cache_limit: config::cache_limit(),
         cancel: None,
     };
     // Status goes to stderr so that stdout stays what was asked for.

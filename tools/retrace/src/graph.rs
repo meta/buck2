@@ -1008,6 +1008,116 @@ fn parse_graph_header(path: &str, b: &[u8], meta: &mut Option<GraphMeta>) -> any
     Ok(true)
 }
 
+/// Where a row's dependencies end among all those read so far, as the row table keeps it.
+fn end_of_row(path: &str, dependencies: usize) -> anyhow::Result<u32> {
+    u32::try_from(dependencies).map_err(|_| {
+        anyhow::anyhow!(
+            "{path}: more than {} dependency edges — the CSR uses u32 offsets; \
+             this is far past any real build and almost certainly a corrupt file",
+            u32::MAX
+        )
+    })
+}
+
+/// The rows of a graph that is in no file, handed over by what would have written them.
+///
+/// It holds what a scan of the written file would have read: the header line as text, and
+/// the rows with their names numbered in the order the file would have shown them. The
+/// graph is then made by the second half of the loader, as for a file.
+pub(crate) struct UnwrittenRows {
+    path: String,
+    header: Vec<u8>,
+    scanned: GraphRows,
+    /// The loader's number for each of the writer's numbers that a row has shown.
+    numbers: Vec<u32>,
+    started: Instant,
+}
+
+impl UnwrittenRows {
+    const NOT_SHOWN: u32 = u32::MAX;
+
+    /// `path` stands where the path of the file would. `header` is the header line the
+    /// file would start with. The writer's numbers for its names are all below `names`,
+    /// and it has `rows` rows to give that hold `edges` dependencies between them.
+    pub(crate) fn new(
+        path: &str,
+        header: Vec<u8>,
+        names: usize,
+        (rows, edges): (usize, usize),
+    ) -> Self {
+        let mut scanned = GraphRows::new();
+        scanned.rows.t.reserve_exact(rows);
+        scanned.rows.j.reserve_exact(rows);
+        scanned.rows.off.reserve_exact(rows);
+        scanned.rows.deps.reserve_exact(edges);
+        Self {
+            path: path.to_owned(),
+            header,
+            scanned,
+            numbers: vec![Self::NOT_SHOWN; names],
+            started: Instant::now(),
+        }
+    }
+
+    fn number<'a>(&mut self, theirs: u32, name: &impl Fn(u32) -> &'a str) -> anyhow::Result<u32> {
+        let number = self
+            .numbers
+            .get_mut(theirs as usize)
+            .with_context(|| format!("{}: a row names a target that has no name", self.path))?;
+        if *number == Self::NOT_SHOWN {
+            // By name, as a scan of the file does: two of the writer's numbers that have
+            // one name are one target.
+            *number = self.scanned.it.get_or(name(theirs));
+        }
+        Ok(*number)
+    }
+
+    /// The row that follows those given so far: `target` depends on `dependencies`, in
+    /// that order, and is a join where `join` says so. `name` gives the name of one of the
+    /// writer's numbers.
+    pub(crate) fn row<'a>(
+        &mut self,
+        target: u32,
+        dependencies: &[u32],
+        join: bool,
+        name: &impl Fn(u32) -> &'a str,
+    ) -> anyhow::Result<()> {
+        // A row is written as `{"d":[...],"t":"..."}`, its dependencies before its target,
+        // and the names are numbered in the order the file shows them.
+        for &dependency in dependencies {
+            let number = self.number(dependency, name)?;
+            self.scanned.rows.deps.push(number);
+        }
+        let target = self.number(target, name)?;
+        self.scanned.rows.t.push(target);
+        self.scanned.rows.j.push(join);
+        let end = end_of_row(&self.path, self.scanned.rows.deps.len())?;
+        self.scanned.rows.off.push(end);
+        Ok(())
+    }
+
+    /// The graph, or why the rows do not make one: what loading the written file would
+    /// have given. `check` is asked now and then whether to go on.
+    pub(crate) fn into_graph<F: Fn() -> anyhow::Result<()>>(
+        mut self,
+        opts: GraphLoadOpts,
+        check: &F,
+    ) -> anyhow::Result<Graph> {
+        drop(self.numbers);
+        let is_header = parse_graph_header(&self.path, &self.header, &mut self.scanned.meta)?;
+        anyhow::ensure!(is_header, "{}: the graph's header is not JSON", self.path);
+        graph_from_rows(
+            &self.path,
+            self.scanned,
+            opts,
+            check,
+            // rows that were never text have no lines to drop
+            &mut |_, _| {},
+            self.started,
+        )
+    }
+}
+
 fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
     rd: &mut R,
     path: &str,
@@ -1106,14 +1216,7 @@ fn scan_rows_serial<R: BufRead, F: Fn() -> anyhow::Result<()>>(
                 rows.j.push(j_flag);
                 rows.deps.extend_from_slice(&dbuf);
                 rows.deps.extend_from_slice(&obuf);
-                let Ok(off) = u32::try_from(rows.deps.len()) else {
-                    anyhow::bail!(
-                        "{path}: more than {} dependency edges — the CSR uses u32 offsets; \
-                         this is far past any real build and almost certainly a corrupt file",
-                        u32::MAX
-                    );
-                };
-                rows.off.push(off);
+                rows.off.push(end_of_row(path, rows.deps.len())?);
             }
         }
     }
@@ -2307,5 +2410,129 @@ mod tests {
             Some(PathBuf::from(fixture("smoke-graph.jsonl")))
         );
         assert_eq!(sibling_graph_path("/tmp/nothing-here.json"), None);
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WrittenRow {
+        t: String,
+        d: Vec<String>,
+        #[serde(default)]
+        j: u8,
+    }
+
+    /// The header line and the rows of `text`, a graph file with no line that is not a row.
+    fn header_and_rows(text: &str) -> (&str, Vec<WrittenRow>) {
+        let mut lines = text.lines();
+        let header = lines.next().expect("a header line");
+        let rows = lines
+            .map(|line| serde_json::from_str(line).expect("a row"))
+            .collect();
+        (header, rows)
+    }
+
+    /// The graph of `rows`, handed over as what writes a graph hands them over.
+    fn handed_over(
+        path: &str,
+        header: &str,
+        rows: &[WrittenRow],
+        opts: GraphLoadOpts,
+    ) -> anyhow::Result<Graph> {
+        let header = header.as_bytes().to_vec();
+        // The writer's numbers are in an order of its own, and it has two for every name.
+        let mut names: Vec<&str> = rows
+            .iter()
+            .flat_map(|row| std::iter::once(&row.t).chain(&row.d))
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names.reverse();
+        let number = |name: &str, nth_use: usize| {
+            let at = names
+                .iter()
+                .position(|known| *known == name)
+                .expect("known");
+            (2 * at + nth_use % 2) as u32
+        };
+        let edges = rows.iter().map(|row| row.d.len()).sum();
+        let mut unwritten = UnwrittenRows::new(path, header, 2 * names.len(), (rows.len(), edges));
+        for (nth, row) in rows.iter().enumerate() {
+            let deps: Vec<u32> = row
+                .d
+                .iter()
+                .enumerate()
+                .map(|(at, name)| number(name, nth + at))
+                .collect();
+            unwritten.row(number(&row.t, nth), &deps, row.j == 1, &|theirs| {
+                names[theirs as usize / 2]
+            })?;
+        }
+        unwritten.into_graph(opts, &|| Ok(()))
+    }
+
+    #[test]
+    fn rows_handed_over_make_the_graph_that_the_file_of_them_makes() {
+        let repair = GraphLoadOpts {
+            repair_cycles: true,
+            ..Default::default()
+        };
+        let mut refused = 0;
+        for name in [
+            "smoke-graph.jsonl",
+            "chain-graph.jsonl",
+            "activity-graph.jsonl",
+            "partial-graph.jsonl",
+            "review-cycle-graph.jsonl",
+            "review-declared-missing-graph.jsonl",
+            "review-mismatched-run-graph.jsonl",
+        ] {
+            let text = std::fs::read_to_string(fixture(name)).expect("should read the fixture");
+            let (header, rows) = header_and_rows(&text);
+            // the file of these rows as a conversion writes it: each row's dependencies
+            // come before its target
+            let written: Vec<String> = std::iter::once(header.to_owned())
+                .chain(rows.iter().map(|row| {
+                    let d = serde_json::to_string(&row.d).expect("should print the names");
+                    let t = serde_json::to_string(&row.t).expect("should print the name");
+                    let j = if row.j == 1 { r#""j":1,"# } else { "" };
+                    format!(r#"{{"d":{d},{j}"t":{t}}}"#)
+                }))
+                .collect();
+            let path = crate::temp_path(&format!("handed-over-{name}"));
+            std::fs::write(&path, written.join("\n") + "\n").expect("should write the graph");
+            let path = path.to_string_lossy().into_owned();
+            for opts in [GraphLoadOpts::default(), repair] {
+                let said = |result: anyhow::Result<Graph>| {
+                    result
+                        .map(|mut graph| {
+                            graph.load_ms = 0;
+                            graph
+                        })
+                        .map_err(|error| format!("{error:#}"))
+                };
+                let from_file = said(load_graph_opts(&path, &opts));
+                let handed = said(handed_over(&path, header, &rows, opts));
+                assert_eq!(handed, from_file, "{name}, repair {}", opts.repair_cycles);
+                refused += usize::from(from_file.is_err());
+            }
+            std::fs::remove_file(path).expect("should remove the graph");
+        }
+        // a cycle is refused both ways, and repaired both ways
+        assert!(refused >= 1, "no fixture was refused");
+
+        // a number that the writer has no name for is refused, not read out of bounds
+        let mut unwritten =
+            UnwrittenRows::new("no-file", br#"{"graph":{"enc":2}}"#.to_vec(), 2, (1, 1));
+        let error = unwritten
+            .row(0, &[2], false, &|_| "a")
+            .expect_err("should refuse");
+        assert!(error.to_string().contains("has no name"), "{error:#}");
+        // and rows with no header make no graph
+        let headless = UnwrittenRows::new("no-file", b"not JSON".to_vec(), 0, (0, 0));
+        assert!(
+            headless
+                .into_graph(GraphLoadOpts::default(), &|| Ok(()))
+                .is_err()
+        );
     }
 }

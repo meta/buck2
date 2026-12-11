@@ -211,6 +211,11 @@ fn detail_record(f: &Facts, e: u32) -> anyhow::Result<Value> {
         a.len as usize <= MAX_DETAIL_RECORD_BYTES,
         "action record exceeds the {MAX_DETAIL_RECORD_BYTES}-byte detail limit"
     );
+    anyhow::ensure!(
+        f.tr.holds_row(a),
+        "this build was read in one pass, which keeps the whole row of one action only: the \
+         one that was asked for by name when the build was loaded"
+    );
     let mut reader = f.tr.source_reader()?;
     reader.seek(std::io::SeekFrom::Start(a.off))?;
     let mut bytes = vec![0; a.len as usize];

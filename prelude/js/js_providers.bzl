@@ -16,6 +16,11 @@ JsLibraryInfo = provider(
         # Output of the `library_files` action: the library's own transformed
         # files, before cross-library dependency resolution.
         "library_files": provider_field(Artifact | None, default = None),
+        # Lightweight module metadata index (file paths, haste IDs, package.json)
+        # emitted alongside `library_files` so reverse deps' `library_dependencies`
+        # actions only invalidate when a dep's module interface changes, not on
+        # implementation-only edits.
+        "module_index": provider_field(Artifact | None, default = None),
         "output": provider_field(Artifact | None, default = None),
         "transitive_outputs": provider_field(TransitiveOutputsTSet | None, default = None),
     },

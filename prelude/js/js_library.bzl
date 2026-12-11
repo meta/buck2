@@ -175,15 +175,20 @@ def _build_js_files(ctx: AnalysisContext, transform_profile: str, precomputed_js
 
     return all_output_paths
 
-def _build_library_files(ctx: AnalysisContext, transform_profile: str, flavors: list[str], js_files: list[Artifact]) -> Artifact:
+def _build_library_files(ctx: AnalysisContext, transform_profile: str, flavors: list[str], js_files: list[Artifact]) -> (Artifact, Artifact):
     output_path = ctx.actions.declare_output(
         "library-files-out/{}/library_files".format(transform_profile),
+        has_content_based_path = True,
+    )
+    module_index_path = ctx.actions.declare_output(
+        "library-files-out/{}/module_index".format(transform_profile),
         has_content_based_path = True,
     )
 
     job_args = {
         "command": "library-files",
         "flavors": flavors,
+        "moduleIndexFilePath": module_index_path.as_output(),
         "outputFilePath": output_path.as_output(),
         "platform": ctx.attrs._platform,
         "release": ctx.attrs._is_release,
@@ -211,7 +216,7 @@ def _build_library_files(ctx: AnalysisContext, transform_profile: str, flavors: 
         category = "library_files",
         has_content_based_path = True,
     )
-    return output_path
+    return (output_path, module_index_path)
 
 def _build_js_library(ctx: AnalysisContext, transform_profile: str, library_files: Artifact, flavors: list[str], dep_library_files: list[Artifact]) -> Artifact:
     output_path = ctx.actions.declare_output(
@@ -257,7 +262,7 @@ def js_library_impl(ctx: AnalysisContext) -> list[Provider]:
 
     for transform_profile in TRANSFORM_PROFILES:
         built_js_files = _build_js_files(ctx, transform_profile, precomputed_js_files)
-        library_files = _build_library_files(ctx, transform_profile, flavors, built_js_files)
+        library_files, module_index = _build_library_files(ctx, transform_profile, flavors, built_js_files)
 
         js_library_deps = dedupe(
             map_idx(
@@ -265,17 +270,18 @@ def js_library_impl(ctx: AnalysisContext) -> list[Provider]:
                 [dep[DefaultInfo].sub_targets[transform_profile] for dep in ctx.attrs.deps],
             )
         )
-        # Dependency resolution only needs each dep's own module map (file
-        # paths, haste IDs and package info), all of which is present in the
-        # dep's `library_files` output. Depending on that instead of the dep's
-        # resolved `.jslib` output keeps the depth of the action graph constant
-        # instead of proportional to the depth of the js_library target graph.
+        # Dependency resolution only needs each dep's module metadata (file
+        # paths, haste IDs, and package info), which is emitted separately as
+        # `module_index` without transformed JS code or source maps. Passing
+        # `module_index` instead of `library_files` keeps both the action graph
+        # depth constant and reverse deps' `library_dependencies` actions cached
+        # across implementation-only edits.
         js_library = _build_js_library(
             ctx,
             transform_profile,
             library_files,
             flavors,
-            [js_library_dep.library_files for js_library_dep in js_library_deps],
+            [js_library_dep.module_index or js_library_dep.library_files for js_library_dep in js_library_deps],
         )
 
         transitive_outputs = get_transitive_outputs(
@@ -288,6 +294,7 @@ def js_library_impl(ctx: AnalysisContext) -> list[Provider]:
             DefaultInfo(default_output = js_library),
             JsLibraryInfo(
                 library_files = library_files,
+                module_index = module_index,
                 output = js_library,
                 transitive_outputs = transitive_outputs,
             ),

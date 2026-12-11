@@ -226,6 +226,9 @@ struct CountingStorage {
     store_count: AtomicUsize,
     /// Set when an arc was already visible in the cache at the moment it was keyed.
     keyed_while_visible: AtomicBool,
+    /// Whether the ticket of a row says how many rows were stored up to it, in shard 0,
+    /// rather than that the row has committed.
+    queues: bool,
 }
 
 impl CountingStorage {
@@ -235,6 +238,15 @@ impl CountingStorage {
             fetch_count: AtomicUsize::new(0),
             store_count: AtomicUsize::new(0),
             keyed_while_visible: AtomicBool::new(false),
+            queues: false,
+        }
+    }
+
+    /// A storage whose rows commit when a frontier says so.
+    fn queueing(inner: Arc<dyn PagableStorage>) -> Self {
+        Self {
+            queues: true,
+            ..Self::new(inner)
         }
     }
 }
@@ -280,8 +292,12 @@ impl PagableStorage for CountingStorage {
     }
 
     fn store_data_ticketed(&self, data: PagableData) -> anyhow::Result<(DataKey, WriteTicket)> {
-        self.store_count.fetch_add(1, Ordering::SeqCst);
-        self.inner.store_data_ticketed(data)
+        let stored = self.store_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let (key, ticket) = self.inner.store_data_ticketed(data)?;
+        if self.queues {
+            return Ok((key, WriteTicket::new(0, stored as u64)));
+        }
+        Ok((key, ticket))
     }
 
     fn flush(&self) -> anyhow::Result<()> {
@@ -519,6 +535,56 @@ fn arc_a_cancelled_item_wrote_is_bindable() -> anyhow::Result<()> {
 }
 
 /// Pages out, on a thread of its own, an item that references `holder`.
+/// A page-out can start from the arcs of an earlier one that took many rows to write and
+/// whose rows committed. An item that references one of those does not write it again. It
+/// writes again an arc that took few rows, and one whose rows had not committed.
+#[test]
+fn page_out_from_kept_arcs_writes_small_and_uncommitted_arcs_again() -> anyhow::Result<()> {
+    let mem = InMemoryPagableStorage::new();
+    let storage = CountingStorage::queueing(mem.handle());
+    let finished = ArcSerCache::new();
+    let leaf = |content: u8| Arc::new(vec![content; 8]);
+    // Three rows each: the two arcs it holds, and its own.
+    let large: Arc<Vec<Arc<Vec<u8>>>> = Arc::new(vec![leaf(1), leaf(2)]);
+    let queued: Arc<Vec<Arc<Vec<u8>>>> = Arc::new(vec![leaf(3), leaf(4)]);
+    let small = leaf(5);
+    // An arc has a slot in the cache only if something else holds it as well.
+    let _others = (
+        [large.dupe(), large.dupe()],
+        [queued.dupe(), queued.dupe()],
+        [small.dupe(), small.dupe()],
+    );
+
+    page_out_item_ticketed(&storage, &finished, 0, &[&large, &small])?;
+    page_out_item_ticketed(&storage, &finished, 1, &[&queued])?;
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        9,
+        "the rows of `large`, `small` and the first item, then of `queued` and the second"
+    );
+
+    // The five rows of the first item have committed, and those of the second have not.
+    let committed = CommitFrontier::new(vec![6]);
+    let chunks = finished.into_slot_chunks(2).into_iter().map(|mut chunk| {
+        chunk.retain_covered_with_rows(&committed, 3);
+        chunk
+    });
+    let kept: ArcSerCache = chunks.collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "`large` alone took three rows that committed"
+    );
+
+    page_out_item_ticketed(&storage, &kept, 2, &[&large, &small, &queued])?;
+    assert_eq!(
+        storage.store_count.load(Ordering::SeqCst),
+        14,
+        "the item's row, the row of `small` and the three of `queued`"
+    );
+    Ok(())
+}
+
 fn page_out_holder_on_thread(
     storage: &Arc<CountingStorage>,
     finished: &Arc<ArcSerCache>,

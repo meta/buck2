@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -314,6 +315,40 @@ pub struct SlotChunk {
 impl SlotChunk {
     pub fn len(&self) -> usize {
         self.by_type.iter().map(|(_, slots)| slots.len()).sum()
+    }
+
+    /// Drops the slots, but for those of the arcs whose rows `frontier` covers and that took
+    /// at least `min_rows` rows to write: an arc's own row and the rows of the arcs below it,
+    /// where an arc that several point to counts for each of them.
+    ///
+    /// What is left of the chunks of a cache makes a cache again, and a page-out that starts
+    /// from that one does not write those arcs again. For the page-out after one that was
+    /// cancelled, which reaches what that one wrote: most of the arcs are small, and most of
+    /// the rows are below a few large ones.
+    ///
+    /// An arc that is kept stays allocated, also once nothing else holds it, until the cache
+    /// it goes to is dropped.
+    pub fn retain_covered_with_rows(&mut self, frontier: &CommitFrontier, min_rows: u32) {
+        for (_, slots) in &mut self.by_type {
+            slots.retain(|(_, slot)| {
+                slot.rows.load(Ordering::Relaxed) >= min_rows
+                    && matches!(slot.result.get(), Some(Some((_, ticket))) if frontier.covers(ticket))
+            });
+        }
+    }
+}
+
+impl FromIterator<SlotChunk> for ArcSerCache {
+    fn from_iter<I: IntoIterator<Item = SlotChunk>>(chunks: I) -> Self {
+        let cache = ArcSerCache::new();
+        let by_type = chunks.into_iter().flat_map(|chunk| chunk.by_type);
+        for (type_id, slots) in by_type.filter(|(_, slots)| !slots.is_empty()) {
+            let by_identity = cache.by_identity(type_id);
+            for (identity, slot) in slots {
+                by_identity.insert(identity, slot);
+            }
+        }
+        cache
     }
 }
 
@@ -915,6 +950,8 @@ struct Node {
     arcs: Vec<Option<DataKey>>,
     /// Covers the rows of the arcs written so far.
     ticket: WriteTicket,
+    /// What it took to write the arcs written so far (see [`ArcSerSlot::rows`]).
+    arc_rows: u32,
 }
 
 enum NodeKind {
@@ -963,12 +1000,13 @@ struct Waiting {
 }
 
 impl Waiting {
-    /// Takes the result of the node's arc number `arc`.
-    fn deliver(&self, arc: usize, result: Option<(DataKey, WriteTicket)>) {
+    /// Takes the result of the node's arc number `arc`, which took `rows` rows to write.
+    fn deliver(&self, arc: usize, result: Option<(DataKey, WriteTicket)>, rows: u32) {
         let mut node = self.node.lock();
         let node = node
             .as_mut()
             .expect("finished only once every arc has a result");
+        node.arc_rows = node.arc_rows.saturating_add(rows);
         if let Some((key, ticket)) = result {
             node.arcs[arc] = Some(key);
             node.ticket = node.ticket.join(ticket);
@@ -1004,6 +1042,7 @@ fn await_arcs(kind: NodeKind, data: Vec<u8>, slots: &[Arc<ArcSerSlot>], tasks: &
             data,
             arcs: vec![None; slots.len()],
             ticket: WriteTicket::DURABLE,
+            arc_rows: 0,
         })),
     });
     for (arc, slot) in slots.iter().enumerate() {
@@ -1021,7 +1060,7 @@ fn await_arcs(kind: NodeKind, data: Vec<u8>, slots: &[Arc<ArcSerSlot>], tasks: &
                 }
             }
         };
-        waiting.deliver(arc, result);
+        waiting.deliver(arc, result, slot.rows.load(Ordering::Relaxed));
     }
     if waiting.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
         tasks.push(Task::Finish(waiting));
@@ -1036,8 +1075,9 @@ fn complete(slot: &ArcSerSlot, result: Option<(DataKey, WriteTicket)>, tasks: &m
         let _ = slot.result.set(result);
         waiters.take()
     };
+    let rows = slot.rows.load(Ordering::Relaxed);
     for (waiting, arc) in waiters.into_iter().flat_map(|waiters| *waiters) {
-        waiting.deliver(arc, result);
+        waiting.deliver(arc, result, rows);
         if waiting.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             tasks.push(Task::Finish(waiting));
         }
@@ -1116,6 +1156,7 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                     data,
                     arcs,
                     ticket,
+                    arc_rows,
                 } = waiting.node.lock().take().expect("finished once");
                 let item = match &kind {
                     NodeKind::Arc { item, .. } | NodeKind::Item(item) => item,
@@ -1139,6 +1180,9 @@ fn run_tasks<S: PagableStorage + ?Sized>(
                             if arc.keeps_data_key() {
                                 cache.push_unbound((arc, key, ticket));
                             }
+                            // Before the result: whoever finds the result reads this.
+                            slot.rows
+                                .store(arc_rows.saturating_add(1), Ordering::Relaxed);
                         }
                         complete(&slot, written, tasks);
                     }
@@ -1185,6 +1229,10 @@ pub struct ArcSerSlot {
     /// arcs this is. Boxed: a page-out has tens of millions of slots, and few have a node
     /// waiting at a time.
     waiters: Mutex<Option<Box<Vec<(Arc<Waiting>, usize)>>>>,
+    /// How many rows it takes to write the arc where none of them is stored: its own, and
+    /// those of the arcs below it, an arc that several point to counted for each of them.
+    /// Zero until the arc is written, and for an arc whose row was there already.
+    rows: AtomicU32,
     /// Keeps the allocation, and so the identity this slot is keyed by, from being reused by
     /// another arc while the cache lives. `None` for a slot that is not in the cache.
     _keep: Option<Box<dyn WeakEraseDyn>>,
@@ -1196,6 +1244,7 @@ impl ArcSerSlot {
             claimed: AtomicBool::new(false),
             result: OnceCell::new(),
             waiters: Mutex::new(None),
+            rows: AtomicU32::new(0),
             _keep: keep,
         }
     }

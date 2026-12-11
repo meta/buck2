@@ -16,6 +16,10 @@ load("@prelude//:genrule_local_labels.bzl", "resolved_genrule_labels_require_loc
 _GENRULE_PREFER_LOCAL_LABELS = set([
     # Used for rules that just copy large files and will be faster to do locally
     "large_copy",
+    # Used for rules that often run longer than the remote execution
+    # platform's maximum action timeout: a remote attempt that times out spends
+    # the whole timeout without producing a result
+    "exceeds_re_timeout",
 ])
 
 def resolved_genrule_labels_prefer_local(labels: list[str]) -> bool:

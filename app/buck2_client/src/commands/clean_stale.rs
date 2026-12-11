@@ -214,7 +214,13 @@ impl StreamingCommand for CleanStaleCommand {
         if !self.dry_run {
             let paths = ctx.paths()?;
             let current = paths.unidaemon_key();
-            prune_exited_unidaemon_namespaces_to_completion(paths, current.as_ref()).await;
+            prune_exited_unidaemon_namespaces_to_completion(
+                ctx,
+                events_ctx,
+                paths,
+                current.as_ref(),
+            )
+            .await;
         }
 
         if let Some(message) = response.message {

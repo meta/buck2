@@ -73,7 +73,6 @@ use crate::daemon::client::BuckdClientConnector;
 use crate::daemon::client::BuckdLifecycleLock;
 use crate::daemon::client::kill;
 use crate::daemon::client::kill::hard_kill_until;
-use crate::daemon::client::namespaces::prune_exited_unidaemon_namespaces;
 use crate::daemon::client::tenant_slot::SlotOwner;
 use crate::daemon::client::tenant_slot::TenantProxy;
 use crate::daemon::client::tenant_slot::probe_slot;
@@ -1099,8 +1098,6 @@ impl BootstrapBuckdClient {
                                 response.materializer_state_identity;
                         }
                         paths.select_tenant_generation(response.generation);
-                        let current = paths.unidaemon_key();
-                        prune_exited_unidaemon_namespaces(paths, current.as_ref()).await;
                     }
                 }
                 Ok(client)

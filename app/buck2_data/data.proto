@@ -2335,6 +2335,9 @@ message CleanStaleResult {
     CLEANALL_COMMAND = 2;
     // The daemon's clean-stale schedule.
     DAEMON_SCHEDULE = 3;
+    // Exited shared-daemon namespace state pruning run by `buck2 clean`,
+    // `buck2 clean --stale`, or `buck2 killall`.
+    UNIDAEMON_EXITED_NAMESPACE_PRUNE = 4;
   }
 
   enum PolicyMode {

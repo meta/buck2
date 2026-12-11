@@ -289,7 +289,7 @@ impl BuckSubcommand for InnerCleanCommand {
         .await?;
         drop(guard);
 
-        prune_exited_unidaemon_namespaces_to_completion(paths, None).await;
+        prune_exited_unidaemon_namespaces_to_completion(&ctx, events_ctx, paths, None).await;
 
         ExitResult::success()
     }

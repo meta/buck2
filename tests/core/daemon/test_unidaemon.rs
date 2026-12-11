@@ -25,6 +25,7 @@ use buck2_e2e::process::Signal;
 use buck2_e2e::process::daemon_is_alive;
 use buck2_e2e::process::send_signal;
 use buck2_e2e::utils::file_id;
+use buck2_e2e::utils::filter_events;
 use buck2_e2e::utils::remove_output;
 use common_unidaemon::THIRTY_SECONDS;
 use common_unidaemon::assert_daemon_exits;
@@ -2134,7 +2135,11 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
     )?;
     let result = async {
         tenant.build(&["//:tenant_value"]).await?;
-        tenant.build(&["//:tenant_value"]).await?;
+        assert!(
+            sibling.exists(),
+            "connecting must not prune exited namespaces"
+        );
+        tenant.clean(&["--stale=7d"]).await?;
         assert!(!sibling.exists(), "the exited sibling namespace was pruned");
         anyhow::Ok(())
     }
@@ -2146,7 +2151,7 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
 }
 
 /// The state a shared daemon kept under its checkout, which it removes only when it exits
-/// normally, is removed on shared-daemon connects and by `buck2 clean` and `buck2 clean --stale`
+/// normally, is removed by `buck2 clean` and `buck2 clean --stale`
 /// once the namespace is judged exited: set aside under the namespace's lock, then removed. A
 /// namespace whose directory is already gone, removed by a client of another checkout, is found by
 /// the lifetime lock file it leaves under the home.
@@ -2160,7 +2165,32 @@ async fn test_unidaemon_exited_namespace_state_is_pruned(
     let state_root = tenant.cwd().join("buck-out").join("._buck2");
     let result = async {
         tenant.build(&["//:tenant_value"]).await?;
-        tenant.build(&["//:tenant_value"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "connecting must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(dir.exists(), "connecting must not remove {}", dir.display());
+        }
+
+        tenant.clean(&["--stale=7d", "--dry-run"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "clean --stale --dry-run must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(
+                dir.exists(),
+                "clean --stale --dry-run must not remove {}",
+                dir.display()
+            );
+        }
+        assert!(
+            unidaemon_prune_events(&tenant).await?.is_empty(),
+            "dry-run must not emit an exited-namespace prune event"
+        );
+
+        tenant.clean(&["--stale=7d"]).await?;
         assert!(
             !fixture.sibling.exists(),
             "the exited sibling namespace was pruned"
@@ -2168,7 +2198,7 @@ async fn test_unidaemon_exited_namespace_state_is_pruned(
         for dir in &fixture.left {
             assert!(!dir.exists(), "{} was set aside", dir.display());
         }
-        // Removed within the command's budget, which a few files do not exhaust.
+        // Removed to completion by the clean command.
         assert!(
             !fixture.exited_dir.exists(),
             "the state set aside was removed"
@@ -2184,6 +2214,13 @@ async fn test_unidaemon_exited_namespace_state_is_pruned(
         assert!(
             !fixture.unvisited_namespace.exists(),
             "a namespace with nothing to reclaim was not visited"
+        );
+        assert_unidaemon_prune_event(&tenant, 6, 6 * "an exited daemon's".len() as u64).await?;
+
+        tenant.clean(&["--stale=7d"]).await?;
+        assert!(
+            unidaemon_prune_events(&tenant).await?.is_empty(),
+            "a clean with no exited state must not emit a prune event"
         );
         anyhow::Ok(())
     }
@@ -2251,6 +2288,50 @@ async fn seed_exited_namespace_state(
     })
 }
 
+const UNIDAEMON_EXITED_NAMESPACE_PRUNE_ORIGIN: i64 = 4;
+
+async fn unidaemon_prune_events(buck: &Buck) -> anyhow::Result<Vec<Value>> {
+    let results = filter_events(
+        buck,
+        &["Event", "data", "Instant", "data", "CleanStaleResult"],
+    )
+    .await?;
+    Ok(results
+        .into_iter()
+        .filter(|event| event["origin"].as_i64() == Some(UNIDAEMON_EXITED_NAMESPACE_PRUNE_ORIGIN))
+        .collect())
+}
+
+async fn assert_unidaemon_prune_event(
+    buck: &Buck,
+    expected_artifacts: u64,
+    expected_bytes: u64,
+) -> anyhow::Result<()> {
+    let events = unidaemon_prune_events(buck).await?;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event["kind"].as_i64(), Some(0), "{event}");
+    assert!(event.get("error").is_some_and(Value::is_null), "{event}");
+    assert!(
+        event["command_uuid"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{event}"
+    );
+    let stats = &event["stats"];
+    assert_eq!(
+        stats["cleaned_artifact_count"].as_u64(),
+        Some(expected_artifacts),
+        "{stats}"
+    );
+    assert_eq!(
+        stats["cleaned_bytes"].as_u64(),
+        Some(expected_bytes),
+        "{stats}"
+    );
+    Ok(())
+}
+
 /// An unshared `buck2 clean --stale` removes exited shared-daemon namespaces and their leftover
 /// state under its checkout, while ordinary connects and `--dry-run` leave them untouched and a
 /// live shared daemon's state is preserved.
@@ -2301,6 +2382,10 @@ async fn test_unshared_clean_stale_prunes_exited_unidaemon_namespace_state(
         for dir in &fixture.left {
             assert!(dir.exists(), "--dry-run must not remove {}", dir.display());
         }
+        assert!(
+            unidaemon_prune_events(&unshared).await?.is_empty(),
+            "dry-run must not emit an exited-namespace prune event"
+        );
 
         unshared.clean(&["--stale=7d"]).await?;
 
@@ -2328,6 +2413,7 @@ async fn test_unshared_clean_stale_prunes_exited_unidaemon_namespace_state(
             "the live shared daemon's state was left alone"
         );
         assert_eq!(daemon_pid(&live_shared).await?, live_daemon_pid);
+        assert_unidaemon_prune_event(&unshared, 6, 6 * "an exited daemon's".len() as u64).await?;
         anyhow::Ok(())
     }
     .await;

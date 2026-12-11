@@ -14,6 +14,8 @@
 //! under their own checkout, once the namespace is safely judged dead.
 
 use std::time::Duration;
+use std::time::Instant;
+use std::time::SystemTime;
 
 use buck2_common::daemon_compatibility::DaemonCompatibilityKey;
 use buck2_common::daemon_dir::DaemonDir;
@@ -21,45 +23,46 @@ use buck2_common::invocation_paths::InvocationPaths;
 use buck2_common::invocation_paths::UNIDAEMON_LIFETIME_LOCK_SUFFIX;
 use buck2_common::invocation_paths::UNIDAEMON_NAMESPACES_DIR;
 use buck2_common::invocation_paths::UnidaemonLifetimeLock;
+use buck2_data::CleanStaleResult;
+use buck2_data::CleanStaleResultKind;
+use buck2_data::CleanStaleStats;
+use buck2_data::clean_stale_result::FailurePhase;
+use buck2_data::clean_stale_result::Origin;
 use buck2_error::BuckErrorOptionContext;
+use buck2_events::BuckEvent;
+use buck2_events::daemon_id::DaemonId;
+use buck2_events::sink::remote::ScribeConfig;
+use buck2_events::sink::remote::new_remote_event_sink_if_enabled;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
+use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
+use buck2_wrapper_common::invocation_id::TraceId;
+use dupe::Dupe;
+use fbinit::FacebookInit;
 
+use crate::client_ctx::ClientCommandContext;
 use crate::daemon::client::BuckdLifecycleLock;
 use crate::daemon::client::connect::BuckdProcessInfo;
+use crate::events_ctx::EventsCtx;
 use crate::startup_deadline::StartupDeadline;
 
-/// How long a command waits on the removal of exited namespaces' state before going on without
-/// it. A stash may be large; what is left is removed by the next command here.
-const EXITED_STATE_REMOVAL_BUDGET: Duration = Duration::from_secs(1);
-
 /// Removes the namespace directories of shared daemons that have exited, except `keep`, and the
-/// state daemons of those namespaces kept under this checkout. Housekeeping: nothing the caller
-/// depends on is in them, so a namespace it cannot judge or remove is left in place.
-pub async fn prune_exited_unidaemon_namespaces(
-    paths: &InvocationPaths,
-    keep: Option<&DaemonCompatibilityKey>,
-) {
-    prune_exited_unidaemon_namespaces_impl(paths, keep, Some(EXITED_STATE_REMOVAL_BUDGET)).await;
-}
-
-/// Like `prune_exited_unidaemon_namespaces`, but removes exited namespaces' state to completion
-/// rather than within `EXITED_STATE_REMOVAL_BUDGET`. For `clean` and `clean --stale`, which exist
-/// to reclaim disk and have no daemon startup to keep fast.
+/// state daemons of those namespaces kept under this checkout, to completion. Housekeeping:
+/// nothing the caller depends on is in them, so a namespace it cannot judge or remove is left
+/// in place. For `clean`, `clean --stale`, and `killall`, which exist to reclaim disk and have
+/// no daemon startup to keep fast.
+///
+/// When exited checkout state was reclaimed or failed to remove, emits a best-effort
+/// `CleanStaleResult` event with `Origin::UnidaemonExitedNamespacePrune`.
 pub async fn prune_exited_unidaemon_namespaces_to_completion(
+    ctx: &ClientCommandContext<'_>,
+    events_ctx: &mut EventsCtx,
     paths: &InvocationPaths,
     keep: Option<&DaemonCompatibilityKey>,
 ) {
-    prune_exited_unidaemon_namespaces_impl(paths, keep, None).await;
-}
-
-async fn prune_exited_unidaemon_namespaces_impl(
-    paths: &InvocationPaths,
-    keep: Option<&DaemonCompatibilityKey>,
-    removal_budget: Option<Duration>,
-) {
+    let start_time = Instant::now();
     let Ok(root) = paths
         .roots
         .common_buckd_dir()
@@ -112,35 +115,155 @@ async fn prune_exited_unidaemon_namespaces_impl(
             tracing::debug!("Left unidaemon namespace `{key}` in place: {error:#}");
         }
     }
-    remove_exited_namespace_state(paths, removal_budget).await;
+    let Some((stats, error)) = remove_exited_namespace_state_with_stats(paths, start_time).await
+    else {
+        return;
+    };
+    let result = build_clean_stale_result(&ctx.trace_id, stats, error);
+    if let Err(error) = events_ctx
+        .instant_event(ctx.trace_id.dupe(), result.clone())
+        .await
+    {
+        tracing::debug!("Failed to record exited namespace prune event: {error:#}");
+    }
+    send_clean_stale_result_to_scribe(ctx.fbinit(), &ctx.trace_id, result).await;
 }
 
-/// Removes what `set_aside_namespace_state` left: this command's and earlier ones'. With a
-/// budget, what is left is removed by the next command here.
-async fn remove_exited_namespace_state(paths: &InvocationPaths, removal_budget: Option<Duration>) {
+fn build_clean_stale_result(
+    trace_id: &TraceId,
+    stats: CleanStaleStats,
+    error: Option<buck2_error::Error>,
+) -> CleanStaleResult {
+    let (kind, failure_phase, error) = match error {
+        None => (CleanStaleResultKind::Finished, FailurePhase::None, None),
+        Some(err) => (
+            CleanStaleResultKind::Failed,
+            FailurePhase::Clean,
+            Some((&err).into()),
+        ),
+    };
+    CleanStaleResult {
+        metadata: buck2_events::metadata::collect(&DaemonId::null()),
+        kind: kind.into(),
+        error,
+        stats: Some(stats),
+        command_uuid: Some(trace_id.to_string()),
+        failure_phase: failure_phase.into(),
+        origin: Origin::UnidaemonExitedNamespacePrune.into(),
+        ..Default::default()
+    }
+}
+
+async fn send_clean_stale_result_to_scribe(
+    fb: FacebookInit,
+    trace_id: &TraceId,
+    result: CleanStaleResult,
+) {
+    let event = BuckEvent::new(
+        SystemTime::now(),
+        trace_id.dupe(),
+        None,
+        None,
+        buck2_data::InstantEvent {
+            data: Some(result.into()),
+        }
+        .into(),
+    );
+    match new_remote_event_sink_if_enabled(
+        fb,
+        ScribeConfig {
+            buffer_size: 1,
+            retry_backoff: Duration::from_millis(100),
+            retry_attempts: 2,
+            message_batch_size: None,
+            thrift_timeout: Duration::from_secs(1),
+        },
+    ) {
+        Ok(Some(sink)) => {
+            if let Err(error) = sink.send_now(event).await {
+                tracing::debug!("Failed to send exited namespace prune event to Scribe: {error:#}");
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::debug!("Failed to create Scribe sink for exited namespace prune: {error:#}");
+        }
+    }
+}
+
+/// Removes what `set_aside_namespace_state` left: this command's and earlier ones'.
+async fn remove_exited_namespace_state_with_stats(
+    paths: &InvocationPaths,
+    start_time: Instant,
+) -> Option<(CleanStaleStats, Option<buck2_error::Error>)> {
     let exited = paths.unidaemon_exited_state_dir();
     if !fs_util::try_exists(&exited).unwrap_or(false) {
-        return;
+        return None;
     }
-    let removal =
-        tokio::task::spawn_blocking(move || fs_util::remove_all(&exited).categorize_internal());
-    let result = match removal_budget {
-        Some(budget) => match tokio::time::timeout(budget, removal).await {
-            Ok(result) => result,
-            Err(_) => {
-                tracing::debug!("Left the rest of exited namespaces' state to the next command");
-                return;
-            }
-        },
-        None => removal.await,
-    };
+    let result = tokio::task::spawn_blocking(move || remove_exited_state_dir(&exited)).await;
     match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            tracing::debug!("Left exited namespaces' state in place: {error:#}");
+        Ok(Some((mut stats, error))) => {
+            stats.total_duration_s = (Instant::now() - start_time).as_secs();
+            Some((stats, error))
         }
-        Err(error) => tracing::debug!("Removing exited namespaces' state: {error:#}"),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::debug!("Removing exited namespaces' state: {error:#}");
+            Some((
+                CleanStaleStats {
+                    total_duration_s: (Instant::now() - start_time).as_secs(),
+                    ..Default::default()
+                },
+                Some(buck2_error::Error::from(error)),
+            ))
+        }
     }
+}
+
+fn remove_exited_state_dir(
+    exited: &AbsNormPath,
+) -> Option<(CleanStaleStats, Option<buck2_error::Error>)> {
+    let (files, bytes) = measure_path(exited);
+    match fs_util::remove_all(exited).categorize_internal() {
+        Ok(()) => {
+            if files == 0 && bytes == 0 {
+                return None;
+            }
+            Some((
+                CleanStaleStats {
+                    cleaned_artifact_count: files,
+                    cleaned_bytes: bytes,
+                    ..Default::default()
+                },
+                None,
+            ))
+        }
+        Err(error) => {
+            tracing::debug!("Left exited namespaces' state in place: {error:#}");
+            Some((CleanStaleStats::default(), Some(error)))
+        }
+    }
+}
+
+/// Best-effort count of non-directory entries and byte sizes without following symlinks.
+fn measure_path(path: &AbsNormPath) -> (u64, u64) {
+    let Ok(metadata) = fs_util::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if !metadata.is_dir() {
+        return (1, metadata.len());
+    }
+    let Ok(read_dir) = fs_util::read_dir(path) else {
+        return (0, 0);
+    };
+    let mut files = 0;
+    let mut bytes = 0;
+    for entry in read_dir.flatten() {
+        let (sub_files, sub_bytes) = measure_path(&entry.path());
+        files += sub_files;
+        bytes += sub_bytes;
+    }
+    (files, bytes)
 }
 
 /// Sets the state of the exited namespace `key` aside, out of the paths a daemon of the
@@ -234,5 +357,58 @@ async fn unidaemon_namespace_may_be_live(
         Ok(None) => Ok(false),
         // A record that cannot be read is no evidence that its daemon is gone.
         Err(_) => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_exited_state_dir_ignores_missing_or_empty_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = AbsNormPathBuf::new(dir.path().join("missing")).expect("abs norm path");
+        assert!(remove_exited_state_dir(&missing).is_none());
+
+        let empty = AbsNormPathBuf::new(dir.path().join("empty")).expect("abs norm path");
+        std::fs::create_dir(&empty).expect("create empty dir");
+        assert!(remove_exited_state_dir(&empty).is_none());
+        assert!(!empty.exists(), "empty exited dir should be removed");
+    }
+
+    #[test]
+    fn remove_exited_state_dir_measures_and_removes_without_following_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).expect("create outside dir");
+        std::fs::write(outside.join("keep"), vec![b'x'; 4096]).expect("write outside file");
+
+        let exited = AbsNormPathBuf::new(dir.path().join("exited")).expect("abs norm path");
+        let nested = exited.as_path().join("ns1.abc").join("stash");
+        std::fs::create_dir_all(&nested).expect("create nested dir");
+        std::fs::write(nested.join("a"), "hello").expect("write a");
+        std::fs::write(nested.join("b"), "world!!").expect("write b");
+
+        let (expected_files, expected_bytes) = (2u64, 5u64 + 7u64);
+
+        #[cfg(unix)]
+        let (expected_files, expected_bytes) = {
+            let link = nested.join("link_to_outside");
+            std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
+            let link_bytes = std::fs::symlink_metadata(&link)
+                .expect("symlink metadata")
+                .len();
+            (expected_files + 1, expected_bytes + link_bytes)
+        };
+
+        let (stats, error) = remove_exited_state_dir(&exited).expect("stats should be present");
+        assert!(error.is_none(), "unexpected error: {:?}", error);
+        assert_eq!(stats.cleaned_artifact_count, expected_files);
+        assert_eq!(stats.cleaned_bytes, expected_bytes);
+        assert!(!exited.exists(), "exited dir should be removed");
+        assert!(
+            outside.join("keep").exists(),
+            "symlink target outside exited dir must not be deleted"
+        );
     }
 }

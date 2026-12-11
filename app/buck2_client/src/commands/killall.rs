@@ -13,7 +13,7 @@ use buck2_client_ctx::client_ctx::BuckSubcommand;
 use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::common::BuckArgMatches;
 use buck2_client_ctx::common::CommonEventLogOptions;
-use buck2_client_ctx::daemon::client::namespaces::prune_exited_unidaemon_namespaces;
+use buck2_client_ctx::daemon::client::namespaces::prune_exited_unidaemon_namespaces_to_completion;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_common::daemon_dir::DaemonDir;
@@ -107,7 +107,10 @@ impl BuckSubcommand for KillallCommand {
         // succeeded by now, so a repository whose configuration cannot be read keeps its stale
         // connection information rather than failing the command.
         match ctx.maybe_paths() {
-            Ok(Some(paths)) => prune_exited_unidaemon_namespaces(paths, None).await,
+            Ok(Some(paths)) => {
+                prune_exited_unidaemon_namespaces_to_completion(&ctx, events_ctx, paths, None)
+                    .await;
+            }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!("Could not prune exited unidaemon namespaces: {error:#}");

@@ -393,6 +393,12 @@ pub struct DiceStorage {
     /// Where `storage` counts the reads of deferred fields that fail.
     #[allocative(skip)]
     deferred_read_failures: Arc<DeferredReadFailures>,
+    /// The arcs a cancelled page-out wrote that take [`KEPT_ARC_ROWS`] to write, for the
+    /// next page-out to start from: what was cancelled is mostly values that reach, between
+    /// them, the arcs written so far. `None` after a page-out that was not cancelled, which
+    /// leaves no value to write, and once memory is short.
+    #[allocative(skip)]
+    written_arcs: Arc<parking_lot::Mutex<Option<ArcSerCache>>>,
 }
 
 /// Called on a thread that is about to move allocations by copying each and freeing the
@@ -459,6 +465,7 @@ impl DiceStorage {
             compact_retained_memory: false,
             reallocation_scope: None,
             deferred_read_failures,
+            written_arcs: Default::default(),
         }
     }
 
@@ -616,7 +623,8 @@ impl DiceStorage {
             return Ok(times);
         }
         times.writing_started = Some(Instant::now());
-        let finished = Arc::new(ArcSerCache::new());
+        let written_arcs = self.written_arcs.lock().take();
+        let finished = Arc::new(written_arcs.unwrap_or_else(ArcSerCache::new));
         let rows_before = self.io_metrics.data_keys_out.load(Ordering::Relaxed);
         let num_workers = env_concurrency("BUCK2_DICE_PAGE_OUT_WORKERS");
         let batch_size = page_out_batch_size(keys.len() + roots.len(), num_workers);
@@ -716,6 +724,8 @@ impl DiceStorage {
             });
         }
         times.evictor_stopped = Some(Instant::now());
+        // What had committed when a cancelled page-out dropped the rest.
+        let mut committed_at_cancel = None;
         if cancelled() {
             // The store first has a moment to write what is queued: a row that is dropped
             // is written again by the next page-out, with the value it is a row of, and a
@@ -738,6 +748,7 @@ impl DiceStorage {
             pending_roots.clear();
             finished.discard_unbound();
             times.cancel_committed = Some(Instant::now());
+            committed_at_cancel = Some(committed);
         }
         let flushed = self.storage.flush();
         times.rows_flushed = Some(Instant::now());
@@ -757,7 +768,10 @@ impl DiceStorage {
         // Nothing looks up a slot from here on. The slots go before the sweep: an arc that a
         // slot still holds is not freed by it.
         drop(awaiting_commit);
-        drop_in_parallel(finished).await;
+        // Not by a later frontier: one read after the drop covers the dropped rows too.
+        let keep = committed_at_cancel.filter(|_| worker_error.is_none() && flushed.is_ok());
+        let kept = drop_in_parallel(finished, keep).await;
+        *self.written_arcs.lock() = kept;
         times.arcs_dropped = Some(Instant::now());
         // Evictions are fire-and-forget. The sweep must run after the core has
         // processed every one, or the arcs of late evictions stay pinned until
@@ -839,6 +853,10 @@ impl DiceStorage {
         state_handle: &CoreStateHandle,
         key_index: &DiceKeyIndex,
     ) -> u64 {
+        let written_arcs = self.written_arcs.lock().take();
+        if let Some(written_arcs) = written_arcs {
+            drop_in_parallel(Arc::new(written_arcs), None).await;
+        }
         match self.eviction_policy {
             EvictionPolicy::OnIdle(_) => return 0,
             EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default) => {
@@ -1181,6 +1199,11 @@ pub(crate) const PAGE_OUT_KEYS_IN_FLIGHT: usize = 32768;
 /// it has the store to itself this much later.
 const CANCELLED_FLUSH_TIME: Duration = Duration::from_secs(2);
 
+/// A cancelled page-out keeps for the next the arcs it wrote that took at least this many
+/// rows to write: an arc's own row and those of the arcs below it. The smaller ones are most
+/// of the arcs, and the next page-out writes again those it reaches.
+pub(crate) const KEPT_ARC_ROWS: u32 = 4096;
+
 /// How many keys and roots a page-out worker is given at a time, of `items` in all: an equal
 /// share of them, or of [`PAGE_OUT_KEYS_IN_FLIGHT`] when there are more than that.
 fn page_out_batch_size(items: usize, workers: usize) -> usize {
@@ -1349,28 +1372,49 @@ async fn bind_in_parallel(
 /// Drops the slots of `finished` on a few threads of the blocking pool. Each slot releases its
 /// arc's allocation, memory that is cold by then: on one thread the 17 million slots of a
 /// `fbcode//buck2:buck2` page-out took 6 s to drop.
-async fn drop_in_parallel(finished: Arc<ArcSerCache>) {
+///
+/// With `keep`, what had committed when a cancelled page-out dropped the rest, the arcs that
+/// had committed and took [`KEPT_ARC_ROWS`] to write are not dropped. They are returned, as
+/// a cache for the next page-out to start from.
+async fn drop_in_parallel(
+    finished: Arc<ArcSerCache>,
+    keep: Option<CommitFrontier>,
+) -> Option<ArcSerCache> {
     // Few tasks: the allocator caches the last blocks that a thread frees, and a cached block
     // keeps its page resident until the thread exits. With a task per 65536 slots, the daemon
     // had about 0.5 GB more resident memory for the seconds after the page-out.
     const DROP_TASKS: usize = 16;
     // Another holder, if one is left, drops the cache when it lets go.
-    let Some(finished) = Arc::into_inner(finished) else {
-        return;
-    };
+    let finished = Arc::into_inner(finished)?;
     let chunk_size = finished.len().div_ceil(DROP_TASKS).max(1);
+    let keep = keep.map(Arc::new);
     let tasks: Vec<_> = finished
         .into_slot_chunks(chunk_size)
         .into_iter()
-        .map(|chunk| tokio::task::spawn_blocking(move || drop(chunk)))
+        .map(|mut chunk| {
+            let keep = keep.dupe();
+            tokio::task::spawn_blocking(move || {
+                let committed = keep?;
+                chunk.retain_covered_with_rows(&committed, KEPT_ARC_ROWS);
+                Some(chunk)
+            })
+        })
         .collect();
+    let mut kept = Vec::new();
     for task in tasks {
-        // A chunk only fails by panicking, in the drop of an arc's contents.
-        if let Err(e) = task.await
-            && e.is_panic()
-        {
-            std::panic::resume_unwind(e.into_panic());
+        match task.await {
+            Ok(chunk) => kept.extend(chunk),
+            // A chunk only fails by panicking, in the drop of an arc's contents.
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => {}
         }
+    }
+    keep.as_ref()?;
+    // Not on a thread of the runtime: on a large graph the kept arcs are many.
+    match tokio::task::spawn_blocking(move || kept.into_iter().collect()).await {
+        Ok(kept) => Some(kept),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => None,
     }
 }
 

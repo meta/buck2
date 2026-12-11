@@ -16,6 +16,7 @@ use std::mem;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -232,8 +233,8 @@ impl DaemonInactivityConfig {
 
 #[derive(Allocative)]
 struct DaemonShutdown {
-    /// Whether a shutdown was triggered.
-    started: AtomicBool,
+    /// The shutdown that was triggered, once one was.
+    triggered: OnceLock<buck2_data::DaemonShutdown>,
     /// This channel is used to trigger a graceful shutdown of the grpc server. After
     /// an item is sent on this channel, the server will start rejecting new requests
     /// and once current requests are finished the server will shutdown. The item is
@@ -251,7 +252,7 @@ impl DaemonShutdown {
     /// As we might be processing a `kill()` (or other) request, we cannot wait for the server to actually
     /// shutdown (as it will wait for current requests to finish), so this returns immediately.
     fn start_shutdown(&self, reason: buck2_data::DaemonShutdown, timeout: Option<Duration>) {
-        if self.started.swap(true, Ordering::Relaxed) {
+        if self.triggered.set(reason.clone()).is_err() {
             return;
         }
 
@@ -268,18 +269,21 @@ impl DaemonShutdown {
         let _ = self.shutdown_channel.unbounded_send(shutdown_deadline);
     }
 
-    /// Whether a shutdown was triggered. The daemon then takes no new commands.
-    fn has_started(&self) -> bool {
-        self.started.load(Ordering::Relaxed)
+    /// Fails once a shutdown was triggered: the daemon then takes no new commands.
+    fn check_not_triggered(&self) -> Result<(), DaemonShuttingDown> {
+        match self.triggered.get() {
+            Some(shutdown) => Err(DaemonShuttingDown(shutdown.clone())),
+            None => Ok(()),
+        }
     }
 }
 
 /// A shutdown was triggered, so the daemon takes no new commands. A command gets this error or
 /// is interrupted by the shutdown depending only on when it arrives, so both carry the same tag.
 #[derive(Debug, buck2_error::Error)]
-#[error("Failed to run command, `buckd` is shutting down soon!")]
+#[error("Failed to run command, `buckd` is shutting down soon! This happened because: {0}")]
 #[buck2(tag = InterruptedByDaemonShutdown)]
-struct DaemonShuttingDown;
+struct DaemonShuttingDown(buck2_data::DaemonShutdown);
 
 impl From<DaemonShuttingDown> for Status {
     fn from(error: DaemonShuttingDown) -> Self {
@@ -885,7 +889,7 @@ impl BuckdServer {
 
         let auth_token = process_info.auth_token.clone();
         let daemon_shutdown = Arc::new(DaemonShutdown {
-            started: AtomicBool::new(false),
+            triggered: OnceLock::new(),
             shutdown_channel,
         });
         if !in_process {
@@ -1433,11 +1437,7 @@ impl BuckdServer {
 
     /// Checks if the server is accepting requests.
     fn check_if_accepting_requests(&self) -> Result<(), DaemonShuttingDown> {
-        if self.0.daemon_shutdown.has_started() {
-            Err(DaemonShuttingDown)
-        } else {
-            Ok(())
-        }
+        self.0.daemon_shutdown.check_not_triggered()
     }
 
     fn note_command_activity(&self, activity: DaemonActivity) {
@@ -3273,17 +3273,38 @@ mod tests {
         assert!(error.tags.contains(&(tag as i32)), "{error:?}");
     }
 
-    #[test]
-    fn test_command_refused_during_shutdown_is_keyed_as_an_interrupted_one() {
-        let error = buck2_error::Error::from(DaemonShuttingDown);
-        assert_eq!("INTERRUPTED_BY_DAEMON_SHUTDOWN", error.category_key());
+    #[tokio::test]
+    async fn test_refuses_commands_once_a_shutdown_is_triggered() {
+        // Triggering a shutdown broadcasts it.
+        let _registry = REGISTRY_TEST_LOCK.lock().await;
+        let (shutdown_channel, _shutdown_rx) = mpsc::unbounded();
+        let daemon_shutdown = DaemonShutdown {
+            triggered: OnceLock::new(),
+            shutdown_channel,
+        };
+        assert!(daemon_shutdown.check_not_triggered().is_ok());
 
-        let status = Status::from(DaemonShuttingDown);
-        assert_eq!(Code::FailedPrecondition, status.code());
+        let shutdown = |reason: &str| buck2_data::DaemonShutdown {
+            reason: reason.to_owned(),
+            callers: vec!["sh".to_owned()],
+            ..Default::default()
+        };
+        daemon_shutdown.start_shutdown(shutdown("`buck2 clean` was invoked"), None);
+        // A daemon shuts down once, for the first reason.
+        daemon_shutdown.start_shutdown(shutdown("`buck2 kill` was invoked"), None);
+
+        let message = "Failed to run command, `buckd` is shutting down soon! \
+                       This happened because: `buck2 clean` was invoked, caller:\n  * sh";
+        let refused = || daemon_shutdown.check_not_triggered().unwrap_err();
+        assert_eq!(message, refused().to_string());
         assert_eq!(
-            "Failed to run command, `buckd` is shutting down soon!",
-            status.message()
+            "INTERRUPTED_BY_DAEMON_SHUTDOWN",
+            buck2_error::Error::from(refused()).category_key()
         );
+
+        let status = Status::from(refused());
+        assert_eq!(Code::FailedPrecondition, status.code());
+        assert_eq!(message, status.message());
     }
 
     /// These tests drive the shutdown signal to completion inside the test binary, under

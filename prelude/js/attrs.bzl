@@ -128,6 +128,7 @@ def js_library_attrs() -> dict[str, Attr]:
                 default = [],
             ),
             "extra_json": attrs.option(attrs.arg(), default = None),
+            "resolver": attrs.option(attrs.exec_dep(), default = None),
             "srcs": attrs.list(attrs.one_of(attrs.source(), attrs.tuple(attrs.source(), attrs.string())), default = []),
             "worker": attrs.exec_dep(),
             "_asset_dest_path_resolver": attrs.option(

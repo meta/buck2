@@ -243,14 +243,29 @@ def _build_js_library(ctx: AnalysisContext, transform_profile: str, library_file
         has_content_based_path = True,
     )
 
-    run_worker_commands(
-        ctx = ctx,
-        worker_tool = ctx.attrs.worker,
-        command_args_file = command_args_file,
-        identifier = transform_profile,
-        category = "library_dependencies",
-        has_content_based_path = True,
-    )
+    if ctx.attrs.resolver != None:
+        resolver_command = cmd_args(
+            ctx.attrs.resolver[RunInfo],
+            "--args-file",
+            command_args_file,
+            hidden = [command_args_file],
+        )
+        ctx.actions.run(
+            resolver_command,
+            category = "library_dependencies",
+            identifier = transform_profile,
+            prefer_remote = True,
+            expect_eligible_for_dedupe = True,
+        )
+    else:
+        run_worker_commands(
+            ctx = ctx,
+            worker_tool = ctx.attrs.worker,
+            command_args_file = command_args_file,
+            identifier = transform_profile,
+            category = "library_dependencies",
+            has_content_based_path = True,
+        )
 
     return output_path
 

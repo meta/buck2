@@ -55,6 +55,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use buck2_event_log::read::EventLogPathBuf;
+use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 
 pub(super) fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -832,16 +833,19 @@ fn resolve(
         Source::TraceId(id) => {
             let trace_id = buck2_wrapper_common::invocation_id::TraceId::from_str(id)
                 .map_err(|e| anyhow::anyhow!("{id}: not a trace id ({e:#})"))?;
-            if let Ok(dir) = local_log_dir(from) {
-                if let Ok(Some(log)) =
-                    buck2_event_log::file_names::find_log_by_trace_id(&dir, &trace_id)
-                {
-                    return Ok(log);
-                }
+            // A command that was run with `--isolation-dir` has its log beside that
+            // directory's outputs, so every isolation directory of the checkout is looked in.
+            let here = local_log_dirs(from).into_iter().find_map(|dir| {
+                buck2_event_log::file_names::find_log_by_trace_id(&dir, &trace_id)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(log) = here {
+                return Ok(log);
             }
             let id = trace_id.to_string();
             match fetch {
-                Fetch::Allowed => fetch_log(&id, out_dir, cancel),
+                Fetch::Allowed => fetch_log(&id, out_dir, &none_here(from), cancel),
                 Fetch::LocalOnly => {
                     // what an earlier fetch left in the cache is on this machine
                     let fetched = out_dir.join(format!("{id}.pb.zst"));
@@ -863,20 +867,23 @@ thread_local! {
     pub(crate) static FETCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Fetches the log of command `id`, which has none on this machine. A test fetches nothing:
-/// it is told that there is no log, and can count how often it would have fetched one.
+/// Fetches the log of command `id`, which has none on this machine. `none_here` is the
+/// sentence that says where one was looked for, for the error of a log that cannot be
+/// fetched either. A test fetches nothing: it is told that there is no log, and can count how
+/// often it would have fetched one.
 fn fetch_log(
     id: &str,
     out_dir: &Path,
+    none_here: &str,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EventLogPathBuf> {
     #[cfg(test)]
     FETCHES.with(|fetches| fetches.set(fetches.get() + 1));
     anyhow::ensure!(
         !cfg!(test),
-        "Command ID {id} has no local event log, and a test fetches none"
+        "Command ID {id} has no local event log, and a test fetches none. {none_here}"
     );
-    download(id, out_dir, cancel)
+    download(id, out_dir, none_here, cancel)
 }
 
 fn infer(p: &Path) -> anyhow::Result<EventLogPathBuf> {
@@ -907,15 +914,91 @@ pub fn project_root(from: &Path) -> Option<PathBuf> {
 }
 
 /// `buck-out/v2/log` under the project enclosing `from`.
-fn local_log_dir(from: &Path) -> anyhow::Result<buck2_fs::paths::abs_norm_path::AbsNormPathBuf> {
+fn local_log_dir(from: &Path) -> anyhow::Result<AbsNormPathBuf> {
     let root = project_root(from).ok_or_else(|| {
         anyhow::anyhow!(
             "not inside a buck project (no .buckconfig above {}); pass a log path instead",
             from.display()
         )
     })?;
-    buck2_fs::paths::abs_norm_path::AbsNormPathBuf::new(root.join("buck-out/v2/log"))
-        .map_err(|e| anyhow::anyhow!("{e:#}"))
+    AbsNormPathBuf::new(root.join("buck-out/v2/log")).map_err(|e| anyhow::anyhow!("{e:#}"))
+}
+
+/// Where the event logs of the project enclosing `from` are, the likeliest first:
+/// `buck-out/v2/log`, where buck2 writes them unasked, and then the `log` directory of every
+/// other directory under `buck-out`, by name. A command that was run with `--isolation-dir`
+/// has its log in one of those. Empty if `from` is in no project.
+fn local_log_dirs(from: &Path) -> Vec<AbsNormPathBuf> {
+    let Some(buck_out) = project_root(from).map(|root| root.join("buck-out")) else {
+        return Vec::new();
+    };
+    let mut others: Vec<PathBuf> = std::fs::read_dir(&buck_out)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| !dir.ends_with("v2"))
+        .collect();
+    others.sort();
+    std::iter::once(buck_out.join("v2"))
+        .chain(others)
+        .map(|dir| dir.join("log"))
+        .filter(|logs| logs.is_dir())
+        .filter_map(|logs| AbsNormPathBuf::new(logs).ok())
+        .collect()
+}
+
+/// The sentence of an error that says where on this machine the log of a command was looked
+/// for, when it has none here. As [`local_log_dirs`] does, it takes a checkout only by its
+/// whole path.
+fn none_here(from: &Path) -> String {
+    if !from.is_absolute() {
+        return "No checkout on this machine was looked in.".to_owned();
+    }
+    match project_root(from) {
+        Some(root) => format!(
+            "This machine has none under {}.",
+            root.join("buck-out").display()
+        ),
+        None => format!(
+            "No checkout on this machine was looked in: {} is in none.",
+            from.display()
+        ),
+    }
+}
+
+/// Of what the tool that fetches a log wrote, the line that says what went wrong: the last
+/// one that speaks of an error, or else the last one. What the tool logged on the way there
+/// is left out, and so is a progress bar, which it draws over and over on one line.
+#[cfg(any(fbcode_build, test))]
+fn what_went_wrong(wrote: &str) -> &str {
+    let lines = || {
+        wrote
+            .split(['\n', '\r'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let of_an_error = |line: &&str| {
+        let line = line.to_ascii_lowercase();
+        line.contains("error") || line.contains("exception")
+    };
+    lines()
+        .rfind(of_an_error)
+        .or_else(|| lines().next_back())
+        .unwrap_or_default()
+}
+
+/// What an open says of a command whose log is not on this machine and could not be fetched.
+/// `none_here` is the sentence of where one was looked for here, and `said` is what the log
+/// store answered.
+#[cfg(any(fbcode_build, test))]
+fn not_fetched(id: &str, none_here: &str, said: &str) -> String {
+    format!(
+        "Command ID {id} has no event log to open. {none_here} It could not be fetched from the \
+         log store either: if the store has none, Buck did not upload it, or it is past its \
+         retention. If you have its log as a file, open that by its path. The log store said: \
+         {said}"
+    )
 }
 
 /// Where an ingest puts artifacts when nobody named a directory: a
@@ -1011,10 +1094,11 @@ pub fn recent_logs(limit: usize, from: &Path) -> anyhow::Result<Vec<RecentLog>> 
 fn download(
     id: &str,
     _out_dir: &Path,
+    none_here: &str,
     _cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EventLogPathBuf> {
     anyhow::bail!(
-        "Command ID {id} has no local event log. Remote log retrieval is available only in Meta builds; pass an event-log path instead."
+        "Command ID {id} has no local event log. {none_here} Remote log retrieval is available only in Meta builds; pass an event-log path instead."
     )
 }
 
@@ -1119,6 +1203,7 @@ fn wait_download(
 fn download(
     id: &str,
     out_dir: &Path,
+    none_here: &str,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<EventLogPathBuf> {
     use std::io::Read as _;
@@ -1173,11 +1258,7 @@ fn download(
             .take(MAX_DIAGNOSTIC_BYTES)
             .read_to_string(&mut error)?;
         if !status.success() {
-            anyhow::bail!(
-                "no local log for {id} and the download failed (uploaded logs expire after a \
-                 retention window): {}",
-                error.trim()
-            );
+            anyhow::bail!(not_fetched(id, none_here, what_went_wrong(&error)));
         }
         #[cfg(unix)]
         {
@@ -1467,12 +1548,14 @@ mod tests {
     #[test]
     fn oss_remote_lookup_is_explicitly_unavailable_without_running_a_child() {
         let dir = tmp("oss-remote-unavailable");
-        let error = download(RUN_ID, &dir, None)
+        let looked = none_here(&dir);
+        let error = download(RUN_ID, &dir, &looked, None)
             .err()
             .expect("OSS remote download must be unavailable")
             .to_string();
         assert!(error.contains("available only in Meta builds"), "{error}");
         assert!(error.contains("event-log path"), "{error}");
+        assert!(error.contains(&looked), "{error}");
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
     }
 
@@ -1559,6 +1642,112 @@ mod tests {
         remove_orphaned_staging(&dir, RUN_ID);
         assert!(!stale.exists());
         assert!(other.exists() && published.exists() && nested.is_dir());
+    }
+
+    #[test]
+    fn the_log_directories_of_a_checkout_are_v2_first_and_then_the_others_by_name() {
+        let d = tmp("log-dirs");
+        assert!(local_log_dirs(&d).is_empty(), "in no checkout");
+        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        assert!(local_log_dirs(&d).is_empty(), "nothing was built there");
+        // one directory that holds no logs, and a file where a directory would be
+        for dir in ["zz/log", "v2/log", "aa/log", "no-logs/gen"] {
+            std::fs::create_dir_all(d.join("buck-out").join(dir)).unwrap();
+        }
+        std::fs::write(d.join("buck-out/a-file"), b"").unwrap();
+        let found: Vec<PathBuf> = local_log_dirs(&d.join("some/where/inside"))
+            .iter()
+            .map(|logs| logs.as_path().to_owned())
+            .collect();
+        let expected = ["v2", "aa", "zz"].map(|dir| d.join("buck-out").join(dir).join("log"));
+        assert_eq!(found, expected);
+    }
+
+    /// A command that was run with `--isolation-dir` has its log under that directory, and is
+    /// opened from there by its Command ID. Before it has one, the error says where a log was
+    /// looked for.
+    #[test]
+    fn a_command_is_found_in_any_isolation_directory_of_its_checkout() {
+        let d = tmp("isolation-dirs");
+        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        std::fs::create_dir_all(d.join("buck-out/v2/log")).unwrap();
+        let by_id = || run(&Source::TraceId(RUN_ID.to_owned()), &d, &d, false);
+        let fetches = || FETCHES.with(std::cell::Cell::get);
+        let before = fetches();
+        let error = by_id().unwrap_err().to_string();
+        let looked = format!(
+            "This machine has none under {}.",
+            d.join("buck-out").display()
+        );
+        assert!(error.ends_with(&looked), "{error}");
+        assert_eq!(
+            fetches(),
+            before + 1,
+            "it was not here, so it was to be fetched"
+        );
+
+        let logs = d.join("buck-out/other.noindex/log");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = demo_log(&d, Some(1), true, true);
+        std::fs::rename(log, logs.join(format!("stamp_build_{RUN_ID}_events.pb"))).unwrap();
+        let out = by_id().unwrap();
+        assert!(out.trace_path.is_file());
+        assert_eq!(fetches(), before + 1, "a log that is here is not fetched");
+    }
+
+    #[test]
+    fn an_open_that_finds_no_log_says_where_it_looked_and_what_to_do() {
+        let d = tmp("none-here");
+        // a path that is not whole names no checkout, wherever the test runs
+        for part in ["", ".", "some/where"] {
+            assert_eq!(
+                none_here(Path::new(part)),
+                "No checkout on this machine was looked in."
+            );
+            assert!(local_log_dirs(Path::new(part)).is_empty());
+        }
+        assert_eq!(
+            none_here(&d),
+            format!(
+                "No checkout on this machine was looked in: {} is in none.",
+                d.display()
+            )
+        );
+        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        let here = none_here(&d.join("inside"));
+        assert_eq!(
+            here,
+            format!(
+                "This machine has none under {}.",
+                d.join("buck-out").display()
+            )
+        );
+        let said = not_fetched("the-id", &here, "Path not found");
+        assert!(
+            said.starts_with(
+                "Command ID the-id has no event log to open. This machine has none under "
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("If you have its log as a file, open that by its path."),
+            "{said}"
+        );
+        assert!(
+            said.ends_with("The log store said: Path not found"),
+            "{said}"
+        );
+        // Of all that the tool wrote, the error has the line that says what went wrong: the
+        // last that speaks of an error, whatever the tool logged before it and drew after it.
+        let wrote = "ERROR the first try failed\nWARNING no flag\n\r0.00B [00:00, ?B/s]INFO a file\n\
+                     ERROR Path not found \r0.00B [00:00, ?B/s]\n\n";
+        assert_eq!(what_went_wrong(wrote), "ERROR Path not found");
+        // a tool that names no error is taken at its last word
+        assert_eq!(
+            what_went_wrong("no such bucket\n\n  it is gone  \n"),
+            "it is gone"
+        );
+        assert_eq!(what_went_wrong(" \n"), "");
     }
 
     #[test]

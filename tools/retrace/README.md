@@ -185,9 +185,11 @@ buck2 keeps
 only the newest few local logs and the uploaded copy has a TTL, so these
 artifacts can outlast the log they came from, for as long as the cache's size
 limit (below) leaves them. For a record to keep, convert with
-`retrace ingest --out=DIR`: a directory named that way is never trimmed. A trace id that
-is no longer local is fetched from the same store `buck2 log show
---trace-id` reads. The reader dispatches on the dep-capture schema
+`retrace ingest --out=DIR`: a directory named that way is never trimmed. A Command ID
+is looked for in every isolation directory of the checkout (`buck-out/*/log`). A
+command picked from the table is looked for in the checkout that its record says
+it ran in, if this machine has that checkout. One that is not local is fetched
+from the same store `buck2 log show --trace-id` reads. The reader dispatches on the dep-capture schema
 version stamped in the log and refuses unsupported versions by name. Logs
 without dependency capture still provide action or whole-command observations;
 they cannot supply an action dependency graph. No legacy converter is bundled.

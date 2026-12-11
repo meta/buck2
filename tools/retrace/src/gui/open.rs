@@ -295,18 +295,29 @@ enum Read {
 enum Opens {
     /// A log on this machine.
     Log(PathBuf),
-    /// A command with no log on this machine, by its Command ID: opening it fetches the log.
-    Elsewhere(String),
+    /// A command that a record of commands lists, by its Command ID and by the checkout that
+    /// the record says it ran in. Opening it looks for its log in that checkout, if this
+    /// machine has it, and fetches the log otherwise.
+    Elsewhere(String, PathBuf),
 }
 
 impl Opens {
-    /// What to load. `root` is the checkout whose logs a Command ID is looked for in first.
+    /// What a row of a command from a record of commands opens.
+    fn recorded(command: &remote::Command) -> Self {
+        Opens::Elsewhere(command.id.clone(), PathBuf::from(&command.checkout))
+    }
+
+    /// What to load. `root` is the checkout whose logs a Command ID is looked for in, unless
+    /// this machine has the checkout that the command ran in: its log is there if anywhere.
     fn request(self, root: &Path) -> Request {
-        let source = match self {
-            Opens::Log(log) => ingest::Source::Path(log),
-            Opens::Elsewhere(id) => ingest::Source::TraceId(id),
-        };
-        Request::Ingest(source, root.to_owned())
+        match self {
+            Opens::Log(log) => Request::Ingest(ingest::Source::Path(log), root.to_owned()),
+            Opens::Elsewhere(id, ran_in) => {
+                let here = ran_in.is_absolute() && ran_in.is_dir();
+                let root = if here { ran_in } else { root.to_owned() };
+                Request::Ingest(ingest::Source::TraceId(id), root)
+            }
+        }
     }
 }
 
@@ -674,7 +685,7 @@ impl RecentList {
                 // What a search found was matched where it was asked, and by more than a row
                 // is searched by here: its user and its machine.
                 if searched || row.matches(&filter) {
-                    rows.push((Opens::Elsewhere(command.id.clone()), row));
+                    rows.push((Opens::recorded(command), row));
                 }
             }
         }
@@ -2019,7 +2030,7 @@ fn latest(list: &RecentList, clock: &Clock) -> Option<Latest> {
         Listed::Elsewhere(command) => {
             let row = RecentRow::elsewhere(command, clock);
             let machine = machine_of(&command.host);
-            (Opens::Elsewhere(command.id.clone()), row, machine)
+            (Opens::recorded(command), row, machine)
         }
     };
     let cell = |column: Col| row.cells[column as usize].as_str();
@@ -2868,10 +2879,11 @@ mod tests {
         let opens: Vec<&Opens> = rows.iter().map(|(opens, _)| opens).collect();
         assert_eq!(rows.len(), 2, "{opens:?}");
         assert!(opens.contains(&&Opens::Log(PathBuf::from("/tmp/test.pb.zst"))));
-        assert!(opens.contains(&&Opens::Elsewhere("there".to_owned())));
+        let there = Opens::Elsewhere("there".to_owned(), PathBuf::from("/data/checkout"));
+        assert!(opens.contains(&&there));
         let (_, there) = rows
             .iter()
-            .find(|(opens, _)| matches!(opens, Opens::Elsewhere(_)))
+            .find(|(opens, _)| matches!(opens, Opens::Elsewhere(..)))
             .unwrap();
         assert_eq!(
             there.label(),
@@ -2881,13 +2893,40 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_command_is_looked_for_in_the_checkout_it_ran_in_if_that_is_here() {
+        let here = crate::temp_path("ran-here");
+        std::fs::create_dir_all(&here).unwrap();
+        let window = Path::new("/the/checkout/of/the/window");
+        let looked_in = |ran_in: &Path| {
+            let opens = Opens::Elsewhere("an-id".to_owned(), ran_in.to_owned());
+            match opens.request(window) {
+                Request::Ingest(ingest::Source::TraceId(id), from) if id == "an-id" => from,
+                _ => panic!("a command from a record is opened by its Command ID"),
+            }
+        };
+        assert_eq!(looked_in(&here), here);
+        // a checkout that this machine does not have, one that the record does not name, and
+        // a path that is not whole: its log is looked for in the window's own checkout
+        assert_eq!(looked_in(&here.join("not-here")), window);
+        assert_eq!(looked_in(Path::new("")), window);
+        assert_eq!(looked_in(Path::new(".")), window);
+        // a log on this machine is opened by its path, whatever the checkout
+        let log = PathBuf::from("/tmp/test.pb.zst");
+        assert!(matches!(
+            Opens::Log(log.clone()).request(window),
+            Request::Ingest(ingest::Source::Path(path), from) if path == log && from == window
+        ));
+        std::fs::remove_dir_all(&here).unwrap();
+    }
+
+    #[test]
     fn what_a_search_found_is_listed_for_the_text_it_was_asked_with() {
         let list = with_commands_from_elsewhere();
         let shown = |filter: &str| -> Vec<String> {
             list.rows(filter, &noon(), Sort::default())
                 .into_iter()
                 .filter_map(|(opens, row)| match opens {
-                    Opens::Elsewhere(id) => Some(format!(
+                    Opens::Elsewhere(id, _) => Some(format!(
                         "{id}: {} on {}",
                         row.cells[Col::User as usize],
                         row.cells[Col::StartedIn as usize]
@@ -3732,7 +3771,7 @@ mod tests {
         assert_eq!(
             tile(&list),
             Some((
-                Opens::Elsewhere("there".to_owned()),
+                Opens::Elsewhere("there".to_owned(), PathBuf::from("/data/checkout")),
                 "2 min ago on devvm7 \u{00b7} build //a:b".to_owned()
             ))
         );
@@ -3786,7 +3825,10 @@ mod tests {
         );
         assert_eq!(
             latest(&list, &clock).map(|latest| latest.opens),
-            Some(Opens::Elsewhere("there-0".to_owned()))
+            Some(Opens::Elsewhere(
+                "there-0".to_owned(),
+                PathBuf::from("/data/checkout")
+            ))
         );
 
         // Of two commands that started together the table has the first above the other, and

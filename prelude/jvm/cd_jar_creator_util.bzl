@@ -670,6 +670,7 @@ def generate_abi_jars(
     additional_compiler_depth: JavaCompilerDepth | None = None,
     kotlin_extra_params_builder: typing.Callable | None = None,
     source_only_abi_compiling_deps: JavaCompilingDepsTSet | SourceOnlyAbiCompilingDepsTSet | None = None,
+    source_only_abi_override: typing.Any = None,
 ) -> tuple:
     class_abi = None
     source_abi = None
@@ -728,54 +729,63 @@ def generate_abi_jars(
                 )
 
         if abi_generation_mode == AbiGenerationMode("source_only") or not is_building_android_binary:
-            source_only_abi_identifier = declare_prefixed_name("source_only_abi", actions_identifier)
-            source_only_abi_target_type = TargetType("source_only_abi")
-            source_only_abi_qualified_name = get_qualified_name(label, source_only_abi_target_type)
-            source_only_abi_output_paths = define_output_paths(actions, source_only_abi_identifier, label, uses_content_based_paths, declare_annotations = False)
-            source_only_abi_classpath_jars_tag = actions.artifact_tag()
-            source_only_abi_dir = declare_prefixed_output(actions, source_only_abi_identifier, "dir", uses_content_based_paths, dir = True)
-            if source_only_abi_compiling_deps == None:
-                source_only_abi_compiling_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
-
-            if kotlin_extra_params_builder:
-                source_only_abi_kotlin_extra_params = kotlin_extra_params_builder()
-                source_only_abi_encode_abi_command = encode_abi_command(
-                    kotlin_extra_params = source_only_abi_kotlin_extra_params, provide_classpath_snapshot = False
-                )
+            if source_only_abi_override != None:
+                source_only_abi = source_only_abi_override.abi_jar
+                if abi_generation_mode == AbiGenerationMode("source_only"):
+                    classpath_abi = source_only_abi_override.abi_jar
+                    classpath_abi_dir = source_only_abi_override.abi_as_dir
+                    classpath_compiler_depth = source_only_abi_override.compiler_depth
             else:
-                source_only_abi_encode_abi_command = encode_abi_command
-
-            source_only_abi_command = source_only_abi_encode_abi_command(
-                build_mode = BuildMode("ABI"),
-                target_type = source_only_abi_target_type,
-                output_paths = source_only_abi_output_paths,
-                classpath_jars_tag = source_only_abi_classpath_jars_tag,
-                source_only_abi_compiling_deps = source_only_abi_compiling_deps,
-                track_class_usage = track_class_usage,
-            )
-            define_action(
-                "source_only_abi_",
-                source_only_abi_identifier,
-                source_only_abi_command,
-                source_only_abi_qualified_name,
-                source_only_abi_output_paths,
-                source_only_abi_classpath_jars_tag,
-                source_only_abi_dir,
-                source_only_abi_target_type,
-            )
-            source_only_abi = source_only_abi_output_paths.jar
-
-            if abi_generation_mode == AbiGenerationMode("source_only"):
-                classpath_abi = source_only_abi
-                classpath_abi_dir = source_only_abi_dir
-                classpath_compiler_depth = compiler_depth_for_action(
-                    label,
-                    "source_only_abi_" + compiler_category,
-                    source_only_abi_compiling_deps,
-                    identifier = source_only_abi_identifier,
-                    source_only = True,
-                    additional_depth = additional_compiler_depth,
+                source_only_abi_identifier = declare_prefixed_name("source_only_abi", actions_identifier)
+                source_only_abi_target_type = TargetType("source_only_abi")
+                source_only_abi_qualified_name = get_qualified_name(label, source_only_abi_target_type)
+                source_only_abi_output_paths = define_output_paths(
+                    actions, source_only_abi_identifier, label, uses_content_based_paths, declare_annotations = False
                 )
+                source_only_abi_classpath_jars_tag = actions.artifact_tag()
+                source_only_abi_dir = declare_prefixed_output(actions, source_only_abi_identifier, "dir", uses_content_based_paths, dir = True)
+                if source_only_abi_compiling_deps == None:
+                    source_only_abi_compiling_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
+
+                if kotlin_extra_params_builder:
+                    source_only_abi_kotlin_extra_params = kotlin_extra_params_builder()
+                    source_only_abi_encode_abi_command = encode_abi_command(
+                        kotlin_extra_params = source_only_abi_kotlin_extra_params, provide_classpath_snapshot = False
+                    )
+                else:
+                    source_only_abi_encode_abi_command = encode_abi_command
+
+                source_only_abi_command = source_only_abi_encode_abi_command(
+                    build_mode = BuildMode("ABI"),
+                    target_type = source_only_abi_target_type,
+                    output_paths = source_only_abi_output_paths,
+                    classpath_jars_tag = source_only_abi_classpath_jars_tag,
+                    source_only_abi_compiling_deps = source_only_abi_compiling_deps,
+                    track_class_usage = track_class_usage,
+                )
+                define_action(
+                    "source_only_abi_",
+                    source_only_abi_identifier,
+                    source_only_abi_command,
+                    source_only_abi_qualified_name,
+                    source_only_abi_output_paths,
+                    source_only_abi_classpath_jars_tag,
+                    source_only_abi_dir,
+                    source_only_abi_target_type,
+                )
+                source_only_abi = source_only_abi_output_paths.jar
+
+                if abi_generation_mode == AbiGenerationMode("source_only"):
+                    classpath_abi = source_only_abi
+                    classpath_abi_dir = source_only_abi_dir
+                    classpath_compiler_depth = compiler_depth_for_action(
+                        label,
+                        "source_only_abi_" + compiler_category,
+                        source_only_abi_compiling_deps,
+                        identifier = source_only_abi_identifier,
+                        source_only = True,
+                        additional_depth = additional_compiler_depth,
+                    )
 
         if abi_generation_mode == AbiGenerationMode("none"):
             classpath_abi = final_jar

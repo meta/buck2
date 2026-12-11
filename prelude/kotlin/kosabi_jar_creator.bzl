@@ -270,12 +270,13 @@ def _build_kosabi_argfile(
     for src in srcs:
         arg_lines.add(src)
 
-    return actions.write(
+    argfile, macro_files = actions.write(
         "{}/kosabi.argfile".format(identifier),
         arg_lines,
         allow_args = True,
         has_content_based_path = uses_content_based_paths,
     )
+    return argfile, [arg_lines] + macro_files
 
 def create_native_kosabi_abi_jar(
     ctx: AnalysisContext,
@@ -592,9 +593,10 @@ def create_ksp2_native_kosabi_abi_jar(
     )
 
     # Write Ksp2Runner input list files.
-    sources_file, sources_hidden = actions.write(
+    sources_cmd = cmd_args(srcs)
+    sources_file, sources_macro_files = actions.write(
         "{}/ksp2_sources.txt".format(identifier),
-        cmd_args(srcs),
+        sources_cmd,
         allow_args = True,
         has_content_based_path = uses_content_based_paths,
     )
@@ -607,16 +609,17 @@ def create_ksp2_native_kosabi_abi_jar(
         ksp2_cp_lines.add(entry)
     for entry in extra_classpaths:
         ksp2_cp_lines.add(entry)
-    ksp2_cp_file, ksp2_cp_hidden = actions.write(
+    ksp2_cp_file, ksp2_cp_macro_files = actions.write(
         "{}/ksp2_classpath.txt".format(identifier),
         ksp2_cp_lines,
         allow_args = True,
         has_content_based_path = uses_content_based_paths,
     )
 
-    friends_file, friends_hidden = actions.write(
+    friends_cmd = cmd_args(friend_jars)
+    friends_file, friends_macro_files = actions.write(
         "{}/ksp2_friends.txt".format(identifier),
-        cmd_args(friend_jars),
+        friends_cmd,
         allow_args = True,
         has_content_based_path = uses_content_based_paths,
     )
@@ -627,7 +630,7 @@ def create_ksp2_native_kosabi_abi_jar(
         if ap.deps != None:
             proc_cp_lines.add(ap.deps.project_as_args("full_jar_args"))
         proc_names.extend(ap.processors)
-    proc_cp_file, proc_cp_hidden = actions.write(
+    proc_cp_file, proc_cp_macro_files = actions.write(
         "{}/ksp2_processor_classpath.txt".format(identifier),
         proc_cp_lines,
         allow_args = True,
@@ -716,10 +719,14 @@ def create_ksp2_native_kosabi_abi_jar(
             kosabi_binary,
             argfile_hidden,
             ksp2_full_cmd,
-            sources_hidden,
-            ksp2_cp_hidden,
-            friends_hidden,
-            proc_cp_hidden,
+            sources_cmd,
+            sources_macro_files,
+            ksp2_cp_lines,
+            ksp2_cp_macro_files,
+            friends_cmd,
+            friends_macro_files,
+            proc_cp_lines,
+            proc_cp_macro_files,
         ]
         + list(ksp2_env.values())
         + hidden_inputs

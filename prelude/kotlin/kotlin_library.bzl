@@ -543,6 +543,7 @@ def build_kotlin_library(
                     source_only_abi_annotation_processor_param_overrides = annotation_processor_properties.source_only_abi_annotation_processor_param_overrides,
                 ),
                 "bootclasspath_entries": bootclasspath_for_kotlinc,
+                "ctx": ctx,
                 "custom_jdk_info": custom_jdk_info,
                 "debug_port": getattr(ctx.attrs, "debug_port", None),
                 "deps": deps + [kotlin_toolchain.kotlin_stdlib],

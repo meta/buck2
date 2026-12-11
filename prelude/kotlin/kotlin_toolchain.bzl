@@ -76,7 +76,12 @@ KotlinToolchainInfo = provider(
         # run's outputs read-only under `buck2.readonly_outputs`.
         "reclaim_read_only_outputs": provider_field(bool, default = False),
         "rokoko_kosabi_bin": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_ksp2_aot_cache": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_ksp2_launcher_runtime": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_ksp2_runner": provider_field(typing.Any, default = None),
         "rokoko_kosabi_mode": provider_field(str, default = "off"),
+        "rokoko_kosabi_runner": provider_field(typing.Any, default = None),
+        "rokoko_kosabi_supported_compiler_plugins": provider_field(list[str], default = []),
         "rokoko_kosabi_target_percent": provider_field(int, default = 0),
         "rokoko_kosabi_target_prefixes": provider_field(list[str], default = []),
         "rokoko_kosabi_targets": provider_field(list[str], default = []),

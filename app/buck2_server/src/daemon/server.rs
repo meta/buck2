@@ -274,6 +274,19 @@ impl DaemonShutdown {
     }
 }
 
+/// A shutdown was triggered, so the daemon takes no new commands. A command gets this error or
+/// is interrupted by the shutdown depending only on when it arrives, so both carry the same tag.
+#[derive(Debug, buck2_error::Error)]
+#[error("Failed to run command, `buckd` is shutting down soon!")]
+#[buck2(tag = InterruptedByDaemonShutdown)]
+struct DaemonShuttingDown;
+
+impl From<DaemonShuttingDown> for Status {
+    fn from(error: DaemonShuttingDown) -> Self {
+        Status::failed_precondition(error.to_string())
+    }
+}
+
 #[derive(Allocative)]
 pub struct BuckdServerInitPreferences {
     pub enable_trace_io: bool,
@@ -1419,12 +1432,9 @@ impl BuckdServer {
     }
 
     /// Checks if the server is accepting requests.
-    #[allow(clippy::result_large_err)]
-    fn check_if_accepting_requests(&self) -> Result<(), Status> {
+    fn check_if_accepting_requests(&self) -> Result<(), DaemonShuttingDown> {
         if self.0.daemon_shutdown.has_started() {
-            Err(Status::failed_precondition(
-                "Failed to run command, `buckd` is shutting down soon!",
-            ))
+            Err(DaemonShuttingDown)
         } else {
             Ok(())
         }
@@ -1732,7 +1742,7 @@ struct QueryCommandOptions {
 }
 
 impl OneshotCommandOptions for QueryCommandOptions {
-    fn pre_run(&self, _server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, _server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         Ok(())
     }
 }
@@ -1788,7 +1798,7 @@ impl DaemonApi for BuckdServer {
 
         impl OneshotCommandOptions for KillRunCommandOptions {
             /// kill should be always available
-            fn pre_run(&self, _server: &BuckdServer) -> Result<(), Status> {
+            fn pre_run(&self, _server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
                 Ok(())
             }
         }
@@ -2814,8 +2824,7 @@ impl DaemonApi for BuckdServer {
 
 /// Options to configure the execution of a oneshot command (i.e. what happens in `oneshot()`).
 trait OneshotCommandOptions: Send + Sync + 'static {
-    #[allow(clippy::result_large_err)]
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         server.check_if_accepting_requests()
     }
 }
@@ -2860,8 +2869,7 @@ trait ErasedStreamingCommand: Send + 'static {
 
     fn build_options(&self) -> Option<&CommonBuildOptions>;
 
-    #[allow(clippy::result_large_err)]
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status>;
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown>;
 
     fn triggers_idle_page_out(&self) -> bool;
 
@@ -2911,7 +2919,7 @@ where
         self.req.build_options()
     }
 
-    fn pre_run(&self, server: &BuckdServer) -> Result<(), Status> {
+    fn pre_run(&self, server: &BuckdServer) -> Result<(), DaemonShuttingDown> {
         self.opts.pre_run(server)
     }
 
@@ -3263,6 +3271,19 @@ mod tests {
             Some("memory pressure was 60%")
         );
         assert!(error.tags.contains(&(tag as i32)), "{error:?}");
+    }
+
+    #[test]
+    fn test_command_refused_during_shutdown_is_keyed_as_an_interrupted_one() {
+        let error = buck2_error::Error::from(DaemonShuttingDown);
+        assert_eq!("INTERRUPTED_BY_DAEMON_SHUTDOWN", error.category_key());
+
+        let status = Status::from(DaemonShuttingDown);
+        assert_eq!(Code::FailedPrecondition, status.code());
+        assert_eq!(
+            "Failed to run command, `buckd` is shutting down soon!",
+            status.message()
+        );
     }
 
     /// These tests drive the shutdown signal to completion inside the test binary, under

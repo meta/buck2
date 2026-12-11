@@ -22,27 +22,33 @@ use rustls::ClientConfig;
 use rustls::RootCertStore;
 #[cfg(fbcode_build)]
 use rustls::client::WebPkiServerVerifier;
-#[cfg(all(
-    fbcode_build,
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos",
-        target_os = "windows"
+#[cfg(any(
+    not(buck_build),
+    all(
+        fbcode_build,
+        any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos",
+            target_os = "windows"
+        )
     )
 ))]
 use rustls::crypto::aws_lc_rs as crypto_provider;
-#[cfg(not(all(
-    fbcode_build,
-    any(
-        all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ),
-        target_os = "macos",
-        target_os = "windows"
+#[cfg(not(any(
+    not(buck_build),
+    all(
+        fbcode_build,
+        any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            target_os = "macos",
+            target_os = "windows"
+        )
     )
 )))]
 use rustls::crypto::ring as crypto_provider;
@@ -287,28 +293,30 @@ mod provider_tests {
     #[test]
     fn provider_matches_build_environment() {
         let provider = crypto_provider::default_provider();
-        let expected = if cfg!(all(
-            fbcode_build,
-            any(
-                all(
-                    target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "aarch64")
-                ),
-                target_os = "macos",
-                target_os = "windows"
+        let groups: Vec<NamedGroup> = provider
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        if cfg!(any(
+            not(buck_build),
+            all(
+                fbcode_build,
+                any(
+                    all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
             )
         )) {
-            NamedGroup::X25519MLKEM768
+            assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
         } else {
-            NamedGroup::X25519
-        };
-        assert_eq!(provider.kx_groups[0].name(), expected);
-        assert!(
-            provider
-                .kx_groups
-                .iter()
-                .any(|group| group.name() == NamedGroup::X25519)
-        );
+            assert!(!groups.contains(&NamedGroup::X25519MLKEM768));
+        }
+        assert!(groups.contains(&NamedGroup::X25519));
     }
 }
 

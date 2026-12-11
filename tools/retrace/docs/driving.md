@@ -20,13 +20,14 @@ at what to look at. The person at the window sees all of it, and can stop it.
 - Only your own programs on this machine reach the window. It listens on a
   socket file in a directory that only your user can open, and it checks that
   whoever connects runs as your user. Nothing listens on the network.
-- A program can look, press, type and point, and can ask for a picture of the
-  window. Nothing it does acts outside the window. For a program the window
-  starts no run, removes nothing from its cache at a press, shows no file
-  dialog, saves no file, changes no settings, copies nothing to the clipboard,
-  opens no link, and fetches nothing from another machine. "What the window
-  refuses" below has the whole list. A picture goes to the program that asked
-  for it, and that program is what writes it to a file.
+- A program can look, press, type, set a number and point, and can ask for a
+  picture of the window. Nothing it does acts outside the window. For a
+  program the window starts no run, removes nothing from its cache at a
+  press, shows no file dialog, saves no file, changes no settings, copies
+  nothing to the clipboard, opens no link, and fetches nothing from another
+  machine. "What the window refuses" below has the whole list. A picture goes
+  to the program that asked for it, and that program is what writes it to a
+  file.
 - Every popup of such a window is drawn inside the window, so the program and
   the person see the same thing. Once **Stop it** has been pressed, popups are
   windows of their own again, as the settings have it.
@@ -103,11 +104,11 @@ window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
 The first line is the window: its title, and its width and height in points.
 Each line under it is one part of the window: a reference to name the part by,
 its kind, and the words on it. After the words come what a part holds if it
-holds something else (`holds`, for the text in a text box), what an empty text
-box hints at (`hint`), and in parentheses whether the part is `disabled`,
-`checked`, `unchecked`, `partly checked`, `selected` or `has the keyboard`. A
-line break in a part's words is printed as `\n`. The parts of a popup are
-listed under it, further in.
+holds something else (`holds`: the text in a text box, the number in a number
+box or a slider), what an empty text box hints at (`hint`), and in parentheses
+whether the part is `disabled`, `checked`, `unchecked`, `partly checked`,
+`selected` or `has the keyboard`. A line break in a part's words is printed as
+`\n`. The parts of a popup are listed under it, further in.
 
 The kinds are `button`, `label`, `link`, `text box`, `checkbox`,
 `radio button`, `radio group`, `dropdown`, `slider`, `number box`, `color`,
@@ -390,7 +391,7 @@ The answer names the box by the words on it, or by its hint if it has none.
 If no text box has the keyboard and `--into` names none, the command is not
 done: `no text box has the keyboard: name the one to type into with --into`.
 If `--into` names a part of another kind, it says that the part `is not a text
-box`.
+box`. A number box or a slider takes its number from `set`.
 
 ```
 $ retrace ctl key cmd+f
@@ -424,6 +425,40 @@ belong together in one command.
 ```
 $ retrace ctl key "cmd+a backspace escape"
 pressed cmd+a backspace escape
+```
+
+### set
+
+`retrace ctl set PART NUMBER`
+
+Sets the number of a number box or of a slider. The part is asked to hold the
+number, as a screen reader asks it: nothing is typed and the pointer is not
+moved, so this works on a part that is covered or scrolled out of sight.
+`look` lists what such a part holds, which is how to read its number back.
+
+A number box often has no words on it: name it by its reference. A slider is
+named by its words, and `--role=slider` tells it from the label beside it that
+says the same.
+
+A part of another kind takes no number: it `is not a number box or a slider`.
+One that is disabled takes none either: it `is disabled: it takes no number
+now`. A slider that only the pointer can move `takes no number from a
+program`. A number outside what the part takes is not set, and the answer says
+what the part takes. If the part does not hold the number as it was given, as
+a part of whole numbers does not hold 2.5, the answer says what it holds: `set
+slider “Step” to 2.5: it holds 3`. If the number took the part away, the
+answer says so: `it is no longer there to say what it holds`.
+
+```
+$ retrace ctl set --role=slider Step 3
+set slider “Step” to 3
+$ retrace ctl look --in="Critical Path" --find=step
+window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
+...
+  @27 slider “Step” holds “3”
+...
+$ retrace ctl set --role=slider Step 40
+not done: slider “Step” takes 1 to 9: 40 is outside that
 ```
 
 ### select
@@ -495,8 +530,8 @@ $ retrace ctl point @selection "The last action of the build."
 left a note at the selected action
 $ retrace ctl look --find="Note:"
 window “retrace — aaaa-bbbb — root//cli:buck2” 1450x900
-  @25 button “Note: Startup, analysis and actions on one clock.”
-  @26 button “Note: The last action of the build.”
+  @30 button “Note: Startup, analysis and actions on one clock.”
+  @31 button “Note: The last action of the build.”
 $ retrace ctl unpoint
 took 2 notes away
 ```
@@ -782,9 +817,17 @@ The part that was named is not found:
 - `no action is selected, or the selected action is not on the timeline now`:
   `@selection` needs one. Select it, or bring it into view with `show`.
 
+The part takes no number, or not that one:
+
+- `is not a number box or a slider`: `set` gives a number to one of those.
+- `takes no number from a program`: the part takes its number only from the
+  pointer.
+- `is outside that`: the number is not one that the part takes. The answer
+  says what it takes.
+
 The window could not do it now:
 
-- `is disabled: it takes no press now`.
+- `is disabled: it takes no press now`, or `it takes no number now`.
 - `the window is covered by another window or minimized`: see "A window that
   is not in view".
 - `the person at the window is holding a button of the mouse down, and a

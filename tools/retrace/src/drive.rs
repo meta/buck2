@@ -281,6 +281,8 @@ pub enum Request {
     },
     /// Presses keys: `escape`, `enter`, `cmd+f`, `shift+escape`.
     Key { keys: String },
+    /// Sets the number of a number box or of a slider.
+    Set { target: Target, value: f64 },
     /// Opens a command: the path of a log or of a trace, or a Command ID that has a log on this
     /// machine.
     Open { what: String },
@@ -325,6 +327,7 @@ impl Request {
             | Self::Hover { .. }
             | Self::Type { .. }
             | Self::Key { .. }
+            | Self::Set { .. }
             | Self::Open { .. }
             | Self::Select { .. }
             | Self::Show { .. } => true,
@@ -338,17 +341,18 @@ impl Request {
         }
     }
 
-    /// Whether carrying this out takes the window to be drawn on a screen. A press, a key
-    /// and text go in with a frame, a command is opened over frames, and what is waited for
-    /// is looked for in what is drawn. A window that is covered by another window or
-    /// minimized is not drawn. A picture does not take that: the window draws one for
-    /// itself.
+    /// Whether carrying this out takes the window to be drawn on a screen. A press, a key,
+    /// text and a number go in with a frame, a command is opened over frames, and what is
+    /// waited for is looked for in what is drawn. A window that is covered by another
+    /// window or minimized is not drawn. A picture does not take that: the window draws
+    /// one for itself.
     pub fn draws(&self) -> bool {
         match self {
             Self::Click { .. }
             | Self::Hover { .. }
             | Self::Type { .. }
             | Self::Key { .. }
+            | Self::Set { .. }
             | Self::Open { .. }
             | Self::Wait { .. } => true,
             Self::Hello
@@ -378,6 +382,9 @@ impl Request {
             Self::Hover { target } => format!("pointed the mouse at {}", target.says()),
             Self::Type { text, .. } => format!("typed {}", quoted(text, 40)),
             Self::Key { keys } => format!("pressed {}", quoted(keys, 40)),
+            Self::Set { target, value } => {
+                format!("set {} to {}", target.says(), number_said(*value))
+            }
             Self::Open { what } => format!("opened {}", quoted(what, 60)),
             Self::Select { action } => format!("selected {}", quoted(action, 60)),
             Self::Show { from, to } => {
@@ -435,7 +442,7 @@ const FAR: f64 = 1e9;
 
 /// A number that a program sent, as the window says it: as it is written where that is
 /// short, and else in a few digits, however large it is and however many places it has.
-fn number_said<Number: Copy + fmt::Display + Into<f64>>(number: Number) -> String {
+pub(crate) fn number_said<Number: Copy + fmt::Display + Into<f64>>(number: Number) -> String {
     let written = number.to_string();
     if written.len() <= 12 {
         return written;
@@ -743,14 +750,14 @@ pub enum Ctl {
 
 /// The short form of how `retrace ctl` is used, for beside an error.
 pub const CTL_USAGE: &str = "usage: retrace ctl [--window=PID] [--json] COMMAND [ARGS]\n\
-commands: help, windows, hello, look, state, shot, click, hover, type, key, open, select, show, \
-point, unpoint, wait\n\
+commands: help, windows, hello, look, state, shot, click, hover, type, key, set, open, select, \
+show, point, unpoint, wait\n\
 'retrace ctl help' is the manual.";
 
 /// Every command of `retrace ctl`. The manual has each of them, and a test holds it to that.
-pub const CTL_COMMANDS: [&str; 16] = [
-    "help", "windows", "hello", "look", "state", "shot", "click", "hover", "type", "key", "open",
-    "select", "show", "point", "unpoint", "wait",
+pub const CTL_COMMANDS: [&str; 17] = [
+    "help", "windows", "hello", "look", "state", "shot", "click", "hover", "type", "key", "set",
+    "open", "select", "show", "point", "unpoint", "wait",
 ];
 
 /// The options and the words of a command line of `retrace ctl`.
@@ -862,6 +869,15 @@ fn seconds_from(word: &str) -> Result<f64, String> {
         .map_err(|_| format!("{word}: show wants seconds from the start"))
 }
 
+/// The number that a part is to hold, from one word of a command line. What reads as a
+/// number and is none, as `inf` does, is not one to set.
+fn number_from(word: &str) -> Result<f64, String> {
+    word.parse()
+        .ok()
+        .filter(|number: &f64| number.is_finite())
+        .ok_or_else(|| format!("{word}: set wants a number"))
+}
+
 /// Reads the command line of `retrace ctl`: everything after `ctl`.
 pub fn ctl_from_args(args: &[String]) -> Result<Ctl, String> {
     let mut given = Given::read(args);
@@ -958,6 +974,17 @@ pub fn ctl_from_args(args: &[String]) -> Result<Ctl, String> {
         "key" => ask(Request::Key {
             keys: one_argument(command, rest, "the keys to press, as in cmd+f")?.to_owned(),
         }),
+        "set" => match rest {
+            [word, number] => ask(Request::Set {
+                target: given.narrowed(Target::from_word(word)?)?,
+                value: number_from(number)?,
+            }),
+            _ => {
+                return Err(
+                    "set wants the part to set, and the number for it: set @4 300".to_owned(),
+                );
+            }
+        },
         "open" => ask(Request::Open {
             what: one_argument(command, rest, "a log, a trace or a Command ID")?.to_owned(),
         }),
@@ -2070,6 +2097,10 @@ mod tests {
                 from: 1.5,
                 to: 20.0,
             },
+            Request::Set {
+                target: Target::from_word("@4").unwrap(),
+                value: 300.0,
+            },
             Request::Wait {
                 text: None,
                 gone: Some("Opening".to_owned()),
@@ -2186,6 +2217,30 @@ mod tests {
             }
         );
         assert_eq!(
+            asked(&["set", "--in=Critical Path", "--role=slider", "Step", "3"]),
+            Request::Set {
+                target: Target {
+                    text: Some("Step".to_owned()),
+                    role: Some("slider".to_owned()),
+                    within: Some("Critical Path".to_owned()),
+                    ..Target::default()
+                },
+                value: 3.0,
+            }
+        );
+        // a number below zero is a word, and not an option
+        assert_eq!(
+            asked(&["set", "@4", "-2.5"]),
+            Request::Set {
+                target: Target::from_word("@4").unwrap(),
+                value: -2.5,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&asked(&["set", "@4", "300"])).unwrap(),
+            r#"{"do":"set","target":{"ref":4},"value":300.0}"#
+        );
+        assert_eq!(
             asked(&["wait", "--gone=Opening", "--seconds=60"]),
             Request::Wait {
                 text: None,
@@ -2210,6 +2265,17 @@ mod tests {
             (&["look", "--in"][..], "--in wants a value"),
             (&["state", "now"][..], "takes no argument"),
             (&["show", "10"][..], "two times"),
+            (&["set", "@4"][..], "the number for it"),
+            (&["set", "@4", "300", "now"][..], "the number for it"),
+            (&["set", "@4", "many"][..], "many: set wants a number"),
+            // these read as numbers, and are none to set
+            (&["set", "@4", "inf"][..], "inf: set wants a number"),
+            (&["set", "@4", "NaN"][..], "NaN: set wants a number"),
+            (&["set", "@seven", "3"][..], "a reference is @ and a number"),
+            (
+                &["set", "--hard", "@4", "3"][..],
+                "--hard is not an option of set",
+            ),
             (&["point", "@4"][..], "the note"),
             (&["--window=mine", "state"][..], "process ID"),
             (&["--json=yes", "state"][..], "--json takes no value"),
@@ -2407,6 +2473,14 @@ mod tests {
                 all: true,
                 max: Some(usize::MAX),
             },
+            Request::Set {
+                target: target(&long),
+                value: f64::MAX,
+            },
+            Request::Set {
+                target: target(&long),
+                value: f64::NAN,
+            },
         ];
         for request in &requests {
             let says = request.says();
@@ -2433,6 +2507,12 @@ mod tests {
             to: 5.85,
         };
         assert_eq!(show.says(), "showed 5 s to 5.85 s");
+        let set = Request::Set {
+            target: Target::from_word("@4").unwrap(),
+            value: 300.0,
+        };
+        assert_eq!(set.says(), "set @4 to 300");
+        assert!(set.acts(), "a number set in a part is the program's doing");
         let place = Target {
             at: Some([640.0, 300.5]),
             ..Target::default()
@@ -2481,6 +2561,10 @@ mod tests {
             },
             Request::Key {
                 keys: "escape".to_owned(),
+            },
+            Request::Set {
+                target: part(),
+                value: 3.0,
             },
             Request::Open {
                 what: "a-log.pb.zst".to_owned(),

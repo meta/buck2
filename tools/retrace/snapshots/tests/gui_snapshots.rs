@@ -11518,6 +11518,237 @@ fn open_asks_the_window_for_the_file_that_is_named() {
     assert!(h.state().open.req.is_none());
 }
 
+// ---- a number for a number box or a slider ----
+
+/// The slider of the critical path's steps, by its words and its kind: the label beside it
+/// says the same.
+fn step_slider() -> drive::Target {
+    drive::Target {
+        role: Some("slider".to_owned()),
+        ..words("Step")
+    }
+}
+
+/// What the slider of the critical path's steps holds, and the number box beside it with
+/// what that holds, as `look` has them.
+fn step_numbers(
+    h: &mut egui_kittest::Harness<'_, gui::Ready>,
+    driver: &Driver,
+) -> (Option<String>, u32, Option<String>) {
+    let parts = looking(h, driver, Some("Critical Path"), None);
+    let slider = part(&parts, "slider", "Step").holds.clone();
+    let boxed = parts
+        .iter()
+        .find(|part| part.role == "number box")
+        .expect("the slider has a number box beside it");
+    (slider, boxed.reference, boxed.holds.clone())
+}
+
+/// `set` gives a slider and a number box their number, and the window goes by it as it goes
+/// by a number that a person gave.
+#[test]
+fn set_gives_a_slider_and_a_number_box_their_number() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    done(&mut h, &driver, press("Critical path"));
+    let said = |reply: &drive::Reply| reply.result["said"].as_str().map(str::to_owned);
+    let (slider, boxed, holds) = step_numbers(&mut h, &driver);
+    assert_eq!(h.state().cp_step, 0);
+    // a slider is drawn with no words for its number, and `look` has the number all the same
+    assert_eq!(
+        (slider.as_deref(), holds.as_deref()),
+        (Some("1"), Some("1"))
+    );
+
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: step_slider(),
+            value: 3.0,
+        },
+    );
+    assert_eq!(
+        said(&reply).as_deref(),
+        Some("set slider \u{201c}Step\u{201d} to 3")
+    );
+    assert_eq!(h.state().cp_step, 2, "the window shows the third step");
+    // the strip tells the person at the window
+    h.run();
+    h.get_by_label("A program is driving this window. Last: it set \u{201c}Step\u{201d} to 3.");
+    let (slider, _, holds) = step_numbers(&mut h, &driver);
+    assert_eq!(
+        (slider.as_deref(), holds.as_deref()),
+        (Some("3"), Some("3"))
+    );
+
+    // the number box, which has no words on it, by its reference
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: numbered(boxed),
+            value: 5.0,
+        },
+    );
+    assert_eq!(said(&reply).as_deref(), Some("set number box to 5"));
+    assert_eq!(h.state().cp_step, 4);
+    let (slider, _, holds) = step_numbers(&mut h, &driver);
+    assert_eq!(
+        (slider.as_deref(), holds.as_deref()),
+        (Some("5"), Some("5"))
+    );
+
+    // a slider of whole numbers does not hold 2.5, and the answer says what it holds
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: step_slider(),
+            value: 2.5,
+        },
+    );
+    assert_eq!(
+        said(&reply).as_deref(),
+        Some("set slider \u{201c}Step\u{201d} to 2.5: it holds 3")
+    );
+    assert_eq!(h.state().cp_step, 2);
+}
+
+/// A number that a part does not take is not set, and no part of another kind is given one.
+#[test]
+fn set_gives_no_number_that_the_part_does_not_take() {
+    let (mut h, driver) = driven(ready_over("tour"));
+    done(&mut h, &driver, press("Critical path"));
+    let steps = h.state().cp_list.len();
+    assert!(steps > 2, "the tour's path has steps to walk: {steps}");
+    for outside in [0.0, (steps + 1) as f64, 1e300] {
+        let why = not_done(
+            &mut h,
+            &driver,
+            Request::Set {
+                target: step_slider(),
+                value: outside,
+            },
+        );
+        assert!(
+            why.starts_with(&format!("slider \u{201c}Step\u{201d} takes 1 to {steps}: "))
+                && why.ends_with(" is outside that"),
+            "{why}"
+        );
+        assert_eq!(h.state().cp_step, 0, "{outside} was not set");
+    }
+    // the last step is one that it takes
+    done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: step_slider(),
+            value: steps as f64,
+        },
+    );
+    assert_eq!(h.state().cp_step, steps - 1);
+
+    // what is no number box and no slider
+    for (target, called) in [
+        (words("Fit"), "button \u{201c}Fit\u{201d}"),
+        (
+            drive::Target {
+                role: Some("label".to_owned()),
+                ..words("Step")
+            },
+            "label \u{201c}Step\u{201d}",
+        ),
+    ] {
+        let why = not_done(&mut h, &driver, Request::Set { target, value: 2.0 });
+        assert_eq!(
+            why,
+            format!("{called} is not a number box or a slider: a number is set in one")
+        );
+    }
+    assert_eq!(h.state().cp_step, steps - 1);
+
+    // text is not typed into a part that takes a number, and the answer says what is
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: Some(step_slider()),
+            text: "2".to_owned(),
+            keep: false,
+            enter: true,
+        },
+    );
+    assert_eq!(
+        why,
+        "slider \u{201c}Step\u{201d} is not a text box: `retrace ctl set` sets its number"
+    );
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Type {
+            target: Some(words("Fit")),
+            text: "2".to_owned(),
+            keep: false,
+            enter: true,
+        },
+    );
+    assert_eq!(
+        why,
+        "button \u{201c}Fit\u{201d} is not a text box: text is typed into one"
+    );
+    assert_eq!(h.state().cp_step, steps - 1);
+}
+
+/// The number of removals of the cascade is in a number box, which takes it from `set`.
+#[test]
+fn set_gives_the_cascade_its_number_of_removals() {
+    let mut app = ready_over("chain");
+    app.panels.cascade = true;
+    let (mut h, driver) = driven(app);
+    let parts = looking(&mut h, &driver, Some(gui::cascade::TITLE), None);
+    let boxed = parts
+        .iter()
+        .find(|part| part.role == "number box")
+        .expect("the cascade has a number box")
+        .reference;
+    let most = retrace::sim::MAX_CASCADE_STEPS;
+    let wanted = most - 1;
+    assert_ne!(h.state().cascade.limit, wanted);
+    let reply = done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: numbered(boxed),
+            value: wanted as f64,
+        },
+    );
+    assert_eq!(
+        reply.result["said"].as_str(),
+        Some(format!("set number box to {wanted}").as_str())
+    );
+    assert_eq!(h.state().cascade.limit, wanted);
+    let parts = looking(&mut h, &driver, Some(gui::cascade::TITLE), None);
+    let holds = parts
+        .iter()
+        .find(|part| part.role == "number box")
+        .and_then(|part| part.holds.clone());
+    assert_eq!(holds, Some(wanted.to_string()));
+
+    let why = not_done(
+        &mut h,
+        &driver,
+        Request::Set {
+            target: numbered(boxed),
+            value: (most + 1) as f64,
+        },
+    );
+    assert_eq!(
+        why,
+        format!("number box takes 1 to {most}: {} is outside that", most + 1)
+    );
+    assert_eq!(h.state().cascade.limit, wanted);
+}
+
 // ---- the manual, and what the person sees ----
 
 /// The manual is what a program goes by. Every command that it shows being run is run here,

@@ -315,6 +315,18 @@ impl Batch {
         )])
     }
 
+    /// The part `node` is asked to hold the number `value`, as a screen reader asks it.
+    fn setting(node: NodeId, value: f64) -> Self {
+        Self::of([egui::Event::AccessKitActionRequest(
+            accesskit::ActionRequest {
+                action: Action::SetValue,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: node,
+                data: Some(accesskit::ActionData::NumericValue(value)),
+            },
+        )])
+    }
+
     /// `key` pressed and let go, with `modifiers` held.
     fn key(modifiers: egui::Modifiers, key: egui::Key) -> Self {
         let event = |pressed| egui::Event::Key {
@@ -361,10 +373,48 @@ impl Step {
     }
 }
 
+/// A number that the steps of a request set in a part.
+struct Set {
+    part: Found,
+    value: f64,
+}
+
+impl Set {
+    /// What to say of it once the steps are done: `said`, and what the part holds in
+    /// `tree`, the window as it is then, if that is not the number it was given. A part of
+    /// whole numbers does not hold 2.5.
+    fn said(&self, said: &str, tree: &Tree) -> String {
+        let still = tree
+            .found(self.part.node)
+            .is_some_and(|now| now.part.role == self.part.part.role);
+        let holds = tree
+            .nodes
+            .get(&self.part.node)
+            .filter(|_| still)
+            .and_then(accesskit::Node::numeric_value);
+        match holds {
+            Some(holds) if same_number(holds, self.value) => said.to_owned(),
+            Some(holds) => format!("{said}: it holds {}", drive::number_said(holds)),
+            None => format!("{said}: it is no longer there to say what it holds"),
+        }
+    }
+}
+
+/// Whether two numbers are one, as near as a part that keeps its number in fewer digits
+/// than it was given comes to it.
+fn same_number(one: f64, other: f64) -> bool {
+    (one - other).abs() <= 1e-6 * one.abs().max(other.abs()).max(1.0)
+}
+
 /// What is being done about the request under way.
 enum Doing {
-    /// Steps, and what to say once they are done.
-    Script { steps: VecDeque<Step>, said: String },
+    /// Steps, and what to say once they are done. Steps that set a number in a part have
+    /// what the part then holds added to that: see [`Set::said`].
+    Script {
+        steps: VecDeque<Step>,
+        said: String,
+        set: Option<Set>,
+    },
     /// The window is opening a command: the answer waits until it is at rest.
     Opening { until: Instant },
     /// Waiting for words to be on screen, or to be gone, or for the window to be at rest.
@@ -449,10 +499,20 @@ impl Found {
         matches!(self.role, Role::TextInput | Role::MultilineTextInput)
     }
 
+    /// Whether a number is set in the part.
+    fn takes_a_number(&self) -> bool {
+        takes_a_number(self.role)
+    }
+
     fn middle(&self) -> egui::Pos2 {
         let [left, top, width, height] = self.part.rect;
         egui::pos2(left + width / 2.0, top + height / 2.0)
     }
+}
+
+/// Whether a number is set in a part of the kind `role`: it is a number box or a slider.
+fn takes_a_number(role: Role) -> bool {
+    matches!(role, Role::SpinButton | Role::Slider)
 }
 
 /// A part in a few words: its kind and the words on it.
@@ -527,6 +587,13 @@ impl Tree {
             }
         };
         let (text, holds) = (text.to_owned(), holds.map(str::to_owned));
+        // A part that takes a number holds it. One that is drawn with no words for its
+        // number, as a slider is, is told by the number itself.
+        let holds = holds.or_else(|| {
+            node.numeric_value()
+                .filter(|_| takes_a_number(role))
+                .map(drive::number_said)
+        });
         let mut is = Vec::new();
         if node.is_disabled() {
             is.push("disabled".to_owned());
@@ -978,7 +1045,9 @@ impl Shared {
         self.outbox.clear();
         if let Some(under_way) = self.under_way.take() {
             let reply = match under_way.doing {
-                Doing::Script { steps, said } if all_sent && steps.iter().all(Step::only_waits) => {
+                Doing::Script { steps, said, .. }
+                    if all_sent && steps.iter().all(Step::only_waits) =>
+                {
                     Reply {
                         refused: self.refused_since(under_way.refused_from),
                         ..Reply::said(said)
@@ -1288,6 +1357,66 @@ fn press_steps(aim: Aim, how: Press, tree: &Tree) -> Result<(VecDeque<Step>, Str
     };
     steps.push_back(Step::Rest(SETTLE));
     Ok((steps, said))
+}
+
+/// The steps that set the number of what `aim` names to `value`, with what to say of it and
+/// what to read back once they are done.
+///
+/// The part is asked to hold the number as a screen reader asks it: nothing is typed, and the
+/// pointer is not moved. Only a number box and a slider take a number, and one that is
+/// disabled, or that takes its number from the pointer alone, takes none. A number outside
+/// what the part says it takes is not sent: the part would hold its nearest end, which is
+/// not what was asked for.
+fn set_steps(aim: Aim, value: f64, tree: &Tree) -> Result<(VecDeque<Step>, String, Set), String> {
+    let called = aim_called(&aim);
+    let part = match aim {
+        Aim::Part(part) if part.takes_a_number() => part,
+        _ => {
+            return Err(format!(
+                "{called} is not a number box or a slider: a number is set in one"
+            ));
+        }
+    };
+    if part.disabled() {
+        return Err(format!("{called} is disabled: it takes no number now"));
+    }
+    // What takes its number from the pointer alone takes none from a screen reader, and so
+    // none from a program.
+    let Some(node) = tree
+        .nodes
+        .get(&part.node)
+        .filter(|node| node.supports_action(Action::SetValue))
+    else {
+        return Err(format!("{called} takes no number from a program"));
+    };
+    if !value.is_finite() {
+        return Err(format!("{value} is not a number"));
+    }
+    // what the part takes, if the number is outside that
+    let takes = match (node.min_numeric_value(), node.max_numeric_value()) {
+        (Some(least), Some(most)) if value < least || value > most => Some(format!(
+            "{} to {}",
+            drive::number_said(least),
+            drive::number_said(most)
+        )),
+        (Some(least), None) if value < least => {
+            Some(format!("{} or more", drive::number_said(least)))
+        }
+        (None, Some(most)) if value > most => Some(format!("{} or less", drive::number_said(most))),
+        _ => None,
+    };
+    if let Some(takes) = takes {
+        return Err(format!(
+            "{called} takes {takes}: {} is outside that",
+            drive::number_said(value)
+        ));
+    }
+    let said = format!("set {called} to {}", drive::number_said(value));
+    let steps = VecDeque::from([
+        Step::Send(Batch::setting(part.node, value)),
+        Step::Rest(SETTLE),
+    ]);
+    Ok((steps, said, Set { part, value }))
 }
 
 /// Adds the steps that scroll a part into view before the pointer goes to it. A part that is
@@ -1983,7 +2112,13 @@ impl Driver {
         request: &Request,
         now: Instant,
     ) -> Result<Begun, String> {
-        let script = |steps, said| Ok(Begun::Doing(Doing::Script { steps, said }));
+        let script = |steps, said| {
+            Ok(Begun::Doing(Doing::Script {
+                steps,
+                said,
+                set: None,
+            }))
+        };
         match request {
             Request::Hello => {
                 // The build is read in the background, from when it is first asked for.
@@ -2053,8 +2188,14 @@ impl Driver {
                             part
                         }
                         other => {
+                            let instead = match &other {
+                                Aim::Part(part) if part.takes_a_number() => {
+                                    "`retrace ctl set` sets its number"
+                                }
+                                _ => "text is typed into one",
+                            };
                             return Err(format!(
-                                "{} is not a text box: text is typed into one",
+                                "{} is not a text box: {instead}",
                                 aim_called(&other)
                             ));
                         }
@@ -2108,6 +2249,15 @@ impl Driver {
                 }
                 steps.push_back(Step::Rest(SETTLE));
                 script(steps, format!("pressed {keys}"))
+            }
+            Request::Set { target, value } => {
+                let aim = self.aim(ctx, window, target, false)?;
+                let (steps, said, set) = set_steps(aim, *value, &self.lock().tree)?;
+                Ok(Begun::Doing(Doing::Script {
+                    steps,
+                    said,
+                    set: Some(set),
+                }))
             }
             Request::Open { what } => {
                 window.open(what)?;
@@ -2237,8 +2387,11 @@ impl Driver {
             return self.answer(under_way.asked, from, Reply::failed(why));
         }
         let reply = match &mut under_way.doing {
-            Doing::Script { steps, said } => match self.step(ctx, window, steps) {
-                Ok(true) => Some(Reply::said(said.clone())),
+            Doing::Script { steps, said, set } => match self.step(ctx, window, steps) {
+                Ok(true) => Some(Reply::said(match set {
+                    Some(set) => set.said(said, &self.lock().tree),
+                    None => said.clone(),
+                })),
                 Ok(false) => None,
                 Err(why) => Some(Reply::failed(why)),
             },
@@ -4230,6 +4383,11 @@ mod tests {
             "no popup is titled",
             "is not a text box",
             "no text box has the keyboard",
+            "is not a number box or a slider",
+            "is disabled: it takes no number now",
+            "takes no number from a program",
+            "is outside that",
+            "it is no longer there to say what it holds",
             "is not a key",
             "is not a kind of part",
             "names nothing to open",
@@ -4508,6 +4666,203 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// A window with one part in it, the node 2: of the kind `role`, with `words` on it,
+    /// holding the number `holds`, and taking the numbers of `range` if it has one.
+    fn with_a_number(role: Role, words: &str, holds: f64, range: Option<(f64, f64)>) -> Tree {
+        let mut window = accesskit::Node::new(Role::Window);
+        window.set_children(vec![NodeId(2)]);
+        let mut part = accesskit::Node::new(role);
+        if !words.is_empty() {
+            part.set_label(words);
+        }
+        part.set_numeric_value(holds);
+        if let Some((least, most)) = range {
+            part.set_min_numeric_value(least);
+            part.set_max_numeric_value(most);
+        }
+        if takes_a_number(role) {
+            part.add_action(Action::SetValue);
+        }
+        Tree {
+            root: Some(NodeId(1)),
+            focus: None,
+            nodes: [(NodeId(1), window), (NodeId(2), part)]
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    /// The part of [`with_a_number`].
+    fn the_part(tree: &Tree) -> Found {
+        tree.found(NodeId(2)).expect("the tree has the part")
+    }
+
+    #[test]
+    fn a_part_that_takes_a_number_holds_it_and_one_that_only_shows_a_number_does_not() {
+        let slider = the_part(&with_a_number(Role::Slider, "Step", 3.0, Some((1.0, 9.0))));
+        assert_eq!(slider.called(), "slider \u{201c}Step\u{201d}");
+        assert_eq!(slider.part.holds.as_deref(), Some("3"));
+        assert!(slider.takes_a_number());
+        // a number that is not whole is told in a few digits
+        let fine = the_part(&with_a_number(Role::Slider, "", 0.1 + 0.2, None));
+        assert_eq!(fine.part.holds.as_deref(), Some("0.3"));
+        // a number box that says its number in words holds those words
+        let mut boxed = with_a_number(Role::SpinButton, "", 100.0, None);
+        boxed
+            .nodes
+            .get_mut(&NodeId(2))
+            .expect("the tree has the part")
+            .set_value("100 removals");
+        let boxed = the_part(&boxed);
+        assert_eq!(boxed.called(), "number box");
+        assert_eq!(boxed.part.holds.as_deref(), Some("100 removals"));
+        assert!(boxed.takes_a_number());
+        // what only shows a number takes none, and holds none
+        let progress = the_part(&with_a_number(Role::ProgressIndicator, "", 42.0, None));
+        assert_eq!(progress.part.holds, None);
+        assert!(!progress.takes_a_number());
+    }
+
+    #[test]
+    fn a_number_is_set_in_a_part_that_takes_one_and_within_what_it_takes() {
+        let tree = with_a_number(Role::Slider, "Step", 1.0, Some((1.0, 9.0)));
+        let aimed = |tree: &Tree| Aim::Part(the_part(tree));
+        let refused = |tree: &Tree, value: f64| {
+            set_steps(aimed(tree), value, tree)
+                .err()
+                .expect("the number is not set")
+        };
+        let Ok((steps, said, set)) = set_steps(aimed(&tree), 3.0, &tree) else {
+            panic!("3 is within what the slider takes");
+        };
+        assert_eq!(said, "set slider \u{201c}Step\u{201d} to 3");
+        assert_eq!((set.part.node, set.value), (NodeId(2), 3.0));
+        // one thing is sent: the part itself is asked to hold the number
+        let sent: Vec<&egui::Event> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Send(batch) => Some(&batch.events),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let [egui::Event::AccessKitActionRequest(asked)] = sent.as_slice() else {
+            panic!("one request of the part: {sent:?}");
+        };
+        assert_eq!(asked.action, Action::SetValue);
+        assert_eq!(asked.target_node, NodeId(2));
+        assert!(
+            matches!(asked.data, Some(accesskit::ActionData::NumericValue(number)) if number == 3.0)
+        );
+        assert!(
+            matches!(steps.back(), Some(Step::Rest(SETTLE))),
+            "the answer waits for what the number led to"
+        );
+
+        // both ends of what it takes are taken, and nothing past them is sent
+        assert!(set_steps(aimed(&tree), 1.0, &tree).is_ok());
+        assert!(set_steps(aimed(&tree), 9.0, &tree).is_ok());
+        let outside = "slider \u{201c}Step\u{201d} takes 1 to 9: ";
+        assert_eq!(refused(&tree, 40.0), format!("{outside}40 is outside that"));
+        assert_eq!(refused(&tree, 0.5), format!("{outside}0.5 is outside that"));
+        assert_eq!(refused(&tree, f64::NAN), "NaN is not a number");
+        assert_eq!(refused(&tree, f64::INFINITY), "inf is not a number");
+        // a part that says no end takes any number
+        let open = with_a_number(Role::SpinButton, "", 100.0, None);
+        assert!(set_steps(aimed(&open), -1e12, &open).is_ok());
+        // and one that says one end says which
+        let mut from_one = with_a_number(Role::SpinButton, "", 100.0, None);
+        from_one
+            .nodes
+            .get_mut(&NodeId(2))
+            .expect("the tree has the part")
+            .set_min_numeric_value(1.0);
+        assert_eq!(
+            refused(&from_one, 0.0),
+            "number box takes 1 or more: 0 is outside that"
+        );
+        let mut to_nine = with_a_number(Role::SpinButton, "", 5.0, None);
+        to_nine
+            .nodes
+            .get_mut(&NodeId(2))
+            .expect("the tree has the part")
+            .set_max_numeric_value(9.0);
+        assert_eq!(
+            refused(&to_nine, 10.0),
+            "number box takes 9 or less: 10 is outside that"
+        );
+
+        // a part that is disabled takes no number
+        let mut disabled = with_a_number(Role::Slider, "Step", 1.0, Some((1.0, 9.0)));
+        disabled
+            .nodes
+            .get_mut(&NodeId(2))
+            .expect("the tree has the part")
+            .set_disabled();
+        assert_eq!(
+            refused(&disabled, 3.0),
+            "slider \u{201c}Step\u{201d} is disabled: it takes no number now"
+        );
+        // a slider that only the pointer moves takes none from a program
+        let mut fixed = with_a_number(Role::Slider, "Step", 1.0, Some((1.0, 9.0)));
+        fixed
+            .nodes
+            .get_mut(&NodeId(2))
+            .expect("the tree has the part")
+            .remove_action(Action::SetValue);
+        assert_eq!(
+            refused(&fixed, 3.0),
+            "slider \u{201c}Step\u{201d} takes no number from a program"
+        );
+        // and says that it is disabled if it is that too: it may take one later
+        fixed
+            .nodes
+            .get_mut(&NodeId(2))
+            .expect("the tree has the part")
+            .set_disabled();
+        assert_eq!(
+            refused(&fixed, 3.0),
+            "slider \u{201c}Step\u{201d} is disabled: it takes no number now"
+        );
+        // only a number box and a slider take one: not what shows a number, a place or the
+        // selected action
+        let not_one = "is not a number box or a slider: a number is set in one";
+        let progress = with_a_number(Role::ProgressIndicator, "", 42.0, Some((0.0, 100.0)));
+        assert_eq!(refused(&progress, 50.0), format!("progress {not_one}"));
+        let place = set_steps(Aim::Place(egui::pos2(10.0, 20.0)), 3.0, &tree).err();
+        assert_eq!(place, Some(format!("the place 10,20 {not_one}")));
+        let selection = set_steps(Aim::Selection, 3.0, &tree).err();
+        assert_eq!(selection, Some(format!("the selected action {not_one}")));
+    }
+
+    #[test]
+    fn the_answer_to_a_number_says_what_the_part_holds_if_that_is_another() {
+        let holding = |holds: f64| with_a_number(Role::Slider, "Step", holds, Some((1.0, 9.0)));
+        let set = Set {
+            part: the_part(&holding(1.0)),
+            value: 2.5,
+        };
+        assert_eq!(set.said("set it", &holding(2.5)), "set it");
+        // a part of whole numbers
+        assert_eq!(set.said("set it", &holding(3.0)), "set it: it holds 3");
+        assert_eq!(set.said("set it", &holding(1.0)), "set it: it holds 1");
+        // a part that keeps its number in fewer digits holds the number it was given
+        let tenth = Set {
+            part: the_part(&holding(1.0)),
+            value: 0.1,
+        };
+        assert_eq!(tenth.said("set it", &holding(f64::from(0.1_f32))), "set it");
+        assert!(same_number(1e12, 1e12 + 1.0));
+        assert!(!same_number(0.0, 1e-3));
+        assert!(!same_number(300.0, 301.0));
+        // the part is gone, or what is there now is of another kind
+        let gone = "set it: it is no longer there to say what it holds";
+        let empty = Tree::default();
+        assert_eq!(set.said("set it", &empty), gone);
+        let another = with_a_number(Role::ProgressIndicator, "Step", 2.5, None);
+        assert_eq!(set.said("set it", &another), gone);
     }
 
     fn outline(parts: &[Found]) -> Vec<(u16, String)> {

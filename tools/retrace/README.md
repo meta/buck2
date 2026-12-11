@@ -395,8 +395,8 @@ when comparing it with a GUI cascade.
 `retrace --control` opens a window that a program on the same machine can look at and
 drive: a script, or an AI model that shows someone around a build. The program asks the
 window for one thing at a time with `retrace ctl`: what is in it (`look`), a picture of
-it (`shot`), a press (`click`), a key, some text, an action to select, or a note to leave
-beside something for the person to read.
+it (`shot`), a press (`click`), a key, some text, a number for a number box or a slider
+(`set`), an action to select, or a note to leave beside something for the person to read.
 
 A window can be driven only if it was started with `--control`. It says so in a strip
 across its top, which also says what a program last did, and has a button that stops it

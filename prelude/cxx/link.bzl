@@ -196,7 +196,7 @@ def cxx_link_into(
     is_result_executable = result_type.value == "executable"
 
     if linker_info.generate_linker_maps and linker_supports_linker_maps(linker_info.type):
-        linker_map = ctx.actions.declare_output(output.short_path + "-LinkMap.txt", has_content_based_path = output_has_content_based_path)
+        linker_map = ctx.actions.declare_output(output.short_path + "-LinkMap.txt", has_content_based_path = False)
         linker_map_data = CxxLinkerMapData(
             map = linker_map,
             binary = output,
@@ -206,7 +206,7 @@ def cxx_link_into(
         linker_map_data = None
 
     if linker_info.generate_gc_sections and linker_info.type == LinkerType("gnu"):
-        gc_sections_output = ctx.actions.declare_output(output.short_path + "-gc-sections.json", has_content_based_path = output_has_content_based_path)
+        gc_sections_output = ctx.actions.declare_output(output.short_path + "-gc-sections.json", has_content_based_path = False)
         gc_sections_data = CxxGcSectionsData(
             gc_sections = gc_sections_output,
             binary = output,
@@ -224,7 +224,7 @@ def cxx_link_into(
     if not opts.produce_shared_library_interface:
         shared_library_interface = None
     elif linker_emits_shared_library_interface:
-        shared_library_interface = ctx.actions.declare_output(output.short_path + ".tbd", has_content_based_path = output_has_content_based_path)
+        shared_library_interface = ctx.actions.declare_output(output.short_path + ".tbd", has_content_based_path = False)
     else:
         shared_library_interface = ctx.actions.declare_output(shared_library_interface_path(output.short_path), has_content_based_path = True)
 
@@ -586,7 +586,7 @@ def cxx_link_into(
     if hip_debug_extract_available(cxx_toolchain_info) and output.short_path.endswith(PRE_EXTRACT_SUFFIX):
         renamed = ctx.actions.declare_output(
             output.short_path.removesuffix(PRE_EXTRACT_SUFFIX),
-            has_content_based_path = output_has_content_based_path,
+            has_content_based_path = False,
         )
         ctx.actions.copy_file(renamed.as_output(), output)
         output = renamed
@@ -767,27 +767,11 @@ def _cxx_link(
         )
     if anon_script_flags:
         fail("anon_script_flags is only consumed by anonymous links; pass these flags in `opts` instead")
-    content_based = _link_output_is_content_based(ctx, result_type, opts)
     return cxx_link_into(
         ctx = ctx,
-        output = ctx.actions.declare_output(output, has_content_based_path = content_based),
+        output = ctx.actions.declare_output(output, has_content_based_path = False),
         result_type = result_type,
         opts = opts,
-        output_has_content_based_path = content_based,
-    )
-
-def _link_output_is_content_based(ctx: AnalysisContext, result_type: CxxLinkResultType, opts: LinkOptions) -> bool:
-    # Only shared libraries linked by the gnu linker, without LTO or
-    # incremental linking. Other linkers, executables, LTO and incremental
-    # links do not work with content-based outputs.
-    cxx_toolchain_info = opts.cxx_toolchain or get_cxx_toolchain_info(ctx)
-    linker_info = cxx_toolchain_info.linker_info
-    return (
-        result_type.value == "shared_library"
-        and linker_info.type == LinkerType("gnu")
-        and linker_info.lto_mode == LtoMode("none")
-        and not opts.incremental_link
-        and bool(cxx_toolchain_info.cxx_compiler_info.supports_content_based_paths)
     )
 
 def cxx_link_shared_library(

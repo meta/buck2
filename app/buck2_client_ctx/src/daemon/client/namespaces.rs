@@ -42,6 +42,24 @@ pub async fn prune_exited_unidaemon_namespaces(
     paths: &InvocationPaths,
     keep: Option<&DaemonCompatibilityKey>,
 ) {
+    prune_exited_unidaemon_namespaces_impl(paths, keep, Some(EXITED_STATE_REMOVAL_BUDGET)).await;
+}
+
+/// Like `prune_exited_unidaemon_namespaces`, but removes exited namespaces' state to completion
+/// rather than within `EXITED_STATE_REMOVAL_BUDGET`. For `clean` and `clean --stale`, which exist
+/// to reclaim disk and have no daemon startup to keep fast.
+pub async fn prune_exited_unidaemon_namespaces_to_completion(
+    paths: &InvocationPaths,
+    keep: Option<&DaemonCompatibilityKey>,
+) {
+    prune_exited_unidaemon_namespaces_impl(paths, keep, None).await;
+}
+
+async fn prune_exited_unidaemon_namespaces_impl(
+    paths: &InvocationPaths,
+    keep: Option<&DaemonCompatibilityKey>,
+    removal_budget: Option<Duration>,
+) {
     let Ok(root) = paths
         .roots
         .common_buckd_dir()
@@ -79,7 +97,7 @@ pub async fn prune_exited_unidaemon_namespaces(
             continue;
         }
         // Lock files stay for good, so a namespace known only by its lock file is visited by
-        // every command here: one with no state at the paths this client knows is skipped before
+        // every prune here: one with no state at the paths this client knows is skipped before
         // anything is locked or created. A client that knows fewer kinds of state than the
         // daemon kept leaves the kinds it does not know, as it would in any case.
         if !has_dir
@@ -94,25 +112,34 @@ pub async fn prune_exited_unidaemon_namespaces(
             tracing::debug!("Left unidaemon namespace `{key}` in place: {error:#}");
         }
     }
-    remove_exited_namespace_state(paths).await;
+    remove_exited_namespace_state(paths, removal_budget).await;
 }
 
-/// Removes, within its budget, what `set_aside_namespace_state` left: this command's and earlier
-/// ones'.
-async fn remove_exited_namespace_state(paths: &InvocationPaths) {
+/// Removes what `set_aside_namespace_state` left: this command's and earlier ones'. With a
+/// budget, what is left is removed by the next command here.
+async fn remove_exited_namespace_state(paths: &InvocationPaths, removal_budget: Option<Duration>) {
     let exited = paths.unidaemon_exited_state_dir();
     if !fs_util::try_exists(&exited).unwrap_or(false) {
         return;
     }
     let removal =
         tokio::task::spawn_blocking(move || fs_util::remove_all(&exited).categorize_internal());
-    match tokio::time::timeout(EXITED_STATE_REMOVAL_BUDGET, removal).await {
-        Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(error))) => {
+    let result = match removal_budget {
+        Some(budget) => match tokio::time::timeout(budget, removal).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::debug!("Left the rest of exited namespaces' state to the next command");
+                return;
+            }
+        },
+        None => removal.await,
+    };
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
             tracing::debug!("Left exited namespaces' state in place: {error:#}");
         }
-        Ok(Err(error)) => tracing::debug!("Removing exited namespaces' state: {error:#}"),
-        Err(_) => tracing::debug!("Left the rest of exited namespaces' state to the next command"),
+        Err(error) => tracing::debug!("Removing exited namespaces' state: {error:#}"),
     }
 }
 

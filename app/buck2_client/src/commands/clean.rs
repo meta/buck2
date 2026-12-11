@@ -29,6 +29,7 @@ use buck2_client_ctx::daemon::client::BuckdLifecycleLock;
 use buck2_client_ctx::daemon::client::kill::TenantShutdownCommand;
 use buck2_client_ctx::daemon::client::kill::kill_command_impl;
 use buck2_client_ctx::daemon::client::kill::kill_unidaemon_tenant;
+use buck2_client_ctx::daemon::client::namespaces::prune_exited_unidaemon_namespaces_to_completion;
 use buck2_client_ctx::events_ctx::EventsCtx;
 use buck2_client_ctx::exit_result::ExitResult;
 use buck2_client_ctx::final_console::FinalConsole;
@@ -285,8 +286,12 @@ impl BuckSubcommand for InnerCleanCommand {
             Some(&guard),
             self.background,
         )
-        .await
-        .into()
+        .await?;
+        drop(guard);
+
+        prune_exited_unidaemon_namespaces_to_completion(paths, None).await;
+
+        ExitResult::success()
     }
 
     fn event_log_opts(&self) -> &CommonEventLogOptions {

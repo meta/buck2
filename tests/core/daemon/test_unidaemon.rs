@@ -2099,7 +2099,7 @@ async fn test_unidaemon_pruning_spares_a_live_daemon_without_the_lifetime_lock(
         )?;
         std::fs::write(sibling.join("buckd.pid"), other_pid.to_string())?;
         tenant.build(&["//:tenant_value"]).await?;
-        tenant.build(&["//:tenant_value"]).await?;
+        tenant.clean(&["--stale=7d"]).await?;
         assert!(
             sibling.join("buckd.info").exists(),
             "the live namespace was left alone"
@@ -2146,29 +2146,77 @@ async fn test_unidaemon_damaged_sibling_namespace_does_not_fail_commands(
 }
 
 /// The state a shared daemon kept under its checkout, which it removes only when it exits
-/// normally, is removed by a client of that checkout that finds the namespace exited, as the
-/// namespace directory is: set aside under the namespace's lock, then removed. A namespace
-/// whose directory is already gone, removed by a client of another checkout, is found by the
-/// lifetime lock file it leaves under the home.
+/// normally, is removed on shared-daemon connects and by `buck2 clean` and `buck2 clean --stale`
+/// once the namespace is judged exited: set aside under the namespace's lock, then removed. A
+/// namespace whose directory is already gone, removed by a client of another checkout, is found by
+/// the lifetime lock file it leaves under the home.
 #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
 async fn test_unidaemon_exited_namespace_state_is_pruned(
     buck: &Buck,
     tmp_path: &Path,
 ) -> anyhow::Result<()> {
     let tenant = unidaemon_checkouts(buck, tmp_path, false)?.swap_remove(0);
-    let sibling = tmp_path
+    let fixture = seed_exited_namespace_state(tmp_path, tenant.cwd()).await?;
+    let state_root = tenant.cwd().join("buck-out").join("._buck2");
+    let result = async {
+        tenant.build(&["//:tenant_value"]).await?;
+        tenant.build(&["//:tenant_value"]).await?;
+        assert!(
+            !fixture.sibling.exists(),
+            "the exited sibling namespace was pruned"
+        );
+        for dir in &fixture.left {
+            assert!(!dir.exists(), "{} was set aside", dir.display());
+        }
+        // Removed within the command's budget, which a few files do not exhaust.
+        assert!(
+            !fixture.exited_dir.exists(),
+            "the state set aside was removed"
+        );
+        assert!(
+            fixture.unknown_home_stash.is_dir(),
+            "state of a namespace unknown to this home was left alone"
+        );
+        let own = state_root
+            .join("forkserver")
+            .join(namespace_name(tmp_path)?);
+        assert!(own.is_dir(), "the live namespace's state was left alone");
+        assert!(
+            !fixture.unvisited_namespace.exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = tenant.kill().await;
+    result?;
+    killed?;
+    Ok(())
+}
+
+struct ExitedNamespaceFixture {
+    sibling: PathBuf,
+    left: Vec<PathBuf>,
+    unknown_home_stash: PathBuf,
+    unvisited_namespace: PathBuf,
+    exited_dir: PathBuf,
+}
+
+async fn seed_exited_namespace_state(
+    tmp_path: &Path,
+    checkout: &Path,
+) -> anyhow::Result<ExitedNamespaceFixture> {
+    let namespaces = tmp_path
         .join("home")
         .join(".buck")
         .join("buckd")
-        .join(".unidaemons")
-        .join("0".repeat(64))
-        .join("v2");
+        .join(".unidaemons");
+    let sibling = namespaces.join("0".repeat(64)).join("v2");
     std::fs::create_dir_all(&sibling)?;
     std::fs::write(
         sibling.join("buckd.info"),
         namespace_record(exited_process_pid().await?, 1),
     )?;
-    // What daemons of that namespace, and of one whose directory is already gone, left behind.
     let locks = tmp_path
         .join("home")
         .join(".buck")
@@ -2176,9 +2224,8 @@ async fn test_unidaemon_exited_namespace_state_is_pruned(
         .join(".unidaemon_locks");
     std::fs::create_dir_all(&locks)?;
     std::fs::write(locks.join(format!("{}.alive", "1".repeat(64))), "")?;
-    // A lock file whose namespace left no state here: not worth a namespace directory.
     std::fs::write(locks.join(format!("{}.alive", "2".repeat(64))), "")?;
-    let state_root = tenant.cwd().join("buck-out").join("._buck2");
+    let state_root = checkout.join("buck-out").join("._buck2");
     let left: Vec<PathBuf> = ["0".repeat(64), "1".repeat(64)]
         .iter()
         .flat_map(|key| {
@@ -2192,40 +2239,181 @@ async fn test_unidaemon_exited_namespace_state_is_pruned(
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("leftover"), "an exited daemon's")?;
     }
+    let unknown_home_stash = state_root.join("stash").join("3".repeat(64));
+    std::fs::create_dir_all(&unknown_home_stash)?;
+    std::fs::write(unknown_home_stash.join("other_home"), "another home's")?;
+    Ok(ExitedNamespaceFixture {
+        sibling,
+        left,
+        unknown_home_stash,
+        unvisited_namespace: namespaces.join("2".repeat(64)),
+        exited_dir: state_root.join("exited"),
+    })
+}
+
+/// An unshared `buck2 clean --stale` removes exited shared-daemon namespaces and their leftover
+/// state under its checkout, while ordinary connects and `--dry-run` leave them untouched and a
+/// live shared daemon's state is preserved.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unshared_clean_stale_prunes_exited_unidaemon_namespace_state(
+    buck: &Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let live_shared = tenants.pop().unwrap();
+    let mut unshared = tenants.pop().unwrap();
     let result = async {
-        tenant.build(&["//:tenant_value"]).await?;
-        tenant.build(&["//:tenant_value"]).await?;
-        assert!(!sibling.exists(), "the exited sibling namespace was pruned");
-        for dir in &left {
-            assert!(!dir.exists(), "{} was set aside", dir.display());
-        }
-        // Removed within the command's budget, which a few files do not exhaust.
+        // Start the shared daemon from `unshared`'s checkout so its live state sits beside the
+        // seeded exited state, then join from `live_shared` to keep that shared daemon alive.
+        unshared.build(&["//:tenant_value"]).await?;
+        live_shared.build(&["//:tenant_value"]).await?;
+        let live_daemon_pid = daemon_pid(&live_shared).await?;
+        let live_namespace = namespace_name(tmp_path)?;
+        let live_state = unshared
+            .cwd()
+            .join("buck-out")
+            .join("._buck2")
+            .join("forkserver")
+            .join(&live_namespace);
+        assert!(live_state.is_dir());
+
+        let fixture = seed_exited_namespace_state(tmp_path, unshared.cwd()).await?;
+        unshared.set_daemon_routing(false)?;
+
+        unshared.build(&["//:tenant_value"]).await?;
         assert!(
-            !state_root.join("exited").exists(),
+            fixture.sibling.exists(),
+            "unshared connect must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(
+                dir.exists(),
+                "unshared connect must not remove {}",
+                dir.display()
+            );
+        }
+
+        unshared.clean(&["--stale=7d", "--dry-run"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "--dry-run must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(dir.exists(), "--dry-run must not remove {}", dir.display());
+        }
+
+        unshared.clean(&["--stale=7d"]).await?;
+
+        assert!(
+            !fixture.sibling.exists(),
+            "the exited sibling namespace was pruned"
+        );
+        for dir in &fixture.left {
+            assert!(!dir.exists(), "{} was removed", dir.display());
+        }
+        assert!(
+            !fixture.exited_dir.exists(),
             "the state set aside was removed"
         );
-        let own = state_root
-            .join("forkserver")
-            .join(namespace_name(tmp_path)?);
-        assert!(own.is_dir(), "the live namespace's state was left alone");
         assert!(
-            !sibling
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("2".repeat(64))
-                .exists(),
+            fixture.unknown_home_stash.is_dir(),
+            "state of a namespace unknown to this home was left alone"
+        );
+        assert!(
+            !fixture.unvisited_namespace.exists(),
             "a namespace with nothing to reclaim was not visited"
         );
+        assert!(
+            live_state.is_dir(),
+            "the live shared daemon's state was left alone"
+        );
+        assert_eq!(daemon_pid(&live_shared).await?, live_daemon_pid);
         anyhow::Ok(())
     }
     .await;
-    let killed = tenant.kill().await;
+    let killed = kill_all([&unshared, &live_shared]).await;
     result?;
-    killed?;
-    Ok(())
+    killed
 }
+
+/// Both shared and unshared `buck2 clean` remove exited shared-daemon namespaces and their
+/// leftover state under the checkout to completion, while `--dry-run` leaves everything untouched
+/// and a live shared daemon's state is preserved.
+async fn clean_prunes_exited_unidaemon_namespace_state(
+    buck: &Buck,
+    tmp_path: &Path,
+    share_daemon: bool,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let live_shared = tenants.pop().unwrap();
+    let mut cleaner = tenants.pop().unwrap();
+    let result = async {
+        cleaner.build(&["//:tenant_value"]).await?;
+        live_shared.build(&["//:tenant_value"]).await?;
+        let live_daemon_pid = daemon_pid(&live_shared).await?;
+        let live_namespace = namespace_name(tmp_path)?;
+        let live_state = cleaner
+            .cwd()
+            .join("buck-out")
+            .join("._buck2")
+            .join("forkserver")
+            .join(&live_namespace);
+        assert!(live_state.is_dir());
+
+        let fixture = seed_exited_namespace_state(tmp_path, cleaner.cwd()).await?;
+        if !share_daemon {
+            cleaner.set_daemon_routing(false)?;
+        }
+
+        cleaner.clean(&["--dry-run"]).await?;
+        assert!(
+            fixture.sibling.exists(),
+            "--dry-run must not prune exited namespaces"
+        );
+        for dir in &fixture.left {
+            assert!(dir.exists(), "--dry-run must not remove {}", dir.display());
+        }
+
+        cleaner.clean(&[]).await?;
+
+        assert!(
+            !fixture.sibling.exists(),
+            "the exited sibling namespace was pruned"
+        );
+        for dir in &fixture.left {
+            assert!(!dir.exists(), "{} was removed", dir.display());
+        }
+        assert!(
+            !fixture.exited_dir.exists(),
+            "the state set aside was removed"
+        );
+        assert!(
+            fixture.unknown_home_stash.is_dir(),
+            "state of a namespace unknown to this home was left alone"
+        );
+        assert!(
+            !fixture.unvisited_namespace.exists(),
+            "a namespace with nothing to reclaim was not visited"
+        );
+        assert!(
+            live_state.is_dir(),
+            "the live shared daemon's state was left alone"
+        );
+        assert_eq!(daemon_pid(&live_shared).await?, live_daemon_pid);
+        anyhow::Ok(())
+    }
+    .await;
+    let killed = kill_all([&cleaner, &live_shared]).await;
+    result?;
+    killed
+}
+
+cases! { [buck, tmp_path] clean_prunes_exited_unidaemon_namespace_state {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_shared_clean_prunes_exited_unidaemon_namespace_state(true);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unshared_clean_prunes_exited_unidaemon_namespace_state(false);
+}}
 
 #[buck_test(
     data_dir = "test_daemon_data",

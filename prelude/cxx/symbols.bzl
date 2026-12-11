@@ -501,7 +501,13 @@ echo "};" >> "$2"
     )
 
 def create_dynamic_list_version_script(
-    actions: AnalysisActions, name: str, symbol_files: list[Artifact], identifier: [str, None] = None, category: [str, None] = None, prefer_local: bool = False
+    actions: AnalysisActions,
+    name: str,
+    symbol_files: list[Artifact],
+    identifier: [str, None] = None,
+    category: [str, None] = None,
+    prefer_local: bool = False,
+    exec_group = None,
 ) -> Artifact:
     """
     Combine files with sorted lists of symbols names into a dynamic list version
@@ -522,4 +528,5 @@ echo "};" >> "$2"
         identifier = identifier,
         prefer_local = prefer_local,
         weight_percentage = 15,  # 10% + a little padding
+        exec_group = exec_group,
     )

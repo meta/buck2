@@ -81,7 +81,7 @@ load(
     ":cxx_library_utility.bzl",
     "cxx_is_gnu",
 )
-load(":cxx_toolchain_types.bzl", "LinkerType", "PicBehavior")
+load(":cxx_toolchain_types.bzl", "LinkerType", "MultiArchFatCompile", "PicBehavior")
 load(
     ":groups.bzl",
     "compute_mappings",
@@ -1197,12 +1197,15 @@ def _symbol_flags_for_link_groups(
     )
 
     # Format global symfiles into a dynamic list version file, and add to
-    # linker flags.
+    # linker flags. Like the undefined-syms argsfile, this is a host-agnostic
+    # shell script over symbol-name text files, so it can run on the fat
+    # exec group when the target opted into one.
     dynamic_list_vers = create_dynamic_list_version_script(
         actions = ctx.actions,
         name = "dynamic_list.vers",
         symbol_files = global_symfiles,
         category = "link_groups_dynamic_list",
+        exec_group = MultiArchFatCompile if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) != None else None,
     )
 
     if linker_type == LinkerType("gnu"):

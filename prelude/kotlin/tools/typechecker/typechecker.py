@@ -10,16 +10,17 @@
 
 Reads the compiling classpath from a file, unzips kotlinc-style source
 archives (.src.zip, -sources.jar), checks every .kt source with the
-typechecker CLI, and forwards .java sources as declaration stubs (their
-top-level types resolve imports; they are never checked). Shadow mode:
-always exits 0. The report records the real exit code plus some additional
-information so the dashboard distinguishes not-checked from clean.
+typechecker CLI (`check --format=json`), and forwards .java sources as
+declaration stubs (their top-level types resolve imports; they are never
+checked). Shadow mode: always exits 0. The report records the real exit code
+plus some additional information so the dashboard distinguishes not-checked
+from clean.
 """
 
 import argparse
 import json
+import os
 import pathlib
-import re
 import subprocess
 import sys
 import time
@@ -133,41 +134,59 @@ def _collect_sources(srcs, generated_dirs, tmp):
     return out
 
 
-_DUMP_LINE_RE = re.compile(
-    r"^(?P<file>.*?):(?P<line>\d+):(?P<col>\d+):\s*(?P<severity>\w+):\s*(?P<code>.*)$"
-)
+# The CLI invocation of a report that ran the checker; reports that ran no
+# checker (no sources, no JDK, wrapper crash) carry no command_mode.
+_COMMAND_MODE = "check_json"
 
 
-def _parse_dump_line(line):
-    # Wire format: RELPATH:LINE:COL: SEVERITY: FACTORY
-    # Regex-anchored so a
-    # colon inside the trailing factory cannot shift the line/col fields and
-    # silently drop a real error line. The file group is lazy: the FIRST
-    # :line:col: is the position even if the factory contains another.
-    m = _DUMP_LINE_RE.match(line)
-    if not m:
+def _record_field(record, key, typ):
+    value = record[key]
+    if type(value) is not typ:
+        raise ValueError(f"record field {key!r} is {value!r}")
+    return value
+
+
+def _parse_check_json(stdout, returncode):
+    # `check --format=json` prints one object, also when it finds nothing:
+    # {"diagnostics": [{"file", "line", "column", "severity", "code", "message"}]}.
+    # Report records keep the `col` key, so readers of
+    # file/line/col/severity/code see the same fields as before. Returns None
+    # for empty stdout after a nonzero exit (a crash before the report);
+    # raises ValueError for any other output that is not such a report.
+    if not stdout.strip() and returncode != 0:
         return None
-    return {
-        "file": m.group("file"),
-        "line": int(m.group("line")),
-        "col": int(m.group("col")),
-        "severity": m.group("severity"),
-        "code": m.group("code").strip(),
-    }
+    parsed = json.loads(stdout)
+    records = parsed.get("diagnostics") if isinstance(parsed, dict) else None
+    if not isinstance(records, list):
+        raise ValueError("no diagnostics list")
+    return [
+        {
+            "file": _record_field(r, "file", str),
+            "line": _record_field(r, "line", int),
+            "col": _record_field(r, "column", int),
+            "severity": _record_field(r, "severity", str),
+            "code": _record_field(r, "code", str),
+            "message": _record_field(r, "message", str),
+        }
+        for r in records
+    ]
 
 
-def _classify_exit(returncode, stderr, diagnostics, werror, nowarn):
+def _classify_exit(returncode, stderr, diagnostics, werror):
     # Derive the report exit code from the checker result: 1 when error
-    # diagnostics (or werror-escalated warnings) were recorded, 2 when the
-    # checker failed without recording any (dump mode exits 0 unless it
-    # crashes), else 0. -nowarn suppresses the werror escalation (kotlinc).
+    # diagnostics (or werror-escalated warnings) were recorded, or when a
+    # reported check failed its -Werror check on warnings that are not
+    # records (argument warnings); 2 when the checker failed otherwise, else
+    # 0. -nowarn does not hide warnings from -Werror (kotlinc 2.4.21
+    # CLICompiler.kt:139). `diagnostics` is None when the checker wrote no
+    # report.
     # Severity vocabulary is ERROR/WARNING/INFO; compare case-insensitively
     # so a non-uppercase emitter cannot slip an error past as exit 0.
+    if diagnostics is None:
+        return 2, (stderr.strip() or "no output")[-2000:]
     has_error = any(d["severity"].upper() == "ERROR" for d in diagnostics)
     has_warning = any(d["severity"].upper() == "WARNING" for d in diagnostics)
-    if returncode != 0 and not diagnostics:
-        return 2, (stderr.strip() or "no output")[-2000:]
-    if has_error or (werror and not nowarn and has_warning):
+    if has_error or (werror and has_warning) or (werror and returncode == 1):
         return 1, None
     if returncode != 0:
         msg = f"checker exited {returncode} with no error diagnostics: {stderr.strip() or 'no output'}"
@@ -201,8 +220,6 @@ def _run(args, t0):  # noqa: C901
                     f,
                 )
             return
-        # NOTE: uses --dump-diagnostics (master-compatible). When 1C-e lands,
-        # switch to `check --format=json` for real exit codes and messages.
         # All CLI args go through an argfile: fleet classpaths exceed the
         # 128KB single-argument OS limit.
         #
@@ -230,7 +247,6 @@ def _run(args, t0):  # noqa: C901
                 raise ValueError(f"argfile argument contains whitespace: {p!r}")
         argfile = tmp + "/args.txt"
         with open(argfile, "w") as f:
-            f.write("--dump-diagnostics\n")
             if classpath:
                 f.write("-classpath\n" + classpath + "\n")
             if args.jdk_base:
@@ -250,27 +266,35 @@ def _run(args, t0):  # noqa: C901
             for kotlinc_arg in args.kotlinc_arg:
                 f.write(kotlinc_arg + "\n")
             f.write("\n".join(sources))
+        # The report is the record of this run: the CLI logs no telemetry of
+        # its own here.
+        env = dict(os.environ, ROKOKO_TELEMETRY_PARENT="buck_typecheck")
         try:
             proc = subprocess.run(
-                [args.typechecker_binary, "@" + argfile],
+                [args.typechecker_binary, "check", "--format=json", "@" + argfile],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=120,
+                env=env,
             )
             cli_exit_code = proc.returncode
-            diagnostics = [
-                d
-                for d in (_parse_dump_line(line) for line in proc.stdout.splitlines())
-                if d
-            ]
-            exit_code, tool_error = _classify_exit(
-                proc.returncode, proc.stderr, diagnostics, args.werror, args.nowarn
-            )
+            try:
+                diagnostics = _parse_check_json(proc.stdout, proc.returncode)
+            except (ValueError, KeyError, TypeError) as e:
+                diagnostics = []
+                exit_code = 2
+                msg = f"checker exited {proc.returncode} without a JSON report ({e!r}): {proc.stderr.strip() or 'no output'}"
+                tool_error = msg[-2000:]
+            else:
+                exit_code, tool_error = _classify_exit(
+                    proc.returncode, proc.stderr, diagnostics, args.werror
+                )
+                diagnostics = diagnostics or []
         except subprocess.TimeoutExpired:
             cli_exit_code = None
             exit_code = 2
             diagnostics = []
-            tool_error = "type checker timed out after 60s"
+            tool_error = "type checker timed out after 120s"
         report = {
             "exit_code": exit_code,
             "cli_exit_code": cli_exit_code,
@@ -282,6 +306,7 @@ def _run(args, t0):  # noqa: C901
             "sources_checked": len(sources),
             "duration_s": round(time.time() - t0, 2),
             "diagnostics": diagnostics,
+            "command_mode": _COMMAND_MODE,
         }
         if tool_error:
             report["tool_error"] = tool_error

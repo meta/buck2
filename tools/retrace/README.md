@@ -118,12 +118,13 @@ a start page, with a table of the checkout's recent commands to pick from:
     retrace BUILD.pb.zst --json=critical-path
     retrace ingest --last --out=$DIR   # headless: for build pipelines
 
-The start page has a tile for each way to open a command. **Latest command** opens the
+The start page has a tile for each way to open a command. **Latest invocation** opens the
 newest command the list has, even one that the box or a heading's filter leaves out of
 the table. It says which command that is, and which machine it ran on when its log is
-not on this one. **Command by its ID** puts the keyboard in
-the box above the table. **Log or trace file…** opens a file dialog for an event log or a
-trace; a dependency graph picked there opens the trace beside it.
+not on this one. **Invocation by its ID** puts the keyboard in
+the box above the table. **Local log or trace file…** opens a file dialog for an event log
+or a trace; a dependency graph picked there opens the trace beside it. The dialog starts
+in the log directory of the checkout, where the newest log is the last file.
 **New to retrace?** opens the Getting started page.
 
 Each row has when the command started, who ran it where the log says, its subcommand,
@@ -141,7 +142,7 @@ Typing in the box above the table narrows it to the commands the text is found i
 by command line or Command ID. The box also opens what is not listed: a Command ID,
 a link with a Command ID in it, or the path of a log or trace. **Enter** opens what the
 box names, or the one command the text leaves in the table. Once a command is
-open, the same list is under **Open → Commands…**. `--last` shows the list
+open, the same list is under **Open → Buck2 invocations…**. `--last` shows the list
 instead of opening the newest command when that command ran no actions.
 
 A build of retrace that has a record of commands to ask lists more than this checkout's logs.
@@ -158,7 +159,7 @@ the first and last name of who ran a command, and the list says who it read them
 A command from elsewhere has no log on this machine, and opening it fetches the log.
 The open-source build has no such record, and lists local logs only.
 
-**Open → Commands…** also accepts queries, targets, audit, test and other
+**Open → Buck2 invocations…** also accepts queries, targets, audit, test and other
 invocations. When no completed actions were recorded, the main window shows
 a command profile: identity and outcome, a bounded terminal diagnostic when
 available, lifecycle/phase hotspots, Buck's reported path and daemon resource

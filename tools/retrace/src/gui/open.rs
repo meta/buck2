@@ -55,12 +55,13 @@ use crate::types::Outcome;
 const RECENT_LIMIT: usize = 20;
 
 /// What the list says where there is no checkout to list the commands of.
-const NO_CHECKOUT: &str = "no Buck checkout here, so there are no recent commands to list \u{2014} \
+const NO_CHECKOUT: &str = "no Buck checkout here, so there are no recent invocations to list \u{2014} \
                            paste a Command ID or a path above, or open a file";
 
-/// What opens the file dialog is called, wherever it is: in the Open menu, beside the
-/// chooser's box, and on the start page.
-const A_FILE: &str = "Log or trace file\u{2026}";
+/// What opens the file dialog is called, wherever it is: beside the chooser's box, and on
+/// the start page. The file is one on this machine. A command whose log is not here is
+/// opened by its Command ID.
+const A_FILE: &str = "Local log or trace file\u{2026}";
 
 /// What the file dialog opens, for a hover.
 const A_FILE_OPENS: &str = "an event log, or a retrace `-trace.json`; the `-graph.json` beside a \
@@ -180,15 +181,14 @@ impl OpenState {
     }
 }
 
-/// The checkout whose logs the local-log menus offer, or `None` if there
+/// The checkout whose logs the list over a command offers, or `None` if there
 /// is not one to offer.
 ///
 /// The build on screen first, then the process's working directory. A
 /// window is as likely to have been opened from a desktop icon as from a
 /// shell inside a checkout, so the working directory is a last resort
 /// rather than the answer: it is neither chosen by nor visible to the
-/// person clicking, and reaching for it silently is what turns "Newest
-/// local build" into a button that can only fail.
+/// person clicking.
 pub fn local_root(app: &Ready) -> Option<PathBuf> {
     std::path::Path::new(&app.tr.path)
         .parent()
@@ -201,13 +201,14 @@ pub fn local_root(app: &Ready) -> Option<PathBuf> {
         })
 }
 
-/// The menu itself. Drawn inside `Open` in the menu bar.
+/// The menu itself. Drawn inside `Open` in the menu bar. Everything that opens a command is
+/// in the list's window, the file dialog included: the menu has that window, and the cache.
 pub fn menu(app: &mut Ready, ui: &mut egui::Ui) {
-    let root = local_root(app);
     if ui
-        .button("Commands\u{2026}")
+        .button(CHOOSER_ITEM)
         .on_hover_text(
-            "this checkout's recent commands, and a box for a Command ID, a link or a path",
+            "the Buck2 invocations to pick from, a box for a Command ID, a link or a path, and \
+             the dialog for a file on this machine",
         )
         .clicked()
     {
@@ -215,53 +216,6 @@ pub fn menu(app: &mut Ready, ui: &mut egui::Ui) {
         widgets::popup_raise(ui.ctx(), CHOOSER_KEY);
         ui.close();
     }
-
-    if ui
-        .add_enabled(!app.open.dialog_up(), egui::Button::new(A_FILE))
-        .on_hover_text(A_FILE_OPENS)
-        .on_disabled_hover_text(DIALOG_UP)
-        .clicked()
-    {
-        start_pick(app, ui.ctx());
-        ui.close();
-    }
-
-    ui.separator();
-
-    match &root {
-        Some(root) => {
-            if ui
-                .button("Newest local command")
-                .on_hover_text("the log buck2 wrote last, whatever it was")
-                .clicked()
-            {
-                app.open.req = Some(Request::Ingest(ingest::Source::Last, root.clone()));
-                ui.close();
-            }
-        }
-        None => {
-            // it cannot work without a checkout, so it says so instead of offering a click whose
-            // only outcome is an error
-            ui.add_enabled(false, egui::Button::new("Newest local command"))
-                .on_disabled_hover_text(
-                    "no buck project here \u{2014} this window was not opened from a checkout, \
-                     and the build on screen is not inside one",
-                );
-        }
-    }
-
-    ui.separator();
-
-    if ui
-        .button("Reload this command")
-        .on_hover_text("re-read the trace from disk")
-        .clicked()
-    {
-        app.open.req = Some(Request::Trace(PathBuf::from(&app.tr.path)));
-        ui.close();
-    }
-
-    ui.separator();
 
     if ui
         .button("Local cache\u{2026}")
@@ -420,15 +374,15 @@ impl Elsewhere {
     fn says(&self, typed: &str) -> String {
         if let Some(search) = self.search_for(typed) {
             return match (&search.asking, &search.failed) {
-                (Some(_), _) => "searching everyone's commands\u{2026}".to_owned(),
+                (Some(_), _) => "searching everyone's invocations\u{2026}".to_owned(),
                 (None, Some(why)) => format!("the search failed: {why}"),
                 (None, None) => found_says(search),
             };
         }
         match (&self.mine.asking, &self.mine.failed) {
-            (Some(_), _) => "asking for your commands on every machine\u{2026}".to_owned(),
+            (Some(_), _) => "asking for your invocations on every machine\u{2026}".to_owned(),
             (None, Some(why)) => {
-                format!("your commands from elsewhere are not listed: {why}")
+                format!("your invocations from elsewhere are not listed: {why}")
             }
             (None, None) => mine_says(&self.mine, typed),
         }
@@ -447,13 +401,13 @@ fn newest_only(asked: &Asked) -> Option<String> {
 fn mine_says(mine: &Asked, typed: &str) -> String {
     let days = mine.query.days;
     match (newest_only(mine), typed.is_empty()) {
-        (None, true) => format!("your commands of the last {days} days, on every machine"),
-        (None, false) => "your commands that have this text".to_owned(),
+        (None, true) => format!("your invocations of the last {days} days, on every machine"),
+        (None, false) => "your invocations that have this text".to_owned(),
         (Some(newest), true) => {
-            format!("your newest {newest} commands of the last {days} days, on every machine")
+            format!("your newest {newest} invocations of the last {days} days, on every machine")
         }
         (Some(newest), false) => {
-            format!("those of your newest {newest} commands that have this text")
+            format!("those of your newest {newest} invocations that have this text")
         }
     }
 }
@@ -495,10 +449,10 @@ fn enter(typed: &str, names: bool, searched: Option<Searched>) -> Enter {
 fn enter_says(typed: &str, does: Enter, searched: Searched, opens: bool) -> Option<&'static str> {
     match does {
         _ if typed.is_empty() => {
-            Some("type to narrow the list, Enter to search everyone's commands")
+            Some("type to narrow the list, Enter to search everyone's invocations")
         }
         Enter::Search if searched == Searched::Failed => Some("Enter asks again"),
-        Enter::Search => Some("Enter searches everyone's commands"),
+        Enter::Search => Some("Enter searches everyone's invocations"),
         Enter::Open if opens => Some("Enter opens it"),
         Enter::Open | Enter::Nothing => None,
     }
@@ -506,7 +460,7 @@ fn enter_says(typed: &str, does: Enter, searched: Searched, opens: bool) -> Opti
 
 /// What a search of everyone's commands looks for, for whoever asks beside what the list says
 /// of its commands.
-const SEARCHED_BY: &str = "A search finds the commands anyone ran in the last week that have \
+const SEARCHED_BY: &str = "A search finds the invocations anyone ran in the last week that have \
     every word in the box: in the command line or the machine's name, or as the Command ID or \
     the login name of who ran it. Two or three words in a row can be the first and last name of \
     who ran it.";
@@ -514,20 +468,20 @@ const SEARCHED_BY: &str = "A search finds the commands anyone ran in the last we
 /// [`SEARCHED_BY`], and then how many commands the record is asked for: `limit` at most.
 fn list_says_more(limit: usize) -> String {
     format!(
-        "{SEARCHED_BY} The list asks for {} commands at most, the newest first: View \u{2192} \
+        "{SEARCHED_BY} The list asks for {} invocations at most, the newest first: View \u{2192} \
          Preferences sets how many.",
         humanize::count(limit as u64)
     )
 }
 
 /// What the list says of its commands where there is no record of commands to ask.
-const THIS_CHECKOUT: &str = "commands run in this checkout";
+const THIS_CHECKOUT: &str = "invocations run in this checkout";
 
 /// What the list says when the record of commands was not asked for it: why not, and how a
 /// person gets the commands that it leaves out.
 fn only_this_machine(unasked: Refused) -> String {
     format!(
-        "{unasked} This list has this machine's commands only: Refresh it yourself for the rest."
+        "{unasked} This list has this machine's invocations only: Refresh it yourself for the rest."
     )
 }
 
@@ -537,11 +491,11 @@ fn only_this_machine(unasked: Refused) -> String {
 fn found_says(search: &Asked) -> String {
     let (found, days) = (&search.found, search.query.days);
     let mut says = match (found.commands.len(), newest_only(search)) {
-        (0, _) => format!("nothing found in everyone's commands of the last {days} days"),
+        (0, _) => format!("nothing found in everyone's invocations of the last {days} days"),
         (_, Some(newest)) => {
-            format!("the newest {newest} found in everyone's commands of the last {days} days")
+            format!("the newest {newest} found in everyone's invocations of the last {days} days")
         }
-        (n, None) => format!("{n} of everyone's commands of the last {days} days"),
+        (n, None) => format!("{n} of everyone's invocations of the last {days} days"),
     };
     if found.commands.is_empty() && found.named.is_empty() {
         says.push_str(": a person is found by login name, or by first and last name");
@@ -701,6 +655,15 @@ impl RecentList {
             .into_iter()
             .filter_map(|index| rows[index].take())
             .collect()
+    }
+
+    /// The checkouts that the asker's own commands ran in, on whichever machine: the newest
+    /// command's first.
+    fn ran_in(&self) -> impl Iterator<Item = &Path> {
+        self.elsewhere
+            .iter()
+            .flat_map(|elsewhere| &elsewhere.mine.found.commands)
+            .map(|command| Path::new(&command.checkout))
     }
 
     /// The newest of the commands that are listed with nothing in the box, and when it started:
@@ -1198,8 +1161,8 @@ fn recent_table(
 /// `commands` of the commands it could list.
 fn all_left_out(commands: usize) -> String {
     match commands {
-        1 => "the filters on the headings leave out the one command".to_owned(),
-        commands => format!("the filters on the headings leave out all {commands} commands"),
+        1 => "the filters on the headings leave out the one invocation".to_owned(),
+        commands => format!("the filters on the headings leave out all {commands} invocations"),
     }
 }
 
@@ -1664,20 +1627,6 @@ impl Clock {
     }
 }
 
-/// Open the OS file dialog on a worker thread.
-///
-/// Off the UI thread on purpose: the dialog is modal to whatever thread
-/// runs it, and the window has a build on screen that should keep
-/// repainting — including while someone browses for two minutes and then
-/// cancels.
-fn start_pick(app: &mut Ready, ctx: &egui::Context) {
-    let start = Path::new(&app.tr.path).parent().map(Path::to_owned);
-    match spawn_picker(ctx, start) {
-        Ok(picking) => app.open.picking = Some(picking),
-        Err(refused) => app.toast = Some((refused.to_string(), Instant::now())),
-    }
-}
-
 /// The last part of the names of the files the dialog offers first: event logs as buck2 names
 /// them, and traces.
 const PICKED_EXTENSIONS: [&str; 6] = ["zst", "gz", "pb", "proto", "json-lines", "json"];
@@ -1731,14 +1680,15 @@ fn neither(file: &Path) -> String {
     )
 }
 
-/// Runs the file dialog on its own thread, starting in `start` if given. The receiver yields
-/// the picked file, or `None` if the dialog was cancelled. A window in the hands of a program
-/// that drives it shows no dialog: that is a person's to ask for.
-fn spawn_picker(
-    ctx: &egui::Context,
-    start: Option<PathBuf>,
-) -> Result<mpsc::Receiver<Option<PathBuf>>, Refused> {
-    driver::may(ctx, Outside::ChooseFile)?;
+/// A file dialog that is up: it yields the picked file, or `None` if it was cancelled.
+pub type Dialog = mpsc::Receiver<Option<PathBuf>>;
+
+/// Runs the file dialog, starting in `start` if given.
+///
+/// On a thread of its own on purpose: the dialog is modal to whatever thread runs it, and the
+/// window is to go on painting, including while someone browses for two minutes and then
+/// cancels.
+fn spawn_picker(start: Option<PathBuf>) -> Dialog {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut d = rfd::FileDialog::new()
@@ -1750,18 +1700,35 @@ fn spawn_picker(
         }
         drop(tx.send(d.pick_file()));
     });
-    Ok(rx)
+    rx
 }
 
-/// Shows the file dialog for a chooser, from its start page or from beside its box: `picking`
-/// is then the dialog, or `refused` why none is shown.
+/// Where the file dialog starts, or `None` to leave that to the dialog. It starts among event
+/// logs: in the log directory of the checkout around `root`, or else of the first of `ran_in`
+/// that is in a checkout on this machine with logs in it. `ran_in` is where the listed
+/// commands ran, on whichever machine. The newest log of the checkout is then the last file
+/// that the dialog lists.
+fn dialog_start<'a>(root: &'a Path, ran_in: impl IntoIterator<Item = &'a Path>) -> Option<PathBuf> {
+    std::iter::once(root)
+        .chain(ran_in)
+        .filter_map(ingest::project_root)
+        .map(|checkout| checkout.join("buck-out/v2/log"))
+        .find(|logs| logs.is_dir())
+}
+
+/// Shows the file dialog for a chooser, from its start page or from beside its box, starting
+/// in `start`: `picking` is then the dialog, or `refused` why none is shown. A window in the
+/// hands of a program that drives it shows no dialog: that is a person's to ask for. `shows`
+/// is the dialog that a test has the chooser show.
 fn pick(
     ctx: &egui::Context,
-    picking: &mut Option<mpsc::Receiver<Option<PathBuf>>>,
+    shows: Option<fn(Option<PathBuf>) -> Dialog>,
+    start: Option<PathBuf>,
+    picking: &mut Option<Dialog>,
     refused: &mut Option<Refused>,
 ) {
-    match spawn_picker(ctx, None) {
-        Ok(dialog) => *picking = Some(dialog),
+    match driver::may(ctx, Outside::ChooseFile) {
+        Ok(()) => *picking = Some(shows.unwrap_or(spawn_picker)(start)),
         Err(why) => *refused = Some(why),
     }
 }
@@ -1890,6 +1857,9 @@ pub struct Chooser {
     /// What the chooser last would not do because a program that drives the window asked for
     /// it: a search of everyone's commands, or a file dialog.
     refused: Option<Refused>,
+    /// The file dialog to show, given where it starts, for a chooser that a test draws: no
+    /// test shows this machine's. `None` shows it.
+    dialog: Option<fn(Option<PathBuf>) -> Dialog>,
 }
 
 impl Chooser {
@@ -1949,8 +1919,15 @@ impl Chooser {
 
     /// The same chooser with a file dialog up, for a test: `dialog` yields what is picked in
     /// it, or `None` when it is cancelled.
-    pub fn with_dialog_up(mut self, dialog: mpsc::Receiver<Option<PathBuf>>) -> Self {
+    pub fn with_dialog_up(mut self, dialog: Dialog) -> Self {
         self.picking = Some(dialog);
+        self
+    }
+
+    /// The same chooser, showing `dialog` where it would show this machine's file dialog, for
+    /// a test: `dialog` is given where the dialog starts.
+    pub fn showing(mut self, dialog: fn(Option<PathBuf>) -> Dialog) -> Self {
+        self.dialog = Some(dialog);
         self
     }
 }
@@ -2058,19 +2035,22 @@ fn latest(list: &RecentList, clock: &Clock) -> Option<Latest> {
 
 /// What the start page is headed, and the line under that.
 const START: &str = "Start";
-const START_SAYS: &str = "Open a Buck2 command to see where its time went: start with one of \
-                          these, or pick a command from the list.";
+const START_SAYS: &str = "Open a Buck2 invocation to see where its time went: start with one \
+                          of these, or pick one from the list.";
 
 /// The start page's tiles, each by its name and what it says under it. The first says which
 /// command it opens, and what [`no_latest`] gives when there is none.
-const LATEST: &str = "Latest command";
+const LATEST: &str = "Latest invocation";
 const NO_LATEST: &str = "none listed yet";
-const NO_LATEST_HERE: &str = "no Buck checkout here to list the commands of";
-const BY_ID: (&str, &str) = ("Command by its ID", "paste its Command ID, or a link to it");
+const NO_LATEST_HERE: &str = "no Buck checkout here to list the invocations of";
+const BY_ID: (&str, &str) = (
+    "Invocation by its ID",
+    "paste its Command ID, or a link to it",
+);
 const A_FILE_SAYS: &str = "an event log, or a trace that retrace saved";
 const TOUR: (&str, &str) = (
     "New to retrace?",
-    "Getting started: how to open a command and read the window",
+    "Getting started: how to open an invocation and read the window",
 );
 
 /// How wide a tile of the start page is at most and at least, and the room between two of
@@ -2151,7 +2131,14 @@ fn start_page(chooser: &mut Chooser, root: &Path, ui: &mut egui::Ui) -> Option<R
         if !free {
             file.on_hover_text(DIALOG_UP);
         } else if file.clicked() {
-            pick(ui.ctx(), &mut chooser.picking, &mut chooser.refused);
+            let start = dialog_start(root, list.ran_in());
+            pick(
+                ui.ctx(),
+                chooser.dialog,
+                start,
+                &mut chooser.picking,
+                &mut chooser.refused,
+            );
         }
         if widgets::tile(ui, TOUR.0, TOUR.1, true, width).clicked() {
             super::help_menu::show_start(ui.ctx());
@@ -2201,13 +2188,13 @@ pub fn empty_screen(
             Some(Notice::NothingToShow {
                 command_id: Some(id),
             }) => Some(format!(
-                "The newest command, {id}, ran no actions, so it has no timeline to open on. \
-                 Choose another command below, or paste that Command ID in the box to see its \
+                "The newest invocation, {id}, ran no actions, so it has no timeline to open on. \
+                 Choose another invocation below, or paste that Command ID in the box to see its \
                  command profile."
             )),
             Some(Notice::NothingToShow { command_id: None }) => Some(
-                "The newest command ran no actions, so it has no timeline to open on. Choose \
-                 another command below."
+                "The newest invocation ran no actions, so it has no timeline to open on. Choose \
+                 another invocation below."
                     .to_owned(),
             ),
             None => None,
@@ -2239,7 +2226,12 @@ pub fn empty_screen(
 const BOX_WIDTH: f32 = 520.0;
 
 /// What the chooser's popup over a command is called, in its title bar and among the popups.
-const CHOOSER_KEY: &str = "Commands";
+/// A row of it is one run of buck2, of any kind. "Command" is the heading of the column that
+/// says which kind: a build, a test.
+const CHOOSER_KEY: &str = "Buck2 invocations";
+
+/// What opens that popup is called in the Open menu.
+const CHOOSER_ITEM: &str = "Buck2 invocations\u{2026}";
 
 /// How big the chooser's popup over a command starts out.
 const CHOOSER_SIZE: [f32; 2] = [1000.0, 520.0];
@@ -2306,7 +2298,7 @@ fn find(
     let no_match = match &named {
         Some(Request::Ingest(ingest::Source::TraceId(_), _)) => unlisted_id(cfg!(fbcode_build)),
         Some(_) => "not in this list \u{2014} Open loads this file",
-        None => "no listed command matches",
+        None => "no listed invocation matches",
     };
     let mut offered = Offered::default();
     for (_, row) in &rows {
@@ -2371,8 +2363,8 @@ fn show_chooser(
     let found = ui
         .horizontal(|ui| {
             let hint = match &list.elsewhere {
-                Some(_) => "search commands, or paste a Command ID, a link or a path",
-                None => "search these commands, or paste a Command ID, a link or a path",
+                Some(_) => "search invocations, or paste a Command ID, a link or a path",
+                None => "search these invocations, or paste a Command ID, a link or a path",
             };
             let input = ui.add(
                 egui::TextEdit::singleline(&mut chooser.text)
@@ -2401,7 +2393,7 @@ fn show_chooser(
                 .add_enabled(found.opens.is_some(), egui::Button::new("Open"))
                 .on_disabled_hover_text(
                     "type a Command ID, a link to one, a log or trace path, or enough to leave \
-                     one command listed",
+                     one invocation listed",
                 )
                 .clicked();
             if (open || does == Enter::Open)
@@ -2433,7 +2425,14 @@ fn show_chooser(
                     .on_hover_text(A_FILE_OPENS)
                     .clicked()
             {
-                pick(ui.ctx(), &mut chooser.picking, &mut chooser.refused);
+                let start = dialog_start(root, list.ran_in());
+                pick(
+                    ui.ctx(),
+                    chooser.dialog,
+                    start,
+                    &mut chooser.picking,
+                    &mut chooser.refused,
+                );
             }
             found
         })
@@ -3026,7 +3025,7 @@ mod tests {
         .says("");
         assert_eq!(
             said,
-            "your commands from elsewhere are not listed: no such record"
+            "your invocations from elsewhere are not listed: no such record"
         );
     }
 
@@ -3115,11 +3114,11 @@ mod tests {
                 asked.clone(),
                 vec![elsewhere("theirs", "someone", "devvm9.example.com")]
             )),
-            "1 of everyone's commands of the last 7 days"
+            "1 of everyone's invocations of the last 7 days"
         );
         assert_eq!(
             said(answered(asked.clone(), Vec::new())),
-            "nothing found in everyone's commands of the last 7 days: a person is found by \
+            "nothing found in everyone's invocations of the last 7 days: a person is found by \
              login name, or by first and last name",
             "the list says how a person is named when nothing is found and no words were a name"
         );
@@ -3143,11 +3142,11 @@ mod tests {
         let none = with(None);
         assert_eq!(
             none.says(""),
-            "your commands of the last 7 days, on every machine"
+            "your invocations of the last 7 days, on every machine"
         );
         assert_eq!(
             none.says("some person"),
-            "your commands that have this text"
+            "your invocations that have this text"
         );
         assert_eq!(none.searched("some person"), Searched::No);
 
@@ -3158,7 +3157,7 @@ mod tests {
             Searched::No,
             "what was searched for is not what is in the box now"
         );
-        assert_eq!(answer.says("some"), "your commands that have this text");
+        assert_eq!(answer.says("some"), "your invocations that have this text");
 
         let failed = with(Some(Asked {
             failed: Some("no answer in 45 seconds".to_owned()),
@@ -3174,7 +3173,7 @@ mod tests {
         assert_eq!(asking.searched("some person"), Searched::Asking);
         assert_eq!(
             asking.says("some person"),
-            "searching everyone's commands\u{2026}"
+            "searching everyone's invocations\u{2026}"
         );
     }
 
@@ -3211,11 +3210,11 @@ mod tests {
         };
         assert_eq!(
             says("", false, No, false),
-            Some("type to narrow the list, Enter to search everyone's commands")
+            Some("type to narrow the list, Enter to search everyone's invocations")
         );
         assert_eq!(
             says("lib", false, No, true),
-            Some("Enter searches everyone's commands"),
+            Some("Enter searches everyone's invocations"),
             "even when the text leaves one command: the Open button takes that one"
         );
         assert_eq!(says("lib", false, Failed, false), Some("Enter asks again"));
@@ -3254,23 +3253,23 @@ mod tests {
         let all = with(mine(3, 2), None);
         assert_eq!(
             all.says(""),
-            "your commands of the last 7 days, on every machine"
+            "your invocations of the last 7 days, on every machine"
         );
-        assert_eq!(all.says("x"), "your commands that have this text");
+        assert_eq!(all.says("x"), "your invocations that have this text");
         // as many as were asked for: the record has more
         let newest = with(mine(3, 3), None);
         assert_eq!(
             newest.says(""),
-            "your newest 3 commands of the last 7 days, on every machine"
+            "your newest 3 invocations of the last 7 days, on every machine"
         );
         assert_eq!(
             newest.says("x"),
-            "those of your newest 3 commands that have this text"
+            "those of your newest 3 invocations that have this text"
         );
         // a number of four digits is written as people write it
         assert_eq!(
             with(mine(1000, 1000), None).says(""),
-            "your newest 1,000 commands of the last 7 days, on every machine"
+            "your newest 1,000 invocations of the last 7 days, on every machine"
         );
         // while the answer is on its way the list has none of them, and says that instead
         let asking = with(
@@ -3282,7 +3281,7 @@ mod tests {
         );
         assert_eq!(
             asking.says(""),
-            "asking for your commands on every machine\u{2026}"
+            "asking for your invocations on every machine\u{2026}"
         );
 
         // what a search found, the same way
@@ -3294,11 +3293,11 @@ mod tests {
         };
         assert_eq!(
             with(mine(3, 0), Some(search(3, 2))).says("x"),
-            "2 of everyone's commands of the last 7 days"
+            "2 of everyone's invocations of the last 7 days"
         );
         assert_eq!(
             with(mine(3, 0), Some(search(3, 3))).says("x"),
-            "the newest 3 found in everyone's commands of the last 7 days"
+            "the newest 3 found in everyone's invocations of the last 7 days"
         );
     }
 
@@ -3321,11 +3320,11 @@ mod tests {
         assert_eq!(
             list_says_more(1000),
             format!(
-                "{SEARCHED_BY} The list asks for 1,000 commands at most, the newest first: \
+                "{SEARCHED_BY} The list asks for 1,000 invocations at most, the newest first: \
                  View \u{2192} Preferences sets how many."
             )
         );
-        assert!(list_says_more(250).contains("asks for 250 commands at most"));
+        assert!(list_says_more(250).contains("asks for 250 invocations at most"));
     }
 
     #[test]
@@ -3352,7 +3351,7 @@ mod tests {
                 named: vec![one.clone()],
                 names_unread: None,
             }),
-            "1 of everyone's commands of the last 7 days; \"some person\" was read as Some \
+            "1 of everyone's invocations of the last 7 days; \"some person\" was read as Some \
              Person (sperson)"
         );
         assert_eq!(
@@ -3361,7 +3360,7 @@ mod tests {
                 named: vec![one],
                 names_unread: None,
             }),
-            "nothing found in everyone's commands of the last 7 days; \"some person\" was read \
+            "nothing found in everyone's invocations of the last 7 days; \"some person\" was read \
              as Some Person (sperson)",
             "the name was understood: it is the person who ran nothing"
         );
@@ -3390,7 +3389,7 @@ mod tests {
                 named: Vec::new(),
                 names_unread: Some("no answer in 15 seconds".to_owned()),
             }),
-            "1 of everyone's commands of the last 7 days; names were not looked up: no answer \
+            "1 of everyone's invocations of the last 7 days; names were not looked up: no answer \
              in 15 seconds",
             "the words were still looked for as text, and the list says what was not done"
         );
@@ -3591,11 +3590,11 @@ mod tests {
         assert_eq!(none.left_out, 3, "the two filters leave out every command");
         assert_eq!(
             all_left_out(none.left_out),
-            "the filters on the headings leave out all 3 commands"
+            "the filters on the headings leave out all 3 invocations"
         );
         assert_eq!(
             all_left_out(1),
-            "the filters on the headings leave out the one command"
+            "the filters on the headings leave out the one invocation"
         );
     }
 
@@ -4361,18 +4360,147 @@ mod tests {
         );
     }
 
+    thread_local! {
+        /// The dialogs that a test on this thread had shown: where each was to start, and
+        /// what keeps it up.
+        static SHOWN: std::cell::RefCell<Vec<(Option<PathBuf>, mpsc::Sender<Option<PathBuf>>)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A file dialog for a test: nothing is shown, and it stays up.
+    fn no_dialog(start: Option<PathBuf>) -> Dialog {
+        let (up, dialog) = mpsc::channel();
+        SHOWN.with(|shown| shown.borrow_mut().push((start, up)));
+        dialog
+    }
+
+    /// Where the dialogs that this test had shown were to start.
+    fn dialogs_started_in() -> Vec<Option<PathBuf>> {
+        SHOWN.with(|shown| {
+            shown
+                .borrow()
+                .iter()
+                .map(|(start, _)| start.clone())
+                .collect()
+        })
+    }
+
     /// The start page's tile and the button beside the box both ask for the file dialog
-    /// here: in a program's hands none is shown, and the chooser keeps why.
+    /// here. A person is shown it, where it is to start. In a program's hands none is
+    /// shown, and the chooser keeps why.
     #[test]
-    fn no_file_dialog_is_shown_for_a_chooser_in_a_programs_hands() {
+    fn a_file_dialog_is_shown_to_a_person_and_not_to_a_program() {
         use crate::gui::driver::Driver;
 
         let ctx = egui::Context::default();
+        let start = Some(PathBuf::from("/checkout/buck-out/v2/log"));
+        let mut chooser = Chooser::default().showing(no_dialog);
+        pick(
+            &ctx,
+            chooser.dialog,
+            start.clone(),
+            &mut chooser.picking,
+            &mut chooser.refused,
+        );
+        assert!(chooser.picking.is_some(), "the dialog is up");
+        assert_eq!(chooser.refused, None);
+        assert_eq!(
+            dialogs_started_in().as_slice(),
+            std::slice::from_ref(&start)
+        );
+
         let _driver = Driver::holding(&ctx);
-        let mut chooser = Chooser::default();
-        pick(&ctx, &mut chooser.picking, &mut chooser.refused);
+        let mut chooser = Chooser::default().showing(no_dialog);
+        pick(
+            &ctx,
+            chooser.dialog,
+            start,
+            &mut chooser.picking,
+            &mut chooser.refused,
+        );
         assert!(chooser.picking.is_none(), "no dialog is up");
         assert_eq!(chooser.refused, Some(Refused(Outside::ChooseFile)));
+        assert_eq!(
+            dialogs_started_in().len(),
+            1,
+            "none was shown to the program"
+        );
+    }
+
+    /// The file dialog starts among event logs: in the log directory of the checkout that
+    /// the window was started in, or else of the newest listed command's checkout that is on
+    /// this machine and has logs.
+    #[test]
+    fn the_file_dialog_starts_in_the_log_directory_of_a_checkout() {
+        let base = crate::temp_path("dialog-start");
+        let [here, other, unbuilt, outside] =
+            ["here", "other", "unbuilt", "outside"].map(|name| base.join(name));
+        for built in [&here, &other] {
+            std::fs::create_dir_all(built.join("buck-out/v2/log")).unwrap();
+        }
+        std::fs::create_dir_all(here.join("cell/deep")).unwrap();
+        std::fs::create_dir_all(&unbuilt).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        for checkout in [&here, &other, &unbuilt] {
+            ingest::testlog::checkout(checkout);
+        }
+        std::fs::write(here.join("cell/.buckconfig"), b"").unwrap();
+        // in no checkout, wherever the temporary directory is
+        std::fs::write(outside.join(".buckroot"), b"").unwrap();
+        let logs = |checkout: &Path| Some(checkout.join("buck-out/v2/log"));
+        let cell = here.join("cell/deep");
+        let gone = base.join("on-another-machine");
+
+        // the checkout the window was started in, from anywhere inside it
+        assert_eq!(dialog_start(&here, []), logs(&here));
+        assert_eq!(dialog_start(&cell, [other.as_path()]), logs(&here));
+        // started in no checkout, or in one where nothing was built: where the newest of
+        // the listed commands that ran in a checkout here with logs ran
+        let ran_in = [
+            gone.as_path(),
+            Path::new(""),
+            Path::new("a/part/of/a/path"),
+            unbuilt.as_path(),
+            other.as_path(),
+            here.as_path(),
+        ];
+        assert_eq!(dialog_start(&outside, ran_in), logs(&other));
+        assert_eq!(dialog_start(&unbuilt, ran_in), logs(&other));
+        // a command that ran in a cell ran in the checkout that the cell is of
+        assert_eq!(dialog_start(&outside, [cell.as_path()]), logs(&here));
+        // nowhere to start: that is left to the dialog
+        assert_eq!(
+            dialog_start(&outside, [gone.as_path(), unbuilt.as_path()]),
+            None
+        );
+        assert_eq!(dialog_start(&outside, []), None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The checkouts of the asker's own commands are told the newest command's first, as the
+    /// record gave them. A list with no record of commands has none.
+    #[test]
+    fn the_checkouts_that_listed_commands_ran_in_are_the_newest_commands_first() {
+        let ran_in = |id: &str, checkout: &str| remote::Command {
+            checkout: checkout.to_owned(),
+            ..elsewhere(id, "me", "devvm7.example.com")
+        };
+        let mut list = unread(vec![log("test", "here")]);
+        assert_eq!(list.ran_in().count(), 0);
+        list.elsewhere = Some(Elsewhere {
+            source: |_, _| Ok(remote::Found::default()),
+            mine: answered(
+                remote::Query::mine(),
+                vec![ran_in("newest", "/data/b"), ran_in("older", "/data/a")],
+            ),
+            // what a search of everyone's commands found is not the asker's own
+            search: Some(answered(
+                remote::Query::everyone("//a"),
+                vec![ran_in("theirs", "/data/theirs")],
+            )),
+        });
+        let checkouts: Vec<&Path> = list.ran_in().collect();
+        assert_eq!(checkouts, [Path::new("/data/b"), Path::new("/data/a")]);
     }
 
     #[test]

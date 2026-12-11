@@ -4302,11 +4302,11 @@ fn the_empty_window_lists_commands_from_other_machines_and_enter_searches_everyo
     h.get_by_label_contains("devvm7: /data/checkout");
     h.get_by_label_contains("laptop: /data/checkout");
     h.get_by_label(
-        "your commands of the last 7 days, on every machine \u{00b7} type to narrow the list, \
-         Enter to search everyone's commands",
+        "your invocations of the last 7 days, on every machine \u{00b7} type to narrow the list, \
+         Enter to search everyone's invocations",
     );
     assert!(
-        h.query_by_label("Search everyone's commands").is_none()
+        h.query_by_label("Search everyone's invocations").is_none()
             && h.query_by_label("Recent commands").is_none(),
         "the box searches, and the list says what it shows: neither has a button or a heading"
     );
@@ -4320,10 +4320,12 @@ fn the_empty_window_lists_commands_from_other_machines_and_enter_searches_everyo
         h.query_by_label_contains(", someone, ").is_none(),
         "nobody else's commands are listed until they are searched for"
     );
-    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.get_by_label(
+        "your invocations that have this text \u{00b7} Enter searches everyone's invocations",
+    );
     h.key_press(egui::Key::Enter);
     settle(&mut h);
-    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label("1 of everyone's invocations of the last 7 days");
     h.get_by_label_contains("devvm9: /data/checkout");
     h.get_by_label_contains(", someone, build, ").click();
     settle(&mut h);
@@ -4371,7 +4373,7 @@ fn a_search_that_failed_can_be_asked_again() {
     h.key_press(egui::Key::Enter);
     settle(&mut h);
     h.get_by_label(
-        "nothing found in everyone's commands of the last 7 days: a person is found by login \
+        "nothing found in everyone's invocations of the last 7 days: a person is found by login \
          name, or by first and last name",
     );
 
@@ -4398,7 +4400,7 @@ fn where_there_is_a_record_enter_still_opens_the_command_id_in_the_box() {
     input.focus();
     input.type_text(id);
     settle(&mut h);
-    h.get_by_label("your commands that have this text \u{00b7} Enter opens it");
+    h.get_by_label("your invocations that have this text \u{00b7} Enter opens it");
     h.key_press(egui::Key::Enter);
     settle(&mut h);
     assert!(
@@ -4429,14 +4431,16 @@ fn enter_searches_everyones_commands_even_when_the_text_leaves_one_listed() {
             .is_disabled(),
         "the Open button takes the one command the text leaves"
     );
-    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.get_by_label(
+        "your invocations that have this text \u{00b7} Enter searches everyone's invocations",
+    );
     h.key_press(egui::Key::Enter);
     settle(&mut h);
     assert!(
         h.state().req.is_none(),
-        "Enter searched everyone's commands, and opened nothing"
+        "Enter searched everyone's invocations, and opened nothing"
     );
-    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label("1 of everyone's invocations of the last 7 days");
     h.get_by_label(DEMO_TEST);
     h.get_by_label_contains(", someone, build, ");
 }
@@ -4486,7 +4490,7 @@ fn a_search_by_a_persons_name_says_who_the_words_were_read_as() {
     settle(&mut h);
     let said = h
         .get_by_label(
-            "1 of everyone's commands of the last 7 days; \"pat example\" was read as Pat \
+            "1 of everyone's invocations of the last 7 days; \"pat example\" was read as Pat \
              Example (pexample) \u{00b7} Enter opens it",
         )
         .rect();
@@ -4652,7 +4656,76 @@ impl Drop for DemoCheckout {
 }
 
 /// What opens the file dialog is called, on the start page and in the popup over a command.
-const FILE_DIALOG: &str = "Log or trace file\u{2026}";
+const FILE_DIALOG: &str = "Local log or trace file\u{2026}";
+
+thread_local! {
+    /// The file dialogs that a test on this thread had shown: where each was to start, and
+    /// what keeps it up.
+    static DIALOGS_SHOWN: std::cell::RefCell<
+        Vec<(Option<PathBuf>, std::sync::mpsc::Sender<Option<PathBuf>>)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A file dialog for a test: nothing is shown, and it stays up.
+fn no_dialog(start: Option<PathBuf>) -> gui::open::Dialog {
+    let (up, dialog) = std::sync::mpsc::channel();
+    DIALOGS_SHOWN.with(|shown| shown.borrow_mut().push((start, up)));
+    dialog
+}
+
+/// Where the file dialogs that this test had shown were to start.
+fn dialogs_started_in() -> Vec<Option<PathBuf>> {
+    DIALOGS_SHOWN.with(|shown| {
+        shown
+            .borrow()
+            .iter()
+            .map(|(start, _)| start.clone())
+            .collect()
+    })
+}
+
+/// The file dialog starts among the event logs of the checkout, where the newest log is the
+/// last file it lists: from the start page's tile, and from the button beside the box of the
+/// list over a command.
+#[test]
+fn the_file_dialog_starts_among_the_logs_of_the_checkout() {
+    use egui::accesskit::Role;
+
+    let checkout = DemoCheckout::new();
+    let logs = checkout.root.join("buck-out/v2/log");
+    let chooser = gui::open::Chooser::at_utc(demo_now()).showing(no_dialog);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, FILE_DIALOG).click();
+    // While a dialog is up the window asks for another frame every tenth of a second, so it
+    // is stepped: it does not settle.
+    h.run_steps(4);
+    assert_eq!(dialogs_started_in(), [Some(logs.clone())]);
+    drop(h);
+
+    let mut h = commands_popup_harness(&checkout);
+    h.state_mut().open.chooser = Some(gui::open::Chooser::at_utc(demo_now()).showing(no_dialog));
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, FILE_DIALOG).click();
+    h.run_steps(4);
+    assert_eq!(dialogs_started_in(), [Some(logs.clone()), Some(logs)]);
+}
+
+/// The Open menu has the list of invocations and the local cache. What opens a file is in
+/// the list's window, and nothing reads the command on screen again.
+#[test]
+fn the_open_menu_has_the_list_of_invocations_and_the_cache() {
+    let mut h = harness(ready());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Buck2 invocations\u{2026}");
+    h.get_by_label("Local cache\u{2026}");
+    for gone in ["trace file", "Newest local", "Reload"] {
+        assert!(h.query_by_label_contains(gone).is_none(), "{gone}");
+    }
+    snapshot(&mut h, "open_menu");
+}
 
 /// The window with no command in it starts with what there is to do: a tile for each way to
 /// open a command, above the list of them.
@@ -4670,7 +4743,7 @@ fn the_start_page_has_a_tile_for_each_way_to_open_a_command() {
     );
 
     // The first tile says which command it opens: the newest one listed.
-    let latest = h.get_by_role_and_label(Role::Button, "Latest command");
+    let latest = h.get_by_role_and_label(Role::Button, "Latest invocation");
     assert_eq!(
         latest.value().as_deref(),
         Some("6 min ago \u{00b7} test fbcode//demo:lib-unittest")
@@ -4691,7 +4764,7 @@ fn the_start_page_has_a_tile_for_each_way_to_open_a_command() {
 
     // The second puts the keyboard in the box, where a Command ID is pasted.
     assert!(!h.get_by_role(Role::TextInput).is_focused());
-    h.get_by_role_and_label(Role::Button, "Command by its ID")
+    h.get_by_role_and_label(Role::Button, "Invocation by its ID")
         .click();
     settle(&mut h);
     assert!(h.get_by_role(Role::TextInput).is_focused());
@@ -4749,9 +4822,10 @@ fn the_start_pages_file_tile_waits_for_the_dialog_and_opens_the_log_picked_in_it
     assert!(!waits(&h));
 }
 
-/// An event log picked in the dialog that the Open menu puts up is opened as a log.
+/// A dialog that the list over a command put up stays up once the list is closed. An event
+/// log picked in it then is opened as a log.
 #[test]
-fn a_log_picked_from_the_open_menus_dialog_opens_as_a_log() {
+fn a_log_picked_in_a_dialog_that_outlived_its_list_opens_as_a_log() {
     let checkout = DemoCheckout::new();
     let mut h = harness(ready());
     let (dialog, picking) = std::sync::mpsc::channel();
@@ -4779,7 +4853,7 @@ fn the_start_page_says_when_there_is_no_command_to_open_yet() {
     retrace::ingest::testlog::checkout(&root);
     let mut h = empty_window_harness(root.clone(), None);
     settle(&mut h);
-    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest command");
+    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest invocation");
     assert!(latest.accesskit_node().is_disabled());
     assert_eq!(latest.value().as_deref(), Some("none listed yet"));
     drop(h);
@@ -4788,11 +4862,11 @@ fn the_start_page_says_when_there_is_no_command_to_open_yet() {
     std::fs::remove_file(root.join(".buckconfig")).unwrap();
     let mut h = empty_window_harness(root.clone(), None);
     settle(&mut h);
-    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest command");
+    let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest invocation");
     assert!(latest.accesskit_node().is_disabled());
     assert_eq!(
         latest.value().as_deref(),
-        Some("no Buck checkout here to list the commands of")
+        Some("no Buck checkout here to list the invocations of")
     );
     drop(h);
     std::fs::remove_dir_all(&root).ok();
@@ -4842,8 +4916,8 @@ fn the_start_page_says_when_a_picked_file_is_neither_a_log_nor_a_trace() {
     snapshot(&mut h, "empty_window_file_not_opened");
 }
 
-/// Picked from the Open menu's dialog, such a file gets the same sentence, in the window that
-/// says why an Open did not happen.
+/// Picked in a dialog that outlived the list it was opened from, such a file gets the same
+/// sentence, in the window that says why an Open did not happen.
 #[test]
 fn a_file_that_is_neither_a_log_nor_a_trace_is_not_opened_over_a_command() {
     let checkout = DemoCheckout::new();
@@ -4893,7 +4967,7 @@ fn a_press_on_the_latest_command_opens_the_one_its_tile_showed() {
     let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_answers_late);
     let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
     let tile_says = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
-        h.get_by_role_and_label(Role::Button, "Latest command")
+        h.get_by_role_and_label(Role::Button, "Latest invocation")
             .value()
             .unwrap_or_default()
     };
@@ -4918,14 +4992,14 @@ fn a_press_on_the_latest_command_opens_the_one_its_tile_showed() {
     *may.lock().unwrap() = true;
     told.notify_all();
     draw_until(&mut h, &|h| {
-        h.query_by_label_contains("your commands of the last 7 days")
+        h.query_by_label_contains("your invocations of the last 7 days")
             .is_some()
     });
     assert_eq!(tile_says(&h), local);
 
     // The press comes in the next frame, where the newest command is the record's. It is
     // one event, so that it takes one frame: a pointer's press is three.
-    h.get_by_role_and_label(Role::Button, "Latest command")
+    h.get_by_role_and_label(Role::Button, "Latest invocation")
         .click_accesskit();
     h.step();
     match h.state_mut().req.take() {
@@ -4946,8 +5020,8 @@ fn a_press_on_the_latest_command_opens_the_one_its_tile_showed() {
 
 /// The names of the start page's four tiles, in the order they are drawn.
 const TILES: [&str; 4] = [
-    "Latest command",
-    "Command by its ID",
+    "Latest invocation",
+    "Invocation by its ID",
     FILE_DIALOG,
     "New to retrace?",
 ];
@@ -4984,7 +5058,7 @@ fn four_tiles_that_fill_their_row_stay_in_one_row() {
 fn a_tile_says_the_words_it_cut_off_under_the_pointer() {
     use egui::accesskit::Role;
 
-    let whole = "Getting started: how to open a command and read the window";
+    let whole = "Getting started: how to open an invocation and read the window";
     let checkout = DemoCheckout::new();
     let hovered = |width: f32| {
         let size = egui::vec2(width, 400.0);
@@ -5024,7 +5098,7 @@ fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
     );
     // With no record of commands to ask, the list says whose commands it shows, and nothing
     // of a search.
-    h.get_by_label("commands run in this checkout");
+    h.get_by_label("invocations run in this checkout");
     assert!(
         h.query_by_label_contains("everyone's").is_none(),
         "there is no record of commands to search here"
@@ -5129,7 +5203,7 @@ fn typing_narrows_the_list_and_enter_opens_the_one_command_left() {
 fn text_that_matches_nothing_says_so_and_opens_nothing() {
     let checkout = DemoCheckout::new();
     let mut h = empty_window_with_typed(&checkout, "no such target");
-    h.get_by_label("no listed command matches");
+    h.get_by_label("no listed invocation matches");
     assert!(
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
             .accesskit_node()
@@ -5224,7 +5298,7 @@ fn a_newest_command_with_no_actions_gives_way_to_the_list_with_the_reason() {
     );
     settle(&mut h);
     h.get_by_label_contains(
-        "The newest command, 9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94, ran no actions",
+        "The newest invocation, 9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94, ran no actions",
     );
     h.get_by_label(DEMO_TEST);
     snapshot(&mut h, "empty_window_nothing_to_show");
@@ -5245,7 +5319,8 @@ fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
     settle(&mut h);
     h.get_by_label_contains("no Buck checkout here");
     assert!(
-        h.query_by_label("commands run in this checkout").is_none(),
+        h.query_by_label("invocations run in this checkout")
+            .is_none(),
         "there is no checkout, and no commands to say anything of"
     );
 
@@ -5264,7 +5339,7 @@ fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
 }
 
 /// A harness over a build that came from `checkout`, with the command list open over it, as
-/// Open → Commands… leaves it.
+/// Open → Buck2 invocations… leaves it.
 fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, gui::Ready> {
     let mut app = ready();
     // the list is of the checkout the build on screen came from
@@ -5283,11 +5358,11 @@ fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'sta
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
         .click();
     h.run();
-    h.get_by_label("Commands\u{2026}").click();
+    h.get_by_label("Buck2 invocations\u{2026}").click();
     settle(&mut h);
     assert!(
         h.state().open.chooser.is_some(),
-        "the Commands item of the Open menu should open the list"
+        "the list's item of the Open menu should open it"
     );
     // the popup the menu opened goes by this machine's clock, and a picture needs a fixed one
     h.state_mut().open.chooser = Some(gui::open::Chooser::at_utc(demo_now()));
@@ -5295,8 +5370,8 @@ fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'sta
     h
 }
 
-/// Open → Commands… lists the checkout's commands in a popup over the build on screen. Choosing
-/// one asks for it and closes the popup.
+/// Open → Buck2 invocations… lists the checkout's commands in a popup over the build on
+/// screen. Choosing one asks for it and closes the popup.
 #[test]
 fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
     let checkout = DemoCheckout::new();
@@ -5331,7 +5406,7 @@ fn the_commands_popup_opens_no_file_dialog_while_another_is_up() {
             .is_disabled()
     };
     assert!(!waits(&h));
-    // a dialog opened from the Open menu, still up: its sender is alive and has sent nothing
+    // a dialog that an earlier list left up: its sender is alive and has sent nothing
     let (_dialog, picking) = std::sync::mpsc::channel();
     h.state_mut().open.picking = Some(picking);
     settle(&mut h);
@@ -5481,7 +5556,7 @@ fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
     h.get_by_label("build (1)").click();
     settle(&mut h);
     assert!(h.query_by_label(DEMO_BUILD).is_none());
-    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_label("the filters on the headings leave out all 2 invocations");
     h.get_by_role_and_label(Role::Button, "Timestamp");
     h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
 
@@ -5556,7 +5631,7 @@ fn clear_unticks_every_value_and_one_tick_then_lists_that_value_alone() {
     assert!(!is_ticked(&h, "test (1)"), "Clear unticks every value");
     assert!(h.query_by_label(DEMO_BUILD).is_none());
     assert!(h.query_by_label(DEMO_TEST).is_none());
-    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_label("the filters on the headings leave out all 2 invocations");
     h.get_by_role_and_label(Role::Button, "Clear filters");
     h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
     h.event(egui::Event::PointerGone);
@@ -5745,7 +5820,7 @@ fn clear_filters_lists_every_command_again_after_clear_unticked_every_value() {
     let mut h = command_filter_harness(&checkout);
     h.get_by_role_and_label(Role::Button, "Clear").click();
     settle(&mut h);
-    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_label("the filters on the headings leave out all 2 invocations");
     h.get_by_role_and_label(Role::Button, "Clear filters")
         .click();
     settle(&mut h);
@@ -6753,11 +6828,11 @@ fn the_list_asks_for_as_many_commands_as_the_settings_say() {
         "as many as the settings say, not the built-in 1,000"
     );
     assert_eq!(rows_from_the_record(&h), 10);
-    h.get_by_label_contains("your newest 10 commands of the last 7 days, on every machine");
+    h.get_by_label_contains("your newest 10 invocations of the last 7 days, on every machine");
     press_the_i(
         &mut h,
         "what a search finds",
-        "The list asks for 10 commands at most, the newest first",
+        "The list asks for 10 invocations at most, the newest first",
     );
 
     // A search is asked for as many as the list was.
@@ -6765,11 +6840,11 @@ fn the_list_asks_for_as_many_commands_as_the_settings_say() {
     input.focus();
     input.type_text("counted");
     settle(&mut h);
-    h.get_by_label_contains("those of your newest 10 commands that have this text");
+    h.get_by_label_contains("those of your newest 10 invocations that have this text");
     h.key_press(egui::Key::Enter);
     settle(&mut h);
     assert_eq!(asked(), [10, 10]);
-    h.get_by_label_contains("the newest 10 found in everyone's commands of the last 7 days");
+    h.get_by_label_contains("the newest 10 found in everyone's invocations of the last 7 days");
 
     // A save of another number has the list read again, and it asks for the number that the
     // settings now say. A save of another setting leaves the list as it is.
@@ -6814,7 +6889,7 @@ fn the_list_asks_for_as_many_commands_as_the_settings_say() {
     settle(&mut h);
     assert_eq!(asked(), [10, 10, 20, 1000]);
     assert_eq!(rows_from_the_record(&h), 12);
-    h.get_by_label_contains("your commands of the last 7 days, on every machine");
+    h.get_by_label_contains("your invocations of the last 7 days, on every machine");
 }
 
 /// The list of commands says what a search finds, and the Local cache popup where the cache
@@ -6828,7 +6903,7 @@ fn the_list_and_the_local_cache_say_more_when_asked() {
     press_the_i(
         &mut h,
         "what a search finds",
-        "A search finds the commands anyone ran in the last week",
+        "A search finds the invocations anyone ran in the last week",
     );
 
     let cache = DemoCache::new();
@@ -9776,21 +9851,6 @@ fn a_program_removes_nothing_from_the_local_cache() {
     assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
 }
 
-/// A file dialog is the system's, not the window's: a program's press of Trace file… in the
-/// Open menu shows none.
-#[test]
-fn a_program_is_shown_no_file_dialog_from_the_open_menu() {
-    let (mut h, driver) = driven(ready());
-    done(&mut h, &driver, press("Open"));
-    let reply = done(&mut h, &driver, press("Trace file\u{2026}"));
-    assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
-    assert!(h.state().open.picking.is_none(), "no dialog is up");
-    assert_eq!(
-        h.state().toast.as_ref().map(|(said, _)| said.clone()),
-        Some(refusal(Outside::ChooseFile))
-    );
-}
-
 /// A build that came from `checkout`: the list of commands over it is of that checkout.
 fn ready_from(checkout: &DemoCheckout) -> gui::Ready {
     let mut app = ready();
@@ -9804,7 +9864,8 @@ fn ready_from(checkout: &DemoCheckout) -> gui::Ready {
     app
 }
 
-/// Nor does the list of commands show a program a file dialog.
+/// A file dialog is the system's, not the window's: a program's press of the button for one
+/// in the list of commands shows none.
 #[test]
 fn a_program_is_shown_no_file_dialog_from_the_list_of_commands() {
     let checkout = DemoCheckout::new();
@@ -9813,8 +9874,8 @@ fn a_program_is_shown_no_file_dialog_from_the_list_of_commands() {
     let (mut h, driver) = driven(app);
     settle(&mut h);
     let in_the_list = drive::Target {
-        within: Some("Commands".to_owned()),
-        ..words("Log or trace file\u{2026}")
+        within: Some("Buck2 invocations".to_owned()),
+        ..words(FILE_DIALOG)
     };
     let reply = done(
         &mut h,
@@ -9828,7 +9889,7 @@ fn a_program_is_shown_no_file_dialog_from_the_list_of_commands() {
     assert_eq!(reply.refused, [refusal(Outside::ChooseFile)]);
     h.get_by_label(&refusal(Outside::ChooseFile));
     assert!(
-        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Log or trace file\u{2026}")
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, FILE_DIALOG)
             .accesskit_node()
             .is_disabled(),
         "no dialog is up: the button is not waiting for one"
@@ -9936,7 +9997,7 @@ fn a_program_has_the_record_of_commands_asked_nothing() {
     // one of the machines that the made-up record says its commands ran on
     let elsewhere = "laptop: /data/checkout";
     let only_here = format!(
-        "{} This list has this machine's commands only: Refresh it yourself for the rest.",
+        "{} This list has this machine's invocations only: Refresh it yourself for the rest.",
         refusal(Outside::AskRecord)
     );
 
@@ -9956,7 +10017,7 @@ fn a_program_has_the_record_of_commands_asked_nothing() {
         h.query_by_label_contains(elsewhere).is_none(),
         "the record was not asked"
     );
-    h.get_by_label("commands run in this checkout");
+    h.get_by_label("invocations run in this checkout");
     h.get_by_label(&only_here);
 
     // The person at the window has it read again.
@@ -9973,7 +10034,7 @@ fn a_program_has_the_record_of_commands_asked_nothing() {
         &driver,
         Request::Type {
             target: Some(words(
-                "search commands, or paste a Command ID, a link or a path",
+                "search invocations, or paste a Command ID, a link or a path",
             )),
             text: "elsewhere".to_owned(),
             keep: false,
@@ -9984,16 +10045,18 @@ fn a_program_has_the_record_of_commands_asked_nothing() {
     assert_eq!(reply.refused, [refusal(Outside::AskRecord)]);
     h.get_by_label(&refusal(Outside::AskRecord));
     assert!(
-        h.query_by_label_contains("of everyone's commands of the last")
+        h.query_by_label_contains("of everyone's invocations of the last")
             .is_none(),
         "nothing was searched"
     );
-    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.get_by_label(
+        "your invocations that have this text \u{00b7} Enter searches everyone's invocations",
+    );
 
     // The person's own Enter does.
     h.key_press(egui::Key::Enter);
     settle(&mut h);
-    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label("1 of everyone's invocations of the last 7 days");
     assert!(h.query_by_label(&refusal(Outside::AskRecord)).is_none());
 }
 

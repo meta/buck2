@@ -9,9 +9,10 @@ Start `retrace` in a checkout with nothing else on the command line. The window
 opens on a start page: a tile for each way to open a command, and under them a
 table of the checkout's recent commands.
 
-- **Latest command** opens the newest command the list has, and says which
+- **Latest invocation** opens the newest command the list has, and says which
   that is.
-- **Log or trace file…** opens a file dialog, for an event log or a trace.
+- **Local log or trace file…** opens a file dialog, for an event log or a
+  trace. It starts in the checkout's log directory.
 - Click a row to open that command.
 - Type in the box above the table to narrow it, by command line or Command ID.
 - The box also opens what is not in the table: paste a Command ID, a link with
@@ -19,7 +20,7 @@ table of the checkout's recent commands.
 
 From a terminal, `retrace --last` opens the newest command, and
 `retrace <Command ID>` or `retrace <file>` opens the one it names. Once a
-command is open, **Open → Commands…** has the same table.
+command is open, **Open → Buck2 invocations…** has the same table.
 
 Any event log shows the command's actions. The critical path of the action
 graph and the what-if tools also need the command's dependency graph, which

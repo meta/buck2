@@ -2316,7 +2316,10 @@ fn into_slot_chunks_returns_every_slot() {
     }
 
     let chunks = finished.into_slot_chunks(2);
-    assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [2, 2, 1]);
+    assert_eq!(
+        chunks.iter().map(SlotChunk::len).collect::<Vec<_>>(),
+        [2, 2, 1]
+    );
     assert!(arcs.iter().all(|arc| Arc::weak_count(arc) == 1));
 
     drop(chunks);

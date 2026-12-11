@@ -280,19 +280,40 @@ impl ArcSerCache {
 
     /// Consumes the cache and returns its slots in chunks of at most `chunk_size`, so that the
     /// caller can drop them on several threads.
-    pub fn into_slot_chunks(self, chunk_size: usize) -> Vec<Vec<Arc<ArcSerSlot>>> {
+    pub fn into_slot_chunks(self, chunk_size: usize) -> Vec<SlotChunk> {
         let mut slots = self
             .by_type
             .into_iter()
             // Every view of the cache borrows it, so no other holder of a map is left.
-            .filter_map(|(_, by_identity)| Arc::into_inner(by_identity))
-            .flatten()
-            .map(|(_, slot)| slot);
+            .filter_map(|(type_id, by_identity)| Some((type_id, Arc::into_inner(by_identity)?)))
+            .flat_map(|(type_id, by_identity)| {
+                let slots = by_identity.into_iter();
+                slots.map(move |(identity, slot)| (type_id, identity, slot))
+            });
         std::iter::from_fn(|| {
-            let chunk: Vec<_> = slots.by_ref().take(chunk_size).collect();
-            (!chunk.is_empty()).then_some(chunk)
+            let mut chunk = SlotChunk::default();
+            for (type_id, identity, slot) in slots.by_ref().take(chunk_size) {
+                match chunk.by_type.last_mut() {
+                    Some((last, of_type)) if *last == type_id => of_type.push((identity, slot)),
+                    _ => chunk.by_type.push((type_id, vec![(identity, slot)])),
+                }
+            }
+            (!chunk.by_type.is_empty()).then_some(chunk)
         })
         .collect()
+    }
+}
+
+/// Some of the slots of an [`ArcSerCache`], for a thread to drop.
+#[derive(Default)]
+pub struct SlotChunk {
+    /// The slots by the type of their arcs, each with the identity it is the slot of.
+    by_type: Vec<(TypeId, Vec<(usize, Arc<ArcSerSlot>)>)>,
+}
+
+impl SlotChunk {
+    pub fn len(&self) -> usize {
+        self.by_type.iter().map(|(_, slots)| slots.len()).sum()
     }
 }
 

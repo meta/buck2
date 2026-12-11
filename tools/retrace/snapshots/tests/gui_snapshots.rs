@@ -4574,7 +4574,7 @@ impl DemoCheckout {
         ));
         let logs = root.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
-        std::fs::write(root.join(".buckconfig"), b"").unwrap();
+        retrace::ingest::testlog::checkout(&root);
         let build =
             logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
         let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
@@ -4776,7 +4776,7 @@ fn the_start_page_says_when_there_is_no_command_to_open_yet() {
         NEXT.fetch_add(1, Ordering::Relaxed),
     ));
     std::fs::create_dir_all(root.join("buck-out/v2/log")).unwrap();
-    std::fs::write(root.join(".buckconfig"), b"").unwrap();
+    retrace::ingest::testlog::checkout(&root);
     let mut h = empty_window_harness(root.clone(), None);
     settle(&mut h);
     let latest = h.get_by_role_and_label(egui::accesskit::Role::Button, "Latest command");

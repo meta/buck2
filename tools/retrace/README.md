@@ -186,7 +186,9 @@ only the newest few local logs and the uploaded copy has a TTL, so these
 artifacts can outlast the log they came from, for as long as the cache's size
 limit (below) leaves them. For a record to keep, convert with
 `retrace ingest --out=DIR`: a directory named that way is never trimmed. A Command ID
-is looked for in every isolation directory of the checkout (`buck-out/*/log`). A
+is looked for in every isolation directory of the checkout (`buck-out/*/log`). The
+checkout is found as buck2 finds it, so this and `--last` work from any directory inside
+one, a cell that has a `.buckconfig` of its own included. A
 command picked from the table is looked for in the checkout that its record says
 it ran in, if this machine has that checkout. One that is not local is fetched
 from the same store `buck2 log show --trace-id` reads. The reader dispatches on the dep-capture schema

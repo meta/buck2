@@ -9136,6 +9136,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "buck2_cli_proto",
+ "buck2_common",
  "buck2_data",
  "buck2_error",
  "buck2_event_log",

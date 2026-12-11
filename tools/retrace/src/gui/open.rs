@@ -4400,7 +4400,7 @@ mod tests {
         let checkout = crate::temp_path("empty-window-checkout");
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
-        std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
+        ingest::testlog::checkout(&checkout);
         for name in [
             "20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb.zst",
             "20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb.zst",
@@ -4426,6 +4426,32 @@ mod tests {
         };
         let commands: Vec<&str> = listed.iter().map(|l| l.command.as_str()).collect();
         assert_eq!(commands, ["test", "build"], "newest first");
+    }
+
+    /// A window that is started in a cell of a checkout lists the checkout's logs: buck2
+    /// keeps them at the top of the checkout, and not in the cell.
+    #[test]
+    fn a_window_started_in_a_cell_lists_the_logs_of_its_checkout() {
+        let checkout = crate::temp_path("cell-window-checkout");
+        let logs = checkout.join("buck-out/v2/log");
+        let started_in = checkout.join("cell/some/where");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&started_in).unwrap();
+        ingest::testlog::checkout(&checkout);
+        std::fs::write(checkout.join("cell/.buckconfig"), b"").unwrap();
+        let name = "20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb.zst";
+        std::fs::write(logs.join(name), b"").unwrap();
+
+        let list = RecentList::read(&started_in, None, 10);
+        std::fs::remove_dir_all(&checkout).unwrap();
+        assert_eq!(list.checkout.as_deref(), Some(checkout.as_path()));
+        let listed: Vec<PathBuf> = list
+            .logs
+            .expect("the checkout has a log directory")
+            .into_iter()
+            .map(|log| log.path)
+            .collect();
+        assert_eq!(listed, [logs.join(name)]);
     }
 
     #[test]
@@ -4529,7 +4555,7 @@ mod tests {
         let checkout = crate::temp_path("recent-logs-read");
         let logs = checkout.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
-        std::fs::write(checkout.join(".buckconfig"), b"").unwrap();
+        ingest::testlog::checkout(&checkout);
         ingest::testlog::finished_log(
             &logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb"),
             "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83",

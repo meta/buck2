@@ -54,8 +54,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
+use buck2_common::invocation_roots::find_invocation_roots;
 use buck2_event_log::read::EventLogPathBuf;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
+use buck2_fs::working_dir::AbsWorkingDir;
 
 pub(super) fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -893,8 +895,13 @@ fn infer(p: &Path) -> anyhow::Result<EventLogPathBuf> {
     EventLogPathBuf::infer(abs).map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
-/// The buck project at or above `from` — the directory holding
-/// `.buckconfig` — or `None` if `from` is not inside one.
+/// The checkout that `from` is in, or `None` if it is in none: the directory that buck2
+/// takes for the root of the project there, and keeps `buck-out` in.
+///
+/// buck2 is asked for it, so that logs are looked for where buck2 wrote them. Of the
+/// directories at and above `from` that hold a `.buckconfig`, it is the one furthest up: a
+/// cell of a checkout holds one too, and has no `buck-out`. A path that is not absolute, or
+/// that has `.` or `..` in it, is in no checkout.
 ///
 /// The starting directory is always the caller's to name. A command line
 /// is run inside the checkout it is asking about, so the process's
@@ -902,15 +909,9 @@ fn infer(p: &Path) -> anyhow::Result<EventLogPathBuf> {
 /// have been opened from a desktop icon, where the working directory is
 /// neither chosen by nor visible to the person clicking.
 pub fn project_root(from: &Path) -> Option<PathBuf> {
-    let mut dir = from.to_owned();
-    loop {
-        if dir.join(".buckconfig").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
+    let from = AbsNormPathBuf::new(from.to_owned()).ok()?;
+    let roots = find_invocation_roots(&AbsWorkingDir::unchecked_new(from)).ok()?;
+    Some(roots.project_root.root().as_path().to_owned())
 }
 
 /// `buck-out/v2/log` under the project enclosing `from`.
@@ -1298,13 +1299,64 @@ mod tests {
         let outside = base.join("elsewhere");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(repo.join(".buckconfig"), "").unwrap();
+        testlog::checkout(&repo);
 
         assert_eq!(project_root(&deep).as_deref(), Some(repo.as_path()));
         assert_eq!(project_root(&repo).as_deref(), Some(repo.as_path()));
         assert_ne!(project_root(&outside).as_deref(), Some(repo.as_path()));
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A cell of a checkout holds a `.buckconfig` of its own, and buck2 keeps `buck-out` at
+    /// the top of the checkout all the same. So that is where logs are looked for, from
+    /// any directory of the checkout.
+    #[test]
+    fn the_checkout_is_the_one_that_buck2_keeps_buck_out_in() {
+        let top = tmp("cell-of-a-checkout");
+        testlog::checkout(&top);
+        let cell = top.join("cell");
+        let deep = cell.join("deep/er");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(cell.join(".buckconfig"), b"").unwrap();
+        for from in [&top, &cell, &deep] {
+            assert_eq!(
+                project_root(from).as_deref(),
+                Some(top.as_path()),
+                "{from:?}"
+            );
+        }
+
+        for dir in ["v2/log", "isolated/log"] {
+            std::fs::create_dir_all(top.join("buck-out").join(dir)).unwrap();
+        }
+        let logs = top.join("buck-out/v2/log");
+        assert_eq!(local_log_dir(&deep).unwrap().as_path(), logs);
+        let all: Vec<PathBuf> = local_log_dirs(&deep)
+            .iter()
+            .map(|logs| logs.as_path().to_owned())
+            .collect();
+        assert_eq!(all, [logs, top.join("buck-out/isolated/log")]);
+        assert_eq!(
+            none_here(&deep),
+            format!(
+                "This machine has none under {}.",
+                top.join("buck-out").display()
+            )
+        );
+
+        // The search ends at a `.buckroot`: what is above it is another project.
+        let inner = deep.join("inner");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        testlog::checkout(&inner);
+        assert_eq!(
+            project_root(&inner.join("src")).as_deref(),
+            Some(inner.as_path())
+        );
+        // A path is in a checkout only as a whole path. A part of one is not looked for
+        // under the directory that the process happens to be in.
+        assert_eq!(project_root(Path::new("cell/deep")), None);
+        assert_eq!(project_root(&deep.join("..")), None);
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -1648,7 +1700,7 @@ mod tests {
     fn the_log_directories_of_a_checkout_are_v2_first_and_then_the_others_by_name() {
         let d = tmp("log-dirs");
         assert!(local_log_dirs(&d).is_empty(), "in no checkout");
-        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        testlog::checkout(&d);
         assert!(local_log_dirs(&d).is_empty(), "nothing was built there");
         // one directory that holds no logs, and a file where a directory would be
         for dir in ["zz/log", "v2/log", "aa/log", "no-logs/gen"] {
@@ -1669,7 +1721,7 @@ mod tests {
     #[test]
     fn a_command_is_found_in_any_isolation_directory_of_its_checkout() {
         let d = tmp("isolation-dirs");
-        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        testlog::checkout(&d);
         std::fs::create_dir_all(d.join("buck-out/v2/log")).unwrap();
         let by_id = || run(&Source::TraceId(RUN_ID.to_owned()), &d, &d, false);
         let fetches = || FETCHES.with(std::cell::Cell::get);
@@ -1713,7 +1765,7 @@ mod tests {
                 d.display()
             )
         );
-        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        testlog::checkout(&d);
         let here = none_here(&d.join("inside"));
         assert_eq!(
             here,
@@ -1753,7 +1805,7 @@ mod tests {
     #[test]
     fn a_mismatched_command_id_does_not_sweep_another_writers_staging() {
         let d = tmp("wrong-id-preserves-staging");
-        std::fs::write(d.join(".buckconfig"), b"").unwrap();
+        testlog::checkout(&d);
         let logs = d.join("buck-out/v2/log");
         std::fs::create_dir_all(&logs).unwrap();
         let log = demo_log(&d, Some(1), true, true);

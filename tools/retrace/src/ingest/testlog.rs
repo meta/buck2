@@ -24,6 +24,15 @@ use prost::Message as _;
 
 pub const RUN_ID: &str = "11111111-2222-3333-4444-555555555555";
 
+/// Makes `dir` the top of a checkout, as buck2 finds one: it holds a `.buckconfig`. The
+/// `.buckroot` beside it ends buck2's search there, so that a test finds the checkout it
+/// made wherever its temporary directory is, be that inside a real checkout.
+pub fn checkout(dir: &Path) {
+    for name in [".buckconfig", ".buckroot"] {
+        std::fs::write(dir.join(name), b"").unwrap();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandOnlyResult {
     Success,

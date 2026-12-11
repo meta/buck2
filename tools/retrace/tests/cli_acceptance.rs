@@ -1397,7 +1397,7 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
     use retrace::ingest::testlog::command_only_log;
 
     let dir = ingest_dir("local-resolution");
-    std::fs::write(dir.join(".buckconfig"), "[project]\n").unwrap();
+    retrace::ingest::testlog::checkout(&dir);
     let logs = dir.join("buck-out/v2/log");
     std::fs::create_dir_all(&logs).unwrap();
     let source = command_only_log(&dir, CommandOnlyResult::Success, true);
@@ -1405,6 +1405,9 @@ fn last_and_command_id_resolve_a_local_log_from_inside_the_checkout() {
     std::fs::rename(source, log).unwrap();
     let cwd = dir.join("nested/working-directory");
     std::fs::create_dir_all(&cwd).unwrap();
+    // `nested` is a cell of the checkout: it has a `.buckconfig` of its own, and the logs
+    // are not under it.
+    std::fs::write(dir.join("nested/.buckconfig"), "[project]\n").unwrap();
     // Buck may supply a checkout-relative artifact path. Resolve it before
     // changing the child's working directory to the fixture checkout.
     let executable = std::fs::canonicalize(bin()).unwrap();

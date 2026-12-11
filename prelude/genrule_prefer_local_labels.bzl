@@ -10,6 +10,8 @@
 Handle labels used to make genrules prefer local execution
 """
 
+load("@prelude//:genrule_local_labels.bzl", "resolved_genrule_labels_require_local")
+
 # Some rules prefer to be run locally for various reasons listed next to the label.
 _GENRULE_PREFER_LOCAL_LABELS = set([
     # Used for rules that just copy large files and will be faster to do locally
@@ -17,7 +19,12 @@ _GENRULE_PREFER_LOCAL_LABELS = set([
 ])
 
 def resolved_genrule_labels_prefer_local(labels: list[str]) -> bool:
+    """
+    Whether `labels` make a genrule prefer local execution. Labels that require
+    local execution win, so such a genrule runs local-only: actions reject
+    `local_only` and `prefer_local` together.
+    """
     for label in labels:
         if label in _GENRULE_PREFER_LOCAL_LABELS:
-            return True
+            return not resolved_genrule_labels_require_local(labels)
     return False

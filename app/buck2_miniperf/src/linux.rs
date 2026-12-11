@@ -260,22 +260,29 @@ fn collect_output<R: Read>(
 
 /// Takes over the descriptor that the first argument names, which the spawner left open for the
 /// output data. Closed on exec, so that the wrapped command does not get it.
+///
+/// Spawners that cannot pass a descriptor and can only set argv pass a path to create instead:
+/// the RE agent runs miniperf through systemd, which does not forward descriptors.
 fn take_output(arg: &OsStr) -> anyhow::Result<File> {
     let fd = arg
         .to_str()
         .and_then(|fd| fd.parse::<RawFd>().ok())
-        .filter(|fd| *fd >= 0)
-        .with_context(|| format!("Invalid output descriptor `{arg:?}`"))?;
-    // SAFETY: the spawner passed the descriptor for this process to own.
-    let inherited = unsafe { File::from_raw_fd(fd) };
-    // The copy is closed on exec. The inherited descriptor is closed when this returns.
-    inherited
-        .try_clone()
-        .with_context(|| format!("Output descriptor `{fd}` is not usable"))
+        .filter(|fd| *fd >= 0);
+    match fd {
+        Some(fd) => {
+            // SAFETY: the spawner passed the descriptor for this process to own.
+            let inherited = unsafe { File::from_raw_fd(fd) };
+            // The copy is closed on exec. The inherited descriptor is closed when this returns.
+            inherited
+                .try_clone()
+                .with_context(|| format!("Output descriptor `{fd}` is not usable"))
+        }
+        None => File::create(arg).with_context(|| format!("Cannot create output file `{arg:?}`")),
+    }
 }
 
-/// First argument is the number of an open descriptor to write output data into. The rest is the
-/// command to execute.
+/// First argument is the number of an open descriptor to write output data into, or a path to
+/// create for it. The rest is the command to execute.
 pub fn main() -> anyhow::Result<()> {
     // The spawner may exec this binary by a path whose last component is not its name.
     // SAFETY: the pointer is to a NUL-terminated string that outlives the call.

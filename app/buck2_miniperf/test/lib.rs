@@ -167,6 +167,32 @@ fn test_miniperf_keeps_its_output_from_the_command() -> anyhow::Result<()> {
 }
 
 #[test]
+fn test_miniperf_accepts_output_path() -> anyhow::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let temp_dir = tempfile::tempdir()?;
+    let output_path = temp_dir.path().join("perf-counters");
+
+    // Spawners that cannot pass a descriptor and can only set argv pass a path instead.
+    // ast-grep-ignore: rust/buck2-no-command-new
+    let mut cmd = Command::new(miniperf_path()?);
+    cmd.arg(&output_path);
+    cmd.args(["sh", "-c", "exit 3"]);
+    cmd.status()?.exit_ok()?;
+
+    let out = read_output(File::open(&output_path)?)?;
+    assert_eq!(out.execution_isa, std::env::consts::ARCH);
+    let raw = out.raw_exit_code.map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        std::process::ExitStatus::from_raw(raw).code(),
+        Some(3),
+        "miniperf should run the wrapped command and report its exit status"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn test_miniperf_names_itself() -> anyhow::Result<()> {
     use std::os::unix::process::ExitStatusExt;
 

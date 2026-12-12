@@ -36,4 +36,10 @@ pub struct RemoteExecution {
         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     output_trees_download_max_concurrent_bytes: Option<u32>,
+    /// An action that runs remotely with at least this many MiB of input
+    /// files is sent with a sketch of them, which remote execution uses to run
+    /// the action on a host that already has most of those files. Unset sends
+    /// no sketches.
+    #[setting(overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings))]
+    affinity_sketch_min_input_mb: Option<u64>,
 }

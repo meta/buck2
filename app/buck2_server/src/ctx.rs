@@ -1092,10 +1092,15 @@ impl DiceCommandUpdater<'_, '_> {
             .fallback_on_estimated_queue_time_exceeds_s(&mut buckconfig)?
             .map(Duration::from_secs);
 
+        let re_affinity_sketch_min_input_bytes = remote_execution
+            .affinity_sketch_min_input_mb()
+            .map(|mb| mb.saturating_mul(1 << 20));
+
         let executor_global_knobs = ExecutorGlobalKnobs {
             enable_miniperf,
             re_cancel_on_estimated_queue_time_exceeds,
             re_fallback_on_estimated_queue_time_exceeds,
+            re_affinity_sketch_min_input_bytes,
         };
 
         let host_sharing_broker = HostSharingBroker::new_with_named_semaphores(

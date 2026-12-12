@@ -1390,6 +1390,7 @@ impl RemoteExecutionClientImpl {
         platform: &remote_execution::Platform,
         knobs: &ExecutorGlobalKnobs,
         persistent_worker: bool,
+        has_affinity_sketch: bool,
         submit_span: SubmitSpan,
     ) -> anyhow::Result<ExecuteResponseOrCancelled> {
         use buck2_data::ReAfterAction;
@@ -1585,6 +1586,7 @@ impl RemoteExecutionClientImpl {
             action_key: &Option<String>,
             use_case: String,
             persistent_worker: bool,
+            has_affinity_sketch: bool,
         ) -> re_stage::Stage {
             match stage {
                 Stage::QUEUED => get_queue_state(action_digest, use_case, operation_metadata),
@@ -1601,6 +1603,7 @@ impl RemoteExecutionClientImpl {
                     action_key: action_key.clone(),
                     use_case,
                     persistent_worker,
+                    has_affinity_sketch,
                 }),
                 Stage::AFTER_ACTION => {
                     re_stage::Stage::AfterActionExecution(ReAfterAction { action_digest })
@@ -1681,6 +1684,7 @@ impl RemoteExecutionClientImpl {
                     &action_key,
                     re_use_case.clone(),
                     persistent_worker,
+                    has_affinity_sketch,
                 ),
             };
             let progress_response = wait_for_response_or_stage_change(
@@ -1966,6 +1970,7 @@ impl RemoteExecutionClientImpl {
                 platform,
                 knobs,
                 worker_tool_action_digest.is_some(),
+                false,
                 submit_span,
             )
             .await,

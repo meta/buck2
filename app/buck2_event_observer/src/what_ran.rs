@@ -516,6 +516,7 @@ mod tests {
             action_key: None,
             use_case: "".to_owned(),
             persistent_worker: false,
+            has_affinity_sketch: false,
         };
         let result = executor_with_platform(&execute, "");
         assert_eq!(

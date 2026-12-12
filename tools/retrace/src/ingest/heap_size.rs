@@ -255,8 +255,10 @@ fn remote_heap(re: &buck2_data::ReStage) -> Option<usize> {
             action_key,
             use_case,
             persistent_worker,
+            has_affinity_sketch,
         })) => {
             no_owned_heap(persistent_worker);
+            no_owned_heap(has_affinity_sketch);
             action_digest.capacity()
                 + platform.as_ref().map_or(0, platform_heap)
                 + optional_string(action_key)
@@ -628,6 +630,7 @@ mod tests {
                 action_key: Some(spare("key")),
                 use_case: spare("buck"),
                 persistent_worker: true,
+                has_affinity_sketch: true,
             })),
             Some(Stage::Execute(Default::default())),
             Some(Stage::Download(buck2_data::ReDownload {})),

@@ -3194,6 +3194,9 @@ message ReExecute {
   optional string action_key = 3;
   string use_case = 4;
   bool persistent_worker = 5;
+  // Whether the action was submitted with a sketch of its input files, which
+  // the service uses to run it on a host that already has most of them.
+  bool has_affinity_sketch = 6;
 }
 
 message RePlatform {

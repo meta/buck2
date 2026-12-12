@@ -171,7 +171,6 @@ _FBCODE_ONLY_RUST_ATTRS = (
     "cxx_bridge_header",
     "cxx_bridge_header_namespace",
     "default_strip_mode",
-    "fbcode_no_silent_dwp_overflow_override",
     "fbcode_skip_header_map",
     "fbconfig_rule_type",
     "keep_gpu_sections",

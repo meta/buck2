@@ -244,9 +244,11 @@ def rust_library(
         **_drop_fbcode_only_rust_attrs(kwargs),
     )
 
-def rust_binary(name, edition = None, rustc_flags = [], deps = [], resources = {}, visibility = ["PUBLIC"], **kwargs):
+def rust_binary(name, edition = None, rustc_flags = [], deps = [], resources = {}, compile_env = None, visibility = ["PUBLIC"], **kwargs):
     deps = _fix_deps(deps)
     resources = _maybe_select_map(resources, _fix_resources)
+    if compile_env:
+        kwargs["env"] = compile_env
 
     # @lint-ignore BUCKLINT: avoid "Direct usage of native rules is not allowed."
     prelude.rust_binary(

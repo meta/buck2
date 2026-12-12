@@ -15,6 +15,8 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -27,8 +29,50 @@ use serde_json::json;
 
 use crate::cmd::SL_USER;
 use crate::cmd::run_checked;
+use crate::file_watcher::get_file_watcher_events_for;
 use crate::file_watcher_tests::setup_file_watcher_test;
 use crate::utils::get_files;
+
+/// Waits until buck has seen every change made to the project so far.
+///
+/// Some file watchers report a change a while after it is made: FSEvents, which `notify` uses on
+/// macOS, does. A command that starts right after a change can then run before buck knows of
+/// it, and learn of it in a later one. Changes are reported in the order they are made, so this
+/// creates files and runs commands until buck reports one of them.
+async fn wait_for_file_watcher(buck: &Buck) -> anyhow::Result<()> {
+    static MARKERS: AtomicUsize = AtomicUsize::new(0);
+
+    // The commands are on a package of their own, so that they evaluate nothing a test checks.
+    let package = buck.cwd().join("probe").join("seen");
+    if !package.exists() {
+        fs::create_dir_all(&package)?;
+        fs::write(package.join("TARGETS.fixture"), "")?;
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut markers = Vec::new();
+    loop {
+        // A file for each command: the event log has the first hundred events of a command
+        // only, so a file made after many changes may be seen and not be in it. The next one
+        // is. At the top of the project: inotify, which `notify` uses on Linux, misses a file
+        // created in a directory that is itself new.
+        let marker = format!("seen_{}", MARKERS.fetch_add(1, Ordering::Relaxed));
+        fs::write(buck.cwd().join(&marker), "")?;
+        markers.push(marker);
+
+        let (is_fresh_instance, events) =
+            get_file_watcher_events_for(buck, "root//probe/seen:", None).await?;
+        // A file watcher that starts over reports no events, and buck reads everything again.
+        if is_fresh_instance || events.iter().any(|event| markers.contains(&event.path)) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "The file watcher reported none of {markers:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
 
 /// A package that a test writes, `root//probe/<name>`, whose build file prints what buck reads
 /// below it.
@@ -90,6 +134,7 @@ impl<'a> Probe<'a> {
     /// What the build file of `package`, a directory below the probe that ends in `/` or is
     /// empty, prints.
     async fn printed(&self, package: &str) -> anyhow::Result<Value> {
+        wait_for_file_watcher(self.buck).await?;
         let target = format!("root//probe/{}/{package}", self.name);
         let target = format!("{}:", target.trim_end_matches('/'));
         let stderr = self.buck.targets(&[&target]).await?.stderr;
@@ -110,6 +155,7 @@ impl<'a> Probe<'a> {
     /// `loads`.
     async fn eval_fails(&self, loads: &str) -> anyhow::Result<String> {
         self.write_build_file("", loads, "None")?;
+        wait_for_file_watcher(self.buck).await?;
         let target = format!("root//probe/{}:", self.name);
         Ok(self.buck.targets(&[&target]).await.expect_failure().stderr)
     }
@@ -128,6 +174,7 @@ pub async fn run_replace_directory_test(buck: &Buck) -> anyhow::Result<()> {
     let files = buck.cwd().join("files");
     fs::create_dir(files.join("incoming"))?;
     fs::write(files.join("incoming").join("new"), "")?;
+    wait_for_file_watcher(buck).await?;
     assert_eq!(
         get_files(buck).await?,
         ["files/abc", "files/d/empty", "files/incoming/new"]
@@ -135,6 +182,7 @@ pub async fn run_replace_directory_test(buck: &Buck) -> anyhow::Result<()> {
 
     fs::rename(files.join("d"), files.join("old"))?;
     fs::rename(files.join("incoming"), files.join("d"))?;
+    wait_for_file_watcher(buck).await?;
     assert_eq!(
         get_files(buck).await?,
         ["files/abc", "files/d/new", "files/old/empty"]
@@ -513,6 +561,7 @@ pub async fn run_changes_evaluate_their_package_only_test(buck: &Buck) -> anyhow
         probe.write(&format!("{package}dir/file"), "")?;
     }
     let all = ["root//probe/changes/..."];
+    wait_for_file_watcher(buck).await?;
     buck.targets(&all).await?;
     assert_eq!(evaluated(buck).await?.len(), 4);
     buck.targets(&all).await?;
@@ -521,10 +570,12 @@ pub async fn run_changes_evaluate_their_package_only_test(buck: &Buck) -> anyhow
     let a = ["root//probe/changes/a:TARGETS.fixture"];
     for created in ["a/created", "a/dir/created"] {
         probe.write(created, "")?;
+        wait_for_file_watcher(buck).await?;
         buck.targets(&all).await?;
         assert_eq!(evaluated(buck).await?, a, "{created} created");
 
         probe.write(created, "changed")?;
+        wait_for_file_watcher(buck).await?;
         buck.targets(&all).await?;
         assert_eq!(
             evaluated(buck).await?,
@@ -533,19 +584,23 @@ pub async fn run_changes_evaluate_their_package_only_test(buck: &Buck) -> anyhow
         );
 
         fs::remove_file(probe.path(created))?;
+        wait_for_file_watcher(buck).await?;
         buck.targets(&all).await?;
         assert_eq!(evaluated(buck).await?, a, "{created} deleted");
     }
 
     probe.write("a/created_dir/file", "")?;
+    wait_for_file_watcher(buck).await?;
     buck.targets(&all).await?;
     assert_eq!(evaluated(buck).await?, a);
 
     fs::remove_dir_all(probe.path("a/created_dir"))?;
+    wait_for_file_watcher(buck).await?;
     buck.targets(&all).await?;
     assert_eq!(evaluated(buck).await?, a);
 
     probe.rename("a/dir", "a/renamed")?;
+    wait_for_file_watcher(buck).await?;
     buck.targets(&all).await?;
     assert_eq!(evaluated(buck).await?, a, "a/dir renamed");
     Ok(())

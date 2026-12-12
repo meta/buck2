@@ -1,0 +1,32 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# This source code is dual-licensed under either the MIT license found in the
+# LICENSE-MIT file in the root directory of this source tree or the Apache
+# License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+# of this source tree. You may select, at your option, one of the
+# above-listed licenses.
+
+def _build_impl(ctx):
+    failures = []
+    for value in ctx.build(["root//:mixed", "root//:slow"]).values():
+        if value.failures():
+            for failure in value.failures():
+                failures.append(failure)
+    ctx.output.print("\n".join(failures))
+
+build_targets = bxl_main(
+    impl = _build_impl,
+    cli_args = {},
+)
+
+def _ensure_impl(ctx):
+    for target in ["root//:mixed", "root//:slow"]:
+        configured = ctx.configured_targets(target)
+        default_info = ctx.analysis(configured).providers()[DefaultInfo]
+        ctx.output.ensure_multiple(default_info.default_outputs)
+        ctx.output.ensure_multiple(default_info.other_outputs)
+
+ensure_targets = bxl_main(
+    impl = _ensure_impl,
+    cli_args = {},
+)

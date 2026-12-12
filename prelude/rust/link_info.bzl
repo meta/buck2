@@ -147,8 +147,6 @@ RustProcMacroInfo = provider(
     fields = {
         "crate": CrateName,
         "dylib": Artifact,
-        # The proc macro's own target, also through an alias that forwards these providers.
-        "label": TargetLabel,
     },
 )
 

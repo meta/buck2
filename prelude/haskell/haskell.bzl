@@ -999,6 +999,7 @@ def haskell_binary_impl(ctx: AnalysisContext) -> list[Provider]:
         if auto_link_group_specs != None:
             linked_link_groups = create_link_groups(
                 ctx = ctx,
+                link_groups = link_group_info.groups,
                 link_strategy = link_strategy,
                 linkable_graph = reduced_linkable_graph,
                 link_group_mappings = link_group_info.mappings,

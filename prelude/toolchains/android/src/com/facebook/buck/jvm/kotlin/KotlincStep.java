@@ -371,7 +371,8 @@ public class KotlincStep implements IsolatedStep {
                   shouldEnableComposeAbiEmulation(),
                   trackClassUsage,
                   depTrackerPath,
-                  reportDirPath));
+                  reportDirPath,
+                  RokokoKosabiShadowRunner.resolveKotlincVersion(kotlinHomeLibraries)));
       String formatted = result.formatExtras();
       LOG.info("ROKOKO_KOSABI_SHADOW|%s|%s", invokingRule.getFullyQualifiedName(), formatted);
       loggingContext.addExtras(RokokoKosabiShadowRunner.EXTRAS_KEY, formatted);

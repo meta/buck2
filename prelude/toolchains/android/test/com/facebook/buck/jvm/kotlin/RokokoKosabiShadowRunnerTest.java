@@ -41,6 +41,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,6 +49,9 @@ import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.Optional;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+import java.util.jar.Manifest;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -1147,5 +1151,148 @@ public class RokokoKosabiShadowRunnerTest {
             incRunner);
     incStep.executeIsolatedStep(context);
     verify(incRunner, never()).run(any());
+  }
+
+  @Test
+  public void resolveKotlincVersionReadsJarMetadataAndFallsBackToFilenameOrDefault()
+      throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+
+    // 1. Unversioned JAR on disk with META-INF/compiler.version -> reads exact version.
+    Path compilerJar = root.resolve("kotlin-compiler-embeddable.jar").getPath();
+    try (OutputStream out = Files.newOutputStream(compilerJar);
+        JarOutputStream jos = new JarOutputStream(out)) {
+      jos.putNextEntry(new JarEntry("META-INF/compiler.version"));
+      jos.write("2.5.0\n".getBytes(StandardCharsets.UTF_8));
+      jos.closeEntry();
+    }
+    assertEquals(
+        "2.5.0",
+        RokokoKosabiShadowRunner.resolveKotlincVersion(
+            ImmutableList.of(root.resolve("kotlin-stdlib-2.5.0.jar"), AbsPath.of(compilerJar))));
+
+    // 2. Virtual path (not on disk) -> parses version from compiler JAR filename and ignores
+    //    unrelated kotlin-compiler-runner-*.jar.
+    assertEquals(
+        "2.5.0",
+        RokokoKosabiShadowRunner.resolveKotlincVersion(
+            ImmutableList.of(
+                root.resolve("kotlin-compiler-runner-2.4.21.jar"),
+                root.resolve("kotlin-compiler-embeddable-2.5.0.jar"))));
+    assertEquals(
+        "2.3.21",
+        RokokoKosabiShadowRunner.resolveKotlincVersion(
+            ImmutableList.of(root.resolve("kotlin-compiler-2.3.21.jar"))));
+
+    // 3. Empty or non-compiler classpath -> falls back to default 2.4.21.
+    assertEquals(
+        RokokoKosabiShadowRunner.DEFAULT_KOTLINC_VERSION,
+        RokokoKosabiShadowRunner.resolveKotlincVersion(ImmutableList.of()));
+    assertEquals(
+        RokokoKosabiShadowRunner.DEFAULT_KOTLINC_VERSION,
+        RokokoKosabiShadowRunner.resolveKotlincVersion(
+            ImmutableList.of(root.resolve("kotlin-stdlib-2.5.0.jar"))));
+  }
+
+  @Test
+  public void resolveKotlincVersionPrefersManifestToFilename() throws IOException {
+    AbsPath compilerJar =
+        AbsPath.of(temporaryFolder.newFile("kotlin-compiler-embeddable-2.4.21.jar").toPath());
+    Manifest manifest = new Manifest();
+    manifest.getMainAttributes().putValue("Manifest-Version", "1.0");
+    manifest.getMainAttributes().putValue("Implementation-Version", "2.5.0");
+    try (JarOutputStream jar =
+        new JarOutputStream(Files.newOutputStream(compilerJar.getPath()), manifest)) {
+      jar.putNextEntry(new JarEntry("META-INF/compiler.version"));
+      jar.closeEntry();
+    }
+
+    assertEquals(
+        "2.5.0", RokokoKosabiShadowRunner.resolveKotlincVersion(ImmutableList.of(compilerJar)));
+  }
+
+  @Test
+  public void shadowForwardsDynamicKotlincVersion25FromKotlinHomeLibraries() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    AbsPath bin = root.resolve("rokoko_kosabi");
+    AbsPath compilerJar25 = root.resolve("kotlin-compiler-embeddable-2.5.0.jar");
+
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isSourceOnlyAbi()).thenReturn(true);
+    when(rule.getFullyQualifiedName()).thenReturn("fbsource//fbandroid/java/com/meta/puffling:m");
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(root);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    when(context.createSubContext(any(), any(), any())).thenReturn(context);
+    CompilerOutputPaths outputPaths = mock(CompilerOutputPaths.class);
+    when(outputPaths.getWorkingDirectory()).thenReturn(RelPath.get("work"));
+    Kotlinc kotlinc = mock(Kotlinc.class);
+    when(kotlinc.buildWithClasspath(
+            any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()))
+        .thenReturn(0);
+    RokokoKosabiShadowRunner runner = mock(RokokoKosabiShadowRunner.class);
+    when(runner.run(any()))
+        .thenReturn(
+            new RokokoKosabiShadowRunner.ShadowResult(
+                RokokoKosabiShadowRunner.Status.EXACT, 5L, "", ""));
+
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator())
+                .add(RelPath.get("src/Foo.kt"))
+                .build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(compilerJar25),
+            RelPath.get("reports"),
+            kotlinc,
+            ImmutableList.of("-module-name", "m", "-no-stdlib"),
+            ImmutableList.of(),
+            outputPaths,
+            false,
+            RelPath.get("build-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN,
+                root.resolve("k2-jvm-abi-gen.jar"),
+                KosabiConfig.PROPERTY_ROKOKO_KOSABI_BIN,
+                bin),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(),
+            false,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            mock(KotlinCDAnalytics.class),
+            new LanguageVersion("2.5"),
+            true,
+            false,
+            "off",
+            ImmutableList.of(),
+            false,
+            () -> true,
+            runner);
+
+    step.executeIsolatedStep(context);
+
+    ArgumentCaptor<RokokoKosabiShadowRunner.ShadowRequest> reqCaptor =
+        ArgumentCaptor.forClass(RokokoKosabiShadowRunner.ShadowRequest.class);
+    verify(runner).run(reqCaptor.capture());
+    RokokoKosabiShadowRunner.ShadowRequest captured = reqCaptor.getValue();
+    assertEquals("2.5.0", captured.kotlincVersion);
+
+    ImmutableList<String> args =
+        RokokoKosabiShadowRunner.buildArguments(
+            captured,
+            ImmutableList.of(),
+            ImmutableList.of(root.resolve("src/Foo.kt").getPath()),
+            root.resolve("nk_out").getPath(),
+            null,
+            null);
+    assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:kotlincVersion=2.5.0"));
+    assertFalse(args.contains(RokokoKosabiShadowRunner.CERTIFY_LV24_OPTION));
+    assertTrue(args.contains("-language-version=2.5"));
   }
 }

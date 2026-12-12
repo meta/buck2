@@ -21,8 +21,11 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -43,7 +46,11 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
+import java.util.jar.Attributes;
+import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
 import org.jspecify.annotations.Nullable;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
@@ -70,12 +77,20 @@ public class RokokoKosabiShadowRunner {
   static final String EXTRAS_KEY = "RokokoKosabiShadow";
   static final long DEFAULT_TIMEOUT_MS = 30_000L;
 
+  static final String DEFAULT_KOTLINC_VERSION = "2.4.21";
+  static final String KOTLINC_VERSION_OPTION_PREFIX =
+      "plugin:com.facebook.k2.jvm.abi.gen:kotlincVersion=";
   static final String KOTLINC_VERSION_OPTION =
-      "plugin:com.facebook.k2.jvm.abi.gen:kotlincVersion=2.4.21";
+      KOTLINC_VERSION_OPTION_PREFIX + DEFAULT_KOTLINC_VERSION;
   static final String CERTIFY_LV24_OPTION =
       "plugin:com.facebook.k2.jvm.abi.gen:certifyLanguageVersion24=true";
   static final String COMPOSE_ABI_EMULATION_OPTION =
       "plugin:com.facebook.k2.jvm.abi.gen:enableComposeAbiEmulation=true";
+
+  private static final String COMPILER_VERSION_ENTRY = "META-INF/compiler.version";
+  private static final String COMPILER_EMBEDDABLE_PREFIX = "kotlin-compiler-embeddable";
+  private static final String COMPILER_PREFIX = "kotlin-compiler";
+  private static final String JAR_SUFFIX = ".jar";
 
   private static final String KOSABI_ABI_GEN_PLUGIN_PREFIX = "plugin:com.facebook.k2.jvm.abi.gen:";
   private static final String ENABLE_COMPOSE_ABI_EMULATION_NAME = "enableComposeAbiEmulation";
@@ -157,6 +172,7 @@ public class RokokoKosabiShadowRunner {
     final boolean trackClassUsage;
     final Optional<AbsPath> depTrackerPath;
     final RelPath reportDirPath;
+    final String kotlincVersion;
 
     public ShadowRequest(
         AbsPath rokokoKosabiBin,
@@ -171,6 +187,36 @@ public class RokokoKosabiShadowRunner {
         boolean trackClassUsage,
         Optional<AbsPath> depTrackerPath,
         RelPath reportDirPath) {
+      this(
+          rokokoKosabiBin,
+          ruleCellRoot,
+          kotlincOutputDirectory,
+          sourceFilePaths,
+          compilationClasspath,
+          extraArguments,
+          languageVersion,
+          kosabiJvmAbiGenOptions,
+          enableComposeAbiEmulation,
+          trackClassUsage,
+          depTrackerPath,
+          reportDirPath,
+          DEFAULT_KOTLINC_VERSION);
+    }
+
+    public ShadowRequest(
+        AbsPath rokokoKosabiBin,
+        AbsPath ruleCellRoot,
+        Path kotlincOutputDirectory,
+        ImmutableSortedSet<RelPath> sourceFilePaths,
+        ImmutableList<AbsPath> compilationClasspath,
+        ImmutableList<String> extraArguments,
+        LanguageVersion languageVersion,
+        ImmutableList<String> kosabiJvmAbiGenOptions,
+        boolean enableComposeAbiEmulation,
+        boolean trackClassUsage,
+        Optional<AbsPath> depTrackerPath,
+        RelPath reportDirPath,
+        String kotlincVersion) {
       this.rokokoKosabiBin = rokokoKosabiBin;
       this.ruleCellRoot = ruleCellRoot;
       this.kotlincOutputDirectory = kotlincOutputDirectory;
@@ -183,7 +229,115 @@ public class RokokoKosabiShadowRunner {
       this.trackClassUsage = trackClassUsage;
       this.depTrackerPath = depTrackerPath;
       this.reportDirPath = reportDirPath;
+      this.kotlincVersion = kotlincVersion.isEmpty() ? DEFAULT_KOTLINC_VERSION : kotlincVersion;
     }
+  }
+
+  /**
+   * Resolves the active kotlinc release version (for example {@code "2.4.21"} or {@code "2.5.0"})
+   * from {@code kotlinHomeLibraries} by reading {@code META-INF/compiler.version} (or {@code
+   * Implementation-Version} in {@code META-INF/MANIFEST.MF}) from the compiler JAR, falling back to
+   * parsing the compiler JAR filename and finally {@link #DEFAULT_KOTLINC_VERSION}.
+   */
+  @VisibleForTesting
+  static String resolveKotlincVersion(ImmutableList<AbsPath> kotlinHomeLibraries) {
+    @Nullable Path compilerJar = findKotlinCompilerJar(kotlinHomeLibraries);
+    if (compilerJar == null) {
+      return DEFAULT_KOTLINC_VERSION;
+    }
+    if (Files.isRegularFile(compilerJar)) {
+      @Nullable String fromJar = readCompilerVersionFromJar(compilerJar);
+      if (fromJar != null) {
+        return fromJar;
+      }
+    }
+    @Nullable Path fileNamePath = compilerJar.getFileName();
+    if (fileNamePath != null) {
+      @Nullable String fromFileName = parseVersionFromCompilerJarName(fileNamePath.toString());
+      if (fromFileName != null) {
+        return fromFileName;
+      }
+    }
+    return DEFAULT_KOTLINC_VERSION;
+  }
+
+  private static @Nullable Path findKotlinCompilerJar(ImmutableList<AbsPath> kotlinHomeLibraries) {
+    @Nullable Path fallbackCompilerJar = null;
+    for (AbsPath lib : kotlinHomeLibraries) {
+      Path path = lib.getPath();
+      @Nullable Path fileNamePath = path.getFileName();
+      if (fileNamePath == null) {
+        continue;
+      }
+      String fileName = fileNamePath.toString();
+      if (!fileName.endsWith(JAR_SUFFIX)) {
+        continue;
+      }
+      if (matchesCompilerJarPrefix(fileName, COMPILER_EMBEDDABLE_PREFIX)) {
+        return path;
+      }
+      if (fallbackCompilerJar == null && matchesCompilerJarPrefix(fileName, COMPILER_PREFIX)) {
+        fallbackCompilerJar = path;
+      }
+    }
+    return fallbackCompilerJar;
+  }
+
+  private static boolean matchesCompilerJarPrefix(String fileName, String prefix) {
+    if (fileName.equals(prefix + JAR_SUFFIX)) {
+      return true;
+    }
+    String versionedPrefix = prefix + "-";
+    return fileName.startsWith(versionedPrefix)
+        && fileName.length() > versionedPrefix.length() + JAR_SUFFIX.length()
+        && Character.isDigit(fileName.charAt(versionedPrefix.length()));
+  }
+
+  private static @Nullable String readCompilerVersionFromJar(Path jarPath) {
+    try (JarFile jarFile = new JarFile(jarPath.toFile())) {
+      @Nullable ZipEntry entry = jarFile.getEntry(COMPILER_VERSION_ENTRY);
+      if (entry != null) {
+        try (InputStream in = jarFile.getInputStream(entry);
+            BufferedReader reader =
+                new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+          @Nullable String line = reader.readLine();
+          if (line != null) {
+            String trimmed = line.trim();
+            if (!trimmed.isEmpty()) {
+              return trimmed;
+            }
+          }
+        }
+      }
+      @Nullable Manifest manifest = jarFile.getManifest();
+      Attributes.@Nullable Name implementationVersion = Attributes.Name.IMPLEMENTATION_VERSION;
+      if (manifest != null && implementationVersion != null) {
+        @Nullable String implVersion = manifest.getMainAttributes().getValue(implementationVersion);
+        if (implVersion != null) {
+          String trimmed = implVersion.trim();
+          if (!trimmed.isEmpty()) {
+            return trimmed;
+          }
+        }
+      }
+    } catch (IOException ignored) {
+      // Fall through to filename parsing / default version.
+    }
+    return null;
+  }
+
+  private static @Nullable String parseVersionFromCompilerJarName(String fileName) {
+    for (String prefix : new String[] {COMPILER_EMBEDDABLE_PREFIX, COMPILER_PREFIX}) {
+      String versionedPrefix = prefix + "-";
+      if (fileName.startsWith(versionedPrefix) && fileName.endsWith(JAR_SUFFIX)) {
+        String candidate =
+            fileName.substring(versionedPrefix.length(), fileName.length() - JAR_SUFFIX.length());
+        if (!candidate.isEmpty() && Character.isDigit(candidate.charAt(0))) {
+          return candidate;
+        }
+      }
+    }
+    return null;
   }
 
   @FunctionalInterface
@@ -387,15 +541,17 @@ public class RokokoKosabiShadowRunner {
       args.add("-jdk-home", jdkHome);
     }
 
-    // Certify kotlinc 2.4.21 / LV 2.4 compatibility and forward all com.facebook.k2.jvm.abi.gen
-    // options (excluding only runner-managed/internal shadow options) so rokoko-kosabi honors or
-    // refuses the exact option set KotlincStep ran with.
+    // Pass the active kotlinc version (plus LV 2.4 certification on 2.4.x) and forward all
+    // com.facebook.k2.jvm.abi.gen options (excluding only runner-managed/internal shadow options)
+    // so rokoko-kosabi honors or refuses the exact option set KotlincStep ran with.
     // When extraArguments already carries `-Xplugin=...compose-compiler-plugin...`, rokoko-kosabi
     // activates Compose ABI emulation directly from that flag and treats an explicit
     // `enableComposeAbiEmulation` option as a duplicate (ComposeArgumentError::Repeated), so omit
     // it in that case (matching plugin_oracle/run_plugin_oracle.sh).
-    args.add("-P", KOTLINC_VERSION_OPTION);
-    args.add("-P", CERTIFY_LV24_OPTION);
+    args.add("-P", KOTLINC_VERSION_OPTION_PREFIX + request.kotlincVersion);
+    if (request.kotlincVersion.startsWith("2.4.")) {
+      args.add("-P", CERTIFY_LV24_OPTION);
+    }
     if (request.enableComposeAbiEmulation && !hasComposePluginArg) {
       args.add("-P", COMPOSE_ABI_EMULATION_OPTION);
     }

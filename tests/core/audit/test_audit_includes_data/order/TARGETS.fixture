@@ -1,0 +1,6 @@
+load(":alpha.bzl", "alpha")
+load(":zeta.bzl", "zeta")
+
+alpha()
+
+zeta()

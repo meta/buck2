@@ -50,8 +50,9 @@ def _process_target_config(ctx: bxl.Context, target: bxl.ConfiguredTargetNode, a
 
     # remove the configured platform from the deps. for example,
     # `fbsource//third-party/rust:tracing (ovr_config//platform/linux:x86_64-fbcode-platform010-clang-9f23200ddcddc3cb)`
-    # becomes `fbsource//third-party/rust:tracing`.
-    deps = [dep.label.raw_target() for dep in ra_info.rust_deps]
+    # becomes `fbsource//third-party/rust:tracing`. A proc macro can be reached through an alias,
+    # such as one per toolchain version, so it is named by its own label.
+    deps = [dep[RustProcMacroInfo].label if RustProcMacroInfo in dep else dep.label.raw_target() for dep in ra_info.rust_deps]
 
     # Grab only the values that the the gen-rules are being mapped to.
     mapped_srcs = {}
@@ -280,10 +281,10 @@ def expand_proc_macros(ctx: bxl.Context, target_analysis: dict[Label, bxl.Analys
     proc_macro_analysis = ctx.analysis(list(macros))
     out = {}
     for target, analysis in proc_macro_analysis.items():
-        label = target.raw_target()
-        out[label] = MacroOutput(
-            actual = label,
-            dylib = analysis.providers()[RustProcMacroInfo].dylib,
+        info = analysis.providers()[RustProcMacroInfo]
+        out[target.raw_target()] = MacroOutput(
+            actual = info.label,
+            dylib = info.dylib,
         )
     return out
 

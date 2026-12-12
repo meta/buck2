@@ -147,6 +147,17 @@ transition_alias = rule(
     },
     supports_incoming_transition = True,
 )
+
+# A proc macro reached through an incoming transition, as a plugin dep. Built directly it builds
+# nothing, as `actual` is only set when it isn't built directly.
+rust_proc_macro_route = rule(
+    impl = lambda ctx: ctx.attrs.actual.providers if ctx.attrs.actual else [DefaultInfo()],
+    attrs = {
+        "actual": attrs.option(attrs.dep(), default = None),
+    },
+    supports_incoming_transition = True,
+)
+
 _DEFAULT_ROOTS = ["lib.rs"]
 
 # Add provider for default output, and for each lib output style...
@@ -884,6 +895,7 @@ def _proc_macro_link_providers(ctx: AnalysisContext, link: RustcOutput) -> list[
         RustProcMacroInfo(
             crate = attr_crate(ctx),
             dylib = link.product.output,
+            label = ctx.label.raw_target(),
         ),
     ]
 
@@ -1183,8 +1195,30 @@ def _dual_arch_eligible_for_package() -> bool:
     base_path = get_base_path()
     return base_path.startswith("fbcode/") or base_path.startswith("third-party/")
 
+def _route_proc_macro_plugin(name: str, actual: str, transitions: dict[str, str] | None, top_level_modifiers: typing.Any):
+    if not transitions:
+        return actual
+    routes = {}
+    for constraint_value, transition in transitions.items():
+        route_name = "_{}-{}".format(name, constraint_value.rsplit(":", 1)[1].replace("[", "-").rstrip("]"))
+        rust_proc_macro_route(
+            name = route_name,
+            actual = select({
+                "prelude//rust/constraints:proc_macro_alias_top_level[false]": actual,
+                "prelude//rust/constraints:proc_macro_alias_top_level[true]": None,
+            }),
+            incoming_transition = transition,
+            modifiers = top_level_modifiers,
+            visibility = [],
+        )
+        routes[constraint_value] = ":" + route_name
+    return select(routes)
+
 def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable:
-    def wrapper(proc_macro_alias_actual = None, **kwargs):
+    # `proc_macro_plugin_transitions` maps each value of a constraint of the crate that uses a proc
+    # macro, such as its toolchain version, to an incoming transition for the proc macro, which is
+    # otherwise built in an execution configuration that the constraint doesn't reach.
+    def wrapper(proc_macro_alias_actual = None, proc_macro_plugin_transitions = None, **kwargs):
         if kwargs.get("proc_macro") == True:
             name = kwargs["name"]
             explicit_variants = kwargs.pop("_create_dual_arch_proc_macro_variants", None)
@@ -1193,10 +1227,12 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                 kwargs["crate"] = name.replace("-", "_")
 
             raw_target = ":_" + name
+            top_level_modifiers = (kwargs.get("modifiers") or []) + ["prelude//rust/constraints:proc_macro_alias_top_level[true]"]
             if proc_macro_alias_actual != None:
                 # Reindeer-generated toolchain rules already select stage,
                 # workspace, and arch routing; honor the caller's value.
                 actual = proc_macro_alias_actual
+                plugin = actual
             elif create_arch_variants:
                 arch_variants = {}
                 for arch in ["x86_64", "arm64"]:
@@ -1217,8 +1253,13 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                     "DEFAULT": raw_target,
                     "fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification[enabled]": ":" + aggregate_name,
                 })
+                plugin = select({
+                    "DEFAULT": _route_proc_macro_plugin(name, raw_target, proc_macro_plugin_transitions, top_level_modifiers),
+                    "fbsource//third-party/rust-toolchain/constraints:dual-arch-qualification[enabled]": ":" + aggregate_name,
+                })
             else:
                 actual = raw_target
+                plugin = _route_proc_macro_plugin(name, raw_target, proc_macro_plugin_transitions, top_level_modifiers)
 
             rust_proc_macro_alias(
                 name = name,
@@ -1226,9 +1267,9 @@ def rust_library_macro_wrapper(rust_library: typing.Callable) -> typing.Callable
                     "prelude//rust/constraints:proc_macro_alias_top_level[false]": None,
                     "prelude//rust/constraints:proc_macro_alias_top_level[true]": actual,
                 }),
-                actual_plugin = actual,
+                actual_plugin = plugin,
                 default_target_platform = kwargs.get("default_target_platform", None),
-                modifiers = (kwargs.get("modifiers") or []) + ["prelude//rust/constraints:proc_macro_alias_top_level[true]"],
+                modifiers = top_level_modifiers,
                 visibility = kwargs.pop("visibility", []),
             )
             kwargs["name"] = "_" + name

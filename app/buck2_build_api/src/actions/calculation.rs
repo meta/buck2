@@ -34,9 +34,9 @@ use buck2_events::dispatch::current_span;
 use buck2_events::dispatch::get_dispatcher;
 use buck2_events::dispatch::span_async;
 use buck2_events::span::SpanId;
-use buck2_execute::execute::result::CommandExecutionReport;
-use buck2_execute::execute::result::CommandExecutionStatus;
-use buck2_execute::execute::result::command_execution_error_proto;
+use buck2_execute::execute::result::IncludeCommandDetail;
+use buck2_execute::execute::result::IncludeStderr;
+use buck2_execute::execute::result::IncludeStdout;
 use buck2_execute::materialize::materializer::HasMaterializer;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
 use buck2_execute::materialize::materializer::MaterializeRequest;
@@ -271,12 +271,22 @@ async fn build_action_inner(
             .record(action.key(), span.0.get());
     }
 
-    let allow_omit_details = execute_result.is_ok();
+    // Actions may consist of multiple commands. If the action as a whole failed, we want to retain
+    // all debugging info, including for its successful commands.
+    // A successful action may also have failed commands in the case of rejected executions (e.g.
+    // hybrid RE), in which case we retain stdout+details for only the failed ones.
+    let (stdout, command_detail) = match execute_result {
+        Ok(_) => (
+            IncludeStdout::UnlessSucceeded,
+            IncludeCommandDetail::UnlessSucceeded,
+        ),
+        Err(_) => (IncludeStdout::Always, IncludeCommandDetail::Always),
+    };
 
     let commands = buck2_util::future::join_all(
         command_reports
             .iter()
-            .map(|r| command_execution_report_to_proto(r, allow_omit_details)),
+            .map(|r| r.to_command_execution_proto(stdout, IncludeStderr::Always, command_detail)),
     )
     .await;
 
@@ -829,81 +839,5 @@ impl Key for BuildKey {
 
     fn value_serialize() -> impl ValueSerialize<Value = Self::Value> {
         OkPagableValueSerialize::<Self::Value>::new()
-    }
-}
-
-async fn command_execution_report_to_proto(
-    report: &CommandExecutionReport,
-    allow_omit_details: bool,
-) -> buck2_data::CommandExecution {
-    let details = command_details(report, allow_omit_details).await;
-
-    let status = match &report.status {
-        CommandExecutionStatus::Success { .. } => buck2_data::command_execution::Success {}.into(),
-        CommandExecutionStatus::Cancelled { .. } => {
-            buck2_data::command_execution::Cancelled {}.into()
-        }
-        CommandExecutionStatus::Failure {
-            missing_materialized_inputs,
-            ..
-        } => buck2_data::command_execution::Failure {
-            missing_materialized_inputs: *missing_materialized_inputs,
-        }
-        .into(),
-        CommandExecutionStatus::WorkerFailure { .. } => {
-            buck2_data::command_execution::WorkerFailure {}.into()
-        }
-        CommandExecutionStatus::TimedOut { duration, .. } => {
-            buck2_data::command_execution::Timeout {
-                duration: (*duration).try_into().ok(),
-            }
-            .into()
-        }
-        CommandExecutionStatus::Error { stage, error, .. } => {
-            command_execution_error_proto(stage, error).into()
-        }
-    };
-
-    buck2_data::CommandExecution {
-        details: Some(details),
-        status: Some(status),
-        inline_environment_metadata: Some(report.inline_environment_metadata),
-    }
-}
-
-pub async fn command_details(
-    command: &CommandExecutionReport,
-    allow_omit_details: bool,
-) -> buck2_data::CommandExecutionDetails {
-    // If the top-level command failed then we don't want to omit any details. If it succeeded and
-    // so did this command (it could succeed while not having a success here if we have rejected
-    // executions), then we'll strip non-relevant stuff.
-    let omit_details =
-        allow_omit_details && matches!(command.status, CommandExecutionStatus::Success { .. });
-
-    let signed_exit_code = command.exit_code;
-
-    let (stdout, stderr) = if omit_details {
-        (
-            Default::default(),
-            command.std_streams.to_lossy_stderr().await,
-        )
-    } else {
-        let pair = command.std_streams.to_lossy().await;
-        (pair.stdout, pair.stderr)
-    };
-
-    let command_kind = command
-        .status
-        .execution_kind()
-        .map(|k| k.to_proto(omit_details));
-
-    buck2_data::CommandExecutionDetails {
-        cmd_stdout: stdout,
-        cmd_stderr: stderr,
-        command_kind,
-        signed_exit_code,
-        metadata: Some(command.timing.to_proto()),
-        additional_message: command.additional_message.clone(),
     }
 }

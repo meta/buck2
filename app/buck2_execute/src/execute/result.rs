@@ -31,6 +31,7 @@ use remote_execution::TActionResult2;
 use crate::artifact_value::ArtifactValue;
 use crate::execute::claim::Claim;
 use crate::execute::dep_file_digest::DepFileDigest;
+use crate::execute::kind::CommandDetail;
 use crate::execute::kind::CommandExecutionKind;
 use crate::execute::output::CommandStdStreams;
 use crate::execute::request::CommandExecutionOutput;
@@ -39,7 +40,7 @@ use crate::materialize::materializer::ReadLease;
 use crate::output_size::OutputSize;
 use crate::re::remote_action_result::ReMetadataTiming;
 
-pub fn command_execution_error_proto(
+fn command_execution_error_proto(
     stage: &str,
     error: &buck2_error::Error,
 ) -> buck2_data::command_execution::Error {
@@ -440,15 +441,41 @@ pub struct CommandExecutionReport {
     pub inline_environment_metadata: buck2_data::InlineCommandExecutionEnvironmentMetadata,
 }
 
+/// Whether a [`CommandExecutionReport`]'s proto carries the command's stdout.
+#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq)]
+pub enum IncludeStdout {
+    Always,
+    /// Only include stdout when the command did not succeed.
+    /// Note that a command can fail while the action or test owning it succeeds (an execution
+    /// rejected in favour of another, say). In such cases the stdout is still kept.
+    UnlessSucceeded,
+}
+
+/// How much a [`CommandExecutionReport`]'s proto says about the command itself; see
+/// [`CommandDetail`].
+#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq)]
+pub enum IncludeCommandDetail {
+    Always,
+    /// Only when the command did not succeed, as with [`IncludeStdout::UnlessSucceeded`].
+    UnlessSucceeded,
+}
+
+/// Whether a [`CommandExecutionReport`]'s proto carries the command's stderr.
+#[derive(Debug, Clone, Copy, Dupe, PartialEq, Eq)]
+pub enum IncludeStderr {
+    Always,
+    Never,
+}
+
 impl CommandExecutionReport {
     pub async fn to_command_execution_proto(
         &self,
-        omit_stdout: bool,
-        omit_stderr: bool,
-        omit_command_details: bool,
+        stdout: IncludeStdout,
+        stderr: IncludeStderr,
+        command_detail: IncludeCommandDetail,
     ) -> buck2_data::CommandExecution {
         let details = self
-            .to_command_execution_details_proto(omit_stdout, omit_stderr, omit_command_details)
+            .to_command_execution_details_proto(stdout, stderr, command_detail)
             .await;
 
         let status = match &self.status {
@@ -488,34 +515,33 @@ impl CommandExecutionReport {
 
     async fn to_command_execution_details_proto(
         &self,
-        omit_stdout: bool,
-        omit_stderr: bool,
-        omit_command_details: bool,
+        stdout: IncludeStdout,
+        stderr: IncludeStderr,
+        command_detail: IncludeCommandDetail,
     ) -> buck2_data::CommandExecutionDetails {
-        // If the top-level command failed then we don't want to omit any details. If it succeeded and
-        // so did this command (it could succeed while not having a success here if we have rejected
-        // executions), then we'll strip non-relevant stuff.
-        let omit_stdout =
-            omit_stdout && matches!(self.status, CommandExecutionStatus::Success { .. });
-
         let signed_exit_code = self.exit_code;
 
         let std_pair = self.std_streams.to_lossy().await;
-        let mut stdout = std_pair.stdout;
-        let mut stderr = std_pair.stderr;
-
-        if omit_stdout {
-            stdout = "".to_owned();
-        }
-
-        if omit_stderr {
-            stderr = "".to_owned();
-        }
+        let succeeded = matches!(self.status, CommandExecutionStatus::Success { .. });
+        let stdout = match stdout {
+            IncludeStdout::UnlessSucceeded if succeeded => String::new(),
+            IncludeStdout::Always | IncludeStdout::UnlessSucceeded => std_pair.stdout,
+        };
+        let stderr = match stderr {
+            IncludeStderr::Always => std_pair.stderr,
+            IncludeStderr::Never => String::new(),
+        };
+        let command_detail = match command_detail {
+            IncludeCommandDetail::UnlessSucceeded if succeeded => CommandDetail::Omitted,
+            IncludeCommandDetail::Always | IncludeCommandDetail::UnlessSucceeded => {
+                CommandDetail::Full
+            }
+        };
 
         let command_kind = self
             .status
             .execution_kind()
-            .map(|k| k.to_proto(omit_command_details));
+            .map(|k| k.to_proto(command_detail));
 
         buck2_data::CommandExecutionDetails {
             cmd_stdout: stdout,
@@ -699,7 +725,13 @@ mod tests {
     #[tokio::test]
     async fn test_to_command_execution_proto() {
         let report = make_simple_report();
-        let proto = report.to_command_execution_proto(false, false, false).await;
+        let proto = report
+            .to_command_execution_proto(
+                IncludeStdout::Always,
+                IncludeStderr::Always,
+                IncludeCommandDetail::Always,
+            )
+            .await;
         let expected_proto = make_simple_proto();
 
         assert_eq!(proto, expected_proto);
@@ -708,7 +740,13 @@ mod tests {
     #[tokio::test]
     async fn test_to_command_execution_proto_omit_stdout() {
         let report = make_simple_report();
-        let proto = report.to_command_execution_proto(true, false, false).await;
+        let proto = report
+            .to_command_execution_proto(
+                IncludeStdout::UnlessSucceeded,
+                IncludeStderr::Always,
+                IncludeCommandDetail::Always,
+            )
+            .await;
         let mut expected_proto = make_simple_proto();
 
         expected_proto.details.as_mut().unwrap().cmd_stdout = "".to_owned();
@@ -719,7 +757,13 @@ mod tests {
     #[tokio::test]
     async fn test_to_command_execution_proto_omit_stderr() {
         let report = make_simple_report();
-        let proto = report.to_command_execution_proto(false, true, false).await;
+        let proto = report
+            .to_command_execution_proto(
+                IncludeStdout::Always,
+                IncludeStderr::Never,
+                IncludeCommandDetail::Always,
+            )
+            .await;
         let mut expected_proto = make_simple_proto();
 
         expected_proto.details.as_mut().unwrap().cmd_stderr = "".to_owned();
@@ -730,7 +774,13 @@ mod tests {
     #[tokio::test]
     async fn test_to_command_execution_proto_omit_command_details() {
         let report = make_simple_report();
-        let proto = report.to_command_execution_proto(false, false, true).await;
+        let proto = report
+            .to_command_execution_proto(
+                IncludeStdout::Always,
+                IncludeStderr::Always,
+                IncludeCommandDetail::UnlessSucceeded,
+            )
+            .await;
         let mut expected_proto = make_simple_proto();
 
         expected_proto
@@ -747,6 +797,34 @@ mod tests {
                 },
             ),
         );
+
+        assert_eq!(proto, expected_proto);
+    }
+
+    #[tokio::test]
+    async fn test_to_command_execution_proto_keeps_everything_for_a_failed_command() {
+        let mut report = make_simple_report();
+        let CommandExecutionStatus::Success { execution_kind } = report.status else {
+            unreachable!()
+        };
+        report.status = CommandExecutionStatus::Failure {
+            execution_kind,
+            missing_materialized_inputs: false,
+        };
+        let proto = report
+            .to_command_execution_proto(
+                IncludeStdout::UnlessSucceeded,
+                IncludeStderr::Always,
+                IncludeCommandDetail::UnlessSucceeded,
+            )
+            .await;
+        let mut expected_proto = make_simple_proto();
+
+        expected_proto.status = Some(buck2_data::command_execution::Status::Failure(
+            buck2_data::command_execution::Failure {
+                missing_materialized_inputs: false,
+            },
+        ));
 
         assert_eq!(proto, expected_proto);
     }

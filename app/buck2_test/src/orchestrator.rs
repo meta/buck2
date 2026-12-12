@@ -109,6 +109,7 @@ use buck2_execute::execute::claim::MutexClaimManager;
 use buck2_execute::execute::command_executor::CommandExecutor;
 use buck2_execute::execute::environment_inheritance::ClientCodingAgentMetadata;
 use buck2_execute::execute::environment_inheritance::EnvironmentInheritance;
+use buck2_execute::execute::kind::CommandDetail;
 use buck2_execute::execute::kind::CommandExecutionKind;
 use buck2_execute::execute::manager::CommandExecutionManager;
 use buck2_execute::execute::prepared::NoOpCommandOptionalExecutor;
@@ -128,6 +129,9 @@ use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionReport;
 use buck2_execute::execute::result::CommandExecutionResult;
 use buck2_execute::execute::result::CommandExecutionStatus;
+use buck2_execute::execute::result::IncludeCommandDetail;
+use buck2_execute::execute::result::IncludeStderr;
+use buck2_execute::execute::result::IncludeStdout;
 use buck2_execute::execute::target::CommandExecutionTarget;
 use buck2_execute::materialize::materializer::HasMaterializer;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
@@ -674,7 +678,7 @@ impl<'a> BuckTestOrchestrator<'a> {
             start_time: timing.start_time,
             execution_time: timing.execution_time,
             execution_details: ExecutionDetails {
-                execution_kind: execution_kind.map(|k| k.to_proto(false)),
+                execution_kind: execution_kind.map(|k| k.to_proto(CommandDetail::Full)),
             },
             max_memory_used_bytes: timing.execution_stats.and_then(|s| s.memory_peak),
             command_execution,
@@ -1468,7 +1472,11 @@ impl BuckTestOrchestrator<'_> {
                             command_report: Some(
                                 result
                                     .report
-                                    .to_command_execution_proto(true, true, false)
+                                    .to_command_execution_proto(
+                                        IncludeStdout::UnlessSucceeded,
+                                        IncludeStderr::Never,
+                                        IncludeCommandDetail::Always,
+                                    )
                                     .await,
                             ),
                             command_host_sharing_requirements: host_sharing_requirements_to_grpc(
@@ -1539,7 +1547,11 @@ impl BuckTestOrchestrator<'_> {
                             command_report: Some(
                                 result
                                     .report
-                                    .to_command_execution_proto(true, true, false)
+                                    .to_command_execution_proto(
+                                        IncludeStdout::UnlessSucceeded,
+                                        IncludeStderr::Never,
+                                        IncludeCommandDetail::Always,
+                                    )
                                     .await,
                             ),
                             command_host_sharing_requirements: host_sharing_requirements_to_grpc(
@@ -1555,7 +1567,11 @@ impl BuckTestOrchestrator<'_> {
         let command_execution = Some(
             command_exec_result
                 .report
-                .to_command_execution_proto(false, false, false)
+                .to_command_execution_proto(
+                    IncludeStdout::Always,
+                    IncludeStderr::Always,
+                    IncludeCommandDetail::Always,
+                )
                 .await,
         );
 

@@ -19,35 +19,26 @@ use buck2_core::cells::CellResolver;
 use buck2_core::cells::cell_path::CellPath;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::package::PackageLabel;
+use buck2_error::internal_error;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileNameBuf;
+use buck2_hash::BuckMutSet;
 use buck2_hash::buck_mut_insertion_map;
 use buck2_interpreter::file_loader::LoadedModule;
-use buck2_interpreter::load_module::InterpreterCalculation;
+use buck2_interpreter::load_module::INTERPRETER_CALCULATION_IMPL;
 use buck2_interpreter::paths::module::StarlarkModulePath;
-use buck2_node::nodes::eval_result::EvaluationResult;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
-use buck2_query::query::graph::node::LabeledNode;
-use buck2_query::query::graph::node::NodeKey;
-use buck2_query::query::graph::successors::AsyncChildVisitor;
-use buck2_query::query::traversal::AsyncNodeLookup;
-use buck2_query::query::traversal::ChildVisitor;
-use buck2_query::query::traversal::async_depth_first_postorder_traversal;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
 use buck2_server_ctx::ctx::ServerCommandDiceContext;
 use buck2_server_ctx::partial_result_dispatcher::PartialResultDispatcher;
-use derive_more::Display;
 use dice::DiceComputations;
-use dice::LinearRecomputeDiceComputations;
 use dupe::Dupe;
-use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesOrdered;
 use itertools::Itertools;
-use ref_cast::RefCast;
 use serde::Serialize;
 use serde::Serializer;
 use serde::ser::SerializeMap;
@@ -63,96 +54,32 @@ enum AuditIncludesError {
     InvalidPath(CellPath),
 }
 
-async fn get_transitive_includes(
-    ctx: &mut DiceComputations<'_>,
-    load_result: &EvaluationResult,
-) -> buck2_error::Result<Vec<ImportPath>> {
-    // We define a simple graph of LoadedModules to traverse.
-    #[derive(Clone, Dupe)]
-    struct Node(LoadedModule);
-
-    impl Node {
-        fn import_path(&self) -> &ImportPath {
-            self.0
-                .path()
-                .unpack_load_file()
-                .expect("only visit imports so only bzl files are expected")
+/// Adds `module` to `includes`, after the files that it loads. `seen` holds every file the walk
+/// has reached, so each file is added once.
+fn collect_includes(
+    module: &LoadedModule,
+    seen: &mut BuckMutSet<ImportPath>,
+    includes: &mut Vec<ImportPath>,
+) -> buck2_error::Result<()> {
+    let path = match module.path() {
+        StarlarkModulePath::LoadFile(path)
+        | StarlarkModulePath::JsonFile(path)
+        | StarlarkModulePath::TomlFile(path) => path,
+        StarlarkModulePath::BxlFile(path) => {
+            return Err(internal_error!("a load gave the bxl file `{path}`"));
         }
-    }
-
-    #[derive(Display, Debug, Hash, Eq, PartialEq, Clone, RefCast)]
-    #[repr(transparent)]
-    struct NodeRef(ImportPath);
-
-    impl NodeKey for NodeRef {}
-
-    impl LabeledNode for Node {
-        type Key = NodeRef;
-
-        fn node_key(&self) -> &NodeRef {
-            NodeRef::ref_cast(self.import_path())
-        }
-    }
-
-    struct Lookup<'a, 'd> {
-        ctx: LinearRecomputeDiceComputations<'a, 'd>,
-    }
-
-    #[async_trait]
-    impl AsyncNodeLookup<Node> for Lookup<'_, '_> {
-        async fn get(&self, label: &NodeRef) -> buck2_error::Result<Node> {
-            Ok(Node(
-                self.ctx
-                    .get()
-                    .get_loaded_module(StarlarkModulePath::LoadFile(&label.0))
-                    .await?
-                    .dupe(),
-            ))
-        }
-    }
-
-    let mut imports: Vec<ImportPath> = Vec::new();
-    struct Delegate;
-
-    let visit = |target: Node| {
-        imports.push(target.import_path().clone());
-        Ok(())
     };
-
-    impl AsyncChildVisitor<Node> for Delegate {
-        async fn for_each_child(
-            &self,
-            target: &Node,
-            mut func: impl ChildVisitor<Node>,
-        ) -> buck2_error::Result<()> {
-            for import in target.0.imports() {
-                func.visit(&NodeRef(import.clone()))?;
-            }
-            Ok(())
-        }
+    if !seen.insert(path.clone()) {
+        return Ok(());
     }
 
-    ctx.with_linear_recompute(|ctx| {
-        async move {
-            let lookup = Lookup { ctx };
-
-            async_depth_first_postorder_traversal(
-                &lookup,
-                load_result
-                    .imports()
-                    .iter()
-                    .map(NodeRef::ref_cast)
-                    .collect::<Vec<_>>(),
-                Delegate,
-                visit,
-                false, // allow_partial_graph
-            )
-            .await
-        }
-        .boxed()
-    })
-    .await?;
-    Ok(imports)
+    module
+        .loaded_modules()
+        .map
+        .values()
+        .try_for_each(|loaded| collect_includes(loaded, seen, includes))?;
+    includes.push(path.clone());
+    Ok(())
 }
 
 async fn load_and_collect_includes(
@@ -163,7 +90,7 @@ async fn load_and_collect_includes(
         .parent()
         .ok_or_else(|| AuditIncludesError::InvalidPath(*path))?;
     let package = PackageLabel::from_cell_path(parent)?;
-    let load_result = ctx.get_interpreter_results(package).await?;
+    let load_result = ctx.get_interpreter_results(package.dupe()).await?;
 
     let buildfile_name = load_result.buildfile_path().filename();
     if buildfile_name
@@ -177,7 +104,17 @@ async fn load_and_collect_includes(
         );
     }
 
-    get_transitive_includes(ctx, load_result).await
+    let module_deps = INTERPRETER_CALCULATION_IMPL
+        .get()?
+        .get_module_deps(ctx, package)
+        .await?;
+    let mut includes = Vec::new();
+    let mut seen = BuckMutSet::default();
+    module_deps
+        .0
+        .iter()
+        .try_for_each(|module| collect_includes(module, &mut seen, &mut includes))?;
+    Ok(includes)
 }
 
 fn resolve_path(

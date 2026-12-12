@@ -53,13 +53,6 @@ impl Equivalent<OwnedStarlarkModulePath> for StarlarkModulePath<'_> {
 }
 
 impl<'a> StarlarkModulePath<'a> {
-    pub fn unpack_load_file(&self) -> Option<&'a ImportPath> {
-        match self {
-            Self::LoadFile(p) => Some(p),
-            _ => None,
-        }
-    }
-
     pub fn path(&self) -> &CellPath {
         match self {
             StarlarkModulePath::LoadFile(l) => l.path(),

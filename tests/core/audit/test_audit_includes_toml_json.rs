@@ -10,18 +10,24 @@
 
 use buck2_e2e::prelude::*;
 
-/// Records a bug (T297546142): each package's build file loads a `.bzl` file that loads a data
-/// file which is not valid Starlark, and `audit includes` fails because it evaluates the data
-/// file as Starlark.
+/// Each package's build file loads a `.bzl` file that loads a data file which is not valid
+/// Starlark.
 #[buck_test]
-async fn test_audit_includes_toml_json(buck: &Buck) {
-    for data_file in ["toml/config.toml", "json/config.json"] {
-        let package = data_file.split('/').next().expect("has a package");
-        buck.audit(&["includes", "--json", &format!("{package}/TARGETS.fixture")])
-            .await
-            .expect_failure()
-            .assert_stderr_matches(&format!(
-                "Error evaluating module: .root//{data_file}.*Variable .true. not found"
-            ));
+async fn test_audit_includes_toml_json(buck: &Buck) -> anyhow::Result<()> {
+    for (package, expected) in [
+        ("toml", ["config.toml", "prelude.bzl", "uses_toml.bzl"]),
+        ("json", ["config.json", "prelude.bzl", "uses_json.bzl"]),
+    ] {
+        let output = buck
+            .audit(&["includes", "--json", &format!("{package}/TARGETS.fixture")])
+            .await?;
+        let paths: Vec<String> = serde_json::from_str(&output.stdout)?;
+        let mut names: Vec<&str> = paths
+            .iter()
+            .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(path))
+            .collect();
+        names.sort();
+        assert_eq!(names, expected, "{package}/TARGETS.fixture");
     }
+    Ok(())
 }

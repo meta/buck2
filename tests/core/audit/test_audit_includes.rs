@@ -63,7 +63,6 @@ async fn test_audit_includes(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()>
 }
 
 /// `order/TARGETS.fixture` loads `alpha.bzl` and then `zeta.bzl`, and both load `shared.bzl`.
-/// Records today's order: the command lists the build file's own loads last to first.
 #[buck_test]
 async fn test_audit_includes_order(buck: &Buck) -> anyhow::Result<()> {
     let output = buck
@@ -77,8 +76,8 @@ async fn test_audit_includes_order(buck: &Buck) -> anyhow::Result<()> {
         .collect();
     assert_eq!(
         names,
-        ["shared.bzl", "zeta.bzl", "alpha.bzl"],
-        "each file once, after the files it loads, and the build file's loads last to first"
+        ["shared.bzl", "alpha.bzl", "zeta.bzl"],
+        "each file once, after the files it loads, in the order of the load statements"
     );
     Ok(())
 }

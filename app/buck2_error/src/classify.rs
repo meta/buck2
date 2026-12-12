@@ -226,6 +226,10 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::IoWindowsNoSystemResources => rank!(environment),
         ErrorTag::RePermissionDenied => rank!(environment),
         ErrorTag::ReUserBadCerts => rank!(environment),
+        // Typically the RE scheduler rejecting an action it has no workers or quota for.
+        ErrorTag::ReInvalidArgument => rank!(environment),
+        // Typically an RE service has no hosts to route to, or it reset the connection.
+        ErrorTag::ReUnavailable => rank!(environment),
         ErrorTag::EPerm => rank!(environment),
         ErrorTag::IoPermissionDenied => rank!(environment),
         ErrorTag::IoStorageFull => rank!(environment).root_cause(),
@@ -287,7 +291,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ReUnknownTcode => rank!(tier0),
         ErrorTag::ReCancelled => rank!(tier0),
         ErrorTag::ReUnknown => rank!(tier0),
-        ErrorTag::ReInvalidArgument => rank!(tier0),
         // This must outrank ReNotFound, which is otherwise always an infra error.
         ErrorTag::DeclaredArtifactNotFound => rank!(input),
         ErrorTag::ReNotFound => rank!(tier0),
@@ -296,7 +299,6 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::ReOutOfRange => rank!(tier0),
         ErrorTag::ReUnimplemented => rank!(tier0),
         ErrorTag::ReInternal => rank!(tier0),
-        ErrorTag::ReUnavailable => rank!(tier0),
         ErrorTag::ReDataLoss => rank!(tier0),
         ErrorTag::ReUnauthenticated => rank!(tier0),
         ErrorTag::ReCasArtifactWrongNumberOfInputs => rank!(tier0),

@@ -31,21 +31,54 @@ unsafe extern "C" {
     fn __rdl_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8;
 }
 
+/// The allocator entry points the fallbacks forward to. Every module that links
+/// this crate carries a weak copy, and the dynamic loader binds them all to the
+/// first one, the executable's in a Rust program, where it names the program's
+/// allocator even when a `#[global_allocator]` defines it with hidden visibility.
+#[repr(C)]
+pub struct AllocatorTable {
+    alloc: unsafe fn(usize, usize) -> *mut u8,
+    dealloc: unsafe fn(*mut u8, usize, usize),
+    realloc: unsafe fn(*mut u8, usize, usize, usize) -> *mut u8,
+    alloc_zeroed: unsafe fn(usize, usize) -> *mut u8,
+}
+
+#[rustc_std_internal_symbol]
+#[linkage = "weak"]
+pub static BUCK2_WEAK_ALLOCATOR_TABLE: AllocatorTable = AllocatorTable {
+    alloc: __rust_alloc,
+    dealloc: __rust_dealloc,
+    realloc: __rust_realloc,
+    alloc_zeroed: __rust_alloc_zeroed,
+};
+
 #[rustc_std_internal_symbol]
 #[linkage = "weak"]
 pub unsafe fn __rust_alloc(size: usize, align: usize) -> *mut u8 {
+    let program = BUCK2_WEAK_ALLOCATOR_TABLE.alloc;
+    if program as *const () != __rust_alloc as *const () {
+        return unsafe { program(size, align) };
+    }
     unsafe { __rdl_alloc(size, align) }
 }
 
 #[rustc_std_internal_symbol]
 #[linkage = "weak"]
 pub unsafe fn __rust_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    let program = BUCK2_WEAK_ALLOCATOR_TABLE.alloc_zeroed;
+    if program as *const () != __rust_alloc_zeroed as *const () {
+        return unsafe { program(size, align) };
+    }
     unsafe { __rdl_alloc_zeroed(size, align) }
 }
 
 #[rustc_std_internal_symbol]
 #[linkage = "weak"]
 pub unsafe fn __rust_dealloc(ptr: *mut u8, size: usize, align: usize) {
+    let program = BUCK2_WEAK_ALLOCATOR_TABLE.dealloc;
+    if program as *const () != __rust_dealloc as *const () {
+        return unsafe { program(ptr, size, align) };
+    }
     unsafe { __rdl_dealloc(ptr, size, align) }
 }
 
@@ -57,6 +90,10 @@ pub unsafe fn __rust_realloc(
     align: usize,
     new_size: usize,
 ) -> *mut u8 {
+    let program = BUCK2_WEAK_ALLOCATOR_TABLE.realloc;
+    if program as *const () != __rust_realloc as *const () {
+        return unsafe { program(ptr, old_size, align, new_size) };
+    }
     unsafe { __rdl_realloc(ptr, old_size, align, new_size) }
 }
 

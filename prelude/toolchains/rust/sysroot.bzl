@@ -431,9 +431,15 @@ def prebuilt_sysroot_rust_toolchain(
         name = allocator_shim[1:],
         crate = "sysroot_allocator_shim",
         edition = "2024",
+        link_whole = True,
         mapped_srcs = {"prelude//rust/tools:allocator_shim.rs": "lib.rs"},
         preferred_linkage = "static",
-        rustc_flags = ["-Ainternal_features"],
+        rustc_flags = [
+            "-Ainternal_features",
+            "-Copt-level=3",
+            "-Cdebug-assertions=off",
+            "-Coverflow-checks=off",
+        ],
         _rust_toolchain = bootstrap,
     )
 

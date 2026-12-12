@@ -267,7 +267,12 @@ def create_jar_artifact_kotlincd(
         incremental_state_dir = incremental_state_dir,
         language_version = language_version,
         source_only_abi_applicability_classpath = source_only_abi_applicability_classpath,
-        library_ksp_options = _ksp_options(kotlin_toolchain.library_ksp_options, annotation_processor_properties),
+        library_ksp_options = _ksp_options(
+            kotlin_toolchain.library_ksp_options,
+            annotation_processor_properties,
+            qualified_name = base_qualified_name(label),
+            sampled_by_processor = kotlin_toolchain.sampled_library_ksp_options,
+        ),
     )
 
     library_command_builder = command_builder(
@@ -593,15 +598,34 @@ def _encode_kotlin_extra_params(
         **optional_params,
     )
 
-def _ksp_options(by_processor: dict[str, list[str]], annotation_processor_properties: AnnotationProcessorProperties) -> list[str]:
-    """The toolchain's KSP options (`source_only_abi_ksp_options` or `library_ksp_options`) for the
-    processors this target runs."""
-    if not by_processor:
+def _in_ksp_options_sample(processor: str, qualified_name: str, per_mille: int) -> bool:
+    # The `ksp_options_sample_v1:<processor>:` salt keeps each processor's cohort independent of
+    # the others and of the JIT/AOT/Kosabi A/B splits. To recompute offline:
+    # `Math.floorMod(("ksp_options_sample_v1:" + processor + ":" + "cell//path:name").hashCode(), 1000) < per_mille`.
+    if per_mille <= 0:
+        return False
+    if per_mille >= 1000:
+        return True
+    return hash("ksp_options_sample_v1:" + processor + ":" + qualified_name.split("[")[0]) % 1000 < per_mille
+
+def _ksp_options(
+    by_processor: dict[str, list[str]],
+    annotation_processor_properties: AnnotationProcessorProperties,
+    qualified_name: str | None = None,
+    sampled_by_processor: dict[str, (int, list[str])] | None = None,
+) -> list[str]:
+    """The toolchain's KSP options (`source_only_abi_ksp_options` or `library_ksp_options`, plus
+    any in-sample `sampled_library_ksp_options`) for the processors this target runs."""
+    if not by_processor and not sampled_by_processor:
         return []
     options = []
     for annotation_processor in annotation_processor_properties.annotation_processors:
         for name in annotation_processor.processors:
             options.extend(by_processor.get(name, []))
+            if sampled_by_processor != None and qualified_name != None and name in sampled_by_processor:
+                per_mille, sampled_options = sampled_by_processor[name]
+                if _in_ksp_options_sample(name, qualified_name, per_mille):
+                    options.extend(sampled_options)
     return options
 
 def _command_builder(

@@ -86,6 +86,10 @@ KotlinToolchainInfo = provider(
         "rokoko_kosabi_target_prefixes": provider_field(list[str], default = []),
         "rokoko_kosabi_targets": provider_field(list[str], default = []),
         "rokoko_stubgen_so": provider_field(typing.Any, default = None),
+        # Optional sampled library KSP options (`processor -> (per_mille, options)`): given only to
+        # targets whose deterministic label hash falls in `[0, per_mille)` mod 1000. Kept separate
+        # from `library_ksp_options` so manual options still reach out-of-sample targets.
+        "sampled_library_ksp_options": provider_field(dict[str, (int, list[str])], default = {}),
         "semanticdb_kotlinc": provider_field(typing.Any, default = None),
         "semanticdb_sourceroot": provider_field(typing.Any, default = None),
         # KSP processor name (`KSP:<provider class>`) -> `option=value` pairs given to KSP only in the

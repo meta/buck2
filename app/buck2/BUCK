@@ -100,9 +100,7 @@ buck_rust_binary(
     name = "buck2-bin",
     srcs = ["bin/buck2.rs"],
     allow_cache_upload = True,
-    crate = "buck2",
-    crate_root = "bin/buck2.rs",
-    env = {
+    compile_env = {
         # This is only set for release builds.
         "BUCK2_RELEASE_TIMESTAMP": read_config("buck", "release_timestamp", ""),
         # This config value is set by the upload script, and controls the output of `--version`. We
@@ -112,6 +110,8 @@ buck_rust_binary(
         # This config value is set by the upload script, and controls the output of `--internal-version` on windows
         "BUCK2_WIN_INTERNAL_VERSION": read_config("buck", "win_internal_version", ""),
     },
+    crate = "buck2",
+    crate_root = "bin/buck2.rs",
     # @oss-disable[end= ]: linker_flags = buck2_bin_linker_flags(),
     # @oss-disable[end= ]: pgo = "//buck2/facebook/pgo:pgo",
     rustc_flags = (["--cfg=buck2_memfrag"] if _memfrag else [])

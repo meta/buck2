@@ -10,13 +10,13 @@
 
 use buck2_e2e::prelude::*;
 
-/// Records a bug (T297546142): `audit starlark module` evaluates a data file as Starlark.
+/// Neither data file is valid Starlark.
 #[buck_test]
-async fn test_audit_starlark_module_data_file(buck: &Buck) {
+async fn test_audit_starlark_module_data_file(buck: &Buck) -> anyhow::Result<()> {
     for data_file in ["data.toml", "data.json"] {
         buck.audit(&["starlark", "module", &format!("root//:{data_file}")])
-            .await
-            .expect_failure()
-            .assert_stderr_matches("Variable .true. not found");
+            .await?
+            .assert_stdout_matches(&format!("root//{data_file}.*Imports:.*enabled"));
     }
+    Ok(())
 }

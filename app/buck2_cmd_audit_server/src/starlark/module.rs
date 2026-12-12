@@ -19,7 +19,6 @@ use buck2_interpreter::load_module::InterpreterCalculation;
 use buck2_interpreter::parse_import::ParseImportOptions;
 use buck2_interpreter::parse_import::RelativeImports;
 use buck2_interpreter::parse_import::parse_import_with_config;
-use buck2_interpreter::paths::module::StarlarkModulePath;
 use buck2_server_ctx::ctx::ServerCommandContextTrait;
 use buck2_server_ctx::ctx::ServerCommandDiceContext;
 use buck2_server_ctx::partial_result_dispatcher::PartialResultDispatcher;
@@ -58,7 +57,7 @@ pub(crate) async fn server_execute(
 
             let loaded_module = dice_ctx
                 .ctx()
-                .get_loaded_module(StarlarkModulePath::LoadFile(&import_path))
+                .get_loaded_module_from_import_path(&import_path)
                 .await?;
 
             let mut stdout = stdout.as_writer();

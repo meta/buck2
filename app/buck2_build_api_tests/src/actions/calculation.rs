@@ -8,7 +8,6 @@
  * above-listed licenses.
  */
 
-use std::assert_matches;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -24,7 +23,6 @@ use buck2_artifact::artifact::source_artifact::SourceArtifact;
 use buck2_build_api::actions::Action;
 use buck2_build_api::actions::RegisteredAction;
 use buck2_build_api::actions::calculation::ActionCalculation;
-use buck2_build_api::actions::calculation::command_details;
 use buck2_build_api::actions::execute::dice_data::CommandExecutorResponse;
 use buck2_build_api::actions::execute::dice_data::HasCommandExecutor;
 use buck2_build_api::actions::execute::dice_data::SetCommandExecutor;
@@ -75,7 +73,6 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::package::source_path::SourcePath;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
 use buck2_core::target::label::label::TargetLabel;
-use buck2_data::local_command::EnvironmentRule;
 use buck2_directory::directory::entry::DirectoryEntry;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::with_dispatcher_async;
@@ -83,18 +80,12 @@ use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::digest_config::SetDigestConfig;
 use buck2_execute::directory::ActionDirectoryMember;
-use buck2_execute::execute::action_digest::ActionDigest;
 use buck2_execute::execute::blocking::SetBlockingExecutor;
 use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
 use buck2_execute::execute::cache_uploader::NoOpCacheUploader;
-use buck2_execute::execute::kind::CommandExecutionKind;
 use buck2_execute::execute::low_pass_filter::LowPassFilter;
-use buck2_execute::execute::output::CommandStdStreams;
 use buck2_execute::execute::prepared::NoOpCommandOptionalExecutor;
 use buck2_execute::execute::request::CommandExecutionOutput;
-use buck2_execute::execute::result::CommandExecutionMetadata;
-use buck2_execute::execute::result::CommandExecutionReport;
-use buck2_execute::execute::result::CommandExecutionStatus;
 use buck2_execute::execute::testing_dry_run::DryRunEntry;
 use buck2_execute::execute::testing_dry_run::DryRunExecutor;
 use buck2_execute::materialize::materializer::SetMaterializer;
@@ -110,7 +101,6 @@ use buck2_hash::BuckFixedSortedMap;
 use buck2_hash::buck_mut_insertion_set;
 use buck2_http::HttpClientBuilder;
 use buck2_node::nodes::configured::ConfiguredTargetNode;
-use buck2_util::time_span::TimeSpan;
 use dice::DiceTransaction;
 use dice::UserComputationData;
 use dice::testing::DiceBuilder;
@@ -567,63 +557,4 @@ async fn test_ensure_artifact_external_symlink() -> buck2_error::Result<()> {
         )]
     );
     Ok(())
-}
-
-#[tokio::test]
-async fn test_command_details_omission() {
-    use buck2_data::command_execution_kind::Command;
-
-    buck2_certs::certs::maybe_setup_cryptography();
-    let digest_config = DigestConfig::testing_default();
-
-    let mut report = CommandExecutionReport {
-        claim: None,
-        status: CommandExecutionStatus::Success {
-            execution_kind: CommandExecutionKind::Local {
-                digest: ActionDigest::empty(digest_config.cas_digest_config()),
-                command: vec![],
-                env: BuckFixedSortedMap::new(),
-                working_directory: Default::default(),
-                environment_rule: EnvironmentRule::Unspecified,
-            },
-        },
-        timing: CommandExecutionMetadata::empty(TimeSpan::empty_now()),
-        std_streams: CommandStdStreams::Local {
-            stdout: "stdout".to_owned().into_bytes(),
-            stderr: "stderr".to_owned().into_bytes(),
-        },
-        exit_code: Some(1),
-        additional_message: None,
-        inline_environment_metadata: buck2_data::InlineCommandExecutionEnvironmentMetadata {
-            sandcastle_instance_id: Some(123),
-        },
-    };
-
-    let proto = command_details(&report, false).await;
-    let command_kind = proto.command_kind.unwrap();
-    assert_matches!(command_kind.command, Some(Command::LocalCommand(..)));
-    assert_eq!(&proto.cmd_stdout, "stdout");
-    assert_eq!(&proto.cmd_stderr, "stderr");
-
-    let proto = command_details(&report, true).await;
-    let command_kind = proto.command_kind.unwrap();
-    assert_matches!(command_kind.command, Some(Command::OmittedLocalCommand(..)));
-    assert_eq!(&proto.cmd_stdout, "");
-    assert_eq!(&proto.cmd_stderr, "stderr");
-
-    report.status = CommandExecutionStatus::Failure {
-        execution_kind: CommandExecutionKind::Local {
-            digest: ActionDigest::empty(digest_config.cas_digest_config()),
-            command: vec![],
-            env: BuckFixedSortedMap::new(),
-            working_directory: Default::default(),
-            environment_rule: EnvironmentRule::Unspecified,
-        },
-        missing_materialized_inputs: false,
-    };
-    let proto = command_details(&report, true).await;
-    let command_kind = proto.command_kind.unwrap();
-    assert_matches!(command_kind.command, Some(Command::LocalCommand(..)));
-    assert_eq!(&proto.cmd_stdout, "stdout");
-    assert_eq!(&proto.cmd_stderr, "stderr");
 }

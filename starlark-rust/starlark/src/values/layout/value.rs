@@ -137,6 +137,9 @@ impl Default for Value<'_> {
 
 impl Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_cycle_free_leaf() {
+            return Display::fmt(self.get_ref().as_display(), f);
+        }
         match repr_stack_push(*self) {
             Ok(_guard) => {
                 // We want to reuse Display for `repr`, so that means that
@@ -317,6 +320,16 @@ impl<'v> Value<'v> {
     #[inline]
     pub fn is_none(self) -> bool {
         self.ptr_eq(Value::new_none())
+    }
+
+    /// Whether the value is known, without a virtual call, to hold no other values. Such a value
+    /// cannot be part of a cycle, so `repr`, `str` and JSON skip their cycle guards for it.
+    #[inline]
+    fn is_cycle_free_leaf(self) -> bool {
+        self.unpack_inline_int().is_some()
+            || self.is_str()
+            || self.is_none()
+            || self.unpack_bool().is_some()
     }
 
     /// Obtain the underlying numerical value, if it is one.
@@ -925,6 +938,12 @@ impl<'v> Value<'v> {
 
     /// `repr(x)`.
     pub fn collect_repr(self, collector: &mut String) {
+        if let Some(int) = self.unpack_inline_int() {
+            return int.push_decimal(collector);
+        }
+        if self.is_cycle_free_leaf() {
+            return self.get_ref().collect_repr(collector);
+        }
         match repr_stack_push(self) {
             Ok(_guard) => {
                 self.get_ref().collect_repr(collector);
@@ -941,6 +960,12 @@ impl<'v> Value<'v> {
         if let Some(s) = self.unpack_starlark_str() {
             collector.push_str(s.as_str());
             return;
+        }
+        if let Some(int) = self.unpack_inline_int() {
+            return int.push_decimal(collector);
+        }
+        if self.is_cycle_free_leaf() {
+            return self.get_ref().collect_str(collector);
         }
         match repr_stack_push(self) {
             Ok(_guard) => {
@@ -1150,6 +1175,9 @@ impl<'v> Serialize for Value<'v> {
     where
         S: Serializer,
     {
+        if self.is_cycle_free_leaf() {
+            return erased_serde::serialize(self.get_ref().as_serialize(), s);
+        }
         match json_stack_push(*self) {
             Ok(_guard) => erased_serde::serialize(self.get_ref().as_serialize(), s),
             Err(e) => Err(serde::ser::Error::custom(match e {

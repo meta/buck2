@@ -17,6 +17,30 @@
 
 //! Reuse string allocation.
 
+use std::cell::Cell;
+
+thread_local! {
+    static SCRATCH: Cell<String> = const { Cell::new(String::new()) };
+}
+
+/// A scratch buffer larger than this is dropped instead of kept for the thread.
+const MAX_KEPT_SCRATCH: usize = 64 * 1024;
+
+/// Run `f` on an empty buffer that keeps its capacity between calls on this thread, for code
+/// with no [`StringPool`] at hand. A nested call gets a fresh buffer.
+#[inline]
+pub(crate) fn with_scratch_string<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    SCRATCH.with(|scratch| {
+        let mut buffer = scratch.take();
+        let result = f(&mut buffer);
+        if buffer.capacity() <= MAX_KEPT_SCRATCH {
+            buffer.clear();
+            scratch.set(buffer);
+        }
+        result
+    })
+}
+
 /// Pool of strings.
 #[derive(Default, Debug)]
 pub(crate) struct StringPool {

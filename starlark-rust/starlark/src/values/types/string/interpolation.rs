@@ -230,9 +230,7 @@ pub(crate) fn percent(format: &str, value: Value) -> crate::Result<String> {
             Some(PercentSFormat::Dec) => {
                 let value = next_value()?;
                 match value.unpack_num() {
-                    Some(NumRef::Int(StarlarkIntRef::Small(v))) => {
-                        write!(res, "{}", v.to_i32()).unwrap()
-                    }
+                    Some(NumRef::Int(StarlarkIntRef::Small(v))) => v.push_decimal(&mut res),
                     Some(NumRef::Int(StarlarkIntRef::Big(v))) => {
                         write!(res, "{}", v.get()).unwrap()
                     }

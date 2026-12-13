@@ -286,13 +286,17 @@ impl<'v> StarlarkValue<'v> for Range {
     }
 
     unsafe fn iter_next(this: &Self, index: usize, heap: Heap<'v>) -> Option<Value<'v>> {
-        let rem_range = this.rem_range_at_iter(index)?;
-
-        if !rem_range.is_non_empty() {
-            return None;
+        // `index` is below the length, which fits `i32`, on every call that yields; anything
+        // larger is past the end. That bound keeps the `i64` product below from overflowing.
+        let index = u32::try_from(index).ok()? as i64;
+        let step = this.step.get() as i64;
+        let item = this.start as i64 + index * step;
+        let stop = this.stop as i64;
+        if (step > 0 && item < stop) || (step < 0 && item > stop) {
+            Some(heap.alloc(item as i32).to_value())
+        } else {
+            None
         }
-
-        Some(heap.alloc(rem_range.start).to_value())
     }
 
     unsafe fn iter_size_hint(this: &Self, index: usize) -> (usize, Option<usize>) {

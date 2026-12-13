@@ -25,6 +25,7 @@ use starlark_syntax::fast_string::StrIndices;
 use starlark_syntax::fast_string::convert_str_indices;
 
 use crate as starlark;
+use crate::collections::string_pool::with_scratch_string;
 use crate::environment::MemberTable;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
@@ -45,6 +46,29 @@ use crate::values::types::int::view::IntView;
 use crate::values::types::string::iter::iterate_chars;
 use crate::values::types::string::iter::iterate_codepoints;
 use crate::values::typing::iter::StarlarkIter;
+
+/// An iterator known to yield `len` more items, which lets a list of them be allocated at its
+/// final size without collecting them first.
+struct ExactLen<I> {
+    iter: I,
+    len: usize,
+}
+
+impl<I: Iterator> Iterator for ExactLen<I> {
+    type Item = I::Item;
+
+    #[inline]
+    fn next(&mut self) -> Option<I::Item> {
+        let item = self.iter.next()?;
+        self.len = self.len.saturating_sub(1);
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
 
 // This does not exists in rust, split would cut the string incorrectly and
 // split_whitespace cannot take a n parameter.
@@ -711,17 +735,17 @@ pub(crate) static STRING_METHODS: MemberTable<StarlarkStr> = {
                             cmp::max(s1.len(), s2.len()).saturating_mul(n - 2),
                             MAX_GUESS,
                         );
-                        let mut r = String::with_capacity(
-                            s1.len() + s2.len() + this.len() * (n - 1) + guess + 20,
-                        );
-                        r.push_str(s1);
-                        r.push_str(this);
-                        r.push_str(s2);
-                        for x in it {
+                        with_scratch_string(|r| {
+                            r.reserve(s1.len() + s2.len() + this.len() * (n - 1) + guess + 20);
+                            r.push_str(s1);
                             r.push_str(this);
-                            r.push_str(as_str(x)?.as_str());
-                        }
-                        Ok(heap.alloc_str(&r))
+                            r.push_str(s2);
+                            for x in it {
+                                r.push_str(this);
+                                r.push_str(as_str(x)?.as_str());
+                            }
+                            Ok(heap.alloc_str(r))
+                        })
                     }
                 }
             }
@@ -1111,14 +1135,13 @@ pub(crate) static STRING_METHODS: MemberTable<StarlarkStr> = {
                     // Since it is one byte, given how UTF8 works, all the resultant slices must be UTF8 too.
                     let b = sep.as_bytes()[0];
                     let count = fast_string::count_matches_byte(this, b);
-                    let mut res = Vec::with_capacity(count + 1);
-                    res.extend(
-                        this.as_bytes()
-                            .split(|x| *x == b)
+                    heap.alloc(AllocList(ExactLen {
+                        iter: this
+                            .as_bytes()
+                            .split(move |x| *x == b)
                             .map(|x| unsafe { std::str::from_utf8_unchecked(x) }),
-                    );
-                    debug_assert_eq!(res.len(), count + 1);
-                    heap.alloc(AllocList(res))
+                        len: count + 1,
+                    }))
                 } else {
                     heap.alloc(AllocList(this.split(sep)))
                 }

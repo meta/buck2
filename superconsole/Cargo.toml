@@ -13,7 +13,7 @@ keywords = ["TUI"]
 categories = ["command-line-interface"]
 
 [dependencies]
-anstyle-parse = "1.0.0"
+anstyle-parse = "1.0.1"
 bytes = "1.12.2"
 crossbeam-channel = "0.5.17"
 crossterm = { version = "0.29", features = ["serde"] }

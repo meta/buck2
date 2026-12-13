@@ -25,7 +25,7 @@ test = false
 
 [dependencies]
 annotate-snippets = "0.12.17"
-anstyle-parse = "1.0.0"
+anstyle-parse = "1.0.1"
 anyhow = "1.0.105"
 anymap3 = "1.1.0"
 arc-swap = { version = "1.9.4", features = ["weak"] }

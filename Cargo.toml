@@ -517,7 +517,7 @@ strsim = "0.11.1"
 strum = { version = "0.28.0", features = ["derive"] }
 superconsole = { version = "0.3.0", path = "superconsole" }
 syn = { version = "3.0.10", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
-sync_wrapper = "1.0.2"
+sync_wrapper = "1.0.3"
 sys-info = "0.9.1"
 sysinfo = { version = "0.40.1", features = ["system"], default-features = false }
 take_mut = "0.2"

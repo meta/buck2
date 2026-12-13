@@ -129,7 +129,7 @@ libfuzzer-sys = "0.4.13"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }
 linkme = "0.3.38"
 log = { version = "0.4.35", features = ["kv_unstable", "kv_unstable_std"] }
-logos = "0.16.1"
+logos = "0.16.2"
 lru = { version = "0.19.0", default-features = false }
 lsp-server = "0.10.0"
 lsp-types = "0.97"

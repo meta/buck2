@@ -49,7 +49,7 @@ bstr = { version = "1.13.1", features = ["serde", "std", "unicode"] }
 buck-resources = "1"
 bumpalo = { version = "3.20.3", features = ["allocator_api", "collections"] }
 bytemuck = { version = "1.25", features = ["const_zeroed", "derive", "min_const_generics", "must_cast", "nightly_portable_simd", "nightly_stdsimd"] }
-byteorder = "1.5"
+byteorder = "1.5.1"
 bytes = { version = "1.12.2", features = ["serde"] }
 bytesize = "2.7.0"
 chrono = { version = "0.4.45", features = ["clock", "serde", "std"], default-features = false }

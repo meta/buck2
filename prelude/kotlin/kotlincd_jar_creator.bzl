@@ -47,6 +47,7 @@ load(
     "get_source_only_abi_jars",
     "prepare_cd_exe",
     "prepare_final_jar",
+    "select_small_action_jvm_args",
     "setup_dep_files",
 )
 load(
@@ -706,23 +707,21 @@ def _encode_kotlin_command(
         incremental_metadata_ignored_inputs_tag = incremental_metadata_ignored_inputs_tag,
     )
 
-def _is_small_compile(
+def _kotlincd_small_action_jvm_args(
+    qualified_name: str,
     srcs: list[Artifact],
-    max_srcs: int,
-    allowed_src_archives: list[str],
-) -> bool:
-    if len(srcs) > max_srcs:
-        return False
-    for src in srcs:
-        # A source archive can hold any number of files unless the toolchain marks it small.
-        if src.extension in (".srcjar", ".zip", ".jar") and src.basename not in allowed_src_archives:
-            return False
-    return True
-
-def _in_jit_ab_arm(qualified_name: str, percent: int) -> bool:
-    # The `kotlincd_jit:` salt keeps this split independent of `in_aot_cache_arm`. To recompute the arm offline:
-    # `Math.floorMod(("kotlincd_jit:" + "cell//path:name").hashCode(), 100) < percent`.
-    return hash("kotlincd_jit:" + qualified_name.split("[")[0]) % 100 < percent
+    kotlin_toolchain: KotlinToolchainInfo,
+) -> list[str]:
+    return select_small_action_jvm_args(
+        qualified_name = qualified_name,
+        srcs = srcs,
+        small_action_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args,
+        max_srcs = kotlin_toolchain.kotlincd_small_action_max_srcs,
+        allowed_src_archives = kotlin_toolchain.kotlincd_small_action_allowed_src_archives,
+        ab_target_percent = kotlin_toolchain.kotlincd_small_action_ab_target_percent,
+        ab_max_srcs = kotlin_toolchain.kotlincd_small_action_ab_max_srcs,
+        ab_salt = "kotlincd_jit:",
+    )
 
 def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
     # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to both `in_aot_cache_arm`
@@ -957,7 +956,7 @@ def _build_kotlincd_fallback_cmd(
         extra_jvm_args = kotlin_toolchain.kotlincd_jvm_args,
         extra_jvm_args_target = kotlin_toolchain.kotlincd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
-        non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _gets_small_action_jvm_args(qualified_name, srcs, kotlin_toolchain) else [],
+        non_worker_jvm_args = _kotlincd_small_action_jvm_args(qualified_name, srcs, kotlin_toolchain),
         aot = kotlin_toolchain.kotlincd_aot,
     )
     fallback_cmd = cmd_args(exe, "--action-id", qualified_name, "--command-file", proto_for_args)
@@ -1098,14 +1097,6 @@ def try_create_rokoko_kosabi_abi_jar(
         additional_compiler_depth = additional_compiler_depth,
     )
 
-def _gets_small_action_jvm_args(qualified_name: str, srcs: list[Artifact], kotlin_toolchain: KotlinToolchainInfo) -> bool:
-    allowed_src_archives = kotlin_toolchain.kotlincd_small_action_allowed_src_archives
-    percent = kotlin_toolchain.kotlincd_small_action_ab_target_percent
-    if percent != None and _in_jit_ab_arm(qualified_name, percent):
-        max_srcs = kotlin_toolchain.kotlincd_small_action_ab_max_srcs
-        return max_srcs == None or _is_small_compile(srcs, max_srcs, allowed_src_archives)
-    return _is_small_compile(srcs, kotlin_toolchain.kotlincd_small_action_max_srcs, allowed_src_archives)
-
 # buildifier: disable=uninitialized
 # buildifier: disable=unused-variable
 def _define_kotlincd_action(
@@ -1155,7 +1146,7 @@ def _define_kotlincd_action(
         extra_jvm_args = kotlin_toolchain.kotlincd_jvm_args,
         extra_jvm_args_target = kotlin_toolchain.kotlincd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
-        non_worker_jvm_args = kotlin_toolchain.kotlincd_small_action_jvm_args if _gets_small_action_jvm_args(qualified_name, srcs, kotlin_toolchain) else [],
+        non_worker_jvm_args = _kotlincd_small_action_jvm_args(qualified_name, srcs, kotlin_toolchain),
         aot = kotlin_toolchain.kotlincd_aot,
     )
 

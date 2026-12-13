@@ -50,6 +50,7 @@ load(
     "get_source_only_abi_compiling_deps",
     "prepare_cd_exe",
     "prepare_final_jar",
+    "select_small_action_jvm_args",
     "setup_dep_files",
 )
 load("@prelude//utils:expect.bzl", "expect")
@@ -337,6 +338,16 @@ def _define_javacd_action(
         extra_jvm_args = java_toolchain.javacd_jvm_args,
         extra_jvm_args_target = java_toolchain.javacd_jvm_args_target,
         java_runtime_version = java_toolchain.java_runtime_version,
+        non_worker_jvm_args = select_small_action_jvm_args(
+            qualified_name = qualified_name,
+            srcs = srcs,
+            small_action_jvm_args = java_toolchain.javacd_small_action_jvm_args,
+            max_srcs = java_toolchain.javacd_small_action_max_srcs,
+            allowed_src_archives = java_toolchain.javacd_small_action_allowed_src_archives,
+            ab_target_percent = java_toolchain.javacd_small_action_ab_target_percent,
+            ab_max_srcs = java_toolchain.javacd_small_action_ab_max_srcs,
+            ab_salt = "javacd_jit:",
+        ),
         aot = java_toolchain.javacd_aot,
     )
 

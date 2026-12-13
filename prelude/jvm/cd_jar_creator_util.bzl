@@ -424,6 +424,107 @@ def compiler_daemon_jdk_access_jvm_args(launcher_runtime: JvmLauncherRuntimeInfo
         "--add-opens=jdk.compiler/com.sun.tools.javac.util={}".format(jdk_compiler_readers),
     ]
 
+def _is_small_compile(
+    srcs: list[Artifact],
+    max_srcs: int,
+    allowed_src_archives: list[str],
+) -> bool:
+    if max_srcs <= 0 or len(srcs) > max_srcs:
+        return False
+    for src in srcs:
+        # A source archive can hold any number of files unless the toolchain marks it small.
+        if src.extension in (".srcjar", ".zip", ".jar") and src.basename not in allowed_src_archives:
+            return False
+    return True
+
+def _in_jit_ab_arm(qualified_name: str, percent: int, salt: str) -> bool:
+    # Salt keeps javacd and kotlincd splits independent of each other and of `in_aot_cache_arm`.
+    # To recompute offline: `Math.floorMod((salt + "cell//path:name").hashCode(), 100) < percent`.
+    return hash(salt + qualified_name.split("[")[0]) % 100 < percent
+
+def select_small_action_jvm_args(
+    qualified_name: str,
+    srcs: list[Artifact],
+    small_action_jvm_args: list[str],
+    max_srcs: int | None,
+    allowed_src_archives: list[str],
+    ab_target_percent: int | None,
+    ab_max_srcs: int | None,
+    ab_salt: str,
+) -> list[str]:
+    if not small_action_jvm_args:
+        return []
+    if ab_target_percent != None and _in_jit_ab_arm(qualified_name, ab_target_percent, ab_salt):
+        selected = ab_max_srcs == None or _is_small_compile(srcs, ab_max_srcs, allowed_src_archives)
+    else:
+        selected = max_srcs == None or _is_small_compile(srcs, max_srcs, allowed_src_archives)
+    return small_action_jvm_args if selected else []
+
+def _is_gc_selector(arg: str) -> bool:
+    return (arg.startswith("-XX:+Use") or arg.startswith("-XX:-Use")) and arg.endswith("GC")
+
+def _is_gc_thread_arg(arg: str) -> bool:
+    return arg.startswith("-XX:ParallelGCThreads=") or arg.startswith("-XX:ConcGCThreads=")
+
+def _is_heap_size_arg(arg: str) -> bool:
+    return (
+        arg.startswith("-Xms")
+        or arg.startswith("-Xmx")
+        or arg.startswith("-XX:InitialHeapSize=")
+        or arg.startswith("-XX:MinHeapSize=")
+        or arg.startswith("-XX:MaxHeapSize=")
+    )
+
+def _is_heap_free_ratio_arg(arg: str) -> bool:
+    return arg.startswith("-XX:MinHeapFreeRatio=") or arg.startswith("-XX:MaxHeapFreeRatio=")
+
+def _is_stack_size_arg(arg: str) -> bool:
+    return arg.startswith("-Xss") or arg.startswith("-XX:ThreadStackSize=")
+
+def _xx_value_flag_name(arg: str) -> str | None:
+    if arg.startswith("-XX:") and "=" in arg:
+        return arg.split("=", 1)[0]
+    return None
+
+def _filter_conflicting_one_shot_jvm_args(
+    one_shot_jvm_args: list[str],
+    jvm_args: list[str],
+) -> list[str]:
+    if not one_shot_jvm_args or not jvm_args:
+        return one_shot_jvm_args
+    has_gc_selector = False
+    has_heap_size = False
+    has_heap_free_ratio = False
+    has_stack_size = False
+    explicit_xx_flags = {}
+    for arg in jvm_args:
+        if _is_gc_selector(arg):
+            has_gc_selector = True
+        if _is_heap_size_arg(arg):
+            has_heap_size = True
+        if _is_heap_free_ratio_arg(arg):
+            has_heap_free_ratio = True
+        if _is_stack_size_arg(arg):
+            has_stack_size = True
+        xx_name = _xx_value_flag_name(arg)
+        if xx_name != None:
+            explicit_xx_flags[xx_name] = True
+    filtered = []
+    for arg in one_shot_jvm_args:
+        if has_gc_selector and (_is_gc_selector(arg) or _is_gc_thread_arg(arg)):
+            continue
+        if has_heap_size and arg.startswith("-XX:InitialHeapSize="):
+            continue
+        if has_heap_free_ratio and _is_heap_free_ratio_arg(arg):
+            continue
+        if has_stack_size and _is_stack_size_arg(arg):
+            continue
+        xx_name = _xx_value_flag_name(arg)
+        if xx_name != None and xx_name in explicit_xx_flags:
+            continue
+        filtered.append(arg)
+    return filtered
+
 def prepare_cd_exe(
     qualified_name: str,
     java: RunInfo,
@@ -497,13 +598,14 @@ def prepare_cd_exe(
     jvm_args += compiler_daemon_jdk_access_jvm_args(aot.launcher_runtime if aot else None)
 
     # `non_worker_jvm_args` apply only to the one-shot JVM below (remote execution, or no worker), never to a
-    # persistent worker, whose long-lived JVM profits from the full JIT.
+    # persistent worker, whose long-lived JVM profits from the full JIT, nor to an AOT cache training run.
+    one_shot_jvm_args = [] if training else _filter_conflicting_one_shot_jvm_args(non_worker_jvm_args, jvm_args)
     if aot:
         # The compiler is loaded from `BUCK_CLASSPATH` by the bootstrapper, so the application classpath stays
         # empty and an AOT cache trained by one action can be mapped by another on any host.
-        non_worker_args = cmd_args([aot.launcher_runtime.java, jvm_args, non_worker_jvm_args, aot_args, "-m", aot.launcher_runtime.main_module, main_class])
+        non_worker_args = cmd_args([aot.launcher_runtime.java, jvm_args, one_shot_jvm_args, aot_args, "-m", aot.launcher_runtime.main_module, main_class])
     else:
-        non_worker_args = cmd_args([java, jvm_args, non_worker_jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
+        non_worker_args = cmd_args([java, jvm_args, one_shot_jvm_args, "-cp", compiler, "-jar", class_loader_bootstrapper, main_class])
 
     # The training action runs locally, outside workers, to write the cache where the training build expects it.
     local_only = local_only or training

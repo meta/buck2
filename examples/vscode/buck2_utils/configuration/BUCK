@@ -4,10 +4,7 @@ oncall("build_infra")
 
 constraint_with_aliases(
     name = "configuration",
-    aliases = {
-        "debug": "debug",
-        "release": "release",
-    },
+    aliases = {},
     default = "unspecified",
     values = [
         "debug",

@@ -210,6 +210,21 @@ async fn test_source_ignored_behind_symlink(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(allow_soft_errors = true)]
+async fn test_owner_ignored(buck: &Buck) -> anyhow::Result<()> {
+    // Nothing owns an ignored path, whether it matches a pattern itself or is under a
+    // directory that does.
+    fs::write(buck.cwd().join("ignored_src"), "")?;
+    for path in ["ignored_src", "ignored/inside/TARGETS.fixture"] {
+        let res = buck.uquery(&["owner(%s)", path]).await?;
+        assert_eq!(res.stdout, "", "{path}");
+        let log = buck.log(&["show"]).await?.stdout;
+        assert!(log.contains("path_check_ignored_read"), "{path}");
+        assert!(!log.contains("owner_invalid_path"), "{path}");
+    }
+    Ok(())
+}
+
 #[buck_test]
 async fn test_target_pattern_cell_traverse(buck: &Buck) {
     // `subcell/` is its own cell. A `root//` target pattern must not be

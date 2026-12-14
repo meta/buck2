@@ -1158,6 +1158,38 @@ mod tests {
         Ok(())
     }
 
+    /// `read_path_metadata` says when what it finds nothing at is ignored.
+    #[tokio::test]
+    async fn read_path_metadata_errors() -> buck2_error::Result<()> {
+        let f = Fixture::new("ign,**/*.orig").await?;
+        f.fs.write_file("a/f", "");
+        f.fs.write_file("ign/d/f", "");
+        let ctx = f.transaction(FileChangeTracker::new()).await?;
+
+        let read = async |path: &str| {
+            DiceFileComputations::read_path_metadata(&mut ctx.ctx(), cp(path))
+                .await
+                .map_err(|e| format!("{:#}", e.without_package_context_information()))
+        };
+        assert_matches!(read("root//a/f").await, Ok(RawPathMetadata::File(_)));
+        assert_eq!(
+            read("root//a/g").await,
+            Err("File not found: root//a/g".to_owned())
+        );
+        assert_eq!(
+            read("root//a/g.orig").await,
+            Err("File `a/g.orig` is ignored (`project.ignore` contains `**/*.orig`)".to_owned())
+        );
+        assert_eq!(
+            read("root//ign/d/g").await,
+            Err(
+                "File `ign/d/g` is ignored (`ign` is ignored, `project.ignore` contains `ign`)"
+                    .to_owned()
+            )
+        );
+        Ok(())
+    }
+
     /// Metadata behind a symlink follows the symlink when the watcher reports it changed.
     #[tokio::test]
     async fn metadata_behind_a_changed_symlink() -> buck2_error::Result<()> {

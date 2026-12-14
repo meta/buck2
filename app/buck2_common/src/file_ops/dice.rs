@@ -36,6 +36,7 @@ use crate::file_ops::metadata::ReadDirOutput;
 use crate::file_ops::path_check::PathCheck;
 use crate::file_ops::path_check::PathCheckError;
 use crate::file_ops::path_check::ReadKind;
+use crate::file_ops::path_check::check_path;
 use crate::ignores::file_ignores::CellFileIgnores;
 use crate::ignores::file_ignores::FileIgnoreReason;
 use crate::ignores::file_ignores::FileIgnoreResult;
@@ -182,7 +183,12 @@ impl DiceFileComputations {
         path: CellPath,
     ) -> Result<RawPathMetadata, FileReadError> {
         match Self::read_path_metadata_if_exists(ctx, path).await {
-            Ok(result) => result.ok_or_else(|| FileReadError::NotFound(path.to_string())),
+            Ok(Some(metadata)) => Ok(metadata),
+            Ok(None) => Err(match refusal_if_ignored(ctx, path).await {
+                Ok(Some(refusal)) => FileReadError::Check(refusal),
+                Ok(None) => FileReadError::NotFound(path.to_string()),
+                Err(e) => FileReadError::Buck(e),
+            }),
             Err(e) => Err(FileReadError::Buck(e)),
         }
     }
@@ -201,6 +207,30 @@ impl DiceFileComputations {
     ) -> buck2_error::Result<&'d Arc<[FileNameBuf]>> {
         ctx.get_buildfiles(cell).await
     }
+}
+
+/// The refusal to read `path`, if the check finds it ignored.
+async fn refusal_if_ignored(
+    ctx: &mut DiceComputations<'_>,
+    path: CellPath,
+) -> buck2_error::Result<Option<PathCheckError>> {
+    let cells = ctx.get_cell_resolver().await?;
+    if external_cell_delegate(ctx, cells, path.cell())
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let project_path = cells.resolve_ipath(path)?;
+    Ok(match check_path(ctx, project_path).await? {
+        check @ PathCheck::Ignored { .. } => Some(PathCheckError::new(
+            ctx,
+            project_path,
+            check,
+            ReadKind::File,
+        )),
+        _ => None,
+    })
 }
 
 fn cell_ignores(

@@ -381,6 +381,8 @@ pub struct CommandExecutionRequest {
     /// overlap stderr download with output downloads, which might be marginally useful to improve
     /// latency.
     prefetch_lossy_stderr: bool,
+    /// Whether stderr is printed when the command succeeds, to every user.
+    always_print_stderr: bool,
     /// Whether to cleanup outputs
     pub outputs_cleanup: bool,
     /// What environment variables to inherit from the Buck2 daemon.
@@ -452,6 +454,7 @@ impl CommandExecutionRequest {
             low_pass_filter: true,
             working_directory: ProjectRelativePathBuf::default(),
             prefetch_lossy_stderr: false,
+            always_print_stderr: false,
             outputs_cleanup: true,
             local_environment_inheritance: None,
             force_full_hybrid_if_capable: false,
@@ -534,6 +537,11 @@ impl CommandExecutionRequest {
         self
     }
 
+    pub fn with_always_print_stderr(mut self, always_print_stderr: bool) -> Self {
+        self.always_print_stderr = always_print_stderr;
+        self
+    }
+
     pub fn with_outputs_cleanup(mut self, outputs_cleanup: bool) -> Self {
         self.outputs_cleanup = outputs_cleanup;
         self
@@ -550,6 +558,10 @@ impl CommandExecutionRequest {
 
     pub fn prefetch_lossy_stderr(&self) -> bool {
         self.prefetch_lossy_stderr
+    }
+
+    pub fn always_print_stderr(&self) -> bool {
+        self.always_print_stderr
     }
 
     pub fn all_args(&self) -> impl Iterator<Item = &String> {

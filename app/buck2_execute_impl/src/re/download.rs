@@ -101,7 +101,8 @@ pub async fn download_action_results<'a>(
     let std_streams = response.std_streams(re_client, digest_config);
     let std_streams = async {
         if request.prefetch_lossy_stderr() {
-            std_streams.prefetch_lossy_stderr().await
+            let always_shown = action_exit_code != 0 || request.always_print_stderr();
+            std_streams.prefetch_lossy_stderr(always_shown).await
         } else {
             std_streams
         }

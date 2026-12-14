@@ -52,9 +52,11 @@ impl RemoteCommandStdStreams {
         }
     }
 
-    pub async fn prefetch_lossy_stderr(mut self) -> Self {
+    /// Downloads stderr for `to_lossy_stderr` to return. `always_shown` is whether it is
+    /// shown to a user who does not ask for the stderr of commands that succeed.
+    pub async fn prefetch_lossy_stderr(mut self, always_shown: bool) -> Self {
         self.stderr
-            .prefetch_lossy(&self.client, self.digest_config)
+            .prefetch_lossy(always_shown, &self.client, self.digest_config)
             .await;
         self
     }

@@ -25,6 +25,15 @@ use crate::digest_config::DigestConfig;
 use crate::re::manager::ManagedRemoteExecutionClient;
 use crate::re::streams::RemoteCommandStdStreams;
 
+/// The largest stdout or stderr of a command that is downloaded to be shown. 4MBs seems like a
+/// reasonably large volume of output. There is no research or science behind this number.
+const MAX_STREAM_DOWNLOAD_SIZE: i64 = 4 * 1024 * 1024;
+
+/// The largest stderr that is prefetched for a command that succeeded, unless its action
+/// always prints it. It is shown only to a user who asks for the stderr of commands that
+/// succeed, and every byte of it is in the events of the command's action.
+const MAX_QUIET_STDERR_PREFETCH_SIZE: i64 = 64 * 1024;
+
 /// A pair of streams.
 #[allow(clippy::manual_non_exhaustive)]
 #[derive(Debug)]
@@ -82,13 +91,21 @@ impl ReStdStream {
         client: &ManagedRemoteExecutionClient,
         digest_config: DigestConfig,
     ) -> String {
-        // 4MBs seems like a reasonably large volume of output. There is no research or science behind
-        // this number.
-        const MAX_STREAM_DOWNLOAD_SIZE: i64 = 4 * 1024 * 1024;
+        self.to_lossy_up_to(MAX_STREAM_DOWNLOAD_SIZE, client, digest_config)
+            .await
+    }
 
+    /// As `to_lossy`, but an output of more than `max_download_size` bytes that is not here
+    /// yet is not downloaded: what is returned says where it is.
+    async fn to_lossy_up_to(
+        &self,
+        max_download_size: i64,
+        client: &ManagedRemoteExecutionClient,
+        digest_config: DigestConfig,
+    ) -> String {
         match self {
             Self::Raw(raw) => String::from_utf8_lossy(raw).into_owned(),
-            Self::Digest(digest) if digest.size_in_bytes <= MAX_STREAM_DOWNLOAD_SIZE => {
+            Self::Digest(digest) if digest.size_in_bytes <= max_download_size => {
                 match client.download_blob(digest).await {
                     Ok(bytes) => String::from_utf8_lossy(&bytes).to_string(),
                     Err(e) => {
@@ -137,14 +154,23 @@ impl ReStdStream {
         }
     }
 
-    /// Prefetch the output, if relevant.
+    /// Prefetch the output, if relevant. One that is not `always_shown` is downloaded only
+    /// if it is small.
     pub(crate) async fn prefetch_lossy(
         &mut self,
+        always_shown: bool,
         client: &ManagedRemoteExecutionClient,
         digest_config: DigestConfig,
     ) {
         if let Self::Digest(digest) = &self {
-            let data = self.to_lossy(client, digest_config).await;
+            let max_download_size = if always_shown {
+                MAX_STREAM_DOWNLOAD_SIZE
+            } else {
+                MAX_QUIET_STDERR_PREFETCH_SIZE
+            };
+            let data = self
+                .to_lossy_up_to(max_download_size, client, digest_config)
+                .await;
             *self = Self::PrefetchedLossy {
                 data,
                 digest: digest.clone(),
@@ -291,4 +317,51 @@ async fn maybe_upload_to_re(
     };
     let digest = client.upload_blob(inline_blob).await?;
     Ok(ReStdStream::Digest(digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
+
+    use super::*;
+    use crate::re::manager::UnconfiguredRemoteExecutionClient;
+
+    /// A stream of `size_in_bytes` that is not here. The client cannot download it.
+    async fn prefetched(size_in_bytes: i64, always_shown: bool) -> String {
+        let client = UnconfiguredRemoteExecutionClient::testing_new_dummy()
+            .with_use_case(RemoteExecutorUseCase::buck2_default());
+        let digest_config = DigestConfig::testing_default();
+        let mut stream = ReStdStream::Digest(TDigest {
+            hash: "0".repeat(40),
+            size_in_bytes,
+            ..Default::default()
+        });
+        stream
+            .prefetch_lossy(always_shown, &client, digest_config)
+            .await;
+        stream.to_lossy(&client, digest_config).await
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_does_not_download_large_stream_that_is_not_always_shown() {
+        let shown = prefetched(MAX_QUIET_STDERR_PREFETCH_SIZE + 1, false).await;
+        assert!(shown.starts_with("Result too large to display"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn test_prefetch_does_not_download_stream_over_download_limit() {
+        let shown = prefetched(MAX_STREAM_DOWNLOAD_SIZE + 1, true).await;
+        assert!(shown.starts_with("Result too large to display"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn test_inline_stream_is_whole() {
+        let client = UnconfiguredRemoteExecutionClient::testing_new_dummy()
+            .with_use_case(RemoteExecutorUseCase::buck2_default());
+        let digest_config = DigestConfig::testing_default();
+        let len = MAX_QUIET_STDERR_PREFETCH_SIZE as usize + 1;
+        let mut stream = ReStdStream::Raw(vec![b'a'; len]);
+        stream.prefetch_lossy(false, &client, digest_config).await;
+        assert_eq!(stream.to_lossy(&client, digest_config).await.len(), len);
+    }
 }

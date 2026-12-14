@@ -35,7 +35,6 @@ load(
     "JvmAotConfig",  # @unused Used as type
     "JvmLauncherRuntimeInfo",  # @unused Used as type
     "aot_jvm_args",
-    "in_aot_cache_arm",
 )
 load("@prelude//utils:expect.bzl", "expect")
 
@@ -438,7 +437,7 @@ def _is_small_compile(
     return True
 
 def _in_jit_ab_arm(qualified_name: str, percent: int, salt: str) -> bool:
-    # Salt keeps javacd and kotlincd splits independent of each other and of `in_aot_cache_arm`.
+    # Salt keeps javacd and kotlincd splits independent of each other.
     # To recompute offline: `Math.floorMod((salt + "cell//path:name").hashCode(), 100) < percent`.
     return hash(salt + qualified_name.split("[")[0]) % 100 < percent
 
@@ -545,10 +544,6 @@ def prepare_cd_exe(
     training = aot != None and aot.training != None and qualified_name == qualified_name_with_subtarget(aot.training.target)
     if aot and aot.training and not training:
         # In a training build, other actions map no cache: the configured one may not match the runtime any more.
-        aot = None
-    elif aot and aot.cache and not in_aot_cache_arm(qualified_name, aot.target_percent):
-        # The control arm of an A/B split keeps the classpath launch, so its actions are those of a build without
-        # the cache.
         aot = None
     aot_args = aot_jvm_args(aot.cache, aot.mode, aot.training.output if training else None) if aot else None
 

@@ -725,8 +725,8 @@ def _kotlincd_small_action_jvm_args(
     )
 
 def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
-    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to both `in_aot_cache_arm`
-    # (unsalted) and `_in_jit_ab_arm` (`kotlincd_jit:`). To recompute offline:
+    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to `_in_jit_ab_arm` (`kotlincd_jit:`).
+    # To recompute offline:
     # `Math.floorMod(("rokoko_kosabi_v1:" + "cell//path:name").hashCode(), 100) < percent`.
     if percent <= 0:
         return False

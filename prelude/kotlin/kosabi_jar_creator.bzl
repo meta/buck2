@@ -55,7 +55,7 @@ load(
     "abi_affecting_plugins",
 )
 
-# Rollout salt strictly orthogonal to `in_aot_cache_arm` (no salt) and `C1-100` (`"kotlincd_jit:"`).
+# Rollout salt orthogonal to `C1-100` (`"kotlincd_jit:"`).
 ROKOKO_KOSABI_ROLLOUT_SALT = "rokoko_kosabi_v1:"
 
 KosabiMode = enum(
@@ -90,7 +90,7 @@ def in_rokoko_kosabi_arm(
     rollout_pct: int,
     salt: str = ROKOKO_KOSABI_ROLLOUT_SALT,
 ) -> bool:
-    """Deterministic target-hash rollout gate orthogonal to `in_aot_cache_arm` and `C1-100`."""
+    """Deterministic target-hash rollout gate orthogonal to `C1-100`."""
     if rollout_pct <= 0:
         return False
     if rollout_pct >= 100:

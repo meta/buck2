@@ -124,6 +124,10 @@ public class StubJarTest {
     return isKotlinVersion("2.4");
   }
 
+  public boolean isKotlin25() {
+    return isKotlinVersion("2.5");
+  }
+
   public boolean isKotlin20() {
     return isKotlinVersion("2.0");
   }
@@ -136,10 +140,11 @@ public class StubJarTest {
     if (isKotlin23()) {
       return withMetadataVersion(metadata22, "mv={2, 3, 0}");
     }
-    if (isKotlin24()) {
-      // Kotlin 2.4 also writes the visibility of a synthetic class (k=3) to xi bits 8-10:
+    if (isKotlin24() || isKotlin25()) {
+      // Kotlin 2.4+ also writes the visibility of a synthetic class (k=3) to xi bits 8-10:
       // public (3 << 8) for the public-ABI (xi=176) lambdas these tests expect.
-      return withMetadataVersion(metadata22, "mv={2, 4, 0}").replace("k=3, xi=176", "k=3, xi=944");
+      String metadataVersion = isKotlin24() ? "mv={2, 4, 0}" : "mv={2, 5, 0}";
+      return withMetadataVersion(metadata22, metadataVersion).replace("k=3, xi=176", "k=3, xi=944");
     }
     if (isKotlin22()) {
       return metadata22;
@@ -147,8 +152,11 @@ public class StubJarTest {
     return metadata20;
   }
 
-  // Kotlin 2.4 also writes annotations to metadata, so annotated declarations need a 2.4 golden.
+  // Kotlin 2.4+ also writes annotations to metadata, so annotated declarations need a 2.4 golden.
   private String metadataForKotlinVersion(String metadata24, String metadata22, String metadata20) {
+    if (isKotlin25()) {
+      return metadata24.replace("mv={2, 4, 0}", "mv={2, 5, 0}");
+    }
     return isKotlin24() ? metadata24 : metadataForKotlinVersion(metadata22, metadata20);
   }
 
@@ -865,7 +873,7 @@ public class StubJarTest {
             "",
             "  OUTERCLASS com/example/buck/AKt test ()Lkotlin/jvm/functions/Function2;",
             "",
-            isKotlin23() || isKotlin24()
+            isKotlin23() || isKotlin24() || isKotlin25()
                 ? "  @Lkotlin/coroutines/jvm/internal/DebugMetadata;(f=\"A.kt\", l={}, nl={}, i={},"
                     + " s={}, n={}, m=\"invokeSuspend\", c=\"com.example.buck.AKt$test$1\", v=2)"
                 : "  @Lkotlin/coroutines/jvm/internal/DebugMetadata;(f=\"A.kt\", l={}, i={}, s={},"
@@ -910,34 +918,68 @@ public class StubJarTest {
             "   L1",
             "    LINENUMBER 2 L1",
             "    POP",
-            "    ALOAD 0",
-            "    GETFIELD com/example/buck/AKt$test$1.label : I",
-            "    TABLESWITCH",
-            "      0: L2",
-            "      default: L3",
-            "   L2",
-            "    ALOAD 1",
-            "    INVOKESTATIC kotlin/ResultKt.throwOnFailure (Ljava/lang/Object;)V",
-            "   L4",
-            "    LINENUMBER 2 L4",
-            "    GETSTATIC java/lang/System.out : Ljava/io/PrintStream;",
-            "    ILOAD 2",
-            "    INVOKEVIRTUAL java/io/PrintStream.println (I)V",
-            "   L5",
-            "    LINENUMBER 2 L5",
-            "    GETSTATIC kotlin/Unit.INSTANCE : Lkotlin/Unit;",
-            "    ARETURN",
-            "   L3",
-            "    LINENUMBER 2 L3",
-            "    NEW java/lang/IllegalStateException",
-            "    DUP",
-            "    LDC \"call to 'resume' before 'invoke' with coroutine\"",
-            "    INVOKESPECIAL java/lang/IllegalStateException.<init> (Ljava/lang/String;)V",
-            "    ATHROW",
-            "   L6",
-            "    LOCALVARIABLE this Lcom/example/buck/AKt$test$1; L0 L6 0",
-            "    LOCALVARIABLE $result Ljava/lang/Object; L0 L6 1",
-            "    LOCALVARIABLE it I L1 L6 2",
+            isKotlin25()
+                ? Joiner.on('\n')
+                    .join(
+                        "    ALOAD 1",
+                        "    INVOKESTATIC kotlin/ResultKt.throwOnFailure (Ljava/lang/Object;)V",
+                        "    ALOAD 0",
+                        "    GETFIELD com/example/buck/AKt$test$1.label : I",
+                        "    TABLESWITCH",
+                        "      0: L2",
+                        "      default: L3",
+                        "   L2",
+                        "    LINENUMBER 2 L2",
+                        "    GETSTATIC java/lang/System.out : Ljava/io/PrintStream;",
+                        "    ILOAD 2",
+                        "    INVOKEVIRTUAL java/io/PrintStream.println (I)V",
+                        "   L4",
+                        "    LINENUMBER 2 L4",
+                        "    GETSTATIC kotlin/Unit.INSTANCE : Lkotlin/Unit;",
+                        "    ARETURN",
+                        "   L3",
+                        "    LINENUMBER 2 L3",
+                        "    NEW java/lang/IllegalStateException",
+                        "    DUP",
+                        "    LDC \"call to 'resume' before 'invoke' with coroutine\"",
+                        "    INVOKESPECIAL java/lang/IllegalStateException.<init>"
+                            + " (Ljava/lang/String;)V",
+                        "    ATHROW",
+                        "   L5",
+                        "    LOCALVARIABLE this Lcom/example/buck/AKt$test$1; L0 L5 0",
+                        "    LOCALVARIABLE $result Ljava/lang/Object; L0 L5 1",
+                        "    LOCALVARIABLE it I L1 L5 2")
+                : Joiner.on('\n')
+                    .join(
+                        "    ALOAD 0",
+                        "    GETFIELD com/example/buck/AKt$test$1.label : I",
+                        "    TABLESWITCH",
+                        "      0: L2",
+                        "      default: L3",
+                        "   L2",
+                        "    ALOAD 1",
+                        "    INVOKESTATIC kotlin/ResultKt.throwOnFailure (Ljava/lang/Object;)V",
+                        "   L4",
+                        "    LINENUMBER 2 L4",
+                        "    GETSTATIC java/lang/System.out : Ljava/io/PrintStream;",
+                        "    ILOAD 2",
+                        "    INVOKEVIRTUAL java/io/PrintStream.println (I)V",
+                        "   L5",
+                        "    LINENUMBER 2 L5",
+                        "    GETSTATIC kotlin/Unit.INSTANCE : Lkotlin/Unit;",
+                        "    ARETURN",
+                        "   L3",
+                        "    LINENUMBER 2 L3",
+                        "    NEW java/lang/IllegalStateException",
+                        "    DUP",
+                        "    LDC \"call to 'resume' before 'invoke' with coroutine\"",
+                        "    INVOKESPECIAL java/lang/IllegalStateException.<init>"
+                            + " (Ljava/lang/String;)V",
+                        "    ATHROW",
+                        "   L6",
+                        "    LOCALVARIABLE this Lcom/example/buck/AKt$test$1; L0 L6 0",
+                        "    LOCALVARIABLE $result Ljava/lang/Object; L0 L6 1",
+                        "    LOCALVARIABLE it I L1 L6 2"),
             "    MAXSTACK = 3",
             "    MAXLOCALS = 3",
             "",

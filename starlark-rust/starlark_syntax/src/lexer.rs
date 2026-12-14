@@ -320,7 +320,12 @@ impl<'a> Lexer<'a> {
             Some(c) => match c {
                 '0'..='7' => {
                     it.unnext(c);
-                    res.push(Self::escape_char(it, 1, 3, 8)?)
+                    let c = Self::escape_char(it, 1, 3, 8)?;
+                    // `\400` and up name no byte, as in the bytes form.
+                    if c as u32 > 255 {
+                        return Err(());
+                    }
+                    res.push(c)
                 }
                 '"' | '\'' | '\\' => res.push(c),
                 _ => {
@@ -1724,5 +1729,27 @@ mod tests {
             "expected a lex error for b\"\\400\" but got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_string_literal_octal_overflow_is_error() {
+        // The same escapes in a string literal, which took \400 as U+0100.
+        for program in [r#""\400""#, r#"'\777'"#] {
+            let result: Vec<_> =
+                Lexer::new(program, &Dialect::Standard, CodeMap::default()).collect();
+            assert!(
+                result.iter().any(|r| r.is_err()),
+                "expected a lex error for {program} but got: {result:?}"
+            );
+        }
+        // \377 is the last octal escape that is a byte, and still lexes.
+        for program in [r#""\377""#, r#""\101-\132""#] {
+            let result: Vec<_> =
+                Lexer::new(program, &Dialect::Standard, CodeMap::default()).collect();
+            assert!(
+                result.iter().all(|r| r.is_ok()),
+                "expected {program} to lex but got: {result:?}"
+            );
+        }
     }
 }

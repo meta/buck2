@@ -28,6 +28,9 @@ import zipfile
 from tempfile import TemporaryDirectory
 
 
+_DEFAULT_TIMEOUT_S = 120
+
+
 def _parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--typechecker-binary", required=True, help="typechecker CLI binary")
@@ -101,6 +104,12 @@ def _parse_args():
         "--jdk-required",
         action="store_true",
         help="fail loud (target unchecked) when --jdk-base is missing",
+    )
+    p.add_argument(
+        "--timeout",
+        type=int,
+        default=_DEFAULT_TIMEOUT_S,
+        help="typechecker CLI timeout in seconds",
     )
     return p.parse_args()
 
@@ -266,6 +275,8 @@ def _run(args, t0):  # noqa: C901
             for kotlinc_arg in args.kotlinc_arg:
                 f.write(kotlinc_arg + "\n")
             f.write("\n".join(sources))
+        if args.timeout <= 0:
+            raise ValueError(f"--timeout must be positive, got {args.timeout}")
         # The report is the record of this run: the CLI logs no telemetry of
         # its own here.
         env = dict(os.environ, ROKOKO_TELEMETRY_PARENT="buck_typecheck")
@@ -274,7 +285,7 @@ def _run(args, t0):  # noqa: C901
                 [args.typechecker_binary, "check", "--format=json", "@" + argfile],
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=args.timeout,
                 env=env,
             )
             cli_exit_code = proc.returncode
@@ -294,7 +305,7 @@ def _run(args, t0):  # noqa: C901
             cli_exit_code = None
             exit_code = 2
             diagnostics = []
-            tool_error = "type checker timed out after 120s"
+            tool_error = f"type checker timed out after {args.timeout}s"
         report = {
             "exit_code": exit_code,
             "cli_exit_code": cli_exit_code,

@@ -271,6 +271,37 @@ class TypecheckerReportTest(unittest.TestCase):
         self.assertEqual(report["tool_error"], "type checker timed out after 120s")
         self.assertEqual(report["command_mode"], "check_json")
 
+    def test_custom_timeout_flag_overrides_subprocess_timeout_and_message(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["timeout"] = kwargs["timeout"]
+            return subprocess.CompletedProcess(cmd, 0, '{"diagnostics":[]}', "")
+
+        with mock.patch.object(typechecker.subprocess, "run", fake_run):
+            report = self._run("", extra=["--timeout", "1800"])
+        self.assertEqual(captured["timeout"], 1800)
+        self.assertEqual(report["exit_code"], 0)
+
+        def timeout(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        with mock.patch.object(typechecker.subprocess, "run", timeout):
+            report = self._run("", extra=["--timeout", "900"])
+        self.assertSchema(report)
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIsNone(report["cli_exit_code"])
+        self.assertEqual(report["tool_error"], "type checker timed out after 900s")
+        self.assertEqual(report["command_mode"], "check_json")
+
+    def test_non_positive_timeout_writes_crash_report(self):
+        for bad in ("0", "-5"):
+            report = self._run("", extra=["--timeout", bad])
+            self.assertSchema(report)
+            self.assertEqual(report["exit_code"], 2)
+            self.assertIn("--timeout must be positive", report["tool_error"])
+            self.assertNotIn("command_mode", report)
+
     def test_reports_that_run_no_checker_carry_no_command_mode(self):
         argv = [
             "typechecker.py",

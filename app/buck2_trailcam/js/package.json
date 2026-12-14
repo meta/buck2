@@ -32,7 +32,7 @@
     "@vitejs/plugin-react": "6.0.2",
     "tailwindcss": "4.3.3",
     "typescript": "5.9.3",
-    "vite": "8.2.2",
+    "vite": "8.2.6",
     "vitest": "^4.1.3"
   },
   "resolutions": {
@@ -42,8 +42,8 @@
     "obug": "2.1.4",
     "recharts/immer": "10.2.0",
     "reselect": "5.1.1",
-    "rolldown": "1.2.6",
+    "rolldown": "1.2.19",
     "std-env": "4.2.0",
-    "vite": "8.2.2"
+    "vite": "8.2.6"
   }
 }

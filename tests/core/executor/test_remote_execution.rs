@@ -169,6 +169,49 @@ async fn test_shared_daemon_tenants_share_an_re_session(
     Ok(())
 }
 
+/// Whether each action that the last command of `buck` ran remotely was submitted with a sketch
+/// of its input files.
+async fn had_affinity_sketch(buck: &Buck) -> anyhow::Result<Vec<Value>> {
+    filter_events(
+        buck,
+        &[
+            "Event",
+            "data",
+            "SpanStart",
+            "data",
+            "ExecutorStage",
+            "stage",
+            "Re",
+            "stage",
+            "Execute",
+            "has_affinity_sketch",
+        ],
+    )
+    .await
+}
+
+#[buck_test(meta_only = "remote execution")]
+async fn test_affinity_sketch_min_input_mb(buck: &Buck) -> anyhow::Result<()> {
+    // `None` leaves the setting unset. The inputs of the action are far smaller than 1 MiB.
+    for (min_input_mb, sketch) in [(None, false), (Some(1), false), (Some(0), true)] {
+        // Make sure the action runs again.
+        std::fs::write(buck.cwd().join("input.txt"), random_string())?;
+        let setting =
+            min_input_mb.map(|mb| format!("remote_execution.affinity_sketch_min_input_mb={mb}"));
+        let mut args = vec!["root//:simple", "--remote-only", "--no-remote-cache"];
+        if let Some(setting) = &setting {
+            args.extend(["--setting", setting]);
+        }
+        buck.build(&args).await?;
+        assert_eq!(
+            had_affinity_sketch(buck).await?,
+            [json!(sketch)],
+            "With {setting:?}"
+        );
+    }
+    Ok(())
+}
+
 #[buck_test(env = [("BUCK2_TEST_FAIL_CONNECT", "true")], meta_only = "remote execution")]
 async fn test_re_connection_failure_no_retry(buck: &Buck) {
     let out = buck

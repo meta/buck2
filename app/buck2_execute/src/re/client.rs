@@ -49,6 +49,7 @@ use buck2_hash::BuckMutMap;
 #[cfg(fbcode_build)]
 use buck2_re_configuration::CASdMode;
 use buck2_re_configuration::RemoteExecutionStaticMetadataImpl;
+use buck2_sketches::Sketch;
 use dupe::Dupe;
 use either::Either;
 use futures::FutureExt;
@@ -100,11 +101,13 @@ use tokio::sync::Semaphore;
 
 use crate::digest::CasDigestToReExt;
 use crate::directory::ActionImmutableDirectory;
+use crate::directory::sketch_file_contents;
 use crate::execute::action_digest::ActionDigest;
 use crate::execute::blobs::ActionBlobs;
 use crate::execute::executor_stage_async;
 use crate::execute::kind::RemoteExecutionOrigin;
 use crate::execute::manager::CommandExecutionManager;
+use crate::execute::request::CommandExecutionPaths;
 use crate::knobs::ExecutorGlobalKnobs;
 use crate::materialize::materializer::Materializer;
 use crate::re::action_identity::ReActionIdentity;
@@ -241,6 +244,15 @@ async fn timed_cache_lookup<F: Future>(
     let result = operation().await;
     timings.remote_lookup_us = Micros::from(Instant::now() - admitted).into();
     result
+}
+
+/// The sketch of its input files that an action goes to RE with, if it gets one. RE runs such an
+/// action on a host that already has most of those files, which is only worth it for actions
+/// with large inputs.
+fn affinity_sketch(knobs: &ExecutorGlobalKnobs, paths: &CommandExecutionPaths) -> Option<Sketch> {
+    let min_input_bytes = knobs.re_affinity_sketch_min_input_bytes?;
+    (paths.input_files_bytes() >= min_input_bytes)
+        .then(|| sketch_file_contents(paths.input_directory()))
 }
 
 /// The `ReSubmit` span and what it measures; see `buck2_data::ReSubmitStart` for what it covers.
@@ -1806,12 +1818,27 @@ impl RemoteExecutionClientImpl {
             ..use_case.metadata(Some(identity))
         };
 
+        // Sketching takes tens of milliseconds of CPU for an action with many inputs. It stays
+        // on this thread, like the other CPU work that runs on these: there are enough blocking
+        // threads that work of this kind would oversubscribe the machine from there.
+        let (affinity_sketch, affinity_sketch_version) =
+            match affinity_sketch(knobs, identity.paths) {
+                Some(sketch) => (
+                    Some(sketch.to_bytes()),
+                    Some(sketch.version().as_str().to_owned()),
+                ),
+                None => (None, None),
+            };
+        let has_affinity_sketch = affinity_sketch.is_some();
+
         let request = ExecuteRequest {
             skip_cache_lookup: self.skip_remote_cache
                 || skip_cache_read
                 || induced_cache_miss.is_some(),
             execution_policy: Some(TExecutionPolicy {
                 affinity_keys: vec![identity.affinity_key.clone()],
+                affinity_sketch,
+                affinity_sketch_version,
                 // TODO: figure out what to do with priority from `meta_internal_extra_params`
                 priority: priority
                     .or(meta_internal_extra_params.remote_execution_policy.priority)
@@ -1970,7 +1997,7 @@ impl RemoteExecutionClientImpl {
                 platform,
                 knobs,
                 worker_tool_action_digest.is_some(),
-                false,
+                has_affinity_sketch,
                 submit_span,
             )
             .await,

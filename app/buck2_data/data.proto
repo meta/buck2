@@ -4731,7 +4731,8 @@ message ReSubmitStart {}
 message ReSubmitEnd {
   // Waiting for a client-side execution slot.
   uint64 slot_wait_us = 1;
-  // Building the RE request after getting the slot.
+  // Building the RE request after getting the slot. For an action that is
+  // sent with a sketch of its input files, this includes computing the sketch.
   uint64 request_prep_us = 2;
   // Opening RE's progress stream.
   uint64 rpc_open_us = 3;

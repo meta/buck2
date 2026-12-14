@@ -356,18 +356,15 @@ def _extract_symbol_names_pair(
     undefined_output = ctx.actions.declare_output(paths.join("__symbols__", undefined_name), has_content_based_path = True)
     global_output = ctx.actions.declare_output(paths.join("__symbols__", global_name), has_content_based_path = True)
 
-    # In `nm -P` output the third field is the nm type letter. The
-    # undefined-symbol set (`nm -u`) is exactly the lines with type U
-    # (undefined) or w (weak undefined), and the global-symbol set is
-    # every line, so one nm run can feed both symbol files. The weak
-    # grep below is kept as in `_extract_symbol_names`: with llvm-nm it
-    # filters nothing, with GNU nm it drops weak-undefined symbols.
+    # In `nm -P` output the third field is the nm type letter. Undefined
+    # symbols are the lines with type U, plus w (weak undefined) when weak
+    # symbols are kept, and the global-symbol set is every line, so one nm
+    # run can feed both symbol files.
     script = (
         "set -euo pipefail; "
         + 'nm_raw="$(mktemp)"; '
         + '"$3" -APgD "${@:4}" > "$nm_raw"; '
-        + 'awk \'$3 == "U" || $3 == "w"\' "$nm_raw"'
-        + (' | (grep -v "\\sw\\s*$" || true)' if not undefined_weak else "")
+        + 'awk \'$3 == "U"{}\' "$nm_raw"'.format(' || $3 == "w"' if undefined_weak else "")
         + _SYMBOLS_FILTER_SUFFIX
         + ' > "$1"; '
         + 'cat "$nm_raw"'

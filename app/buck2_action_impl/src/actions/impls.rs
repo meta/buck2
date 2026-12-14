@@ -20,6 +20,7 @@ pub(crate) mod produce;
 pub(crate) mod run;
 pub(crate) mod write;
 pub(crate) mod write_cache;
+pub(crate) mod write_cas_metadata;
 pub(crate) mod write_hmap;
 pub(crate) mod write_json;
 pub(crate) mod write_macros;

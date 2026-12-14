@@ -1,4 +1,4 @@
-load(":defs.bzl", "cas_artifact", "cas_artifact_out_of_range_expiration", "consume", "generate", "write")
+load(":defs.bzl", "cas_artifact", "cas_artifact_out_of_range_expiration", "consume", "generate", "publish", "write")
 
 cas_artifact_out_of_range_expiration(
     name = "out_of_range_expiration",
@@ -47,3 +47,11 @@ cas_artifact(
 )
 
 consume(name = "check_big", dep = ":reconciled_big")
+
+publish(name = "publish", content = read_config("test", "content", ""))
+
+cas_artifact(
+    name = "published_tree",
+    digest = read_config("test", "tree_digest", "da39a3ee5e6b4b0d3255bfef95601890afd80709:0"),
+    is_directory = True,
+)

@@ -3068,16 +3068,12 @@ fn check_test_output_symlink_deps(
     artifact: &ArtifactValue,
 ) -> buck2_error::Result<()> {
     if artifact.deps().is_some() {
-        buck2_core::soft_error!(
-            "test_output_escaping_symlink",
-            buck2_error::buck2_error!(
-                ErrorTag::Input,
-                "Test target `{}` produced output `{}` containing a relative symlink that escapes the output directory",
-                test_target,
-                output_name.as_str(),
-            ),
-            task: false,
-        );
+        return Err(buck2_error::buck2_error!(
+            ErrorTag::Input,
+            "Test target `{}` produced output `{}` containing a relative symlink that escapes the output directory",
+            test_target,
+            output_name.as_str(),
+        ));
     }
     Ok(())
 }
@@ -3108,6 +3104,7 @@ mod tests {
     use buck2_core::fs::project::ProjectRootTemp;
     use buck2_data::local_command::EnvironmentRule;
     use buck2_execute::digest_config::SetDigestConfig;
+    use buck2_execute::directory::ActionDirectoryEntry;
     use buck2_execute::execute::manager::CommandExecutionManagerExt;
     use buck2_execute::execute::output::CommandStdStreams;
     use buck2_execute::execute::prepared::PreparedCommandExecutor;
@@ -3477,5 +3474,27 @@ mod tests {
         let result = create_action_key_suffix(&stage);
         assert!(result.len() <= MAX_SUFFIX_LEN);
         assert!(result.ends_with("(truncated)"));
+    }
+
+    #[test]
+    fn test_check_test_output_symlink_deps() {
+        let target = ConfiguredProvidersLabel::new(
+            ConfiguredTargetLabel::testing_parse("cell//pkg:foo", ConfigurationData::testing_new()),
+            Default::default(),
+        );
+        let output_name = OutputName::unchecked_new("tpx_execution_dir".to_owned());
+        let empty = DigestConfig::testing_default().empty_directory();
+
+        let without_deps = ArtifactValue::dir(empty.dupe());
+        assert!(check_test_output_symlink_deps(&target, &output_name, &without_deps).is_ok());
+
+        let with_deps = ArtifactValue::new(ActionDirectoryEntry::Dir(empty.dupe()), Some(empty));
+        let err = check_test_output_symlink_deps(&target, &output_name, &with_deps)
+            .expect_err("Expected artifact with symlink deps to be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("tpx_execution_dir") && msg.contains("escapes the output directory"),
+            "Unexpected error message: {msg}"
+        );
     }
 }

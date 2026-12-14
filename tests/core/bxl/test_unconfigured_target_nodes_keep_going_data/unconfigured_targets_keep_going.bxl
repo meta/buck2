@@ -150,6 +150,18 @@ def _test_target_filter_impl(ctx: bxl.Context):
     expressions = [
         "target()",
         'kind("go_library", target())',
+        'attrfilter("labels", "default", target())',
+        'attrfilter("labels", "selected", target())',
+        'nattrfilter("labels", "selected", target())',
+        'nattrfilter("labels", "absent", kind("go_library", target()))',
+        'attrfilter("mapping", "key", target())',
+        'attrfilter("mapping", "value", target())',
+        'attrfilter("buck.type", "_library", target())',
+        'nattrfilter("buck.type", "_library", target())',
+        'attrfilter("actual", "root//:bar_lib", target())',
+        'attrfilter("labels", "default", kind("^_library$", target()))',
+        'kind("^_library$", attrfilter("labels", "selected", target()))',
+        'nattrfilter("labels", "selected", attrfilter("labels", "default", target()))',
     ]
     for expression in expressions:
         expected = ctx.uquery().eval(expression.replace("target()", "'//:'"))
@@ -164,6 +176,9 @@ def _test_target_filter_impl(ctx: bxl.Context):
         "target(1)",
         'kind("go_library")',
         "kind(1, target())",
+        'attrfilter("labels", target(), target())',
+        'nattrfilter("labels", "selected")',
+        'attrfilter("labels", "selected", kind("(", target()))',
         "deps(target())",
         "target_deps()",
         '"//:foo_lib"',

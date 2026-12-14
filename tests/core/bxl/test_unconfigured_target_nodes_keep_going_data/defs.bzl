@@ -11,7 +11,10 @@ def _library_impl(_ctx):
 
 _library = rule(
     impl = _library_impl,
-    attrs = {},
+    attrs = {
+        "labels": attrs.list(attrs.string(), default = ["default"]),
+        "mapping": attrs.dict(attrs.string(), attrs.string(), default = {}),
+    },
 )
 
 _go_library = rule(

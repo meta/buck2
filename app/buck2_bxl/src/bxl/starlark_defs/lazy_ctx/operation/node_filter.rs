@@ -8,7 +8,9 @@
  * above-listed licenses.
  */
 
+use buck2_node::nodes::unconfigured::TargetNode;
 use buck2_node::nodes::unconfigured::TargetNodeRef;
+use buck2_query::query::environment::QueryTarget;
 use buck2_query::query::syntax::simple::eval::set::KindMatcher;
 use buck2_query::query::syntax::simple::eval::set::kind_matcher;
 use buck2_query_parser::Expr;
@@ -20,11 +22,22 @@ use buck2_query_parser::parse_expr;
 enum NodeFilterError {
     #[error("Expected a string argument in target filter, got `{0}`")]
     ExpectedString(String),
-    #[error("Unsupported target filter expression `{0}`; use nested kind() ending in target()")]
+    #[error(
+        "Unsupported target filter expression `{0}`; use nested kind(), attrfilter(), or nattrfilter() ending in target()"
+    )]
     UnsupportedExpression(String),
 }
 
-pub(super) struct NodeFilter(Vec<KindMatcher>);
+enum Predicate {
+    Kind(KindMatcher),
+    Attribute {
+        name: String,
+        value: String,
+        negate: bool,
+    },
+}
+
+pub(super) struct NodeFilter(Vec<Predicate>);
 
 impl NodeFilter {
     pub(super) fn parse(filter: &str) -> buck2_error::Result<Self> {
@@ -42,7 +55,15 @@ impl NodeFilter {
             match (function_name.fragment(), args.as_slice()) {
                 ("target", []) => break,
                 ("kind", [regex, input]) => {
-                    predicates.push(kind_matcher(string_arg(regex)?)?);
+                    predicates.push(Predicate::Kind(kind_matcher(string_arg(regex)?)?));
+                    expr = input;
+                }
+                (name @ ("attrfilter" | "nattrfilter"), [attr, value, input]) => {
+                    predicates.push(Predicate::Attribute {
+                        name: string_arg(attr)?.to_owned(),
+                        value: string_arg(value)?.to_owned(),
+                        negate: name == "nattrfilter",
+                    });
                     expr = input;
                 }
                 _ => {
@@ -60,8 +81,26 @@ impl NodeFilter {
 
     #[inline]
     pub(super) fn matches(&self, node: TargetNodeRef<'_>) -> buck2_error::Result<bool> {
-        for kind in &self.0 {
-            if !kind.matches(node.rule_type().name())? {
+        if let [Predicate::Kind(kind)] = self.0.as_slice() {
+            return kind.matches(node.rule_type().name());
+        }
+        for predicate in &self.0 {
+            let keep = match predicate {
+                Predicate::Kind(kind) => kind.matches(node.rule_type().name())?,
+                Predicate::Attribute {
+                    name,
+                    value,
+                    negate,
+                } => match node.query_attr(name) {
+                    None => false,
+                    Some(attr) => {
+                        TargetNode::attr_any_matches(&attr, &|candidate| {
+                            Ok(candidate == value.as_str())
+                        })? != *negate
+                    }
+                },
+            };
+            if !keep {
                 return Ok(false);
             }
         }

@@ -355,10 +355,10 @@ impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {
     ///     for package_path, error in error_map.items():
     ///         ctx.output.print(f"Failed to load package {package_path}: {error}")
     /// ```
-    /// Optional `filter` uses nested query `kind()` calls ending in
-    /// `target()`, the current candidate. Predicates compile once and
-    /// run before successful nodes are collected. Explicit-name validation
-    /// and package errors are retained.
+    /// Optional `filter` uses nested query `kind`, `attrfilter` and `nattrfilter`
+    /// calls ending in `target()`, the current candidate. Predicates compile once
+    /// before loading and run before successful nodes are collected. Query defaults,
+    /// special attributes, explicit-name validation and package errors are retained.
     #[starlark(method)]
     fn unconfigured_target_nodes_keep_going(
         #[starlark(this)] _this: &'v StarlarkLazyCtx,

@@ -95,6 +95,10 @@ public class KotlinCDCommand implements JvmCDCommand {
     // runtime does not have. Every kotlincd entry point creates a command before it compiles, so
     // this runs before kotlinc reads the property.
     System.setProperty("ide.propagate.context", "false");
+    // Kotlin 2.5's embedded IntelliJ LowMemoryWatcherManager schedules a 15-second periodic
+    // GC-time tracker on AppScheduledExecutorService unless this period is <= 0. Disable it in
+    // kotlincd where it has no IDE consumers and only adds background thread activity.
+    System.setProperty("LowMemoryWatcherManager.REGULAR_TRACKER_UPDATE_PERIOD_MS", "0");
   }
 
   @Option(name = "--action-id", required = true)

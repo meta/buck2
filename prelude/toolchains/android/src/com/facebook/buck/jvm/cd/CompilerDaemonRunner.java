@@ -36,6 +36,7 @@ public class CompilerDaemonRunner implements Closeable {
   private final OutputStream eventsOutputStream;
   private final ClassLoaderCache classLoaderCache;
   private final Console console;
+  private final boolean closeClassLoadersOnClose;
 
   private static final List<String> COMPILER_ERRORS =
       List.of(
@@ -50,15 +51,23 @@ public class CompilerDaemonRunner implements Closeable {
   }
 
   public CompilerDaemonRunner(OutputStream eventsOutputStream, Console console) {
+    this(eventsOutputStream, console, true);
+  }
+
+  private CompilerDaemonRunner(
+      OutputStream eventsOutputStream, Console console, boolean closeClassLoadersOnClose) {
     this.eventsOutputStream = eventsOutputStream;
     this.classLoaderCache = new ClassLoaderCache();
     this.console = console;
+    this.closeClassLoadersOnClose = closeClassLoadersOnClose;
   }
 
   @Override
   public void close() throws IOException {
     eventsOutputStream.close();
-    classLoaderCache.close();
+    if (closeClassLoadersOnClose) {
+      classLoaderCache.close();
+    }
   }
 
   private class CommandExecutionContext implements Closeable {
@@ -100,8 +109,12 @@ public class CompilerDaemonRunner implements Closeable {
       Executors.newSingleThreadScheduledExecutor()
           .scheduleAtFixedRate(MainUtils::logCurrentCDState, 1, 10, TimeUnit.SECONDS);
     }
+    // One-shot entrypoints run command.postExecute() and System.exit() right after run() returns.
+    // Leaving cached class loaders open until process exit prevents compiler background threads
+    // (such as kotlinc's embedded IntelliJ AppScheduledExecutorService) from hitting a closed
+    // URLClassLoader and terminating a succeeded compilation via the uncaught exception handler.
     try (CompilerDaemonRunner runner =
-        new CompilerDaemonRunner(OutputStream.nullOutputStream(), console)) {
+        new CompilerDaemonRunner(OutputStream.nullOutputStream(), console, false)) {
       StepExecutionResult stepExecutionResult = runner.execute(command);
 
       if (!stepExecutionResult.isSuccess()) {

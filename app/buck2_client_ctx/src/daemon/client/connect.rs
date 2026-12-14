@@ -2570,6 +2570,7 @@ mod tests {
             version: "92ca877522e06be7580a7ea2d622a3c06712322a".to_owned(),
             auth_token: "redacted".to_owned(),
             pid_start_time: 0,
+            daemon_id: String::new(),
         };
         let daemon_dir = DaemonDir {
             path: AbsNormPathBuf::new("/tmp/buckd".into()).expect("daemon dir should be valid"),
@@ -2597,6 +2598,7 @@ mod tests {
             version: "92ca877522e06be7580a7ea2d622a3c06712322a".to_owned(),
             auth_token: "redacted".to_owned(),
             pid_start_time: 0,
+            daemon_id: String::new(),
         };
         let daemon_dir = DaemonDir {
             path: AbsNormPathBuf::new("/tmp/buckd".into()).expect("daemon dir should be valid"),
@@ -2670,5 +2672,14 @@ mod tests {
         .await
         .expect("Waited for a daemon that reported that it failed to start");
         assert!(connected.is_err());
+    }
+
+    #[test]
+    fn test_record_without_daemon_id_loads() {
+        let older: DaemonProcessInfo = serde_json::from_str(
+            r#"{"pid":1,"endpoint":"tcp:1","version":"v","auth_token":"t","pid_start_time":2}"#,
+        )
+        .expect("a record written before the daemon id was recorded should load");
+        assert_eq!(older.daemon_id, "");
     }
 }

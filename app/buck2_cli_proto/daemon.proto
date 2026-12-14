@@ -31,6 +31,12 @@ message DaemonProcessInfo {
   // pid reuse and when it was recorded inside a pid namespace. 0 when
   // unknown (files written by older daemons).
   uint64 pid_start_time = 5;
+  // Id of the daemon this record leads to: the daemon's own, or for a tenant
+  // proxy that of the shared daemon it answers for. The daemon exports it to
+  // the commands it runs as `BUCK2_DAEMON_UUID`, so a client that cannot
+  // connect can still tell that it runs under this daemon. Empty when unknown
+  // (files written by older daemons).
+  string daemon_id = 6;
 }
 
 // Controls whether we will use a given daemon or not.

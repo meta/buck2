@@ -386,6 +386,7 @@ impl DaemonCommand {
                 version: BuckVersion::get()?.unique_id().to_owned(),
                 auth_token,
                 pid_start_time: recorded_start_time(),
+                daemon_id: self.daemon_id.clone(),
             };
 
             // TODO(nga): this code is executed after server daemonization,
@@ -410,6 +411,7 @@ impl DaemonCommand {
                 version: BuckVersion::get()?.unique_id().to_owned(),
                 auth_token,
                 pid_start_time: recorded_start_time(),
+                daemon_id: self.daemon_id.clone(),
             };
 
             write_process_info(&daemon_dir, &process_info)?;
@@ -962,6 +964,7 @@ mod tests {
             version: "13.17.19".to_owned(),
             auth_token: "abc".to_owned(),
             pid_start_time: 0,
+            daemon_id: String::new(),
         };
 
         let daemon_id = DaemonId::new();

@@ -297,6 +297,12 @@ async fn test_unidaemon_proxy_publishes_before_tenant_initializes(
             status["daemon_constraints"]["daemon_id"]
         );
         assert!(!truthy(&spec["constraints"]["extra"]["trace_io_enabled"]));
+        let record: Value =
+            serde_json::from_str(&std::fs::read_to_string(slot.join("buckd.info"))?)?;
+        assert_eq!(
+            record["daemon_id"], status["daemon_constraints"]["daemon_id"],
+            "the proxy's record names the shared daemon"
+        );
         second = Some(victim.build(&["//:tenant_value"]).spawn());
         wait_for_pending_registrations(&tenants[1], "initializing", 2).await?;
         assert!(second.as_mut().unwrap().try_wait().is_none());

@@ -525,6 +525,14 @@ async fn test_status_fields(buck: &Buck) -> anyhow::Result<()> {
             .get("valid_buck_out_mount")
             .context("No `valid_buck_out_mount`")?
     ));
+    let daemon_id = status["daemon_constraints"]["daemon_id"]
+        .as_str()
+        .context("No `daemon_constraints.daemon_id`")?;
+    assert_eq!(
+        status["process_info"]["daemon_id"].as_str(),
+        Some(daemon_id),
+        "the daemon's record names the daemon"
+    );
     Ok(())
 }
 

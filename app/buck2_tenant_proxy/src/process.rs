@@ -133,6 +133,7 @@ pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
         version: spec.daemon.version.clone(),
         auth_token: format!("{:032x}", rand::random::<u128>()),
         pid_start_time: kill::process_start_time(None).unwrap_or(0),
+        daemon_id: spec.reference.daemon_id.clone(),
     };
     {
         // Clients of every release change this directory's owner only under its lifecycle

@@ -451,7 +451,7 @@ parking_lot = { version = "0.13.0", features = ["arc_lock", "send_guard", "serde
 paste = "1.0.14"
 pathdiff = "0.2"
 perf-event = "0.4"
-pin-project = "1.1.13"
+pin-project = "1.2.0"
 plist = "1.10.3"
 postcard = { version = "1.2.0", features = ["use-crc", "use-std"] }
 pretty_assertions = { version = "1.4.1", features = ["alloc"], default-features = false }

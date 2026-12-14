@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use buck2_core::buck2_env;
 use buck2_core::fs::project::ProjectRoot;
-use buck2_core::soft_error;
 #[cfg(fbcode_build)]
 use buck2_core::soft_error_or_panic;
 use buck2_error::BuckErrorContext;
@@ -190,8 +189,8 @@ impl SettingsLayer {
         Self::new(SettingOrigin::CommandLine, table)
     }
 
-    fn invalid_overrides(&self, sections: &[SectionMetadata]) -> Vec<SettingsError> {
-        let mut violations = Vec::new();
+    /// Validates that every declared setting in this layer is allowed by its override policy.
+    fn validate(&self, sections: &[SectionMetadata]) -> buck2_error::Result<()> {
         for (section_name, value) in &self.table {
             let toml::Value::Table(section_table) = value else {
                 continue;
@@ -205,14 +204,15 @@ impl SettingsLayer {
                     continue;
                 };
                 if !metadata.allows_source(self.provenance.setting_source()) {
-                    violations.push(SettingsError::InvalidOverride {
+                    return Err(SettingsError::InvalidOverride {
                         key: format!("{section_name}.{key_name}"),
                         origin: Arc::clone(&self.provenance),
-                    });
+                    }
+                    .into());
                 }
             }
         }
-        violations
+        Ok(())
     }
 }
 
@@ -262,51 +262,6 @@ impl MergedSettings {
             .into_iter()
             .map(|(key, value)| (key, value.into_value()))
             .collect()
-    }
-
-    fn validate_inner<'a>(
-        &'a self,
-        sections: &[SectionMetadata],
-        path: &mut Vec<&'a str>,
-    ) -> buck2_error::Result<()> {
-        for (name, value) in &self.0 {
-            path.push(name);
-            match value {
-                SourcedValue::Section(section) => {
-                    section.validate_inner(sections, path)?;
-                }
-                SourcedValue::Leaf { provenance, .. } => {
-                    let (name, section) = path.split_last().expect("a setting always has a name");
-                    if section.is_empty() {
-                        path.pop();
-                        continue;
-                    }
-                    let section = section.join(".");
-                    let key = SettingKeyRef {
-                        section: &section,
-                        name,
-                    };
-                    let Some(metadata) = find_setting_metadata(sections, key) else {
-                        path.pop();
-                        continue;
-                    };
-                    if !metadata.allows_source(provenance.setting_source()) {
-                        return Err(SettingsError::InvalidOverride {
-                            key: path.join("."),
-                            origin: Arc::clone(provenance),
-                        }
-                        .into());
-                    }
-                }
-            }
-            path.pop();
-        }
-        Ok(())
-    }
-
-    /// Validates override sources for final merged values, ignoring overridden values.
-    fn validate(&self, sections: &[SectionMetadata]) -> buck2_error::Result<()> {
-        self.validate_inner(sections, &mut Vec::new())
     }
 
     /// The origin of every `section.key` leaf.
@@ -597,21 +552,12 @@ fn resolve_with_sections<T: DeserializeOwned>(
     layers: Vec<SettingsLayer>,
     sections: &[SectionMetadata],
 ) -> buck2_error::Result<(T, BTreeMap<(String, String), Arc<SettingOrigin>>)> {
-    let layer_violations: Vec<SettingsError> = layers
-        .iter()
-        .flat_map(|layer| layer.invalid_overrides(sections))
-        .collect();
+    for layer in &layers {
+        layer.validate(sections)?;
+    }
     let merged = merge_layers(layers);
-    merged.validate(sections)?;
     let origins = merged.origins();
     let data: T = merged.deserialize()?;
-    for violation in layer_violations {
-        soft_error!(
-            "buck_settings_shadowed_invalid_override",
-            violation.into(),
-            task: false,
-        );
-    }
     Ok((data, origins))
 }
 
@@ -746,8 +692,6 @@ pub fn table(content: &str) -> toml::Table {
 
 #[cfg(test)]
 mod tests {
-    use buck2_core::error::SoftErrorContext;
-    use buck2_core::error::with_soft_error_context;
     use buck2_core::fs::project::ProjectRootTemp;
 
     use super::*;
@@ -1828,109 +1772,66 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_overridden_disallowed_source_is_ignored() -> buck2_error::Result<()> {
-        let local = ProjectRootTemp::new()?;
-        let context = Arc::new(SoftErrorContext::new("false", "")?);
-        let shadowed = with_soft_error_context(Some(context), || {
-            resolve_with_metadata::<TestBuckSettingsData>(
-                vec![
-                    SettingsLayer::new(
-                        SettingOrigin::HomeLocal(
-                            local
-                                .path()
-                                .root()
-                                .as_abs_path()
-                                .join(".bucksettings.local.toml"),
-                        ),
-                        table("[test_section]\ntest_flag = false"),
-                    ),
-                    SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
-                ],
-                &[TEST_FLAG_METADATA],
-            )
-        })?;
-        assert_eq!(shadowed.test_section.unwrap().test_flag, Some(true));
-        Ok(())
-    }
-
     // Internal-only policy: open source builds skip the override check.
     #[cfg(fbcode_build)]
     #[test]
-    fn test_overridden_disallowed_source_soft_errors() -> buck2_error::Result<()> {
-        let home = ProjectRootTemp::new()?;
+    fn test_overridden_disallowed_source_is_rejected() {
+        let home = ProjectRootTemp::new().unwrap();
         let home_path = home
             .path()
             .root()
             .as_abs_path()
             .join(".bucksettings.local.toml");
-        let hard_error = Arc::new(SoftErrorContext::new("true", "")?);
-
-        let error = with_soft_error_context(Some(Arc::clone(&hard_error)), || {
-            resolve_with_metadata::<TestBuckSettingsData>(
-                vec![
-                    SettingsLayer::new(
-                        SettingOrigin::HomeLocal(home_path.clone()),
-                        table("[test_section]\ntest_flag = false"),
-                    ),
-                    SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
-                ],
-                &[TEST_FLAG_METADATA],
-            )
-        })
+        let error = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![
+                SettingsLayer::new(
+                    SettingOrigin::HomeLocal(home_path.clone()),
+                    table("[test_section]\ntest_flag = false"),
+                ),
+                SettingsLayer::setting_flag(table("[test_section]\ntest_flag = true")),
+            ],
+            &[TEST_FLAG_METADATA],
+        )
         .unwrap_err();
-        let error_text = format!("{error:#}");
-        assert!(
-            error_text.contains("Upgraded warning to failure via $BUCK2_HARD_ERROR"),
-            "{error_text}"
-        );
-        assert!(
-            error_text.contains(&format!(
+        assert_eq!(
+            error.to_string(),
+            format!(
                 "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
                 home_path.display()
-            )),
-            "{error_text}"
+            )
         );
 
         const REPO_LOCAL_ONLY: &[SettingKeyMetadata] = &[SettingKeyMetadata::for_test(
             "test_flag",
             &[OverrideSource::RepoLocalSettings],
         )];
-        let repo = ProjectRootTemp::new()?;
+        let repo = ProjectRootTemp::new().unwrap();
         let repo_path = repo
             .path()
             .root()
             .as_abs_path()
             .join(".bucksettings.local.toml");
-        let error = with_soft_error_context(Some(hard_error), || {
-            resolve_with_metadata::<TestBuckSettingsData>(
-                vec![
-                    SettingsLayer::new(
-                        SettingOrigin::HomeLocal(home_path.clone()),
-                        table("[test_section]\ntest_flag = false"),
-                    ),
-                    SettingsLayer::new(
-                        SettingOrigin::RepoLocal(repo_path),
-                        table("[test_section]\ntest_flag = true"),
-                    ),
-                ],
-                REPO_LOCAL_ONLY,
-            )
-        })
+        let error = resolve_with_metadata::<TestBuckSettingsData>(
+            vec![
+                SettingsLayer::new(
+                    SettingOrigin::HomeLocal(home_path.clone()),
+                    table("[test_section]\ntest_flag = false"),
+                ),
+                SettingsLayer::new(
+                    SettingOrigin::RepoLocal(repo_path),
+                    table("[test_section]\ntest_flag = true"),
+                ),
+            ],
+            REPO_LOCAL_ONLY,
+        )
         .unwrap_err();
-        let error_text = format!("{error:#}");
-        assert!(
-            error_text.contains("Upgraded warning to failure via $BUCK2_HARD_ERROR"),
-            "{error_text}"
-        );
-        assert!(
-            error_text.contains(&format!(
+        assert_eq!(
+            error.to_string(),
+            format!(
                 "Buck setting `test_section.test_flag` cannot be overridden from home local settings file `{}`",
                 home_path.display()
-            )),
-            "{error_text}"
+            )
         );
-        Ok(())
     }
 
     #[test]

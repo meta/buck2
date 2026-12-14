@@ -740,6 +740,8 @@ impl RecentList {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.reading = None;
+                    // what this frame drew before now has not seen the last of what was read
+                    ctx.request_repaint();
                     return;
                 }
             }

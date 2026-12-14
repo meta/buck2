@@ -10,9 +10,7 @@ prelude = native  # Avoid warnings and auto-formatters
 
 constraint_with_aliases(
     name = "maybe_build_only_native_code",
-    aliases = {
-        "build_only_native_code": "build_only_native_code",
-    },
+    aliases = {},
     default = "unspecified",
     values = [
         "build_only_native_code",
@@ -23,9 +21,7 @@ constraint_with_aliases(
 
 constraint_with_aliases(
     name = "maybe_merge_native_libraries",
-    aliases = {
-        "merge_native_libraries": "merge_native_libraries",
-    },
+    aliases = {},
     default = "unspecified",
     values = [
         "merge_native_libraries",

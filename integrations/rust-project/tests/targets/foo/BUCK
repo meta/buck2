@@ -84,23 +84,23 @@ rust_library(
 rust_library(
     name = "g_with_concat_env",
     srcs = ["lib_g.rs"],
-    crate_root = "lib_g.rs",
     # buildifier: disable=dict-concatenation
-    env = {"UNIVERSAL": "1"} + select({
+    compile_env = {"UNIVERSAL": "1"} + select({
         "DEFAULT": {"DEFAULT_ONLY": "2"},
         "ovr_config//os:macos": {},
     }),
+    crate_root = "lib_g.rs",
     target_compatible_with = ["ovr_config//cpu/constraints:riscv64"],
 )
 
 rust_library(
     name = "g_with_select_no_default",
     srcs = ["lib_g.rs"],
-    crate_root = "lib_g.rs",
-    env = {
+    compile_env = {
         "MACOS_ONLY": select({"ovr_config//os:macos": "1"}),
         "UNIVERSAL": "1",
     },
+    crate_root = "lib_g.rs",
     features = select({"ovr_config//os:macos": ["macos_only"]}),
     target_compatible_with = ["ovr_config//cpu/constraints:riscv64"],
 )
@@ -114,8 +114,8 @@ rust_binary(
 rust_library(
     name = "g_with_incompatible_exec_dep",
     srcs = ["lib_g.rs"],
+    compile_env = {"TOOL": "$(exe :g_incompatible_tool)"},
     crate_root = "lib_g.rs",
-    env = {"TOOL": "$(exe :g_incompatible_tool)"},
     # No execution platform can build this, by design.
     labels = [ci.skip_target()],
     unittests = False,

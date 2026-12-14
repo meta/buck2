@@ -213,6 +213,9 @@ def get_source_only_abi_compiling_deps(
                 fail("source_only_abi_deps must produce a JavaLibraryInfo but '{}' does not, please remove it".format(d.label))
             if info.library_output:
                 source_only_abi_deps_filter[info.library_output.abi] = True
+            elif info.compiling_deps:
+                for exported in info.compiling_deps.traverse():
+                    source_only_abi_deps_filter[exported.abi] = True
 
         def filter_compiling_deps(dep):
             return dep.abi in source_only_abi_deps_filter or dep.required_for_source_only_abi

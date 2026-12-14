@@ -415,7 +415,7 @@ internment = { version = "0.8.6", features = ["arc", "serde"] }
 inventory = "0.3.25"
 ipnetwork = { version = "0.21.1", features = ["serde"] }
 is_proc_translated = "0.1.1"
-itertools = "0.15.0"
+itertools = "0.16.0"
 jiff = { version = "1.0.2", features = ["serde", "tzdb-bundle-always"] }
 libc = "0.2.191"
 linked-hash-map = { version = "0.5", features = ["serde_impl"] }

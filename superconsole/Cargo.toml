@@ -18,7 +18,7 @@ bytes = "1.12.2"
 crossbeam-channel = "0.5.17"
 crossterm = { version = "0.29", features = ["serde"] }
 futures = "0.3.34"
-itertools = "0.15.0"
+itertools = "0.16.0"
 pin-project = "1.2.0"
 take_mut = "0.2"
 thiserror = "2.0.21"

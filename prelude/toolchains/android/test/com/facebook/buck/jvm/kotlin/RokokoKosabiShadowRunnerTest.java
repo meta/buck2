@@ -52,6 +52,8 @@ import java.util.Optional;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -784,7 +786,7 @@ public class RokokoKosabiShadowRunnerTest {
   }
 
   @Test
-  public void buildArgumentsStripsStubsAndAddsCertifiedOptions() {
+  public void buildArgumentsStripsStubsAndAddsCertifiedOptions() throws IOException {
     AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
     AbsPath depJar = root.resolve("libs/dep.jar");
     AbsPath stubsJar = root.resolve("build-out/__my_target_stubgen_stubs.jar");
@@ -794,14 +796,17 @@ public class RokokoKosabiShadowRunnerTest {
         RokokoKosabiShadowRunner.filterCompilationClasspath(ImmutableList.of(depJar, stubsJar));
     assertEquals(ImmutableList.of(depJar), filteredCp);
 
-    ImmutableList<Path> filteredSources =
-        RokokoKosabiShadowRunner.filterSourceFiles(
+    RokokoKosabiShadowRunner.PreparedSources preparedSources =
+        RokokoKosabiShadowRunner.prepareSourceFiles(
             root,
             ImmutableSortedSet.orderedBy(RelPath.comparator())
                 .add(RelPath.get("src/A.kt"))
                 .add(RelPath.get("build-out/__my_target_stubgen_stubs_zip__/stubs.src.zip"))
-                .build());
+                .build(),
+            root.resolve("extract").getPath());
+    ImmutableList<Path> filteredSources = preparedSources.kotlinSources;
     assertEquals(ImmutableList.of(root.resolve("src/A.kt").getPath()), filteredSources);
+    assertEquals(ImmutableList.of(), preparedSources.javaSources);
 
     RokokoKosabiShadowRunner.ShadowRequest request =
         new RokokoKosabiShadowRunner.ShadowRequest(
@@ -1294,5 +1299,263 @@ public class RokokoKosabiShadowRunnerTest {
     assertTrue(args.contains("plugin:com.facebook.k2.jvm.abi.gen:kotlincVersion=2.5.0"));
     assertFalse(args.contains(RokokoKosabiShadowRunner.CERTIFY_LV24_OPTION));
     assertTrue(args.contains("-language-version=2.5"));
+  }
+
+  private static void writeZip(Path zipPath, ImmutableMap<String, byte[]> entries)
+      throws IOException {
+    Path parent = zipPath.getParent();
+    if (parent != null) {
+      Files.createDirectories(parent);
+    }
+    try (OutputStream out = Files.newOutputStream(zipPath);
+        ZipOutputStream zos = new ZipOutputStream(out)) {
+      for (java.util.Map.Entry<String, byte[]> e : entries.entrySet()) {
+        zos.putNextEntry(new ZipEntry(e.getKey()));
+        zos.write(e.getValue());
+        zos.closeEntry();
+      }
+    }
+  }
+
+  @Test
+  public void prepareSourceFilesExtractsKspArchiveAndSeparatesJavaFromKotlin() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kspZip = root.resolve("build-out/__t_ksp_gen_sources__/generated.src.zip").getPath();
+    writeZip(
+        kspZip,
+        ImmutableMap.of(
+            "com/example/Gen.kt",
+            "package com.example\nclass Gen\n".getBytes(StandardCharsets.UTF_8),
+            "com/example/GenJava.java",
+            "package com.example;\npublic class GenJava {}\n".getBytes(StandardCharsets.UTF_8),
+            "com/example/GenClass.class",
+            new byte[] {1, 2, 3},
+            "META-INF/services/com.example.Svc",
+            "com.example.Impl\n".getBytes(StandardCharsets.UTF_8)));
+
+    Path emptyZip = root.resolve("build-out/__t_empty__/empty.src.zip").getPath();
+    writeZip(emptyZip, ImmutableMap.of());
+
+    Path stubsZip = root.resolve("build-out/__t_stubgen_stubs_zip__/stubs.src.zip").getPath();
+    writeZip(stubsZip, ImmutableMap.of("Stub.kt", "class Stub\n".getBytes(StandardCharsets.UTF_8)));
+
+    Path extractRoot = root.resolve("extracted").getPath();
+    RokokoKosabiShadowRunner.PreparedSources prepared =
+        RokokoKosabiShadowRunner.prepareSourceFiles(
+            root,
+            ImmutableSortedSet.orderedBy(RelPath.comparator())
+                .add(RelPath.get("src/Main.kt"))
+                .add(RelPath.get("src/Helper.java"))
+                .add(RelPath.get("build-out/__t_ksp_gen_sources__/generated.src.zip"))
+                .add(RelPath.get("build-out/__t_empty__/empty.src.zip"))
+                .add(RelPath.get("build-out/__t_stubgen_stubs_zip__/stubs.src.zip"))
+                .build(),
+            extractRoot);
+
+    assertEquals(2, prepared.kotlinSources.size());
+    assertTrue(prepared.kotlinSources.stream().anyMatch(p -> p.endsWith("src/Main.kt")));
+    assertTrue(prepared.kotlinSources.stream().anyMatch(p -> p.endsWith("com/example/Gen.kt")));
+    assertFalse(prepared.kotlinSources.stream().anyMatch(p -> p.toString().contains("Stub.kt")));
+
+    assertEquals(2, prepared.javaSources.size());
+    assertTrue(prepared.javaSources.stream().anyMatch(p -> p.endsWith("src/Helper.java")));
+    assertTrue(prepared.javaSources.stream().anyMatch(p -> p.endsWith("com/example/GenJava.java")));
+
+    RokokoKosabiShadowRunner.ShadowRequest req =
+        new RokokoKosabiShadowRunner.ShadowRequest(
+            root.resolve("rokoko_kosabi"),
+            root,
+            Paths.get("abi_out"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).build(),
+            ImmutableList.of(),
+            ImmutableList.of("-module-name", "m", "-no-stdlib"),
+            new LanguageVersion("2.4"),
+            ImmutableList.of(),
+            false,
+            false,
+            Optional.empty(),
+            RelPath.get("reports"));
+    ImmutableList<String> args =
+        RokokoKosabiShadowRunner.buildArguments(
+            req,
+            ImmutableList.of(),
+            prepared.kotlinSources,
+            prepared.javaSources,
+            root.resolve("nk_out").getPath(),
+            null,
+            "/fake/jdk");
+
+    long javaRootArgs = args.stream().filter(a -> a.startsWith("-Xjava-source-roots=")).count();
+    assertEquals(2L, javaRootArgs);
+    assertTrue(
+        args.stream()
+            .anyMatch(a -> a.startsWith("-Xjava-source-roots=") && a.endsWith("src/Helper.java")));
+    assertTrue(
+        args.stream()
+            .anyMatch(
+                a ->
+                    a.startsWith("-Xjava-source-roots=")
+                        && a.endsWith("com/example/GenJava.java")));
+    // .java files must never be passed as positional arguments (which would invoke java_half).
+    assertFalse(
+        args.stream().anyMatch(a -> a.endsWith(".java") && !a.startsWith("-Xjava-source-roots=")));
+    assertFalse(args.stream().anyMatch(a -> a.endsWith(".src.zip")));
+  }
+
+  @Test
+  public void ksp2ShadowWithGeneratedSrcZipMixedJavaAndKspClassesDirScoresExact()
+      throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = root.resolve("abi_out").getPath();
+    Files.createDirectories(kotlincOut.resolve("com/example"));
+    Files.createDirectories(kotlincOut.resolve("META-INF"));
+    Files.write(kotlincOut.resolve("com/example/Main.class"), new byte[] {1, 2, 3, 4});
+    Files.write(kotlincOut.resolve("com/example/Gen.class"), new byte[] {5, 6, 7, 8});
+    Files.write(kotlincOut.resolve("META-INF/example.kotlin_module"), new byte[] {9, 8, 7});
+
+    Path kspClassesDir = root.resolve("build-out/__example_ksp_classes__").getPath();
+    Files.createDirectories(kspClassesDir.resolve("com/example"));
+    Files.write(kspClassesDir.resolve("com/example/KspGenerated.class"), new byte[] {4, 3, 2, 1});
+    Path depJar = root.resolve("libs/dep.jar").getPath();
+    Files.createDirectories(depJar.getParent());
+    Files.write(depJar, new byte[] {0});
+    Path stubsJar = root.resolve("build-out/__example_stubgen_stubs.jar").getPath();
+    Files.createDirectories(stubsJar.getParent());
+    Files.write(stubsJar, new byte[] {0});
+
+    Path mainKt = root.resolve("src/Main.kt").getPath();
+    Files.createDirectories(mainKt.getParent());
+    Files.writeString(mainKt, "package com.example\nclass Main\n", StandardCharsets.UTF_8);
+    Path helperJava = root.resolve("src/Helper.java").getPath();
+    Files.writeString(
+        helperJava, "package com.example;\npublic class Helper {}\n", StandardCharsets.UTF_8);
+
+    Path kspZip = root.resolve("build-out/__example_ksp_gen_sources__/generated.src.zip").getPath();
+    writeZip(
+        kspZip,
+        ImmutableMap.of(
+            "com/example/Gen.kt",
+            "package com.example\nclass Gen\n".getBytes(StandardCharsets.UTF_8),
+            "com/example/GenHelper.java",
+            "package com.example;\npublic class GenHelper {}\n".getBytes(StandardCharsets.UTF_8)));
+
+    Path recordedArgs = root.resolve("recorded_args.txt").getPath();
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_ksp2.sh",
+            "if [ \"$#\" -eq 1 ] && [ \"${1#@}\" != \"$1\" ]; then\n"
+                + "  cp \"${1#@}\" \""
+                + recordedArgs
+                + "\"\n"
+                + "fi\n"
+                + argParserSnippet()
+                + "mkdir -p \"$OUT_DIR/com/example\" \"$OUT_DIR/META-INF\"\n"
+                + "cp \""
+                + kotlincOut.resolve("com/example/Main.class")
+                + "\" \"$OUT_DIR/com/example/Main.class\"\n"
+                + "cp \""
+                + kotlincOut.resolve("com/example/Gen.class")
+                + "\" \"$OUT_DIR/com/example/Gen.class\"\n"
+                + "cp \""
+                + kotlincOut.resolve("META-INF/example.kotlin_module")
+                + "\" \"$OUT_DIR/META-INF/example.kotlin_module\"");
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult result =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                AbsPath.of(fakeBin),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Main.kt"))
+                    .add(RelPath.get("src/Helper.java"))
+                    .add(RelPath.get("build-out/__example_ksp_gen_sources__/generated.src.zip"))
+                    .add(RelPath.get("build-out/__example_stubgen_stubs_zip__/stubs.src.zip"))
+                    .build(),
+                ImmutableList.of(
+                    AbsPath.of(kspClassesDir), AbsPath.of(depJar), AbsPath.of(stubsJar)),
+                ImmutableList.of("-module-name", "example", "-no-stdlib"),
+                new LanguageVersion("2.4"),
+                ImmutableList.of("preserveDeclarationOrder=false"),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+
+    assertEquals(
+        "Expected EXACT for KSP2 + mixed Java+Kotlin shadow, got: " + result.formatExtras(),
+        RokokoKosabiShadowRunner.Status.EXACT,
+        result.getStatus());
+
+    List<String> captured = Files.readAllLines(recordedArgs, StandardCharsets.UTF_8);
+    assertTrue(
+        "kspClassesOutput dir must be preserved on -classpath",
+        captured.stream().anyMatch(a -> a.contains("__example_ksp_classes__")));
+    assertFalse(
+        "stubgen stubs.jar must be stripped from -classpath",
+        captured.stream().anyMatch(a -> a.contains("_stubgen_stubs.jar")));
+    assertTrue(
+        captured.stream()
+            .anyMatch(a -> a.startsWith("-Xjava-source-roots=") && a.endsWith("src/Helper.java")));
+    assertTrue(
+        captured.stream()
+            .anyMatch(
+                a ->
+                    a.startsWith("-Xjava-source-roots=")
+                        && a.endsWith("com/example/GenHelper.java")));
+    assertTrue(captured.stream().anyMatch(a -> a.endsWith("com/example/Gen.kt")));
+  }
+
+  @Test
+  public void pureJavaSourcesOnlyReturnsRefusedAndZipSlipReportsError() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path onlyJava = root.resolve("src/Only.java").getPath();
+    Files.createDirectories(onlyJava.getParent());
+    Files.writeString(onlyJava, "class Only {}\n", StandardCharsets.UTF_8);
+
+    RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk");
+    RokokoKosabiShadowRunner.ShadowResult pureJavaResult =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                root.resolve("nonexistent_bin"),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("src/Only.java"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+    assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, pureJavaResult.getStatus());
+    assertTrue(pureJavaResult.getRefusal().contains("no non-stubgen Kotlin sources"));
+
+    Path badZip = root.resolve("build-out/bad.src.zip").getPath();
+    writeZip(
+        badZip, ImmutableMap.of("../escape.kt", "class Escape\n".getBytes(StandardCharsets.UTF_8)));
+    RokokoKosabiShadowRunner.ShadowResult zipSlipResult =
+        runner.run(
+            new RokokoKosabiShadowRunner.ShadowRequest(
+                root.resolve("nonexistent_bin"),
+                root,
+                Paths.get("abi_out"),
+                ImmutableSortedSet.orderedBy(RelPath.comparator())
+                    .add(RelPath.get("build-out/bad.src.zip"))
+                    .build(),
+                ImmutableList.of(),
+                ImmutableList.of(),
+                new LanguageVersion("2.4"),
+                ImmutableList.of(),
+                false,
+                false,
+                Optional.empty(),
+                RelPath.get("reports")));
+    assertEquals(RokokoKosabiShadowRunner.Status.ERROR, zipSlipResult.getStatus());
+    assertTrue(zipSlipResult.getRefusal().contains("escapes extraction dir"));
   }
 }

@@ -15,6 +15,7 @@ import static com.facebook.buck.jvm.java.CompilerOutputPaths.getKotlinTempDepFil
 import com.facebook.buck.core.filesystems.AbsPath;
 import com.facebook.buck.core.filesystems.RelPath;
 import com.facebook.buck.jvm.cd.command.kotlin.LanguageVersion;
+import com.facebook.buck.jvm.java.JavaPaths;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
@@ -32,10 +33,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -51,6 +55,7 @@ import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import org.jspecify.annotations.Nullable;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Opcodes;
@@ -105,6 +110,7 @@ public class RokokoKosabiShadowRunner {
           KosabiConfig.PROPERTY_ROKOKO_STUBGEN_SO);
   private static final String STUBS_SRC_ZIP_NAME = "stubs.src.zip";
   private static final String STUBGEN_STUBS_JAR_SUFFIX = "_stubgen_stubs.jar";
+  private static final String X_JAVA_SOURCE_ROOTS_PREFIX = "-Xjava-source-roots=";
   private static final String JAR_URI_PREFIX = "jar:file://";
   private static final String JAR_ENTRY_SEPARATOR = "!/";
   private static final String KOTLIN_METADATA_DESCRIPTOR = "Lkotlin/Metadata;";
@@ -367,18 +373,20 @@ public class RokokoKosabiShadowRunner {
 
       ImmutableList<AbsPath> filteredClasspath =
           filterCompilationClasspath(request.compilationClasspath);
-      ImmutableList<Path> filteredSources =
-          filterSourceFiles(request.ruleCellRoot, request.sourceFilePaths);
-      if (filteredSources.isEmpty()) {
+      PreparedSources preparedSources =
+          prepareSourceFiles(
+              request.ruleCellRoot, request.sourceFilePaths, tempDir.resolve("extracted_srcs"));
+      if (preparedSources.kotlinSources.isEmpty()) {
         return new ShadowResult(
-            Status.REFUSED, elapsedMs(startNanos), "no non-stubgen sources", "");
+            Status.REFUSED, elapsedMs(startNanos), "no non-stubgen Kotlin sources", "");
       }
 
       ImmutableList<String> args =
           buildArguments(
               request,
               filteredClasspath,
-              filteredSources,
+              preparedSources.kotlinSources,
+              preparedSources.javaSources,
               nkOutDir,
               nkDepFile,
               jdkHomeSupplier.get());
@@ -480,16 +488,100 @@ public class RokokoKosabiShadowRunner {
     return filtered.build();
   }
 
+  static final class PreparedSources {
+    final ImmutableList<Path> kotlinSources;
+    final ImmutableList<Path> javaSources;
+
+    PreparedSources(ImmutableList<Path> kotlinSources, ImmutableList<Path> javaSources) {
+      this.kotlinSources = kotlinSources;
+      this.javaSources = javaSources;
+    }
+  }
+
+  /**
+   * Prepares non-stubgen Kotlin and Java source files for {@code rokoko-kosabi}, mirroring {@code
+   * KotlinUnarchiverKt.getExpandedSourcePaths}: skips {@code stubs.src.zip}, extracts {@code .kt},
+   * {@code .kts}, and {@code .java} entries from {@code .src.zip} / {@code -sources.jar} archives
+   * (such as KSP2's {@code generated.src.zip}) into {@code extractionRoot}, and separates {@code
+   * .java} sources so they are passed via {@code -Xjava-source-roots=...} (matching {@code
+   * KotlincStep}'s Kotlin-only output directory).
+   */
   @VisibleForTesting
-  static ImmutableList<Path> filterSourceFiles(
-      AbsPath ruleCellRoot, ImmutableSortedSet<RelPath> sourceFilePaths) {
-    ImmutableList.Builder<Path> filtered = ImmutableList.builder();
+  static PreparedSources prepareSourceFiles(
+      AbsPath ruleCellRoot, ImmutableSortedSet<RelPath> sourceFilePaths, Path extractionRoot)
+      throws IOException {
+    ImmutableList.Builder<Path> kotlinSources = ImmutableList.builder();
+    ImmutableList.Builder<Path> javaSources = ImmutableList.builder();
+    int archiveIndex = 0;
     for (RelPath src : sourceFilePaths) {
-      if (!isStubgenSourceZip(src)) {
-        filtered.add(ruleCellRoot.resolve(src).getPath());
+      if (isStubgenSourceZip(src)) {
+        continue;
+      }
+      Path resolved = ruleCellRoot.resolve(src).getPath();
+      String pathString = src.toString();
+      if (pathString.endsWith(".kt") || pathString.endsWith(".kts")) {
+        kotlinSources.add(resolved);
+      } else if (pathString.endsWith(".java")) {
+        javaSources.add(resolved);
+      } else if (pathString.endsWith(JavaPaths.SRC_ZIP) || pathString.endsWith(JavaPaths.SRC_JAR)) {
+        extractSourceArchive(
+            resolved,
+            extractionRoot.resolve("archive_" + archiveIndex++),
+            kotlinSources,
+            javaSources);
       }
     }
-    return filtered.build();
+    return new PreparedSources(kotlinSources.build(), javaSources.build());
+  }
+
+  private static void extractSourceArchive(
+      Path archivePath,
+      Path destDir,
+      ImmutableList.Builder<Path> kotlinSources,
+      ImmutableList.Builder<Path> javaSources)
+      throws IOException {
+    if (!Files.isRegularFile(archivePath)) {
+      return;
+    }
+    Path normalizedDestDir = destDir.toAbsolutePath().normalize();
+    try (ZipFile zipFile = new ZipFile(archivePath.toFile())) {
+      List<ZipEntry> entries = new ArrayList<>();
+      Enumeration<? extends ZipEntry> rawEntries = zipFile.entries();
+      while (rawEntries.hasMoreElements()) {
+        entries.add(rawEntries.nextElement());
+      }
+      entries.sort(Comparator.comparing(ZipEntry::getName));
+      for (ZipEntry entry : entries) {
+        if (entry.isDirectory()) {
+          continue;
+        }
+        String name = entry.getName();
+        boolean isKotlin = name.endsWith(".kt") || name.endsWith(".kts");
+        boolean isJava = name.endsWith(".java");
+        if (!isKotlin && !isJava) {
+          continue;
+        }
+        Path outPath = normalizedDestDir.resolve(name).normalize();
+        if (!outPath.startsWith(normalizedDestDir)) {
+          throw new IOException("Source archive entry escapes extraction dir: " + name);
+        }
+        Path parent = outPath.getParent();
+        if (parent != null) {
+          Files.createDirectories(parent);
+        }
+        try (InputStream in = zipFile.getInputStream(entry)) {
+          if (in == null) {
+            throw new IOException("Missing stream for source archive entry: " + name);
+          }
+          Files.copy(in, outPath, StandardCopyOption.REPLACE_EXISTING);
+        }
+        if (isKotlin) {
+          kotlinSources.add(outPath);
+        } else {
+          javaSources.add(outPath);
+        }
+      }
+    }
   }
 
   @VisibleForTesting
@@ -497,6 +589,25 @@ public class RokokoKosabiShadowRunner {
       ShadowRequest request,
       ImmutableList<AbsPath> filteredClasspath,
       ImmutableList<Path> filteredSources,
+      Path nkOutDir,
+      @Nullable Path nkDepFile,
+      @Nullable String jdkHome) {
+    return buildArguments(
+        request,
+        filteredClasspath,
+        filteredSources,
+        ImmutableList.of(),
+        nkOutDir,
+        nkDepFile,
+        jdkHome);
+  }
+
+  @VisibleForTesting
+  static ImmutableList<String> buildArguments(
+      ShadowRequest request,
+      ImmutableList<AbsPath> filteredClasspath,
+      ImmutableList<Path> kotlinSources,
+      ImmutableList<Path> javaSources,
       Path nkOutDir,
       @Nullable Path nkDepFile,
       @Nullable String jdkHome) {
@@ -580,7 +691,10 @@ public class RokokoKosabiShadowRunner {
       args.add("-P", "plugin:buck_deps_tracker:out=" + nkDepFile.toString());
     }
 
-    for (Path source : filteredSources) {
+    for (Path javaSource : javaSources) {
+      args.add(X_JAVA_SOURCE_ROOTS_PREFIX + javaSource.toString());
+    }
+    for (Path source : kotlinSources) {
       args.add(source.toString());
     }
     return args.build();

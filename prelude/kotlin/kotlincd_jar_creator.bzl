@@ -22,6 +22,7 @@ load("@prelude//java:java_toolchain.bzl", "AbiGenerationMode", "DepFiles", "Java
 load(
     "@prelude//java/plugins:java_annotation_processor.bzl",
     "AnnotationProcessorProperties",  # @unused Used as type
+    "is_ksp_processor",
 )
 load(
     "@prelude//java/plugins:java_plugin.bzl",
@@ -321,7 +322,7 @@ def create_jar_artifact_kotlincd(
         source_only_friend_abis = get_source_only_friend_path_abis(friend_paths, source_only_abi_deps)
         rokoko_kosabi_bin = (
             kotlin_toolchain.rokoko_kosabi_bin
-            if _is_rokoko_kosabi_cohort_eligible(
+            if is_rokoko_kosabi_cohort_eligible(
                 label = label,
                 srcs = srcs,
                 annotation_processor_properties = annotation_processor_properties,
@@ -784,7 +785,7 @@ def is_rokoko_kosabi_in_cohort(
         return False
     return _in_rokoko_kosabi_cohort_arm(qualified_name, kotlin_toolchain.rokoko_kosabi_target_percent)
 
-def _is_rokoko_kosabi_cohort_eligible(
+def is_rokoko_kosabi_cohort_eligible(
     label: Label,
     srcs: list[Artifact],
     annotation_processor_properties: AnnotationProcessorProperties,
@@ -795,13 +796,15 @@ def _is_rokoko_kosabi_cohort_eligible(
         return False
     if kotlin_toolchain.rokoko_kosabi_mode != "shadow" or kotlin_toolchain.rokoko_kosabi_bin == None:
         return False
-    if not srcs:
-        return False
+    has_kotlin_src = False
     for src in srcs:
-        if src.extension != ".kt":
-            return False
+        if src.extension == ".kt":
+            has_kotlin_src = True
+            break
+    if not has_kotlin_src:
+        return False
     for ap in annotation_processor_properties.annotation_processors:
-        if ap.affects_abi:
+        if ap.affects_abi and not is_ksp_processor(ap):
             return False
     return is_rokoko_kosabi_in_cohort(label, kotlin_toolchain)
 

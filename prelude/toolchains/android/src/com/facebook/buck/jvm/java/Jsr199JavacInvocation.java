@@ -163,6 +163,11 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
   }
 
   @Override
+  public boolean foundNoSourceFiles() {
+    return worker != null && worker.foundNoSourceFiles;
+  }
+
+  @Override
   public int buildClasses() throws InterruptedException {
     // write javaSourceFilePaths to classes file
     // for buck user to have a list of all .java files to be compiled
@@ -217,6 +222,7 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
     @Nullable private JavaInMemoryFileManager inMemoryFileManager;
     @Nullable private final ClassUsageTracker classUsageTracker;
     @Nullable private final CompilerClassToSourceMap classToSourceMap;
+    private volatile boolean foundNoSourceFiles;
 
     private CompilerWorker(ListeningExecutorService executor) {
       this.executor = executor;
@@ -474,6 +480,7 @@ class Jsr199JavacInvocation implements ResolvedJavac.Invocation {
           String message = Objects.requireNonNull(ex.getLocalizedMessage());
           if (message.equals("no source files") || message.equals("error: no source files")) {
             success = true;
+            foundNoSourceFiles = true;
           }
         }
         if (javacTask instanceof FrontendOnlyJavacTaskProxy) {

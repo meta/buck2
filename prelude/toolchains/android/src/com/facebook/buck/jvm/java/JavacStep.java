@@ -18,11 +18,13 @@ import com.facebook.buck.jvm.core.BuildTargetValue;
 import com.facebook.buck.step.StepExecutionResult;
 import com.facebook.buck.step.StepExecutionResults;
 import com.facebook.buck.step.isolatedsteps.IsolatedStep;
+import com.facebook.buck.step.isolatedsteps.java.JarDirectoryStep;
 import com.facebook.infer.annotation.Nullsafe;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.MoreObjects;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
 import java.io.IOException;
 import java.util.Optional;
@@ -115,8 +117,14 @@ public class JavacStep implements IsolatedStep {
         exitCode = invocation.buildClasses();
       }
 
+      Optional<JarParameters> abiJarParameters = getAbiJarWrittenByJavac();
       if (exitCode != StepExecutionResults.SUCCESS_EXIT_CODE) {
         stderr = Optional.of(state.getStderrContents());
+      } else if (abiJarParameters.isPresent() && invocation.foundNoSourceFiles()) {
+        StepExecutionResult abiJarResult =
+            writeAbiWithoutSourceFiles(context, abiJarParameters.get());
+        exitCode = abiJarResult.getExitCode();
+        stderr = abiJarResult.getStderr();
       } else if (state.getCompilerParameters().getAbiGenerationMode()
               == AbiGenerationMode.MIGRATING_TO_SOURCE_ONLY
           && state.getCompilerParameters().getSourceOnlyAbiRuleInfoFactory() != null
@@ -145,6 +153,52 @@ public class JavacStep implements IsolatedStep {
         state.getCompilerParameters().getSourceFilePaths().stream()
             .map(path -> ruleCellRoot.resolve(path).getPath())
             .collect(ImmutableList.toImmutableList()));
+  }
+
+  /**
+   * The ABI jar javac writes for a source or source-only ABI rule once it has entered the
+   * compilation units; empty for a library, and for a mixed module, whose ABI another step jars.
+   */
+  private Optional<JarParameters> getAbiJarWrittenByJavac() {
+    if (mixedModule || !invokingRule.hasAbiJar()) {
+      return Optional.empty();
+    }
+    return state.getAbiJarParameters();
+  }
+
+  /**
+   * Writes the ABI jar that an empty source list gets, and an empty class usage file: with no
+   * source file, javac stops before enter, where it writes both.
+   */
+  private StepExecutionResult writeAbiWithoutSourceFiles(
+      IsolatedExecutionContext context, JarParameters abiJarParameters)
+      throws IOException, InterruptedException {
+    IsolatedStep jarStep = newAbiJarStep(abiJarParameters);
+    StepExecutionResult jarResult = jarStep.executeIsolatedStep(context);
+    if (jarResult.getExitCode() != StepExecutionResults.SUCCESS_EXIT_CODE) {
+      return new StepExecutionResult(
+          jarResult.getExitCode(),
+          Optional.of(
+              String.format(
+                  "Failed to write the ABI jar of sources that hold no compilation unit (%s): %s",
+                  jarStep.getIsolatedStepDescription(context), jarResult.getStderr().orElse(""))));
+    }
+    if (state.getCompilerParameters().getShouldTrackClassUsage()) {
+      new DefaultClassUsageFileWriter()
+          .writeFile(
+              ImmutableMap.of(),
+              CompilerOutputPaths.getJavaDepFilePath(
+                  compilerOutputPathsValue.getByType(invokingRule.getType()).getOutputJarDirPath()),
+              context.getRuleCellRoot(),
+              configuredBuckOut);
+    }
+    return jarResult;
+  }
+
+  /** The step that jars the ABI of sources that hold no compilation unit. */
+  @VisibleForTesting
+  IsolatedStep newAbiJarStep(JarParameters abiJarParameters) {
+    return new JarDirectoryStep(abiJarParameters);
   }
 
   @VisibleForTesting

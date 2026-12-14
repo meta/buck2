@@ -66,6 +66,14 @@ public interface ResolvedJavac {
 
     int buildClasses() throws InterruptedException;
 
+    /**
+     * Whether javac ended the build with "no source files": it set up its options and processors
+     * and found no compilation unit to enter, so it wrote no ABI jar.
+     */
+    default boolean foundNoSourceFiles() {
+      return false;
+    }
+
     @Override
     void close();
   }

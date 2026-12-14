@@ -388,7 +388,7 @@ games = { path = "games" }
 glob = "0.3.4"
 globset = { version = "0.4.22", features = ["serde1"] }
 h2 = "0.4.20"
-hashbrown = "0.17.1"
+hashbrown = "0.17.2"
 hex = { version = "0.4.3", features = ["alloc"] }
 hmap = { version = "0.1.0", path = "gazebo/hmap" }
 host_sharing = { path = "host_sharing" }

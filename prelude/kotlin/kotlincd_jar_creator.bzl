@@ -60,9 +60,11 @@ load(
     "create_kosabi_abi_jar",
     "parse_kosabi_mode",
 )
+load("@prelude//kotlin:kotlin_compile_spec.bzl", "RokokoCompilerMode")
 load("@prelude//kotlin:kotlin_compiler_plugin_info.bzl", "abi_affecting_plugins")
 load("@prelude//kotlin:kotlin_toolchain.bzl", "KotlinToolchainInfo")
 load("@prelude//kotlin:kotlin_utils.bzl", "get_kotlinc_compatible_target", "jvm_abi_gen_preserves_declaration_order", "kotlinc_arg_text")
+load("@prelude//kotlin:rokoko_jar_creator.bzl", "create_rokoko_library_action", "resolve_rokoko_compiler_route")
 load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:utils.bzl", "map_idx")
@@ -104,7 +106,7 @@ def create_jar_artifact_kotlincd(
     enable_depfiles: [bool, None] = True,
     track_files_which_skipped_compilation: bool = False,
     ctx: AnalysisContext | None = None,
-) -> (JavaCompileOutputs, Artifact, dict[str, Artifact]):
+) -> (JavaCompileOutputs, Artifact | None, dict[str, Artifact]):
     resources_map = get_resources_map(
         java_toolchain = java_toolchain,
         package = label.package,
@@ -119,6 +121,23 @@ def create_jar_artifact_kotlincd(
                 language_version
             )
         )
+    rokoko_compiler_mode, rokoko_compiler_tier = resolve_rokoko_compiler_route(
+        label = label,
+        srcs = srcs,
+        is_creating_subtarget = is_creating_subtarget,
+        kotlin_toolchain = kotlin_toolchain,
+        annotation_processor_properties = annotation_processor_properties,
+        plugin_params = plugin_params,
+        kotlin_compiler_plugins = kotlin_compiler_plugins,
+        resources_map = resources_map,
+        remove_classes = remove_classes,
+        manifest_file = manifest_file,
+        jar_postprocessor = jar_postprocessor,
+        custom_jdk_info = custom_jdk_info,
+        optional_dirs = optional_dirs,
+    )
+    is_rokoko_native_or_fallback = rokoko_compiler_mode in (RokokoCompilerMode("native"), RokokoCompilerMode("fallback"))
+
     actual_abi_generation_mode = abi_generation_mode or AbiGenerationMode("class") if srcs else AbiGenerationMode("none")
     kosabi_applicability_cell_root = (
         label.cell_root
@@ -130,6 +149,7 @@ def create_jar_artifact_kotlincd(
         actions_identifier,
         label,
         uses_content_based_paths = True,
+        declare_annotations = rokoko_compiler_mode != RokokoCompilerMode("native"),
         emit_compiler_class_to_source_map = not is_creating_subtarget,
         emit_class_names = not is_creating_subtarget,
     )
@@ -138,7 +158,10 @@ def create_jar_artifact_kotlincd(
     # the fallback in cd_jar_creator_util.bzl (create_abi) handles class-abi generation
     # for subtargets. This keeps the kotlincd action key config-invariant. See T264990210.
     should_create_class_abi = (
-        not is_creating_subtarget and actual_abi_generation_mode == AbiGenerationMode("class") and kotlin_toolchain.jvm_abi_gen_plugin != None
+        not is_creating_subtarget
+        and not is_rokoko_native_or_fallback
+        and actual_abi_generation_mode == AbiGenerationMode("class")
+        and kotlin_toolchain.jvm_abi_gen_plugin != None
     )
     if should_create_class_abi:
         class_abi_jar = declare_prefixed_output(actions, actions_identifier, "class-abi.jar", has_content_based_path = True)
@@ -157,8 +180,12 @@ def create_jar_artifact_kotlincd(
         or (kotlin_toolchain.kosabi_applicability_incremental and kotlin_toolchain.incremental_input_tracking),
         "Kosabi applicability requires a full compilation unless kotlin.kosabi_applicability_incremental and " + "kotlin.incremental_input_tracking are set",
     )
-    should_kotlinc_run_incrementally = kotlin_toolchain.enable_incremental_compilation and incremental
-    incremental_state_dir = declare_prefixed_output(actions, actions_identifier, "incremental_state", has_content_based_path = True, dir = True)
+    should_kotlinc_run_incrementally = kotlin_toolchain.enable_incremental_compilation and incremental and rokoko_compiler_mode == None
+    incremental_state_dir = (
+        declare_prefixed_output(actions, actions_identifier, "incremental_state", has_content_based_path = True, dir = True)
+        if rokoko_compiler_mode == None
+        else None
+    )
     incremental_metadata_ignored_inputs_tag = actions.artifact_tag()
 
     compiling_deps_tset = get_compiling_deps_tset(actions, deps, [additional_classpath_entries] if additional_classpath_entries else [])
@@ -201,7 +228,7 @@ def create_jar_artifact_kotlincd(
 
     track_class_usage = enable_depfiles and kotlin_toolchain.track_class_usage_plugin != None
 
-    if track_files_which_skipped_compilation:
+    if track_files_which_skipped_compilation and not is_rokoko_native_or_fallback:
         files_which_skipped_compilation = declare_prefixed_output(actions, actions_identifier, "files_which_skipped_compilation", has_content_based_path = True)
         jvm_abi_files_which_skipped_compilation = (
             declare_prefixed_output(actions, actions_identifier, "jvm_abi_files_which_skipped_compilation", has_content_based_path = True)
@@ -277,32 +304,91 @@ def create_jar_artifact_kotlincd(
         ),
     )
 
-    library_command_builder = command_builder(
-        kotlin_extra_params = kotlin_extra_params,
-        provide_classpath_snapshot = should_kotlinc_run_incrementally,
-        incremental_metadata_ignored_inputs_tag = incremental_metadata_ignored_inputs_tag if should_kotlinc_run_incrementally else None,
-    )
-    command = library_command_builder(
-        build_mode = BuildMode("LIBRARY"),
-        target_type = TargetType("library"),
-        output_paths = output_paths,
-        classpath_jars_tag = library_classpath_jars_tag,
-        source_only_abi_compiling_deps = None,
-        track_class_usage = track_class_usage,
-    )
-    proto, used_jars_json = define_kotlincd_action(
-        category_prefix = "",
-        actions_identifier = actions_identifier,
-        encoded_command = command,
-        qualified_name = base_qualified_name(label),
-        output_paths = output_paths,
-        classpath_jars_tag = library_classpath_jars_tag,
-        abi_dir = class_abi_output_dir if should_create_class_abi else None,
-        target_type = TargetType("library"),
-        is_creating_subtarget = is_creating_subtarget,
-        incremental_state_dir = incremental_state_dir,
-        should_action_run_incrementally = should_kotlinc_run_incrementally,
-    )
+    rokoko_library_outputs = None
+    if rokoko_compiler_mode != None:
+        encoded_kotlincd_for_rokoko = None
+        if rokoko_compiler_mode in (RokokoCompilerMode("shadow"), RokokoCompilerMode("fallback")):
+            library_command_builder = command_builder(
+                kotlin_extra_params = kotlin_extra_params,
+                provide_classpath_snapshot = False,
+                incremental_metadata_ignored_inputs_tag = None,
+            )
+            encoded_kotlincd_for_rokoko = library_command_builder(
+                build_mode = BuildMode("LIBRARY"),
+                target_type = TargetType("library"),
+                output_paths = output_paths,
+                classpath_jars_tag = library_classpath_jars_tag,
+                source_only_abi_compiling_deps = None,
+                track_class_usage = track_class_usage,
+            )
+        rokoko_library_outputs = create_rokoko_library_action(
+            actions = actions,
+            actions_identifier = actions_identifier,
+            label = label,
+            mode = rokoko_compiler_mode,
+            tier = rokoko_compiler_tier,
+            java_toolchain = java_toolchain,
+            kotlin_toolchain = kotlin_toolchain,
+            srcs = srcs,
+            compiling_deps_tset = compiling_deps_tset,
+            bootclasspath_entries = bootclasspath_entries,
+            friend_paths = friend_paths,
+            target_level = target_level,
+            language_version = language_version,
+            kotlin_compiler_plugins = kotlin_compiler_plugins,
+            extra_kotlinc_arguments = extra_kotlinc_arguments,
+            resources_map = resources_map,
+            remove_classes = remove_classes,
+            manifest_file = manifest_file,
+            jar_postprocessor = jar_postprocessor,
+            output_paths = output_paths,
+            classpath_jars_tag = library_classpath_jars_tag,
+            enable_depfiles = enable_depfiles,
+            track_class_usage = track_class_usage,
+            additional_compiler_depth = max_compiler_depth(friend_abi_compiler_depths.values()),
+            qualified_name = base_qualified_name(label),
+            encoded_kotlincd_command = encoded_kotlincd_for_rokoko,
+            should_create_class_abi = should_create_class_abi,
+            class_abi_jar = class_abi_jar,
+            jvm_abi_gen = jvm_abi_gen,
+            class_abi_output_dir = class_abi_output_dir,
+            optional_dirs = optional_dirs,
+            incremental_state_dir = incremental_state_dir,
+            files_which_skipped_compilation = files_which_skipped_compilation,
+            jvm_abi_files_which_skipped_compilation = jvm_abi_files_which_skipped_compilation,
+            debug_port = debug_port,
+            small_action_jvm_args = _kotlincd_small_action_jvm_args(base_qualified_name(label), srcs, kotlin_toolchain),
+        )
+        proto = rokoko_library_outputs.proto
+        used_jars_json = rokoko_library_outputs.used_jars_json
+        full_library_compiler_depth = rokoko_library_outputs.compiler_depth
+    else:
+        library_command_builder = command_builder(
+            kotlin_extra_params = kotlin_extra_params,
+            provide_classpath_snapshot = should_kotlinc_run_incrementally,
+            incremental_metadata_ignored_inputs_tag = incremental_metadata_ignored_inputs_tag if should_kotlinc_run_incrementally else None,
+        )
+        command = library_command_builder(
+            build_mode = BuildMode("LIBRARY"),
+            target_type = TargetType("library"),
+            output_paths = output_paths,
+            classpath_jars_tag = library_classpath_jars_tag,
+            source_only_abi_compiling_deps = None,
+            track_class_usage = track_class_usage,
+        )
+        proto, used_jars_json = define_kotlincd_action(
+            category_prefix = "",
+            actions_identifier = actions_identifier,
+            encoded_command = command,
+            qualified_name = base_qualified_name(label),
+            output_paths = output_paths,
+            classpath_jars_tag = library_classpath_jars_tag,
+            abi_dir = class_abi_output_dir if should_create_class_abi else None,
+            target_type = TargetType("library"),
+            is_creating_subtarget = is_creating_subtarget,
+            incremental_state_dir = incremental_state_dir,
+            should_action_run_incrementally = should_kotlinc_run_incrementally,
+        )
 
     final_jar_output = prepare_final_jar(
         actions = actions,
@@ -412,6 +498,10 @@ def create_jar_artifact_kotlincd(
             tracking_outputs["files_which_skipped_compilation"] = files_which_skipped_compilation
         if jvm_abi_files_which_skipped_compilation:
             tracking_outputs["jvm_abi_files_which_skipped_compilation"] = jvm_abi_files_which_skipped_compilation
+        if rokoko_library_outputs != None:
+            tracking_outputs["kotlin_compile_spec_json"] = rokoko_library_outputs.spec_json
+            if rokoko_library_outputs.shadow_report != None:
+                tracking_outputs["rokoko_shadow_report"] = rokoko_library_outputs.shadow_report
         return (
             make_compile_outputs(
                 full_library = final_jar_output.final_jar,

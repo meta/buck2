@@ -7,11 +7,20 @@
 # above-listed licenses.
 
 KotlinCompilerPluginInfo = provider(
-    doc = "Information about a Kotlin compiler plugin: whether it can affect compilation output ABI",
+    doc = "Information about a Kotlin compiler plugin: canonical identity, codegen contract, and ABI impact",
     fields = {
         "does_not_affect_abi": provider_field(bool, default = False),
+        "plugin_id": provider_field(str | None, default = None),
+        "writes_codegen_dir": provider_field(bool, default = False),
     },
 )
+
+def plugin_id_or_label(plugin: Dependency) -> str:
+    """Returns canonical `KotlinCompilerPluginInfo.plugin_id`, falling back to raw target label."""
+    info = plugin.get(KotlinCompilerPluginInfo)
+    if info != None and info.plugin_id:
+        return info.plugin_id
+    return str(plugin.label.raw_target())
 
 def _affects_abi(plugin: Dependency) -> bool:
     info = plugin.get(KotlinCompilerPluginInfo)

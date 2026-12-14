@@ -75,6 +75,15 @@ KotlinToolchainInfo = provider(
         # Whether kotlincd replaces read-only outputs before an incremental round: Buck2 leaves a failed
         # run's outputs read-only under `buck2.readonly_outputs`.
         "reclaim_read_only_outputs": provider_field(bool, default = False),
+        "rokoko_compiler_bin": provider_field(typing.Any, default = None),
+        "rokoko_compiler_driver": provider_field(typing.Any, default = None),
+        "rokoko_compiler_mode": provider_field(str, default = "off"),
+        "rokoko_compiler_shadow_stderr_summary": provider_field(bool, default = False),
+        "rokoko_compiler_shadow_timeout_ms": provider_field(int, default = 30000),
+        "rokoko_compiler_supported_compiler_plugins": provider_field(list[str], default = []),
+        "rokoko_compiler_target_percent": provider_field(int, default = 0),
+        "rokoko_compiler_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_compiler_targets": provider_field(list[str], default = []),
         "rokoko_kosabi_bin": provider_field(typing.Any, default = None),
         "rokoko_kosabi_ksp2_aot_cache": provider_field(typing.Any, default = None),
         "rokoko_kosabi_ksp2_launcher_runtime": provider_field(typing.Any, default = None),

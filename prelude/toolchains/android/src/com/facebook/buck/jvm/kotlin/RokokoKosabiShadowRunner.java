@@ -353,11 +353,19 @@ public class RokokoKosabiShadowRunner {
 
   private final long timeoutMs;
   private final JdkHomeSupplier jdkHomeSupplier;
+  private final RokokoKosabiWorkerPool workerPool;
 
   @VisibleForTesting
   RokokoKosabiShadowRunner(long timeoutMs, JdkHomeSupplier jdkHomeSupplier) {
+    this(timeoutMs, jdkHomeSupplier, RokokoKosabiWorkerPool.DEFAULT);
+  }
+
+  @VisibleForTesting
+  RokokoKosabiShadowRunner(
+      long timeoutMs, JdkHomeSupplier jdkHomeSupplier, RokokoKosabiWorkerPool workerPool) {
     this.timeoutMs = timeoutMs;
     this.jdkHomeSupplier = jdkHomeSupplier;
+    this.workerPool = workerPool;
   }
 
   public ShadowResult run(ShadowRequest request) {
@@ -391,41 +399,42 @@ public class RokokoKosabiShadowRunner {
               nkDepFile,
               jdkHomeSupplier.get());
 
-      List<String> command = buildProcessCommand(request.rokokoKosabiBin, args, tempDir);
-      Path stdoutFile = tempDir.resolve("nk.stdout");
-      Path stderrFile = tempDir.resolve("nk.stderr");
+      RokokoKosabiWorkerPool.ExecutionOutcome workerOutcome =
+          workerPool.execute(request.rokokoKosabiBin, args, timeoutMs);
 
-      ProcessBuilder pb = new ProcessBuilder(command);
-      pb.directory(request.ruleCellRoot.getPath().toFile());
-      pb.redirectOutput(stdoutFile.toFile());
-      pb.redirectError(stderrFile.toFile());
-
-      Process process = pb.start();
-      boolean finished;
-      try {
-        finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        destroyQuietly(process);
+      long nkMs;
+      int exitCode;
+      String diagnosticLine;
+      if (workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.FALLBACK_TO_ONE_SHOT) {
+        OneShotOutcome oneShot = runOneShot(request, args, tempDir);
+        if (oneShot.earlyResult != null) {
+          return oneShot.earlyResult;
+        }
+        nkMs = oneShot.nkMs;
+        exitCode = oneShot.exitCode;
+        diagnosticLine = oneShot.diagnosticLine;
+      } else if (workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.TIMEOUT) {
         return new ShadowResult(
-            Status.ERROR, elapsedMs(startNanos), "interrupted while waiting for rokoko-kosabi", "");
+            Status.TIMEOUT, workerOutcome.roundTripMs, workerOutcome.errorMessage, "");
+      } else if (workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.INTERRUPTED
+          || workerOutcome.kind == RokokoKosabiWorkerPool.ExecutionOutcome.Kind.ERROR) {
+        return new ShadowResult(
+            Status.ERROR, workerOutcome.roundTripMs, workerOutcome.errorMessage, "");
+      } else {
+        nkMs = workerOutcome.roundTripMs;
+        exitCode = workerOutcome.exitCode;
+        diagnosticLine = firstMeaningfulLineFromText(workerOutcome.stderr);
       }
 
-      long nkMs = elapsedMs(startNanos);
-      if (!finished) {
-        destroyQuietly(process);
-        return new ShadowResult(Status.TIMEOUT, nkMs, "timeout after " + timeoutMs + "ms", "");
-      }
-
-      int exitCode = process.exitValue();
       if (exitCode == EXIT_REFUSAL || exitCode == 1) {
-        String refusal = readFirstDiagnosticLine(stderrFile, stdoutFile, "exit=" + exitCode);
+        String refusal = diagnosticLine.isEmpty() ? "exit=" + exitCode : diagnosticLine;
         return new ShadowResult(Status.REFUSED, nkMs, refusal, "");
       }
       if (exitCode != 0) {
-        String errLine = readFirstDiagnosticLine(stderrFile, stdoutFile, "");
         String refusal =
-            errLine.isEmpty() ? "exit=" + exitCode : "exit=" + exitCode + ": " + errLine;
+            diagnosticLine.isEmpty()
+                ? "exit=" + exitCode
+                : "exit=" + exitCode + ": " + diagnosticLine;
         return new ShadowResult(Status.ERROR, nkMs, refusal, "");
       }
 
@@ -458,6 +467,67 @@ public class RokokoKosabiShadowRunner {
         deleteRecursivelyQuietly(tempDir);
       }
     }
+  }
+
+  private static final class OneShotOutcome {
+    final @Nullable ShadowResult earlyResult;
+    final long nkMs;
+    final int exitCode;
+    final String diagnosticLine;
+
+    private OneShotOutcome(
+        @Nullable ShadowResult earlyResult, long nkMs, int exitCode, String diagnosticLine) {
+      this.earlyResult = earlyResult;
+      this.nkMs = nkMs;
+      this.exitCode = exitCode;
+      this.diagnosticLine = diagnosticLine;
+    }
+  }
+
+  private OneShotOutcome runOneShot(ShadowRequest request, ImmutableList<String> args, Path tempDir)
+      throws IOException {
+    long oneShotStartNanos = System.nanoTime();
+    List<String> command = buildProcessCommand(request.rokokoKosabiBin, args, tempDir);
+    Path stdoutFile = tempDir.resolve("nk.stdout");
+    Path stderrFile = tempDir.resolve("nk.stderr");
+
+    ProcessBuilder pb = new ProcessBuilder(command);
+    pb.directory(request.ruleCellRoot.getPath().toFile());
+    pb.redirectOutput(stdoutFile.toFile());
+    pb.redirectError(stderrFile.toFile());
+
+    Process process = pb.start();
+    boolean finished;
+    try {
+      finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      destroyQuietly(process);
+      return new OneShotOutcome(
+          new ShadowResult(
+              Status.ERROR,
+              elapsedMs(oneShotStartNanos),
+              "interrupted while waiting for rokoko-kosabi",
+              ""),
+          0L,
+          -1,
+          "");
+    }
+
+    long nkMs = elapsedMs(oneShotStartNanos);
+    if (!finished) {
+      destroyQuietly(process);
+      return new OneShotOutcome(
+          new ShadowResult(Status.TIMEOUT, nkMs, "timeout after " + timeoutMs + "ms", ""),
+          nkMs,
+          -1,
+          "");
+    }
+
+    int exitCode = process.exitValue();
+    String diagnosticLine =
+        exitCode == 0 ? "" : readFirstDiagnosticLine(stderrFile, stdoutFile, "");
+    return new OneShotOutcome(null, nkMs, exitCode, diagnosticLine);
   }
 
   @VisibleForTesting
@@ -1375,32 +1445,43 @@ public class RokokoKosabiShadowRunner {
     return line.isEmpty() ? fallback : line;
   }
 
+  static String firstMeaningfulLineFromText(@Nullable String text) {
+    if (text == null || text.isEmpty()) {
+      return "";
+    }
+    return firstMeaningfulLine(Arrays.asList(text.split("\\R")));
+  }
+
   private static String firstMeaningfulLine(Path file) {
     if (!Files.exists(file)) {
       return "";
     }
     try {
-      String firstNonBlank = "";
-      for (String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty()) {
-          continue;
-        }
-        if (firstNonBlank.isEmpty()) {
-          firstNonBlank = trimmed;
-        }
-        if (trimmed.startsWith("warning:")) {
-          continue;
-        }
-        if (trimmed.startsWith("error: ")) {
-          return trimmed.substring("error: ".length());
-        }
-        return trimmed;
-      }
-      return firstNonBlank;
+      return firstMeaningfulLine(Files.readAllLines(file, StandardCharsets.UTF_8));
     } catch (IOException e) {
       return "";
     }
+  }
+
+  private static String firstMeaningfulLine(List<String> lines) {
+    String firstNonBlank = "";
+    for (String raw : lines) {
+      String trimmed = raw.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      if (firstNonBlank.isEmpty()) {
+        firstNonBlank = trimmed;
+      }
+      if (trimmed.startsWith("warning:")) {
+        continue;
+      }
+      if (trimmed.startsWith("error: ")) {
+        return trimmed.substring("error: ".length());
+      }
+      return trimmed;
+    }
+    return firstNonBlank;
   }
 
   private static long elapsedMs(long startNanos) {

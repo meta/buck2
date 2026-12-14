@@ -13,6 +13,7 @@ package com.facebook.buck.jvm.kotlin;
 import static com.facebook.buck.jvm.java.CompilerOutputPaths.getKotlinTempDepFilePath;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -47,8 +48,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.jar.Manifest;
@@ -1557,5 +1565,592 @@ public class RokokoKosabiShadowRunnerTest {
                 RelPath.get("reports")));
     assertEquals(RokokoKosabiShadowRunner.Status.ERROR, zipSlipResult.getStatus());
     assertTrue(zipSlipResult.getRefusal().contains("escapes extraction dir"));
+  }
+
+  private Path writePythonWorkerScript(String name, String body) throws IOException {
+    Path script = temporaryFolder.getRoot().toPath().resolve(name);
+    Files.writeString(script, "#!/usr/bin/env python3\n" + body + "\n", StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+    return script;
+  }
+
+  private RokokoKosabiShadowRunner.ShadowRequest simpleShadowRequest(
+      AbsPath root, Path fakeBin, String moduleName) {
+    return new RokokoKosabiShadowRunner.ShadowRequest(
+        AbsPath.of(fakeBin),
+        root,
+        Paths.get("abi_out"),
+        ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("src/Foo.kt")).build(),
+        ImmutableList.of(),
+        ImmutableList.of("-module-name", moduleName, "-no-stdlib"),
+        new LanguageVersion("2.4"),
+        ImmutableList.of(),
+        false,
+        false,
+        Optional.empty(),
+        RelPath.get("reports"));
+  }
+
+  private Path prepareMinimalSampleOutputs(AbsPath root) throws IOException {
+    Path kotlincOut = root.resolve("abi_out").getPath();
+    Files.createDirectories(kotlincOut.resolve("com/example"));
+    Files.createDirectories(kotlincOut.resolve("META-INF"));
+    Files.write(kotlincOut.resolve("com/example/Foo.class"), new byte[] {1, 2, 3, 4});
+    Files.write(kotlincOut.resolve("META-INF/example.kotlin_module"), new byte[] {9, 8, 7});
+    Path srcKt = root.resolve("src/Foo.kt").getPath();
+    Files.createDirectories(srcKt.getParent());
+    Files.writeString(srcKt, "package com.example\nclass Foo\n", StandardCharsets.UTF_8);
+    return kotlincOut;
+  }
+
+  @Test
+  public void workerPoolNdjsonCodecHandlesEscapesKeyOrderAndMalformedInput() {
+    String encoded =
+        RokokoKosabiWorkerPool.encodeRequest(
+            42L, ImmutableList.of("-d", "/tmp/out", "quote\"slash\\nl\ntab\tctrl\u0001"));
+    assertEquals(
+        "{\"id\":42,\"args\":[\"-d\",\"/tmp/out\",\"quote\\\"slash\\\\nl\\ntab\\tctrl\\u0001\"]}",
+        encoded);
+    assertFalse("NDJSON request must be a single line", encoded.contains("\n"));
+
+    RokokoKosabiWorkerPool.WorkerResponse simple =
+        RokokoKosabiWorkerPool.parseResponse("{\"id\":7,\"exit_code\":0,\"stderr\":\"\"}");
+    assertNotNull(simple);
+    assertEquals(7L, simple.id);
+    assertEquals(0, simple.exitCode);
+    assertEquals("", simple.stderr);
+
+    RokokoKosabiWorkerPool.WorkerResponse reordered =
+        RokokoKosabiWorkerPool.parseResponse(
+            " { \"stderr\" : \"error: a\\n\\\"b\\\" \\\\ \\u0041\" ,"
+                + " \"extra\" : [1, {\"k\": true, \"n\": null, \"f\": -3.5e+2}] ,"
+                + " \"exit_code\" : 3 , \"id\" : 99 } ");
+    assertNotNull(reordered);
+    assertEquals(99L, reordered.id);
+    assertEquals(3, reordered.exitCode);
+    assertEquals("error: a\n\"b\" \\ A", reordered.stderr);
+
+    RokokoKosabiWorkerPool.WorkerResponse nullStderr =
+        RokokoKosabiWorkerPool.parseResponse("{\"id\":1,\"exit_code\":0,\"stderr\":null}");
+    assertNotNull(nullStderr);
+    assertEquals("", nullStderr.stderr);
+
+    RokokoKosabiWorkerPool.WorkerResponse omittedStderr =
+        RokokoKosabiWorkerPool.parseResponse("{\"id\":2,\"exit_code\":1}");
+    assertNotNull(omittedStderr);
+    assertEquals("", omittedStderr.stderr);
+
+    assertNull(RokokoKosabiWorkerPool.parseResponse(""));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("{}"));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("{\"id\":1}"));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("{\"exit_code\":0}"));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("{\"id\":\"1\",\"exit_code\":0}"));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("{\"id\":01,\"exit_code\":0}"));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("{\"id\":1,\"exit_code\":0} trailing"));
+    assertNull(
+        RokokoKosabiWorkerPool.parseResponse("{\"id\":1,\"exit_code\":0,\"stderr\":\"\\q\"}"));
+    assertNull(RokokoKosabiWorkerPool.parseResponse("not json"));
+  }
+
+  @Test
+  public void workerPoolReusesSinglePidAcrossExactAndRefusedAndRespawnsOnExitTwoAndMaxRequests()
+      throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = prepareMinimalSampleOutputs(root);
+    Path pidLog = root.resolve("worker_pids.log").getPath();
+
+    Path fakeWorker =
+        writePythonWorkerScript(
+            "fake_kosabi_worker.py",
+            "import json, os, shutil, sys\n"
+                + "if sys.argv[1:] != ['--worker']:\n"
+                + "  sys.stderr.write('expected --worker\\n')\n"
+                + "  sys.exit(99)\n"
+                + "src_out = "
+                + quotePy(kotlincOut.toString())
+                + "\n"
+                + "pid_log = "
+                + quotePy(pidLog.toString())
+                + "\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  args = req['args']\n"
+                + "  out_dir = args[args.index('-d') + 1]\n"
+                + "  mode = args[args.index('-module-name') + 1]\n"
+                + "  with open(pid_log, 'a', encoding='utf-8') as f:\n"
+                + "    f.write(f'{os.getpid()}:{mode}\\n"
+                + "')\n"
+                + "  if mode == 'exact':\n"
+                + "    shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "    resp = {'id': req['id'], 'exit_code': 0, 'stderr': ''}\n"
+                + "  elif mode == 'refused':\n"
+                + "    resp = {'id': req['id'], 'exit_code': 3, 'stderr': 'warning: ignore\\n"
+                + "error: not supported yet: inline\\n"
+                + "'}\n"
+                + "  elif mode == 'panic':\n"
+                + "    resp = {'id': req['id'], 'exit_code': 2, 'stderr': 'error: internal panic in"
+                + " kosabi\\n"
+                + "'}\n"
+                + "  else:\n"
+                + "    resp = {'id': req['id'], 'exit_code': 1, 'stderr': 'unknown mode'}\n"
+                + "  sys.stdout.write(json.dumps(resp) + '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 3, 60_000L, false)) {
+      RokokoKosabiShadowRunner runner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+
+      // Requests 1, 2, 3 all reuse the same worker PID (EXACT, REFUSED exit 3, EXACT).
+      RokokoKosabiShadowRunner.ShadowResult r1 =
+          runner.run(simpleShadowRequest(root, fakeWorker, "exact"));
+      assertEquals(RokokoKosabiShadowRunner.Status.EXACT, r1.getStatus());
+      assertEquals(
+          RokokoKosabiWorkerPool.Capability.SUPPORTED, pool.getCachedCapability(fakeWorker));
+      assertEquals(1, pool.liveWorkerCount(fakeWorker));
+
+      RokokoKosabiShadowRunner.ShadowResult r2 =
+          runner.run(simpleShadowRequest(root, fakeWorker, "refused"));
+      assertEquals(RokokoKosabiShadowRunner.Status.REFUSED, r2.getStatus());
+      assertEquals("not supported yet: inline", r2.getRefusal());
+      assertEquals(1, pool.liveWorkerCount(fakeWorker));
+
+      RokokoKosabiShadowRunner.ShadowResult r3 =
+          runner.run(simpleShadowRequest(root, fakeWorker, "exact"));
+      assertEquals(RokokoKosabiShadowRunner.Status.EXACT, r3.getStatus());
+      // Max requests per worker == 3 reached, so worker is recycled immediately.
+      assertEquals(0, pool.liveWorkerCount(fakeWorker));
+
+      // Request 4 spawns a new PID.
+      RokokoKosabiShadowRunner.ShadowResult r4 =
+          runner.run(simpleShadowRequest(root, fakeWorker, "exact"));
+      assertEquals(RokokoKosabiShadowRunner.Status.EXACT, r4.getStatus());
+      assertEquals(1, pool.liveWorkerCount(fakeWorker));
+
+      // Request 5 returns exit_code == 2 (internal panic) -> Status.ERROR and worker destroyed.
+      RokokoKosabiShadowRunner.ShadowResult r5 =
+          runner.run(simpleShadowRequest(root, fakeWorker, "panic"));
+      assertEquals(RokokoKosabiShadowRunner.Status.ERROR, r5.getStatus());
+      assertEquals("exit=2: internal panic in kosabi", r5.getRefusal());
+      assertEquals(0, pool.liveWorkerCount(fakeWorker));
+
+      // Request 6 spawns a fresh PID and succeeds cleanly.
+      RokokoKosabiShadowRunner.ShadowResult r6 =
+          runner.run(simpleShadowRequest(root, fakeWorker, "exact"));
+      assertEquals(RokokoKosabiShadowRunner.Status.EXACT, r6.getStatus());
+      assertEquals(1, pool.liveWorkerCount(fakeWorker));
+
+      List<String> logLines = Files.readAllLines(pidLog, StandardCharsets.UTF_8);
+      assertEquals(6, logLines.size());
+      String pid1 = logLines.get(0).split(":")[0];
+      assertEquals(pid1, logLines.get(1).split(":")[0]);
+      assertEquals(pid1, logLines.get(2).split(":")[0]);
+
+      String pid2 = logLines.get(3).split(":")[0];
+      assertNotEquals("maxRequestsPerWorker should recycle worker PID", pid1, pid2);
+      assertEquals(pid2, logLines.get(4).split(":")[0]);
+
+      String pid3 = logLines.get(5).split(":")[0];
+      assertNotEquals("exit_code == 2 should respawn worker PID", pid2, pid3);
+    }
+  }
+
+  @Test
+  public void workerPoolKillsAndRespawnsOnTimeoutAndRecoversFromUnexpectedEofAndBadId()
+      throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = prepareMinimalSampleOutputs(root);
+    Path pidLog = root.resolve("fault_pids.log").getPath();
+    Path dieOnceMarker = root.resolve("die_once.marker").getPath();
+
+    Path fakeWorker =
+        writePythonWorkerScript(
+            "fake_kosabi_faulty_worker.py",
+            "import json, os, shutil, sys, time\n"
+                + "src_out = "
+                + quotePy(kotlincOut.toString())
+                + "\n"
+                + "pid_log = "
+                + quotePy(pidLog.toString())
+                + "\n"
+                + "marker = "
+                + quotePy(dieOnceMarker.toString())
+                + "\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  args = req['args']\n"
+                + "  out_dir = args[args.index('-d') + 1]\n"
+                + "  mode = args[args.index('-module-name') + 1]\n"
+                + "  with open(pid_log, 'a', encoding='utf-8') as f:\n"
+                + "    f.write(f'{os.getpid()}:{mode}\\n')\n"
+                + "  if mode == 'ok':\n"
+                + "    shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "    resp = {'id': req['id'], 'exit_code': 0, 'stderr': ''}\n"
+                + "  elif mode == 'hang':\n"
+                + "    time.sleep(10)\n"
+                + "    resp = {'id': req['id'], 'exit_code': 0, 'stderr': ''}\n"
+                + "  elif mode == 'die_once':\n"
+                + "    if not os.path.exists(marker):\n"
+                + "      with open(marker, 'w', encoding='utf-8') as mf:\n"
+                + "        mf.write('died')\n"
+                + "      sys.exit(137)\n"
+                + "    shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "    resp = {'id': req['id'], 'exit_code': 0, 'stderr': ''}\n"
+                + "  elif mode == 'wrong_id':\n"
+                + "    resp = {'id': req['id'] + 999, 'exit_code': 0, 'stderr': ''}\n"
+                + "  elif mode == 'malformed':\n"
+                + "    sys.stdout.write('not-json\\n')\n"
+                + "    sys.stdout.flush()\n"
+                + "    continue\n"
+                + "  else:\n"
+                + "    resp = {'id': req['id'], 'exit_code': 1, 'stderr': ''}\n"
+                + "  sys.stdout.write(json.dumps(resp) + '\\n')\n"
+                + "  sys.stdout.flush()\n");
+
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 50, 60_000L, false)) {
+      RokokoKosabiShadowRunner runner = new RokokoKosabiShadowRunner(300L, () -> "/fake/jdk", pool);
+
+      // 1. Warm up PID1.
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeWorker, "ok")).getStatus());
+
+      // 2. Hang -> TIMEOUT and destroy PID1.
+      RokokoKosabiShadowRunner.ShadowResult timedOut =
+          runner.run(simpleShadowRequest(root, fakeWorker, "hang"));
+      assertEquals(RokokoKosabiShadowRunner.Status.TIMEOUT, timedOut.getStatus());
+      assertEquals(0, pool.liveWorkerCount(fakeWorker));
+
+      // 3. Subsequent request spawns PID2 and succeeds.
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeWorker, "ok")).getStatus());
+      assertEquals(1, pool.liveWorkerCount(fakeWorker));
+
+      // 4. Reused PID2 exits unexpectedly (EOF) -> pool transparently respawns PID3 and retries.
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeWorker, "die_once")).getStatus());
+      assertEquals(1, pool.liveWorkerCount(fakeWorker));
+
+      // 5. Mismatched response id on fresh worker (after retry also fails) -> ERROR & destroy.
+      RokokoKosabiShadowRunner.ShadowResult wrongId =
+          runner.run(simpleShadowRequest(root, fakeWorker, "wrong_id"));
+      assertEquals(RokokoKosabiShadowRunner.Status.ERROR, wrongId.getStatus());
+      assertTrue(
+          "Expected mismatched id diagnostic, got: " + wrongId.getRefusal(),
+          wrongId.getRefusal().contains("mismatched worker response id"));
+      assertEquals(0, pool.liveWorkerCount(fakeWorker));
+
+      // 6. Malformed JSON -> ERROR & destroy.
+      RokokoKosabiShadowRunner.ShadowResult malformed =
+          runner.run(simpleShadowRequest(root, fakeWorker, "malformed"));
+      assertEquals(RokokoKosabiShadowRunner.Status.ERROR, malformed.getStatus());
+      assertTrue(
+          "Expected malformed JSON diagnostic, got: " + malformed.getRefusal(),
+          malformed.getRefusal().contains("malformed JSON"));
+      assertEquals(0, pool.liveWorkerCount(fakeWorker));
+
+      List<String> logLines = Files.readAllLines(pidLog, StandardCharsets.UTF_8);
+      String pid1 = logLines.get(0).split(":")[0];
+      String pid2 = logLines.get(2).split(":")[0];
+      assertNotEquals("Timeout must destroy and respawn worker PID", pid1, pid2);
+      String pid3 = logLines.get(4).split(":")[0];
+      assertNotEquals("Unexpected EOF must respawn worker PID", pid2, pid3);
+    }
+  }
+
+  @Test
+  public void workerPoolAutoFallsBackForOldBinaryAndReprobesWhenBinaryChanges() throws IOException {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = prepareMinimalSampleOutputs(root);
+    Path invokeLog = root.resolve("invocations.log").getPath();
+
+    // Old pre---worker binary: rejects --worker with exit 1, handles one-shot invocations cleanly.
+    Path fakeBin =
+        writeExecutableScript(
+            "fake_kosabi_upgradeable.sh",
+            "if [ \"${1:-}\" = '--worker' ]; then\n"
+                + "  echo 'worker_probe' >> \""
+                + invokeLog
+                + "\"\n"
+                + "  echo 'error: unsupported argument: --worker' >&2\n"
+                + "  exit 1\n"
+                + "fi\n"
+                + "echo 'oneshot' >> \""
+                + invokeLog
+                + "\"\n"
+                + argParserSnippet()
+                + "mkdir -p \"$OUT_DIR/com/example\" \"$OUT_DIR/META-INF\"\n"
+                + "cp \""
+                + kotlincOut.resolve("com/example/Foo.class")
+                + "\" \"$OUT_DIR/com/example/Foo.class\"\n"
+                + "cp \""
+                + kotlincOut.resolve("META-INF/example.kotlin_module")
+                + "\" \"$OUT_DIR/META-INF/example.kotlin_module\"");
+
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(2, 50, 60_000L, false)) {
+      RokokoKosabiShadowRunner runner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+
+      // First call probes --worker once, caches UNSUPPORTED, and transparently falls back.
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeBin, "m1")).getStatus());
+      assertEquals(
+          RokokoKosabiWorkerPool.Capability.UNSUPPORTED, pool.getCachedCapability(fakeBin));
+
+      // Calls 2 and 3 skip --worker completely and go straight to one-shot.
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeBin, "m2")).getStatus());
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeBin, "m3")).getStatus());
+
+      List<String> oldLog = Files.readAllLines(invokeLog, StandardCharsets.UTF_8);
+      assertEquals(
+          "Old binary must only be probed for --worker once",
+          1L,
+          oldLog.stream().filter("worker_probe"::equals).count());
+      assertEquals(3L, oldLog.stream().filter("oneshot"::equals).count());
+
+      // Upgrade binary in place (new size/mtime -> new BinaryKey) to a --worker-capable binary.
+      Path pidLog = root.resolve("upgraded_pids.log").getPath();
+      Files.writeString(
+          fakeBin,
+          "#!/usr/bin/env python3\n"
+              + "import json, os, shutil, sys\n"
+              + "src_out = "
+              + quotePy(kotlincOut.toString())
+              + "\n"
+              + "pid_log = "
+              + quotePy(pidLog.toString())
+              + "\n"
+              + "for line in sys.stdin:\n"
+              + "  req = json.loads(line)\n"
+              + "  args = req['args']\n"
+              + "  out_dir = args[args.index('-d') + 1]\n"
+              + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+              + "  with open(pid_log, 'a', encoding='utf-8') as f:\n"
+              + "    f.write(f'{os.getpid()}\\n"
+              + "')\n"
+              + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
+              + " '\\n"
+              + "')\n"
+              + "  sys.stdout.flush()\n",
+          StandardCharsets.UTF_8);
+      Files.setPosixFilePermissions(fakeBin, PosixFilePermissions.fromString("rwxr-xr-x"));
+
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeBin, "m4")).getStatus());
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, fakeBin, "m5")).getStatus());
+      assertEquals(RokokoKosabiWorkerPool.Capability.SUPPORTED, pool.getCachedCapability(fakeBin));
+
+      List<String> upgradedPids = Files.readAllLines(pidLog, StandardCharsets.UTF_8);
+      assertEquals(2, upgradedPids.size());
+      assertEquals(upgradedPids.get(0), upgradedPids.get(1));
+    }
+  }
+
+  @Test
+  public void workerPoolHandlesConcurrentRequestsWithinPoolCap() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = prepareMinimalSampleOutputs(root);
+    Path pidLog = root.resolve("concurrent_pids.log").getPath();
+
+    Path fakeWorker =
+        writePythonWorkerScript(
+            "fake_kosabi_concurrent_worker.py",
+            "import json, os, shutil, sys, time\n"
+                + "src_out = "
+                + quotePy(kotlincOut.toString())
+                + "\n"
+                + "pid_log = "
+                + quotePy(pidLog.toString())
+                + "\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  args = req['args']\n"
+                + "  out_dir = args[args.index('-d') + 1]\n"
+                + "  time.sleep(0.015)\n"
+                + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "  with open(pid_log, 'a', encoding='utf-8') as f:\n"
+                + "    f.write(f'{os.getpid()}\\n"
+                + "')\n"
+                + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
+                + " '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+
+    int maxPoolSize = 2;
+    int threads = 8;
+    int requestsPerThread = 3;
+    ExecutorService callers = Executors.newFixedThreadPool(threads);
+    try (RokokoKosabiWorkerPool pool =
+        new RokokoKosabiWorkerPool(maxPoolSize, 500, 60_000L, false)) {
+      RokokoKosabiShadowRunner runner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+
+      List<Callable<RokokoKosabiShadowRunner.Status>> tasks = new ArrayList<>();
+      for (int i = 0; i < threads * requestsPerThread; i++) {
+        String mod = "mod_" + i;
+        tasks.add(() -> runner.run(simpleShadowRequest(root, fakeWorker, mod)).getStatus());
+      }
+      List<Future<RokokoKosabiShadowRunner.Status>> futures = callers.invokeAll(tasks);
+      for (Future<RokokoKosabiShadowRunner.Status> future : futures) {
+        assertEquals(RokokoKosabiShadowRunner.Status.EXACT, future.get());
+      }
+
+      List<String> recordedPids = Files.readAllLines(pidLog, StandardCharsets.UTF_8);
+      assertEquals(threads * requestsPerThread, recordedPids.size());
+      Set<String> distinctPids = new HashSet<>(recordedPids);
+      assertTrue("Expected at least 1 worker PID", !distinctPids.isEmpty());
+      assertTrue(
+          "Pool cap violated: expected <= " + maxPoolSize + " PIDs, got " + distinctPids,
+          distinctPids.size() <= maxPoolSize);
+      assertTrue(pool.liveWorkerCount(fakeWorker) <= maxPoolSize);
+    } finally {
+      callers.shutdownNow();
+    }
+  }
+
+  @Test
+  public void workerPoolEvictionDuringInFlightRequestFinishesCleanlyAndLeaksZeroWorkers()
+      throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = prepareMinimalSampleOutputs(root);
+    Path startedMarker = root.resolve("evict_started.marker").getPath();
+
+    Path binA =
+        writePythonWorkerScript(
+            "fake_kosabi_evict_a.py",
+            "import json, shutil, sys, time\n"
+                + "src_out = "
+                + quotePy(kotlincOut.toString())
+                + "\n"
+                + "marker = "
+                + quotePy(startedMarker.toString())
+                + "\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  args = req['args']\n"
+                + "  out_dir = args[args.index('-d') + 1]\n"
+                + "  with open(marker, 'w', encoding='utf-8') as f:\n"
+                + "    f.write('started')\n"
+                + "  time.sleep(0.25)\n"
+                + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
+                + " '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+
+    Path binB =
+        writePythonWorkerScript(
+            "fake_kosabi_evict_b.py",
+            "import json, shutil, sys\n"
+                + "src_out = "
+                + quotePy(kotlincOut.toString())
+                + "\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  args = req['args']\n"
+                + "  out_dir = args[args.index('-d') + 1]\n"
+                + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
+                + " '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+
+    ExecutorService exec = Executors.newSingleThreadExecutor();
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 50, 60_000L, 1, false)) {
+      RokokoKosabiShadowRunner runner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+
+      Future<RokokoKosabiShadowRunner.ShadowResult> inFlightA =
+          exec.submit(() -> runner.run(simpleShadowRequest(root, binA, "a")));
+      long waitDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+      while (!Files.exists(startedMarker) && System.nanoTime() < waitDeadline) {
+        Thread.sleep(10);
+      }
+      assertTrue("binA worker should have started handling request", Files.exists(startedMarker));
+
+      // Trigger eviction of binA while its worker is mid-request.
+      assertEquals(
+          RokokoKosabiShadowRunner.Status.EXACT,
+          runner.run(simpleShadowRequest(root, binB, "b")).getStatus());
+
+      // In-flight request on binA finishes cleanly instead of being killed mid-request,
+      // and binA's worker destroys itself rather than parking into the evicted entry.
+      assertEquals(RokokoKosabiShadowRunner.Status.EXACT, inFlightA.get().getStatus());
+      assertEquals(1, pool.totalLiveWorkerCount());
+      assertEquals(1, pool.liveWorkerCount(binB));
+    } finally {
+      exec.shutdownNow();
+    }
+  }
+
+  @Test
+  public void workerPoolPermitSaturationReportsErrorWithinSingleTimeoutBudget() throws Exception {
+    AbsPath root = AbsPath.of(temporaryFolder.getRoot().toPath());
+    Path kotlincOut = prepareMinimalSampleOutputs(root);
+    Path startedMarker = root.resolve("sat_started.marker").getPath();
+
+    Path slowWorker =
+        writePythonWorkerScript(
+            "fake_kosabi_saturate.py",
+            "import json, shutil, sys, time\n"
+                + "src_out = "
+                + quotePy(kotlincOut.toString())
+                + "\n"
+                + "marker = "
+                + quotePy(startedMarker.toString())
+                + "\n"
+                + "for line in sys.stdin:\n"
+                + "  req = json.loads(line)\n"
+                + "  args = req['args']\n"
+                + "  out_dir = args[args.index('-d') + 1]\n"
+                + "  with open(marker, 'w', encoding='utf-8') as f:\n"
+                + "    f.write('started')\n"
+                + "  time.sleep(0.5)\n"
+                + "  shutil.copytree(src_out, out_dir, dirs_exist_ok=True)\n"
+                + "  sys.stdout.write(json.dumps({'id': req['id'], 'exit_code': 0, 'stderr': ''}) +"
+                + " '\\n"
+                + "')\n"
+                + "  sys.stdout.flush()\n");
+
+    ExecutorService exec = Executors.newSingleThreadExecutor();
+    try (RokokoKosabiWorkerPool pool = new RokokoKosabiWorkerPool(1, 50, 60_000L, false)) {
+      RokokoKosabiShadowRunner longRunner =
+          new RokokoKosabiShadowRunner(10_000L, () -> "/fake/jdk", pool);
+      RokokoKosabiShadowRunner shortRunner =
+          new RokokoKosabiShadowRunner(200L, () -> "/fake/jdk", pool);
+
+      Future<RokokoKosabiShadowRunner.ShadowResult> holder =
+          exec.submit(() -> longRunner.run(simpleShadowRequest(root, slowWorker, "holder")));
+      long waitDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+      while (!Files.exists(startedMarker) && System.nanoTime() < waitDeadline) {
+        Thread.sleep(10);
+      }
+      assertTrue("Holder worker should be active", Files.exists(startedMarker));
+
+      RokokoKosabiShadowRunner.ShadowResult saturated =
+          shortRunner.run(simpleShadowRequest(root, slowWorker, "waiter"));
+      assertEquals(RokokoKosabiShadowRunner.Status.ERROR, saturated.getStatus());
+      assertTrue(
+          "Expected pool saturation error, got: " + saturated.getRefusal(),
+          saturated.getRefusal().contains("worker pool saturated"));
+
+      assertEquals(RokokoKosabiShadowRunner.Status.EXACT, holder.get().getStatus());
+    } finally {
+      exec.shutdownNow();
+    }
+  }
+
+  private static String quotePy(String s) {
+    return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'";
   }
 }

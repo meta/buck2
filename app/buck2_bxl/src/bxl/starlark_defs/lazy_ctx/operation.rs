@@ -30,6 +30,7 @@ use buck2_dynamic_actions::deferred::resolve_dynamic_value;
 use buck2_dynamic_actions::resolved_dynamic_value::StarlarkResolvedDynamicValue;
 use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
+use buck2_interpreter_for_build::interpreter::package_file_calculation::EvalPackageFile;
 use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_node::load_patterns::MissingTargetBehavior;
 use buck2_node::load_patterns::load_patterns_with_filter;
@@ -263,6 +264,15 @@ impl LazyOperation {
                         }
                     }
                     pattern => {
+                        if let ParsedPattern::Recursive(path) = &pattern
+                            && path.path().is_empty()
+                            && matches.is_some()
+                        {
+                            // Descendant BUCK evaluations all need the inherited root PACKAGE.
+                            // Resolve it before starting the full-cell directory walk.
+                            let root_package = PackageLabel::from_cell_path(*path)?;
+                            drop(dice.eval_package_file(root_package).await);
+                        }
                         let loaded_patterns = load_patterns_with_filter(
                             dice,
                             vec![pattern],

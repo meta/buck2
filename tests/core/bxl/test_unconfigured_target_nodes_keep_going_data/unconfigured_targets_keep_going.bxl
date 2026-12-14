@@ -94,3 +94,13 @@ test_specific_target_in_failing_package = bxl_main(
     impl = _test_specific_target_in_failing_package_impl,
     cli_args = {},
 )
+
+def _discovery_roots(ctx: bxl.Context):
+    roots, errors = ctx.lazy.unconfigured_target_nodes_keep_going(ctx.cli_args.root).resolve()
+    asserts.equals(0, len(errors))
+    ctx.output.print_json(sorted([str(target.label) for target in roots]))
+
+discovery_roots = bxl_main(
+    impl = _discovery_roots,
+    cli_args = {"root": cli_args.string()},
+)

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use buck2_common::file_ops::trait_::DiceFileOps;
 use buck2_common::pattern::package_roots::collect_package_roots;
+use buck2_common::pattern::package_roots::collect_package_roots_with_listing;
 use buck2_common::pattern::resolve::ResolvedPattern;
 use buck2_core::package::PackageLabel;
 use buck2_core::package::PackageLabelWithModifiers;
@@ -107,7 +108,7 @@ async fn resolve_patterns_and_load_buildfiles<'c, 'd, T: PatternType>(
         }
     }
 
-    collect_package_roots(&DiceFileOps(ctx), recursive_packages, |package| {
+    collect_package_roots_with_listing(ctx, recursive_packages, |package| {
         let package = package?;
         spec.add_package(package.dupe(), Modifiers::new(None));
         builder.load_package(package);

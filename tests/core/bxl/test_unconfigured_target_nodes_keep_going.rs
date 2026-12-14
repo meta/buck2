@@ -49,3 +49,33 @@ async fn test_specific_target_in_failing_package(buck: &Buck) -> anyhow::Result<
         .await?;
     Ok(())
 }
+
+#[buck_test]
+async fn recursive_discovery_tracks_package_changes(buck: &Buck) -> anyhow::Result<()> {
+    let args = [
+        "//:unconfigured_targets_keep_going.bxl:discovery_roots",
+        "--",
+        "--root",
+        "//working_package/...",
+    ];
+    let label = "root//working_package/discovery_child:discovered_target";
+    let directory = buck.cwd().join("working_package/discovery_child");
+    tokio::fs::create_dir_all(&directory).await?;
+    tokio::fs::write(
+        directory.join("source.txt"),
+        "Existing non-package directory\n",
+    )
+    .await?;
+    buck.targets(&["//working_package:"]).await?;
+    assert!(!buck.bxl(&args).await?.stdout.contains(label));
+    let buildfile = directory.join("TARGETS.fixture");
+    tokio::fs::write(
+        &buildfile,
+        "load(\"//:defs.bzl\", \"library\")\nlibrary(name = \"discovered_target\")\n",
+    )
+    .await?;
+    assert!(buck.bxl(&args).await?.stdout.contains(label));
+    tokio::fs::remove_file(&buildfile).await?;
+    assert!(!buck.bxl(&args).await?.stdout.contains(label));
+    Ok(())
+}

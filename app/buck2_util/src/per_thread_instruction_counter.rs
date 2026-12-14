@@ -8,11 +8,32 @@
  * above-listed licenses.
  */
 
+#[cfg(target_os = "linux")]
+use std::cell::Cell;
+#[cfg(target_os = "linux")]
+use std::marker::PhantomData;
+#[cfg(target_os = "linux")]
+use std::rc::Rc;
+
+#[cfg(target_os = "linux")]
+struct CounterState {
+    counter: perf_event::Counter,
+    previous: perf_event::CountAndTime,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    // Keep the descriptor disabled between evaluations and reuse its last reading.
+    static IDLE_COUNTER: Cell<Option<CounterState>> = const { Cell::new(None) };
+}
+
 /// Simple wrapper for perf-event to measure the number of instructions
 /// executed by a current thread.
 pub struct PerThreadInstructionCounter {
     #[cfg(target_os = "linux")]
-    counter: perf_event::Counter,
+    state: CounterState,
+    #[cfg(target_os = "linux")]
+    _thread_bound: PhantomData<Rc<()>>,
     #[cfg(not(target_os = "linux"))]
     non_linux: std::convert::Infallible,
 }
@@ -27,14 +48,29 @@ impl PerThreadInstructionCounter {
 
     #[cfg(target_os = "linux")]
     fn init_impl() -> buck2_error::Result<Option<PerThreadInstructionCounter>> {
-        let mut builder = perf_event::Builder::new()
-            .observe_self()
-            .any_cpu()
-            .kind(perf_event::events::Hardware::INSTRUCTIONS);
-        builder.inherit(false);
-        let mut counter = builder.build()?;
-        counter.enable()?;
-        Ok(Some(PerThreadInstructionCounter { counter }))
+        let mut state = match IDLE_COUNTER.take() {
+            Some(state) => state,
+            None => {
+                let mut builder = perf_event::Builder::new()
+                    .observe_self()
+                    .any_cpu()
+                    .kind(perf_event::events::Hardware::INSTRUCTIONS);
+                builder.inherit(false);
+                CounterState {
+                    counter: builder.build()?,
+                    previous: perf_event::CountAndTime {
+                        count: 0,
+                        time_enabled: 0,
+                        time_running: 0,
+                    },
+                }
+            }
+        };
+        state.counter.enable()?;
+        Ok(Some(PerThreadInstructionCounter {
+            state,
+            _thread_bound: PhantomData,
+        }))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -55,17 +91,22 @@ impl PerThreadInstructionCounter {
 
     #[cfg(target_os = "linux")]
     fn collect_impl(mut self) -> buck2_error::Result<Option<CollectedCount>> {
-        self.counter.disable()?;
-        let count = self.counter.read_count_and_time()?;
-        if count.time_running == 0 {
+        self.state.counter.disable()?;
+        let total = self.state.counter.read_count_and_time()?;
+        let time_enabled = total.time_enabled - self.state.previous.time_enabled;
+        let time_running = total.time_running - self.state.previous.time_running;
+        let count = total.count - self.state.previous.count;
+        self.state.previous = total;
+        IDLE_COUNTER.set(Some(self.state));
+
+        if time_running == 0 {
             return Ok(None);
         }
-        let scaled =
-            (count.count as u128) * (count.time_enabled as u128) / (count.time_running as u128);
+        let scaled = (count as u128) * (time_enabled as u128) / (time_running as u128);
         Ok(Some(CollectedCount {
             count: scaled as u64,
-            time_enabled: count.time_enabled,
-            time_running: count.time_running,
+            time_enabled,
+            time_running,
         }))
     }
 
@@ -142,8 +183,9 @@ mod tests {
             // scheduled for almost the whole run, so extrapolation noise
             // can never fail (or pass) the assertion. Retry contended
             // samples a few times; if no attempt yields a trustworthy
-            // sample, the host is too contended to measure on — skip. A
-            // trustworthy sample outside the window is a real failure.
+            // sample, the host is too contended to measure on. Check two
+            // trustworthy samples to exercise reuse. A trustworthy sample
+            // outside the window is a real failure.
             const ATTEMPTS: usize = 3;
             #[cfg_attr(
                 not(target_os = "linux"),
@@ -152,7 +194,7 @@ mod tests {
                     reason = "`rejected` is only mutated in the linux-only branch"
                 )
             )]
-            let mut rejected = Vec::new();
+            let (mut rejected, mut valid_samples) = (Vec::new(), 0);
             for _ in 0..ATTEMPTS {
                 let counter = PerThreadInstructionCounter::init().unwrap().unwrap();
                 three_billion_instructions().unwrap();
@@ -168,7 +210,10 @@ mod tests {
                             c.time_running,
                             c.time_enabled,
                         );
-                        return;
+                        valid_samples += 1;
+                        if valid_samples == 2 {
+                            return;
+                        }
                     }
                     Some(c) => rejected.push(format!(
                         "undersampled: scheduled {}ns of {}ns",
@@ -177,7 +222,7 @@ mod tests {
                     None => rejected.push("never scheduled".to_owned()),
                 }
             }
-            eprintln!("skipping: no trustworthy sample; PMU contended: {rejected:?}");
+            eprintln!("skipping: {valid_samples} trustworthy samples; PMU contended: {rejected:?}");
         }
     }
 }

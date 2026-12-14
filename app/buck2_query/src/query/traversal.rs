@@ -464,6 +464,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn independent_child_enumerations_overlap() -> buck2_error::Result<()> {
+        struct Visitor(tokio::sync::Barrier);
+        impl AsyncChildVisitor<Node> for Visitor {
+            async fn for_each_child(
+                &self,
+                node: &Node,
+                mut children: impl ChildVisitor<Node>,
+            ) -> buck2_error::Result<()> {
+                if node.0 == Ref(0) || node.0 == Ref(1) {
+                    self.0.wait().await;
+                }
+                for child in &node.1 {
+                    children.visit(child)?;
+                }
+                Ok(())
+            }
+        }
+        let graph = make_graph(&[(0, &[2]), (1, &[3]), (2, &[]), (3, &[])])?;
+        let visitor = Visitor(tokio::sync::Barrier::new(2));
+        let mut visited = Vec::new();
+        let lookup = graph.async_node_lookup();
+        let roots = [Ref(0), Ref(1)];
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            async_depth_first_postorder_traversal(
+                &lookup,
+                &roots,
+                visitor,
+                |node: Node| {
+                    visited.push(node.0);
+                    Ok(())
+                },
+                false,
+            )
+            .await
+        })
+        .await
+        .expect("independent expansions must make progress together")?;
+        visited.sort_by_key(|label| label.0);
+        assert_eq!(vec![Ref(0), Ref(1), Ref(2), Ref(3)], visited);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn partial_enumeration_keeps_emitted_children() -> buck2_error::Result<()> {
+        struct Visitor;
+        impl AsyncChildVisitor<Node> for Visitor {
+            async fn for_each_child(
+                &self,
+                node: &Node,
+                mut children: impl ChildVisitor<Node>,
+            ) -> buck2_error::Result<()> {
+                for child in &node.1 {
+                    children.visit(child)?;
+                }
+                if node.0 == Ref(0) {
+                    return Err(buck2_error::buck2_error!(
+                        buck2_error::ErrorTag::Input,
+                        "enumeration failed after child"
+                    ));
+                }
+                Ok(())
+            }
+        }
+        let graph = make_graph(&[(0, &[1]), (1, &[])])?;
+        for bounded in [false, true] {
+            for partial in [false, true] {
+                let mut visited = Vec::new();
+                let visit = |node: Node| {
+                    visited.push(node.0);
+                    Ok(())
+                };
+                let lookup = graph.async_node_lookup();
+                let roots = [Ref(0)];
+                let result = if bounded {
+                    async_depth_limited_traversal(&lookup, &roots, Visitor, visit, 1, partial).await
+                } else {
+                    async_depth_first_postorder_traversal(&lookup, &roots, Visitor, visit, partial)
+                        .await
+                };
+                if partial {
+                    result?;
+                    visited.sort_by_key(|label| label.0);
+                    assert_eq!(vec![Ref(0), Ref(1)], visited);
+                } else {
+                    assert!(
+                        format!("{:#}", result.unwrap_err())
+                            .contains("enumeration failed after child")
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_async_depth_first_postorder_traversal() -> buck2_error::Result<()> {
         let graph = make_graph(&[
             (0, &[1, 2]),

@@ -483,6 +483,8 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         // about that didn't work
         ErrorTag::InterruptedByDaemonShutdown => rank!(input),
         ErrorTag::DaemonInactivityTimeout => rank!(input),
+        // The action or test ran `buck2` where the daemon running it is out of reach.
+        ErrorTag::DaemonUnreachableFromNestedClient => rank!(input),
         ErrorTag::DaemonIsBusy => rank!(input).exit_code(ExitCode::DaemonIsBusy),
         ErrorTag::DaemonPreempted => rank!(input).exit_code(ExitCode::DaemonPreempted),
         ErrorTag::ConfigureAttr => rank!(input),

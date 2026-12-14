@@ -106,6 +106,9 @@ enum ErrorTag {
   // and killed it.
   DAEMON_LAUNCH_TIMEOUT = 522;
   DAEMON_NESTED_CONSTRAINTS_MISMATCH = 509;
+  // A client started by an action or test of a daemon could not reach that
+  // daemon, and left it running.
+  DAEMON_UNREACHABLE_FROM_NESTED_CLIENT = 527;
   DAEMON_CONSTRAINTS_WRONG_AFTER_START = 510;
   DAEMON_DIR_CLEANUP_FAILED = 511;
   DAEMON_KILL_FAILED = 512;

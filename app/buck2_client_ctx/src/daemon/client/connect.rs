@@ -951,6 +951,15 @@ impl BootstrapBuckdClient {
                         }
                     },
                     BuckdConnectOptions::Options(options) => {
+                        // The tenant this command runs in cannot be replaced from inside it:
+                        // stopping it cancels the command whose action or test started this
+                        // one, and until then its disk stays owned.
+                        if let SlotOwner::Unreachable(record) = &slot {
+                            refuse_stopping_unreachable_parent(
+                                record,
+                                DaemonWasStartedReason::CouldNotConnectToDaemon,
+                            )?;
+                        }
                         let proxy = match &slot {
                             SlotOwner::Proxy(proxy) => Some(proxy),
                             _ => None,
@@ -1029,8 +1038,7 @@ impl BootstrapBuckdClient {
             };
 
             if let Err(e) = res {
-                // Advice is an intentional rejection, not a failed daemon startup.
-                if e.has_tag(ErrorTag::AgentAdviceBlocked) {
+                if client_declined_to_connect(&e) {
                     return Err(e);
                 }
                 Err(daemon_connect_error(e, paths)
@@ -1180,12 +1188,21 @@ pub async fn connect_buckd(
     match BootstrapBuckdClient::connect(paths, options, events_ctx).await {
         Ok(client) => Ok(client.to_connector()),
         Err(e) => {
-            if !e.has_tag(ErrorTag::AgentAdviceBlocked) {
+            if !client_declined_to_connect(&e) {
                 events_ctx.handle_daemon_connection_failure();
             }
             Err(e)
         }
     }
+}
+
+/// Whether connecting failed because this client chose not to go on, rather than because a
+/// daemon could not be started or reached and replaced. Such an error is reported as it is: the
+/// command did not crash, and the advice to kill the daemon or delete its directory would be
+/// wrong, most of all for a client that runs under that daemon.
+pub(crate) fn client_declined_to_connect(error: &buck2_error::Error) -> bool {
+    error.has_tag(ErrorTag::AgentAdviceBlocked)
+        || error.has_tag(ErrorTag::DaemonUnreachableFromNestedClient)
 }
 
 pub async fn establish_connection_existing(
@@ -1296,6 +1313,26 @@ fn refuse_moving_parent_tenant(
         ConstraintUnsatisfiedReason::StartupConfig
     };
     Err(BuckdConnectError::NestedConstraintMismatch { reason }.into())
+}
+
+/// A client that an action or test runs must not kill or replace the daemon that runs it: that
+/// fails the command the action or test belongs to, and with it this client. `record` is of a
+/// live daemon this client could not connect to for `reason`.
+fn refuse_stopping_unreachable_parent(
+    record: &DaemonProcessInfo,
+    reason: DaemonWasStartedReason,
+) -> buck2_error::Result<()> {
+    if !is_record_of_parent_daemon(
+        get_possibly_nested_invocation_daemon_uuid().as_deref(),
+        record,
+    ) {
+        return Ok(());
+    }
+    Err(BuckdConnectError::UnreachableFromNestedClient {
+        pid: record.pid,
+        reason,
+    }
+    .into())
 }
 
 async fn establish_connection(
@@ -1462,6 +1499,11 @@ async fn establish_connection_inner(
                         reason.to_daemon_was_started_reason()
                     }
                     Err(reason) => {
+                        let process_gone =
+                            matches!(reason, buck2_data::DaemonWasStartedReason::NoDaemonProcess);
+                        if !process_gone {
+                            refuse_stopping_unreachable_parent(&buckd_info.info, reason)?;
+                        }
                         if paths.routing()?.is_shared()
                             && match paths.unidaemon_key() {
                                 Some(key) => UnidaemonLifetimeLock::is_held(paths, &key).await?,
@@ -1486,10 +1528,6 @@ async fn establish_connection_inner(
                         // cross-user kill primitive. Until that is designed carefully, we accept
                         // that these daemons cannot be removed from here.
                         if !paths.routing()?.is_shared() {
-                            let process_gone = matches!(
-                                reason,
-                                buck2_data::DaemonWasStartedReason::NoDaemonProcess
-                            );
                             events_ctx
                                 .eprintln(&format!(
                                     "Could not connect to buck2 daemon ({}), {}",
@@ -1944,6 +1982,18 @@ enum BuckdConnectError {
     #[error("buck2 daemon constraint mismatch during nested invocation: {reason}")]
     #[buck2(tag = DaemonNestedConstraintsMismatch)]
     NestedConstraintMismatch { reason: ConstraintUnsatisfiedReason },
+    #[error(
+        "Cannot run this `buck2` command: it was started by an action or test of the buck2 daemon it has to use (pid {pid}), and it cannot reach that daemon ({}). \
+        The daemon was left running, because killing it would fail the command that runs this action or test. \
+        This usually means the action or test runs without network access, where the daemon cannot be reached: \
+        mock the `buck2` call, or give the test network access",
+        explain_failed_to_connect_reason(*.reason)
+    )]
+    #[buck2(tag = DaemonUnreachableFromNestedClient)]
+    UnreachableFromNestedClient {
+        pid: i64,
+        reason: DaemonWasStartedReason,
+    },
     #[error("buckd info {path} does not exist")]
     #[buck2(tag = BuckdInfoMissing)]
     BuckdInfoMissing { path: AbsNormPathBuf },
@@ -2186,8 +2236,16 @@ fn is_nested_invocation(
     buck2_daemon_uuid == Some(&daemon.daemon_id)
 }
 
+/// [`is_nested_invocation`] for a daemon this client cannot ask: whether `record` leads to the
+/// daemon whose action or test started this client. A record without an id, written by a daemon
+/// that predates the field, never does.
+fn is_record_of_parent_daemon(buck2_daemon_uuid: Option<&str>, record: &DaemonProcessInfo) -> bool {
+    !record.daemon_id.is_empty() && buck2_daemon_uuid == Some(record.daemon_id.as_str())
+}
+
 #[cfg(test)]
 mod tests {
+    use buck2_error::Tier;
     use buck2_error::internal_error;
     use buck2_settings::BuckSettings;
 
@@ -2277,6 +2335,55 @@ mod tests {
         assert_eq!(
             killed_by_someone_else.category_key(),
             "DAEMON_STARTUP_FAILED:SIGKILL"
+        );
+    }
+
+    #[test]
+    fn test_is_record_of_parent_daemon() {
+        let record = |daemon_id: &str| DaemonProcessInfo {
+            daemon_id: daemon_id.to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            is_record_of_parent_daemon(Some("foo"), &record("foo")),
+            "the daemon that exported its id to this client wrote the record"
+        );
+        assert!(
+            !is_record_of_parent_daemon(Some("foo"), &record("bar")),
+            "the record is of another daemon than the one this client runs under"
+        );
+        assert!(
+            !is_record_of_parent_daemon(Some("foo"), &record("")),
+            "a record without an id is of a daemon that predates it"
+        );
+        assert!(
+            !is_record_of_parent_daemon(Some(""), &record("")),
+            "an empty id in the environment names no daemon"
+        );
+        assert!(
+            !is_record_of_parent_daemon(None, &record("foo")),
+            "without an id in the environment this client runs under no daemon"
+        );
+    }
+
+    #[test]
+    fn test_unreachable_from_nested_client_is_a_user_error() {
+        let error: buck2_error::Error = BuckdConnectError::UnreachableFromNestedClient {
+            pid: 123,
+            reason: DaemonWasStartedReason::CouldNotConnectToDaemon,
+        }
+        .into();
+        assert_eq!(
+            error.category_key(),
+            "DAEMON_UNREACHABLE_FROM_NESTED_CLIENT"
+        );
+        assert_eq!(error.get_tier(), Some(Tier::Input));
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(
+                "(pid 123), and it cannot reach that daemon (Could not connect to daemon)"
+            ),
+            "{message}"
         );
     }
 

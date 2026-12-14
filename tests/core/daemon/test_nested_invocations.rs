@@ -12,7 +12,6 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
-use buck2_e2e::BuckCommand;
 use buck2_e2e::prelude::*;
 
 /// The `-c nested.buck2_path=...` value that points the nested invocation at the buck2 under test.
@@ -143,40 +142,41 @@ async fn test_trace_io_mismatch(buck: &Buck, tmp_path: &Path) -> anyhow::Result<
 }
 
 /// Builds an action that runs without network access, where the nested client it runs cannot
-/// reach the daemon. The action's output is that client's exit code and stderr.
-fn build_nested_unreachable_daemon(buck: &Buck) -> BuckCommand<'_> {
-    buck.build(&[
-        "root//:nested_unreachable_daemon",
-        "-c",
-        &nested_buck2_path(buck),
-        "-c",
-        "build.execution_platforms=root//:platforms_without_network",
-    ])
-}
-
-// FIXME(jtbraun): The nested client kills the daemon, which fails the build. No final kill: that
-// client then holds the daemon directory's lifecycle lock while it starts a daemon of its own.
-#[buck_test(skip_for_os = ["windows", "darwin"], skip_final_kill = true)]
-async fn test_unreachable_daemon_is_not_killed(buck: &Buck) -> anyhow::Result<()> {
-    build_nested_unreachable_daemon(buck)
-        .await
-        .expect_failure()
-        .assert_stderr_matches("Buck daemon event bus encountered an error");
-    Ok(())
-}
-
-#[buck_test(skip_for_os = ["windows", "darwin"], share_daemon = true)]
-async fn test_unreachable_daemon_is_not_killed_under_sharing(buck: &Buck) -> anyhow::Result<()> {
-    let result = build_nested_unreachable_daemon(buck).await?;
+/// reach the daemon. The build completing shows that the daemon outlived the nested client.
+async fn check_unreachable_daemon_is_not_killed(buck: &Buck) -> anyhow::Result<()> {
+    let result = buck
+        .build(&[
+            "root//:nested_unreachable_daemon",
+            "-c",
+            &nested_buck2_path(buck),
+            "-c",
+            "build.execution_platforms=root//:platforms_without_network",
+        ])
+        .await?;
     let nested = result
         .build_report()?
         .output_for_target("root//:nested_unreachable_daemon")?;
     let nested = std::fs::read_to_string(nested)?;
-    // FIXME(jtbraun): The nested client waits out its startup deadline for the daemon's outputs,
-    // then advises stopping the daemon.
-    assert!(nested.starts_with("exit code: 11\n"), "{nested}");
-    assert!(nested.contains("`buck2 killall`"), "{nested}");
+    // The exit code of a user error.
+    assert!(nested.starts_with("exit code: 3\n"), "{nested}");
+    assert!(
+        nested.contains("it cannot reach that daemon (Could not connect to daemon)"),
+        "{nested}"
+    );
+    // Neither killed the daemon nor told the reader to.
+    assert!(!nested.contains("killing daemon"), "{nested}");
+    assert!(!nested.contains("killall"), "{nested}");
     Ok(())
+}
+
+#[buck_test(skip_for_os = ["windows", "darwin"])]
+async fn test_unreachable_daemon_is_not_killed(buck: &Buck) -> anyhow::Result<()> {
+    check_unreachable_daemon_is_not_killed(buck).await
+}
+
+#[buck_test(skip_for_os = ["windows", "darwin"], share_daemon = true)]
+async fn test_unreachable_daemon_is_not_killed_under_sharing(buck: &Buck) -> anyhow::Result<()> {
+    check_unreachable_daemon_is_not_killed(buck).await
 }
 
 #[buck_test(allow_soft_errors = true, skip_for_os = ["windows", "darwin"], share_daemon = true)]

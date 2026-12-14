@@ -17,7 +17,6 @@ use buck2_common::argv::Argv;
 use buck2_common::argv::SanitizedArgv;
 use buck2_common::invocation_paths::DEFAULT_ISOLATION_DIR;
 use buck2_common::invocation_paths::InvocationPaths;
-use buck2_error::ErrorTag;
 use buck2_error::ExitCode;
 use buck2_event_log::write::EventLogFiles;
 use buck2_event_observer::span_tracker::EventTimestamp;
@@ -40,6 +39,7 @@ use crate::daemon::client::connect::BuckdConnectOptions;
 use crate::daemon::client::connect::DaemonConstraintsRequest;
 use crate::daemon::client::connect::DaemonStartupMode;
 use crate::daemon::client::connect::DesiredTraceIoState;
+use crate::daemon::client::connect::client_declined_to_connect;
 use crate::daemon::client::connect::connect_buckd;
 use crate::daemon::client::connect::remove_in_process_daemon_info;
 use crate::events_ctx::EventsCtx;
@@ -297,7 +297,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
 
             let mut buckd = match buckd {
                 Ok(buckd) => buckd,
-                Err(e) if e.has_tag(ErrorTag::AgentAdviceBlocked) => return ExitResult::err(e),
+                Err(e) if client_declined_to_connect(&e) => return ExitResult::err(e),
                 Err(e) => {
                     return ExitResult::err_with_exit_code(e, ExitCode::ConnectError);
                 }

@@ -318,6 +318,33 @@ impl EdenConnectionManager {
         Fut: Future<Output = Result<T, E>>,
         E: HasErrorHandlingStrategy + Debug + Display,
     {
+        let (result, retries) = self.with_eden_and_retries(f).await?;
+        Self::report_retries(retries);
+        Ok(result)
+    }
+
+    pub(crate) fn report_retries(retries: usize) {
+        if retries > 0 {
+            soft_error_or_panic!(
+                "eden_io_succeeded_after_retry",
+                buck2_error!(
+                    buck2_error::ErrorTag::Input,
+                    "Eden IO retried {} times",
+                    retries
+                )
+            );
+        }
+    }
+
+    pub(crate) async fn with_eden_and_retries<F, Fut, T, E>(
+        &self,
+        f: F,
+    ) -> Result<(T, usize), ConnectAndRequestError<E>>
+    where
+        F: Fn(&(dyn EdenService + Send + Sync)) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: HasErrorHandlingStrategy + Debug + Display,
+    {
         const MAX_ATTEMPTS: usize = 3;
 
         let mut connection = (*self.connection.lock()).clone();
@@ -347,21 +374,7 @@ impl EdenConnectionManager {
             .await;
 
             let err = match res {
-                Ok(res) => {
-                    // Attempts may be > 1 if we had to reconnect. We only want to log a soft error
-                    // on retry. Solely for logging purposes, don't panic if value wasn't "thrown"
-                    if retries > 0 {
-                        soft_error_or_panic!(
-                            "eden_io_succeeded_after_retry",
-                            buck2_error!(
-                                buck2_error::ErrorTag::Input,
-                                "Eden IO retried {} times",
-                                retries
-                            )
-                        );
-                    }
-                    break Ok(res);
-                }
+                Ok(res) => break Ok((res, retries)),
                 Err(e) => e,
             };
 

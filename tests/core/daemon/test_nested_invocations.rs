@@ -201,17 +201,12 @@ async fn test_user_version_mismatch(buck: &Buck) -> anyhow::Result<()> {
         .targets(&["root//:trivial", "-c", &nested_buck2_path(buck)])
         .env("BUCK2_DAEMON_UUID", &daemon)
         .env("BUCK2_DAEMON_USER_VERSION", "another-job")
-        .await?;
-    // FIXME(jtbraun): The client replaces the daemon it runs under, which fails the command
-    // running the action.
-    assert!(
-        nested
-            .stderr
-            .contains("User version mismatch; killing daemon"),
-        "{}",
-        nested.stderr
+        .await
+        .expect_failure();
+    nested.assert_stderr_matches(
+        "constraint mismatch during nested invocation: User version mismatch",
     );
-    assert_ne!(daemon_id(buck).await?, daemon);
+    assert_eq!(daemon_id(buck).await?, daemon);
     Ok(())
 }
 

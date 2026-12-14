@@ -1435,7 +1435,9 @@ async fn establish_connection_inner(
                             &client.constraints,
                         ) {
                             match reason {
-                                ConstraintUnsatisfiedReason::TraceIo
+                                ConstraintUnsatisfiedReason::Version
+                                | ConstraintUnsatisfiedReason::UserVersion
+                                | ConstraintUnsatisfiedReason::TraceIo
                                 | ConstraintUnsatisfiedReason::StartupConfig
                                 | ConstraintUnsatisfiedReason::BuckSettings { .. } => {
                                     return Err(BuckdConnectError::NestedConstraintMismatch {
@@ -1443,7 +1445,10 @@ async fn establish_connection_inner(
                                     }
                                     .into());
                                 }
-                                _ => (),
+                                // The daemon's state is corrupt, also for the command that
+                                // runs this client's action.
+                                ConstraintUnsatisfiedReason::RejectDaemonId
+                                | ConstraintUnsatisfiedReason::SqliteIdentity => (),
                             }
                         }
 

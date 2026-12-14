@@ -16,7 +16,7 @@ categories = ["development-tools", "parser-implementations"]
 allocative.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
-bumpalo = { version = "3.20.3", features = ["collections"] }
+bumpalo = { version = "3.20.4", features = ["collections"] }
 dashmap.workspace = true
 debugserver-types.workspace = true
 derivative.workspace = true

@@ -85,6 +85,7 @@ import org.jetbrains.kotlin.fir.symbols.impl.FirFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirNamedFunctionSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertyAccessorSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirRegularClassSymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirValueParameterSymbol
 import org.jetbrains.kotlin.fir.types.ConeDefinitelyNotNullType
 import org.jetbrains.kotlin.fir.types.ConeErrorType
@@ -92,11 +93,13 @@ import org.jetbrains.kotlin.fir.types.ConeKotlinType
 import org.jetbrains.kotlin.fir.types.ConeKotlinTypeProjection
 import org.jetbrains.kotlin.fir.types.ConeTypeParameterType
 import org.jetbrains.kotlin.fir.types.ConeTypeProjection
+import org.jetbrains.kotlin.fir.types.FirTypeProjectionWithVariance
 import org.jetbrains.kotlin.fir.types.classId
 import org.jetbrains.kotlin.fir.types.coneTypeOrNull
 import org.jetbrains.kotlin.fir.types.contains
 import org.jetbrains.kotlin.fir.types.customAnnotations
 import org.jetbrains.kotlin.fir.types.isAny
+import org.jetbrains.kotlin.fir.types.isMarkedNullable
 import org.jetbrains.kotlin.fir.types.isNullableAny
 import org.jetbrains.kotlin.fir.types.lowerBoundIfFlexible
 import org.jetbrains.kotlin.fir.types.resolvedType
@@ -230,6 +233,7 @@ internal class ComposableTargetInference(
   private val declarations = LinkedHashMap<FirBasedSymbol<*>, FirFunction>()
   private val enclosingOwner = HashMap<FirFunction, FirFunction>()
 
+  private val enclosingReceiverTypes = ArrayDeque<ConeKotlinType>()
   private var currentOwner: FirFunction? = null
 
   private val infer = ApplierInferencer(
@@ -497,15 +501,183 @@ internal class ComposableTargetInference(
       kind: UnresolvedApplierReferenceKind,
   ) {
     val file = fileOf[owner.symbol]
+    val imports = file?.let(::importsOf).orEmpty()
     val root = receiver ?: name
+    // When a qualified access invokes an imported extension function or property (e.g.
+    // `modifier.onVisibleWithLifecycle()` or `LocalContext.current.activityOrNull`), the member
+    // name's own explicit import identifies its provider rather than the receiver's root.
+    val importFqn = (if (receiver != null && name != null) imports[name] else null) ?: imports[root]
     unknownRefs.getOrPut(owner) { LinkedHashSet() } +=
         UnresolvedApplierReference(
             name = name ?: root ?: sourceTextOf(element) ?: "?",
             kind = kind,
             receiver = receiver,
-            importFqn = file?.let { importsOf(it)[root] },
+            importFqn = importFqn,
             file = file?.sourceFile?.path,
         )
+    if (element is FirQualifiedAccessExpression) {
+      recordReceiverStandInTypes(owner, element)
+      if (
+          element.explicitReceiver == null &&
+              element.dispatchReceiver == null &&
+              element.extensionReceiver == null
+      ) {
+        for (enclosingReceiver in enclosingReceiverTypes) {
+          recordStandInTypeReferences(owner, enclosingReceiver)
+        }
+      }
+      for (typeArg in element.typeArguments) {
+        val coneType =
+            (typeArg as? FirTypeProjectionWithVariance)?.typeRef?.coneTypeOrNull ?: continue
+        recordStandInTypeReferences(owner, coneType)
+      }
+      val errorCallee =
+          (element.calleeReference as? FirResolvedErrorReference)?.resolvedSymbol
+              as? FirCallableSymbol<*>
+      if (errorCallee != null) {
+        recordStandInTypeReferences(owner, errorCallee.resolvedReturnType)
+        errorCallee.receiverParameterSymbol?.resolvedType?.let {
+          recordStandInTypeReferences(owner, it)
+        }
+        if (errorCallee is FirFunctionSymbol<*>) {
+          for (param in errorCallee.valueParameterSymbols) {
+            recordStandInTypeReferences(owner, param.resolvedReturnType)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Records stand-in classes carried by the receiver chain of an unresolved/stand-in qualified
+   * access (e.g. `route.arguments` where `route: PrimeRoute`), skipping bare qualifier references
+   * (`FirResolvedQualifier`) so star-imported qualifier diagnostics stay unchanged.
+   */
+  private fun recordReceiverStandInTypes(
+      owner: FirFunction,
+      access: FirQualifiedAccessExpression,
+  ) {
+    val visited = HashSet<FirExpression>()
+    fun walkReceiver(expression: FirExpression) {
+      val unwrapped = unwrap(expression)
+      if (!visited.add(unwrapped) || unwrapped is FirResolvedQualifier) return
+      recordStandInTypeReferences(owner, unwrapped.resolvedType)
+      if (unwrapped is FirQualifiedAccessExpression) {
+        listOfNotNull(
+            unwrapped.explicitReceiver,
+            unwrapped.dispatchReceiver,
+            unwrapped.extensionReceiver,
+        )
+            .forEach(::walkReceiver)
+      }
+    }
+    listOfNotNull(access.explicitReceiver, access.dispatchReceiver, access.extensionReceiver)
+        .forEach(::walkReceiver)
+  }
+
+  private fun recordStandInClassId(owner: FirFunction, classId: ClassId) {
+    if (!isMissingOrStandInClass(classId)) return
+    val file = fileOf[owner.symbol]
+    unknownRefs.getOrPut(owner) { LinkedHashSet() } +=
+        UnresolvedApplierReference(
+            name = classId.shortClassName.asString(),
+            kind = UnresolvedApplierReferenceKind.READ,
+            receiver = null,
+            importFqn = classId.asSingleFqName().asString(),
+            file = file?.sourceFile?.path,
+        )
+  }
+
+  private fun recordStandInTypeReferences(
+      owner: FirFunction,
+      type: ConeKotlinType,
+  ) {
+    val seen = HashSet<ClassId>()
+    fun walk(t: ConeKotlinType) {
+      val expanded = expand(t)
+      expanded.classId?.let { classId ->
+        if (seen.add(classId)) {
+          recordStandInClassId(owner, classId)
+          if (!classId.isLocal && !isStandInClass(classId)) {
+            val symbol = session.symbolProvider.getClassLikeSymbolByClassId(classId)
+            if (symbol is FirRegularClassSymbol) {
+              for (superType in symbol.resolvedSuperTypes) {
+                walk(superType)
+              }
+            }
+          }
+        }
+      }
+      for (arg in expanded.typeArguments) {
+        (arg as? ConeKotlinTypeProjection)?.type?.let(::walk)
+      }
+    }
+    walk(type)
+  }
+
+  private fun isMissingOrStandInClass(classId: ClassId): Boolean =
+      !classId.isLocal &&
+          (isStandInClass(classId) ||
+              session.symbolProvider.getClassLikeSymbolByClassId(classId) == null)
+
+  /**
+   * Diagnostic-only walk over a lambda skipped by [visitUnknownContext], so unresolved or stand-in
+   * calls/reads inside it still report their providers without altering inference state.
+   */
+  private fun recordUnknownReferencesInSkippedSubtree(
+      owner: FirFunction,
+      root: FirElement,
+  ) {
+    root.accept(
+        object : FirVisitorVoid() {
+          override fun visitElement(element: FirElement) {
+            when (element) {
+              is FirFunctionCall -> {
+                val callee = resolvedCallee(element)
+                if (callee == null || isStandIn(callee)) {
+                  recordUnknownReference(
+                      owner,
+                      element,
+                      element.calleeReference.name.asString(),
+                      receiverRootOf(element),
+                      UnresolvedApplierReferenceKind.CALL,
+                  )
+                  for (arg in flatten(element.argumentList.arguments.map { unwrap(it) })) {
+                    if (arg is FirResolvedQualifier) {
+                      arg.relativeClassFqName?.let {
+                        recordStandInClassId(owner, ClassId(arg.packageFqName, it, false))
+                      }
+                    } else {
+                      recordStandInTypeReferences(owner, arg.resolvedType)
+                    }
+                  }
+                }
+              }
+              is FirPropertyAccessExpression -> {
+                val ref = element.calleeReference
+                val unresolved =
+                    ref !is FirResolvedNamedReference || ref is FirResolvedErrorReference
+                val standIn =
+                    (ref as? FirResolvedNamedReference)
+                        ?.resolvedSymbol
+                        ?.let { it as? FirCallableSymbol<*> }
+                        ?.let { !it.isLocalCallable() && isStandIn(it) } == true
+                if (unresolved || standIn) {
+                  recordUnknownReference(
+                      owner,
+                      element,
+                      (ref as? FirNamedReference)?.name?.asString(),
+                      receiverRootOf(element),
+                      UnresolvedApplierReferenceKind.READ,
+                  )
+                }
+              }
+              else -> {}
+            }
+            element.acceptChildren(this)
+          }
+        },
+    )
   }
 
   /** The root identifier of a call or read qualifier, e.g. `WdsTheme` for `WdsTheme.colors`. */
@@ -604,6 +776,16 @@ internal class ComposableTargetInference(
     }
 
     private fun handleFunctionDeclaration(function: FirFunction) {
+      val receiverType = function.receiverParameter?.typeRef?.coneTypeOrNull
+      if (receiverType != null) enclosingReceiverTypes.addLast(receiverType)
+      try {
+        handleFunctionDeclarationBody(function)
+      } finally {
+        if (receiverType != null) enclosingReceiverTypes.removeLast()
+      }
+    }
+
+    private fun handleFunctionDeclarationBody(function: FirFunction) {
       val symbol = function.symbol
       val tracked =
           !hasSchemeNow(symbol) &&
@@ -642,7 +824,11 @@ internal class ComposableTargetInference(
           parameterOwners[parameterSymbol] = function to index++
         }
       }
-      if (signatureHasErrors(symbol)) tainted += function
+      if (signatureHasErrors(symbol)) {
+        tainted += function
+        for ((_, type) in targetParameters(symbol)) recordStandInTypeReferences(function, type)
+        recordStandInTypeReferences(function, symbol.resolvedReturnType)
+      }
       function.acceptChildren(this)
       currentOwner = oldOwner
       if (publicInline) publicInlineDepth--
@@ -690,11 +876,13 @@ internal class ComposableTargetInference(
       }
       val arguments = targetArguments(call, callee)
       val parameterTypes = targetParameterTypes(callee)
-      val unknownContexts =
-          arguments.indices
-              .filter { parameterTypes.getOrNull(it)?.isUnknown() != false }
-              .mapNotNull { index -> arguments[index]?.let { unwrap(it) } }
-              .toSet()
+      val unknownContexts = HashMap<FirExpression, ConeKotlinType?>()
+      for (index in arguments.indices) {
+        val paramType = parameterTypes.getOrNull(index)
+        if (paramType?.isUnknown() != false) {
+          arguments[index]?.let { unknownContexts[unwrap(it)] = paramType }
+        }
+      }
       if (callee is FirConstructorSymbol) {
         // A constructor call is not an IrCall; the backend transformer ignores it.
         visitCallChildren(call, unknownContexts, owner)
@@ -775,20 +963,44 @@ internal class ComposableTargetInference(
       // Arguments the backend would pass to inference, in parameter order. An argument whose
       // inclusion depends on an unresolved type makes the parameter alignment unknown.
       var alignmentUnknown = false
-      val unknownContexts = HashSet<FirExpression>()
-      val included = ArrayList<FirExpression>()
+      val unknownContexts = HashMap<FirExpression, ConeKotlinType?>()
+      val included = ArrayList<CallArgument>()
       // Lambdas the backend hoists into singletons are read after their call site: their bodies
       // are visited after the call below, so the call still sees them unbound and they capture.
       val deferred = HashSet<FirExpression>()
       val hasReceiver = receiverTypeOf(callee) != null
+      val composableCall = call is FirFunctionCall && hasComposableAnnotation(callee)
+      val targetParams = if (composableCall) targetParameters(callee) else emptyList()
       arguments.forEachIndexed { index, argument ->
-        if (argument == null) return@forEachIndexed
-        val expression = unwrap(argument)
         val parameterType = parameterTypes.getOrNull(index)
-        if (parameterType == null || parameterType.isUnknown()) unknownContexts += expression
+        if (argument == null) {
+          // ComposerParamTransformer replaces omitted default arguments on @Composable calls with
+          // IrComposite(origin = DEFAULT_VALUE), which ComposableTargetAnnotationsTransformer
+          // includes when the parameter type is/has a composable lambda.
+          if (composableCall) {
+            val param = targetParams.getOrNull(index)?.first as? FirValueParameterSymbol
+            if (param != null && !param.isVararg) {
+              if (parameterType == null) {
+                alignmentUnknown = true
+              } else if (isOrHasComposableLambda(parameterType)) {
+                val defaultType =
+                    if (expand(parameterType).isMarkedNullable) null else parameterType
+                included += CallArgument.Default(call, index, defaultType)
+              } else if (parameterType.isUnknown() && mayHoldComposableLambda(parameterType)) {
+                alignmentUnknown = true
+                recordStandInTypeReferences(owner, parameterType)
+              }
+            }
+          }
+          return@forEachIndexed
+        }
+        val expression = unwrap(argument)
+        if (parameterType == null || parameterType.isUnknown()) {
+          unknownContexts[expression] = parameterType
+        }
         when (includeArgument(expression, parameterType)) {
           true -> {
-            included += expression
+            included += CallArgument.Expr(expression)
             (expression as? FirAnonymousFunctionExpression)?.let {
               if (isSingletonizable(it.anonymousFunction, callee, index, hasReceiver)) {
                 deferred += expression
@@ -796,7 +1008,13 @@ internal class ComposableTargetInference(
             }
           }
           false -> {}
-          null -> alignmentUnknown = true
+          null -> {
+            alignmentUnknown = true
+            if (parameterType != null) {
+              recordStandInTypeReferences(owner, parameterType)
+            }
+            recordStandInTypeReferences(owner, expression.resolvedType)
+          }
         }
       }
       if (alignmentUnknown) markIncomplete(owner)
@@ -822,18 +1040,25 @@ internal class ComposableTargetInference(
           sharedCallees.getOrPut(owner) { HashSet() } += it
         }
       }
+      val unlinked =
+          !linkThroughCallTypes &&
+              target.function is CallTypeFunction &&
+              target.referenceContainer == null &&
+              sourceFunctionOf(callee)?.let(::hasBody) == true
+      // Forwarded composable parameter references (IrGetValue) are never rewritten into
+      // ComposableLambda wrappers or hoisted singletons, so real Compose's
+      // InferenceFunctionCallType always links them.
       val linked =
-          if (
-              !linkThroughCallTypes &&
-                  target.function is CallTypeFunction &&
-                  target.referenceContainer == null &&
-                  sourceFunctionOf(callee) != null
-          )
-              emptyList()
+          if (unlinked)
+              included.filter { arg ->
+                val resolved =
+                    (arg as? CallArgument.Expr)?.expression?.let(::resolveExpressionOrNull)
+                resolved is ResolvedParameterNode
+              }
           else included
       val calleeDeclaration = (target.referenceContainer?.element as? FirFunction)
       for (argument in linked) {
-        (argument as? FirAnonymousFunctionExpression)?.let {
+        ((argument as? CallArgument.Expr)?.expression as? FirAnonymousFunctionExpression)?.let {
           lambdaArguments += it.anonymousFunction to calleeDeclaration
           if (it in deferred) deferredLambdas += it.anonymousFunction
         }
@@ -841,7 +1066,15 @@ internal class ComposableTargetInference(
       infer.visitCall(
           CallExpressionNode(call),
           target,
-          linked.map { resolveExpressionOrNull(it) ?: inferenceNodeOf(it) },
+          linked.map { argument ->
+            when (argument) {
+              is CallArgument.Expr ->
+                  resolveExpressionOrNull(argument.expression)
+                      ?: inferenceNodeOf(argument.expression)
+              is CallArgument.Default ->
+                  DefaultArgumentNode(argument.call, argument.index, argument.type)
+            }
+          },
       )
       visitDeferred(deferred)
     }
@@ -862,6 +1095,13 @@ internal class ComposableTargetInference(
       )
       val arguments = call.argumentList.arguments.map { unwrap(it) }
       for (expression in flatten(arguments)) {
+        if (expression is FirResolvedQualifier) {
+          expression.relativeClassFqName?.let {
+            recordStandInClassId(owner, ClassId(expression.packageFqName, it, false))
+          }
+        } else {
+          recordStandInTypeReferences(owner, expression.resolvedType)
+        }
         if (
             expression !is FirAnonymousFunctionExpression &&
                 (resolveExpressionOrNull(expression) != null ||
@@ -873,7 +1113,7 @@ internal class ComposableTargetInference(
         // code: the pre-binding of arguments to it is uncertain.
         calleesWithParamIntoUnknown += paramOwnersIntoUnknown(expression)
       }
-      visitCallChildren(call, arguments.toSet(), owner)
+      visitCallChildren(call, arguments.associateWith { null }, owner)
     }
 
     /**
@@ -910,7 +1150,7 @@ internal class ComposableTargetInference(
      */
     private fun visitCallChildren(
         call: FirQualifiedAccessExpression,
-        unknownContexts: Set<FirExpression>,
+        unknownContexts: Map<FirExpression, ConeKotlinType?>,
         owner: FirFunction,
         deferred: Set<FirExpression> = emptySet(),
     ) {
@@ -922,8 +1162,9 @@ internal class ComposableTargetInference(
       val argumentList = (call as? FirFunctionCall)?.argumentList ?: return
       for (argument in argumentList.arguments) {
         val expression = unwrap(argument)
-        if (expression in unknownContexts) visitUnknownContext(expression, owner)
-        else if (expression !in deferred) expression.accept(this)
+        if (expression in unknownContexts) {
+          visitUnknownContext(expression, owner, unknownContexts[expression])
+        } else if (expression !in deferred) expression.accept(this)
       }
     }
 
@@ -967,13 +1208,26 @@ internal class ComposableTargetInference(
       return !parameter.isNoinline
     }
 
-    private fun visitUnknownContext(expression: FirExpression, owner: FirFunction) {
+    private fun visitUnknownContext(
+        expression: FirExpression,
+        owner: FirFunction,
+        unknownParameterType: ConeKotlinType?,
+    ) {
       val visitor = this
       expression.accept(
           object : FirVisitorVoid() {
             override fun visitElement(element: FirElement) {
               when (element) {
-                is FirAnonymousFunctionExpression -> markIncomplete(owner)
+                is FirAnonymousFunctionExpression -> {
+                  markIncomplete(owner)
+                  if (unknownParameterType != null) {
+                    recordStandInTypeReferences(owner, unknownParameterType)
+                  }
+                  element.anonymousFunction.receiverParameter?.typeRef?.coneTypeOrNull?.let {
+                    recordStandInTypeReferences(owner, it)
+                  }
+                  recordUnknownReferencesInSkippedSubtree(owner, element)
+                }
                 is FirQualifiedAccessExpression,
                 is FirAnonymousObjectExpression,
                 is FirDeclaration -> element.accept(visitor)
@@ -1029,6 +1283,38 @@ internal class ComposableTargetInference(
       get() = NodeKind.Expression
 
     override val function: InferenceFunction = TypeFunction(element.resolvedType)
+  }
+
+  private sealed class CallArgument {
+    data class Expr(val expression: FirExpression) : CallArgument()
+
+    data class Default(
+        val call: FirQualifiedAccessExpression,
+        val index: Int,
+        val type: ConeKotlinType?,
+    ) : CallArgument()
+  }
+
+  private inner class DefaultArgumentNode(
+      call: FirQualifiedAccessExpression,
+      index: Int,
+      type: ConeKotlinType?,
+  ) : Node() {
+    override val element: Any = Pair(call, index)
+    override val kind: NodeKind
+      get() = NodeKind.Expression
+
+    override val function: InferenceFunction =
+        if (type != null) TypeFunction(type)
+        else
+            object : InferenceFunction() {
+              override val schemeIsUpdatable: Boolean
+                get() = false
+
+              override fun updateScheme(scheme: Scheme) {}
+
+              override fun toDeclaredScheme(defaultTarget: Item): Scheme = Scheme(defaultTarget)
+            }
   }
 
   private inner class ElementExpressionNode(override val element: FirExpression) : Node() {
@@ -1196,14 +1482,30 @@ internal class ComposableTargetInference(
       val arguments =
           if (call is FirFunctionCall) targetArguments(call, callee)
           else listOf(call.extensionReceiver).takeIf { receiverTypeOf(callee) != null }.orEmpty()
-      val parameters =
-          if (!linkThroughCallTypes && sourceFunctionOf(callee) != null) emptyList()
-          else
-              arguments
-                  .filterNotNull()
-                  .map { unwrap(it).resolvedType }
-                  .filter { isOrHasComposableLambda(it) }
-                  .map { typeScheme(it, defaultTarget) }
+      val composableCall = call is FirFunctionCall && hasComposableAnnotation(callee)
+      val targetParams = if (composableCall) targetParameters(callee) else emptyList()
+      val parameterTypes = if (composableCall) targetParameterTypes(callee) else emptyList()
+      val unlinked = !linkThroughCallTypes && sourceFunctionOf(callee)?.let(::hasBody) == true
+      val parameters = arguments.mapIndexedNotNull { index, arg ->
+        if (unlinked && (arg == null || resolveExpressionOrNull(arg) !is ResolvedParameterNode)) {
+          return@mapIndexedNotNull null
+        }
+        val type =
+            if (arg != null) unwrap(arg).resolvedType
+            else if (composableCall) {
+              val param = targetParams.getOrNull(index)?.first as? FirValueParameterSymbol
+              val paramType = parameterTypes.getOrNull(index)
+              if (
+                  param != null &&
+                      !param.isVararg &&
+                      paramType != null &&
+                      !expand(paramType).isMarkedNullable
+              )
+                  paramType
+              else null
+            } else null
+        type?.takeIf { isOrHasComposableLambda(it) }?.let { typeScheme(it, defaultTarget) }
+      }
       val callType = call.resolvedType
       val result =
           if (isOrHasComposableLambda(callType)) typeScheme(callType, defaultTarget) else null

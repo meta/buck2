@@ -79,3 +79,40 @@ async fn recursive_discovery_tracks_package_changes(buck: &Buck) -> anyhow::Resu
     assert!(!buck.bxl(&args).await?.stdout.contains(label));
     Ok(())
 }
+
+#[buck_test]
+async fn resolved_node_reuse_tracks_build_file_changes(buck: &Buck) -> anyhow::Result<()> {
+    for (relative, root, prefix) in [
+        ("TARGETS.fixture", "//:changing_root", ":"),
+        (
+            "changing_child/TARGETS.fixture",
+            "//:child_reuse_root",
+            "//:",
+        ),
+    ] {
+        let buildfile = buck.cwd().join(relative);
+        let original = tokio::fs::read_to_string(&buildfile).await?;
+        let args = [
+            "//:unconfigured_targets_keep_going.bxl:resolved_roots_deps",
+            "--",
+            "--root",
+            root,
+        ];
+        for child in ["bar_lib", "baz_lib"] {
+            let source = original.replace(
+                &format!(r#"actual = "{prefix}bar_lib""#),
+                &format!(r#"actual = "{prefix}{child}""#),
+            );
+            tokio::fs::write(&buildfile, source).await?;
+            let result = buck.bxl(&args).await?;
+            assert!(result.stdout.contains(child), "{}", result.stdout);
+            let other = if child == "bar_lib" {
+                "baz_lib"
+            } else {
+                "bar_lib"
+            };
+            assert!(!result.stdout.contains(other), "{}", result.stdout);
+        }
+    }
+    Ok(())
+}

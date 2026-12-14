@@ -19,3 +19,11 @@ def library(name, success = True, **kwargs):
         fail("intentional failure")
 
     return _library(name = name, **kwargs)
+
+_alias = rule(
+    impl = _library_impl,
+    attrs = {"actual": attrs.dep()},
+)
+
+def alias_fixture(name, actual):
+    return _alias(name = name, actual = actual)

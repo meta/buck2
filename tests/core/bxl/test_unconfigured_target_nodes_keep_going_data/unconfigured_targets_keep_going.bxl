@@ -104,3 +104,14 @@ discovery_roots = bxl_main(
     impl = _discovery_roots,
     cli_args = {"root": cli_args.string()},
 )
+
+def _resolved_roots_deps(ctx: bxl.Context):
+    roots, errors = ctx.lazy.unconfigured_target_nodes_keep_going(ctx.cli_args.root).resolve()
+    asserts.equals(0, len(errors))
+    deps = ctx.lazy.uquery().deps(roots, filter = "target_deps()").resolve()
+    ctx.output.print_json(sorted([str(target.label) for target in deps]))
+
+resolved_roots_deps = bxl_main(
+    impl = _resolved_roots_deps,
+    cli_args = {"root": cli_args.string(default = "//:changing_root")},
+)

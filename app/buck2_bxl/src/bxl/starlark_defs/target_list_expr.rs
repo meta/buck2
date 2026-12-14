@@ -182,6 +182,10 @@ impl<'v> TargetListExpr<'v, TargetNode> {
         self,
         ctx: &mut DiceComputations<'_>,
     ) -> buck2_error::Result<Cow<'v, TargetSet<TargetNode>>> {
+        if let Self::TargetSet(targets) = self {
+            return Ok(targets);
+        }
+
         let set = ctx
             .try_compute_join(self.iter(), async |ctx, node_or_ref| {
                 node_or_ref.get_from_dice(ctx).await
@@ -852,5 +856,52 @@ impl OwnedTargetListExprArg {
                 Ok(StarlarkTargetSet(result))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod resolved_set_tests {
+    use std::ptr;
+
+    use buck2_node::nodes::unconfigured::testing::TargetNodeExt;
+    use buck2_node::rule_type::RuleType;
+    use dice::DetectCycles;
+    use dice::Dice;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn resolved_target_sets_reuse_their_storage() -> buck2_error::Result<()> {
+        let dice = Dice::builder().build(DetectCycles::Disabled);
+        let transaction = dice.updater(dice.new_root().await).commit().await;
+        let mut targets = TargetSet::with_capacity(32);
+        targets.extend(["root//pkg:z", "root//pkg:a"].map(|label| {
+            TargetNode::testing_new(
+                TargetLabel::testing_parse(label),
+                RuleType::Forward,
+                Vec::new(),
+                None,
+            )
+        }));
+        let first_node = targets.get_index(0).unwrap() as *const TargetNode;
+
+        let borrowed = TargetListExpr::TargetSet(Cow::Borrowed(&targets))
+            .get(&mut transaction.ctx())
+            .await?;
+        assert!(ptr::eq(borrowed.as_ref(), &targets));
+        drop(borrowed);
+
+        let owned = TargetListExpr::TargetSet(Cow::Owned(targets))
+            .get(&mut transaction.ctx())
+            .await?;
+        assert_eq!(owned.get_index(0).unwrap() as *const TargetNode, first_node);
+        assert_eq!(
+            owned
+                .iter_names()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["root//pkg:z", "root//pkg:a"],
+        );
+        Ok(())
     }
 }

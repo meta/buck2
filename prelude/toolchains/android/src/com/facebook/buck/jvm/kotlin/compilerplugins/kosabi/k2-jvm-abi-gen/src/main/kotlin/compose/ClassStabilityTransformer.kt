@@ -376,6 +376,9 @@ internal class ClassStabilityTransformer(
       // pessimistic direction.
       folded = folded.plus(superclassStability(irClass))
 
+      // Compose's Stability.plus / normalize() collapses the class to Unstable whenever any
+      // member or superclass is Unstable, dropping all Stability.Parameter bits (matching the
+      // early return for a non-delegated var above).
       return Stability(mask, folded)
     } finally {
       if (classFqn != null) analyzing.remove(classFqn)
@@ -440,16 +443,33 @@ internal class ClassStabilityTransformer(
   private fun typeParamBits(type: IrType, irClass: IrClass): Int {
     if (irClass.typeParameters.isEmpty()) return 0
 
-    // If the type is already known stable, no type param dependency
-    if (stabilityOfType(type, irClass.fileOrNull) === EmulatedStability.Stable) return 0
-
-    // Check if the type IS a type parameter of this class
+    // Check if the type IS a type parameter of this class before stability checks: a bare type
+    // parameter always contributes its bit.
     if (type is IrSimpleType) {
       val classifier = type.classifier
       for ((index, typeParam) in irClass.typeParameters.withIndex()) {
         if (classifier == typeParam.symbol) {
           return 1 shl index
         }
+      }
+    }
+
+    // If the type is already known stable, no type param dependency.
+    if (stabilityOfType(type, irClass.fileOrNull) === EmulatedStability.Stable) return 0
+
+    if (type is IrSimpleType) {
+      // Compose's StabilityInferencer returns Stability.Unstable for Java stubs and
+      // Stability.Unknown(declaration) for non-known-stable interfaces without recursing into
+      // their type arguments (Stability.kt:340-346). Neither contributes Stability.Parameter bits.
+      val fqn = type.classFqName?.asString()
+      val owner = type.classOrNull?.owner
+      if (
+          fqn !in KNOWN_STABLE_FQNS &&
+              owner != null &&
+              (owner.origin == IrDeclarationOrigin.IR_EXTERNAL_JAVA_DECLARATION_STUB ||
+                  owner.isInterface)
+      ) {
+        return 0
       }
 
       // Recurse into type arguments

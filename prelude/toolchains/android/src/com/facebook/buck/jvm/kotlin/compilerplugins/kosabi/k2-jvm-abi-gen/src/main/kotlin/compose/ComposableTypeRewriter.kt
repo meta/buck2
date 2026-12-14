@@ -366,7 +366,8 @@ internal class ComposableTypeRewriter(private val pluginContext: IrPluginContext
           }
 
       if (anyArgChanged) {
-        return type.classOrNull?.typeWith(rewrittenArgTypes) ?: type
+        val rewritten = type.classOrNull?.typeWith(rewrittenArgTypes) ?: return type
+        return if (type.isMarkedNullable()) rewritten.makeNullable() else rewritten
       }
 
       return type

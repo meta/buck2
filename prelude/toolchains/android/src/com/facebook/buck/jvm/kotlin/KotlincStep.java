@@ -483,6 +483,7 @@ public class KotlincStep implements IsolatedStep {
         runRokokoKosabiShadow(context, loggingContext);
       }
 
+      loggingContext.setSuccessful(compilationSucceeded);
       kotlinCDAnalytics.log(loggingContext);
 
       if (!compilationSucceeded) {

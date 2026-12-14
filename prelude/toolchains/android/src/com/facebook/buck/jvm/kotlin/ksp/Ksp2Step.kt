@@ -107,6 +107,7 @@ class Ksp2Step(
         )
         kotlinCDAnalytics.log(
             KotlinCDLoggingContext(languageVersion, durationMs).apply {
+              successful = exitCode == KotlinSymbolProcessing.ExitCode.OK
               addExtras(
                   this@Ksp2Step::class.java.simpleName,
                   "Ksp2 step duration: $durationMs ms",

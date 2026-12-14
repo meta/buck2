@@ -127,12 +127,8 @@ internal constructor(
     }
   }
 
-  /**
-   * The warmth extras now: the start snapshot of the action, and the deltas since then. Valid until
-   * [close]: afterwards the thread that started the action can run another one.
-   */
-  fun extras(): List<Pair<String, String>> {
-    val end = worker.sample(actionThreadId)
+  /** Returns core reuse markers, plus JVM snapshots and deltas when [detailed] is true. */
+  fun extras(detailed: Boolean = true): List<Pair<String, String>> {
     val extras = mutableListOf<Pair<String, String>>()
     fun add(key: String, value: Any) {
       extras.add(key to value.toString())
@@ -141,11 +137,16 @@ internal constructor(
     add("worker_id", worker.workerId)
     worker.workerKind?.let { add("worker_kind", it.value) }
     add("worker_uptime_ms", start.uptimeMs)
-    startup?.mainUptimeMs?.let { add("jvm_uptime_at_main_ms", it) }
-    startup?.requestParsedUptimeMs?.let { add("jvm_uptime_at_request_ms", it) }
+    if (detailed) {
+      startup?.mainUptimeMs?.let { add("jvm_uptime_at_main_ms", it) }
+      startup?.requestParsedUptimeMs?.let { add("jvm_uptime_at_request_ms", it) }
+    }
     add("worker_actions_served", actionsServed)
     add("worker_first_action", actionsServed == 1L)
     add("worker_concurrent_actions", concurrentActions)
+    if (!detailed) return extras
+
+    val end = worker.sample(actionThreadId)
     add("jvm_classes_total_loaded_start", start.totalLoadedClasses)
     add("jvm_classes_loaded_delta", end.totalLoadedClasses - start.totalLoadedClasses)
     if (start.jitMs != null && end.jitMs != null) {

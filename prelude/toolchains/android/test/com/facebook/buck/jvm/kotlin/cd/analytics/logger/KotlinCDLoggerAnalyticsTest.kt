@@ -30,8 +30,10 @@ import java.time.ZoneOffset
 import java.util.concurrent.Executor
 import java.util.logging.Level
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
@@ -279,6 +281,74 @@ internal class KotlinCDLoggerAnalyticsTest {
   }
 
   @Test
+  fun `unsampled successful remote steps retain core fields and preserve full failure diagnostics`() {
+    val probe = FakeJvmProbe(START_SAMPLE, END_SAMPLE)
+    val warmth = WorkerWarmth(probe).apply { workerKind = WorkerKind.REMOTE_THRIFT }
+    val analytics = createFakeKotlinCDAnalytics(
+        buildUuid = "build-0",
+        workerWarmth = warmth,
+        actionHost = ActionHost("faas", "agentcloud"),
+        executionPlatform = "remote_execution",
+    )
+    val stepExtras = mapOf("timing" to listOf("duration: 1234 ms"))
+
+    analytics.startAction().use {
+      analytics.log(
+          createKotlinCDLoggingContext(StepParam.KSP2, extras = stepExtras, durationMs = 1234L)
+              .apply {
+                successful = true
+              },
+      )
+      analytics.log(
+          createKotlinCDLoggingContext(extras = stepExtras, durationMs = 1234L).apply {
+            successful = true
+          },
+      )
+      assertEquals(1, probe.sampledThreadIds.size)
+      analytics.log(createKotlinCDLoggingContext(extras = stepExtras, durationMs = 1234L))
+    }
+
+    val entries = argumentCaptor<KotlinCDLogEntry>()
+    verify(kotlinCDLogger, times(3)).log(entries.capture())
+    val (ksp2, kotlinc, failure) = entries.allValues
+    val coreExtras =
+        listOf("timing" to "duration: 1234 ms", "host_kind" to "faas", "agent" to "agentcloud") +
+            expectedExtras(warmth.workerId)
+                .filter { (key, _) -> key.startsWith("worker_") }
+                .map { (key, value) -> key to if (key == "worker_kind") "remote_thrift" else value }
+    assertEquals(json(coreExtras), kotlinc.extras)
+    assertEquals(kotlinc.copy(step = StepParam.KSP2.value), ksp2)
+    assertEquals(failure.copy(extras = kotlinc.extras), kotlinc)
+    assertTrue(checkNotNull(failure.extras).contains("\"jvm_classes_loaded_delta\""))
+    assertTrue(
+        checkNotNull(kotlinc.extras).encodeToByteArray().size * 2 <
+            checkNotNull(failure.extras).encodeToByteArray().size,
+    )
+    assertEquals(2, probe.sampledThreadIds.size)
+  }
+
+  @Test
+  fun `sampled remote steps and local successes both retain detail`() {
+    for ((build, platform) in listOf("build-9" to "remote_execution", "build-0" to "local")) {
+      val probe = FakeJvmProbe(START_SAMPLE, END_SAMPLE, END_SAMPLE)
+      val analytics = createFakeKotlinCDAnalytics(
+          buildUuid = build,
+          workerWarmth = WorkerWarmth(probe),
+          executionPlatform = platform,
+      )
+      analytics.startAction().use {
+        for (step in listOf(StepParam.KSP2, StepParam.KOTLINC)) {
+          analytics.log(createKotlinCDLoggingContext(step).apply { successful = true })
+        }
+      }
+      assertEquals(3, probe.sampledThreadIds.size)
+    }
+    val entries = argumentCaptor<KotlinCDLogEntry>()
+    verify(kotlinCDLogger, times(4)).log(entries.capture())
+    assertTrue(entries.allValues.all { checkNotNull(it.extras).contains("\"heap_used_mb_end\"") })
+  }
+
+  @Test
   fun `when the JVM cannot be read at action start, the entry has no warmth extras`() {
     val kotlinCDAnalytics = createFakeKotlinCDAnalytics(
         workerWarmth = WorkerWarmth { throw NoClassDefFoundError("ManagementFactory") },
@@ -372,12 +442,13 @@ internal class KotlinCDLoggerAnalyticsTest {
       buildUuid: String? = DEFAULT_BUILDUUID,
       workerWarmth: WorkerWarmth = WorkerWarmth(FakeJvmProbe()),
       actionHost: ActionHost? = null,
+      executionPlatform: String = EXECTION_PLATFORM,
   ) = KotlinCDLoggerAnalytics(
       kotlinCDLogger = kotlinCDLogger,
       buildUuid = buildUuid,
       target = TARGET,
       subtarget = SUBTARGET,
-      executionPlatform = EXECTION_PLATFORM,
+      executionPlatform = executionPlatform,
       numJavaFiles = NUM_JAVA_FILES,
       numKotlinFiles = NUM_KOTLIN_FILES,
       incremental = INCREMENTAL,

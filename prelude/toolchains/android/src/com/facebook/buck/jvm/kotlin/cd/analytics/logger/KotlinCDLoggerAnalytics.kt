@@ -47,6 +47,13 @@ constructor(
     private val workerWarmth: WorkerWarmth = WorkerWarmth.CURRENT,
 ) : KotlinCDAnalytics() {
 
+  // Keep one sampling decision for all successful steps of this action.
+  private val detailedWarmthSample =
+      buildUuid?.let {
+        val hash = 31 * (31 * it.hashCode() + target.hashCode()) + subtarget.hashCode()
+        Math.floorMod(hash, DETAILED_WARMTH_SAMPLE_DENOMINATOR) == 0
+      } ?: true
+
   // Written once when the action starts; the steps can log from other threads.
   @Volatile private var actionWarmth: ActionWarmth? = null
 
@@ -135,7 +142,9 @@ constructor(
   }
 
   private fun extrasWithWarmth(context: KotlinCDLoggingContext): Map<String, List<String>> {
-    val warmth = actionWarmth?.let { warmthOrNull { it.extras() } }.orEmpty()
+    val detailed =
+        !context.successful || executionPlatform != "remote_execution" || detailedWarmthSample
+    val warmth = actionWarmth?.let { warmthOrNull { it.extras(detailed) } }.orEmpty()
     val added = actionHost?.extras().orEmpty() + warmth
     if (added.isEmpty()) {
       return context.extras
@@ -166,6 +175,7 @@ constructor(
   companion object {
     private val LOG: Logger = Logger.get(KotlinCDLoggerAnalytics::class.java)
 
+    private const val DETAILED_WARMTH_SAMPLE_DENOMINATOR = 10
     private const val LOGGER_THREAD_POOL_SIZE = 4
     private const val MAX_QUEUED_LOG_ENTRIES = 1024
 

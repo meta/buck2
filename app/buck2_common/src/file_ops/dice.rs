@@ -157,7 +157,8 @@ impl DiceFileComputations {
         }
     }
 
-    /// TODO(jakobdegen): once the repo is clean, undo D128645602, which reads ignored paths anyway.
+    /// What is at the path, or `None` if nothing is there or the path is ignored. A path behind
+    /// a symlink is reported as that symlink, with the rest of the path appended to its target.
     pub async fn read_path_metadata_if_exists(
         ctx: &mut DiceComputations<'_>,
         path: CellPath,
@@ -177,7 +178,8 @@ impl DiceFileComputations {
         }
     }
 
-    /// TODO(jakobdegen): once the repo is clean, undo D128645602, which reads ignored paths anyway.
+    /// Like `read_path_metadata_if_exists`, with an error in place of `None`. The error says
+    /// when the path is ignored.
     pub async fn read_path_metadata(
         ctx: &mut DiceComputations<'_>,
         path: CellPath,

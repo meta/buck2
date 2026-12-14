@@ -196,6 +196,8 @@ async fn check_file_status(
     // The provider is not asked about paths behind a symlink (see `IoProvider`); compose the
     // answer from the symlink itself, as DICE does.
     let fs_metadata = match check_path(ctx, path).await? {
+        // Under an ignored directory, which need not match a pattern itself.
+        PathCheck::Ignored { .. } => return Ok(()),
         PathCheck::ParentSymlink { at } => match io.read_path_metadata_if_exists(at).await? {
             Some(RawPathMetadata::Symlink { at: link_at, to }) => {
                 let rest = path.strip_prefix(at).internal_error("a prefix")?;

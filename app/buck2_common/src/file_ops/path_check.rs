@@ -14,8 +14,6 @@ use std::sync::atomic::Ordering;
 use allocative::Allocative;
 use async_trait::async_trait;
 use buck2_core::fs::i_project_rel_path::IProjectRelativePath;
-use buck2_core::soft_error;
-use buck2_error::BuckErrorContext;
 use buck2_hash::BuckDashMap;
 use derive_more::Display;
 use dice::CancellationContext;
@@ -286,107 +284,6 @@ impl PathCheckError {
             ),
         }
     }
-}
-
-/// A read the check refuses, let through with a soft error until it becomes an error. The report
-/// says why the read is refused, what reading it anyway costs, and how to stop.
-#[derive(Debug, buck2_error::Error)]
-#[buck2(tag = Input)]
-#[error("{}", self.describe())]
-enum ToleratedRead {
-    /// `at`, the path or a prefix of it, matches `pattern`.
-    Ignored {
-        path: IProjectRelativePath,
-        at: IProjectRelativePath,
-        pattern: Option<String>,
-    },
-}
-
-impl ToleratedRead {
-    fn describe(&self) -> String {
-        match self {
-            ToleratedRead::Ignored { path, at, pattern } => {
-                let pattern = pattern.as_deref().unwrap_or("?");
-                let subject = if path == at {
-                    format!("`{path}` matches")
-                } else {
-                    format!("`{path}` is under `{at}`, which matches")
-                };
-                format!(
-                    "{subject} the `project.ignore` pattern `{pattern}`. buck2 does not see \
-                     changes to ignored files, so builds that read it can be stale, and reading \
-                     ignored files will become an error. Stop reading it, or un-ignore it: narrow \
-                     the pattern, or add a `!` pattern for the path"
-                )
-            }
-        }
-    }
-}
-
-/// What the check of `path` finds once `at`, the path or a prefix of it that the check found
-/// ignored, is looked at anyway. The ignore set is not consulted below `at`, and nothing found
-/// there depends on the file watcher, which reports no changes to ignored paths: only on the
-/// check of the directory that `at` is in.
-pub(super) async fn check_ignored_path(
-    ctx: &mut DiceComputations<'_>,
-    path: IProjectRelativePath,
-    at: IProjectRelativePath,
-) -> buck2_error::Result<PathCheck> {
-    let mut below = path
-        .strip_prefix(at)
-        .internal_error("the check reported a prefix")?
-        .iter();
-    // The check of `path` is the same whatever directory `at` is in. That of the directory
-    // tells one from another that was renamed onto its path, which the file watcher does report.
-    if let Some(parent) = at.parent() {
-        checked(ctx, parent.to_owned()).await?;
-    }
-    let mut prefix = at;
-    loop {
-        let file_type = match prefix.split_last() {
-            Some((parent, name)) => match read_dir_cached(ctx, parent).await?.lookup(name) {
-                Some(file_type) => file_type,
-                None => return Ok(PathCheck::Missing { at: prefix }),
-            },
-            None => FileType::Directory,
-        };
-        let Some(name) = below.next() else {
-            return Ok(PathCheck::Present(file_type));
-        };
-        match file_type {
-            FileType::Directory => {}
-            FileType::Symlink => return Ok(PathCheck::ParentSymlink { at: prefix }),
-            file_type => {
-                return Ok(PathCheck::ParentNotDirectory {
-                    at: prefix,
-                    file_type,
-                });
-            }
-        }
-        prefix = prefix.join(name.as_forward_rel_path());
-    }
-}
-
-/// Reports a read of an ignored path and lets the caller go ahead with it; under `BUCK2_HARD_ERROR`
-/// the report is the error, as for any soft error. Everything that calls this is a candidate for
-/// refusal.
-pub(super) fn read_ignored_path(
-    ctx: &DiceComputations<'_>,
-    path: IProjectRelativePath,
-    at: IProjectRelativePath,
-) -> buck2_error::Result<()> {
-    let pattern = ctx
-        .global_data()
-        .get_ignore_set()
-        .matches_candidate(&at)
-        .map(ToOwned::to_owned);
-    let sample_key = pattern.clone().unwrap_or_default();
-    soft_error!(
-        "path_check_ignored_read",
-        ToleratedRead::Ignored { path, at, pattern }.into(),
-        low_cardinality_key_for_additional_logview_samples: Some(Box::new(sample_key)),
-    );
-    Ok(())
 }
 
 /// Checks are invalidated by the file watcher through the `FileChangeTracker`, for exactly the
@@ -1063,6 +960,7 @@ mod tests {
         assert_eq!(metadata(&ctx, "root//a/B/f").await, None);
         assert_eq!(metadata(&ctx, "root//a/b/f/x").await, None);
         assert_eq!(metadata(&ctx, "root//nope").await, None);
+        assert_eq!(metadata(&ctx, "root//ign/f").await, None);
 
         assert_matches!(
             metadata(&ctx, "root//l").await,
@@ -1091,39 +989,7 @@ mod tests {
         Ok(())
     }
 
-    /// The warning leads with why the read is refused: the pattern, and for a path under an
-    /// ignored directory, which directory.
-    #[test]
-    fn tolerated_read_ignored_says_why() {
-        let pattern = Some("**/*.orig".to_owned());
-        assert_eq!(
-            ToleratedRead::Ignored {
-                path: p("a/f.orig"),
-                at: p("a/f.orig"),
-                pattern: pattern.clone(),
-            }
-            .to_string(),
-            "`a/f.orig` matches the `project.ignore` pattern `**/*.orig`. buck2 does not see \
-             changes to ignored files, so builds that read it can be stale, and reading ignored \
-             files will become an error. Stop reading it, or un-ignore it: narrow the pattern, \
-             or add a `!` pattern for the path"
-        );
-        assert!(
-            ToleratedRead::Ignored {
-                path: p("a/x.orig/f"),
-                at: p("a/x.orig"),
-                pattern,
-            }
-            .to_string()
-            .starts_with(
-                "`a/x.orig/f` is under `a/x.orig`, which matches the `project.ignore` pattern \
-                 `**/*.orig`."
-            )
-        );
-    }
-
-    /// Ignored paths are read anyway, and what is below the ignored prefix is checked like any
-    /// other path.
+    /// Ignored paths have no metadata, whatever is at them or below them.
     #[tokio::test]
     async fn metadata_of_ignored_paths() -> buck2_error::Result<()> {
         let f = Fixture::new("ign,**/*.orig").await?;
@@ -1132,29 +998,18 @@ mod tests {
         f.symlink("ign/l", "d");
         let ctx = f.transaction(FileChangeTracker::new()).await?;
 
-        assert_matches!(
-            metadata(&ctx, "root//a/f.orig").await,
-            Some(RawPathMetadata::File(_))
-        );
-        assert_eq!(
-            metadata(&ctx, "root//ign").await,
-            Some(RawPathMetadata::Directory)
-        );
-        assert_matches!(
-            metadata(&ctx, "root//ign/d/f").await,
-            Some(RawPathMetadata::File(_))
-        );
-        assert_matches!(
-            metadata(&ctx, "root//ign/l/f").await,
-            Some(RawPathMetadata::Symlink { at, to: RawSymlink::Relative(target, _) }) => {
-                assert_eq!(at, cp("root//ign/l"));
-                assert_eq!(target, cp("root//ign/d/f"));
-            }
-        );
-        assert_eq!(metadata(&ctx, "root//a/g.orig").await, None);
-        assert_eq!(metadata(&ctx, "root//ign/d/g").await, None);
-        assert_eq!(metadata(&ctx, "root//ign/D/f").await, None);
-        assert_eq!(metadata(&ctx, "root//ign/d/f/x").await, None);
+        for ignored in [
+            "root//a/f.orig",
+            "root//a/g.orig",
+            "root//ign",
+            "root//ign/d",
+            "root//ign/d/f",
+            "root//ign/d/g",
+            "root//ign/l",
+            "root//ign/l/f",
+        ] {
+            assert_eq!(metadata(&ctx, ignored).await, None, "{ignored}");
+        }
         Ok(())
     }
 
@@ -1163,6 +1018,7 @@ mod tests {
     async fn read_path_metadata_errors() -> buck2_error::Result<()> {
         let f = Fixture::new("ign,**/*.orig").await?;
         f.fs.write_file("a/f", "");
+        f.fs.write_file("a/f.orig", "");
         f.fs.write_file("ign/d/f", "");
         let ctx = f.transaction(FileChangeTracker::new()).await?;
 
@@ -1186,6 +1042,21 @@ mod tests {
                 "File `ign/d/g` is ignored (`ign` is ignored, `project.ignore` contains `ign`)"
                     .to_owned()
             )
+        );
+        assert_eq!(
+            read("root//a/f.orig").await,
+            Err("File `a/f.orig` is ignored (`project.ignore` contains `**/*.orig`)".to_owned())
+        );
+        assert_eq!(
+            read("root//ign/d/f").await,
+            Err(
+                "File `ign/d/f` is ignored (`ign` is ignored, `project.ignore` contains `ign`)"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            read("root//ign").await,
+            Err("File `ign` is ignored (`project.ignore` contains `ign`)".to_owned())
         );
         Ok(())
     }
@@ -1521,30 +1392,6 @@ mod tests {
             read_file(&ctx, "root//d/appeared").await.as_deref(),
             Some("appeared")
         );
-        Ok(())
-    }
-
-    /// An ignored file is read with a warning, and what was read is kept: the file watcher
-    /// reports no changes to it. A replaced directory above it is reported.
-    #[tokio::test]
-    async fn an_ignored_file_in_a_replaced_directory_is_read_again() -> buck2_error::Result<()> {
-        let f = Fixture::new("**/*.pyc").await?;
-        f.fs.write_file("d/x.pyc", "old");
-        f.fs.write_file("incoming/x.pyc", "new, and longer");
-        let ctx = f.transaction(FileChangeTracker::new()).await?;
-        let before = metadata(&ctx, "root//d/x.pyc").await;
-        assert_matches!(before, Some(RawPathMetadata::File(_)));
-        drop(ctx);
-
-        rename(&f, "d", "old");
-        rename(&f, "incoming", "d");
-        let mut changes = FileChangeTracker::new();
-        renamed(&mut changes, "d", "old");
-        renamed(&mut changes, "incoming", "d");
-        let ctx = f.transaction(changes).await?;
-        let after = metadata(&ctx, "root//d/x.pyc").await;
-        assert_matches!(after, Some(RawPathMetadata::File(_)));
-        assert_ne!(after, before);
         Ok(())
     }
 

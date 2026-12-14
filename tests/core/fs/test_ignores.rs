@@ -65,7 +65,7 @@ async fn test_unignored_file(buck: &Buck) -> anyhow::Result<()> {
     let error = if is_open_source() {
         "Source file `shown/x.gen/other` does not exist as a member of package `root//`"
     } else {
-        "`shown/x.gen/other` matches the `project.ignore` pattern `**/*.gen/**`"
+        "File `shown/x.gen/other` is ignored (`project.ignore` contains `**/*.gen/**`)"
     };
     assert!(res.stderr.contains(error), "{}", res.stderr);
     Ok(())

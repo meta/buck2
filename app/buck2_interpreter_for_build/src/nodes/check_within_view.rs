@@ -66,13 +66,6 @@ pub(crate) fn check_within_view(
     within_view_cap: &VisibilityPatternList,
     default_deps: Option<&BuckFixedSortedSet<TargetLabel>>,
 ) -> buck2_error::Result<()> {
-    if within_view == &WithinViewSpecification::PUBLIC
-        && within_view_cap == &VisibilityPatternList::Public
-    {
-        // Shortcut.
-        return Ok(());
-    }
-
     struct WithinViewCheckTraversal<'x> {
         pkg: PackageLabel,
         within_view: &'x WithinViewSpecification,

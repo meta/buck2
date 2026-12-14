@@ -27,6 +27,7 @@ use starlark::values::Trace;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::StarlarkList;
+use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 use starlark::values::starlark_value;
 use starlark::values::string::StarlarkStr;
@@ -354,15 +355,23 @@ impl<'v> StarlarkValue<'v> for StarlarkLazyCtx<'v> {
     ///     for package_path, error in error_map.items():
     ///         ctx.output.print(f"Failed to load package {package_path}: {error}")
     /// ```
+    /// Optional `filter` uses nested query `kind()` calls ending in
+    /// `target()`, the current candidate. Predicates compile once and
+    /// run before successful nodes are collected. Explicit-name validation
+    /// and package errors are retained.
     #[starlark(method)]
     fn unconfigured_target_nodes_keep_going(
         #[starlark(this)] _this: &'v StarlarkLazyCtx,
         #[starlark(require = pos)] pattern: &str,
+        #[starlark(require = named, default = NoneType)] filter: NoneOr<&str>,
         heap: Heap<'v>,
     ) -> starlark::Result<ValueOf<'v, StarlarkLazy>> {
         Ok(ValueOf::alloc(
             heap,
-            StarlarkLazy::new_unconfigured_target_node_keep_going(pattern.to_owned()),
+            StarlarkLazy::new_unconfigured_target_node_keep_going(
+                pattern.to_owned(),
+                filter.into_option().map(str::to_owned),
+            ),
         ))
     }
 

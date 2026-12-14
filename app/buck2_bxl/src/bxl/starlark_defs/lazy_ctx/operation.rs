@@ -32,10 +32,11 @@ use buck2_hash::BuckMutInsertionMap;
 use buck2_interpreter::types::package_path::StarlarkPackagePath;
 use buck2_interpreter_for_build::super_package::package_value::OwnedFrozenStarlarkPackageValue;
 use buck2_node::load_patterns::MissingTargetBehavior;
-use buck2_node::load_patterns::load_patterns;
+use buck2_node::load_patterns::load_patterns_with_filter;
 use buck2_node::metadata::key::MetadataKey;
 use buck2_node::nodes::frontend::TargetGraphCalculation;
 use buck2_node::nodes::unconfigured::TargetNode;
+use buck2_node::nodes::unconfigured::TargetNodeRef;
 use buck2_query::query::syntax::simple::eval::set::TargetSet;
 use cquery::LazyCqueryOperation;
 use cquery::LazyCqueryResult;
@@ -76,6 +77,10 @@ use crate::bxl::starlark_defs::targetset::StarlarkTargetSet;
 pub(crate) mod cquery;
 pub(crate) mod uquery;
 
+mod node_filter;
+
+use node_filter::NodeFilter;
+
 #[derive(Derivative, Debug, Allocative)]
 enum LazyOperation {
     ReadPackageValue(PackageLabel, MetadataKey),
@@ -85,7 +90,10 @@ enum LazyOperation {
         global_cfg_options: buck2_error::Result<GlobalCfgOptions>,
     },
     UnconfiguredTargetNode(OwnedTargetNodeArg),
-    UnconfiguredTargetNodeKeepGoing(String),
+    UnconfiguredTargetNodeKeepGoing {
+        pattern: String,
+        filter: Option<String>,
+    },
     Uquery {
         op: LazyUqueryOperation,
         allow_partial_graph: bool,
@@ -212,7 +220,7 @@ impl LazyOperation {
                 let node = expr.to_unconfigured_target_node(core_data, dice).await?;
                 Ok(LazyResult::UnconfiguredTargetNode(node))
             }
-            LazyOperation::UnconfiguredTargetNodeKeepGoing(pattern) => {
+            LazyOperation::UnconfiguredTargetNodeKeepGoing { pattern, filter } => {
                 // Parse the target pattern
                 let parsed_pattern = ParsedPattern::<TargetPatternExtra>::parse_relaxed(
                     core_data.target_alias_resolver(),
@@ -221,6 +229,16 @@ impl LazyOperation {
                     core_data.cell_resolver(),
                     core_data.cell_alias_resolver(),
                 )?;
+
+                let matches = filter
+                    .as_deref()
+                    .map(NodeFilter::parse)
+                    .transpose()?
+                    .filter(|filter| !filter.is_empty());
+                let keep_node = |node: TargetNodeRef<'_>| match &matches {
+                    Some(matches) => matches.matches(node),
+                    None => Ok(true),
+                };
 
                 let mut success_targets = TargetSet::new();
                 let mut error_packages = BuckMutInsertionMap::new();
@@ -232,7 +250,9 @@ impl LazyOperation {
                         let node = dice.get_target_node(&label).await;
                         match node {
                             Ok(node) => {
-                                success_targets.insert(node);
+                                if keep_node(node.as_ref())? {
+                                    success_targets.insert(node);
+                                }
                             }
                             Err(e) => {
                                 error_packages.insert(
@@ -243,8 +263,13 @@ impl LazyOperation {
                         }
                     }
                     pattern => {
-                        let loaded_patterns =
-                            load_patterns(dice, vec![pattern], MissingTargetBehavior::Fail).await?;
+                        let loaded_patterns = load_patterns_with_filter(
+                            dice,
+                            vec![pattern],
+                            MissingTargetBehavior::Fail,
+                            matches.is_some().then_some(&keep_node),
+                        )
+                        .await?;
                         for (package, targets) in loaded_patterns.into_iter() {
                             match targets {
                                 Ok(package_targets) => {
@@ -358,9 +383,12 @@ impl StarlarkLazy {
         }
     }
 
-    pub(crate) fn new_unconfigured_target_node_keep_going(pattern: String) -> Self {
+    pub(crate) fn new_unconfigured_target_node_keep_going(
+        pattern: String,
+        filter: Option<String>,
+    ) -> Self {
         Self {
-            lazy: Arc::new(LazyOperation::UnconfiguredTargetNodeKeepGoing(pattern)),
+            lazy: Arc::new(LazyOperation::UnconfiguredTargetNodeKeepGoing { pattern, filter }),
         }
     }
 

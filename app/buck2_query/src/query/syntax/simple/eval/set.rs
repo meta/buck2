@@ -26,6 +26,22 @@ use crate::query::syntax::simple::eval::label_indexed::LabelIndexedSet;
 use crate::query::syntax::simple::eval::regexes::FILTER_NAME_DFA_SIZE_LIMIT;
 use crate::query::syntax::simple::eval::regexes::compile_regex;
 
+/// Compiled query `kind()` rule-name matcher.
+pub struct KindMatcher(Regex);
+
+impl KindMatcher {
+    /// Matches a rule name with query `kind()` semantics.
+    #[inline]
+    pub fn matches(&self, rule_name: &str) -> buck2_error::Result<bool> {
+        Ok(self.0.is_match(rule_name)?)
+    }
+}
+
+/// Compiles a rule-name matcher with query regex settings.
+pub fn kind_matcher(regex: &str) -> buck2_error::Result<KindMatcher> {
+    Ok(KindMatcher(compile_regex(regex, None)?))
+}
+
 #[derive(Debug, Clone, Allocative, Pagable)]
 pub struct TargetSet<T: QueryTarget> {
     targets: LabelIndexedSet<T>,

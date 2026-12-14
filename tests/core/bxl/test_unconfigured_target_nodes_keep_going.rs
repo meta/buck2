@@ -116,3 +116,10 @@ async fn resolved_node_reuse_tracks_build_file_changes(buck: &Buck) -> anyhow::R
     }
     Ok(())
 }
+
+#[buck_test]
+async fn test_target_filter(buck: &Buck) -> anyhow::Result<()> {
+    buck.bxl(&["//:unconfigured_targets_keep_going.bxl:test_target_filter"])
+        .await?;
+    Ok(())
+}

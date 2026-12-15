@@ -166,6 +166,11 @@ struct ExecutorReport {
     /// Whether any target ran in-process. Only then can the executor's
     /// exit code miss results collected here.
     used_internal_runner: bool,
+    /// Set when the executor did not take a request (a new test, or end-of-tests), which leaves
+    /// tests out of its exit code: it had ended the run early, as tpx does on an infra error.
+    /// The run is categorized by this error, not by the error for its exit code, which does not
+    /// tell why the run ended.
+    undelivered: Option<buck2_error::Error>,
     statuses: TestStatuses,
     info_messages: Vec<String>,
 }
@@ -186,12 +191,16 @@ impl ExecutorReport {
     }
 
     /// Verdict for the whole run. The executor's exit code is authoritative
-    /// unless it reports success while internal-runner tests failed.
+    /// unless it reports a pass that leaves out internal-runner tests that
+    /// failed, or tests that the executor did not take.
     fn exit_code(&self) -> Option<i32> {
         let exit_code = self.executor_exit_code?;
         Some(match RunVerdict::from_exit_code(exit_code) {
             Some(RunVerdict::Pass) if self.used_internal_runner && self.statuses.has_failures() => {
                 RunVerdict::Fail.exit_code()
+            }
+            Some(RunVerdict::Pass | RunVerdict::PassWithWarnings) if self.undelivered.is_some() => {
+                RunVerdict::CompletedWithCancellations.exit_code()
             }
             _ => exit_code,
         })
@@ -707,7 +716,10 @@ async fn test_inner(
         None
     };
 
-    let executor_exit_code_error = test_executor_error(executor_exit_code, &test_statuses)
+    let executor_exit_code_error = test_outcome
+        .executor_report
+        .undelivered
+        .or_else(|| test_executor_error(executor_exit_code, &test_statuses))
         .map(|error| buck2_data::ErrorReport::from(&error));
 
     Ok(TestResponse {
@@ -892,6 +904,7 @@ async fn test_targets(
                 // release the internal runner's sender clones.
                 let error_target_result = driver.errors.build();
                 let first_internal_error = driver.first_internal_error.take();
+                let mut undelivered = driver.first_undelivered.take();
                 let mut build_target_result =
                     std::mem::replace(&mut driver.build_target_result, BuildTargetResult::new());
                 // A run cancelled while targets were still being built has no build outcome.
@@ -913,21 +926,34 @@ async fn test_targets(
                 // Whether any target ran in-process deciding whether the exit code accounts for every result collected.
                 let used_internal_runner = internal_orchestrator.initialized();
 
-                test_executor
+                if let Err(e) = test_executor
                     .end_of_test_requests()
                     .await
-                    .buck_error_context("Failed to notify test executor of end-of-tests")?;
+                    .buck_error_context("Failed to notify test executor of end-of-tests")
+                {
+                    undelivered.get_or_insert(e);
+                }
 
                 // Wait for the tests to finish running.
-                let mut test_statuses = test_status_receiver
+                let test_statuses = test_status_receiver
                     .try_fold(ExecutorReport::default(), |mut acc, result| {
                         acc.ingest(&result, &session);
                         future::ready(Ok(acc))
                     })
                     .await
-                    .buck_error_context("Did not receive all results from executor")?;
+                    .buck_error_context("Did not receive all results from executor");
+                let mut test_statuses = match test_statuses {
+                    Ok(test_statuses) => test_statuses,
+                    // With no report from the executor, a request it did not take is what went
+                    // wrong first.
+                    Err(e) => return Err(undelivered.unwrap_or(e)),
+                };
 
                 test_statuses.used_internal_runner = used_internal_runner;
+                // Why the executor ended the run is not known, so the first request that it did
+                // not take stands in for the cause.
+                test_statuses.undelivered = undelivered
+                    .map(|undelivered| undelivered.context("Test executor ended the run early"));
 
                 // The results channel is closed now, so the internal
                 // orchestrator's Drop poison lands nowhere.
@@ -1035,6 +1061,8 @@ enum TestDriverTask {
     },
     /// Errors for the report, from work that goes on with its other tasks.
     RecordErrors { events: Vec<BuildEvent> },
+    /// The test executor did not take a target's tests.
+    RecordUndelivered { err: buck2_error::Error },
 }
 
 #[derive(Copy, Clone, Dupe)]
@@ -1081,6 +1109,9 @@ struct TestDriver<'a, 'e> {
     errors: BuildTargetResultBuilder,
     /// The first error `errors` returned, which fails the run once it has been cleaned up.
     first_internal_error: Option<buck2_error::Error>,
+    /// The first test the executor did not take. It fails the run only if the executor
+    /// reports nothing, see `ExecutorReport::undelivered`.
+    first_undelivered: Option<buck2_error::Error>,
     build_target_result: BuildTargetResult,
     streaming_build_result_tx: Option<UnboundedSender<BuildTargetResult>>,
 }
@@ -1102,6 +1133,7 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                 state.build_start,
             ),
             first_internal_error: None,
+            first_undelivered: None,
             build_target_result: BuildTargetResult::new(),
             streaming_build_result_tx,
         }
@@ -1204,6 +1236,9 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                                 );
                             }
                             TestDriverTask::RecordErrors { events } => self.record_errors(events),
+                            TestDriverTask::RecordUndelivered { err } => {
+                                self.first_undelivered.get_or_insert(err);
+                            }
                         }
                     }
                 }
@@ -1610,18 +1645,15 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                 }
             };
 
-            if let Err(e) = state
+            match state
                 .test_executor
                 .external_runner_spec(spec)
                 .await
                 .buck_error_context("Failed to notify test executor of a new test")
             {
-                return ControlFlow::Break(create_and_map_configured_build_error(
-                    label, e, modifiers,
-                ));
+                Ok(()) => ControlFlow::Continue(vec![]),
+                Err(err) => ControlFlow::Continue(vec![TestDriverTask::RecordUndelivered { err }]),
             }
-
-            ControlFlow::Continue(vec![])
         }
         .boxed();
 
@@ -2153,7 +2185,10 @@ mod tests {
     use buck2_cli_proto::RepresentativeConfigFlag;
     use buck2_cli_proto::representative_config_flag;
     use buck2_data::AgentContextEntry;
+    use buck2_error::ErrorTag;
+    use buck2_error::buck2_error;
 
+    use crate::command::ExecutorReport;
     use crate::command::InternalRunnerConfig;
     use crate::command::TestLabelFiltering;
     use crate::command::ai_agent_tpx_args;
@@ -2207,6 +2242,46 @@ mod tests {
     #[test]
     fn clean_exit_is_not_an_error() {
         assert!(executor_termination_error(&executor_output(Some(0), None, false)).is_none());
+    }
+
+    fn report(executor_exit_code: Option<i32>, undelivered: bool) -> ExecutorReport {
+        ExecutorReport {
+            executor_exit_code,
+            undelivered: undelivered
+                .then(|| buck2_error!(ErrorTag::Tonic, "Test executor ended the run early")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn executor_exit_code_stands_when_every_request_was_delivered() {
+        for exit_code in [0, 2, 32, 64] {
+            assert_eq!(report(Some(exit_code), false).exit_code(), Some(exit_code));
+        }
+    }
+
+    #[test]
+    fn pass_with_an_undelivered_request_is_a_run_with_cancelled_tests() {
+        // 64 is tpx's exit code for a pass with skipped tests.
+        for passed in [0, 64] {
+            assert_eq!(
+                report(Some(passed), true).exit_code(),
+                Some(2),
+                "A pass does not cover the tests the executor never saw"
+            );
+        }
+    }
+
+    #[test]
+    fn failing_executor_exit_code_stands_with_an_undelivered_request() {
+        for failed in [1, 2, 32, 42] {
+            assert_eq!(report(Some(failed), true).exit_code(), Some(failed));
+        }
+    }
+
+    #[test]
+    fn no_executor_exit_code_is_no_verdict() {
+        assert_eq!(report(None, true).exit_code(), None);
     }
 
     #[test]

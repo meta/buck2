@@ -69,7 +69,6 @@ async fn audit_dep_files(
     let result = state.result();
     let re_use_case = invocation_re_use_case(&ctx.ctx());
     let dep_files = read_dep_files(
-        state.has_signatures(),
         declared_dep_files,
         result,
         artifact_fs,

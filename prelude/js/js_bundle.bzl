@@ -16,52 +16,17 @@ load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:utils.bzl", "map_idx")
 load(":attrs.bzl", "js_bundle_attrs")
 
-def _build_dependencies_file(
-    ctx: AnalysisContext, transform_profile: str, flavors: list[str], transitive_js_library_outputs: TransitiveSetArgsProjection
-) -> Artifact:
-    dependencies_file = ctx.actions.declare_output("{}/dependencies_file", transform_profile, has_content_based_path = False)
-
-    extra_data_args = cmd_args(
-        ctx.attrs.extra_json if ctx.attrs.extra_json else "{}",
-        delimiter = "",
-    )
-    job_args = {
-        "command": "dependencies",
-        "entryPoints": [ctx.attrs.entry] if type(ctx.attrs.entry) == "string" else list(ctx.attrs.entry),
-        "extraData": extra_data_args,
-        "flavors": flavors,
-        "libraries": transitive_js_library_outputs,
-        "outputFilePath": dependencies_file.as_output(),
-        "platform": ctx.attrs._platform,
-        "release": ctx.attrs._is_release,
-    }
-    command_args_file = ctx.actions.write_json(
-        "{}_dep_command_args".format(transform_profile),
-        job_args,
-        with_inputs = True,
-        has_content_based_path = False,
-    )
-
-    run_worker_commands(
-        ctx = ctx,
-        worker_tool = ctx.attrs.worker,
-        command_args_file = command_args_file,
-        identifier = transform_profile,
-        category = "dependencies",
-    )
-    return dependencies_file
-
 def _build_js_bundle(
     ctx: AnalysisContext,
     bundle_name: str,
     transform_profile: str,
     flavors: list[str],
     transitive_js_library_outputs: TransitiveSetArgsProjection,
-    dependencies_file: Artifact,
 ) -> JsBundleInfo:
     base_dir = transform_profile
     assets_dir = ctx.actions.declare_output("{}/assets_dir".format(base_dir), has_content_based_path = False)
     bundle_dir_output = ctx.actions.declare_output("{}/js".format(base_dir), dir = True, has_content_based_path = False)
+    dependencies_file = ctx.actions.declare_output("{}/dependencies_file".format(base_dir), has_content_based_path = False)
     misc_dir_path = ctx.actions.declare_output("{}/misc_dir_path".format(base_dir), has_content_based_path = False)
     source_map = ctx.actions.declare_output("{}/source_map".format(base_dir), has_content_based_path = False)
 
@@ -76,6 +41,7 @@ def _build_js_bundle(
             delimiter = "/",
         ),
         "command": "bundle",
+        "dependenciesFilePath": dependencies_file.as_output(),
         "entryPoints": [ctx.attrs.entry] if type(ctx.attrs.entry) == "string" else list(ctx.attrs.entry),
         "extraData": extra_data_args,
         "flavors": flavors,
@@ -175,9 +141,7 @@ def js_bundle_impl(ctx: AnalysisContext) -> list[Provider]:
 
         transitive_js_library_tset = get_transitive_outputs(ctx.actions, deps = dep_infos)
         transitive_js_library_outputs = transitive_js_library_tset.project_as_args("artifacts")
-        dependencies_file = _build_dependencies_file(ctx, transform_profile, flavors, transitive_js_library_outputs)
-
-        js_bundle_info = _build_js_bundle(ctx, bundle_name, transform_profile, flavors, transitive_js_library_outputs, dependencies_file)
+        js_bundle_info = _build_js_bundle(ctx, bundle_name, transform_profile, flavors, transitive_js_library_outputs)
 
         built_js_providers = _get_default_providers(js_bundle_info)
         extra_providers = _get_extra_providers(ctx, js_bundle_info, transform_profile)

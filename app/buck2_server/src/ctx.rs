@@ -1153,16 +1153,14 @@ impl DiceCommandUpdater<'_, '_> {
             .action_cache
             .default_allow_upload(&mut buckconfig)?;
 
-        // A write whose content the CAS already has is declared as a CAS download, so its bytes
-        // then exist nowhere but the CAS. That pays only when the content would not have gone to
-        // the output path right away (`defer_write_actions`); a hit trades a write for a download
-        // otherwise, and the knob decides. A copy of a source file asks on the core's terms, not
-        // the knob's (`buck2_action_impl`'s `cas_probe::probes_copies`).
+        // A write whose content the CAS already has is not made, so its bytes then exist nowhere
+        // but the CAS. That pays only when the content would not have gone to the output path
+        // right away (`defer_write_actions`); a hit trades a write for a download otherwise, and
+        // the knob decides.
         let repo = self.cmd_ctx.base_context.repo();
-        run_action_knobs.defer_write_actions = repo.materializer_defers_writes;
+        run_action_knobs.defer_write_actions = repo.defer_write_actions;
         let write_actions = &invocation_settings.write_actions;
-        run_action_knobs.write_cas_probe =
-            write_actions.cas_probe() && repo.materializer_defers_writes;
+        run_action_knobs.write_cas_probe = write_actions.cas_probe() && repo.defer_write_actions;
         run_action_knobs.write_action_cache = write_actions.cache();
         run_action_knobs.write_action_cache_populate = write_actions.cache_populate();
         run_action_knobs.cross_config_lookup_on_stale_entry = invocation_settings

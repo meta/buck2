@@ -59,8 +59,7 @@ use tokio::time::sleep;
 use tokio::time::timeout;
 
 use crate::materializers::deferred::AccessTimesUpdates;
-use crate::materializers::deferred::DeferredMaterializerConfigs;
-use crate::materializers::deferred::TtlRefreshConfiguration;
+use crate::materializers::deferred::MaterializerConfigs;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::clean_stale::CleanStaleConfig;
 use crate::materializers::deferred::tests::state_machine::Op;
@@ -144,17 +143,11 @@ fn with_dep(value: &ArtifactValue, dep_path: &str, dep: &ArtifactValue) -> Artif
     ArtifactValue::new(value.entry().dupe(), Some(deps))
 }
 
-fn configs() -> DeferredMaterializerConfigs {
-    DeferredMaterializerConfigs {
+fn configs() -> MaterializerConfigs {
+    MaterializerConfigs {
         materialize_final_artifacts: true,
-        defer_write_actions: false,
-        ttl_refresh: TtlRefreshConfiguration {
-            frequency: std::time::Duration::default(),
-            min_ttl: jiff::SignedDuration::ZERO,
-            enabled: false,
-        },
+        ttl_refresh_frequency: std::time::Duration::default(),
         update_access_times: AccessTimesUpdates::Disabled,
-        verbose_materializer_log: false,
         clean_stale_config: CleanStaleConfig::default(),
         readonly_outputs: false,
         strict_leases: false,
@@ -260,7 +253,7 @@ fn make_with_configs(
     io: StubIoHandler,
     db: Option<MaterializerStateSqliteDb>,
     state: Option<crate::sqlite::materializer_db::MaterializerState>,
-    configs: DeferredMaterializerConfigs,
+    configs: MaterializerConfigs,
 ) -> (
     Arc<DiskStateMaterializer<StubIoHandler>>,
     Arc<StubIoHandler>,
@@ -273,7 +266,7 @@ fn make_with_configs_and_stash(
     io: StubIoHandler,
     db: Option<MaterializerStateSqliteDb>,
     state: Option<crate::sqlite::materializer_db::MaterializerState>,
-    configs: DeferredMaterializerConfigs,
+    configs: MaterializerConfigs,
     with_stash: bool,
 ) -> (
     Arc<DiskStateMaterializer<StubIoHandler>>,
@@ -1466,8 +1459,7 @@ async fn test_an_active_root_stays_when_its_upload_fails() -> buck2_error::Resul
         // is promoted, and active intermediates are unmaterialized, uploaded first when the CAS
         // is not known to hold them. The stub cannot upload.
         let mut configs = configs();
-        configs.ttl_refresh.enabled = true;
-        configs.ttl_refresh.frequency = Duration::from_secs(3600);
+        configs.ttl_refresh_frequency = Duration::from_secs(3600);
         configs.clean_stale_config = CleanStaleConfig {
             low_disk: Some(LowDiskCleanConfig {
                 threshold_percent: 100.0,

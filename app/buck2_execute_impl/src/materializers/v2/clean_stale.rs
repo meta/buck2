@@ -63,7 +63,7 @@ use jiff::Timestamp;
 use parking_lot::Mutex;
 
 use crate::materializers::deferred::BackgroundCleanupGate;
-use crate::materializers::deferred::DeferredMaterializerConfigs;
+use crate::materializers::deferred::MaterializerConfigs;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::UnmaterializationEligibility;
 use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibilityReason;
@@ -132,7 +132,7 @@ impl<T: IoHandler> Cleaner<T> {
         blocking_executor: Arc<dyn BlockingExecutor>,
         sender: Sender,
         shared: Arc<Shared>,
-        configs: &DeferredMaterializerConfigs,
+        configs: &MaterializerConfigs,
         daemon_dispatcher: EventDispatcher,
         store: &'static BlobStore,
     ) -> Arc<Self> {
@@ -143,9 +143,7 @@ impl<T: IoHandler> Cleaner<T> {
             sender,
             shared,
             config: configs.clean_stale_config.clone(),
-            // The daemon-wide walk refreshes CAS TTLs under this core whatever
-            // `buck2.ttl_refresh_enabled` says of the deferred core's own refresher.
-            rematerialization_ttl: SignedDuration::try_from(configs.ttl_refresh.frequency).ok(),
+            rematerialization_ttl: SignedDuration::try_from(configs.ttl_refresh_frequency).ok(),
             buck_out_abs_path,
             daemon_dispatcher,
             started: Timestamp::now(),

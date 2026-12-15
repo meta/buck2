@@ -128,11 +128,10 @@ use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::materializers::deferred::AccessTimesUpdates;
-use crate::materializers::deferred::DeferredMaterializerConfigs;
 use crate::materializers::deferred::MaterializeEntryError;
+use crate::materializers::deferred::MaterializerConfigs;
 use crate::materializers::deferred::MaterializerSizeStats;
 use crate::materializers::deferred::SharedMaterializingError;
-use crate::materializers::deferred::TtlRefreshConfiguration;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
 use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
@@ -203,7 +202,7 @@ impl DiskStateMaterializer<DefaultIoHandler> {
         buck_out_path: ProjectRelativePathBuf,
         re_client_manager: Arc<ReConnectionManager>,
         blocking_executor: Arc<dyn BlockingExecutor>,
-        configs: DeferredMaterializerConfigs,
+        configs: MaterializerConfigs,
         sqlite_db: Option<MaterializerStateSqliteDb>,
         sqlite_state: Option<MaterializerState>,
         daemon_dispatcher: EventDispatcher,
@@ -249,16 +248,10 @@ impl DiskStateMaterializer<NoDiskIoHandler> {
             )),
             store,
             blocking_executor,
-            DeferredMaterializerConfigs {
+            MaterializerConfigs {
                 materialize_final_artifacts: true,
-                defer_write_actions: false,
-                ttl_refresh: TtlRefreshConfiguration {
-                    frequency: Duration::default(),
-                    min_ttl: jiff::SignedDuration::ZERO,
-                    enabled: false,
-                },
+                ttl_refresh_frequency: Duration::default(),
                 update_access_times: AccessTimesUpdates::Disabled,
-                verbose_materializer_log: false,
                 clean_stale_config: CleanStaleConfig::default(),
                 readonly_outputs: false,
                 strict_leases: false,
@@ -277,7 +270,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         io: Arc<T>,
         store: &'static BlobStore,
         blocking_executor: Arc<dyn BlockingExecutor>,
-        configs: DeferredMaterializerConfigs,
+        configs: MaterializerConfigs,
         mut sqlite_db: Option<MaterializerStateSqliteDb>,
         sqlite_state: Option<MaterializerState>,
         daemon_dispatcher: EventDispatcher,

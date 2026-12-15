@@ -93,8 +93,7 @@ use buck2_execute::re::ttl_refresh::TtlRefresher;
 use buck2_execute_impl::executors::local::ForkserverAccess;
 use buck2_execute_impl::executors::worker::WorkerPool;
 use buck2_execute_impl::materializers::deferred::AccessTimesUpdates;
-use buck2_execute_impl::materializers::deferred::DeferredMaterializerConfigs;
-use buck2_execute_impl::materializers::deferred::TtlRefreshConfiguration;
+use buck2_execute_impl::materializers::deferred::MaterializerConfigs;
 use buck2_execute_impl::materializers::deferred::clean_stale::CleanStaleConfig;
 use buck2_execute_impl::materializers::v2::core::DiskStateMaterializer;
 use buck2_execute_impl::re::paranoid_download::ParanoidDownloader;
@@ -399,12 +398,10 @@ pub struct RepoState {
     /// (`buck2.clean_scratch_on_idle`). The sweep runs through this repo's `materializer`.
     pub(crate) clean_scratch_on_idle: bool,
 
-    /// Whether a write action's content stays off its output path until something needs the
-    /// file (`buck2.defer_write_actions`): the deferred core's doing, at `declare_write`; the
-    /// write action's under the disk-state core, which keeps the content in the BlobStore's
-    /// memory. Read once, with the core's configuration, so that every command of this repo
-    /// answers the same.
-    pub(crate) materializer_defers_writes: bool,
+    /// Whether a write action's content stays off its output path, in the BlobStore's memory,
+    /// until something needs the file (`buck2.defer_write_actions`). Read once, so that every
+    /// command of this repo answers the same.
+    pub(crate) defer_write_actions: bool,
 
     /// How often this repo's `materializer` refreshes TTLs (`buck2.ttl_refresh_frequency_seconds`).
     /// The daemon-wide walk over the digest interner runs at the first repo's.
@@ -650,51 +647,31 @@ impl TenantState {
         let cache_dir_path = paths.cache_dir_path();
         let valid_cache_dirs = paths.valid_cache_dirs();
 
-        let deferred_materializer_configs = {
-            let defer_write_actions = root_config
-                .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "defer_write_actions",
-                })?
-                .unwrap_or_else(RolloutPercentage::never)
-                .roll();
+        let defer_write_actions = root_config
+            .parse::<RolloutPercentage>(BuckconfigKeyRef {
+                section: "buck2",
+                property: "defer_write_actions",
+            })?
+            .unwrap_or_else(RolloutPercentage::never)
+            .roll();
 
-            // RE will refresh any TTL < 1 hour, so we check twice an hour and refresh any TTL
-            // < 1 hour.
-            let ttl_refresh_frequency = root_config
+        // RE will refresh any TTL < 1 hour, so we check twice an hour and refresh any TTL
+        // < 1 hour.
+        let ttl_refresh_frequency = Duration::from_secs(
+            root_config
                 .parse(BuckconfigKeyRef {
                     section: "buck2",
                     property: "ttl_refresh_frequency_seconds",
                 })?
-                .unwrap_or(1800);
+                .unwrap_or(1800),
+        );
 
-            let ttl_refresh_min_ttl = root_config
-                .parse(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "ttl_refresh_min_ttl_seconds",
-                })?
-                .unwrap_or(3600);
-
-            let ttl_refresh_enabled = root_config
-                .parse::<RolloutPercentage>(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "ttl_refresh_enabled",
-                })?
-                .unwrap_or_else(RolloutPercentage::never)
-                .roll();
-
+        let materializer_configs = {
             let update_access_times =
                 AccessTimesUpdates::try_new_from_config_value(root_config.get(BuckconfigKeyRef {
                     section: "buck2",
                     property: "update_access_times",
                 }))?;
-
-            let verbose_materializer_log = root_config
-                .parse(BuckconfigKeyRef {
-                    section: "buck2",
-                    property: "verbose_materializer_event_log",
-                })?
-                .unwrap_or(false);
 
             let strict_leases = root_config
                 .parse(BuckconfigKeyRef {
@@ -712,26 +689,18 @@ impl TenantState {
                 .unwrap_or_else(RolloutPercentage::never)
                 .roll();
 
-            DeferredMaterializerConfigs {
+            MaterializerConfigs {
                 materialize_final_artifacts: matches!(
                     final_artifact_materialization,
                     FinalArtifactMaterialization::Enabled
                 ),
-                defer_write_actions,
-                ttl_refresh: TtlRefreshConfiguration {
-                    frequency: Duration::from_secs(ttl_refresh_frequency),
-                    min_ttl: jiff::SignedDuration::from_secs(ttl_refresh_min_ttl),
-                    enabled: ttl_refresh_enabled,
-                },
+                ttl_refresh_frequency,
                 update_access_times,
-                verbose_materializer_log,
                 clean_stale_config,
                 readonly_outputs,
                 strict_leases,
             }
         };
-        let materializer_defers_writes = deferred_materializer_configs.defer_write_actions;
-        let ttl_refresh_frequency = deferred_materializer_configs.ttl_refresh.frequency;
 
         let use_eden_thrift_read = root_config
             .parse(BuckconfigKeyRef {
@@ -762,7 +731,7 @@ impl TenantState {
                     &paths,
                     blocking_executor.dupe() as Arc<dyn BlockingExecutor>,
                     root_config,
-                    &deferred_materializer_configs,
+                    defer_write_actions,
                     digest_config,
                     init_ctx,
                     shared.daemon_id,
@@ -844,7 +813,7 @@ impl TenantState {
             paths.buck_out_dir(),
             re_client_manager.dupe(),
             blocking_executor.dupe(),
-            deferred_materializer_configs,
+            materializer_configs,
             materializer_db,
             materializer_state,
             daemon_dispatcher,
@@ -1016,7 +985,7 @@ impl TenantState {
             tags,
             system_warning_config: SystemWarningConfig::from_config(root_config)?,
             detect_eden_restart,
-            materializer_defers_writes,
+            defer_write_actions,
             ttl_refresh_frequency,
             clean_scratch_on_idle: root_config
                 .parse::<RolloutPercentage>(BuckconfigKeyRef {

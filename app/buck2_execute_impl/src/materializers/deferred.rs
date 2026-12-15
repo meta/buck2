@@ -20,7 +20,6 @@ use std::sync::Arc;
 use allocative::Allocative;
 use buck2_execute::materialize::materializer::CasNotFoundError;
 use dupe::Dupe;
-use jiff::SignedDuration;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 
@@ -98,26 +97,21 @@ pub(crate) struct MaterializerSizeStats {
     pub(crate) intermediate_only: u64,
 }
 
-pub struct DeferredMaterializerConfigs {
+pub struct MaterializerConfigs {
+    /// Whether final outputs that are not required get materialized at all.
     pub materialize_final_artifacts: bool,
-    pub defer_write_actions: bool,
-    pub ttl_refresh: TtlRefreshConfiguration,
+    /// How often the daemon refreshes the TTLs of the CAS content it relies on: content whose
+    /// expiration outlasts this can be deleted from disk and fetched again later.
+    pub ttl_refresh_frequency: std::time::Duration,
     pub update_access_times: AccessTimesUpdates,
-    pub verbose_materializer_log: bool,
     pub clean_stale_config: CleanStaleConfig,
-    /// Whether the files a materializer tracks are read-only from the moment it tracks them
+    /// Whether tracked files are read-only from the moment they are tracked
     /// (`buck2.readonly_outputs`).
     pub readonly_outputs: bool,
     /// Removes a tracked intermediate root from disk the moment its last lease is released, so
     /// that a reader that outlives its lease fails where it would otherwise work by luck. For
-    /// buck2's own tests of the disk-state core; the deferred core ignores it.
+    /// buck2's own tests.
     pub strict_leases: bool,
-}
-
-pub struct TtlRefreshConfiguration {
-    pub frequency: std::time::Duration,
-    pub min_ttl: SignedDuration,
-    pub enabled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Dupe, PartialEq)]

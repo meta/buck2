@@ -4,13 +4,14 @@ oncalls: ['build_infra']
 
 # JS Dependencies
 
-buck2 contains six independent JS packages. They do not share a package manager, a manifest key,
+buck2 contains seven independent JS packages. They do not share a package manager, a manifest key,
 or a lockfile format, so a dependency bump — typically a transitive CVE — has to be applied per
 package rather than once.
 
 ## The packages
 
-Paths are relative to `fbcode/buck2`.
+Paths are relative to `fbcode/buck2`, except Trailcam's `nest/apps/trailcam/core`, which is relative
+to the fbsource root and is `app/buck2_trailcam/js` in the open-source repository.
 
 | Package | Pin with | Lockfile |
 |---|---|---|
@@ -20,10 +21,16 @@ Paths are relative to `fbcode/buck2`.
 | `starlark-rust/vscode/client` | `overrides` | `package-lock.json` |
 | `app/buck2_explain/js` | `resolutions` | `yarn.lock` |
 | `app/buck2_explain/output_format_js` | `resolutions` | `yarn.lock` |
+| `nest/apps/trailcam/core` | `resolutions` | `yarn.lock` |
 
 `website` is both an npm and a yarn package. Its two lockfiles are independent and do drift — they
 have held different resolved versions of the same dependency. Add the floor to both keys, regenerate
 both lockfiles, and check both afterwards; updating one leaves the other silently unpatched.
+
+`nest/apps/trailcam/core` is bumped differently. Its build installs offline from fbsource's yarn
+mirror, so a version can be used only if its tarball is in that mirror, and its `resolutions` are
+exact versions that hold transitive dependencies on such tarballs, not floors. Follow "Changing a
+dependency" in its `README.md` in place of the next section.
 
 ## Pinning a transitive dependency
 

@@ -36,11 +36,9 @@ use thiserror::Error;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::pagable::static_value::TypeCompiledStaticRegistered;
-use crate::pagable::static_value::static_type_compiled;
 use crate::private::Private;
+use crate::static_starlark_value;
 use crate::typing::Ty;
-use crate::values::AllocStaticSimple;
 use crate::values::AllocValue;
 use crate::values::Freeze;
 use crate::values::FrozenHeap;
@@ -48,7 +46,6 @@ use crate::values::Heap;
 use crate::values::NoSerialize;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
-use crate::values::StaticValueRegistered;
 use crate::values::StringValue;
 use crate::values::Trace;
 use crate::values::UnpackValue;
@@ -61,17 +58,19 @@ use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::types::tuple::value::Tuple;
-use crate::values::typing::type_compiled::factory::TYPE_COMPILED_BOOL;
-use crate::values::typing::type_compiled::factory::TYPE_COMPILED_INT;
-use crate::values::typing::type_compiled::factory::TYPE_COMPILED_NONE;
-use crate::values::typing::type_compiled::factory::TYPE_COMPILED_STRING;
-use crate::values::typing::type_compiled::factory::TypeCompiledFactory;
 use crate::values::typing::type_compiled::matcher::Matcher;
 use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 
-// Static type-compiled value for `typing.Any`.
-static_type_compiled!(TYPE_COMPILED_ANY: IsAny, Ty::any());
+// The compiled types of the types written most. They are immortal, so one is the same value at
+// every brand, and a use of the type allocates nothing.
+static_starlark_value!(CompiledType {
+    TYPE_COMPILED_ANY = CompiledType::new(Matcher::Any, Ty::any());
+    TYPE_COMPILED_NONE = CompiledType::new(Matcher::None, Ty::none());
+    TYPE_COMPILED_BOOL = CompiledType::new(Matcher::Bool, Ty::bool());
+    TYPE_COMPILED_INT = CompiledType::new(Matcher::Int, Ty::int());
+    TYPE_COMPILED_STRING = CompiledType::new(Matcher::Str, Ty::string());
+});
 
 #[derive(Debug, Error)]
 enum TypingError {
@@ -133,13 +132,6 @@ pub struct TypeCompiledImplAsStarlarkValue<T: 'static> {
     ty: Ty,
 }
 
-// SAFETY: TypeCompiledImplAsStarlarkValue<T> is only statically allocated when T is
-// registered via static_type_compiled!, which ensures proper pagable registration.
-unsafe impl<T: TypeCompiledStaticRegistered> StaticValueRegistered
-    for TypeCompiledImplAsStarlarkValue<T>
-{
-}
-
 #[cfg(all(test, feature = "pagable"))]
 impl<T> TypeCompiledImplAsStarlarkValue<T> {
     pub(crate) fn new_for_test(
@@ -161,24 +153,6 @@ impl<T> TypeCompiledImplAsStarlarkValue<T> {
     }
 }
 
-impl<T> TypeCompiledImplAsStarlarkValue<T>
-where
-    TypeCompiledImplAsStarlarkValue<T>: StarlarkValue<'static>,
-{
-    pub(crate) const fn alloc_static(
-        imp: T,
-        ty: Ty,
-    ) -> AllocStaticSimple<TypeCompiledImplAsStarlarkValue<T>>
-    where
-        T: TypeCompiledStaticRegistered,
-    {
-        AllocStaticSimple::alloc(TypeCompiledImplAsStarlarkValue {
-            type_compiled_impl: imp,
-            ty,
-        })
-    }
-}
-
 /// A compiled type: a type, and its test at run time.
 #[derive(
     Clone,
@@ -195,21 +169,22 @@ pub struct CompiledType {
     ty: Ty,
 }
 
-// Not used yet: `TypeCompiled` moves to it in the next diff.
-#[allow(dead_code)]
 impl CompiledType {
-    /// The type, compiled.
-    pub(crate) fn of(ty: &Ty) -> CompiledType {
-        CompiledType {
-            matcher: Matcher::of(ty),
-            ty: ty.clone(),
-        }
+    const fn new(matcher: Matcher, ty: Ty) -> CompiledType {
+        CompiledType { matcher, ty }
     }
 
+    /// The type, compiled.
+    pub(crate) fn of(ty: &Ty) -> CompiledType {
+        CompiledType::new(Matcher::of(ty), ty.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn matcher(&self) -> &Matcher {
         &self.matcher
     }
 
+    #[cfg(test)]
     pub(crate) fn ty(&self) -> &Ty {
         &self.ty
     }
@@ -290,7 +265,7 @@ impl<'v> StarlarkType<'v> for TypeCompiled<'v> {
     type Get = Self;
 
     fn starlark_type_repr() -> Ty {
-        Ty::starlark_value::<TypeCompiledImplAsStarlarkValue<DummyTypeMatcher>>()
+        Ty::starlark_value::<CompiledType>()
     }
 
     fn get(value: Value<'v>) -> Option<Self> {
@@ -407,8 +382,8 @@ impl<'v> AllocValue<'v> for TypeCompiled<'v> {
 impl<'v> TypeCompiled<'v> {
     /// A typed value of one of the representations, which is a compiled type by construction.
     #[inline]
-    pub(crate) fn from_representation<M: TypeMatcher>(
-        value: ValueTyped<'v, TypeCompiledImplAsStarlarkValue<M>>,
+    pub(crate) fn from_representation<R: StarlarkValue<'v, Type = TypeCompiled<'v>>>(
+        value: ValueTyped<'v, R>,
     ) -> Self {
         TypeCompiled(value.to_value())
     }
@@ -531,26 +506,29 @@ impl<'v> Eq for TypeCompiled<'v> {}
 // These functions are small, but are deliberately out-of-line so we get better
 // information in profiling about the origin of these closures
 impl<'v> TypeCompiled<'v> {
-    pub(crate) fn alloc<M: TypeMatcher>(
-        type_compiled_impl: M,
-        ty: Ty,
-        heap: Heap<'v>,
-    ) -> TypeCompiled<'v> {
-        TypeCompiled::from_representation(heap.alloc_simple_typed(
-            TypeCompiledImplAsStarlarkValue {
-                type_compiled_impl,
-                ty,
-            },
-        ))
-    }
-
     pub(crate) fn type_any_of(ts: Vec<TypeCompiled<'v>>, heap: Heap<'v>) -> TypeCompiled<'v> {
         let ty = Ty::unions(ts.into_map(|t| t.as_ty().clone()));
-        TypeCompiledFactory::alloc_ty(&ty, heap)
+        TypeCompiled::from_ty(&ty, heap)
     }
 
     pub(crate) fn from_ty(ty: &Ty, heap: Heap<'v>) -> Self {
-        TypeCompiledFactory::alloc_ty(ty, heap)
+        let compiled = CompiledType::of(ty);
+        // One of the statics, if the type is the one the static is of. A type that is tested
+        // as `int` is but is not `int`, such as `int | typing.Never`, is a value of its own.
+        let statik = match compiled.matcher {
+            Matcher::Any => &TYPE_COMPILED_ANY,
+            Matcher::None => &TYPE_COMPILED_NONE,
+            Matcher::Bool => &TYPE_COMPILED_BOOL,
+            Matcher::Int => &TYPE_COMPILED_INT,
+            Matcher::Str => &TYPE_COMPILED_STRING,
+            _ => return TypeCompiled::from_representation(heap.alloc_simple_typed(compiled)),
+        };
+        let statik = statik.at();
+        if statik.as_ref().ty == *ty {
+            TypeCompiled::from_representation(statik)
+        } else {
+            TypeCompiled::from_representation(heap.alloc_simple_typed(compiled))
+        }
     }
 
     /// Evaluate type annotation at runtime.

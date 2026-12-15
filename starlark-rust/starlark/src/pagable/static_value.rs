@@ -25,7 +25,6 @@ mod registry;
 mod static_heaps;
 mod static_starlark_value;
 mod static_string;
-mod static_type_compiled;
 
 pub(crate) use get_static_value_id::StaticValueId;
 pub(crate) use get_static_value_id::get_static_value_by_id;
@@ -36,5 +35,3 @@ pub(crate) use static_heaps::StaticHeapId;
 pub(crate) use static_heaps::get_static_heap_by_id;
 pub(crate) use static_heaps::get_static_heap_id;
 pub use static_starlark_value::StaticValueRegistered;
-pub(crate) use static_type_compiled::TypeCompiledStaticRegistered;
-pub(crate) use static_type_compiled::static_type_compiled;

@@ -517,34 +517,13 @@ mod tests {
     }
 
     #[test]
-    fn test_type_compiled_non_generic_matcher_is_registered() {
-        // The type compiler allocates `IsAnyOf`, which registers the vtable of its compiled
-        // type.
-        use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-        use crate::values::typing::type_compiled::matchers::IsAnyOf;
-        let type_id = DeserTypeId::of::<TypeCompiledImplAsStarlarkValue<IsAnyOf>>();
+    fn test_compiled_type_is_registered() {
+        use crate::values::typing::type_compiled::compiled::CompiledType;
+        let type_id = DeserTypeId::of::<CompiledType>();
         let vtable = lookup_vtable(type_id);
         assert!(
             vtable.is_ok(),
-            "Expected TypeCompiledImplAsStarlarkValue<IsAnyOf> to be registered. Available types: {:?}",
-            registered_type_ids()
-        );
-    }
-
-    #[test]
-    fn test_type_compiled_generic_matcher_is_registered() {
-        // IsListOf is a generic TypeMatcher (IsListOf<I>). Each instantiation
-        // in the binary registers its vtable through a load-time constructor,
-        // so this lookup succeeding proves the constructor path ran.
-        use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-        use crate::values::typing::type_compiled::matchers::IsListOf;
-        use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
-        let type_id =
-            DeserTypeId::of::<TypeCompiledImplAsStarlarkValue<IsListOf<TypeMatcherBox>>>();
-        let vtable = lookup_vtable(type_id);
-        assert!(
-            vtable.is_ok(),
-            "Expected TypeCompiledImplAsStarlarkValue<IsListOf<TypeMatcherBox>> to be registered. Available types: {:?}",
+            "Expected CompiledType to be registered. Available types: {:?}",
             registered_type_ids()
         );
     }

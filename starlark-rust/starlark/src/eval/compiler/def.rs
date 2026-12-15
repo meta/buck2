@@ -784,6 +784,9 @@ impl<'v> Def<'v> {
             .unwrap_or(&self.def_info.value.stmt_compiled)
     }
 
+    // Never inlined, for the reason `run_block` is not: this is the part of the call of a `def`
+    // whose size follows the runtime type checks.
+    #[inline(never)]
     fn check_parameter_types(&self, eval: &mut Evaluator<'v, '_, '_>) -> crate::Result<()> {
         let start = if eval.typecheck_profile.enabled {
             Some(ProfilerInstant::now())

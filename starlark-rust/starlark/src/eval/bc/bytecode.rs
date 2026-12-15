@@ -158,6 +158,9 @@ fn step<'v, 'b, EC: EvaluationCallbacks>(
 }
 
 /// Execute the code block, either a module or a function body.
+// Never inlined: the release build otherwise decides by the size of its callers whether to copy
+// the interpreter loop into them, and a change to the call of a `def` flipped that decision.
+#[inline(never)]
 pub(crate) fn run_block<'v, EC: EvaluationCallbacks>(
     eval: &mut Evaluator<'v, '_, '_>,
     ec: &mut EC,

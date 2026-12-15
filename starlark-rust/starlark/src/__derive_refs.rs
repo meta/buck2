@@ -53,5 +53,3 @@ pub use crate::pagable::error::PagableError;
 pub use crate::values::function::NativeConstructor;
 pub use crate::values::function::NativeConstructorSink;
 pub use crate::values::types::none::NoneType;
-// Re-export for TypeMatcher pagable typetag registration macro.
-pub use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;

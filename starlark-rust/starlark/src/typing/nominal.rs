@@ -36,7 +36,6 @@ use crate::typing::call_args::TyCallArgs;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 
 /// A nominal type: every value of one Starlark type, or the values of it that are of one
 /// user-defined type. A record type is user-defined: its values are the values of the Starlark
@@ -182,14 +181,6 @@ impl TyNominal {
                 self.user.is_some() && other.as_starlark_value() == Some(self.base)
             }
             _ => false,
-        }
-    }
-
-    /// Convert to runtime type matcher.
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        match &self.user {
-            Some(user) => user.matcher(factory),
-            None => self.base.matcher(factory),
         }
     }
 }

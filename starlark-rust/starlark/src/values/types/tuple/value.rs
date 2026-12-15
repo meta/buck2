@@ -128,14 +128,6 @@ impl<'v> Tuple<'v> {
     pub(crate) fn content(&self) -> &[Value<'v>] {
         TrailingValues::content(self)
     }
-
-    /// Iterate over the elements of the tuple.
-    pub(crate) fn iter<'a>(&'a self) -> impl Iterator<Item = Value<'v>> + 'a
-    where
-        'v: 'a,
-    {
-        self.content().iter().map(|e| e.to_value())
-    }
 }
 
 /// A tuple of the items of `tuple` `times` times over: `tuple * times` and `times * tuple`.

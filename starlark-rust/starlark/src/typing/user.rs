@@ -35,8 +35,6 @@ use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matchers::UserTypeMatcher;
 
 #[derive(Debug, thiserror::Error)]
 enum TyUserError {
@@ -231,14 +229,6 @@ impl TyUser {
             callable.validate_call(span, args, oracle)
         } else {
             Ok(self.base.validate_call(span, oracle)?)
-        }
-    }
-
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        if self.base.has_instance_ids() {
-            factory.alloc(UserTypeMatcher::new(self.base, self.id))
-        } else {
-            self.base.matcher(factory)
         }
     }
 }

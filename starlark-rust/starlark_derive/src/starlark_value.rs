@@ -226,10 +226,8 @@ fn is_representation_item(item: &syn::ImplItem) -> bool {
     match item {
         syn::ImplItem::Type(t) => t.ident == "Type",
         syn::ImplItem::Fn(f) => {
-            matches!(
-                f.sig.ident.to_string().as_str(),
-                "type_matches_value" | "as_type_compiled_dyn" | "is_special" | "get_typed"
-            ) && !is_declared_in_block(f)
+            matches!(f.sig.ident.to_string().as_str(), "is_special" | "get_typed")
+                && !is_declared_in_block(f)
         }
         _ => false,
     }

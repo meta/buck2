@@ -37,7 +37,4 @@ pub use crate::values::typing::callable::param::StarlarkCallableParamSpec;
 pub use crate::values::typing::iter::StarlarkIter;
 pub use crate::values::typing::never::StarlarkNever;
 pub use crate::values::typing::type_compiled::compiled::TypeCompiled;
-pub use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-pub use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
-pub use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 pub use crate::values::typing::type_type::TypeType;

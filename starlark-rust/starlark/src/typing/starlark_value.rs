@@ -56,10 +56,7 @@ use crate::values::string::str_type::StarlarkStr;
 use crate::values::traits::StarlarkTypeVTable;
 use crate::values::traits::StarlarkTypeVTableGet;
 use crate::values::tuple::StarlarkTuple;
-use crate::values::types::bigint::StarlarkBigInt;
 use crate::values::types::bool::value::StarlarkBool;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matchers::StarlarkTypeIdMatcher;
 
 #[derive(Debug, thiserror::Error)]
 enum TyStarlarkValueError {
@@ -544,23 +541,6 @@ impl TyStarlarkValue {
             Ok(Ty::any())
         } else {
             Err(TypingNoContextError)
-        }
-    }
-
-    /// Convert to runtime type matcher.
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(self, matcher: T) -> T::Result {
-        // First handle special cases that can match faster than default matcher.
-        // These are optimizations.
-        if self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkBigInt>() {
-            matcher.int()
-        } else if self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkBool>() {
-            matcher.bool()
-        } else if self.vtable.starlark_type_id == StarlarkTypeId::of::<NoneType>() {
-            matcher.none()
-        } else if self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkStr>() {
-            matcher.str()
-        } else {
-            matcher.alloc(StarlarkTypeIdMatcher::new(self))
         }
     }
 }

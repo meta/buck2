@@ -25,30 +25,12 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use dupe::Dupe;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::TypingOracleCtx;
 use crate::typing::error::InternalError;
-use crate::values::Value;
 use crate::values::recursive_type::RecursiveType;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
-use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
-
-/// Matches the values of a recursive type, by the check its `get` is.
-#[derive(Allocative, Debug, Clone, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-struct IsRecursive {
-    recursive: RecursiveType,
-}
-
-impl TypeMatcher for IsRecursive {
-    fn matches(&self, value: Value) -> bool {
-        self.recursive.matches(value)
-    }
-}
 
 /// A recursive type: a named type that stands for a type expression which mentions it.
 ///
@@ -111,11 +93,5 @@ impl TyRecursive {
             ctx.intersects(&self.recursive.unfolded(), &Ty::basic(other.dupe()))?
                 || matches!(other, TyBasic::Callable(_)),
         )
-    }
-
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        factory.alloc(IsRecursive {
-            recursive: self.recursive,
-        })
     }
 }

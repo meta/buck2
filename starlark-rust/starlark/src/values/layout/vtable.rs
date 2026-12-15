@@ -63,7 +63,6 @@ use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::traits::StarlarkValueVTable;
 use crate::values::traits::StarlarkValueVTableGet;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// Untyped raw pointer to `StarlarkValue` without vtable.
 ///
@@ -748,24 +747,5 @@ impl<'v> AValueDynFull<'v> {
     #[inline]
     pub(crate) fn write_hash(self, hasher: &mut StarlarkHasher) -> crate::Result<()> {
         (self.avalue.vtable.starlark_value.write_hash)(self.value, hasher)
-    }
-
-    #[inline]
-    pub(crate) fn type_matches_value(self, value: Value<'v>) -> bool {
-        (self.avalue.vtable.starlark_value.type_matches_value)(
-            self.avalue.value,
-            self.value,
-            value,
-            Private,
-        )
-    }
-
-    #[inline]
-    pub(crate) fn as_type_compiled_dyn(self) -> Option<&'v dyn TypeCompiledDyn> {
-        (self.avalue.vtable.starlark_value.as_type_compiled_dyn)(
-            self.avalue.value,
-            self.value,
-            Private,
-        )
     }
 }

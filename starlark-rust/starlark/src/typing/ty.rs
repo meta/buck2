@@ -41,7 +41,6 @@ use crate::typing::error::TypingNoContextError;
 use crate::typing::function::TyFunction;
 use crate::typing::nominal::TyNominal;
 use crate::typing::small_arc_vec::SmallArcVec1;
-use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::structural::TyStructural;
 use crate::typing::tuple::TyTuple;
 use crate::typing::user::TyUser;
@@ -135,14 +134,6 @@ impl Ty {
     pub fn as_name(&self) -> Option<&str> {
         match self.alternatives.as_slice() {
             [x] => x.as_name(),
-            _ => None,
-        }
-    }
-
-    /// This type is `TyStarlarkValue`.
-    pub(crate) fn is_starlark_value(&self) -> Option<TyStarlarkValue> {
-        match self.iter_union() {
-            [x] => x.as_starlark_value(),
             _ => None,
         }
     }
@@ -555,6 +546,7 @@ mod tests {
 
     use super::*;
     use crate::typing::ParamSpec;
+    use crate::typing::TyStarlarkValue;
     use crate::typing::function::TyFunction;
     use crate::typing::user::TyUserParams;
     use crate::values::dict::StarlarkDict;

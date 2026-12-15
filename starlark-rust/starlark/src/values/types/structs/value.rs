@@ -51,7 +51,6 @@ use crate::values::Value;
 use crate::values::ValueOf;
 use crate::values::comparison::compare_small_map;
 use crate::values::comparison::equals_small_map;
-use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::structs::unordered_hasher::UnorderedHasher;
 
 impl<'v> Struct<'v> {
@@ -61,11 +60,6 @@ impl<'v> Struct<'v> {
     /// Create a new [`Struct`].
     pub(crate) fn new(fields: SmallMap<StringValue<'v>, Value<'v>>) -> Self {
         Self { fields }
-    }
-
-    #[inline]
-    pub(crate) fn is_instance(value: Value<'v>) -> bool {
-        value.starlark_type_id() == StarlarkTypeId::of::<Struct>()
     }
 
     /// The fields, in the order they were given to `struct()`.

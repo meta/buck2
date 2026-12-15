@@ -19,16 +19,13 @@
 
 use crate::assert;
 use crate::collections::SmallMap;
+use crate::typing::Ty;
 use crate::values::Heap;
 use crate::values::dict::Dict;
 use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
-use crate::values::typing::type_compiled::matchers::IsAnyOfTwo;
-use crate::values::typing::type_compiled::matchers::IsDictOf;
-use crate::values::typing::type_compiled::matchers::IsInt;
-use crate::values::typing::type_compiled::matchers::IsStr;
-use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+use crate::values::typing::type_compiled::matcher::Matcher;
 
 #[test]
 fn test_types() {
@@ -490,8 +487,8 @@ fn test_dict_type_agrees_with_testing_every_entry() {
     // with it, so each finds what the other left behind.
     Heap::temp(|heap| {
         let d = heap.alloc(Dict::new(SmallMap::new())).to_value();
-        let narrow = IsDictOf::new(IsStr, IsInt);
-        let wide = IsDictOf::new(IsStr, IsAnyOfTwo(IsInt, IsStr));
+        let narrow = Matcher::of(&Ty::dict(Ty::string(), Ty::int()));
+        let wide = Matcher::of(&Ty::dict(Ty::string(), Ty::union2(Ty::int(), Ty::string())));
         let mut seed = 0x2545f4914f6cdd1du64;
         let mut next = |n: u64| {
             seed ^= seed << 13;

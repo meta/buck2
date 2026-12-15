@@ -205,14 +205,6 @@ impl TyBasic {
         }
     }
 
-    /// The Starlark type, if this type is every value of one.
-    pub(crate) fn as_starlark_value(&self) -> Option<TyStarlarkValue> {
-        match self {
-            TyBasic::Nominal(x) => x.as_starlark_value(),
-            _ => None,
-        }
-    }
-
     /// If this type is function, return the function type.
     pub(crate) fn as_function(&self) -> Option<&TyFunction> {
         match self {

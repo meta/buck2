@@ -17,9 +17,13 @@
 
 //! How a value is tested against a type at run time.
 
+use std::num::NonZeroU32;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 
 use allocative::Allocative;
+use dupe::Dupe;
 use pagable::Pagable;
 use starlark_syntax::slice_vec_ext::SliceExt;
 
@@ -38,7 +42,6 @@ use crate::values::set::StarlarkSet;
 use crate::values::tuple::value::Tuple;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::matchers::DictMatcherId;
 
 /// The test of a type at run time. Every type's test is one of these forms; [`Matcher::of`]
 /// makes it from the `Ty`.
@@ -84,6 +87,29 @@ pub(crate) enum Matcher {
     NoneOrNominal(TyStarlarkValue),
     /// A union of two or more alternatives, none of them `typing.Any`.
     AnyOf(Box<[Matcher]>),
+}
+
+/// Names one `dict[K, V]` matcher among all the process makes, so that a dict can remember which
+/// one has checked it. A clone keeps the id: it matches the same values.
+#[derive(Clone, Copy, Dupe, Debug, PartialEq, Eq)]
+pub(crate) struct DictMatcherId(NonZeroU32);
+
+impl DictMatcherId {
+    /// `None` once the process has made every id there is.
+    pub(crate) fn try_new() -> Option<DictMatcherId> {
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        DictMatcherId::after(&LAST)
+    }
+
+    /// The id after `last`, the last one made; `None` after the largest.
+    fn after(last: &AtomicU32) -> Option<DictMatcherId> {
+        let last = last
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                last.checked_add(1)
+            })
+            .ok()?;
+        NonZeroU32::new(last + 1).map(DictMatcherId)
+    }
 }
 
 /// A dict whose keys and values all match.
@@ -483,6 +509,8 @@ impl Matcher {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
     use num_bigint::BigInt;
 
     use crate::typing::Ty;
@@ -494,10 +522,8 @@ mod tests {
     use crate::values::structs::AllocStruct;
     use crate::values::tuple::AllocTuple;
     use crate::values::types::set::value::SetData;
-    use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
+    use crate::values::typing::type_compiled::matcher::DictMatcherId;
     use crate::values::typing::type_compiled::matcher::Matcher;
-    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
     fn types() -> Vec<Ty> {
         let int_or_str = Ty::union2(Ty::int(), Ty::string());
@@ -575,27 +601,6 @@ mod tests {
             heap.alloc(SetData::default()).to_value(),
             heap.alloc(AllocStruct([("a", 1i32)])).to_value(),
         ]
-    }
-
-    /// The closed matcher says what the matchers it replaces say.
-    #[test]
-    fn test_agrees_with_type_matcher() {
-        Heap::temp(|heap| {
-            let values = values(heap);
-            for ty in types() {
-                let new = Matcher::of(&ty);
-                let old = TypeMatcherBoxAlloc.ty(&ty);
-                assert_eq!(old.is_stable(), new.is_stable(), "`{ty}` stable");
-                assert_eq!(old.is_wildcard(), new.is_wildcard(), "`{ty}` wildcard");
-                for &value in &values {
-                    assert_eq!(
-                        old.matches(value),
-                        new.matches(value),
-                        "`{ty}` on `{value}`"
-                    );
-                }
-            }
-        });
     }
 
     /// The forms that are another form with an argument fixed are made where they apply, and
@@ -683,5 +688,15 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_dict_matcher_ids_run_out_rather_than_repeat() {
+        let last = AtomicU32::new(u32::MAX - 2);
+        let next = || DictMatcherId::after(&last).map(|id| id.0.get());
+        assert_eq!(Some(u32::MAX - 1), next());
+        assert_eq!(Some(u32::MAX), next());
+        assert_eq!(None, next());
+        assert_eq!(None, next());
     }
 }

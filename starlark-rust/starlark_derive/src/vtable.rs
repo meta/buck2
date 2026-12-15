@@ -47,8 +47,6 @@ struct Gen {
 enum Dispatch {
     /// A `StarlarkType` function without a receiver: `T` is the type itself.
     OnType,
-    /// A `StarlarkValue` method: `T` is the representation and the method is called on it.
-    OnRepresentation,
     /// A `StarlarkType` function whose first parameter is the type's `Get`: `T` is the
     /// representation, the entry makes the `Get` with `T::get_typed` and calls the function on
     /// `T::Type`.
@@ -261,17 +259,6 @@ impl Gen {
                     T::#fn_name(#(#field_init_args),*)
                 },
             ),
-            Dispatch::OnRepresentation => {
-                let [payload, _value, args @ ..] = field_init_args.as_slice() else {
-                    unreachable!("a method with a receiver has a receiver");
-                };
-                (
-                    quote! { StarlarkValue<'v2> },
-                    syn::parse_quote_spanned! {method.sig.span()=>
-                        T::#fn_name(#payload, #(#args),*)
-                    },
-                )
-            }
             Dispatch::ViaGet => {
                 let [value, args @ ..] = field_init_args.as_slice() else {
                     unreachable!("a method with a receiver has a receiver");
@@ -448,30 +435,6 @@ impl Gen {
             }
         });
         ty_uninits.push(syn::parse_quote! { members: None });
-
-        // The `StarlarkValue` methods with vtable entries all the same; `StarlarkValue` says why
-        // each is not a `StarlarkType` method.
-        let representation_methods: [TraitItemFn; 2] = [
-            syn::parse_quote! {
-                fn type_matches_value(&self, value: Value<'v>, private: Private) -> bool;
-            },
-            syn::parse_quote! {
-                fn as_type_compiled_dyn(
-                    &'v self,
-                    private: Private,
-                ) -> Option<&'v dyn TypeCompiledDyn>;
-            },
-        ];
-        for method in &representation_methods {
-            let VTableEntry {
-                field,
-                init,
-                init_for_uninitialized,
-            } = self.vtable_entry(method, Dispatch::OnRepresentation)?;
-            value_fields.push(field);
-            value_inits.push(init);
-            value_uninits.push(init_for_uninitialized);
-        }
 
         // The memberships of the type in predicate types, for this representation. They are
         // data, not an entry to call: `predicate_handle` reads them.

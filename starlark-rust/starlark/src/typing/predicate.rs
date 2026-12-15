@@ -25,32 +25,10 @@ use std::fmt::Formatter;
 use allocative::Allocative;
 use dupe::Dupe;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 
 use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
-use crate::values::Value;
 use crate::values::predicate::Predicate;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
-use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
-
-/// Matches the values of a predicate type, by the check its `get` is.
-#[derive(Allocative, Debug, Clone, Pagable)]
-#[pagable_typetag(TypeMatcherDyn)]
-struct IsPredicate {
-    predicate: Predicate,
-}
-
-impl TypeMatcher for IsPredicate {
-    fn matches(&self, value: Value) -> bool {
-        self.predicate.matches(value)
-    }
-
-    fn is_stable(&self) -> bool {
-        true
-    }
-}
 
 /// A predicate type: a named type whose members are the nominal types that say so, or that its
 /// declaration names.
@@ -112,11 +90,5 @@ impl TyPredicate {
             TyBasic::Predicate(_) | TyBasic::Callable(_) => true,
             _ => false,
         }
-    }
-
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        factory.alloc(IsPredicate {
-            predicate: self.predicate,
-        })
     }
 }

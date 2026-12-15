@@ -28,16 +28,7 @@ use crate::typing::Ty;
 use crate::typing::TypingOracleCtx;
 use crate::typing::arc_ty::ArcTy;
 use crate::typing::error::InternalError;
-use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::ty::TypeRenderConfig;
-use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matchers::IsTupleElems;
-use crate::values::typing::type_compiled::matchers::IsTupleElems0;
-use crate::values::typing::type_compiled::matchers::IsTupleElems1;
-use crate::values::typing::type_compiled::matchers::IsTupleElems2;
-use crate::values::typing::type_compiled::matchers::IsTupleOf;
-use crate::values::typing::type_compiled::matchers::StarlarkTypeIdMatcher;
-use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
 #[derive(
     Eq, PartialEq, Hash, Clone, Dupe, Debug, Ord, PartialOrd, Allocative, Pagable
@@ -88,47 +79,6 @@ impl TyTuple {
                     }
                 }
                 Ok(true)
-            }
-        }
-    }
-
-    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, type_compiled_factory: T) -> T::Result {
-        match self {
-            TyTuple::Elems(elems) => match &**elems {
-                [] => type_compiled_factory.alloc(IsTupleElems0),
-                [x0] => type_compiled_factory.alloc(IsTupleElems1(TypeMatcherBoxAlloc.ty(x0))),
-                [x0, x1] => {
-                    if let (Some(x0), Some(x1)) = (x0.is_starlark_value(), x1.is_starlark_value()) {
-                        type_compiled_factory.alloc(IsTupleElems2(
-                            StarlarkTypeIdMatcher::new(x0),
-                            StarlarkTypeIdMatcher::new(x1),
-                        ))
-                    } else {
-                        type_compiled_factory.alloc(IsTupleElems2(
-                            TypeMatcherBoxAlloc.ty(x0),
-                            TypeMatcherBoxAlloc.ty(x1),
-                        ))
-                    }
-                }
-                xs => {
-                    let xs = xs
-                        .iter()
-                        .map(|x| TypeMatcherBoxAlloc.ty(x))
-                        .collect::<Vec<_>>();
-                    type_compiled_factory.alloc(IsTupleElems(xs))
-                }
-            },
-            TyTuple::Of(item) if item.is_any() => {
-                TyStarlarkValue::tuple().matcher(type_compiled_factory)
-            }
-            TyTuple::Of(item) => {
-                if let Some(item) = item.is_starlark_value() {
-                    return type_compiled_factory
-                        .alloc(IsTupleOf(StarlarkTypeIdMatcher::new(item)));
-                } else {
-                    let item = TypeMatcherBoxAlloc.ty(item);
-                    type_compiled_factory.alloc(IsTupleOf(item))
-                }
             }
         }
     }

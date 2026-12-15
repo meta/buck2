@@ -74,13 +74,11 @@ use crate::values::ValueOfAndGet;
 use crate::values::ValueTyped;
 use crate::values::error::ControlError;
 use crate::values::function::FUNCTION_TYPE;
-use crate::values::layout::vtable::StarlarkValueRawPtr;
 use crate::values::predicate::AnyRepresentation;
 use crate::values::predicate::Membership;
 use crate::values::predicate::Memberships;
 use crate::values::predicate::Predicate;
 use crate::values::typing::TypeInstanceId;
-use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// A trait for values which are more complex - because they are either mutable
 /// (e.g. using [`RefCell`](std::cell::RefCell)), or contain references to other values.
@@ -1233,26 +1231,5 @@ pub trait StarlarkValue<'v>:
     #[doc(hidden)]
     fn is_special(_private: Private) -> bool {
         false
-    }
-
-    /// Whether `value` is of the type this value denotes, for the representations of `type`.
-    ///
-    /// This lives on the representation rather than on [`StarlarkType`]: it runs on every runtime
-    /// type check, and a representation of `type` is monomorphised over its matcher, so here the
-    /// matcher is called statically where the view of `type` could only call it dynamically.
-    #[doc(hidden)]
-    fn type_matches_value(&self, _value: Value<'v>, _private: Private) -> bool {
-        unreachable!("`type_matches_value` should only be called on special types")
-    }
-
-    /// This value as a compiled type, for the representations of `type`; `None` for a value of
-    /// any other type.
-    ///
-    /// This lives on the representation rather than on [`StarlarkType`]: a representation of
-    /// `type` is generic over its matcher, and only it can erase the matcher. The view of
-    /// `type` is made from a `Value` and does not know which matcher it has.
-    #[doc(hidden)]
-    fn as_type_compiled_dyn(&'v self, _private: Private) -> Option<&'v dyn TypeCompiledDyn> {
-        None
     }
 }

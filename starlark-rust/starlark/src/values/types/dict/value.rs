@@ -76,7 +76,7 @@ use crate::values::list::StarlarkList;
 use crate::values::none::NoneType;
 use crate::values::string::str_type::hash_string_value;
 use crate::values::typing::StarlarkIter;
-use crate::values::typing::type_compiled::matchers::DictMatcherId;
+use crate::values::typing::type_compiled::matcher::DictMatcherId;
 
 #[derive(
     Clone,
@@ -1217,15 +1217,14 @@ mod tests {
     use crate::assert;
     use crate::assert::Assert;
     use crate::collections::SmallMap;
+    use crate::typing::Ty;
     use crate::values::Heap;
     use crate::values::dict::Dict;
     use crate::values::dict::DictMut;
     use crate::values::dict::DictRef;
     use crate::values::dict::value::MutableDict;
-    use crate::values::typing::type_compiled::matchers::DictMatcherId;
-    use crate::values::typing::type_compiled::matchers::IsDictOf;
-    use crate::values::typing::type_compiled::matchers::IsInt;
-    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::matcher::DictMatcherId;
+    use crate::values::typing::type_compiled::matcher::Matcher;
 
     #[test]
     fn test_mutate_dict() {
@@ -1330,7 +1329,7 @@ b1 and b2 and b3
                 d.set_at(heap.alloc(k).to_value(), heap.alloc(v).to_value())
                     .unwrap()
             };
-            let ints = IsDictOf::new(IsInt, IsInt);
+            let ints = Matcher::of(&Ty::dict(Ty::int(), Ty::int()));
 
             for i in 0..15 {
                 set(i, i);
@@ -1357,7 +1356,7 @@ b1 and b2 and b3
             assert_eq!(Some((id, 17)), cell.checked.get());
 
             // Another matcher of the same type is another matcher.
-            assert!(IsDictOf::new(IsInt, IsInt).matches(d));
+            assert!(Matcher::of(&Ty::dict(Ty::int(), Ty::int())).matches(d));
             let (other, checked) = cell.checked.get().unwrap();
             assert_eq!(17, checked);
             assert_ne!(id, other);

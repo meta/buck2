@@ -17,9 +17,9 @@ use buck2_e2e::utils::read_what_ran;
 use serde_json::Value;
 
 async fn unmaterialize_payload(buck: &Buck, payload: &Path) -> anyhow::Result<()> {
-    // Clean-stale handles the local-only payload in three steps: upload it to
-    // CAS, record it as "declared: cas download", then delete the local copy.
-    // The run's own upload finishing must not interrupt it.
+    // Clean-stale handles the local-only payload in two steps: upload it to
+    // CAS, then delete the local copy and stop tracking the path. The run's
+    // own upload finishing must not interrupt it.
     buck.clean(&["--stale"]).await?;
     let results = filter_events(
         buck,
@@ -32,9 +32,7 @@ async fn unmaterialize_payload(buck: &Buck, payload: &Path) -> anyhow::Result<()
         "{results:?}"
     );
     let stats = &results[0]["stats"];
-    // An interrupted run would already have uploaded and declared the payload,
-    // so the audit check below would still pass; these stats and the deletion
-    // check are what catch it.
+    // These stats and the deletion check are what catch an interrupted run.
     assert_eq!(
         stats["unmaterialization_upload_attempted_artifact_count"], 1,
         "{stats}"
@@ -47,7 +45,7 @@ async fn unmaterialize_payload(buck: &Buck, payload: &Path) -> anyhow::Result<()
     assert_eq!(stats["unmaterialized_only_artifact_count"], 1, "{stats}");
     assert!(!payload.exists());
     let audit = buck.audit(&["deferred-materializer", "list"]).await?.stdout;
-    assert!(audit.contains("declared: cas download"), "{audit}");
+    assert!(!audit.contains("/payload.txt"), "{audit}");
     Ok(())
 }
 
@@ -80,10 +78,9 @@ async fn local_consumer_after_cleanup(buck: &Buck, cleanup: bool) -> anyhow::Res
     }
 
     // Without cleanup, the second build reads the payload already on disk.
-    // With cleanup, the local copy was deleted and buck2 tracks the payload
-    // as "download from CAS", so the second build downloads it from CAS
-    // (the `Materialization` check below). Either way `write_payload` does
-    // not run again: the only command is the `root//:after` consumer.
+    // With cleanup, the local copy was deleted, so the second build puts the
+    // payload back by its digest. Either way `write_payload` does not run
+    // again: the only command is the `root//:after` consumer.
     let after = buck.build(&["root//:after", "--no-remote-cache"]).await?;
     let output = after.build_report()?.output_for_target("root//:after")?;
     assert_eq!(std::fs::read_to_string(output)?, "payload");
@@ -101,24 +98,12 @@ async fn local_consumer_after_cleanup(buck: &Buck, cleanup: bool) -> anyhow::Res
         "{commands:?}"
     );
     assert_eq!(std::fs::read_to_string(payload)?, "payload");
-    if cleanup {
-        let events = filter_events(
-            buck,
-            &["Event", "data", "SpanEnd", "data", "Materialization"],
-        )
-        .await?;
-        assert!(
-            events.iter().any(|event| {
-                buck.cwd().join(event["path"].as_str().expect("a `path`")) == *payload
-                    && event["success"] == true
-            }),
-            "{events:?}"
-        );
-    }
     Ok(())
 }
 
-#[buck_test]
+// The payload is an intermediate output that has to still be on disk after the build that made
+// it, for the test to read and for clean-stale to find.
+#[buck_test(strict_leases = false)]
 #[expect(
     non_snake_case,
     reason = "the Python harness named the case after its id"
@@ -127,7 +112,9 @@ async fn test_local_consumer_after_cleanup_False(buck: &Buck) -> anyhow::Result<
     local_consumer_after_cleanup(buck, false).await
 }
 
+// As above: the payload has to outlive its leases.
 #[buck_test(
+    strict_leases = false,
     meta_only = "remote execution: clean-stale uploads the payload to the CAS before it deletes it"
 )]
 #[expect(

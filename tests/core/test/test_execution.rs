@@ -49,14 +49,10 @@ fn find_runner_outputs(buck: &Buck, name: &str) -> std::io::Result<Vec<PathBuf>>
         let Some(dir_name) = dir_name.to_str() else {
             continue;
         };
-        let runner_root = if buck.disk_state_materializer() {
-            matches!(
-                dir_name.strip_prefix('s').and_then(|name| name.split_once('-')),
-                Some((slot, "discovery" | "execution")) if slot.parse::<usize>().is_ok()
-            )
-        } else {
-            matches!(dir_name, "discovery" | "execution")
-        };
+        let runner_root = matches!(
+            dir_name.strip_prefix('s').and_then(|name| name.split_once('-')),
+            Some((slot, "discovery" | "execution")) if slot.parse::<usize>().is_ok()
+        );
         if runner_root && entry.file_type()?.is_dir() {
             find_files(&entry.path(), name, &mut paths)?;
         }
@@ -435,7 +431,7 @@ async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> 
     tokio::fs::create_dir_all(&barrier_dir).await?;
     let barrier_arg = barrier_dir.to_string_lossy().into_owned();
 
-    let mut args1 = vec![
+    let args1 = [
         "-c",
         "test.local_enabled=true",
         "-c",
@@ -453,8 +449,9 @@ async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> 
         "2",
         "--barrier-dir",
         &barrier_arg,
+        "--verify-first-output-isolated",
     ];
-    let mut args2 = vec![
+    let args2 = [
         "-c",
         "test.local_enabled=true",
         "-c",
@@ -472,11 +469,8 @@ async fn test_concurrent_test_sessions_with_overlapping_targets(buck: &Buck) -> 
         "1",
         "--barrier-dir",
         &barrier_arg,
+        "--verify-first-output-isolated",
     ];
-    if buck.disk_state_materializer() {
-        args1.push("--verify-first-output-isolated");
-        args2.push("--verify-first-output-isolated");
-    }
 
     let cmd1 = buck.test(&args1).spawn();
     let cmd2 = buck.test(&args2).spawn();

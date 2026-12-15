@@ -398,8 +398,7 @@ async fn prepare_persisted_dep_file_input_after_clean(
     assert_eq!(read_text(output)?, "output");
 
     buck.kill().await?;
-    // Reload both actions from the persisted cache without final-output materialization. The
-    // producer is accepted by `declare_match` and must be protected from stale cleanup.
+    // Reload both actions from the persisted cache without final-output materialization.
     buck.build(&[&args[..], &["--materializations=none"]].concat())
         .await?;
     let kinds = execution_kinds(buck).await?;
@@ -432,12 +431,8 @@ async fn prepare_persisted_dep_file_input_after_clean(
     );
     assert!(producer_output.exists(), "{}", producer_output.display());
 
-    let clean = buck.clean(&["--stale=0s"]).await?;
-    // The deferred core copies the consumer's input from this path, so the hit must have kept it
-    // from the cleanup. The disk-state core serves the input out of its store, and the path may go.
-    if !buck.disk_state_materializer() {
-        assert!(producer_output.exists(), "{}", clean.stderr);
-    }
+    // The consumer's input is served out of the store, so the producer's path may go.
+    buck.clean(&["--stale=0s"]).await?;
     // Invalidate only the consumer. Its retained args file still names the producer output.
     touch(buck, "app/other.h")?;
 

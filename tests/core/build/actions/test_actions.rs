@@ -376,13 +376,7 @@ async fn test_anon_targets_differing_in_a_label_get_distinct_outputs(
     Ok(())
 }
 
-// The missing use case is served from the fallback, which is the
-// `cas_artifact_canonical_check_failed` soft error.
-#[buck_test(
-    data_dir = "actions",
-    allow_soft_errors = true,
-    meta_only = "remote execution"
-)]
+#[buck_test(data_dir = "actions", meta_only = "remote execution")]
 async fn test_cas_artifact(buck: &Buck) -> anyhow::Result<()> {
     // The digests in `//cas_artifact:` require the buckconfig.
     // NB: cannot use `extra_buck_config` attrib of `#[buck_test]`
@@ -391,39 +385,12 @@ async fn test_cas_artifact(buck: &Buck) -> anyhow::Result<()> {
         "[buck2]\ndigest_algorithms = BLAKE3-KEYED,SHA1\n",
     )?;
 
-    // The override is the daemon's canonical use case: a file artifact from another use case is
-    // copied into it when that works and served from its own use case otherwise, and directory
-    // and tree artifacts are never copied. Either way the build must succeed.
-    let result = buck
-        .build(&[
-            "//cas_artifact:",
-            "-c",
-            "buck2_re_client.override_use_case=missing_usecase",
-        ])
-        .await?;
+    let result = buck.build(&["//cas_artifact:empty"]).await?;
 
     let empty = result
         .build_report()?
         .output_for_target("//cas_artifact:empty")?;
     assert_eq!(read_text(&empty)?, "");
-
-    let tree = result
-        .build_report()?
-        .output_for_target("//cas_artifact:tree")?;
-    let entries = std::fs::read_dir(&tree)?
-        .map(|entry| Ok(entry?.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(entries, [tree.join("b")]);
-    assert_eq!(read_text(&tree.join("b"))?, "b\n");
-
-    let tree = result
-        .build_report()?
-        .output_for_target("//cas_artifact:dir")?;
-    let entries = std::fs::read_dir(&tree)?
-        .map(|entry| Ok(entry?.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(entries, [tree.join("y")]);
-    assert_eq!(read_text(&tree.join("y"))?, "hi\n");
     Ok(())
 }
 

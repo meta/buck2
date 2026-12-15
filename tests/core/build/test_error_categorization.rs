@@ -727,22 +727,6 @@ async fn test_download_failure(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-// The disk-state core downloads tracked values, whose misses are the CAS's failure; a digest the
-// user got wrong is caught by `cas_artifact`'s presence check at action time instead.
-#[buck_test(write_invocation_record = true, skip_for_materializer = ["v2"], meta_only = "remote execution")]
-async fn test_declared_artifact_download_failure(buck: &Buck) -> anyhow::Result<()> {
-    let res = buck
-        .build(&["//:declared_file"])
-        .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
-        .await
-        .expect_failure();
-    let record = res.invocation_record()?;
-    let error = record.single_error();
-    assert_eq!(error["best_tag"], "DECLARED_ARTIFACT_NOT_FOUND");
-    assert_eq!(error["category"], "USER");
-    Ok(())
-}
-
 #[buck_test(write_invocation_record = true, meta_only = "remote execution")]
 async fn test_declared_tree_download_failure(buck: &Buck) -> anyhow::Result<()> {
     fs::OpenOptions::new()

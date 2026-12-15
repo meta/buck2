@@ -69,14 +69,15 @@ async fn test_external_symlink_resolution(buck: &Buck, tmp_path: &Path) -> anyho
 }
 
 #[buck_test(data_dir = "empty")]
-async fn test_changing_external_include(buck: &Buck) -> anyhow::Result<()> {
+async fn test_changing_external_include(buck: &mut Buck) -> anyhow::Result<()> {
     let extra = project_parent(buck).join("extra");
     std::fs::write(&extra, "[abc]\n  def = 1")?;
+    // Every command reads this file in place of the harness's: a client that read another one
+    // could find the daemon's startup config changed, and start a new daemon.
+    buck.set_env("BUCK2_TEST_EXTRA_EXTERNAL_CONFIG", &extra);
 
     // Start the daemon and build once
-    buck.audit_config(&["--all-cells"])
-        .env("BUCK2_TEST_EXTRA_EXTERNAL_CONFIG", &extra)
-        .await?;
+    buck.audit_config(&["--all-cells"]).await?;
 
     // Change the file and build again
     std::fs::write(&extra, "[abc]\n    def = 2")?;

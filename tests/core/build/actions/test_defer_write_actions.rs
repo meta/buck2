@@ -76,7 +76,7 @@ async fn test_a_deferred_write_is_written_when_something_needs_it(
     Ok(())
 }
 
-#[buck_test(write_invocation_record = true, skip_for_materializer = ["deferred"])]
+#[buck_test(write_invocation_record = true)]
 async fn test_the_disk_state_core_keeps_the_content_in_memory(buck: &Buck) -> anyhow::Result<()> {
     // Repetitive, so that compressing it shows.
     let content = random_string()[..16].repeat(64);
@@ -122,14 +122,14 @@ page_on_remote_volume = true
     )
 }
 
-#[buck_test(write_invocation_record = true, skip_for_materializer = ["deferred"])]
+#[buck_test(write_invocation_record = true)]
 async fn test_manual_eviction_serves_a_deferred_write_from_its_pack(
     buck: &Buck,
 ) -> anyhow::Result<()> {
     assert_deferred_write_served_from_pack(buck, &["hydration", "evict"]).await
 }
 
-#[buck_test(write_invocation_record = true, skip_for_materializer = ["deferred"])]
+#[buck_test(write_invocation_record = true)]
 async fn test_idle_eviction_serves_a_deferred_write_from_its_pack(
     buck: &Buck,
 ) -> anyhow::Result<()> {
@@ -187,7 +187,7 @@ async fn assert_deferred_write_served_from_pack(
     Ok(())
 }
 
-#[buck_test(write_invocation_record = true, skip_for_materializer = ["deferred"])]
+#[buck_test(write_invocation_record = true)]
 async fn test_failed_pack_does_not_disable_idle_paging(buck: &Buck) -> anyhow::Result<()> {
     enable_idle_eviction(buck)?;
     let first_content = random_string();

@@ -263,21 +263,15 @@ async def buck_fixture(  # noqa C901 : "too complex"
 
             buck_cwd = project_dir
 
-        # Core tests run with read-only outputs, under either materializer.
         extra_config_lines.append("[buck2]\nreadonly_outputs = true\n")
-        # A target variant can run its suite against another materializer implementation;
-        # see `buck2_core_tests`.
-        materializer = os.environ.get("BUCK2_TEST_MATERIALIZER")
         # Each test gets its own daemons; the Rust harness has the opt-in to sharing.
         extra_config_lines.append(_daemon_routing_config(share_daemon=False))
-        if materializer == "v2":
-            # Every `ROLLOUT_VERSION` is at least 0.
-            extra_config_lines.append("[buck2]\nmaterializer_v2_version = 0\n")
-            # The disk-state twins run strict: a root leaves disk the moment its last lease
-            # does, so a reader without one fails here rather than by chance in use.
+        # Every `ROLLOUT_VERSION` is at least 0.
+        extra_config_lines.append("[buck2]\nmaterializer_v2_version = 0\n")
+        if _is_core_test():
+            # A root leaves disk the moment its last lease does, so that buck2 reading one
+            # without a lease fails here rather than by chance in use.
             extra_config_lines.append("[buck2]\nmaterializer_strict_leases = true\n")
-        elif materializer is not None:
-            raise Exception(f"Unknown `BUCK2_TEST_MATERIALIZER` value `{materializer}`")
 
         for section, config in marker.extra_buck_config.items():
             extra_config_lines.append(f"[{section}]\n")
@@ -1049,10 +1043,6 @@ def buck_test(
     data_dir: Optional[str] = "",
     # Accepted values are specified in SKIPPABLE_PLATFORMS
     skip_for_os: List[str] = [],  # noqa: B006 value is read-only
-    # Materializer implementations (`BUCK2_TEST_MATERIALIZER` values) the test does not apply
-    # to, for tests that assert on one implementation's own state or output. See
-    # `buck2_core_tests`.
-    skip_for_materializer: List[str] = [],  # noqa: B006 value is read-only
     allow_soft_errors: bool = False,
     extra_buck_config: Optional[Dict[str, Dict[str, str]]] = None,
     skip_final_kill: bool = False,
@@ -1078,9 +1068,6 @@ def buck_test(
             copy, or the working directory relative to the cwd.
         skip_for_os:
             List of OS to skip the test on.
-        skip_for_materializer:
-            Materializer implementations to skip the test on, when the test target runs as a
-            variant against another implementation than the default.
         allow_soft_errors:
             Like it says in the arg name. The default is to hard error.
         extra_buck_config:
@@ -1118,12 +1105,7 @@ def buck_test(
     for p in skip_for_os:
         if p not in SKIPPABLE_PLATFORMS:
             raise Exception(f"skip_for_os must specifiy one of {SKIPPABLE_PLATFORMS}")
-    # Without a variant's environment a test runs against the daemon's default implementation.
-    skipped = (
-        platform.system().lower() in skip_for_os
-        or os.environ.get("BUCK2_TEST_MATERIALIZER", "deferred")
-        in skip_for_materializer
-    )
+    skipped = platform.system().lower() in skip_for_os
 
     if data_dir is not None and inplace:
         raise Exception(

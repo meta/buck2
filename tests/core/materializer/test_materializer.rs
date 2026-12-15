@@ -76,44 +76,6 @@ async fn test_modify_dep_materialization(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(
-    data_dir = "deferred_materializer_matching_artifact_optimization",
-    skip_for_materializer = ["v2"],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
-    meta_only = "remote execution: only remote actions' outputs are materialized lazily",
-)]
-async fn test_matching_artifact_optimization(buck: &Buck) -> anyhow::Result<()> {
-    let target = "root//:copy";
-    let result = buck.build(&[target]).await?;
-    // Check output is correctly materialized
-    assert!(result.build_report()?.output_for_target(target)?.exists());
-
-    // In this case, modifying `hidden` does not change the output, so the output should not
-    // need to be rematerialized
-    std::fs::write(buck.cwd().join("hidden"), "HIDDEN2")?;
-
-    let result = buck.build(&[target]).await?;
-    // Check output still exists
-    assert!(result.build_report()?.output_for_target(target)?.exists());
-    // Check that materializer did not report any rematerialization
-    assert!(
-        result
-            .stderr
-            .contains("already materialized, updating deps only")
-    );
-    assert!(!result.stderr.contains("materialize artifact"));
-
-    // In this case, modifying `src` changes the output, so the output should be rematerialized
-    std::fs::write(buck.cwd().join("src"), "SRC2")?;
-
-    let result = buck.build(&[target]).await?;
-    // Check output still exists
-    let output = result.build_report()?.output_for_target(target)?;
-    assert!(output.exists());
-    assert_eq!(std::fs::read_to_string(output)?.trim(), "SRC2");
-    Ok(())
-}
-
 #[buck_test(data_dir = "deferred_materializer_matching_artifact_optimization")]
 async fn test_cache_directory_cleanup(buck: &Buck) -> anyhow::Result<()> {
     // sqlite materializer state is already enabled
@@ -148,46 +110,6 @@ async fn test_cache_directory_cleanup(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[buck_test(
-    data_dir = "deferred_materializer_matching_artifact_optimization",
-    skip_for_materializer = ["v2"],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
-    meta_only = "remote execution: only remote actions' outputs are materialized lazily",
-)]
-async fn test_sqlite_materializer_state_matching_artifact_optimization(
-    buck: &Buck,
-) -> anyhow::Result<()> {
-    // sqlite materializer state is already enabled
-    let target = "root//:copy";
-    let res = buck.build(&[target]).await?;
-    // Check output is correctly materialized
-    assert!(res.build_report()?.output_for_target(target)?.exists());
-
-    buck.kill().await?;
-
-    let res = buck.build(&[target]).await?;
-    // Check that materializer did not report any rematerialization
-    assert!(
-        res.stderr
-            .contains("already materialized, updating deps only"),
-        "{}",
-        res.stderr
-    );
-    assert!(!res.stderr.contains("materialize artifact"));
-
-    buck.kill().await?;
-
-    // In this case, modifying `src` changes the output, so the output should be rematerialized
-    std::fs::write(buck.cwd().join("src"), "SRC2")?;
-
-    let res = buck.build(&[target]).await?;
-    // Check output still exists
-    let output = res.build_report()?.output_for_target(target)?;
-    assert!(output.exists());
-    assert_eq!(std::fs::read_to_string(output)?.trim(), "SRC2");
-    Ok(())
-}
-
 #[buck_test(data_dir = "deferred_materializer_matching_artifact_optimization")]
 async fn test_download_file_not_repeated_after_restart(buck: &Buck) -> anyhow::Result<()> {
     // Fresh content, so the CAS cannot already have it and the download really happens.
@@ -208,33 +130,6 @@ async fn test_download_file_not_repeated_after_restart(buck: &Buck) -> anyhow::R
     buck.build(&args).await?;
     assert_eq!(std::fs::read(&output)?, content);
     assert_eq!(server.count("GET", "/file"), 1);
-    Ok(())
-}
-
-#[buck_test(
-    data_dir = "deferred_materializer_matching_artifact_optimization",
-    skip_for_materializer = ["v2"],
-    env = [("BUCK_LOG", "buck2_execute_impl::materializers=trace")],
-    meta_only = "remote execution: only remote actions' outputs are materialized lazily",
-)]
-async fn test_sqlite_materializer_state_disabled(buck: &Buck) -> anyhow::Result<()> {
-    disable_sqlite_materializer_state(buck);
-
-    let target = "root//:copy";
-    let result = buck.build(&[target]).await?;
-    // Check output is correctly materialized
-    assert!(result.build_report()?.output_for_target(target)?.exists());
-
-    buck.kill().await?;
-
-    let result = buck.build(&[target]).await?;
-    // Check that materializer did have to rematerialize the same artifact
-    assert!(
-        !result
-            .stderr
-            .contains("already materialized, updating deps only")
-    );
-    assert!(result.stderr.contains("materialize artifact"));
     Ok(())
 }
 
@@ -291,40 +186,6 @@ async fn test_materialization_spans_have_parent_id(buck: &Buck) -> anyhow::Resul
                 .unwrap_or_else(|| panic!("No `parent_id` in {event}")),
             0,
             "Materialization span has parent_id == 0 (no parent): {event}"
-        );
-    }
-    Ok(())
-}
-
-/// MaterializerCommand instant events emitted on the synchronous command
-/// processing thread should be parented to the span that sent the command,
-/// not appear as root events with parent_id == 0.  This requires
-/// verbose_materializer_event_log = true in .buckconfig.
-#[buck_test(
-    data_dir = "modify_deferred_materialization_deps",
-    skip_for_os = ["windows"],
-    skip_for_materializer = ["v2"],
-)]
-async fn test_materializer_command_events_have_parent_id(buck: &Buck) -> anyhow::Result<()> {
-    buck.build(&["//:check"]).await?;
-
-    let command_events = filter_event_roots(
-        buck,
-        &["Event", "data", "Instant", "data", "MaterializerCommand"],
-    )
-    .await?;
-
-    assert!(
-        !command_events.is_empty(),
-        "Expected at least one MaterializerCommand instant event (is verbose_materializer_event_log enabled?)"
-    );
-    for event in &command_events {
-        assert_ne!(
-            event
-                .pointer("/Event/parent_id")
-                .unwrap_or_else(|| panic!("No `parent_id` in {event}")),
-            0,
-            "MaterializerCommand event has parent_id == 0 (no parent): {event}"
         );
     }
     Ok(())

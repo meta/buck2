@@ -2,6 +2,4 @@ load("@fbcode//buck2/tests:buck_e2e.bzl", "buck2_core_tests")
 
 oncall("build_infra")
 
-buck2_core_tests(
-    materializer_variants = ["test_incremental_remote_action"],
-)
+buck2_core_tests()

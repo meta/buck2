@@ -45,7 +45,6 @@ pub struct BuckTest {
     inplace: Option<bool>,
     data_dir: Option<String>,
     skip_for_os: Vec<String>,
-    skip_for_materializer: Vec<String>,
     allow_soft_errors: bool,
     allow_daemon_panics: bool,
     strict_leases: bool,
@@ -67,7 +66,6 @@ impl BuckTest {
             inplace: None,
             data_dir: None,
             skip_for_os: Vec::new(),
-            skip_for_materializer: Vec::new(),
             allow_soft_errors: false,
             allow_daemon_panics: false,
             strict_leases: true,
@@ -108,17 +106,6 @@ impl BuckTest {
         self
     }
 
-    /// The materializer implementations (`BUCK2_TEST_MATERIALIZER` values) the test passes on
-    /// without running, for a test that asserts on one implementation's own state or output. See
-    /// `buck2_core_tests`.
-    pub fn skip_for_materializer<'a>(
-        mut self,
-        materializers: impl IntoIterator<Item = &'a str>,
-    ) -> Self {
-        self.skip_for_materializer = materializers.into_iter().map(str::to_owned).collect();
-        self
-    }
-
     /// Lets buck2 report soft errors instead of failing on them.
     pub fn allow_soft_errors(mut self, allow_soft_errors: bool) -> Self {
         self.allow_soft_errors = allow_soft_errors;
@@ -133,10 +120,10 @@ impl BuckTest {
         self
     }
 
-    /// Whether a disk-state twin takes a root off disk the moment its last lease drops, so that a
-    /// reader without one fails here rather than by chance in use. On by default; off for a test
-    /// whose premise is that unleased outputs stay on disk, such as a persisted cache entry served
-    /// across a daemon restart.
+    /// Whether a core test's materializer takes a root off disk the moment its last lease drops,
+    /// so that buck2 reading one without a lease fails here rather than by chance in use. On by
+    /// default; off for a test whose premise is that unleased outputs stay on disk, such as a
+    /// persisted cache entry served across a daemon restart.
     pub fn strict_leases(mut self, strict_leases: bool) -> Self {
         self.strict_leases = strict_leases;
         self
@@ -242,15 +229,10 @@ impl BuckTest {
     }
 
     fn skipped(&self) -> bool {
-        // Without a materializer variant's environment a test runs against the default
-        // implementation.
-        let materializer =
-            std::env::var("BUCK2_TEST_MATERIALIZER").unwrap_or_else(|_| "deferred".to_owned());
         // `buck_e2e_test`'s own `skip_for_os` applies to all its tests.
         let target_skip_for_os = std::env::var("BUCK2_E2E_SKIP_FOR_OS").unwrap_or_default();
         self.skip_for_os.iter().any(|os| os == current_os())
             || target_skip_for_os.split(',').any(|os| os == current_os())
-            || self.skip_for_materializer.contains(&materializer)
     }
 
     async fn run_async(
@@ -471,25 +453,14 @@ impl BuckTest {
             (project_dir, None)
         };
 
-        // Core tests run with read-only outputs, under either materializer.
         extra_config.push_str("[buck2]\nreadonly_outputs = true\n");
         // Each test gets its own daemons unless it opts into sharing with `share_daemon`.
-        extra_config.push_str(&daemon_routing_config(false, self.strict_leases));
-        // A target variant can run its suite against another materializer implementation; see
-        // `buck2_core_tests`.
-        let disk_state_materializer = match std::env::var("BUCK2_TEST_MATERIALIZER").ok().as_deref()
-        {
-            None => false,
-            Some("v2") => {
-                // Every `ROLLOUT_VERSION` is at least 0.
-                extra_config.push_str("[buck2]\nmaterializer_v2_version = 0\n");
-                if self.strict_leases {
-                    extra_config.push_str("[buck2]\nmaterializer_strict_leases = true\n");
-                }
-                true
-            }
-            Some(other) => anyhow::bail!("Unknown `BUCK2_TEST_MATERIALIZER` value `{other}`"),
-        };
+        extra_config.push_str(&daemon_routing_config(false));
+        // Every `ROLLOUT_VERSION` is at least 0.
+        extra_config.push_str("[buck2]\nmaterializer_v2_version = 0\n");
+        if is_core_test() && self.strict_leases {
+            extra_config.push_str("[buck2]\nmaterializer_strict_leases = true\n");
+        }
         for (section, key, value) in &self.extra_buck_config {
             extra_config.push_str(&format!("[{section}]\n{key} = {value}\n"));
         }
@@ -507,8 +478,6 @@ impl BuckTest {
             env,
             BuckOptions {
                 write_invocation_record: self.write_invocation_record,
-                disk_state_materializer,
-                strict_leases: self.strict_leases,
             },
         );
         if let Some(isolation_prefix) = isolation_prefix {

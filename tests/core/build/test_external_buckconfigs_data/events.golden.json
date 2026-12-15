@@ -8,6 +8,18 @@
     "value": "fs_hash_crawler"
   },
   {
+    "key": "materializer_strict_leases",
+    "origin": "tmp-path/extra.bcfg",
+    "section": "buck2",
+    "value": "true"
+  },
+  {
+    "key": "materializer_v2_version",
+    "origin": "tmp-path/extra.bcfg",
+    "section": "buck2",
+    "value": "0"
+  },
+  {
     "key": "readonly_outputs",
     "origin": "tmp-path/extra.bcfg",
     "section": "buck2",

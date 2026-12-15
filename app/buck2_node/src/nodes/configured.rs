@@ -81,6 +81,7 @@ use crate::configuration::resolved::MatchedConfigurationSettingKeysWithCfg;
 use crate::nodes::attributes::DEPS;
 use crate::nodes::attributes::EXECUTION_GROUP_PLATFORMS;
 use crate::nodes::attributes::EXECUTION_PLATFORM;
+use crate::nodes::attributes::INPUTS;
 use crate::nodes::attributes::ONCALL;
 use crate::nodes::attributes::PACKAGE;
 use crate::nodes::attributes::PLUGINS;
@@ -852,6 +853,11 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
                     })
                     .collect(),
             )),
+            INPUTS => Some(ConfiguredAttr::List(
+                self.inputs()
+                    .map(|p| ConfiguredAttr::String(StringLiteral(ArcStr::from(p.to_string()))))
+                    .collect(),
+            )),
             PACKAGE => Some(ConfiguredAttr::String(StringLiteral(ArcStr::from(
                 self.buildfile_path().to_string(),
             )))),
@@ -911,6 +917,7 @@ impl<'a> ConfiguredTargetNodeBodyRef<'a> {
         [
             TYPE,
             DEPS,
+            INPUTS,
             PACKAGE,
             ONCALL,
             TARGET_CONFIGURATION,

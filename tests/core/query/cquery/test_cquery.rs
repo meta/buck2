@@ -128,6 +128,7 @@ async fn test_attributes(buck: &Buck) -> anyhow::Result<()> {
                     "root//:bin (root//platforms:platform1#<HASH>)",
                 ],
                 "buck.execution_platform": "<legacy_global_exec_platform>",
+                "buck.inputs": ["root//bin/TARGETS.fixture"],
                 "buck.package": "root//bin:TARGETS.fixture",
                 "buck.plugins": {},
                 "buck.target_configuration": "root//platforms:platform1#<HASH>",
@@ -138,6 +139,7 @@ async fn test_attributes(buck: &Buck) -> anyhow::Result<()> {
             "root//lib:file1 (root//platforms:platform1#<HASH>)": {
                 "buck.deps": [],
                 "buck.execution_platform": "<legacy_global_exec_platform>",
+                "buck.inputs": [],
                 "buck.package": "root//lib:TARGETS.fixture",
                 "buck.plugins": {},
                 "buck.target_configuration": "root//platforms:platform1#<HASH>",
@@ -192,7 +194,12 @@ async fn test_output_attribute_selects_from_all_attributes(buck: &Buck) -> anyho
 
         for names in [
             &["buck.type"][..],
-            &["buck.deps", "buck.package", "buck.execution_platform"],
+            &[
+                "buck.deps",
+                "buck.inputs",
+                "buck.package",
+                "buck.execution_platform",
+            ],
             &["buck.deps", "buck.configuration_deps", "buck.oncall"],
             &["srcs"],
             &["name", "deps", "buck.type"],
@@ -424,5 +431,70 @@ async fn test_cquery_targetset_except(buck: &Buck) -> anyhow::Result<()> {
         .await?;
     assert!(result.stdout.contains("root//:lib_a"));
     assert!(!result.stdout.contains("root//:app"));
+    Ok(())
+}
+
+#[buck_test(data_dir = "set_operators")]
+async fn test_buck_inputs_expands_directory_and_keeps_spaces(buck: &Buck) -> anyhow::Result<()> {
+    let pkg = buck.cwd().join("inputs_pkg");
+    tokio::fs::create_dir_all(pkg.join("inc")).await?;
+    tokio::fs::write(pkg.join("inc/api.h"), "int api();\n").await?;
+    tokio::fs::write(pkg.join("hello world.txt"), "hello\n").await?;
+    tokio::fs::write(
+        pkg.join("rules.bzl"),
+        r#"
+def _impl(_ctx):
+    return [DefaultInfo()]
+
+my_rule = rule(
+    impl = _impl,
+    attrs = {
+        "dir": attrs.source(allow_directory = True),
+        "srcs": attrs.list(attrs.source(), default = []),
+    },
+)
+"#,
+    )
+    .await?;
+    tokio::fs::write(
+        pkg.join("TARGETS.fixture"),
+        r#"
+load(":rules.bzl", "my_rule")
+
+my_rule(
+    name = "target",
+    dir = "inc",
+    srcs = ["hello world.txt"],
+)
+"#,
+    )
+    .await?;
+
+    let out = buck
+        .cquery(&[
+            "--output-attribute",
+            "^buck\\.inputs$",
+            "root//inputs_pkg:target",
+        ])
+        .await?;
+    let json: serde_json::Value = serde_json::from_str(&out.stdout)?;
+    let inputs = json
+        .as_object()
+        .expect("target map")
+        .values()
+        .next()
+        .expect("one target")["buck.inputs"]
+        .as_array()
+        .expect("buck.inputs array")
+        .iter()
+        .map(|v| v.as_str().expect("string input"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        inputs,
+        vec![
+            "root//inputs_pkg/inc/api.h",
+            "root//inputs_pkg/hello world.txt",
+        ]
+    );
     Ok(())
 }

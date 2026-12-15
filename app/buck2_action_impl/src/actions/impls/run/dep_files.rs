@@ -2677,7 +2677,7 @@ impl DeclaredDepFiles {
         }
 
         if artifacts.is_empty() {
-            return Ok(ReadLease::noop());
+            return Ok(ReadLease::empty());
         }
 
         let response = materializer

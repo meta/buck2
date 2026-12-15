@@ -467,7 +467,7 @@ async fn materialize_inputs(
     ctx: &mut DiceComputations<'_>,
 ) -> buck2_error::Result<(InputArtifactsMaterialized, ReadLease)> {
     if ensured_artifacts.is_empty() {
-        return Ok((InputArtifactsMaterialized(()), ReadLease::noop()));
+        return Ok((InputArtifactsMaterialized(()), ReadLease::empty()));
     }
 
     let artifact_fs = ctx.get_artifact_fs().await?;

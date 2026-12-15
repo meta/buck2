@@ -657,7 +657,7 @@ impl LocalExecutor {
             ..
         } = materialized_inputs;
         // An action with neither outputs nor a scratch path has nothing to report under it.
-        let outputs_lease = Arc::new(outputs_lease.unwrap_or_else(WriteLease::noop));
+        let outputs_lease = Arc::new(outputs_lease.unwrap_or_else(WriteLease::empty));
         // This call holds the leases to its end, and so does a worker's request, which may still
         // be running the command after this call has returned.
         let held: Arc<dyn Any + Send + Sync> = Arc::new((inputs_lease, outputs_lease.dupe()));

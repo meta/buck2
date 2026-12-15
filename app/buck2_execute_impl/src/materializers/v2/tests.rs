@@ -503,7 +503,7 @@ async fn test_a_report_outside_the_lease_is_refused() -> buck2_error::Result<()>
         // A lease this materializer did not grant is refused too.
         let err = dm
             .declare_existing(
-                &WriteLease::noop(),
+                &WriteLease::empty(),
                 vec![DeclareArtifactPayload {
                     path: a.clone(),
                     artifact: file("A"),

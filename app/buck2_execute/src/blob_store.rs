@@ -2020,7 +2020,7 @@ mod tests {
             &self,
             digest: &FileDigest,
         ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>> {
-            Ok((*digest == self.digest).then(|| (self.path.clone(), ReadLease::noop())))
+            Ok((*digest == self.digest).then(|| (self.path.clone(), ReadLease::empty())))
         }
     }
 

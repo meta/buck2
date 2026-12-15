@@ -576,7 +576,7 @@ async fn materialize_outputs_for_error_handler(
     outputs: Option<&ActionOutputs>,
 ) -> buck2_error::Result<ReadLease> {
     let (Some(_), Some(outputs)) = (action.action.error_handler(), outputs) else {
-        return Ok(ReadLease::noop());
+        return Ok(ReadLease::empty());
     };
     let artifact_fs = ctx.get_artifact_fs().await?;
     let mut artifacts = Vec::new();
@@ -593,7 +593,7 @@ async fn materialize_outputs_for_error_handler(
         ));
     }
     if artifacts.is_empty() {
-        return Ok(ReadLease::noop());
+        return Ok(ReadLease::empty());
     }
     let re_use_case = invocation_re_use_case(ctx);
     let response = ctx

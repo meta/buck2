@@ -195,7 +195,7 @@ impl MaterializeResponse {
     }
 }
 
-/// Released on drop; carries whatever an implementation needs to release.
+/// Released on drop; carries whatever the materializer needs to release.
 struct Lease {
     guard: Option<Box<dyn Any + Send + Sync>>,
 }
@@ -208,8 +208,8 @@ pub struct ReadLease {
 }
 
 impl ReadLease {
-    /// A lease no implementation acts on.
-    pub fn noop() -> Self {
+    /// A lease over no paths.
+    pub fn empty() -> Self {
         Self {
             _lease: Lease { guard: None },
         }
@@ -250,14 +250,14 @@ pub struct WriteLease {
 }
 
 impl WriteLease {
-    /// A lease no implementation acts on.
-    pub fn noop() -> Self {
+    /// A lease over no paths.
+    pub fn empty() -> Self {
         Self {
             lease: Lease { guard: None },
         }
     }
 
-    /// A lease released by dropping `guard`, which the implementation gets back from
+    /// A lease released by dropping `guard`, which the materializer gets back from
     /// [`WriteLease::guard`] when the lease is passed to it.
     pub fn new(guard: impl Any + Send + Sync) -> Self {
         Self {
@@ -267,7 +267,7 @@ impl WriteLease {
         }
     }
 
-    /// What the lease was created with; `None` for a no-op lease.
+    /// What the lease was created with; `None` for an empty lease.
     pub fn guard(&self) -> Option<&(dyn Any + Send + Sync)> {
         self.lease.guard.as_deref()
     }

@@ -51,6 +51,8 @@ use std::time::Instant;
 use allocative::Allocative;
 use allocative::FlameGraphBuilder;
 use async_trait::async_trait;
+use buck2_common::cas_digest::CasDigestConfig;
+use buck2_common::cas_digest::file_digest_interner;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_common::io::fs::is_executable;
@@ -82,6 +84,7 @@ use buck2_execute::directory::ActionImmutableDirectory;
 use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::directory::INTERNER;
 use buck2_execute::execute::blocking::BlockingExecutor;
+use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
 use buck2_execute::execute::clean_output_paths::cleanup_path;
 use buck2_execute::execute::readonly_outputs::make_output_paths_writable;
 use buck2_execute::execute::readonly_outputs::seal_files;
@@ -111,6 +114,7 @@ use buck2_fs::fs_util::Linked;
 use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::file_name::FileName;
+use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use buck2_hash::BuckMutSet;
 use buck2_util::future::join_all;
 use buck2_util::threads::thread_spawn;
@@ -132,12 +136,15 @@ use crate::materializers::deferred::DeferredMaterializerConfigs;
 use crate::materializers::deferred::MaterializeEntryError;
 use crate::materializers::deferred::MaterializerSizeStats;
 use crate::materializers::deferred::SharedMaterializingError;
+use crate::materializers::deferred::TtlRefreshConfiguration;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
 use crate::materializers::deferred::artifact_tree::ArtifactMaterializationMethod;
 use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
 use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
+use crate::materializers::deferred::clean_stale::CleanStaleConfig;
 use crate::materializers::deferred::io_handler::DefaultIoHandler;
 use crate::materializers::deferred::io_handler::IoHandler;
+use crate::materializers::deferred::io_handler::NoDiskIoHandler;
 use crate::materializers::v2::clean_stale::Cleaner;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::index::DigestIndex;
@@ -222,6 +229,50 @@ impl DiskStateMaterializer<DefaultIoHandler> {
             sqlite_db,
             sqlite_state,
             daemon_dispatcher,
+        )
+    }
+}
+
+impl DiskStateMaterializer<NoDiskIoHandler> {
+    /// A materializer for the tests of what uses one: nothing persisted, a store of its own with
+    /// its stash under `fs`, and no CAS to download from. Must be called from within a tokio
+    /// runtime.
+    pub fn testing_new(fs: ProjectRoot) -> buck2_error::Result<Self> {
+        let buck_out_path = ProjectRelativePathBuf::unchecked_new("buck-out/v2".to_owned());
+        let blocking_executor: Arc<dyn BlockingExecutor> =
+            Arc::new(DummyBlockingExecutor { fs: fs.dupe() });
+        let store: &'static BlobStore = Box::leak(Box::new(BlobStore::new(file_digest_interner())));
+        store.attach_stash(
+            fs.resolve(&buck_out_path)
+                .join(ForwardRelativePath::unchecked_new("stash")),
+            CasDigestConfig::testing_default(),
+            blocking_executor.dupe(),
+        );
+        Self::new_with_io(
+            Arc::new(NoDiskIoHandler::new(
+                fs,
+                DigestConfig::testing_default(),
+                buck_out_path,
+            )),
+            store,
+            blocking_executor,
+            DeferredMaterializerConfigs {
+                materialize_final_artifacts: true,
+                defer_write_actions: false,
+                ttl_refresh: TtlRefreshConfiguration {
+                    frequency: Duration::default(),
+                    min_ttl: jiff::SignedDuration::ZERO,
+                    enabled: false,
+                },
+                update_access_times: AccessTimesUpdates::Disabled,
+                verbose_materializer_log: false,
+                clean_stale_config: CleanStaleConfig::default(),
+                readonly_outputs: false,
+                strict_leases: false,
+            },
+            None,
+            None,
+            EventDispatcher::null(),
         )
     }
 }

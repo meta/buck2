@@ -2023,7 +2023,7 @@ mod tests {
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::materializers::deferred::NoDiskDeferredMaterializer;
+    use crate::materializers::v2::core::DiskStateMaterializer;
 
     fn artifact_fs(project_fs: ProjectRoot) -> ArtifactFs {
         ArtifactFs::new(
@@ -2043,9 +2043,7 @@ mod tests {
 
         let executor = LocalExecutor::new(
             artifact_fs,
-            Arc::new(NoDiskDeferredMaterializer::testing_new_no_disk(
-                project_fs.dupe(),
-            )?),
+            Arc::new(DiskStateMaterializer::testing_new(project_fs.dupe())?),
             Arc::new(IncrementalDbState::db_disabled()),
             Arc::new(DummyBlockingExecutor {
                 fs: project_fs.dupe(),

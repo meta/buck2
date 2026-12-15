@@ -283,6 +283,16 @@ const CREATE_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS pagable_data (
         PRIMARY KEY (key_hi, key_lo)
     ) WITHOUT ROWID;";
 
+/// More than the header SQLite puts before a row's value to make the record it stores.
+const RECORD_HEADER_ALLOWANCE: usize = 16;
+
+/// The most bytes a row may be stored as for SQLite to take it on `conn`. SQLite fails the
+/// write of a longer one, and a shard takes no row after a write of its own has failed.
+fn max_row_bytes(conn: &Connection) -> anyhow::Result<usize> {
+    let record_bytes = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?;
+    Ok((record_bytes as usize).saturating_sub(RECORD_HEADER_ALLOWANCE))
+}
+
 /// A key lookup the page cache served takes a few microseconds; one that read the disk, the
 /// length of a read.
 const SLOW_KEY_LOOKUP: Duration = Duration::from_micros(80);
@@ -429,6 +439,8 @@ pub struct SqliteBackedPagableStorage {
     storage_context: StorageContext,
     /// Reads retried after waiting `BUSY_TIMEOUT` for a shard's lock.
     busy_read_retries: AtomicU64,
+    /// The most bytes a row may be stored as; see [`max_row_bytes`].
+    max_row_bytes: usize,
 }
 
 struct Shard {
@@ -1333,6 +1345,8 @@ impl SqliteBackedPagableStorage {
                 )
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Every shard's connections are opened alike.
+        let max_row_bytes = max_row_bytes(&shards[0].inner.conns.get_readwrite())?;
 
         Ok(Self {
             shards,
@@ -1340,6 +1354,7 @@ impl SqliteBackedPagableStorage {
             arcs: DeserializedArcCache::new(),
             storage_context: StorageContext::new(),
             busy_read_retries: AtomicU64::new(0),
+            max_row_bytes,
         })
     }
 
@@ -1553,6 +1568,15 @@ impl PagableStorage for SqliteBackedPagableStorage {
         let content = data.content_hash();
         let check = check_byte_of(content);
         let bytes = Self::encode_pagable_data(&data, check)?;
+        if bytes.len() > self.max_row_bytes {
+            return Err(anyhow::anyhow!(
+                "A row of {} ({} bytes) is over the {} ({} bytes) that a row of the SQLite paging store can hold",
+                ByteSize::b(bytes.len() as u64).display().iec(),
+                bytes.len(),
+                ByteSize::b(self.max_row_bytes as u64).display().iec(),
+                self.max_row_bytes,
+            ));
+        }
         let shard = self.shard_of_content(content);
         let (id, seq) = self.shards[shard].enqueue((content, bytes))?;
         let id = NonZeroU64::new(id).ok_or_else(|| anyhow::anyhow!("a row was given id 0"))?;
@@ -1664,36 +1688,10 @@ fn insert_items(
     let mut insert_value = tx.prepare_cached(INSERT_VALUE_SQL)?;
     for (row, taken) in items.iter().zip(taken) {
         if taken {
-            insert_value
-                .execute(rusqlite::params![row.id as i64, row.bytes])
-                .map_err(|error| insert_error(tx, error, row.hash, row.bytes.len()))?;
+            insert_value.execute(rusqlite::params![row.id as i64, row.bytes])?;
         }
     }
     Ok(())
-}
-
-#[cold]
-fn insert_error(
-    conn: &Connection,
-    error: rusqlite::Error,
-    hash: ContentHash,
-    value_bytes: usize,
-) -> anyhow::Error {
-    if matches!(
-        &error,
-        rusqlite::Error::SqliteFailure(sqlite_error, _)
-            if sqlite_error.code == rusqlite::ErrorCode::TooBig
-    ) && let Ok(limit) = conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
-    {
-        return anyhow::Error::new(error).context(format!(
-            "SQLite rejected the page-out insert of the row with content hash {hash:?}: its serialized value is {} ({} bytes); SQLITE_LIMIT_LENGTH is {} ({} bytes)",
-            ByteSize::b(value_bytes as u64).display().iec(),
-            value_bytes,
-            ByteSize::b(limit as u64).display().iec(),
-            limit,
-        ));
-    }
-    error.into()
 }
 
 #[cfg(test)]
@@ -1889,6 +1887,48 @@ mod tests {
             .err()
             .expect("pending row must report the writer failure");
         assert!(format!("{error:#}").contains("injected write failure"));
+        Ok(())
+    }
+
+    /// Has SQLite take records of at most `record_bytes` in every shard of `storage`, and
+    /// `storage` know it.
+    fn limit_record_bytes(
+        storage: &mut SqliteBackedPagableStorage,
+        record_bytes: i32,
+    ) -> anyhow::Result<()> {
+        for shard in &storage.shards {
+            shard
+                .inner
+                .conns
+                .get_readwrite()
+                .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, record_bytes)?;
+        }
+        storage.max_row_bytes = max_row_bytes(&storage.shards[0].inner.conns.get_readwrite())?;
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_refuses_a_row_over_the_length_limit_and_goes_on_writing() -> anyhow::Result<()> {
+        let dir = TempStorageDir::new("row_over_length_limit")?;
+        let mut storage = SqliteBackedPagableStorage::try_new(&dir.path)?;
+        limit_record_bytes(&mut storage, 100_000)?;
+        let data_stored_as = |bytes: usize| vec![7; bytes - ROW_HEADER_LEN];
+
+        let before = storage.store_data(pagable_data(b"before", Vec::new()))?;
+        let over = data_stored_as(storage.max_row_bytes + 1);
+        let error = storage
+            .store_data(pagable_data(&over, Vec::new()))
+            .expect_err("SQLite does not take the row");
+        assert!(
+            format!("{error:#}").contains("(99985 bytes) is over the 97.6 KiB (99984 bytes)"),
+            "{error:#}"
+        );
+
+        let longest = data_stored_as(storage.max_row_bytes);
+        let longest_key = storage.store_data(pagable_data(&longest, Vec::new()))?;
+        storage.flush()?;
+        assert_eq!(storage.fetch_data_blocking(&before)?.data, b"before");
+        assert_eq!(storage.fetch_data_blocking(&longest_key)?.data, longest);
         Ok(())
     }
 
@@ -2633,48 +2673,6 @@ mod tests {
             assert_eq!(expected_data, fetched.data);
             assert_eq!(expected_arcs, fetched.arcs);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn sqlite_oversized_insert_reports_value_size_and_limit() -> anyhow::Result<()> {
-        const SQLITE_LENGTH_LIMIT: i32 = 256;
-        const VALUE_BYTES: usize = 512;
-
-        let mut conn = Connection::open_in_memory()?;
-        conn.execute_batch("ATTACH DATABASE ':memory:' AS keys;")?;
-        conn.execute_batch(CREATE_TABLES_SQL)?;
-        conn.set_limit(
-            rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
-            SQLITE_LENGTH_LIMIT,
-        )?;
-        let tx = conn.transaction()?;
-        let hash = ContentHash::testing_new(1);
-        let items = [QueuedRow {
-            hash,
-            id: 1,
-            bytes: vec![0; VALUE_BYTES],
-        }];
-        let error = insert_items(&tx, &items, &AtomicBool::new(false))
-            .expect_err("SQLite should reject a BLOB larger than SQLITE_LIMIT_LENGTH");
-        let message = format!("{error:#}");
-
-        assert!(
-            message.contains("its serialized value is 512 B (512 bytes)"),
-            "missing value size in error: {message}",
-        );
-        assert!(
-            message.contains(&format!("{hash:?}")),
-            "missing data key in error: {message}",
-        );
-        assert!(
-            message.contains("SQLITE_LIMIT_LENGTH is 256 B (256 bytes)"),
-            "missing SQLite limit in error: {message}",
-        );
-        assert!(
-            message.contains("string or blob too big"),
-            "missing SQLite source error: {message}",
-        );
         Ok(())
     }
 

@@ -1287,6 +1287,7 @@ rust_library = prelude_rule(
         rust_common.linker_flags_arg()
         | rust_common.exported_linker_flags_arg()
         | rust_common.env_arg()
+        | rust_common.compile_env_arg(is_test = False)
         | rust_common.crate(
             crate_type = attrs.option(
                 attrs.string(),
@@ -1326,7 +1327,7 @@ rust_library = prelude_rule(
                 target.
             """,
             ),
-            "doc_env": rust_common.env_arg()["env"],
+            "doc_env": rust_common.doc_env_arg()["doc_env"],
             "doc_supports_test_execution_caching": attrs.bool(default = True),
             "doctests": attrs.option(
                 attrs.bool(),

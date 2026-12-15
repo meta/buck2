@@ -2428,9 +2428,12 @@ def _env_value_needs_escape(value: str) -> bool:
 def attr_compile_env(ctx: AnalysisContext) -> dict[str, typing.Any]:
     """The target's environment variables for rustc and rustdoc.
 
-    This is `env`, plus `compile_env` on a rule that has it (`rust_test`).
+    This is `env` plus `compile_env`, which may not both be set.
     """
-    return ctx.attrs.env | getattr(ctx.attrs, "compile_env", {})
+    compile_env = getattr(ctx.attrs, "compile_env", {})
+    if ctx.attrs.env and compile_env:
+        fail("Cannot combine `env` with `compile_env`: set the variables in `compile_env`")
+    return ctx.attrs.env | compile_env
 
 def process_env(
     compile_ctx: CompileContext, env: dict[str, str | ResolvedStringWithMacros | Artifact], escape_for_rustc_action: bool = True

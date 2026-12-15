@@ -428,6 +428,7 @@ rust_python_extension = prelude_rule(
         | rust_common.linker_flags_arg()
         | rust_common.exported_linker_flags_arg()
         | rust_common.env_arg()
+        | rust_common.compile_env_arg(is_test = False)
         | rust_common.crate(crate_type = attrs.option(attrs.string(), default = None))
         | rust_common.crate_root()
         | native_common.link_style()

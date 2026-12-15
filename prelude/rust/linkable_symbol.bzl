@@ -101,7 +101,7 @@ def rust_linkable_symbol(name, content_str = None, content_bytes = None, align_b
         name = "{}@symbol".format(name),
         crate = name,
         doctests = False,
-        env = {
+        compile_env = {
             "LINKABLE_SYMBOL": linkable_symbol,
         },
         labels = [
@@ -135,7 +135,7 @@ def rust_linkable_symbol(name, content_str = None, content_bytes = None, align_b
             ":{}@link".format(name),
         ],
         doctests = False,
-        env = {
+        compile_env = {
             "LINKABLE_SYMBOL": linkable_symbol,
         },
         labels = [

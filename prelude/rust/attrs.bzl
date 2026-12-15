@@ -154,8 +154,7 @@ def _env_arg():
             sorted = False,
             default = {},
             doc = """
-    Set environment variables for this rule's invocations of rustc. The environment variable
-     values may include macros which are expanded.
+    Same as `compile_env`, which is preferred. Cannot be combined with `compile_env`.
 """,
         ),
     }
@@ -191,17 +190,39 @@ def _build_and_run_env_arg():
         ),
     }
 
-def _compile_env_arg():
+def _compile_env_arg(is_test: bool):
+    if is_test:
+        doc = """
+    Set environment variables for this rule's invocations of rustc, but not during execution of
+     the tests. The environment variable values may include macros which are expanded. Cannot
+     be combined with `env`.
+"""
+    else:
+        doc = """
+    Set environment variables for this rule's invocations of rustc and rustdoc. The environment
+     variable values may include macros which are expanded. Cannot be combined with `env`.
+"""
     return {
         "compile_env": attrs.dict(
             key = attrs.string(),
             value = attrs.arg(),
             sorted = False,
             default = {},
+            doc = doc,
+        ),
+    }
+
+def _doc_env_arg():
+    return {
+        "doc_env": attrs.dict(
+            key = attrs.string(),
+            value = attrs.arg(),
+            sorted = False,
+            default = {},
             doc = """
-    Set environment variables for this rule's invocations of rustc, but not during execution of
-     the tests. The environment variable values may include macros which are expanded. Cannot
-     be combined with `env`.
+    Set environment variables for this library's doctests, both when rustdoc compiles them and
+     when they run. The doctests also get `compile_env`, whose variables of the same name these
+     override. The environment variable values may include macros which are expanded.
 """,
         ),
     }
@@ -264,6 +285,7 @@ rust_common = struct(
     run_env_arg = _run_env_arg,
     build_and_run_env_arg = _build_and_run_env_arg,
     compile_env_arg = _compile_env_arg,
+    doc_env_arg = _doc_env_arg,
     mapped_srcs_arg = mapped_srcs_arg,
     named_deps_arg = _named_deps_arg,
     rust_toolchain_arg = _rust_toolchain_arg,

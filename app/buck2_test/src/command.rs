@@ -950,10 +950,8 @@ async fn test_targets(
                 };
 
                 test_statuses.used_internal_runner = used_internal_runner;
-                // Why the executor ended the run is not known, so the first request that it did
-                // not take stands in for the cause.
-                test_statuses.undelivered = undelivered
-                    .map(|undelivered| undelivered.context("Test executor ended the run early"));
+                test_statuses.undelivered =
+                    undelivered.map(|request_error| undelivered_error(request_error, &session));
 
                 // The results channel is closed now, so the internal
                 // orchestrator's Drop poison lands nowhere.
@@ -2148,6 +2146,23 @@ fn ai_agent_tpx_args(agent_context: &[buck2_data::AgentContextEntry]) -> Vec<Str
     args
 }
 
+/// The error that a run is categorized by when the executor did not take a request, which
+/// failed with `request_error`.
+///
+/// An executor stops taking requests when it ends the run early, and it does that over an error
+/// that buck2 returned to it for an execution, so the first such error is the cause. Without
+/// one, `request_error` stands in.
+fn undelivered_error(
+    request_error: buck2_error::Error,
+    session: &TestSession,
+) -> buck2_error::Error {
+    let cause = match session.first_execution_error() {
+        Some(error) => error.dupe(),
+        None => request_error,
+    };
+    cause.context("Test executor ended the run early")
+}
+
 /// The error for a test executor that did not exit cleanly, or `None` if it did.
 ///
 /// The string tags become part of the error's category key, which is the identity
@@ -2186,7 +2201,10 @@ mod tests {
     use buck2_cli_proto::representative_config_flag;
     use buck2_data::AgentContextEntry;
     use buck2_error::ErrorTag;
+    use buck2_error::Tier;
     use buck2_error::buck2_error;
+    use buck2_error::classify::ErrorLike;
+    use dupe::Dupe;
 
     use crate::command::ExecutorReport;
     use crate::command::InternalRunnerConfig;
@@ -2194,7 +2212,10 @@ mod tests {
     use crate::command::ai_agent_tpx_args;
     use crate::command::executor_termination_error;
     use crate::command::generate_config_entry_args;
+    use crate::command::undelivered_error;
     use crate::executor_launcher::ExecutorOutput;
+    use crate::session::TestSession;
+    use crate::session::TestSessionOptions;
 
     fn executor_output(
         exit_code: Option<i32>,
@@ -2282,6 +2303,51 @@ mod tests {
     #[test]
     fn no_executor_exit_code_is_no_verdict() {
         assert_eq!(report(None, true).exit_code(), None);
+    }
+
+    fn request_error() -> buck2_error::Error {
+        buck2_error!(ErrorTag::Tonic, "Cannot reconnect after connection loss")
+    }
+
+    #[test]
+    fn undelivered_error_is_categorized_as_the_first_execution_error() {
+        for tag in [ErrorTag::ReUnavailable, ErrorTag::ReResourceExhausted] {
+            let cause = buck2_error!(tag, "Not run");
+            let session = TestSession::new(TestSessionOptions::default());
+            session.record_execution_error(cause.dupe());
+
+            let error =
+                buck2_data::ErrorReport::from(&undelivered_error(request_error(), &session));
+            let cause = buck2_data::ErrorReport::from(&cause);
+            assert!(
+                error
+                    .message
+                    .starts_with("Test executor ended the run early\n\nCaused by:\n    Not run"),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.category(), cause.category());
+            assert_eq!(error.category_key, cause.category_key);
+        }
+    }
+
+    #[test]
+    fn undelivered_error_without_an_execution_error_is_the_request_error() {
+        let session = TestSession::new(TestSessionOptions::default());
+        let error = buck2_data::ErrorReport::from(&undelivered_error(request_error(), &session));
+        assert!(
+            error.message.starts_with(
+                "Test executor ended the run early\n\nCaused by:\n    \
+                 Cannot reconnect after connection loss"
+            ),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.category(),
+            Tier::Tier0,
+            "The run does not count as a user error"
+        );
     }
 
     #[test]

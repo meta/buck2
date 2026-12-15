@@ -35,20 +35,23 @@ async fn test_tests_not_sent_to_executor_that_ended_run_early_are_cancelled(
         "The run ends with what tpx reported, as one with cancelled tests"
     );
 
-    // The run is categorized by its early end, not by its exit code, which would make it a user
-    // error. Why tpx ended the run is not known here.
+    // tpx ended the run because buck2 could not run `:ends_run_early`, and the run is categorized
+    // by that error: as a user error, since a test that only runs locally was given a remote
+    // executor.
     let record = output.invocation_record()?;
     let errors = record["errors"]
         .as_array()
         .expect("The record lists errors");
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert_eq!(errors[0]["category"], "INFRA");
     let message = errors[0]["message"].as_str().unwrap_or_default();
     assert!(
-        message.starts_with("Test executor ended the run early")
-            && message.contains("Failed to notify test executor of"),
-        "The request tpx did not take is the cause: {message}"
+        message.starts_with(
+            "Test executor ended the run early\n\nCaused by:\n    \
+             Trying to execute a `local_only = True` action on remote executor"
+        ),
+        "{message}"
     );
+    assert_eq!(errors[0]["category"], "USER");
     Ok(())
 }
 

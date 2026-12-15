@@ -1321,8 +1321,8 @@ async fn test_a_loaded_root_is_trusted_as_the_rows_say() -> buck2_error::Result<
         io.take_log();
         abort(dm);
         // Disk disagrees with the rows: one file gone, one of another size, one directory with a
-        // directory where a file was. The rows are trusted all the same, as the deferred core
-        // trusts its own: nothing is checked, nothing is put there again.
+        // directory where a file was. The rows are trusted all the same: nothing is checked,
+        // nothing is put there again.
         fs.write_file(&changed, "longer", false)?;
         fs.write_file(d.join(ForwardRelativePath::unchecked_new("a")), "A", false)?;
         std::fs::create_dir_all(fs.resolve(d.join(ForwardRelativePath::unchecked_new("b"))))?;

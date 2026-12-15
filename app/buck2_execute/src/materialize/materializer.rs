@@ -460,9 +460,9 @@ pub enum CasDownloadInfoOrigin {
     /// later miss is therefore a CAS failure rather than a wrong user-supplied digest.
     Probed,
 
-    /// A value the disk-state materializer was handed to put on disk, whose digests' invariant
-    /// puts the content in the CAS or in the store; how it got there is not carried along. A miss
-    /// is therefore a CAS failure, as for a probed blob.
+    /// A value the materializer was handed to put on disk, whose digests' invariant puts the
+    /// content in the CAS or in the store; how it got there is not carried along. A miss is
+    /// therefore a CAS failure, as for a probed blob.
     Tracked,
 
     /// Uploaded directly by the client.

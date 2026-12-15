@@ -8,18 +8,18 @@
  * above-listed licenses.
  */
 
-//! `clean --stale` and the scratch sweep for the disk-state core.
+//! `clean --stale` and the scratch sweep.
 //!
-//! A run scans buck-out against a snapshot of the tracked roots and classifies what it finds the
-//! way the deferred core does; that core's `clean_stale` module owns the policy, which roots are
-//! stale, what the low-disk mode promotes, what the stats and the result say, and this one only
-//! feeds it. What it decides to delete, it deletes under write holds the tree grants only if the
+//! A run scans buck-out against a snapshot of the tracked roots and classifies what it finds.
+//! `clean_stale_policy` owns the policy, which roots are stale, what the low-disk mode promotes,
+//! what the stats and the result say, and this module only feeds it. What it decides to delete,
+//! it deletes under write holds the tree grants only if the
 //! path is still what the scan saw and nobody holds or awaits it. The cleaner never waits for a
 //! lease and never gets ahead of a request that does, so it is no party to any wait, and it
 //! cannot delete an output an action is producing, which is write-held.
 //!
 //! "Active" is what this daemon has read or written: a root whose access time is at or after the
-//! daemon's start. That is what the deferred core's `active` flag comes to, and it is what keeps
+//! daemon's start. That is what keeps
 //! the outputs of the running build from a `clean --stale` issued against it. Active roots go
 //! only under the adaptive low-disk policy's escalation, and only when their content can come
 //! back: from the CAS, when every file's recorded expiry outlasts the refresher's next pass, or
@@ -234,7 +234,7 @@ impl<T: IoHandler> Cleaner<T> {
         observer
     }
 
-    /// One run, reported the way the deferred core reports its runs. The run owns everything it
+    /// One run, with its result event. The run owns everything it
     /// touches, the cleaner included, which is what lets it be spawned or awaited from anywhere.
     fn run(
         self: &Arc<Self>,
@@ -872,7 +872,7 @@ struct Rules {
 
 impl Rules {
     /// A tracked root as the policy sees it. `sized` is false for the tracked-only scan, which
-    /// reports no sizes, like the deferred core's.
+    /// reports no sizes.
     fn classify(
         &self,
         path: ProjectRelativePathBuf,
@@ -997,7 +997,7 @@ impl<T: IoHandler> Scan<T> {
     ) {
         let mut found = Vec::new();
         let mut stats = ScanStats::default();
-        // Sizes are counted with the deferred core's helper, which keeps its own counters.
+        // `get_size` counts what it cannot read in the stats it is given.
         let mut size_stats = CleanStaleStats::default();
         let mut error = None;
         for dir in dirs {

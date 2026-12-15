@@ -852,7 +852,7 @@ fn rename_impl(from: &Path, to: &Path) -> io::Result<()> {
     use std::io::ErrorKind;
 
     match fs::rename(from, to) {
-        // The files the disk-state materializer tracks are read-only under
+        // The files the materializer tracks are read-only under
         // `buck2.readonly_outputs`, and a write action's output is published by renaming a temp
         // file over the previous one. Unix needs only the directory for that; Windows wants the
         // attribute cleared first, as `remove_file_impl` does to delete such a file.

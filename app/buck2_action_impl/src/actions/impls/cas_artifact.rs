@@ -248,12 +248,9 @@ impl CasArtifactAction {
         let canonical_info = CasDownloadInfo::new_declared(canonical);
         // Direct even though the client is in the daemon's namespace: this decision must not
         // read an expiration the digest already carries, because that may have been recorded by
-        // something that saw the same content in another namespace (the deferred materializer's
-        // refresher stamping the leaves of a foreign-served artifact; in tests, a command run
+        // something that saw the same content in another namespace (in tests, a command run
         // under another use case). The answer itself is the daemon's namespace's truth and is
-        // handed back for the caller to record. Once that refresher is gone nothing else can
-        // stamp a foreign namespace's expiration, and this check can go through the shared
-        // presence layer like every other lookup in the daemon's namespace.
+        // handed back for the caller to record.
         match self
             .expiration_of(ctx, &canonical_client, &canonical_info, Lookup::Direct)
             .await

@@ -34,12 +34,6 @@
 //! request wait for requests queued before it; the wait-for relation follows queue order and has
 //! no cycles. No acquisition is made while holding roots from an earlier request; anyone adding
 //! one has to redo this argument.
-//!
-//! What is here is the first step of the core: requests whose content is already on disk or in
-//! the CAS, the report, output preparation, and eager versions of the producer
-//! calls the transition still needs. Local copies from other tracked paths, clean-stale and the
-//! stash come in later steps; what is not supported yet fails with an error that names itself
-//! rather than doing something approximate.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -285,8 +279,8 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         let mut entries_from_sqlite = 0;
         let mut refused = Vec::new();
         for entry in sqlite_state.into_iter().flatten() {
-            // Rows are trusted, as the deferred core trusts its own: what they say is on disk is
-            // tracked as such, and never checked against disk, link types included.
+            // Rows are trusted: what they say is on disk is tracked as such, and never checked
+            // against disk, link types included.
             let tracked = Tracked {
                 entry: DiskEntry::from_action(&entry.metadata),
                 links: entry.links,
@@ -302,8 +296,9 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             }
         }
         if !refused.is_empty() {
-            // Rows that nest come from a table neither core wrote; they are dropped rather than
-            // crash every start, and the paths they named are materialized again when asked.
+            // Rows that nest come from a table this materializer did not write; they are dropped
+            // rather than crash every start, and the paths they named are materialized again when
+            // asked.
             buck2_core::soft_error!(
                 "disk_state_materializer_nested_rows",
                 internal_error!(
@@ -663,9 +658,7 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
             .guard()
             .and_then(|guard| guard.downcast_ref::<Roots>())
             .ok_or_else(|| {
-                internal_error!(
-                    "The disk-state materializer was handed a write lease it did not grant"
-                )
+                internal_error!("The materializer was handed a write lease it did not grant")
             })
     }
 }
@@ -1146,7 +1139,7 @@ impl<T: IoHandler + Allocative> Drop for DiskStateMaterializer<T> {
         // end with the materializer's; it is told to. What it drops with its tree, the tasks and
         // IO of its roots, holds the tenant's disk lease, which the tenant's eviction waits for.
         // A guard that outlives it, a lease a shared engine still keeps, finds it stopped. The
-        // daemon exits without waiting for the thread, like the old core's.
+        // daemon exits without waiting for the thread.
         let _ignored = self.sender.send(Command::Abort);
         let _ignored = self.thread.take();
     }
@@ -1295,8 +1288,8 @@ fn download_task<T: IoHandler>(
     dispatcher: EventDispatcher,
 ) -> impl for<'a> FnOnce(&'a CancellationContext) -> BoxFuture<'a, Result<(), SharedMaterializingError>>
 + Send {
-    // The requester's span is the materialization span's parent, as under the deferred core;
-    // the task runs under the requester's dispatcher with that span proxied in.
+    // The requester's span is the materialization span's parent: the task runs under the
+    // requester's dispatcher with that span proxied in.
     let parent_span = current_span();
     move |cancellations| {
         let scope = dispatcher.dupe();

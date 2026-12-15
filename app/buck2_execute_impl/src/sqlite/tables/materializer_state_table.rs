@@ -170,8 +170,8 @@ impl<'a> SqliteEntry<'a> {
     }
 }
 
-/// The rows for a root the disk-state core tracks: the same rows as for an `ArtifactMetadata`,
-/// from the tree's own entry type, with the types its links were made with.
+/// The rows for a tracked root: one for the root and one for each entry under it, with the
+/// types its links were made with.
 fn convert_disk_entry_to_sqlite_entries<'a>(
     path: &'a ProjectRelativePath,
     entry: &'a DiskEntry,

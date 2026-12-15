@@ -315,7 +315,7 @@ impl DiskDirectory {
 }
 
 /// On Windows the executable bit is not kept on disk, so a difference in it is no difference in
-/// content, as the deferred core treats it.
+/// content.
 fn executable_agrees(a: bool, b: bool) -> bool {
     a == b || cfg!(windows)
 }

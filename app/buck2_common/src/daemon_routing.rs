@@ -69,8 +69,7 @@ impl DaemonRouting {
         }
     }
 
-    /// Shared daemons run on Linux. They run the disk-state materializer, whatever the
-    /// materializer rollout says: the daemon decides that from the routing in its startup options.
+    /// Shared daemons run on Linux.
     fn host_supports_sharing() -> bool {
         cfg!(target_os = "linux")
     }

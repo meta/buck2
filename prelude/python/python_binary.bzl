@@ -330,7 +330,7 @@ def _compute_pex_providers(
     # Only the binary's own attr enables analysis; libraries fall back to the toolchain's analyzer.
     analyzer_attr = getattr(ctx.attrs, "lazy_imports_analyzer", None)
     if analyzer_attr != None:
-        lazy_import_analysis_output = ctx.actions.declare_output("safer_lazy_imports/lazy-import-analysis.json", has_content_based_path = False)
+        lazy_import_analysis_output = ctx.actions.declare_output("safer_lazy_imports/lazy-import-analysis.msgpack", has_content_based_path = False)
         if getattr(ctx.attrs, "use_lifeguard_incremental", False):
             lazy_imports_analyzer = analyzer_attr[RunInfo]
             if library.lazy_imports_caches != None:
@@ -356,7 +356,7 @@ def _compute_pex_providers(
             )
         else:
             run_lazy_imports_analyzer(ctx, dbg_source_db.other_outputs, lazy_import_analysis_output, dbg_source_db_output)
-        extra_artifacts["safer_lazy_imports/lazy-import-analysis.json"] = lazy_import_analysis_output
+        extra_artifacts["safer_lazy_imports/lazy-import-analysis.msgpack"] = lazy_import_analysis_output
 
     extra_artifacts["sitecustomize.py"] = python_internal_tools.default_sitecustomize
 

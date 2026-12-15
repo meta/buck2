@@ -745,6 +745,9 @@ message TestResponse {
   // errors, so keep them apart from `build_errors` rather than filtering them
   // back out downstream.
   repeated buck.data.ErrorReport test_errors = 104;
+  // The error for an `executor_exit_code` that is not a success. The command is
+  // tagged and categorized by it; it is not shown to the user.
+  buck.data.ErrorReport executor_exit_code_error = 105;
   message TestStatuses {
     reserved 1 to 6, 16;
     CounterWithExamples passed = 10;

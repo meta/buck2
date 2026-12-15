@@ -46,6 +46,7 @@ use buck2_cli_proto::HasClientContext;
 use buck2_cli_proto::TestRequest;
 use buck2_cli_proto::TestResponse;
 use buck2_cli_proto::representative_config_flag;
+use buck2_cli_proto::test_executor::test_executor_error;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::events::HasEvents;
 use buck2_common::legacy_configs::dice::HasLegacyConfigs;
@@ -708,8 +709,12 @@ async fn test_inner(
         None
     };
 
+    let executor_exit_code_error = test_executor_error(executor_exit_code, &test_statuses)
+        .map(|error| buck2_data::ErrorReport::from(&error));
+
     Ok(TestResponse {
         executor_exit_code,
+        executor_exit_code_error,
         build_errors: test_outcome.build_errors,
         test_errors: test_outcome.test_errors,
         test_statuses: Some(test_statuses),

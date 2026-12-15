@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use buck2_cli_proto::CounterWithExamples;
 use buck2_cli_proto::TestRequest;
 use buck2_cli_proto::TestSessionOptions;
-use buck2_cli_proto::test_executor::test_executor_error;
 use buck2_client_ctx::client_ctx::ClientCommandContext;
 use buck2_client_ctx::common::BuckArgMatches;
 use buck2_client_ctx::common::CommonBuildConfigurationOptions;
@@ -442,11 +441,8 @@ impl StreamingCommand for TestCommand {
             ExitResult::from_command_result_errors(response.build_errors)
         } else {
             let mut errors = response.test_errors;
-            // Create an error if executor returned non-zero exit code.
             // Error is for tagging and categorization only, not shown to user.
-            if let Some(error) = test_executor_error(response.executor_exit_code, statuses) {
-                errors.push((&error).into());
-            }
+            errors.extend(response.executor_exit_code_error);
             // If exit code is set in response, it should be used and not derived from command errors.
             let exit_code = if let Ok(code) = response.executor_exit_code.try_into() {
                 match code {

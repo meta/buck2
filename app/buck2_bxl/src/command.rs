@@ -60,6 +60,7 @@ use dice::DiceComputations;
 use dice::DiceTransaction;
 use dupe::Dupe;
 use dupe::IterDupedExt;
+use futures::Stream;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::Itertools;
@@ -86,6 +87,17 @@ struct BxlServerCommand {
     req: BxlRequest,
 }
 
+fn bxl_graph_incomplete(
+    response: &BxlResponse,
+    fail_fast: bool,
+) -> Option<buck2_data::action_graph_footer::Incomplete> {
+    (!response.errors.is_empty()).then_some(if fail_fast {
+        buck2_data::action_graph_footer::Incomplete::FailFast
+    } else {
+        buck2_data::action_graph_footer::Incomplete::BuildFailed
+    })
+}
+
 #[async_trait]
 impl ServerCommandTemplate for BxlServerCommand {
     type StartEvent = buck2_data::BxlCommandStart;
@@ -109,20 +121,27 @@ impl ServerCommandTemplate for BxlServerCommand {
         mut partial_result_dispatcher: PartialResultDispatcher<Self::PartialResult>,
         ctx: DiceTransaction,
     ) -> buck2_error::Result<Self::Response> {
+        let fail_fast = self.fail_fast();
         let work = self.execute(
             server_ctx,
             partial_result_dispatcher.as_writer(),
             ctx.dupe(),
         );
         with_graph_recording(ctx, work, |response| {
-            (!response.errors.is_empty())
-                .then_some(buck2_data::action_graph_footer::Incomplete::BuildFailed)
+            bxl_graph_incomplete(response, fail_fast)
         })
         .await
     }
 }
 
 impl BxlServerCommand {
+    fn fail_fast(&self) -> bool {
+        self.req
+            .build_opts
+            .as_ref()
+            .is_some_and(|opts| opts.fail_fast)
+    }
+
     async fn execute(
         &self,
         server_ctx: &dyn ServerCommandContextTrait,
@@ -278,6 +297,7 @@ impl BxlServerCommand {
             ctx.bxl_label.clone(),
             bxl_args,
             self.req.print_stacktrace,
+            self.fail_fast(),
             ctx.global_cfg_options.dupe(),
         );
 
@@ -367,7 +387,7 @@ impl BxlServerCommand {
     ) -> Result<(), Vec<buck2_error::Error>> {
         let artifacts_to_materialize: Vec<_> = bxl_result.artifacts().iter().duped().collect();
 
-        let mut futs: FuturesUnordered<_> = ctx
+        let futs: FuturesUnordered<_> = ctx
             .compute_many(artifacts_to_materialize.into_iter().map(|artifact| {
                 DiceComputations::declare_closure(async |ctx| {
                     let res = materialize_and_upload_artifact_group(
@@ -390,30 +410,7 @@ impl BxlServerCommand {
         let mut pending_streaming =
             PendingStreaming::new(bxl_result.pending_streaming_outputs().iter().cloned());
 
-        let mut errors: Vec<buck2_error::Error> = Vec::new();
-
-        while let Some(res) = tokio::task::unconstrained(futs.next()).await {
-            match res {
-                Ok(artifact) => {
-                    let outputs = pending_streaming.next_outputs(&artifact);
-                    for output_msg in outputs {
-                        output.write_all(&output_msg).unwrap_or_else(|e| {
-                            errors.push(e.into());
-                        });
-                    }
-                    output.flush().unwrap_or_else(|e| {
-                        errors.push(e.into());
-                    });
-                }
-                Err(e) => errors.push(e),
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        drive_materializations(futs, &mut pending_streaming, output, self.fail_fast()).await
     }
 
     /// Output the outputs from BxlResult to stdout and stderr
@@ -582,6 +579,46 @@ pub(crate) fn parse_bxl_label_from_cli(
     })
 }
 
+async fn drive_materializations<S>(
+    mut stream: S,
+    pending_streaming: &mut PendingStreaming,
+    output: &mut (impl Write + Send),
+    fail_fast: bool,
+) -> Result<(), Vec<buck2_error::Error>>
+where
+    S: Stream<Item = buck2_error::Result<ArtifactGroup>> + Unpin,
+{
+    let mut errors: Vec<buck2_error::Error> = Vec::new();
+
+    while let Some(res) = tokio::task::unconstrained(stream.next()).await {
+        match res {
+            Ok(artifact) => {
+                let outputs = pending_streaming.next_outputs(&artifact);
+                for output_msg in outputs {
+                    output.write_all(&output_msg).unwrap_or_else(|e| {
+                        errors.push(e.into());
+                    });
+                }
+                output.flush().unwrap_or_else(|e| {
+                    errors.push(e.into());
+                });
+            }
+            Err(e) => {
+                errors.push(e);
+                if fail_fast {
+                    break;
+                }
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 #[derive(Debug)]
 struct PendingStreaming {
     indexes: BuckMutMap<ArtifactGroup, Vec<Arc<Mutex<PendingStreamingOutput>>>>,
@@ -633,7 +670,14 @@ mod tests {
     use buck2_artifact::artifact::build_artifact::BuildArtifact;
     use buck2_core::configuration::data::ConfigurationData;
     use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
+    use buck2_data::ErrorReport;
+    use buck2_data::action_graph_footer::Incomplete;
+    use buck2_error::ErrorTag;
+    use buck2_error::buck2_error;
     use buck2_hash::BuckMutInsertionSet;
+    use futures::FutureExt;
+    use futures::future;
+    use futures::future::BoxFuture;
 
     use super::*;
 
@@ -696,5 +740,79 @@ mod tests {
         // Triggering the same artifact again should produce no additional output.
         let empty_result = pending_streaming.next_outputs(&a2);
         assert_eq!(empty_result, Vec::<Vec<u8>>::new());
+    }
+
+    #[tokio::test]
+    async fn test_drive_materializations_fail_fast_stops_on_first_error() {
+        let futs: FuturesUnordered<BoxFuture<'static, buck2_error::Result<ArtifactGroup>>> =
+            FuturesUnordered::new();
+        futs.push(future::ready(Err(buck2_error!(ErrorTag::Input, "fast error"))).boxed());
+        futs.push(future::pending().boxed());
+
+        let mut pending = PendingStreaming::new(std::iter::empty());
+        let mut out = Vec::new();
+        let errors = drive_materializations(futs, &mut pending, &mut out, true)
+            .await
+            .expect_err("fail-fast should return the first error without waiting on pending work");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].to_string().contains("fast error"));
+    }
+
+    #[tokio::test]
+    async fn test_drive_materializations_collects_all_errors_without_fail_fast() {
+        let futs: FuturesUnordered<BoxFuture<'static, buck2_error::Result<ArtifactGroup>>> =
+            FuturesUnordered::new();
+        futs.push(future::ready(Err(buck2_error!(ErrorTag::Input, "first error"))).boxed());
+        futs.push(future::ready(Err(buck2_error!(ErrorTag::Input, "second error"))).boxed());
+
+        let mut pending = PendingStreaming::new(std::iter::empty());
+        let mut out = Vec::new();
+        let errors = drive_materializations(futs, &mut pending, &mut out, false)
+            .await
+            .expect_err("should collect all materialization errors");
+        assert_eq!(errors.len(), 2);
+    }
+
+    #[test]
+    fn test_bxl_key_distinguishes_fail_fast() {
+        let label = BxlFunctionLabel {
+            bxl_path: BxlFilePath::testing_new("cell", "dir/test.bxl"),
+            name: "main".to_owned(),
+        };
+        let args = Arc::new(BuckFixedInsertionMap::new());
+        let global_cfg_options = GlobalCfgOptions::default();
+
+        let key_default = BxlKey::new(
+            label.clone(),
+            args.dupe(),
+            false,
+            false,
+            global_cfg_options.dupe(),
+        );
+        let key_fail_fast = BxlKey::new(label, args, false, true, global_cfg_options);
+
+        assert!(!key_default.fail_fast());
+        assert!(key_fail_fast.fail_fast());
+        assert_ne!(key_default, key_fail_fast);
+    }
+
+    #[test]
+    fn test_bxl_graph_incomplete_marks_fail_fast() {
+        let ok_response = BxlResponse::default();
+        assert_eq!(bxl_graph_incomplete(&ok_response, false), None);
+        assert_eq!(bxl_graph_incomplete(&ok_response, true), None);
+
+        let err_response = BxlResponse {
+            errors: vec![ErrorReport::default()],
+            ..Default::default()
+        };
+        assert_eq!(
+            bxl_graph_incomplete(&err_response, false),
+            Some(Incomplete::BuildFailed)
+        );
+        assert_eq!(
+            bxl_graph_incomplete(&err_response, true),
+            Some(Incomplete::FailFast)
+        );
     }
 }

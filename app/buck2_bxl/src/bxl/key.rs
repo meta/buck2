@@ -62,12 +62,14 @@ impl BxlKey {
         spec: BxlFunctionLabel,
         bxl_args: Arc<BuckFixedInsertionMap<String, CliArgValue>>,
         force_print_stacktrace: bool,
+        fail_fast: bool,
         global_cfg_options: GlobalCfgOptions,
     ) -> Self {
         Self(Arc::new(BxlKeyData {
             spec,
             bxl_args,
             force_print_stacktrace,
+            fail_fast,
             global_cfg_options,
         }))
     }
@@ -115,6 +117,10 @@ impl BxlKey {
         self.0.force_print_stacktrace
     }
 
+    pub(crate) fn fail_fast(&self) -> bool {
+        self.0.fail_fast
+    }
+
     pub(crate) fn as_starlark_eval_kind(&self) -> StarlarkEvalKind {
         StarlarkEvalKind::Bxl(self.0.dupe())
     }
@@ -142,6 +148,9 @@ struct BxlKeyData {
     /// better to put this on the `UserComputationData` instead, to keep this from invalidating the
     /// dice node. A bit hard to wire up though, so just leave it here for now.
     force_print_stacktrace: bool,
+    /// Stops `ctx.build()` on the first build failure. Part of the key because a fail-fast build
+    /// can return a partial `BxlResult` that must not be reused by a non-fail-fast invocation.
+    fail_fast: bool,
     global_cfg_options: GlobalCfgOptions,
 }
 

@@ -257,6 +257,7 @@ async fn eval_bxl_for_anon_target_inner(
         bxl_spec,
         Arc::new(BuckFixedInsertionMap::new()),
         false,
+        false,
         global_cfg_options,
     );
     let bxl_ctx_core_data = BxlContextCoreData::new(bxl_key.dupe(), dice).await?;

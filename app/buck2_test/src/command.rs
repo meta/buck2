@@ -25,6 +25,7 @@ use buck2_build_api::build::BuildEventConsumer;
 use buck2_build_api::build::BuildTargetResult;
 use buck2_build_api::build::BuildTargetResultBuilder;
 use buck2_build_api::build::ConfiguredBuildEventVariant;
+use buck2_build_api::build::FailFastState;
 use buck2_build_api::build::ProvidersToBuild;
 use buck2_build_api::build::build_configured_label;
 use buck2_build_api::build::build_report::build_report_opts;
@@ -371,19 +372,31 @@ impl ServerCommandTemplate for TestServerCommand {
     }
 }
 
+fn test_graph_incomplete(
+    response: &TestResponse,
+    fail_fast: bool,
+) -> Option<buck2_data::action_graph_footer::Incomplete> {
+    // Test failures don't make the graph incomplete; build errors do.
+    (!response.build_errors.is_empty()).then_some(if fail_fast {
+        buck2_data::action_graph_footer::Incomplete::FailFast
+    } else {
+        buck2_data::action_graph_footer::Incomplete::BuildFailed
+    })
+}
+
 async fn test(
     server_ctx: &dyn ServerCommandContextTrait,
     ctx: DiceTransaction,
     request: &TestRequest,
 ) -> buck2_error::Result<TestResponse> {
+    let fail_fast = request
+        .build_opts
+        .as_ref()
+        .is_some_and(|opts| opts.fail_fast);
     with_graph_recording(
         ctx.dupe(),
         test_inner(server_ctx, ctx, request),
-        |response| {
-            // Test failures don't make the graph incomplete; build errors do.
-            (!response.build_errors.is_empty())
-                .then_some(buck2_data::action_graph_footer::Incomplete::BuildFailed)
-        },
+        |response| test_graph_incomplete(response, fail_fast),
     )
     .await
 }
@@ -393,8 +406,6 @@ async fn test_inner(
     ctx: DiceTransaction,
     request: &TestRequest,
 ) -> buck2_error::Result<TestResponse> {
-    // TODO (torozco): Should the --fail-fast flag work here?
-
     let cwd = server_ctx.working_dir();
     let cell_resolver = ctx.ctx().get_cell_resolver().await?;
     let working_dir_cell = cell_resolver.find(cwd);
@@ -578,6 +589,7 @@ async fn test_inner(
         working_dir_cell,
         build_opts.skip_incompatible_targets,
         MissingTargetBehavior::from_skip(build_opts.skip_missing_targets),
+        build_opts.fail_fast,
         timeout,
         request.ignore_tests_attribute,
         build_default_info,
@@ -736,6 +748,7 @@ async fn test_targets(
     working_dir_cell: CellName,
     skip_incompatible_targets: bool,
     missing_target_behavior: MissingTargetBehavior,
+    fail_fast: bool,
     timeout: Option<Duration>,
     ignore_tests_attribute: bool,
     build_default_info: bool,
@@ -747,7 +760,7 @@ async fn test_targets(
 ) -> buck2_error::Result<TestOutcome> {
     let session = Arc::new(session);
 
-    let (mut liveliness_observer, _guard) = LivelinessGuard::create();
+    let (mut liveliness_observer, liveliness_guard) = LivelinessGuard::create();
     let timeout_observer = timeout.map(|timeout| {
         Arc::new(TimeoutLivelinessObserver::new(timeout)) as Arc<dyn LivelinessObserver>
     });
@@ -825,6 +838,7 @@ async fn test_targets(
 
                 // Keep wrapper alive for the lifetime of the executor to ensure it stays registered.
                 let _test_executor_wrapper = test_executor_wrapper;
+                let mut liveliness_guard = Some(liveliness_guard);
 
                 let orchestrator = BuckTestOrchestrator::new(
                     ctx.dupe(),
@@ -858,6 +872,7 @@ async fn test_targets(
                         internal_test_timeout,
                         internal_runner_config: &internal_runner_config,
                         missing_target_behavior,
+                        fail_fast,
                         ignore_tests_attribute,
                         build_default_info,
                         build_run_info,
@@ -887,12 +902,18 @@ async fn test_targets(
 
                 // Extract data from driver before dropping it so we can
                 // release the internal runner's sender clones.
+                let stopped_by_fail_fast = driver.stopped_by_fail_fast;
+                if stopped_by_fail_fast {
+                    // Cancel any tests already dispatched to the executor so we exit promptly.
+                    liveliness_guard.take();
+                }
                 let error_target_result = driver.errors.build();
                 let first_internal_error = driver.first_internal_error.take();
                 let mut build_target_result =
                     std::mem::replace(&mut driver.build_target_result, BuildTargetResult::new());
-                // A run cancelled while targets were still being built has no build outcome.
-                if driver.pending_build_work == 0 {
+                // A run cancelled while targets were still being built has no build outcome,
+                // unless it stopped because of a `--fail-fast` build failure.
+                if driver.pending_build_work == 0 || stopped_by_fail_fast {
                     send_build_phase_end(
                         ctx.per_transaction_data().get_dispatcher(),
                         driver.build_phase_end,
@@ -936,6 +957,7 @@ async fn test_targets(
                     .shutdown()
                     .await
                     .buck_error_context("Failed to shutdown orchestrator")?;
+                drop(liveliness_guard);
 
                 let local_resource_registry = ctx.ctx().get_local_resource_registry()?;
 
@@ -1049,6 +1071,7 @@ struct TestDriverState<'a, 'e> {
     internal_test_timeout: Duration,
     internal_runner_config: &'a InternalRunnerConfig,
     missing_target_behavior: MissingTargetBehavior,
+    fail_fast: bool,
     ignore_tests_attribute: bool,
     build_default_info: bool,
     build_run_info: bool,
@@ -1080,6 +1103,7 @@ struct TestDriver<'a, 'e> {
     first_internal_error: Option<buck2_error::Error>,
     build_target_result: BuildTargetResult,
     streaming_build_result_tx: Option<UnboundedSender<BuildTargetResult>>,
+    stopped_by_fail_fast: bool,
 }
 
 impl<'a, 'e> TestDriver<'a, 'e> {
@@ -1101,6 +1125,7 @@ impl<'a, 'e> TestDriver<'a, 'e> {
             first_internal_error: None,
             build_target_result: BuildTargetResult::new(),
             streaming_build_result_tx,
+            stopped_by_fail_fast: false,
         }
     }
 
@@ -1190,6 +1215,7 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                                 oncall,
                                 tenting_acl_names,
                             } => {
+                                let build_failed = build_target_result.build_failed;
                                 self.test_target(
                                     label,
                                     modifiers,
@@ -1199,22 +1225,37 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                                     oncall,
                                     tenting_acl_names,
                                 );
+                                if self.state.fail_fast && build_failed {
+                                    self.stopped_by_fail_fast = true;
+                                    return;
+                                }
                             }
-                            TestDriverTask::RecordErrors { events } => self.record_errors(events),
+                            TestDriverTask::RecordErrors { events } => {
+                                if self.record_errors(events) {
+                                    self.stopped_by_fail_fast = true;
+                                    return;
+                                }
+                            }
                         }
                     }
                 }
-                ControlFlow::Break(events) => self.record_errors(events),
+                ControlFlow::Break(events) => {
+                    if self.record_errors(events) {
+                        self.stopped_by_fail_fast = true;
+                        return;
+                    }
+                }
             }
         }
     }
 
-    fn record_errors(&mut self, events: Vec<BuildEvent>) {
-        for event in events {
-            if let Err(e) = self.errors.event(event) {
-                self.first_internal_error.get_or_insert(e);
-            }
-        }
+    fn record_errors(&mut self, events: Vec<BuildEvent>) -> bool {
+        record_build_events(
+            &mut self.errors,
+            &mut self.first_internal_error,
+            events,
+            self.state.fail_fast,
+        )
     }
 
     fn interpret_targets(
@@ -1532,6 +1573,7 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                             modifiers_dupe,
                             state.build_default_info,
                             state.build_run_info,
+                            state.fail_fast,
                             streaming_build_result_tx,
                             state.build_start,
                             state.graph_properties,
@@ -1612,6 +1654,28 @@ impl<'a, 'e> TestDriver<'a, 'e> {
     }
 }
 
+/// Records build events into `errors` and returns whether `--fail-fast` should stop the run.
+fn record_build_events(
+    errors: &mut BuildTargetResultBuilder,
+    first_internal_error: &mut Option<buck2_error::Error>,
+    events: Vec<BuildEvent>,
+    fail_fast: bool,
+) -> bool {
+    let mut should_stop = false;
+    for event in events {
+        match errors.event(event) {
+            Ok(FailFastState::Breakpoint(_)) if fail_fast => {
+                should_stop = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                first_internal_error.get_or_insert(e);
+            }
+        }
+    }
+    should_stop
+}
+
 async fn build_target_result(
     ctx: LinearRecomputeDiceComputations<'_, '_>,
     label_filtering: &TestLabelFiltering,
@@ -1619,6 +1683,7 @@ async fn build_target_result(
     modifiers: Modifiers,
     build_default_info: bool,
     build_run_info: bool,
+    fail_fast: bool,
     streaming_build_result_tx: Option<UnboundedSender<BuildTargetResult>>,
     build_start: Instant,
     graph_properties: GraphPropertiesOptions,
@@ -1667,7 +1732,7 @@ async fn build_target_result(
         ConfiguredBuildEventVariant::MapModifiers { modifiers },
     ));
     let build_target_result = result_builder
-        .wait_for(false, async {
+        .wait_for(fail_fast, async {
             build_configured_label(
                 &consumer,
                 ctx,
@@ -2178,15 +2243,34 @@ fn executor_termination_error(output: &ExecutorOutput) -> Option<buck2_error::Er
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use buck2_build_api::build::BuildEvent;
+    use buck2_build_api::build::BuildTargetResultBuilder;
+    use buck2_build_api::build::ConfiguredBuildEventVariant;
     use buck2_cli_proto::RepresentativeConfigFlag;
+    use buck2_cli_proto::TestResponse;
     use buck2_cli_proto::representative_config_flag;
+    use buck2_core::configuration::data::ConfigurationData;
+    use buck2_core::pattern::pattern::Modifiers;
+    use buck2_core::provider::label::ConfiguredProvidersLabel;
+    use buck2_core::provider::label::ProvidersName;
+    use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
     use buck2_data::AgentContextEntry;
+    use buck2_data::ErrorReport;
+    use buck2_data::action_graph_footer::Incomplete;
+    use buck2_error::ErrorTag;
+    use buck2_error::buck2_error;
+    use dupe::Dupe;
 
     use crate::command::InternalRunnerConfig;
     use crate::command::TestLabelFiltering;
     use crate::command::ai_agent_tpx_args;
+    use crate::command::create_and_map_configured_build_error;
     use crate::command::executor_termination_error;
     use crate::command::generate_config_entry_args;
+    use crate::command::record_build_events;
+    use crate::command::test_graph_incomplete;
     use crate::executor_launcher::ExecutorOutput;
 
     fn executor_output(
@@ -2598,5 +2682,102 @@ mod tests {
     fn internal_runner_config_empty_string_disables() {
         let config = InternalRunnerConfig::parse(Some(""));
         assert!(!config.should_use("rust"));
+    }
+
+    #[test]
+    fn test_record_build_events_stops_on_configured_error_when_fail_fast() {
+        let label = ConfiguredProvidersLabel::new(
+            ConfiguredTargetLabel::testing_parse("root//pkg:a", ConfigurationData::testing_new()),
+            ProvidersName::Default,
+        );
+        let events = create_and_map_configured_build_error(
+            label.dupe(),
+            buck2_error!(ErrorTag::Input, "analysis failed"),
+            Modifiers::new(None),
+        );
+
+        let mut builder = BuildTargetResultBuilder::new(None, Instant::now());
+        let mut internal_err = None;
+        assert!(record_build_events(
+            &mut builder,
+            &mut internal_err,
+            events,
+            true
+        ));
+        assert!(internal_err.is_none());
+
+        let result = builder.build();
+        assert!(result.build_failed);
+        assert!(result.configured.contains_key(&label));
+        assert!(result.configured_to_pattern_modifiers.contains_key(&label));
+    }
+
+    #[test]
+    fn test_record_build_events_does_not_stop_without_fail_fast() {
+        let label = ConfiguredProvidersLabel::new(
+            ConfiguredTargetLabel::testing_parse("root//pkg:a", ConfigurationData::testing_new()),
+            ProvidersName::Default,
+        );
+        let events = create_and_map_configured_build_error(
+            label,
+            buck2_error!(ErrorTag::Input, "analysis failed"),
+            Modifiers::new(None),
+        );
+
+        let mut builder = BuildTargetResultBuilder::new(None, Instant::now());
+        let mut internal_err = None;
+        assert!(!record_build_events(
+            &mut builder,
+            &mut internal_err,
+            events,
+            false
+        ));
+        assert!(internal_err.is_none());
+        assert!(builder.build().build_failed);
+    }
+
+    #[test]
+    fn test_record_build_events_ignores_non_error_events_for_fail_fast() {
+        let label = ConfiguredProvidersLabel::new(
+            ConfiguredTargetLabel::testing_parse("root//pkg:a", ConfigurationData::testing_new()),
+            ProvidersName::Default,
+        );
+        let events = vec![BuildEvent::new_configured(
+            label,
+            ConfiguredBuildEventVariant::MapModifiers {
+                modifiers: Modifiers::new(None),
+            },
+        )];
+
+        let mut builder = BuildTargetResultBuilder::new(None, Instant::now());
+        let mut internal_err = None;
+        assert!(!record_build_events(
+            &mut builder,
+            &mut internal_err,
+            events,
+            true
+        ));
+        assert!(internal_err.is_none());
+        assert!(!builder.build().build_failed);
+    }
+
+    #[test]
+    fn test_graph_incomplete_marks_fail_fast() {
+        let ok_response = TestResponse::default();
+        assert_eq!(test_graph_incomplete(&ok_response, false), None);
+        assert_eq!(test_graph_incomplete(&ok_response, true), None);
+
+        let err_response = TestResponse {
+            build_errors: vec![ErrorReport::default()],
+            ..Default::default()
+        };
+        assert_eq!(
+            test_graph_incomplete(&err_response, false),
+            Some(Incomplete::BuildFailed)
+        );
+        assert_eq!(
+            test_graph_incomplete(&err_response, true),
+            Some(Incomplete::FailFast)
+        );
     }
 }

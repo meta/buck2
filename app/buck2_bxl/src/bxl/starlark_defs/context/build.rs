@@ -185,8 +185,7 @@ pub(crate) fn build<'v>(
                     AsyncBuildTargetResultBuilder::new(None, std::time::Instant::now());
                 result_builder
                     .wait_for(
-                        // TODO (torozco): support --fail-fast in BXL.
-                        false,
+                        ctx.key().fail_fast(),
                         dice.compute_join(
                             build_spec.labels().unique().collect::<Vec<_>>(),
                             async |ctx, target| {

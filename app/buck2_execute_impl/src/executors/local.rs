@@ -1318,7 +1318,7 @@ impl LocalExecutor {
         // The run writes its previous outputs in place, which the store may hold by hardlink
         // and the core may have made read-only.
         self.materializer
-            .make_outputs_writable(output_paths(&self.artifact_fs, request)?)
+            .make_outputs_writable(lease, output_paths(&self.artifact_fs, request)?)
             .await
     }
 

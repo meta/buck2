@@ -890,8 +890,17 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
 
     async fn make_outputs_writable(
         &self,
+        lease: &WriteLease,
         paths: Vec<ProjectRelativePathBuf>,
     ) -> buck2_error::Result<()> {
+        let roots = self.roots_of(lease)?;
+        for path in &paths {
+            if !roots.at(path).is_some_and(RootGuard::holds_for_writing) {
+                return Err(internal_error!(
+                    "`{path}` is made writable without a write lease over it"
+                ));
+            }
+        }
         let fs = self.io.fs().dupe();
         self.blocking_executor
             .execute_io_inline(move || make_output_paths_writable(&fs, &paths))

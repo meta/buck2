@@ -327,9 +327,7 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
     ) -> buck2_error::Result<HeldContent>;
 
     /// Prevent background cleanup until the returned guard is dropped.
-    async fn prevent_background_cleanup(&self) -> MaterializerBackgroundCleanupGuard {
-        MaterializerBackgroundCleanupGuard::new(())
-    }
+    async fn prevent_background_cleanup(&self) -> MaterializerBackgroundCleanupGuard;
 
     /// Reports content the caller put on disk at the paths of `artifacts`, which it holds
     /// `lease` for. From then on the content is the artifact at each path.
@@ -361,9 +359,10 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
     /// Makes every file under `paths` one the caller may write in place, for an incremental
     /// action's previous outputs: an inode of its own, since the `BlobStore` may hold the same
     /// file by link, and its owner's write permission, which tracked files lose under
-    /// `buck2.readonly_outputs`. Called under the write lease the caller holds over `paths`.
+    /// `buck2.readonly_outputs`. `lease` holds each of `paths` for writing.
     async fn make_outputs_writable(
         &self,
+        lease: &WriteLease,
         paths: Vec<ProjectRelativePathBuf>,
     ) -> buck2_error::Result<()>;
 

@@ -272,7 +272,7 @@ def _generate_build_info(
 
     ctx.actions.run(
         cmd_args(
-            tool,
+            fat_tool if fat_tool != None else tool,
             "--input-json",
             data.json,
             "--output-source",
@@ -280,6 +280,12 @@ def _generate_build_info(
         ),
         category = "generate_build_info_source",
         identifier = output_suffix.removeprefix("-") if output_suffix else None,
+        # Same generator as generate_build_info_json, in its fat-configured
+        # form (`fat_tool`): it only transforms the JSON into a C source
+        # file, so it can run on the fat exec group when the target opted
+        # into one. The fat tool is what makes this safe — routing the
+        # default-configured tool here would fail on aarch64 fat workers.
+        exec_group = MultiArchFatCompile if fat_tool != None else None,
     )
 
     json_linker_flags = (

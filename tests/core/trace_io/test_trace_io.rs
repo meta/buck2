@@ -404,7 +404,10 @@ async fn test_fake_offline_http_archive_uses_offline_cache(buck: &Buck) -> anyho
         "--no-remote-cache",
         "--local-only",
     ]);
-    buck.build(&args).await?;
+    // An offline build has no CAS to download from: the output is the offline cache's.
+    buck.build(&args)
+        .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
+        .await?;
     assert!(
         http_download_path.exists(),
         "http download output path should exist"
@@ -484,6 +487,7 @@ async fn test_fake_offline_cas_artifact_uses_offline_cache(buck: &Buck) -> anyho
 
     buck.kill().await?;
 
+    // An offline build has no CAS to download from: the output is the offline cache's.
     buck.build(&[
         target,
         "--config",
@@ -491,6 +495,7 @@ async fn test_fake_offline_cas_artifact_uses_offline_cache(buck: &Buck) -> anyho
         "--no-remote-cache",
         "--local-only",
     ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
     .await?;
     assert!(
         cas_download_path.exists(),
@@ -638,7 +643,8 @@ async fn test_run_action_with_allow_offline_output_cache(buck: &Buck) -> anyhow:
 
     buck.kill().await?;
 
-    // Rebuild with offline cache enabled.
+    // Rebuild with offline cache enabled. An offline build has no CAS to download from: the
+    // output is the offline cache's.
     buck.build(&[
         target,
         "--config",
@@ -646,6 +652,7 @@ async fn test_run_action_with_allow_offline_output_cache(buck: &Buck) -> anyhow:
         "--no-remote-cache",
         "--local-only",
     ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
     .await?;
     assert!(output_path.exists(), "action output path should exist");
     Ok(())
@@ -731,7 +738,8 @@ async fn test_genrule_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Re
 
     buck.kill().await?;
 
-    // Rebuild with offline cache enabled.
+    // Rebuild with offline cache enabled. An offline build has no CAS to download from: the
+    // output is the offline cache's.
     buck.build(&[
         target,
         "--config",
@@ -739,6 +747,7 @@ async fn test_genrule_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Re
         "--no-remote-cache",
         "--local-only",
     ])
+    .env("BUCK2_TEST_FAIL_RE_DOWNLOADS", "true")
     .await?;
     assert!(output_path.exists(), "genrule output path should exist");
     Ok(())

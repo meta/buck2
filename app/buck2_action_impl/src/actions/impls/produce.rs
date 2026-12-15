@@ -22,7 +22,6 @@ use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::actions::execute::action_executor::ActionExecutionKind;
 use buck2_build_api::actions::impls::write_action_cache_stats::WRITE_ACTION_CACHE_STATS;
 use buck2_build_api::actions::impls::write_action_cache_stats::WriteActionCacheStats;
-use buck2_common::cas_digest::CasDigestConfig;
 use buck2_common::file_ops::metadata::FileDigest;
 use buck2_common::file_ops::metadata::FileDigestConfig;
 use buck2_common::file_ops::metadata::FileMetadata;
@@ -222,11 +221,22 @@ async fn copy_here(
         value,
         executable_bit_override,
     } = copy;
-    let (fs, entry, config) = (
-        ctx.fs().fs().dupe(),
-        value.entry().dupe(),
-        ctx.digest_config().cas_digest_config(),
-    );
+    let config = FileDigestConfig::source(ctx.digest_config().cas_digest_config());
+    copy_untracked(ctx, src, dest, value, executable_bit_override, config).await
+}
+
+/// `value` at `dest`, found there or copied from `src`, which holds it and which the
+/// materializer does not track: a source, or the offline cache. `config` is what hashed `value`
+/// from `src`.
+pub(crate) async fn copy_untracked(
+    ctx: &dyn ActionExecutionCtx,
+    src: ProjectRelativePathBuf,
+    dest: ProjectRelativePathBuf,
+    value: ArtifactValue,
+    executable_bit_override: Option<bool>,
+    config: FileDigestConfig,
+) -> buck2_error::Result<Produced> {
+    let (fs, entry) = (ctx.fs().fs().dupe(), value.entry().dupe());
     let make_at = dest.clone();
     produce_locally(
         ctx.materializer(),
@@ -238,7 +248,7 @@ async fn copy_here(
     .await
 }
 
-/// Copies the source entry at `src` to `dest`, the whole of it, with each file's content checked
+/// Copies the entry at `src` to `dest`, the whole of it, with each file's content checked
 /// against the digest the value claims: a source file the user changed since it was hashed fails
 /// the copy, and the action runs again on the file watcher's invalidation.
 fn copy_entry(
@@ -247,7 +257,7 @@ fn copy_entry(
     dest: &ProjectRelativePath,
     entry: &ActionDirectoryEntry<ActionSharedDirectory>,
     executable_bit_override: Option<bool>,
-    config: CasDigestConfig,
+    config: FileDigestConfig,
 ) -> buck2_error::Result<()> {
     cleanup_path(fs, dest)?;
     let (src, dest) = (fs.resolve(src), fs.resolve(dest));
@@ -262,11 +272,11 @@ fn copy_entry(
             DirectoryEntry::Dir(_) => fs_util::create_dir_all(&to)?,
             DirectoryEntry::Leaf(ActionDirectoryMember::File(file)) => {
                 fs_util::reflink_or_copy(&from, &to).categorize_internal()?;
-                let found = FileDigest::from_file(&to, FileDigestConfig::source(config))?;
+                let found = FileDigest::from_file(&to, config)?;
                 if &found != file.digest.data() {
                     return Err(buck2_error::buck2_error!(
                         buck2_error::ErrorTag::Input,
-                        "Source file `{from}` changed while it was being copied: expected {}, found {found}",
+                        "`{from}` changed while it was being copied: expected {}, found {found}",
                         file.digest.data()
                     ));
                 }

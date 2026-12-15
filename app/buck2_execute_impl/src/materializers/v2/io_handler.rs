@@ -70,14 +70,16 @@ pub struct DefaultIoHandler {
     io_executor: Arc<dyn BlockingExecutor>,
 }
 
+/// The IO of a materializer without a CAS, for tests: directories and symlinks are made, a file
+/// that would have to be downloaded fails its request, and so does an upload.
 #[derive(Allocative)]
-pub struct NoDiskIoHandler {
+pub struct NoCasIoHandler {
     fs: ProjectRoot,
     digest_config: DigestConfig,
     buck_out_path: ProjectRelativePathBuf,
 }
 
-impl NoDiskIoHandler {
+impl NoCasIoHandler {
     pub fn new(
         fs: ProjectRoot,
         digest_config: DigestConfig,
@@ -385,36 +387,48 @@ impl IoHandler for DefaultIoHandler {
 }
 
 #[async_trait]
-impl IoHandler for NoDiskIoHandler {
+impl IoHandler for NoCasIoHandler {
     async fn clean_invalidated_path<'a>(
         self: &Arc<Self>,
-        _request: CleanInvalidatedPathRequest,
+        request: CleanInvalidatedPathRequest,
         _cancellations: &'a CancellationContext,
     ) -> buck2_error::Result<()> {
-        Ok(())
+        Box::new(request).execute(&self.fs)
     }
 
     async fn materialize_entry(
         self: &Arc<Self>,
-        _path: ProjectRelativePathBuf,
+        path: ProjectRelativePathBuf,
         _info: Arc<CasDownloadInfo>,
-        _entry: ActionDirectoryEntry<ActionSharedDirectory>,
-        _plan: Option<Arc<PlannedRoots>>,
+        entry: ActionDirectoryEntry<ActionSharedDirectory>,
+        plan: Option<Arc<PlannedRoots>>,
         _event_dispatcher: EventDispatcher,
         _cancellations: &CancellationContext,
     ) -> Result<(), MaterializeEntryError> {
+        let mut walk = unordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
+        while let Some((_, entry)) = walk.next() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::File(file)) = entry {
+                return Err(buck2_error::buck2_error!(
+                    ErrorTag::Tier0,
+                    "`{path}` needs `{}` downloaded, and this materializer has no CAS",
+                    file.digest
+                )
+                .into());
+            }
+        }
+        Box::new(MaterializeTreeStructure { path, entry, plan }).execute(&self.fs)?;
         Ok(())
     }
 
     async fn upload_materialized_artifact(
         self: &Arc<Self>,
-        _path: ProjectRelativePathBuf,
+        path: ProjectRelativePathBuf,
         _entry: ActionDirectoryEntry<ActionSharedDirectory>,
         _info: Arc<CasDownloadInfo>,
     ) -> buck2_error::Result<()> {
         Err(buck2_error::buck2_error!(
             ErrorTag::Tier0,
-            "No-disk materializers cannot upload artifacts"
+            "`{path}` cannot be uploaded: this materializer has no CAS"
         ))
     }
 
@@ -434,7 +448,7 @@ impl IoHandler for NoDiskIoHandler {
     }
 
     fn re_client_manager(&self) -> &Arc<ReConnectionManager> {
-        panic!("No-disk materializers do not have an RE client")
+        panic!("This materializer has no CAS")
     }
 
     fn fs(&self) -> &ProjectRoot {

@@ -132,7 +132,7 @@ use crate::materializers::v2::entry::artifact_metadata_matches_entry;
 use crate::materializers::v2::index::DigestIndex;
 use crate::materializers::v2::io_handler::DefaultIoHandler;
 use crate::materializers::v2::io_handler::IoHandler;
-use crate::materializers::v2::io_handler::NoDiskIoHandler;
+use crate::materializers::v2::io_handler::NoCasIoHandler;
 use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::materializers::v2::symlink_targets::PlannedRoots;
 use crate::materializers::v2::symlink_targets::Root;
@@ -217,7 +217,7 @@ impl DiskStateMaterializer<DefaultIoHandler> {
     }
 }
 
-impl DiskStateMaterializer<NoDiskIoHandler> {
+impl DiskStateMaterializer<NoCasIoHandler> {
     /// A materializer for the tests of what uses one: nothing persisted, a store of its own with
     /// its stash under `fs`, and no CAS to download from. Must be called from within a tokio
     /// runtime.
@@ -233,7 +233,7 @@ impl DiskStateMaterializer<NoDiskIoHandler> {
             blocking_executor.dupe(),
         );
         Self::new_with_io(
-            Arc::new(NoDiskIoHandler::new(
+            Arc::new(NoCasIoHandler::new(
                 fs,
                 DigestConfig::testing_default(),
                 buck_out_path,

@@ -140,6 +140,7 @@ load(
 )
 load("@prelude//xplugins:debug_artifacts.bzl", "xplugins_get_debug_artifacts_info")
 load("@prelude//xplugins:utils.bzl", "get_xplugins_usage_info")
+load("@prelude//xplugins:validation.bzl", "xplugins_func_definition_validation_spec")
 load(":archive.bzl", "make_archive")
 load(
     ":argsfiles.bzl",
@@ -556,10 +557,6 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
     ):
         for header_map in preprocessor.args.header_maps:
             sub_targets[name] = [DefaultInfo(default_output = header_map)]
-
-    attr_validation_specs = get_attrs_validation_specs(ctx)
-    if attr_validation_specs:
-        providers.append(ValidationInfo(validations = attr_validation_specs))
 
     if compile_pch:
         pch_provider = CPrecompiledHeaderInfo(
@@ -1459,9 +1456,21 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
                 )
             sub_targets["prefer-{}".format(linkage.value)] = linkage_providers
 
+    validation_specs = get_attrs_validation_specs(ctx)
     xplugins_usage_info = get_xplugins_usage_info(ctx.actions, deps_all_non_exported_first)
     if xplugins_usage_info:
         providers.append(xplugins_usage_info)
+        compiled_group = compiled_srcs.pic or compiled_srcs.non_pic
+        definitions = xplugins_func_definition_validation_spec(
+            ctx,
+            deps_all_non_exported_first,
+            compiled_group.objects if compiled_group else [],
+            get_cxx_toolchain_info(ctx),
+        )
+        if definitions:
+            validation_specs.append(definitions)
+    if validation_specs:
+        providers.append(ValidationInfo(validations = validation_specs))
 
     xplugins_debug_info = xplugins_get_debug_artifacts_info(
         ctx,

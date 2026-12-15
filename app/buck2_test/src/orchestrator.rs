@@ -1266,6 +1266,7 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
             self.dice.global_data().get_digest_config(),
             re_use_case,
             output_paths(fs, &execution_request)?,
+            MaterializationPurpose::IntermediateOnly,
         )
         .await?;
 
@@ -1293,6 +1294,7 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
                 self.dice.global_data().get_digest_config(),
                 re_use_case,
                 output_paths(fs, &local_resource_setup_command.execution_request)?,
+                MaterializationPurpose::IntermediateOnly,
             )
             .await?;
             let blocking_executor = self.dice.ctx().get_blocking_executor();

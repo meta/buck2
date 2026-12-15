@@ -18,10 +18,6 @@ use serde_json::Value;
 
 const HASH: &str = r"[0-9a-fA-F]{16}";
 
-// The tests below that check what a failed action's materialization left on disk run without
-// strict leases: those paths are for whoever reads the action error to look at after the command,
-// which no lease covers.
-
 async fn check_materialize_inputs_for_failed_actions(buck: &Buck) -> anyhow::Result<()> {
     let log = buck.log(&["show"]).await?;
 
@@ -144,7 +140,6 @@ async fn check_materialized_outputs_defined_by_run_action(buck: &Buck) -> anyhow
 
 #[buck_test(
     data_dir = "materialize_inputs_for_failed_actions",
-    strict_leases = false,
     meta_only = "remote execution: materializes what failed remote actions used and produced"
 )]
 async fn test_materialize_inputs_for_failed_actions(buck: &Buck) -> anyhow::Result<()> {
@@ -163,7 +158,6 @@ async fn test_materialize_inputs_for_failed_actions(buck: &Buck) -> anyhow::Resu
 
 #[buck_test(
     data_dir = "materialize_inputs_for_failed_actions",
-    strict_leases = false,
     meta_only = "remote execution: materializes what failed remote actions used and produced"
 )]
 async fn test_materialize_inputs_for_failed_actions_content_hash(
@@ -186,7 +180,6 @@ async fn test_materialize_inputs_for_failed_actions_content_hash(
 #[buck_test(
     skip_for_os = ["windows"],
     data_dir = "materialize_outputs_for_failed_actions",
-    strict_leases = false,
     meta_only = "remote execution: materializes what failed remote actions used and produced",
 )]
 async fn test_materialize_outputs_for_failed_actions(buck: &Buck) -> anyhow::Result<()> {
@@ -203,7 +196,6 @@ async fn test_materialize_outputs_for_failed_actions(buck: &Buck) -> anyhow::Res
 #[buck_test(
     skip_for_os = ["windows"],
     data_dir = "materialize_outputs_for_failed_actions",
-    strict_leases = false,
     meta_only = "remote execution: materializes what failed remote actions used and produced",
 )]
 async fn test_materialize_outputs_for_failed_actions_content_hash(
@@ -234,7 +226,6 @@ async fn test_undeclared_outputs_to_materialize_will_fail(buck: &Buck) {
 #[buck_test(
     skip_for_os = ["windows"],
     data_dir = "materialize_outputs_for_failed_actions",
-    strict_leases = false,
     meta_only = "remote execution: materializes what failed remote actions used and produced",
 )]
 async fn test_materialize_outputs_defined_by_run_action(buck: &Buck) -> anyhow::Result<()> {
@@ -247,7 +238,6 @@ async fn test_materialize_outputs_defined_by_run_action(buck: &Buck) -> anyhow::
 #[buck_test(
     skip_for_os = ["windows"],
     data_dir = "materialize_outputs_for_failed_actions",
-    strict_leases = false,
     meta_only = "remote execution: materializes what failed remote actions used and produced",
 )]
 async fn test_materialize_outputs_defined_by_run_action_content_hash(

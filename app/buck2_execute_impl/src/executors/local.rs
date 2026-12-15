@@ -634,6 +634,7 @@ impl LocalExecutor {
                     digest_config,
                     self.invocation_re_use_case,
                     output_paths(&self.artifact_fs, request)?,
+                    MaterializationPurpose::IntermediateOnly,
                 )
                 .await?;
 
@@ -1528,6 +1529,7 @@ pub async fn materialize_inputs(
     digest_config: DigestConfig,
     re_use_case: RemoteExecutorUseCase,
     mut outputs: Vec<ProjectRelativePathBuf>,
+    purpose: MaterializationPurpose,
 ) -> buck2_error::Result<MaterializedInputPaths> {
     let mut artifacts = vec![];
     let mut scratch = ScratchPath(None);
@@ -1607,7 +1609,7 @@ pub async fn materialize_inputs(
         .materialize(MaterializeRequest {
             artifacts,
             outputs,
-            purpose: MaterializationPurpose::IntermediateOnly,
+            purpose,
             re_use_case,
         })
         .await?;

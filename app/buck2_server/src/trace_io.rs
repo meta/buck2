@@ -90,7 +90,7 @@ async fn build_response_with_trace(
         .materialize(MaterializeRequest {
             artifacts,
             outputs: Vec::new(),
-            purpose: MaterializationPurpose::IntermediateOnly,
+            purpose: MaterializationPurpose::FinalOutput { required: true },
             re_use_case,
         })
         .await
@@ -99,7 +99,8 @@ async fn build_response_with_trace(
         result.buck_error_context("Error materializing buck-out paths for trace")?;
     }
     // The entries are read by the offline tooling outside the daemon, after this command has
-    // returned; there is no scope here to hold the lease over.
+    // returned, so they are kept as a build's outputs are; there is no scope here to hold the
+    // lease over.
     drop(response.lease);
 
     let mut entries = provider.trace().project_entries();

@@ -171,6 +171,8 @@ pub async fn download_action_results<'a>(
                         stage: Some(buck2_data::MaterializeFailedInputs {}.into()),
                     },
                     async move {
+                        // Read after the command, by whoever reads the action's error: kept
+                        // as the build's outputs are.
                         match materialize_inputs(
                             artifact_fs,
                             materializer,
@@ -178,6 +180,7 @@ pub async fn download_action_results<'a>(
                             digest_config,
                             invocation_re_use_case,
                             Vec::new(),
+                            MaterializationPurpose::FinalOutput { required: true },
                         )
                         .await
                         {
@@ -292,7 +295,7 @@ async fn materialize_failed_build_outputs(
             .materialize(MaterializeRequest {
                 artifacts,
                 outputs: Vec::new(),
-                purpose: MaterializationPurpose::IntermediateOnly,
+                purpose: MaterializationPurpose::FinalOutput { required: true },
                 re_use_case,
             })
             .await?;
@@ -300,8 +303,9 @@ async fn materialize_failed_build_outputs(
             result?;
         }
         // These are read after the command, by a human or by whatever reads the paths the event
-        // names, which no lease can cover; the error handler reads its outputs under one of its
-        // own (`materialize_outputs_for_error_handler`).
+        // names, which no lease can cover, so they are kept as the build's outputs are; the
+        // error handler reads its outputs under a lease of its own
+        // (`materialize_outputs_for_error_handler`).
         drop(response.lease);
     }
 

@@ -315,11 +315,7 @@ async fn test_symlinks(buck: &Buck, tmp_path: &Path) -> anyhow::Result<()> {
 }
 
 // Validate that manifest includes downloaded http_archive path in buck-out.
-//
-// This test and the ones below that look at offline-cache paths run without strict leases: the
-// export puts those paths on disk for the tooling that archives the cache, and for the offline
-// build, to read after the command, which no lease covers.
-#[buck_test(skip_for_os = ["windows"], strict_leases = false)]
+#[buck_test(skip_for_os = ["windows"])]
 async fn test_includes_http_archive_in_manifest(buck: &Buck) -> anyhow::Result<()> {
     let content = make_zip(&archive_files())?;
     let server = StaticHttpServer::start([("/archive", content.clone())]).await?;
@@ -364,7 +360,6 @@ async fn test_no_tracing_does_not_write_offline_cache_for_http_archive(
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    strict_leases = false,
 )]
 async fn test_fake_offline_http_archive_uses_offline_cache(buck: &Buck) -> anyhow::Result<()> {
     let content = make_zip(&archive_files())?;
@@ -415,7 +410,7 @@ async fn test_fake_offline_http_archive_uses_offline_cache(buck: &Buck) -> anyho
     Ok(())
 }
 
-#[buck_test(skip_for_os = ["windows"], strict_leases = false, meta_only = "BLAKE3-KEYED digests")]
+#[buck_test(skip_for_os = ["windows"], meta_only = "BLAKE3-KEYED digests")]
 async fn test_includes_cas_artifact_in_manifest(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
 
@@ -457,7 +452,6 @@ async fn test_no_tracing_does_not_write_offline_cache_for_cas_artifact(
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    strict_leases = false,
     meta_only = "BLAKE3-KEYED digests",
 )]
 async fn test_fake_offline_cas_artifact_uses_offline_cache(buck: &Buck) -> anyhow::Result<()> {
@@ -613,7 +607,6 @@ async fn test_manifest_lists_are_sorted(buck: &Buck, tmp_path: &Path) -> anyhow:
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    strict_leases = false,
 )]
 async fn test_run_action_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
@@ -681,7 +674,7 @@ async fn test_run_action_without_parameter_does_not_cache(buck: &Buck) -> anyhow
 }
 
 /// Test that cached RunAction outputs appear in trace manifest.
-#[buck_test(skip_for_os = ["windows"], strict_leases = false)]
+#[buck_test(skip_for_os = ["windows"])]
 async fn test_run_action_cache_includes_in_manifest(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
 
@@ -708,7 +701,6 @@ async fn test_run_action_cache_includes_in_manifest(buck: &Buck) -> anyhow::Resu
 #[buck_test(
     skip_for_os = ["windows"],
     extra_buck_config = [("buck2", "sqlite_materializer_state", "false")],
-    strict_leases = false,
 )]
 async fn test_genrule_with_allow_offline_output_cache(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
@@ -775,7 +767,7 @@ async fn test_genrule_without_parameter_does_not_cache(buck: &Buck) -> anyhow::R
 }
 
 /// Test that cached genrule outputs appear in trace manifest.
-#[buck_test(skip_for_os = ["windows"], strict_leases = false)]
+#[buck_test(skip_for_os = ["windows"])]
 async fn test_genrule_cache_includes_in_manifest(buck: &Buck) -> anyhow::Result<()> {
     hg_init(buck.cwd())?;
 

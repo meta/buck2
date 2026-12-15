@@ -8,16 +8,11 @@
  * above-listed licenses.
  */
 
-use std::sync::Arc;
-
 use buck2_common::tenting::TentingStatus;
 use buck2_core::cells::name::CellName;
 use buck2_test_api::data::ConfiguredTarget;
 use buck2_test_api::data::ExternalRunnerSpec;
 use buck2_test_api::data::ExternalRunnerSpecValue;
-use buck2_test_api::protocol::TestExecutor;
-use futures::future::BoxFuture;
-use futures::future::FutureExt;
 use itertools::Itertools;
 
 use crate::interpreter::rule_defs::cmd_args::CommandLineArtifactVisitor;
@@ -34,13 +29,13 @@ pub trait TestProvider<'v> {
 
     fn labels(&self) -> buck2_error::Result<Vec<&'v str>>;
 
-    fn dispatch<'exec>(
+    /// The spec that tells the external test executor how to run this target's tests.
+    fn external_runner_spec(
         &self,
         target: ConfiguredTarget,
-        executor: Arc<dyn TestExecutor + 'exec>,
         working_dir_cell: CellName,
         tenting_acl_names: TentingStatus,
-    ) -> BoxFuture<'exec, buck2_error::Result<()>>;
+    ) -> buck2_error::Result<ExternalRunnerSpec>;
 }
 
 /// Build an `ExternalRunnerSpec` from the common test provider fields.
@@ -135,14 +130,13 @@ impl<'v> TestProvider<'v> for ExternalRunnerTestInfo<'v> {
         ExternalRunnerTestInfo::labels(self).collect()
     }
 
-    fn dispatch<'exec>(
+    fn external_runner_spec(
         &self,
         target: ConfiguredTarget,
-        executor: Arc<dyn TestExecutor + 'exec>,
         working_dir_cell: CellName,
         tenting_acl_names: TentingStatus,
-    ) -> BoxFuture<'exec, buck2_error::Result<()>> {
-        let spec = build_external_runner_spec(
+    ) -> buck2_error::Result<ExternalRunnerSpec> {
+        build_external_runner_spec(
             self.command(),
             self.env().map(|entry| Ok(entry?.0)),
             self.test_type(),
@@ -151,8 +145,7 @@ impl<'v> TestProvider<'v> for ExternalRunnerTestInfo<'v> {
             target,
             working_dir_cell,
             &tenting_acl_names,
-        );
-        async move { executor.external_runner_spec(spec?).await }.boxed()
+        )
     }
 }
 
@@ -168,19 +161,18 @@ impl<'v> TestProvider<'v> for InternalRunnerTestInfo<'v> {
         InternalRunnerTestInfo::labels(self).collect()
     }
 
-    // NOTE: This dispatch() sends the spec to the external test runner (TPX).
+    // NOTE: This spec is for the external test runner (TPX).
     // In practice, test_target() in command.rs intercepts InternalRunnerTestInfo
-    // before dispatch() is called, routing it to the in-process runner instead.
+    // before asking for it, routing it to the in-process runner instead.
     // This impl exists so InternalRunnerTestInfo satisfies the TestProvider
     // trait for contexts that use visit_artifacts() and labels().
-    fn dispatch<'exec>(
+    fn external_runner_spec(
         &self,
         target: ConfiguredTarget,
-        executor: Arc<dyn TestExecutor + 'exec>,
         working_dir_cell: CellName,
         tenting_acl_names: TentingStatus,
-    ) -> BoxFuture<'exec, buck2_error::Result<()>> {
-        let spec = build_external_runner_spec(
+    ) -> buck2_error::Result<ExternalRunnerSpec> {
+        build_external_runner_spec(
             self.command(),
             self.env().map(|entry| Ok(entry?.0)),
             self.test_type(),
@@ -189,8 +181,7 @@ impl<'v> TestProvider<'v> for InternalRunnerTestInfo<'v> {
             target,
             working_dir_cell,
             &tenting_acl_names,
-        );
-        async move { executor.external_runner_spec(spec?).await }.boxed()
+        )
     }
 }
 

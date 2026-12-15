@@ -38,7 +38,6 @@ use buck2_build_api::interpreter::rule_defs::provider::builtin::internal_runner_
 use buck2_build_api::interpreter::rule_defs::provider::builtin::internal_runner_test_info::OwnedInternalRunnerTestInfo;
 use buck2_build_api::interpreter::rule_defs::provider::builtin::run_info::RunInfo;
 use buck2_build_api::interpreter::rule_defs::provider::collection::FrozenProviderCollectionValue;
-use buck2_build_api::interpreter::rule_defs::provider::test_provider::TestProvider;
 use buck2_build_api::interpreter::rule_defs::provider::test_provider::build_external_runner_spec;
 use buck2_build_api::interpreter::rule_defs::provider::test_provider::test_provider_from_collection;
 use buck2_build_api::materialize::MaterializationAndUploadContext;
@@ -106,6 +105,7 @@ use buck2_server_ctx::template::run_server_command;
 use buck2_server_ctx::test_command::TEST_COMMAND;
 use buck2_server_ctx::tpx_experiment_util::get_tpx_experiments;
 use buck2_settings::dice::HasInvocationBuckSettings;
+use buck2_test_api::data::ExternalRunnerSpec;
 use buck2_test_api::data::TestResult;
 use buck2_test_api::data::TestStatus;
 use buck2_test_api::protocol::TestExecutor;
@@ -1587,10 +1587,9 @@ impl<'a, 'e> TestDriver<'a, 'e> {
 
         let state = self.state;
         let fut = async move {
-            if let Err(e) = test_target(
+            let spec = match test_target(
                 label.dupe(),
                 providers,
-                state.test_executor.dupe(),
                 state,
                 state.label_filtering.dupe(),
                 state.cell_resolver,
@@ -1601,6 +1600,21 @@ impl<'a, 'e> TestDriver<'a, 'e> {
                 tenting_acl_names,
             )
             .await
+            {
+                Ok(Some(spec)) => spec,
+                Ok(None) => return ControlFlow::Continue(vec![]),
+                Err(e) => {
+                    return ControlFlow::Break(create_and_map_configured_build_error(
+                        label, e, modifiers,
+                    ));
+                }
+            };
+
+            if let Err(e) = state
+                .test_executor
+                .external_runner_spec(spec)
+                .await
+                .buck_error_context("Failed to notify test executor of a new test")
             {
                 return ControlFlow::Break(create_and_map_configured_build_error(
                     label, e, modifiers,
@@ -1703,10 +1717,11 @@ async fn build_target_result(
     Ok((build_target_result, providers))
 }
 
+/// Runs the target's tests in-process if they go to the internal runner. Otherwise returns the
+/// spec to send to the test executor, or `None` if the target has no tests to run.
 async fn test_target<'a, 'e>(
     target: ConfiguredProvidersLabel,
     providers: FrozenProviderCollectionValue,
-    test_executor: Arc<dyn TestExecutor + 'e>,
     driver_state: TestDriverState<'a, 'e>,
     label_filtering: Arc<TestLabelFiltering>,
     cell_resolver: &CellResolver,
@@ -1715,7 +1730,7 @@ async fn test_target<'a, 'e>(
     test_config_unification_rollout: bool,
     oncall: Option<String>,
     tenting_acl_names: TentingStatus,
-) -> buck2_error::Result<Option<ConfiguredProvidersLabel>> {
+) -> buck2_error::Result<Option<ExternalRunnerSpec>> {
     if label_filtering
         .excluded_targets
         .contains(target.target().unconfigured())
@@ -1807,39 +1822,28 @@ async fn test_target<'a, 'e>(
                 internal_test_timeout,
             )
             .await?;
-            return Ok(Some(target));
+            return Ok(None);
         }
     }
 
-    let fut = match test_provider_from_collection(collection)? {
-        Some(test_info) => {
-            if label_filtering.is_excluded(test_info.labels()?) {
-                return Ok(None);
-            }
-            run_tests(
-                test_executor,
-                target,
-                test_info,
-                driver_state.session,
-                cell_resolver,
-                working_dir_cell,
-                test_config_unification_rollout,
-                oncall,
-                tenting_acl_names,
-            )
-            .map(|l| Some(l).transpose())
-            .left_future()
-        }
-        None => {
-            // not a test
-            future::ready(Ok(None)).right_future()
-        }
+    let Some(test_info) = test_provider_from_collection(collection)? else {
+        // not a test
+        return Ok(None);
     };
+    if label_filtering.is_excluded(test_info.labels()?) {
+        return Ok(None);
+    }
 
-    // NOTE: We produce the future above, then await it here because Module & TestInfo aren't Sync.
-    // That's OK, because we don't need them across an await point, but we do need to structure the
-    // code this way for the compiler to see it.
-    fut.await
+    let handle = build_configured_target_handle(
+        target,
+        driver_state.session,
+        cell_resolver,
+        test_config_unification_rollout,
+        oncall,
+    )?;
+    test_info
+        .external_runner_spec(handle, working_dir_cell, tenting_acl_names)
+        .map(Some)
 }
 
 fn convert_error(build_result: &BuildTargetResult) -> Vec<buck2_error::Error> {
@@ -1857,41 +1861,6 @@ fn convert_error(build_result: &BuildTargetResult) -> Vec<buck2_error::Error> {
     }
 
     errors
-}
-
-fn run_tests<'a, 'b>(
-    test_executor: Arc<dyn TestExecutor + 'a>,
-    providers_label: ConfiguredProvidersLabel,
-    test_info: &'b dyn TestProvider<'b>,
-    session: &'b TestSession,
-    cell_resolver: &'b CellResolver,
-    working_dir_cell: CellName,
-    test_config_unification_rollout: bool,
-    oncall: Option<String>,
-    tenting_acl_names: TentingStatus,
-) -> BoxFuture<'a, buck2_error::Result<ConfiguredProvidersLabel>> {
-    let maybe_handle = build_configured_target_handle(
-        providers_label.dupe(),
-        session,
-        cell_resolver,
-        test_config_unification_rollout,
-        oncall,
-    );
-
-    match maybe_handle {
-        Ok(handle) => {
-            let fut =
-                test_info.dispatch(handle, test_executor, working_dir_cell, tenting_acl_names);
-
-            (async move {
-                fut.await
-                    .buck_error_context("Failed to notify test executor of a new test")?;
-                Ok(providers_label)
-            })
-            .boxed()
-        }
-        Err(err) => future::ready(Err(err)).boxed(),
-    }
 }
 
 // TODO(azhang2542): Ideally we would only have to map the `Modifier`` to a `ConfiguredProvidersLabel`

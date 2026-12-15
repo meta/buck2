@@ -1510,6 +1510,7 @@ internal class InlineBodyStage : AbiGenStage {
               irParameter.defaultValue =
                   pluginContext.irFactory.createExpressionBody(-1, -1, converted).also {
                     remapExpectCalls(it, pluginContext)
+                    foldOwnConsts(it)
                   }
             }
             ok
@@ -1530,7 +1531,7 @@ internal class InlineBodyStage : AbiGenStage {
   // throws "Cannot convert IrExpression to ConstantValue". The literal form compiles
   // cleanly, and callers inlining this body would fold the const themselves. Reads of
   // non-literal-initialized consts are left alone (the keep rule already scoped them).
-  private fun foldOwnConsts(body: IrBlockBody) {
+  private fun foldOwnConsts(body: IrBody) {
     body.transformChildren(
         object : IrElementTransformerVoid() {
           override fun visitGetField(expression: IrGetField): IrExpression {

@@ -60,6 +60,7 @@ import org.jetbrains.kotlin.fir.expressions.FirAnnotation
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
 import org.jetbrains.kotlin.fir.expressions.FirCallableReferenceAccess
 import org.jetbrains.kotlin.fir.expressions.FirContextArgumentListOwner
+import org.jetbrains.kotlin.fir.expressions.FirDelegatedConstructorCall
 import org.jetbrains.kotlin.fir.expressions.FirEqualityOperatorCall
 import org.jetbrains.kotlin.fir.expressions.FirErrorExpression
 import org.jetbrains.kotlin.fir.expressions.FirExpression
@@ -2589,7 +2590,10 @@ class InlineBodyKeepability(
           is FirResolvable ->
               (element.calleeReference as? FirResolvedNamedReference)?.resolvedSymbol.let {
                 it !is FirCallableSymbol<*> ||
-                    isLowerableCallee(it.unwrapFakeOverrides()) ||
+                    isLowerableCallee(
+                        it.unwrapFakeOverrides(),
+                        superConstructorCall = element is FirDelegatedConstructorCall,
+                    ) ||
                     isReifiedEnumEntries(element, it)
               }
           else -> true
@@ -2766,6 +2770,7 @@ class InlineBodyKeepability(
     private fun isLowerableCallee(
         callable: FirCallableSymbol<*>,
         throughAccessorAllowed: Boolean = true,
+        superConstructorCall: Boolean = false,
     ): Boolean {
       val callableId = callable.callableId ?: return true
       // Members of an anonymous object of this body are emitted with the object's class.
@@ -2795,10 +2800,14 @@ class InlineBodyKeepability(
       // body to match. A private inline function is not called but inlined, from the body that
       // the ABI restores for it (see [privateInlineCalleesOf]). A member of a private class that is
       // not declared private needs no accessor, and the ABI drops it: it stays rejected.
+      // A subclass's delegated `super(...)` constructor call (including in an anonymous object)
+      // invokes the superclass's protected constructor directly with `INVOKESPECIAL`, never
+      // through an `access$` accessor.
       val throughAccessor =
           status != null &&
               (status.visibility == Visibilities.Private ||
                   (status.visibility == Visibilities.Protected &&
+                      !(superConstructorCall && callable is FirConstructorSymbol) &&
                       (function.status as? FirResolvedDeclarationStatus)?.visibility !=
                           Visibilities.Protected))
       // A healthy `const val` read folds to its literal in the full compile and in the restored
@@ -2967,6 +2976,8 @@ class InlineBodyKeepability(
     val KEEPABLE_ANNOTATIONS = setOf<String>(
         // Lint-only (`@Retention(CLASS)` in android.jar); no compiler plugin reads it.
         "android.annotation.SuppressLint",
+        // Lint-only `@IntDef` (`@Retention(SOURCE)`); no compiler plugin reads it.
+        "com.instagram.common.util.concurrent.IgRunnablePriority",
     )
 
     // Whether an annotation may ride along on a kept inline body: allowlisted by

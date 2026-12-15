@@ -47,6 +47,15 @@ cli() ->
                 action => {store, false},
                 default => true,
                 help => "Don't start epmd on a random port."
+            },
+            #{
+                name => listing_artifact,
+                long => "-listing-artifact",
+                type => string,
+                default => none,
+                help =>
+                    "Prebuilt listing artifact staged by the runtime list command. "
+                    "Required: list errors without a readable artifact and never runs live listing."
             }
         ],
         commands => #{
@@ -57,6 +66,25 @@ cli() ->
 
                     % --json flag is now a no-op, to be removed once all callers are fixed
                     #{name => json, long => "-json", type => boolean, required => false}
+                ]
+            },
+            "produce-listing" => #{
+                % Build-only entry point invoked by the Buck ct_build_listing
+                % action. Test runners must use list (staged artifact) or run.
+                handler => fun handle_produce_listing/1,
+                arguments => [
+                    #{name => output_dir, long => "-output-dir", type => string, required => true},
+                    #{
+                        name => listing_output_file,
+                        long => "-listing-output-file",
+                        type => string,
+                        required => false,
+                        default => none,
+                        help =>
+                            "Write the listing bytes to this declared file as well, so the "
+                            "build action can depend on the file alone instead of the whole "
+                            "output directory."
+                    }
                 ]
             },
             "run" => #{
@@ -71,7 +99,15 @@ cli() ->
 
 -type list_args() :: #{
     test_info_file := file:filename(),
-    output_dir := file:filename()
+    output_dir := file:filename(),
+    listing_artifact := file:filename() | none
+}.
+
+-type produce_listing_args() :: #{
+    test_info_file := file:filename(),
+    output_dir := file:filename(),
+    listing_artifact := file:filename() | none,
+    listing_output_file := file:filename() | none
 }.
 
 -type run_args() :: #{
@@ -79,13 +115,15 @@ cli() ->
     output_dir := file:filename(),
     tests := [string()],
     start_epmd := boolean(),
-    edb_code := string() | none
+    edb_code := string() | none,
+    listing_artifact := file:filename() | none
 }.
 
 -type list_and_run_args() :: #{
     test_info_file := file:filename(),
     start_epmd := boolean(),
-    edb_code := string() | none
+    edb_code := string() | none,
+    listing_artifact := file:filename() | none
 }.
 
 -spec handle_list(Args) -> ok when
@@ -94,13 +132,30 @@ handle_list(Args) ->
     try
         #{output_dir := OutputDir} = Args,
         test_logger:set_up_logger(OutputDir, test_listing, no_capture_stdout),
-        ok = listing(Args),
+        ok = stage_listing(Args),
         ?LOG_DEBUG("Listing done"),
         ok
     catch
         Class:Reason:StackTrace ->
             ErrorMsg = erl_error:format_exception(Class, Reason, StackTrace),
             io:format(standard_error, "Listing failed:~n~ts", [ErrorMsg]),
+            erlang:halt(1)
+    end.
+
+-spec handle_produce_listing(Args) -> ok when
+    Args :: produce_listing_args().
+handle_produce_listing(Args) ->
+    try
+        #{output_dir := OutputDir} = Args,
+        test_logger:set_up_logger(OutputDir, test_listing, no_capture_stdout),
+        ok = listing(maps:remove(listing_output_file, Args)),
+        ok = write_listing_output_file(Args),
+        ?LOG_DEBUG("Listing produced"),
+        ok
+    catch
+        Class:Reason:StackTrace ->
+            ErrorMsg = erl_error:format_exception(Class, Reason, StackTrace),
+            io:format(standard_error, "Producing listing failed:~n~ts", [ErrorMsg]),
             erlang:halt(1)
     end.
 
@@ -178,7 +233,70 @@ listing(Args) ->
     #{test_info_file := TestInfoFile, output_dir := OutputDir} = Args,
     TestInfo = test_info:load_from_file(TestInfoFile),
     Listing = get_listing(TestInfo, OutputDir),
-    listing_interfacer:produce_json_file(OutputDir, Listing, TestInfo#test_info.suite_source_path).
+    case TestInfo#test_info.suite_source_path of
+        undefined ->
+            listing_interfacer:produce_json_file(OutputDir, Listing, undefined);
+        SuiteSourcePath ->
+            StartLines = listing_start_lines:start_lines_for_suite_beam(
+                TestInfo#test_info.test_suite,
+                SuiteSourcePath,
+                [Case#test_spec_test_info.breakpoint || Case <- Listing#test_spec_test_case.testcases]
+            ),
+            listing_interfacer:produce_json_file(OutputDir, Listing, SuiteSourcePath, StartLines)
+    end.
+
+-spec write_listing_output_file(Args) -> ok when
+    Args :: produce_listing_args().
+write_listing_output_file(Args) ->
+    #{output_dir := OutputDir} = Args,
+    case maps:get(listing_output_file, Args, none) of
+        none ->
+            ok;
+        OutputFile ->
+            % The build action depends on this declared file alone, so volatile
+            % directory siblings (logs, provider footers) never reach test inputs.
+            ResultFile = filename:join(OutputDir, "result"),
+            case file:read_file(ResultFile, [raw]) of
+                {ok, Contents} ->
+                    ok = file:write_file(filename_all_to_filename(OutputFile), Contents, [raw, binary]);
+                {error, Reason} ->
+                    error({listing_result_missing, ResultFile, Reason})
+            end
+    end.
+
+-doc """
+Runtime listing: stages the required prebuilt artifact.
+
+Normal Buck/TPX discovery always serves `--listing-artifact`; the command
+copies its bytes verbatim and never executes suite callbacks. A missing flag
+or an unreadable artifact is a loud error, never a silent second listing.
+Listing production belongs to the build-only `produce-listing` command (which
+calls the producer above), and execution to `run` and the direct one-shot
+default handler.
+""".
+-spec stage_listing(Args) -> ok when
+    Args :: list_args().
+stage_listing(Args) ->
+    #{output_dir := OutputDir} = Args,
+    case maps:get(listing_artifact, Args, none) of
+        none ->
+            error(
+                {listing_artifact_required,
+                    "list stages the prebuilt artifact from --listing-artifact; produce it "
+                    "with the build-only produce-listing command"}
+            );
+        Artifact ->
+            % A missing artifact is a loud error here, never a silent second
+            % listing: falling back would hide divergent inputs.
+            ArtifactFile = filename_all_to_filename(Artifact),
+            case file:read_file(ArtifactFile, [raw]) of
+                {ok, Contents} ->
+                    ?LOG_DEBUG("Staging prebuilt listing artifact"),
+                    ok = file:write_file(filename:join(OutputDir, "result"), Contents, [raw, binary]);
+                {error, Reason} ->
+                    error({listing_artifact_unreadable, Artifact, Reason})
+            end
+    end.
 
 -spec running(Args) -> ok when
     Args :: run_args().
@@ -190,9 +308,52 @@ running(Args) ->
         start_epmd := StartEpmd,
         edb_code := EdbCode
     } = Args,
-    AbsOutputDir = filename:absname(OutputDir),
     TestInfo0 = test_info:load_from_file(TestInfoFile),
-    Listing = get_listing(TestInfo0, AbsOutputDir),
+    Listing = run_listing(TestInfo0, Args),
+    execute_tests(TestInfo0, OutputDir, Tests, StartEpmd, EdbCode, Listing).
+
+-doc """
+Runtime selection: ordered testcase names from the required prebuilt artifact
+instead of rediscovering them.
+
+Normal Buck/TPX execution always serves `--listing-artifact`; a missing flag
+or an unreadable or malformed artifact is a loud error, never a silent second
+listing. Only names are read; the suite beam loads when CT executes.
+""".
+-spec run_listing(TestInfo, Args) -> [binary()] when
+    TestInfo :: #test_info{},
+    Args :: run_args() | list_and_run_args().
+run_listing(TestInfo, Args) ->
+    case maps:get(listing_artifact, Args, none) of
+        none ->
+            error(
+                {listing_artifact_required,
+                    "cases are selected from the prebuilt artifact in --listing-artifact; "
+                    "produce it with the build-only produce-listing command"}
+            );
+        Artifact ->
+            artifact_listing(TestInfo, Artifact)
+    end.
+
+-spec artifact_listing(TestInfo, Artifact) -> [binary()] when
+    TestInfo :: #test_info{},
+    Artifact :: file:filename_all().
+artifact_listing(TestInfo, Artifact) ->
+    % Execution applies target-configured modules in this VM (such as providers
+    % and the artifact annotation MFA); they resolve via the declared dependencies.
+    code:add_paths(TestInfo#test_info.dependencies, cache),
+    listing_interfacer:read_json_file(filename_all_to_filename(Artifact)).
+
+-spec execute_tests(TestInfo, OutputDir, Tests, StartEpmd, EdbCode, Listing) -> ok when
+    TestInfo :: #test_info{},
+    OutputDir :: file:filename_all(),
+    Tests :: [string()],
+    StartEpmd :: boolean(),
+    EdbCode :: string() | none,
+    Listing :: [binary()].
+execute_tests(TestInfo0, OutputDir, Tests, StartEpmd, EdbCode, Listing) ->
+    AbsOutputDir = filename:absname(OutputDir),
+    run_parent_providers(TestInfo0, AbsOutputDir),
     ExtraEmuFlags = edb_extra_emu_flags(EdbCode),
     Timeout = max_timeout(TestInfo0, EdbCode),
     StdoutStreaming = stdout_streaming(EdbCode),
@@ -203,6 +364,34 @@ running(Args) ->
         true -> ok
     end,
     test_runner:run_tests(Tests, TestInfo1, AbsOutputDir, Listing, Timeout, StdoutStreaming).
+
+-doc """
+Run provider `init/2` and `terminate/1` on the parent VM before launching CT,
+without loading the suite BEAM or running listing callbacks.
+""".
+-spec run_parent_providers(TestInfo, AbsOutputDir) -> ok when
+    TestInfo :: #test_info{},
+    AbsOutputDir :: file:filename_all().
+run_parent_providers(TestInfo, AbsOutputDir) ->
+    {ok, ProjectRoot} = file:get_cwd(),
+    true = os:putenv("PROJECT_ROOT", ProjectRoot),
+    InitProviderState = #init_provider_state{
+        output_dir = filename_all_to_filename(AbsOutputDir),
+        suite = suite_module(TestInfo#test_info.test_suite),
+        raw_target = TestInfo#test_info.raw_target
+    },
+    Providers = [
+        buck_ct_provider:do_init(Provider, InitProviderState)
+     || Provider <- TestInfo#test_info.providers
+    ],
+    lists:foreach(fun buck_ct_provider:do_terminate/1, Providers).
+
+-spec suite_module(file:filename_all()) -> module().
+suite_module(SuitePath) ->
+    case filename:basename(SuitePath, ".beam") of
+        SuiteBin when is_binary(SuiteBin) -> binary_to_atom(SuiteBin);
+        SuiteStr when is_list(SuiteStr) -> list_to_atom(SuiteStr)
+    end.
 
 -spec get_listing(TestInfo, OutputDir) -> #test_spec_test_case{} when
     TestInfo :: #test_info{},
@@ -247,20 +436,19 @@ get_listing(TestInfo, OutputDir) ->
     Args :: list_and_run_args(),
     OutputDir :: file:filename().
 list_and_run(Args, OutputDir) ->
-    #{test_info_file := TestInfoFile} = Args,
+    #{test_info_file := TestInfoFile, start_epmd := StartEpmd, edb_code := EdbCode} = Args,
     TestInfo = test_info:load_from_file(TestInfoFile),
-    Listing = get_listing(TestInfo, OutputDir),
+    % Every supported invocation serves the prebuilt artifact (it is part of
+    % the built test command); without one this errors instead of relisting.
+    Listing = run_listing(TestInfo, Args),
     Tests = listing_to_testnames(Listing),
-    running(Args#{output_dir => OutputDir, tests => Tests}),
+    execute_tests(TestInfo, OutputDir, Tests, StartEpmd, EdbCode, Listing),
     ResultsFile = test_result_output:output_file(OutputDir),
     print_results(ResultsFile).
 
--spec listing_to_testnames(#test_spec_test_case{}) -> [string()].
+-spec listing_to_testnames([binary()]) -> [string()].
 listing_to_testnames(Listing) ->
-    [
-        unicode_characters_to_list(TestCase#test_spec_test_info.name)
-     || TestCase <- Listing#test_spec_test_case.testcases
-    ].
+    [unicode_characters_to_list(Name) || Name <- Listing].
 
 -spec global_epmd_port() -> inet:port_number().
 global_epmd_port() ->

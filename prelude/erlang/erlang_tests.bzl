@@ -119,21 +119,22 @@ def erlang_test_impl(ctx: AnalysisContext) -> Promise:
         )
     )
 
+def _test_binary_base_cmd(toolchain, binary_lib_dep_info: ErlangDependencyInfo) -> cmd_args:
+    """Emulator, default flags and test-binary lib paths shared by both commands."""
+    tools = toolchain.otp_binaries
+    app_folders = [dep[ErlangAppInfo].app_folder for dep in binary_lib_dep_info.dependencies.values() if not dep[ErlangAppInfo].virtual]
+    return cmd_args(tools.erl, default_test_args, cmd_args(app_folders, format = "{}/ebin", prepend = "-pa"))
+
 def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, binary_lib_dep_info: ErlangDependencyInfo) -> Promise:
     toolchain = get_toolchain(ctx)
-    tools = toolchain.otp_binaries
 
-    # prepare build environment
     build_environment = erlang_build.prepare_build_environment(dep_info, peek_private_includes = True)
 
-    # Config files for ct
     config_files = [config_file[DefaultInfo].default_outputs[0] for config_file in ctx.attrs.config_files]
 
     cmd = cmd_args([trampoline[RunInfo] for trampoline in ctx.attrs._trampolines])
-    cmd.add(tools.erl, default_test_args)
-
-    app_folders = [dep[ErlangAppInfo].app_folder for dep in binary_lib_dep_info.dependencies.values() if not dep[ErlangAppInfo].virtual]
-    cmd.add(cmd_args(app_folders, format = "{}/ebin", prepend = "-pa"))
+    base_cmd = _test_binary_base_cmd(toolchain, binary_lib_dep_info)
+    cmd.add(base_cmd)
     cmd.add("--")
 
     suite = ctx.attrs.suite
@@ -171,7 +172,22 @@ def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, bin
     cmd.add("-extra")
     cmd.add(cmd_args(test_info_file, format = "--test-info-file={}"))
 
-    default_info = _build_default_info(dep_info, output_dir)
+    listing_dir, listing_result = _build_listing_artifact(
+        ctx = ctx,
+        toolchain = toolchain,
+        dep_info = dep_info,
+        base_cmd = base_cmd,
+        test_info_file = test_info_file,
+        output_dir = output_dir,
+        suite_name = suite_name,
+    )
+    cmd.add(cmd_args(listing_result, format = "--listing-artifact={}"))
+
+    default_info = _build_default_info(
+        dep_info,
+        output_dir,
+        [listing_dir],
+    )
 
     # NB. We can't use `quote="shell"` since we need $REPO_ROOT to be expanded by the shell.
     # So we wrap everything in extra double-quotes to protect from spaces in the path
@@ -191,7 +207,6 @@ def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, bin
         additional_args = additional_shell_args,
     )
 
-    # Setup RE executors based on the `remote_execution` param.
     re_executors = get_re_executors_from_props(ctx)
     external_runner_info = ExternalRunnerTestInfo(
         type = "erlang_test",
@@ -231,12 +246,48 @@ def _build_erlang_test(ctx: AnalysisContext, dep_info: ErlangDependencyInfo, bin
     )
 
 # Copied from erlang_application.
-def _build_default_info(dep_info: ErlangDependencyInfo, output_dir: Artifact) -> Provider:
+def _build_default_info(dep_info: ErlangDependencyInfo, output_dir: Artifact, extra_outputs: list[Artifact] = []) -> Provider:
     """generate default_outputs and DefaultInfo provider"""
 
     # We depend on the code path of all dependencies to force them to be compiled
     # and emit errors when users compile just this one application
-    return DefaultInfo(default_output = output_dir, other_outputs = [code_path_args(dep_info.code_path_tset)])
+    return DefaultInfo(default_output = output_dir, other_outputs = [code_path_args(dep_info.code_path_tset)] + extra_outputs)
+
+def _build_listing_artifact(
+    ctx: AnalysisContext,
+    toolchain,
+    dep_info: ErlangDependencyInfo,
+    base_cmd: cmd_args,
+    test_info_file: WriteJsonCliArgs,
+    output_dir: Artifact,
+    suite_name: str,
+) -> (Artifact, Artifact):
+    """Build-time listing artifact the runtime commands serve as bytes.
+
+    Only the result file is a test-time input: the output directory also
+    collects logs and provider footers, which must never reach test inputs.
+    """
+    listing_dir = ctx.actions.declare_output("ct_listing", dir = True, has_content_based_path = False)
+    listing_result = ctx.actions.declare_output("ct_listing_result", has_content_based_path = False)
+    list_cmd = cmd_args(base_cmd)
+    # Dependency code paths: the build action has no test bundle to inherit them from.
+    list_cmd.add("-pa", code_path_args(dep_info.code_path_tset))
+    list_cmd.add("--")
+    list_cmd.add("-extra")
+    list_cmd.add(cmd_args(test_info_file, format = "--test-info-file={}", hidden = [output_dir]))
+    list_cmd.add("produce-listing", "--output-dir", listing_dir.as_output())
+    list_cmd.add(cmd_args(listing_result.as_output(), format = "--listing-output-file={}"))
+    # Declared target env overlaid on the toolchain baseline, mirroring the
+    # runtime test environment; request-time overrides never reach discovery.
+    listing_env = dict(toolchain.env)
+    listing_env.update(ctx.attrs.env)
+    ctx.actions.run(
+        list_cmd,
+        category = "ct_build_listing",
+        identifier = suite_name,
+        env = listing_env,
+    )
+    return (listing_dir, listing_result)
 
 def _write_test_info_file(
     ctx: AnalysisContext,
@@ -385,6 +436,13 @@ erlang_test = prelude_rule(
         command line parameters.
         - `buck2 test //my_app:other_test_SUITE -- group.mycase` will only run those test cases
         that match the pattern `group.mycase`
+
+        Test listing is produced once at build time and stored as a
+        deterministic JSON-lines artifact. Every runtime invocation (`list`,
+        `run`, one-shot) serves that artifact and fails without a readable
+        one, never falling back to live listing. Discovery is fixed from
+        declared inputs, including the target's static `env`; request-time
+        overrides apply to execution only.
     """,
     examples = """
         erlang_test(

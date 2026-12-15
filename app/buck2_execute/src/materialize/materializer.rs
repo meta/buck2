@@ -30,7 +30,6 @@ use dice::UserComputationData;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
 use futures::stream::BoxStream;
-use futures::stream::TryStreamExt;
 use jiff::SignedDuration;
 use jiff::Timestamp;
 use remote_execution::TCode;
@@ -38,7 +37,6 @@ use remote_execution::TCode;
 use crate::artifact_value::ArtifactValue;
 use crate::directory::ActionDirectoryEntry;
 use crate::directory::ActionDirectoryMember;
-use crate::directory::ActionImmutableDirectory;
 use crate::directory::ActionSharedDirectory;
 use crate::execute::action_digest::ActionDigest;
 use crate::re::error::RemoteExecutionError;
@@ -121,14 +119,6 @@ pub enum MaterializationError {
     /// The artifact wasn't found. This typically means it expired in the CAS.
     #[error(transparent)]
     NotFound { source: CasNotFoundError },
-
-    #[error("Error inserting entry into materializer state sqlite for artifact at `{}`", .path)]
-    SqliteDbError {
-        path: ProjectRelativePathBuf,
-
-        #[source]
-        source: buck2_error::Error,
-    },
 }
 
 #[derive(Debug)]
@@ -166,7 +156,7 @@ pub struct MaterializeRequest {
     pub artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
     /// Paths the caller may go on to produce content at: its outputs and scratch paths. The
     /// response's `outputs` lease holds them for writing, and they stop being tracked no later
-    /// than the caller's [`Materializer::start_writing`]. It is granted together with the read
+    /// than the caller's `Materializer::start_writing`. It is granted together with the read
     /// lease over `artifacts`, which is what lets one unit of work hold everything it needs
     /// without ever waiting while holding (problem-path-locking.md).
     pub outputs: Vec<ProjectRelativePathBuf>,
@@ -211,9 +201,7 @@ struct Lease {
 }
 
 /// Held by the caller of [`Materializer::materialize`] for as long as it reads the paths that
-/// request put on disk. Holding it tells the materializer those paths are in use, and an
-/// implementation may hold off conflicting writes until it is dropped. The deferred
-/// materializer does not, so today the guard only fixes the scope callers hold it over.
+/// request put on disk: nothing writes to those paths until it is dropped.
 #[must_use = "hold the lease while reading the materialized paths"]
 pub struct ReadLease {
     _lease: Lease,
@@ -250,12 +238,12 @@ impl fmt::Debug for ReadLease {
 
 /// Held by a caller that produces content at paths it asked for through
 /// [`Materializer::prepare_outputs`], [`Materializer::hold_or_take`] or the outputs of a
-/// [`Materializer::materialize`] request, up to and including the report or publish that makes
-/// that content tracked; both take the lease, so that content can only ever be reported by
-/// whoever holds its paths. Holding it tells the materializer nothing else may touch those
-/// paths; the deferred materializer does not enforce that, so there the guard only fixes the
-/// scope. Dropping it releases the paths, whatever was reported under them: content the holder
-/// put there and did not report is untracked, and whoever next takes the paths clears it.
+/// [`Materializer::materialize`] request, up to and including the report that makes that
+/// content tracked ([`Materializer::declare_existing`]), which takes the lease, so that content
+/// can only ever be reported by whoever holds its paths. Nothing else touches those paths
+/// while it is held. Dropping it releases the paths, whatever was reported under them: content
+/// the holder put there and did not report is untracked, and whoever next takes the paths
+/// clears it.
 #[must_use = "hold the lease while producing the outputs"]
 pub struct WriteLease {
     lease: Lease,
@@ -306,52 +294,32 @@ pub enum HeldContent {
 #[async_trait]
 pub trait TrackedPaths: Send + Sync {
     /// A tracked path holding a file of `digest`, held for reading until the lease drops;
-    /// `None` when no such path can be held without waiting, or the materializer does not know
-    /// its paths by digest (the deferred core).
+    /// `None` when no such path can be held without waiting.
     async fn hold_file(
         &self,
         digest: &FileDigest,
     ) -> buck2_error::Result<Option<(AbsNormPathBuf, ReadLease)>>;
 }
 
-/// A trait providing methods to asynchronously materialize artifacts.
+/// The authority on the artifact paths in buck-out: it tracks what is on disk at them, and
+/// hands out the leases under which anything reads or writes them.
 ///
-/// # Invariants
+/// - Nothing writes to an artifact path without holding a [`WriteLease`] over it.
+/// - Nothing reads an artifact path without holding a [`ReadLease`] over it, and a read lease is
+///   for particular content: a reader asks for the value it expects at the path
+///   ([`Materializer::materialize`]), not for whatever is there.
+/// - Once a lease is dropped its paths come with no guarantees: what is there may be deleted or
+///   replaced right away.
 ///
-/// 0. Before accessing an artifact on disk, `ensure_materialized` must be
-///    called with its path. Alternatively, `get_materialized_file_paths` can
-///    be used to *try* to find an already materialized path of a file with the
-///    same contents as the desired path, if the contents are relevant but the
-///    path isn't.
-///
-/// 1. If an artifact is declared twice followed by `ensure_materialized`, the
-///    latest declaration is the one guaranteed to have been materialized.
-///    However, if an external source modifies the artifact on disk after it's
-///    been declared, there are no guarantees that after `ensure_materialized`
-///    the declared artifact will be on disk (due to race conditions).
-///
-/// 2. If `declare_*` is called concurrently for two artifacts with conflicting
-///    paths or subpaths, there are no guarantees on which of the declarations
-///    will be used when materializing - possibly a mix of both.
-///
-/// 3. If `ensure_materialized` is called on a path that wasn't previously
-///    declared, that path is not materialized and no errors are raised for it.
-///
-/// 4. Declare may delete any existing paths that conflict with the path that was
-///    declared.
+/// Content that is not on disk is none of the materializer's business. A value's file digests
+/// say where their content can be had from (`BlobStore`), and a request for a path that does
+/// not hold the value yet puts it there from them.
 #[async_trait]
 pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
-    /// Whether this materializer tracks disk state only, so that a producer that can make its
-    /// content puts it on disk itself, under `hold_or_take`, and reports it, as a local run does
-    /// (`materialize::produce`). The deferred core is declared to instead (`declare_write`,
-    /// `declare_copy`).
-    fn is_disk_state(&self) -> bool;
-
     /// Holds `path` for reading when it holds `value`'s content already, else for writing, for
     /// the caller to put the content there and report it with `declare_existing`: how a producer
-    /// that can make its content asks a disk-state materializer (`is_disk_state`), so that
-    /// content a previous build left on disk is found rather than made again. Found content is
-    /// backed by the materializer's own means before it is handed out.
+    /// that can make its content asks, so that content a previous build left on disk is found
+    /// rather than made again. Found content is put in the `BlobStore` before it is handed out.
     async fn hold_or_take(
         &self,
         path: ProjectRelativePathBuf,
@@ -373,36 +341,15 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
 
     /// Puts the requested artifacts on disk at their paths and reports one result per artifact.
     /// This is how consumers (local actions reading their inputs, final materialization) ask for
-    /// content; the `declare_*` methods remain for producers.
+    /// content.
     async fn materialize(
         &self,
         request: MaterializeRequest,
     ) -> buck2_error::Result<MaterializeResponse>;
 
-    async fn declare_copy_impl(
-        &self,
-        path: ProjectRelativePathBuf,
-        value: ArtifactValue,
-        srcs: Vec<CopiedArtifact>,
-    ) -> buck2_error::Result<()>;
-
-    async fn declare_cas_many_impl<'a, 'b>(
-        &self,
-        info: Arc<CasDownloadInfo>,
-        artifacts: Vec<DeclareArtifactPayload>,
-    ) -> buck2_error::Result<()>;
-
-    /// Write contents to paths. The output is ordered in the same order as the input. Implicitly
-    /// cleans up paths that the WriteRequest declares. The deferred core's: a disk-state
-    /// materializer refuses it, since its producers make their content under `hold_or_take`.
-    async fn declare_write<'a>(
-        &self,
-        generate: Box<dyn FnOnce() -> buck2_error::Result<Vec<WriteRequest>> + Send + 'a>,
-    ) -> buck2_error::Result<Vec<ArtifactValue>>;
-
     /// Stops tracking `paths` and returns the write lease the caller holds while it produces
-    /// content there, up to and including the report or publish that makes that content
-    /// tracked. Nothing on disk is touched: deleting what is there is the caller's job, done
+    /// content there, up to and including the report that makes that content tracked. Nothing
+    /// on disk is touched: deleting what is there is the caller's job, done
     /// under the lease, since only the caller knows whether it wants a clean slate or a
     /// workspace kept across runs. A caller that also reads inputs asks for both in one
     /// [`Materializer::materialize`] request instead.
@@ -411,18 +358,10 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
         paths: Vec<ProjectRelativePathBuf>,
     ) -> buck2_error::Result<WriteLease>;
 
-    /// Called by the holder of a [`Materializer::materialize`] request's `outputs` lease once it
-    /// is certain to produce them, before it deletes or writes anything under the lease. An
-    /// executor racing another one takes the lease before it has claimed its action and drops
-    /// it unused when it loses: a lease this was never called for must not cost its paths what
-    /// the winner declared there.
-    async fn start_writing(&self, lease: &WriteLease) -> buck2_error::Result<()>;
-
     /// Makes every file under `paths` one the caller may write in place, for an incremental
-    /// action's previous outputs: an inode of its own, where a materializer keeps buck-out
-    /// content linked elsewhere (the disk-state core's BlobStore), and its owner's write
-    /// permission, where a materializer keeps tracked files read-only. One that does neither
-    /// does nothing. Called under the write lease the caller holds over `paths`.
+    /// action's previous outputs: an inode of its own, since the `BlobStore` may hold the same
+    /// file by link, and its owner's write permission, which tracked files lose under
+    /// `buck2.readonly_outputs`. Called under the write lease the caller holds over `paths`.
     async fn make_outputs_writable(
         &self,
         paths: Vec<ProjectRelativePathBuf>,
@@ -432,91 +371,25 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
     /// the path held exactly that content when the lease took it: an incremental action's
     /// previous output, which its run writes in place. Whatever else is at the path goes first.
     /// The content is not tracked: it is the caller's, as its own writes are, until the caller
-    /// reports the path. `from` names a path that held the content when the caller last saw it;
-    /// a materializer that copies by declaration (the deferred core) copies from there, one that
-    /// finds content by digest (the disk-state core) needs no hint. Once it writes, the fill runs
-    /// to its end whatever `cancellations` asks, so that the path is never left half-written.
+    /// reports the path. Once it writes, the fill runs to its end whatever `cancellations` asks,
+    /// so that the path is never left half-written.
     async fn fill(
         &self,
         lease: &WriteLease,
         path: ProjectRelativePathBuf,
         value: ArtifactValue,
-        from: Option<ProjectRelativePathBuf>,
         re_use_case: RemoteExecutorUseCase,
         cancellations: &CancellationContext,
     ) -> buck2_error::Result<()>;
 
-    /// Makes the untracked content an action produced at `src`, which it holds `lease` for, the
-    /// artifact at `dest`, described by `value`. The content moves: `src` is the caller's to
-    /// produce and not to keep. Returns once `dest` is on disk, with a lease over it for the
-    /// readers that follow. The deferred core's: a disk-state materializer refuses it, since its
-    /// consumers find content by digest and a local output stays where its run wrote it,
-    /// reported through [`Materializer::declare_existing`].
-    async fn publish(
-        &self,
-        lease: &WriteLease,
-        src: ProjectRelativePathBuf,
-        dest: ProjectRelativePathBuf,
-        value: ArtifactValue,
-    ) -> buck2_error::Result<ReadLease>;
-
-    /// Ask the materializer if the artifacts at the set of paths match what is on disk or
-    /// declared. Returns Ok(Ok) if they do and Ok(Err) if they don't. It's a result not a boolean
-    /// so you can't ignore it.
-    async fn declare_match(
-        &self,
-        artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
-    ) -> buck2_error::Result<DeclareMatchOutcome>;
-
-    /// Ask the materializer if there is a "tracked" artifact at the given path.
-    ///
-    /// While this method provides no information about what that artifact actually is, it can be
-    /// used to verify that the artifact has not been eg corrupted by a partial clean-stale since
-    /// being materialized.
-    ///
-    /// Furthermore, if this method returns `true`, the artifact is also treated as having been
-    /// declared in the current daemon.
-    ///
-    /// This method does not guarantee that the artifact was materialized.
+    /// Whether content is tracked at `path`, whatever it is. Without a lease the answer may be
+    /// out of date by the time it arrives.
     async fn has_artifact_at(&self, path: ProjectRelativePathBuf) -> buck2_error::Result<bool>;
 
-    /// Materialize artifacts paths. Returns a Stream with each element corresponding to one of the
-    /// input paths, in the order that they were passed. This method provides access to
-    /// individual results, but code that doesn't care about why an individual materialization
-    /// failed should probably use `ensure_materialized` instead.
-    async fn materialize_many(
-        &self,
-        artifact_paths: Vec<ProjectRelativePathBuf>,
-    ) -> buck2_error::Result<BoxStream<'static, Result<(), MaterializationError>>>;
-
-    /// Given a list of artifact paths, blocks until all previously declared
-    /// artifacts on that list are materialized. An [`Err`] is returned if the
-    /// materialization fails for one or more of these paths.
-    ///
-    /// Paths that weren't previously declared are not materialized and no
-    /// errors are raised for them.
-    async fn ensure_materialized(
-        &self,
-        artifact_paths: Vec<ProjectRelativePathBuf>,
-        _purpose: MaterializationPurpose,
-    ) -> buck2_error::Result<()> {
-        Ok(self
-            .materialize_many(artifact_paths)
-            .await?
-            .try_collect()
-            .await?)
-    }
-
     /// For each file an upload is about to read, given as the path it is wanted at and the
-    /// digest it is wanted with: a path holding that content, or why there is none yet.
-    /// `RequiresMaterialization` asks the caller to materialize the file at the path first, which
-    /// is also the answer for a path that holds other content than asked for;
-    /// `RequiresCasDownload` says the content is the CAS's and was never put on disk. A path the
-    /// materializer knows nothing about is returned as is, since that is usually a source file.
-    ///
-    /// TODO(rafaelc): analyze if we can get rid of this method without making
-    /// Buck2 significantly slower, after we stop deferring local copies of
-    /// artifacts that are already on disk.
+    /// digest it is wanted with: the path, unless it is untracked or tracked as a file of other
+    /// content, in which case `RequiresMaterialization` asks the caller to materialize the file
+    /// at the path first.
     async fn get_materialized_file_paths(
         &self,
         files: Vec<(ProjectRelativePathBuf, FileDigest)>,
@@ -531,10 +404,6 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
     fn fsck(
         &self,
     ) -> buck2_error::Result<BoxStream<'static, (ProjectRelativePathBuf, buck2_error::Error)>>;
-
-    async fn refresh_ttls(&self, min_ttl: i64) -> buck2_error::Result<()>;
-
-    async fn get_ttl_refresh_log(&self) -> buck2_error::Result<String>;
 
     async fn clean_stale_artifacts(
         &self,
@@ -577,113 +446,6 @@ pub trait Materializer: TrackedPaths + Allocative + Send + Sync + 'static {
             )>,
         >,
     >;
-}
-
-#[derive(Copy, Clone, Dupe, Debug)]
-#[must_use]
-pub enum DeclareMatchOutcome {
-    Match,
-    NotMatch,
-}
-
-impl From<bool> for DeclareMatchOutcome {
-    fn from(is_match: bool) -> Self {
-        if is_match {
-            Self::Match
-        } else {
-            Self::NotMatch
-        }
-    }
-}
-
-impl DeclareMatchOutcome {
-    pub fn is_match(self) -> bool {
-        match self {
-            Self::Match => true,
-            Self::NotMatch => false,
-        }
-    }
-}
-
-impl dyn Materializer {
-    /// Declare an artifact at `path` whose files can be materialized by doing
-    /// a local copy. Implicitly cleans up `path`.
-    ///
-    /// The dest of each copied artifact in `srcs` must either be equal to
-    /// `path`, or be a subpath of `path`; otherwise, [`Err`] is returned.
-    pub async fn declare_copy(
-        &self,
-        path: ProjectRelativePathBuf,
-        value: ArtifactValue,
-        srcs: Vec<CopiedArtifact>,
-    ) -> buck2_error::Result<()> {
-        self.check_declared_external_symlink(&value)?;
-        self.declare_copy_impl(path, value, srcs).await
-    }
-
-    /// Declares a list of artifacts whose files can be materialized by
-    /// downloading from the CAS.
-    pub async fn declare_cas_many(
-        &self,
-        info: Arc<CasDownloadInfo>,
-        artifacts: Vec<DeclareArtifactPayload>,
-    ) -> buck2_error::Result<()> {
-        for DeclareArtifactPayload {
-            artifact: value, ..
-        } in artifacts.iter()
-        {
-            self.check_declared_external_symlink(value)?;
-        }
-        self.declare_cas_many_impl(info, artifacts).await
-    }
-
-    /// External symlink is a hack used to resolve the symlink to the correct external hack.
-    /// No external symlink should be declared on the materializer with a non-empty remaining
-    /// path. This function runs a check on all declared artifacts and returns `Err` if they
-    /// are external symlinks with an existing value on `remaining_path` and `Ok` otherwise.
-    fn check_declared_external_symlink(&self, value: &ArtifactValue) -> buck2_error::Result<()> {
-        if let DirectoryEntry::Leaf(ActionDirectoryMember::ExternalSymlink(external_symlink)) =
-            value.entry()
-        {
-            if !external_symlink.remaining_path().is_empty() {
-                return Err(buck2_error::buck2_error!(
-                    buck2_error::ErrorTag::Tier0,
-                    "Internal error: external symlink should not be declared on materializer with non-empty remaining path: '{}'",
-                    external_symlink.dupe().to_path_buf().display()
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Information to perform the copy of an artifact from `src` to `dest`.
-#[derive(Debug, Allocative)]
-pub struct CopiedArtifact {
-    /// Source path of the copied artifact.
-    pub src: ProjectRelativePathBuf,
-    /// Destination path.
-    pub dest: ProjectRelativePathBuf,
-    /// Entry of the artifact at `dest`.
-    pub dest_entry: ActionDirectoryEntry<ActionImmutableDirectory>,
-    // Override the destination executable bit to +x (true) or -x (false)
-    pub executable_bit_override: Option<bool>,
-}
-
-impl CopiedArtifact {
-    pub fn new(
-        src: ProjectRelativePathBuf,
-        dest: ProjectRelativePathBuf,
-        dest_entry: ActionDirectoryEntry<ActionImmutableDirectory>,
-        executable_bit_override: Option<bool>,
-    ) -> Self {
-        Self {
-            src,
-            dest,
-            dest_entry,
-            executable_bit_override,
-        }
-    }
 }
 
 #[derive(Debug, Allocative)]
@@ -912,35 +674,8 @@ impl CasDownloadInfo {
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = Input)]
 pub enum ArtifactNotMaterializedReason {
-    #[error(
-        "The artifact at path '{}' ({}) was produced by a RE action ({}), \
-        but has not been downloaded",
-        .path,
-        .entry,
-        .info.origin.as_display_for_not_found()
-    )]
-    RequiresCasDownload {
-        path: ProjectRelativePathBuf,
-        entry: ActionDirectoryEntry<ActionImmutableDirectory>,
-        info: Arc<CasDownloadInfo>,
-    },
-
     #[error("The artifact at path '{}' has not been downloaded yet", .path)]
     RequiresMaterialization { path: ProjectRelativePathBuf },
-
-    #[error(
-        "The artifact at path '{}' points into an entry ({}) \
-        produced by a RE action ({}), but that entry does not contain \
-        this exact path.",
-        .path,
-        .entry,
-        .info.origin
-    )]
-    DeferredMaterializerCorruption {
-        path: ProjectRelativePathBuf,
-        entry: ActionDirectoryEntry<ActionSharedDirectory>,
-        info: Arc<CasDownloadInfo>,
-    },
 }
 
 // ==== dice ====
@@ -951,8 +686,6 @@ pub trait SetMaterializer {
 
 pub trait HasMaterializer {
     fn get_materializer(&self) -> &dyn Materializer;
-
-    fn get_materializer_handle(&self) -> Arc<dyn Materializer>;
 }
 
 impl SetMaterializer for UserComputationData {
@@ -967,13 +700,6 @@ impl HasMaterializer for UserComputationData {
             .data
             .get::<Arc<dyn Materializer>>()
             .expect("Materializer should be set")
-    }
-
-    fn get_materializer_handle(&self) -> Arc<dyn Materializer> {
-        self.data
-            .get::<Arc<dyn Materializer>>()
-            .expect("Materializer should be set")
-            .dupe()
     }
 }
 

@@ -35,13 +35,6 @@ pub struct DeferredMaterializerCommand {
 pub enum DeferredMaterializerSubcommand {
     List,
     Fsck,
-    Refresh {
-        /// Minimum TTL to require for actions.
-        #[clap()]
-        min_ttl: i64,
-    },
-    /// Get the log for TTL refreshes.
-    GetRefreshLog,
     TestIter {
         #[clap(long, default_value = "1")]
         count: usize,

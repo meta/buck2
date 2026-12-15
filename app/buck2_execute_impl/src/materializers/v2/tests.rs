@@ -29,17 +29,13 @@ use buck2_execute::blob_store::BlobStore;
 use buck2_execute::blob_store::FileToLink;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryBuilder;
-use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
-use buck2_execute::directory::ActionImmutableDirectory;
 use buck2_execute::directory::INTERNER;
 use buck2_execute::directory::new_symlink;
 use buck2_execute::execute::blocking::testing::DummyBlockingExecutor;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsArgs;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsPolicy;
-use buck2_execute::materialize::materializer::CopiedArtifact;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
-use buck2_execute::materialize::materializer::DeclareMatchOutcome;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
 use buck2_execute::materialize::materializer::MaterializeRequest;
 use buck2_execute::materialize::materializer::MaterializeResponse;
@@ -312,14 +308,6 @@ fn make_with_configs_and_stash(
     (Arc::new(dm), io)
 }
 
-/// A file value's entry as a copy names it at its destination.
-fn leaf(value: &ArtifactValue) -> ActionDirectoryEntry<ActionImmutableDirectory> {
-    match value.entry() {
-        DirectoryEntry::Leaf(leaf) => DirectoryEntry::Leaf(leaf.dupe()),
-        DirectoryEntry::Dir(_) => panic!("a file"),
-    }
-}
-
 /// Whether the store has `content`, by asking it to put the content at `dest`.
 async fn in_store(
     dm: &DiskStateMaterializer<StubIoHandler>,
@@ -468,14 +456,8 @@ async fn test_materialize_downloads_once_and_then_matches() -> buck2_error::Resu
         materialize_ok(&dm, vec![(p.clone(), file("A"))]).await?;
         assert_eq!(io.take_log(), vec![]);
         assert!(dm.has_artifact_at(p.clone()).await?);
-        assert!(matches!(
-            dm.declare_match(vec![(p.clone(), file("A"))]).await?,
-            DeclareMatchOutcome::Match
-        ));
-        assert!(matches!(
-            dm.declare_match(vec![(p.clone(), file("B"))]).await?,
-            DeclareMatchOutcome::NotMatch
-        ));
+        assert!(dm.tracks(&p, &file("A")).await?);
+        assert!(!dm.tracks(&p, &file("B")).await?);
         materialize_ok(&dm, vec![(p.clone(), file("B"))]).await?;
         assert_eq!(io.take_log(), vec![(Op::Materialize, p.clone())]);
         abort(dm);
@@ -583,15 +565,8 @@ async fn test_a_path_inside_a_tracked_directory() -> buck2_error::Result<()> {
             dm.has_artifact_at(d.join(ForwardRelativePath::unchecked_new("b")))
                 .await?
         );
-        assert!(matches!(
-            dm.declare_match(vec![(a.clone(), file("A2"))]).await?,
-            DeclareMatchOutcome::Match
-        ));
-        assert!(matches!(
-            dm.declare_match(vec![(d.clone(), dir(&[("a", "A"), ("b", "B")]))])
-                .await?,
-            DeclareMatchOutcome::NotMatch
-        ));
+        assert!(dm.tracks(&a, &file("A2")).await?);
+        assert!(!dm.tracks(&d, &dir(&[("a", "A"), ("b", "B")])).await?);
         abort(dm);
         Ok(())
     })
@@ -618,10 +593,7 @@ async fn test_a_directory_around_a_read_held_file_does_not_wait_for_it() -> buck
             .await
             .expect("the write on `d` excludes `d/b` and waits for nobody")?;
         assert_eq!(io.take_log(), vec![(Op::Materialize, d.clone())]);
-        assert!(matches!(
-            dm.declare_match(vec![(d.clone(), whole)]).await?,
-            DeclareMatchOutcome::Match
-        ));
+        assert!(dm.tracks(&d, &whole).await?);
         drop(reading);
         abort(dm);
         Ok(())
@@ -1093,7 +1065,6 @@ async fn test_fill_keeps_a_matching_root_and_remakes_any_other() -> buck2_error:
                 lease,
                 output.clone(),
                 value,
-                None,
                 RemoteExecutorUseCase::buck2_default(),
                 &cancellations,
             )
@@ -1284,24 +1255,6 @@ async fn test_the_store_finds_content_out_of_a_tracked_path() -> buck2_error::Re
 }
 
 #[tokio::test]
-async fn test_ensuring_paths_without_values_asks_nothing() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let (dm, io) = make(temp.path(), None, None);
-        let tracked = path("buck-out/v2/gen/incremental/out");
-        drop(report(&dm, &tracked, file("previous")).await?);
-        dm.ensure_materialized(
-            vec![tracked, path("buck-out/v2/gen/incremental/never")],
-            MaterializationPurpose::IntermediateOnly,
-        )
-        .await?;
-        assert_eq!(io.take_log(), vec![]);
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-#[tokio::test]
 async fn test_tracked_state_survives_a_restart() -> buck2_error::Result<()> {
     ignore_stack_overflow_checks_for_future(async {
         let temp = ProjectRootTemp::new()?;
@@ -1429,42 +1382,6 @@ async fn test_clean_stale_deletes_what_this_daemon_has_not_used() -> buck2_error
         );
         assert!(dm.has_artifact_at(p).await?);
         assert!(!dm.has_artifact_at(d).await?);
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-
-/// What a dep-file hit matches against stays active for the cleaner, as it does under the
-/// deferred core, where a match re-declares the outputs.
-#[tokio::test]
-async fn test_a_match_keeps_a_loaded_root_from_the_cleaner() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let fs = temp.path().dupe();
-        let (matched, unused) = (
-            path("buck-out/v2/gen/matched"),
-            path("buck-out/v2/gen/unused"),
-        );
-        let (dm, _io) = restarted_with(
-            &fs,
-            vec![(matched.clone(), file("M")), (unused.clone(), file("U"))],
-        )
-        .await?;
-        assert!(
-            dm.declare_match(vec![(matched.clone(), file("M"))])
-                .await?
-                .is_match()
-        );
-        assert!(
-            !dm.declare_match(vec![(unused.clone(), file("other"))])
-                .await?
-                .is_match()
-        );
-
-        dm.clean_stale_artifacts(clean_unused()).await?;
-        assert!(dm.has_artifact_at(matched).await?);
-        assert!(!dm.has_artifact_at(unused).await?);
         abort(dm);
         Ok(())
     })
@@ -1697,67 +1614,6 @@ async fn test_interrupted_second_round_skips_finish() -> buck2_error::Result<()>
         );
         assert_eq!(stats.adaptive_stale_artifact_count, 2);
         assert_eq!(stats.retained_artifact_count, 1);
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-
-/// The destination's value names the same digests as the source's, so nothing is copied, held or
-/// tracked: whoever needs the destination materializes it from them.
-#[tokio::test]
-async fn test_a_copy_of_buck_out_content_is_nothing_to_the_core() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let (dm, io) = make(temp.path(), None, None);
-        let (src, dest) = (path("buck-out/v2/gen/src"), path("buck-out/v2/gen/copy"));
-        drop(report(&dm, &src, file("S")).await?);
-        dm.declare_copy_impl(
-            dest.clone(),
-            file("S"),
-            vec![CopiedArtifact::new(
-                src.clone(),
-                dest.clone(),
-                leaf(&file("S")),
-                None,
-            )],
-        )
-        .await?;
-        // So is a copy with no sources at all, the symlink at a configuration path.
-        dm.declare_copy_impl(path("buck-out/v2/gen/link"), file("L"), vec![])
-            .await?;
-        assert_eq!(io.take_log(), vec![]);
-        assert!(!dm.has_artifact_at(dest).await?);
-        // The source is not held: it can be taken for writing right away.
-        drop(
-            timeout(A_BIT, dm.prepare_outputs(vec![src]))
-                .await
-                .expect("nothing holds the source")?,
-        );
-        abort(dm);
-        Ok(())
-    })
-    .await
-}
-
-/// A copy of a source file is the action's to make under `hold_or_take`: declared to this core,
-/// it is refused.
-#[tokio::test]
-async fn test_a_copy_from_outside_buck_out_is_refused() -> buck2_error::Result<()> {
-    ignore_stack_overflow_checks_for_future(async {
-        let temp = ProjectRootTemp::new()?;
-        let (dm, io) = make(temp.path(), None, None);
-        let (src, dest) = (path("src/b.txt"), path("buck-out/v2/gen/copy"));
-        assert!(
-            dm.declare_copy_impl(
-                dest.clone(),
-                file("B"),
-                vec![CopiedArtifact::new(src, dest, leaf(&file("B")), None)],
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(io.take_log(), vec![]);
         abort(dm);
         Ok(())
     })

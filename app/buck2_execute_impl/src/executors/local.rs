@@ -1224,7 +1224,8 @@ impl LocalExecutor {
             Some(IncrementalRecord::Outputs(recorded)) => recorded,
         };
         let mut outputs = Vec::new();
-        // The recorded outputs, each with where the run that made the record left it.
+        // The recorded outputs, each with the index of its output and its path, which is where
+        // the run that made the record left it.
         let mut left: Vec<(usize, &RecordedOutput, ProjectRelativePathBuf)> = Vec::new();
         for output in request.outputs() {
             let path = output
@@ -1257,10 +1258,8 @@ impl LocalExecutor {
         else {
             return Ok(IncrementalStart::Clean);
         };
-        for ((index, _, left_at), value) in left.into_iter().zip(values) {
-            let output = &mut outputs[index];
-            let from = (left_at != output.path).then_some(left_at);
-            output.recorded = Some((value, from));
+        for ((index, _, _), value) in left.into_iter().zip(values) {
+            outputs[index].recorded = Some(value);
         }
         Ok(IncrementalStart::Outputs(outputs))
     }
@@ -1288,17 +1287,16 @@ impl LocalExecutor {
         let mut unrecorded = Vec::new();
         for output in outputs {
             match output.recorded {
-                Some((value, from)) => recorded.push((output.path, value, from)),
+                Some(value) => recorded.push((output.path, value)),
                 None => unrecorded.push(output.path),
             }
         }
-        let filled = fill_each(recorded, |(path, value, from)| async move {
+        let filled = fill_each(recorded, |(path, value)| async move {
             self.materializer
                 .fill(
                     lease,
                     path.clone(),
                     value,
-                    from,
                     self.invocation_re_use_case,
                     cancellations,
                 )
@@ -1387,9 +1385,8 @@ enum IncrementalStart {
 /// One output path of an incremental action and what its record has for it.
 struct IncrementalOutput {
     path: ProjectRelativePathBuf,
-    /// The recorded value and, for a content-based output, the content path it was left at;
-    /// `None` for an output the record lacks.
-    recorded: Option<(ArtifactValue, Option<ProjectRelativePathBuf>)>,
+    /// The recorded value; `None` for an output the record lacks.
+    recorded: Option<ArtifactValue>,
 }
 
 #[async_trait]

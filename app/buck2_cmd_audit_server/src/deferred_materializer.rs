@@ -68,20 +68,6 @@ impl ServerAuditSubcommand for DeferredMaterializerCommand {
                 let mut stderr = server_ctx.stderr()?;
                 writeln!(&mut stderr, "total errors: {n}")?;
             }
-            DeferredMaterializerSubcommand::Refresh { min_ttl } => {
-                deferred_materializer
-                    .refresh_ttls(min_ttl)
-                    .await
-                    .buck_error_context("Failed to refresh")?;
-            }
-            DeferredMaterializerSubcommand::GetRefreshLog => {
-                let text = deferred_materializer
-                    .get_ttl_refresh_log()
-                    .await
-                    .buck_error_context("Failed to get_ttl_refresh_log")?;
-
-                write!(stdout, "{text}")?;
-            }
             DeferredMaterializerSubcommand::TestIter { count } => {
                 let text = deferred_materializer
                     .test_iter(count)

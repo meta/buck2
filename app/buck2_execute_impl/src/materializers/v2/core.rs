@@ -80,7 +80,6 @@ use buck2_execute::blob_store::Origin;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::directory::ActionDirectoryEntry;
 use buck2_execute::directory::ActionDirectoryMember;
-use buck2_execute::directory::ActionImmutableDirectory;
 use buck2_execute::directory::ActionSharedDirectory;
 use buck2_execute::directory::INTERNER;
 use buck2_execute::execute::blocking::BlockingExecutor;
@@ -91,9 +90,7 @@ use buck2_execute::execute::readonly_outputs::seal_files;
 use buck2_execute::materialize::materializer::ArtifactNotMaterializedReason;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsArgs;
-use buck2_execute::materialize::materializer::CopiedArtifact;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
-use buck2_execute::materialize::materializer::DeclareMatchOutcome;
 use buck2_execute::materialize::materializer::HeldContent;
 use buck2_execute::materialize::materializer::MaterializationError;
 use buck2_execute::materialize::materializer::MaterializationPurpose;
@@ -106,7 +103,6 @@ use buck2_execute::materialize::materializer::MaterializerIterItem;
 use buck2_execute::materialize::materializer::ReadLease;
 use buck2_execute::materialize::materializer::TrackedPaths;
 use buck2_execute::materialize::materializer::WriteLease;
-use buck2_execute::materialize::materializer::WriteRequest;
 use buck2_execute::re::manager::ReConnectionManager;
 use buck2_fs::error::IoResultExt;
 use buck2_fs::fs_util;
@@ -620,6 +616,20 @@ impl<T: IoHandler + Allocative> DiskStateMaterializer<T> {
         self.store
     }
 
+    /// Whether the tree has `value` at `path`.
+    #[cfg(test)]
+    pub(crate) async fn tracks(
+        &self,
+        path: &ProjectRelativePath,
+        value: &ArtifactValue,
+    ) -> buck2_error::Result<bool> {
+        let (path, entry) = (path.to_buf(), value.entry().dupe());
+        self.on_processor(move |processor| {
+            processor.tree.matches(&path, &entry, &LinkTypes::Untyped)
+        })
+        .await
+    }
+
     /// How many access-time bumps wait for a flush to sqlite.
     #[cfg(test)]
     pub(crate) async fn pending_access_times(&self) -> buck2_error::Result<usize> {
@@ -712,12 +722,6 @@ fn duplicate(error: &MaterializationError) -> MaterializationError {
         MaterializationError::NotFound { source } => MaterializationError::NotFound {
             source: source.clone(),
         },
-        MaterializationError::SqliteDbError { path, source } => {
-            MaterializationError::SqliteDbError {
-                path: path.clone(),
-                source: source.dupe(),
-            }
-        }
     }
 }
 
@@ -868,54 +872,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         })
     }
 
-    /// A copy of buck-out content is nothing to this core: the destination's value names the
-    /// same digests as the source's, and whoever needs the destination on disk materializes it
-    /// from them, out of the store or the CAS. Nor is a symlink to a source, which copies
-    /// nothing. A copy of a source file is the action's to make under `hold_or_take`
-    /// (`materialize::produce`), as a local run makes its outputs; it does not come here.
-    async fn declare_copy_impl(
-        &self,
-        _path: ProjectRelativePathBuf,
-        _value: ArtifactValue,
-        srcs: Vec<CopiedArtifact>,
-    ) -> buck2_error::Result<()> {
-        let buck_out = self.io.buck_out_path();
-        let copies_a_source_file =
-            |src: &&CopiedArtifact| !src.src.starts_with(buck_out) && has_files(&src.dest_entry);
-        if let Some(src) = srcs.iter().find(copies_a_source_file) {
-            return Err(internal_error!(
-                "A copy of `{}`, outside buck-out, was declared to the disk-state materializer, which makes no copies: the action produces it under `hold_or_take`",
-                src.src
-            ));
-        }
-        Ok(())
-    }
-
-    /// Nothing to record: content in the CAS is reached through `materialize`, which carries the
-    /// value, and the request's use case is what any download is attributed to.
-    async fn declare_cas_many_impl<'a, 'b>(
-        &self,
-        _info: Arc<CasDownloadInfo>,
-        _artifacts: Vec<DeclareArtifactPayload>,
-    ) -> buck2_error::Result<()> {
-        Ok(())
-    }
-
-    /// Not this core's: a write is the action's to make under `hold_or_take`
-    /// (`materialize::produce`), as a local run makes its outputs.
-    async fn declare_write<'a>(
-        &self,
-        _generate: Box<dyn FnOnce() -> buck2_error::Result<Vec<WriteRequest>> + Send + 'a>,
-    ) -> buck2_error::Result<Vec<ArtifactValue>> {
-        Err(internal_error!(
-            "A write was declared to the disk-state materializer, which makes no writes: the action produces it under `hold_or_take`"
-        ))
-    }
-
-    fn is_disk_state(&self) -> bool {
-        true
-    }
-
     /// Found content is backed from its path before it is handed out: a previous daemon's write
     /// or copy, whose store went with it.
     async fn hold_or_take(
@@ -936,34 +892,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         Ok(HeldContent::Found(ReadLease::new(Roots(vec![guard]))))
     }
 
-    /// A match is a use of the matched roots, as a read is: what a dep-file hit goes on relying
-    /// on stays active for the cleaner, as it does under the deferred core.
-    async fn declare_match(
-        &self,
-        artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
-    ) -> buck2_error::Result<DeclareMatchOutcome> {
-        let all_match = self
-            .on_processor(move |processor| {
-                let all_match = artifacts.iter().all(|(path, value)| {
-                    processor
-                        .tree
-                        .matches(path, value.entry(), &LinkTypes::Untyped)
-                });
-                if all_match {
-                    let now = Timestamp::now();
-                    let mut change = TreeChange::default();
-                    for (path, _) in &artifacts {
-                        change.touched.extend(processor.tree.touch(path, now));
-                    }
-                    processor.account(&change);
-                    processor.persist(change);
-                }
-                all_match
-            })
-            .await?;
-        Ok(all_match.into())
-    }
-
     async fn has_artifact_at(&self, path: ProjectRelativePathBuf) -> buck2_error::Result<bool> {
         self.on_processor(move |processor| processor.tracked_entry(&path).is_some())
             .await
@@ -974,11 +902,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         paths: Vec<ProjectRelativePathBuf>,
     ) -> buck2_error::Result<WriteLease> {
         Ok(WriteLease::new(self.take_all_for_writing(paths).await?))
-    }
-
-    /// Nothing to do: this core keeps no declarations for an unused lease to cost its paths.
-    async fn start_writing(&self, _lease: &WriteLease) -> buck2_error::Result<()> {
-        Ok(())
     }
 
     async fn make_outputs_writable(
@@ -996,7 +919,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
         lease: &WriteLease,
         path: ProjectRelativePathBuf,
         value: ArtifactValue,
-        _from: Option<ProjectRelativePathBuf>,
         re_use_case: RemoteExecutorUseCase,
         cancellations: &CancellationContext,
     ) -> buck2_error::Result<()> {
@@ -1041,29 +963,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
                 MaterializationError::NotFound { source }.into()
             }
         })
-    }
-
-    async fn publish(
-        &self,
-        _lease: &WriteLease,
-        src: ProjectRelativePathBuf,
-        _dest: ProjectRelativePathBuf,
-        _value: ArtifactValue,
-    ) -> buck2_error::Result<ReadLease> {
-        Err(internal_error!(
-            "`{src}` was published to the disk-state materializer, which keeps a local output where its run wrote it"
-        ))
-    }
-
-    /// Paths without values: `ensure_materialized`'s, for the previous outputs of an incremental
-    /// action. A root this core tracks is on disk, which is all the caller asks of it; one it
-    /// does not track it has no value to make, and the action starts from what is there, which
-    /// may be less than the deferred core would have given it (the plan's OQ-VALUE-STORE).
-    async fn materialize_many(
-        &self,
-        _artifact_paths: Vec<ProjectRelativePathBuf>,
-    ) -> buck2_error::Result<BoxStream<'static, Result<(), MaterializationError>>> {
-        Ok(futures::stream::empty().boxed())
     }
 
     async fn get_materialized_file_paths(
@@ -1150,18 +1049,6 @@ impl<T: IoHandler + Allocative> Materializer for DiskStateMaterializer<T> {
                 .await;
         });
         Ok(UnboundedReceiverStream::new(stream).boxed())
-    }
-
-    /// TTLs are the standalone refresher's, not this core's.
-    async fn refresh_ttls(&self, _min_ttl: i64) -> buck2_error::Result<()> {
-        Ok(())
-    }
-
-    async fn get_ttl_refresh_log(&self) -> buck2_error::Result<String> {
-        Ok(
-            "The disk-state materializer does not refresh TTLs; the standalone refresher does"
-                .to_owned(),
-        )
     }
 
     async fn clean_stale_artifacts(
@@ -1615,17 +1502,6 @@ fn copy_from_disk(
         let _ignored = fs_util::remove_all(&dest);
     }
     copied
-}
-
-/// Whether `entry` has a file anywhere in it.
-fn has_files(entry: &ActionDirectoryEntry<ActionImmutableDirectory>) -> bool {
-    let mut walk = unordered_entry_walk(entry.as_ref().map_dir(Directory::as_ref));
-    while let Some((_, entry)) = walk.next() {
-        if let DirectoryEntry::Leaf(ActionDirectoryMember::File(_)) = entry {
-            return true;
-        }
-    }
-    false
 }
 
 /// The files of `entry`, on disk under `root`, as the store wants them for insertion.

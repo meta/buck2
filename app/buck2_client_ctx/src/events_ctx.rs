@@ -817,16 +817,13 @@ impl EventsCtx {
     }
 
     /// Sends the invocation record, if this command logs one.
-    async fn finalize_recorder(
-        self,
-        #[cfg_attr(
-            not(fbcode_build),
-            expect(unused_variables, reason = "used only by fbcode builds")
-        )]
-        result: Option<&mut ExitResult>,
-    ) -> Vec<String> {
+    async fn finalize_recorder(self, result: Option<&mut ExitResult>) -> Vec<String> {
         let mut errors = Vec::new();
+        let retried = result
+            .as_ref()
+            .is_some_and(|result| result.retries_command());
         if self.log_invocation_record
+            && !retried
             && let Some(recorder) = self.recorder
         {
             #[cfg(fbcode_build)]
@@ -983,6 +980,30 @@ mod tests {
             "{errors:?}"
         );
         assert!(errors[0].contains("Scribe sink not enabled"), "{errors:?}");
+    }
+
+    /// The errors of sending the invocation record of a command that ends with `result`. As in
+    /// `finalizing_errors`, "Scribe sink not enabled" shows that the record was attempted.
+    fn recorder_errors(mut result: ExitResult) -> Vec<String> {
+        buck2_events::sink::remote::disable();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let recorder = InvocationRecorder::new(TraceId::new(), None, SystemTime::now(), vec![]);
+        let ctx = EventsCtx::new(Some(recorder), vec![]);
+        runtime.block_on(ctx.finalize_recorder(Some(&mut result)))
+    }
+
+    #[test]
+    fn test_command_retried_in_full_binary_logs_no_invocation_record() {
+        let run = ExitResult::exec("target".into(), Vec::new(), None, Default::default());
+        let errors = recorder_errors(run);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("Scribe sink not enabled"), "{errors:?}");
+
+        let retry = ExitResult::retry_command_with("buck2-daemon".into());
+        assert_eq!(recorder_errors(retry), Vec::<String>::new());
     }
 
     /// The error of the first attempt at a command whose stream carries `events` and ends

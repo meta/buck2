@@ -541,9 +541,7 @@ impl InvocationRecorder {
 
     #[cfg(fbcode_build)]
     pub(crate) fn log_artillery_trace(&self, result: &mut ExitResult) {
-        if result.exit_code().is_none() && self.command_name != Some("run")
-            || self.should_restart && !result.is_success() && !crate::stdio::has_written_to_stdout()
-        {
+        if self.should_restart && !result.is_success() && !crate::stdio::has_written_to_stdout() {
             return;
         }
         art_cli_lite_rs_native::trace_cli("cli.buck2");

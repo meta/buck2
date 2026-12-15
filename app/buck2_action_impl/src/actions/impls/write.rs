@@ -296,16 +296,12 @@ impl WriteAction {
         };
         if let Some(cached) = cache.lookup(ctx, &key).await {
             let value = cached.value(self.inner.is_executable);
-            write_cache::declare(ctx, &self.output, value.dupe(), cached.info).await?;
             return Ok((value, ActionExecutionKind::Deferred));
         }
         let request = self.write_request(ctx)?;
         if populate {
             match cache.populate(ctx, &key, &request).await {
-                Ok((value, info)) => {
-                    write_cache::declare(ctx, &self.output, value.dupe(), info).await?;
-                    return Ok((value, ActionExecutionKind::Deferred));
-                }
+                Ok(value) => return Ok((value, ActionExecutionKind::Deferred)),
                 Err(e) => {
                     WriteActionCacheStats::bump(&WRITE_ACTION_CACHE_STATS.populate_failures);
                     // Producing the write anyway is the right fallback, but a cache that
@@ -317,7 +313,7 @@ impl WriteAction {
                 }
             }
         }
-        write_cache::declare_miss(ctx, request).await
+        write_cache::produce_miss(ctx, request).await
     }
 
     /// Declares the output as it would be declared without the cache, and checks the content

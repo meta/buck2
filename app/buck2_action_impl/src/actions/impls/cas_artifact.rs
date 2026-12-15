@@ -47,7 +47,6 @@ use buck2_execute::directory::re_tree_to_directory;
 use buck2_execute::execute::command_executor::ActionExecutionTimingData;
 use buck2_execute::execute::executor_stage_async;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
-use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::re::manager::ManagedRemoteExecutionClient;
 use buck2_execute::re::presence::NegativeCache;
 use buck2_fs::error::IoResultExt;
@@ -520,37 +519,11 @@ impl CasArtifactAction {
         ))
     }
 
-    async fn declare_output(
-        &self,
-        ctx: &dyn ActionExecutionCtx,
-        cas_download_info: Arc<CasDownloadInfo>,
-        value: &ArtifactValue,
-    ) -> buck2_error::Result<()> {
-        let path = ctx.fs().resolve_build(
-            self.output.get_path(),
-            if self.output.get_path().is_content_based_path() {
-                Some(value.content_based_path_hash())
-            } else {
-                None
-            }
-            .as_ref(),
-        )?;
-        ctx.materializer()
-            .declare_cas_many(
-                cas_download_info,
-                vec![DeclareArtifactPayload {
-                    path,
-                    artifact: value.dupe(),
-                }],
-            )
-            .await
-    }
-
     async fn execute_for_offline(
         &self,
         ctx: &mut dyn ActionExecutionCtx,
     ) -> buck2_error::Result<(ActionOutputs, ActionExecutionMetadata)> {
-        let outputs = offline::declare_copy_from_offline_cache(ctx, &[&self.output]).await?;
+        let outputs = offline::outputs_from_offline_cache(ctx, &[&self.output]).await?;
 
         Ok((
             outputs,
@@ -734,16 +707,9 @@ impl Action for CasArtifactAction {
             }
         };
 
-        executor_stage_async(
-            cas_artifact_stage(Phase::DeclareOutputs),
-            self.declare_output(&*ctx, cas_download_info, &value),
-        )
-        .await?;
-
         let io_provider = ctx.io_provider();
         if let Some(tracer) = TracingIoProvider::from_io(io_provider) {
-            offline::declare_copy_to_offline_output_cache(ctx, tracer, &self.output, value.dupe())
-                .await?;
+            offline::record_offline_output(ctx, tracer, &self.output, value.dupe())?;
         }
 
         Ok((

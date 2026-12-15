@@ -16,7 +16,6 @@ use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::internal_error;
 use buck2_execute::artifact_value::ArtifactValue;
-use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::materialize::materializer::WriteRequest;
 use buck2_execute::materialize::produce::Produced;
 use buck2_util::future::join_all;
@@ -55,31 +54,22 @@ pub(crate) async fn declare_writes(
         .collect();
     let digests: Vec<TrackedFileDigest> =
         outputs.iter().map(|(_, _, digest)| digest.dupe()).collect();
-    let Some((info, held)) = cas_probe::probe(ctx, digests).await else {
+    let Some(held) = cas_probe::probe(ctx, digests).await else {
         return here(ctx, generate()?).await;
     };
 
     let mut values: Vec<Option<ArtifactValue>> = vec![None; outputs.len()];
-    let mut in_cas = Vec::new();
     let mut missed: Vec<(usize, ProjectRelativePathBuf, TrackedFileDigest)> = Vec::new();
     for (i, ((path, is_executable, digest), held)) in outputs.into_iter().zip_eq(held).enumerate() {
         if held {
             // The check stamped the expiration onto `digest`.
-            let value = ArtifactValue::file(FileMetadata {
+            values[i] = Some(ArtifactValue::file(FileMetadata {
                 digest,
                 is_executable,
-            });
-            in_cas.push(DeclareArtifactPayload {
-                path,
-                artifact: value.dupe(),
-            });
-            values[i] = Some(value);
+            }));
         } else {
             missed.push((i, path, digest));
         }
-    }
-    if !in_cas.is_empty() {
-        ctx.materializer().declare_cas_many(info, in_cas).await?;
     }
 
     let mut made_here = false;

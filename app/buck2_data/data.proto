@@ -3359,8 +3359,8 @@ message CacheHitTimings {
   optional uint64 tree_fetch_us = 2;
   // Building the output metadata from the result, and claiming the action.
   optional uint64 local_bookkeeping_us = 3;
-  // Declaring the outputs to the materializer. Unset in paranoid mode, which
-  // downloads and declares in one step.
+  // Declaring the outputs to the deferred materializer. Unset by daemons
+  // without one.
   optional uint64 declare_us = 4;
   // Number of output trees in the result.
   uint64 tree_count = 5;

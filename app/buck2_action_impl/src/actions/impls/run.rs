@@ -1662,7 +1662,7 @@ impl RunAction {
         let output_refs: Vec<&BuildArtifact> = self.outputs.iter().collect();
 
         // Try to restore ALL outputs - any miss = total miss
-        match offline::declare_copy_from_offline_cache(ctx, &output_refs).await {
+        match offline::outputs_from_offline_cache(ctx, &output_refs).await {
             Ok(outputs) => Ok(Some((
                 outputs,
                 ActionExecutionMetadata {
@@ -1958,13 +1958,7 @@ impl Action for RunAction {
             if let Some(tracer) = TracingIoProvider::from_io(io_provider) {
                 for output in self.outputs.iter() {
                     if let Some(value) = outputs.get(output.get_path()) {
-                        offline::declare_copy_to_offline_output_cache(
-                            ctx,
-                            tracer,
-                            output,
-                            value.dupe(),
-                        )
-                        .await?;
+                        offline::record_offline_output(ctx, tracer, output, value.dupe())?;
                     }
                 }
             }

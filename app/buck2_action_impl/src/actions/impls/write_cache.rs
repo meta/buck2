@@ -15,17 +15,15 @@
 //! content's digest. A hit declares the output as CAS content without rendering the command
 //! line. A miss renders it, and where the write is one to record (`WriteCache::use_for`)
 //! uploads the content and records the entry; otherwise it is produced the way a run action's
-//! output is, locally or remotely (`declare_miss`). `verify` renders every write and compares a
+//! output is, locally or remotely (`produce_miss`). `verify` renders every write and compares a
 //! hit's content against it, for trying the key out.
 //!
 //! A write with `absolute` renders the project root, which is not the same between hosts, so
 //! it does not go through the cache at all (`WriteAction::execute`).
 
 use std::hash::Hasher;
-use std::sync::Arc;
 
 use buck2_artifact::artifact::artifact_type::Artifact;
-use buck2_artifact::artifact::build_artifact::BuildArtifact;
 use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::actions::execute::action_executor::ActionExecutionKind;
 use buck2_build_api::actions::impls::run_action_knobs::WriteActionCacheMode;
@@ -51,8 +49,6 @@ use buck2_execute::execute::action_digest_and_blobs::ActionDigestAndBlobs;
 use buck2_execute::execute::action_digest_and_blobs::ActionDigestAndBlobsBuilder;
 use buck2_execute::execute::write_action_cache::PopulateOutcome;
 use buck2_execute::execute::write_action_cache::WriteActionCache;
-use buck2_execute::materialize::materializer::CasDownloadInfo;
-use buck2_execute::materialize::materializer::DeclareArtifactPayload;
 use buck2_execute::materialize::materializer::WriteRequest;
 use buck2_execute::re::ttl::re_expiration_from_ttl;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
@@ -188,7 +184,6 @@ impl<'a> WriteCache<'a> {
         key: &WriteCacheKey,
     ) -> Option<CachedContent> {
         let action = action(key, ctx);
-        let use_case = self.cache.use_case();
         let result = match self.cache.lookup(&action).await {
             Ok(Some(result)) => result,
             Ok(None) => {
@@ -236,27 +231,18 @@ impl<'a> WriteCache<'a> {
             expires,
             ctx.digest_config().cas_digest_config(),
         );
-        let info = CasDownloadInfo::new_execution(
-            action.action,
-            use_case,
-            now,
-            expires.duration_since(now),
-        );
         WriteActionCacheStats::bump(&WRITE_ACTION_CACHE_STATS.hits);
-        Some(CachedContent {
-            digest,
-            info: Arc::new(info),
-        })
+        Some(CachedContent { digest })
     }
 
     /// Records `request`'s content as what `key` identifies, uploading it to the CAS, and returns
-    /// it with the download info to declare it under.
+    /// its value.
     pub(crate) async fn populate(
         self,
         ctx: &dyn ActionExecutionCtx,
         key: &WriteCacheKey,
         request: &WriteRequest,
-    ) -> buck2_error::Result<(ArtifactValue, Arc<CasDownloadInfo>)> {
+    ) -> buck2_error::Result<ArtifactValue> {
         let digest_config = ctx.digest_config();
         let digest =
             TrackedFileDigest::from_content(&request.content, digest_config.cas_digest_config());
@@ -282,22 +268,16 @@ impl<'a> WriteCache<'a> {
         }
         WriteActionCacheStats::bump(&WRITE_ACTION_CACHE_STATS.populated);
 
-        let value = ArtifactValue::file(FileMetadata {
+        Ok(ArtifactValue::file(FileMetadata {
             digest,
             is_executable: request.is_executable,
-        });
-        Ok((
-            value,
-            Arc::new(CasDownloadInfo::new_uploaded(self.cache.use_case())),
-        ))
+        }))
     }
 }
 
-/// Content the cache holds for a write: its digest, carrying the expiration the entry reported,
-/// and the download info to declare it under.
+/// Content the cache holds for a write: its digest, carrying the expiration the entry reported.
 pub(crate) struct CachedContent {
     pub(crate) digest: TrackedFileDigest,
-    pub(crate) info: Arc<CasDownloadInfo>,
 }
 
 impl CachedContent {
@@ -309,36 +289,10 @@ impl CachedContent {
     }
 }
 
-/// Declares `value`, CAS content per `info`, as the write's output at `output`.
-pub(crate) async fn declare(
-    ctx: &dyn ActionExecutionCtx,
-    output: &BuildArtifact,
-    value: ArtifactValue,
-    info: Arc<CasDownloadInfo>,
-) -> buck2_error::Result<()> {
-    let path = ctx.fs().resolve_build(
-        output.get_path(),
-        output
-            .get_path()
-            .is_content_based_path()
-            .then(|| value.content_based_path_hash())
-            .as_ref(),
-    )?;
-    ctx.materializer()
-        .declare_cas_many(
-            info,
-            vec![DeclareArtifactPayload {
-                path,
-                artifact: value,
-            }],
-        )
-        .await
-}
-
-/// Declares `request`, a write the cache missed, as the write's output: made here or uploaded,
-/// as `produce::produce_write` says. Returns the value with `Simple` for a write made here and
-/// `Deferred` for one declared from the CAS or found on disk.
-pub(crate) async fn declare_miss(
+/// Produces `request`, a write the cache missed: made here or uploaded, as
+/// `produce::produce_write` says. Returns the value with `Simple` for a write made here and
+/// `Deferred` for one uploaded or found on disk.
+pub(crate) async fn produce_miss(
     ctx: &dyn ActionExecutionCtx,
     request: WriteRequest,
 ) -> buck2_error::Result<(ArtifactValue, ActionExecutionKind)> {

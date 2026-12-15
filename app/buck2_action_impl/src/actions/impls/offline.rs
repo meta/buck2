@@ -15,43 +15,34 @@ use buck2_build_api::actions::ActionExecutionCtx;
 use buck2_build_api::actions::execute::action_executor::ActionOutputs;
 use buck2_common::file_ops::metadata::FileDigestConfig;
 use buck2_common::io::trace::TracingIoProvider;
-use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_execute::artifact_value::ArtifactValue;
 use buck2_execute::directory::INTERNER;
 use buck2_execute::entry::build_entry_from_disk;
-use buck2_execute::materialize::materializer::CopiedArtifact;
 use buck2_hash::BuckMutInsertionMap;
 use dupe::Dupe;
 
-/// Declares a copy of the output artifact into the offline cache for use in an offline build,
-/// and records the copy in the trace with its value, so that exporting the trace can
-/// materialize it.
-pub(crate) async fn declare_copy_to_offline_output_cache(
+/// Records in the trace that the offline cache holds the output artifact, with its value, so
+/// that exporting the trace can materialize it there for use in an offline build.
+pub(crate) fn record_offline_output(
     ctx: &dyn ActionExecutionCtx,
     tracer: &TracingIoProvider,
     output: &BuildArtifact,
     value: ArtifactValue,
 ) -> buck2_error::Result<()> {
-    let build_path = ctx
-        .fs()
-        .resolve_build(output.get_path(), Some(&value.content_based_path_hash()))?;
     let offline_cache_path = ctx
         .fs()
         .resolve_offline_output_cache_path(output.get_path())?;
-    let traced_value = Arc::new(value.dupe());
-    declare_copy_materialization(ctx, build_path, offline_cache_path.clone(), value).await?;
-    tracer.add_buck_out_entry(offline_cache_path, traced_value);
+    tracer.add_buck_out_entry(offline_cache_path, Arc::new(value));
 
     Ok(())
 }
 
-/// Declares copy materializations to copy offline-cached BuildArtifact outputs
-/// to the build output directory. Used only during offline builds to ensure buck
-/// does not make any network requests.
+/// The values of offline-cached BuildArtifact outputs, read from the offline cache. Used only
+/// during offline builds to ensure buck does not make any network requests.
 ///
 /// Returns ActionOutputs with all requested outputs on success.
 /// Returns error if ANY output is missing from offline cache.
-pub(crate) async fn declare_copy_from_offline_cache(
+pub(crate) async fn outputs_from_offline_cache(
     ctx: &mut dyn ActionExecutionCtx,
     outputs: &[&BuildArtifact],
 ) -> buck2_error::Result<ActionOutputs> {
@@ -85,30 +76,8 @@ pub(crate) async fn declare_copy_from_offline_cache(
             });
         let value = ArtifactValue::new(entry, None);
 
-        let build_path = ctx
-            .fs()
-            .resolve_build(output.get_path(), Some(&value.content_based_path_hash()))?;
-        declare_copy_materialization(ctx, offline_cache_path, build_path, value.dupe()).await?;
-
         restored_outputs.insert(output.get_path().dupe(), value);
     }
 
     Ok(ActionOutputs::new(restored_outputs))
-}
-
-/// Declares a generic copy materialization from src to dest.
-async fn declare_copy_materialization(
-    ctx: &dyn ActionExecutionCtx,
-    src: ProjectRelativePathBuf,
-    dest: ProjectRelativePathBuf,
-    value: ArtifactValue,
-) -> buck2_error::Result<()> {
-    let immutable_entry = value.entry().dupe().map_dir(|d| d.as_immutable());
-    ctx.materializer()
-        .declare_copy(
-            dest.clone(),
-            value,
-            vec![CopiedArtifact::new(src, dest, immutable_entry, None)],
-        )
-        .await
 }

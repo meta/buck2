@@ -45,7 +45,7 @@ use buck2_execute::materialize::http::http_download;
 use buck2_execute::materialize::http::http_head;
 use buck2_execute::materialize::materializer::CasDownloadInfo;
 use buck2_execute::materialize::materializer::DeclareArtifactPayload;
-use buck2_execute::materialize::materializer::DeclareMatchOutcome;
+use buck2_execute::materialize::materializer::HeldContent;
 use buck2_execute::re::presence::NegativeCache;
 use buck2_hash::BuckMutInsertionSet;
 use buck2_http::HttpClient;
@@ -244,12 +244,12 @@ impl DownloadFileAction {
         )
     }
 
-    /// Declares the output as a CAS download when the CAS already holds the content, which
+    /// The output's value when the CAS already holds the content, which
     /// leaves nothing to fetch from the origin server or to write to disk now. `None` when the
     /// content is not there, is about to expire, or there is no CAS to ask. Asked under
     /// `--local-only` and `--no-remote-cache` too, unlike a write's or copy's probe
     /// (`ActionExecutionCtx::may_probe_cas`): the CAS stands in for the URL here, not for a cache.
-    async fn declare_from_cas(
+    async fn value_from_cas(
         &self,
         ctx: &dyn ActionExecutionCtx,
         metadata: &FileMetadata,
@@ -258,7 +258,7 @@ impl DownloadFileAction {
             return Ok(None);
         }
         let use_case = ctx.invocation_re_use_case();
-        let info = Arc::new(CasDownloadInfo::new_probed(use_case));
+        let info = CasDownloadInfo::new_probed(use_case);
         let digest = metadata.digest.data();
 
         // The CAS reports every digest of size 0 as present, so the probe cannot tell a checksum
@@ -297,30 +297,18 @@ impl DownloadFileAction {
             }
         };
 
-        let value = ArtifactValue::file(FileMetadata {
+        Ok(Some(ArtifactValue::file(FileMetadata {
             digest: TrackedFileDigest::new_expires(
                 digest.dupe(),
                 expiration,
                 ctx.digest_config().cas_digest_config(),
             ),
             is_executable: metadata.is_executable,
-        });
-        let path = self.output_path(ctx, &value)?;
-        ctx.materializer()
-            .declare_cas_many(
-                info,
-                vec![DeclareArtifactPayload {
-                    path,
-                    artifact: value.dupe(),
-                }],
-            )
-            .await?;
-
-        Ok(Some(value))
+        })))
     }
 
-    /// Puts the content at the output path now, unless the materializer already has exactly this
-    /// content there from an earlier daemon.
+    /// Puts the content at the output path now, unless the path already holds exactly this
+    /// content from an earlier download.
     async fn download(
         &self,
         ctx: &dyn ActionExecutionCtx,
@@ -330,25 +318,29 @@ impl DownloadFileAction {
     ) -> buck2_error::Result<(ArtifactValue, ActionExecutionKind)> {
         let materializer = ctx.materializer();
 
-        let path = match metadata {
+        let (path, output_lease) = match metadata {
             Some(metadata) => {
                 let value = ArtifactValue::file(metadata.dupe());
                 let path = self.output_path(ctx, &value)?;
-                if let DeclareMatchOutcome::Match = materializer
-                    .declare_match(vec![(path.clone(), value.dupe())])
+                match materializer
+                    .hold_or_take(path.clone(), value.dupe())
                     .await?
                 {
-                    return Ok((value, ActionExecutionKind::Simple));
+                    HeldContent::Found(_lease) => {
+                        return Ok((value, ActionExecutionKind::Simple));
+                    }
+                    HeldContent::Missing(lease) => (path, lease),
                 }
-                path
             }
-            None => ctx.fs().resolve_build(self.output().get_path(), None)?,
+            None => {
+                let path = ctx.fs().resolve_build(self.output().get_path(), None)?;
+                let lease = materializer.prepare_outputs(vec![path.clone()]).await?;
+                (path, lease)
+            }
         };
 
-        // Whatever is at the path is stale or untracked; the `declare_existing` below replaces
-        // the materializer's record of it, so the disk has to be cleared to match. The lease is
-        // held until that report is in.
-        let output_lease = materializer.prepare_outputs(vec![path.clone()]).await?;
+        // Whatever is at the path is stale or untracked, and goes before the download writes
+        // there. The lease is held until the report of what the download wrote is in.
         ctx.blocking_executor()
             .execute_io(
                 Box::new(CleanOutputPaths {
@@ -413,7 +405,7 @@ impl DownloadFileAction {
         &self,
         ctx: &mut dyn ActionExecutionCtx,
     ) -> buck2_error::Result<(ActionOutputs, ActionExecutionMetadata)> {
-        let outputs = offline::declare_copy_from_offline_cache(ctx, &[self.output()]).await?;
+        let outputs = offline::outputs_from_offline_cache(ctx, &[self.output()]).await?;
 
         Ok((
             outputs,
@@ -504,7 +496,7 @@ impl Action for DownloadFileAction {
         }
 
         let (value, execution_kind) = match &metadata {
-            Some(metadata) => match self.declare_from_cas(ctx, metadata).await? {
+            Some(metadata) => match self.value_from_cas(ctx, metadata).await? {
                 Some(value) => (value, ActionExecutionKind::Deferred),
                 None => self.download(ctx, client, url, Some(metadata)).await?,
             },
@@ -515,8 +507,7 @@ impl Action for DownloadFileAction {
         // so we can include it in the offline archive manifest later.
         let io_provider = ctx.io_provider();
         if let Some(tracer) = TracingIoProvider::from_io(io_provider) {
-            offline::declare_copy_to_offline_output_cache(ctx, tracer, self.output(), value.dupe())
-                .await?;
+            offline::record_offline_output(ctx, tracer, self.output(), value.dupe())?;
         }
 
         Ok((

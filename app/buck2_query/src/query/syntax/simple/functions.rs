@@ -362,9 +362,9 @@ impl<Env: QueryEnvironment> DefaultQueryFunctionsModule<Env> {
     /// ```
     /// and
     /// ```text
-    /// $ buck2 uquery "buildfile(owner(app/buck2_action_impl_tests/src/context.rs))"
+    /// $ buck2 uquery "buildfile(owner(//buck2/app/buck2_action_impl_tests/src/context.rs))"
     /// ```
-    /// both return `buck2/app/buck2_action_impl_tests/TARGETS`.
+    /// both return `buck2/app/buck2_action_impl_tests/BUCK`.
     async fn buildfile(&self, targets: TargetSet<Env::Target>) -> QueryFuncResult<Env> {
         Ok(self.implementation.buildfile(&targets)?.into())
     }
@@ -551,7 +551,7 @@ impl<Env: QueryEnvironment> DefaultQueryFunctionsModule<Env> {
     ///
     /// For example:
     /// ```text
-    /// $ buck2 uquery "owner('app/buck2/src/lib.rs')"
+    /// $ buck2 uquery "owner('//buck2/app/buck2/src/lib.rs')"
     ///
     /// //buck2/app/buck2:buck2-unittest
     /// //buck2/app/buck2:buck2

@@ -565,15 +565,31 @@ def __startup__() -> None:
 def __passthrough_exec_module() -> None:
     # Delegate this module execution to the next module in the path, if any,
     # effectively making this sitecustomize.py a passthrough module.
-    paths = itertools.dropwhile(lambda p: not __file__.startswith(p), sys.path)
-    spec = PathFinder.find_spec(
-        __name__, path=[p for p in paths if not __file__.startswith(p)]
-    )
-    if spec:
+    # Canonicalize paths so symlinked aliases (e.g. /tmp vs /private/tmp on
+    # macOS, or file-level symlinks in link trees) and empty sys.path entries
+    # ("") do not re-execute this file and wipe saved_env.
+    real_file = os.path.normcase(os.path.realpath(__file__))
+    real_dir = os.path.normcase(os.path.realpath(os.path.dirname(__file__)))
+
+    def _is_this_dir(p: str) -> bool:
+        try:
+            return os.path.normcase(os.path.realpath(p)) == real_dir
+        except OSError:
+            return False
+
+    paths = itertools.dropwhile(lambda p: not _is_this_dir(p), sys.path)
+    for p in paths:
+        if _is_this_dir(p):
+            continue
+        spec = PathFinder.find_spec(__name__, path=[p])
+        if spec is None or spec.loader is None:
+            continue
+        if spec.origin and os.path.normcase(os.path.realpath(spec.origin)) == real_file:
+            continue
         mod = module_from_spec(spec)
         sys.modules[__name__] = mod
-        # pyre-fixme[16]: Optional type has no attribute `exec_module`.
         spec.loader.exec_module(mod)
+        return
 
 
 __install_path_propagating_finder()

@@ -138,7 +138,6 @@ use crate::materializers::deferred::MaterializerSizeStats;
 use crate::materializers::deferred::SharedMaterializingError;
 use crate::materializers::deferred::TtlRefreshConfiguration;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMaterializationMethod;
 use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
 use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
 use crate::materializers::deferred::clean_stale::CleanStaleConfig;
@@ -220,8 +219,6 @@ impl DiskStateMaterializer<DefaultIoHandler> {
                 buck_out_path,
                 re_client_manager,
                 blocking_executor.dupe(),
-                // The report seals every root, whichever way it came to be on disk.
-                false,
             )),
             BlobStore::global(),
             blocking_executor,
@@ -1528,16 +1525,9 @@ fn download_task<T: IoHandler>(
             exclusions.extend(served);
             let delta = delta_entry(&entry, &root, &exclusions, io.digest_config())
                 .map_err(SharedMaterializingError::Error)?;
-            io.materialize_entry(
-                root,
-                Arc::new(ArtifactMaterializationMethod::CasDownload { info }),
-                delta,
-                roots,
-                dispatcher,
-                cancellations,
-            )
-            .await
-            .map_err(shared)
+            io.materialize_entry(root, info, delta, roots, dispatcher, cancellations)
+                .await
+                .map_err(shared)
         };
         maybe_proxy_current_span(parent_span, move || with_dispatcher_async(scope, download))
             .boxed()

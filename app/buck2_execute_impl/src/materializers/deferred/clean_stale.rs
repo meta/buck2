@@ -9,7 +9,6 @@
  */
 
 use std::io::ErrorKind;
-use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -17,14 +16,12 @@ use std::time::Instant;
 use buck2_common::file_ops::metadata::FileType;
 use buck2_common::legacy_configs::configs::LegacyBuckConfig;
 use buck2_common::legacy_configs::key::BuckconfigKeyRef;
-use buck2_common::liveliness_observer::LivelinessGuard;
 use buck2_common::liveliness_observer::LivelinessObserverSync;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::soft_error_or_panic;
-use buck2_core::tag_error;
 use buck2_data::CleanStaleResultKind;
 use buck2_data::CleanStaleStats;
 use buck2_data::clean_stale_result::AdaptiveOutcome;
@@ -32,17 +29,13 @@ use buck2_data::clean_stale_result::FailurePhase;
 use buck2_data::clean_stale_result::Origin;
 use buck2_data::clean_stale_result::PolicyMode;
 use buck2_data::clean_stale_result::Trigger;
-use buck2_error::BuckErrorContext;
-use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_error::buck2_error;
 use buck2_events::daemon_id::DaemonId;
 use buck2_events::dispatch::EventDispatcher;
-use buck2_events::dispatch::get_dispatcher_opt;
 use buck2_events::metadata;
 use buck2_execute::execute::blocking::IoRequest;
 use buck2_execute::execute::clean_output_paths::cleanup_path;
-use buck2_execute::materialize::materializer::CasDownloadInfo;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsArgs;
 use buck2_execute::materialize::materializer::CleanStaleArtifactsPolicy;
 use buck2_fs::fs_util;
@@ -52,41 +45,18 @@ use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_path::AbsPath;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_fs::paths::file_name::FileName;
-use buck2_fs::paths::file_name::FileNameBuf;
 use buck2_wrapper_common::invocation_id::TraceId;
-use derivative::Derivative;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
-use futures::FutureExt;
-use futures::future::BoxFuture;
 use jiff::SignedDuration;
 use jiff::Timestamp;
-use tokio::sync::oneshot::Sender;
 
-use crate::materializers::deferred::ArtifactMaterializationStage;
-use crate::materializers::deferred::DeferredMaterializerCommandProcessor;
-use crate::materializers::deferred::DeferredMaterializerStats;
-use crate::materializers::deferred::LowPriorityMaterializerCommand;
-use crate::materializers::deferred::MaterializerSender;
 use crate::materializers::deferred::MaterializerSizeStats;
-use crate::materializers::deferred::SharedMaterializingError;
 use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMaterializationData;
-use crate::materializers::deferred::artifact_tree::ArtifactTree;
-use crate::materializers::deferred::artifact_tree::CleaningFuture;
-use crate::materializers::deferred::artifact_tree::ProcessingFuture;
 use crate::materializers::deferred::artifact_tree::UnmaterializationEligibility;
 use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibilityReason;
 use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibleArtifact;
-use crate::materializers::deferred::artifact_tree::UnmaterializationUpload;
-use crate::materializers::deferred::artifact_tree::UnmaterializeArtifactsResult;
-use crate::materializers::deferred::artifact_tree::Version;
-use crate::materializers::deferred::artifact_tree::artifact_metadata_size;
-use crate::materializers::deferred::data_tree::DataTreeChildren;
-use crate::materializers::deferred::extension::ExtensionCommand;
 use crate::materializers::deferred::io_handler::IoHandler;
-use crate::materializers::deferred::join_all_existing_futs;
-use crate::sqlite::materializer_db::MaterializerStateSqliteDb;
 
 pub const DEFAULT_CLEAN_STALE_TTL_DAYS: u64 = 7;
 
@@ -322,25 +292,6 @@ pub(crate) fn resolve_clean_stale_params(
     }
 }
 
-#[derive(Derivative)]
-#[derivative(Debug)]
-pub(super) struct CleanStaleArtifactsExtensionCommand {
-    pub kind: CleanStaleArtifactsExtensionCommandKind,
-    #[derivative(Debug = "ignore")]
-    pub sender: Sender<BoxFuture<'static, CleanOutcome>>,
-}
-
-#[derive(Debug)]
-pub(super) enum CleanStaleArtifactsExtensionCommandKind {
-    Configured {
-        dispatcher: EventDispatcher,
-        dry_run: bool,
-        tracked_only: bool,
-        origin: Origin,
-    },
-    Explicit(CleanStaleArtifactsCommand),
-}
-
 #[derive(Clone)]
 pub struct CleanResult {
     kind: CleanStaleResultKind,
@@ -367,8 +318,6 @@ pub(crate) enum CleanFailurePhase {
     RootDiscovery,
     Scan,
     StateValidation,
-    Invalidation,
-    Unmaterialization,
     Clean,
 }
 
@@ -418,17 +367,6 @@ impl PendingCleanFailure {
 }
 
 pub(crate) type CleanOutcome = Result<CleanResult, CleanFailure>;
-
-enum PendingCleanResult {
-    Finished(CleanResult),
-    Pending(BoxFuture<'static, CleanOutcome>),
-}
-
-impl From<CleanResult> for PendingCleanResult {
-    fn from(val: CleanResult) -> Self {
-        PendingCleanResult::Finished(val)
-    }
-}
 
 impl From<CleanResult> for buck2_cli_proto::CleanStaleResponse {
     fn from(result: CleanResult) -> Self {
@@ -553,438 +491,7 @@ impl CleanFailurePhase {
             Self::RootDiscovery => FailurePhase::RootDiscovery,
             Self::Scan => FailurePhase::Scan,
             Self::StateValidation => FailurePhase::StateValidation,
-            Self::Invalidation => FailurePhase::Invalidation,
-            Self::Unmaterialization => FailurePhase::Unmaterialization,
             Self::Clean => FailurePhase::Clean,
-        }
-    }
-}
-
-impl<T: IoHandler> ExtensionCommand<T> for CleanStaleArtifactsExtensionCommand {
-    fn execute(self: Box<Self>, processor: &mut DeferredMaterializerCommandProcessor<T>) {
-        let cmd = match self.kind {
-            CleanStaleArtifactsExtensionCommandKind::Configured {
-                dispatcher,
-                dry_run,
-                tracked_only,
-                origin,
-            } => processor.configured_clean_stale_command(
-                dispatcher,
-                dry_run,
-                tracked_only,
-                Trigger::ManualConfigured,
-                origin,
-            ),
-            CleanStaleArtifactsExtensionCommandKind::Explicit(mut cmd) => {
-                // The sender-side constructor has no `IoHandler`, so it cannot
-                // resolve buck-out; the processor's volume is authoritative.
-                cmd.buck_out_abs_path = processor.buck_out_abs_path.dupe();
-                cmd
-            }
-        };
-        let trace_id = cmd.dispatcher.trace_id().clone();
-        let daemon_id = cmd.dispatcher.daemon_id().clone();
-        let fut = cmd.create_clean_fut(processor, Some(trace_id), daemon_id);
-        let _ignored = self.sender.send(fut);
-    }
-}
-
-#[derive(Derivative)]
-#[derivative(Debug)]
-pub(super) struct FinishUnmaterializationUpload {
-    upload: UnmaterializationUpload,
-    info: Arc<CasDownloadInfo>,
-    #[derivative(Debug = "ignore")]
-    cleaning_fut: CleaningFuture,
-    #[derivative(Debug = "ignore")]
-    sender: Sender<buck2_error::Result<Option<UnmaterializationIneligibleArtifact>>>,
-}
-
-impl FinishUnmaterializationUpload {
-    pub(super) fn execute<T: IoHandler>(
-        self,
-        processor: &mut DeferredMaterializerCommandProcessor<T>,
-    ) {
-        let Self {
-            upload,
-            info,
-            cleaning_fut,
-            sender,
-        } = self;
-        let result = processor
-            .sqlite_db
-            .as_mut()
-            .internal_error("Materializer sqlite state disappeared during unmaterialization")
-            .and_then(|sqlite_db| {
-                processor.tree.finish_unmaterialization_upload(
-                    upload,
-                    info,
-                    cleaning_fut,
-                    sqlite_db,
-                    &processor.stats,
-                )
-            });
-        let _ignored = sender.send(result);
-    }
-}
-
-impl CleanStaleArtifactsCommand {
-    pub(super) fn create_clean_fut<T: IoHandler>(
-        &self,
-        processor: &mut DeferredMaterializerCommandProcessor<T>,
-        trace_id: Option<TraceId>,
-        daemon_id: DaemonId,
-    ) -> BoxFuture<'static, CleanOutcome> {
-        let start_time = Instant::now();
-        let trigger = self.trigger;
-        let origin = self.origin;
-        let policy_mode = self.policy_mode;
-        let tracked_only = self.tracked_only;
-        let disk_space = CleanDiskSpace::new(self.buck_out_abs_path.as_deref());
-        let pending_result = self.create_pending_clean_result(processor);
-        let dispatcher_dup = self.dispatcher.dupe();
-        async move {
-            let mut result = match pending_result {
-                Ok(res) => match res {
-                    PendingCleanResult::Finished(result) => Ok(result),
-                    PendingCleanResult::Pending(fut) => fut.await,
-                },
-                Err(e) => Err(e),
-            };
-            disk_space.record(&mut result);
-            let result_event: buck2_data::CleanStaleResult = create_result(
-                result.clone(),
-                trace_id,
-                &daemon_id,
-                (Instant::now() - start_time).as_secs(),
-                trigger,
-                origin,
-                policy_mode,
-                tracked_only,
-            );
-            dispatcher_dup.instant_event(result_event);
-            result
-        }
-        .boxed()
-    }
-
-    fn create_pending_clean_result<T: IoHandler>(
-        &self,
-        processor: &mut DeferredMaterializerCommandProcessor<T>,
-    ) -> Result<PendingCleanResult, CleanFailure> {
-        let (liveliness_observer, liveliness_guard) = LivelinessGuard::create_sync();
-        *processor.command_sender.clean_guard.write() = Some(liveliness_guard);
-        let cleaning_version = processor.next_version();
-        let stats = initial_stats(processor.stats.sizes());
-        let adaptive_outcome = if self.adaptive_low_disk.is_some() {
-            AdaptiveOutcome::Unspecified
-        } else {
-            AdaptiveOutcome::Disabled
-        };
-
-        if let Some(sqlite_db) = processor.sqlite_db.as_mut() {
-            if !processor.defer_write_actions {
-                Ok(CleanResult::new(
-                    CleanStaleResultKind::SkippedDeferWriteDisabled,
-                    stats,
-                    adaptive_outcome,
-                )
-                .into())
-            } else {
-                if self
-                    .adaptive_low_disk
-                    .as_ref()
-                    .is_some_and(|params| params.unmaterialize_active)
-                    && processor.rematerialization_ttl.is_none()
-                {
-                    tracing::info!(
-                        "Disabling adaptive active-artifact unmaterialization because no TTL refresh interval is available"
-                    );
-                }
-                self.scan_and_create_clean_fut(
-                    &mut processor.tree,
-                    sqlite_db,
-                    &processor.io,
-                    &processor.stats,
-                    processor.cancellations,
-                    liveliness_observer.clone(),
-                    processor.rematerialization_ttl,
-                    self.unmaterialize_upload.as_ref(),
-                    cleaning_version,
-                    processor.command_sender.dupe(),
-                    stats,
-                )
-            }
-        } else {
-            Ok(CleanResult::new(
-                CleanStaleResultKind::SkippedSqliteDisabled,
-                stats,
-                adaptive_outcome,
-            )
-            .into())
-        }
-    }
-
-    fn scan_and_create_clean_fut<T: IoHandler>(
-        &self,
-        tree: &mut ArtifactTree,
-        sqlite_db: &mut MaterializerStateSqliteDb,
-        io: &Arc<T>,
-        materializer_stats: &Arc<DeferredMaterializerStats>,
-        cancellations: &'static CancellationContext,
-        liveliness_observer: Arc<dyn LivelinessObserverSync>,
-        rematerialization_ttl: Option<SignedDuration>,
-        upload_config: Option<&UnmaterializationUploadConfig>,
-        cleaning_version: Version,
-        command_sender: Arc<MaterializerSender<T>>,
-        mut stats: CleanStaleStats,
-    ) -> Result<PendingCleanResult, CleanFailure> {
-        let start_time = Instant::now();
-        let mut adaptive_outcome = if self.adaptive_low_disk.is_some() {
-            AdaptiveOutcome::Unspecified
-        } else {
-            AdaptiveOutcome::Disabled
-        };
-        let mut record_unmaterialization_ineligibility = false;
-        let mut adaptive_rounds = None;
-
-        let mut artifact_dirs = Vec::new();
-        let mut scan_error: Option<PendingCleanFailure> = None;
-        for dir_name in ARTIFACT_DIRS {
-            let dir_path = io
-                .buck_out_path()
-                .join(ProjectRelativePathBuf::unchecked_new(dir_name.to_string()));
-            let dir_abs = io.fs().resolve(&dir_path);
-            match fs_util::try_exists(&dir_abs) {
-                Ok(true) => artifact_dirs.push(dir_path),
-                Ok(false) => {}
-                Err(error) => {
-                    let error = error.context(format!(
-                        "Error checking clean-stale artifact directory `{dir_abs}`"
-                    ));
-                    if scan_error.is_none() {
-                        scan_error = Some(PendingCleanFailure {
-                            phase: CleanFailurePhase::RootDiscovery,
-                            error,
-                        });
-                    }
-                }
-            }
-        }
-        if artifact_dirs.is_empty() {
-            return match scan_error {
-                Some(error) => {
-                    stats.scan_duration_s = (Instant::now() - start_time).as_secs();
-                    Err(error.with_stats(stats, adaptive_outcome))
-                }
-                None => Ok(CleanResult::new(
-                    CleanStaleResultKind::SkippedNoGenDir,
-                    stats,
-                    adaptive_outcome,
-                )
-                .into()),
-            };
-        }
-
-        let mut found_paths = Vec::new();
-        if self.tracked_only {
-            find_stale_tracked_only(tree, self.keep_since_time, &mut found_paths)
-        } else {
-            for dir_path in &artifact_dirs {
-                tracing::trace!(dir = %io.fs().resolve(dir_path), "Scanning");
-
-                let dir_subtree = tree
-                    .get_subtree(&mut dir_path.iter())
-                    .with_buck_error_context(|| {
-                        format!("Found a file where directory was expected: {}", dir_path)
-                    });
-                let dir_subtree = match dir_subtree {
-                    Ok(dir_subtree) => dir_subtree,
-                    Err(error) => {
-                        stats.scan_failed_directory_count += 1;
-                        if scan_error.is_none() {
-                            scan_error = Some(PendingCleanFailure {
-                                phase: CleanFailurePhase::Scan,
-                                error,
-                            });
-                        }
-                        continue;
-                    }
-                };
-
-                let empty;
-
-                let dir_subtree = match dir_subtree {
-                    Some(t) => t,
-                    None => {
-                        empty = DataTreeChildren::Empty;
-                        &empty
-                    }
-                };
-
-                let outcome = StaleFinder {
-                    io: io.dupe(),
-                    keep_since_time: self.keep_since_time,
-                    rematerialization_deadline: rematerialization_deadline(rematerialization_ttl),
-                    found_paths: &mut found_paths,
-                    unmaterialize_upload_enabled: self.unmaterialize_upload.is_some(),
-                    stats: &mut stats,
-                    liveliness_observer: liveliness_observer.clone(),
-                }
-                .visit_recursively(dir_path.clone(), dir_subtree);
-                if let ScanDirectoryOutcome::Failed(error) = outcome {
-                    let error = error.context(format!(
-                        "Error scanning clean-stale artifact directory `{}`",
-                        io.fs().resolve(dir_path)
-                    ));
-                    stats.scan_failed_directory_count += 1;
-                    if scan_error.is_none() {
-                        scan_error = Some(PendingCleanFailure {
-                            phase: CleanFailurePhase::Scan,
-                            error,
-                        });
-                    }
-                }
-            }
-        };
-
-        if let Some(params) = self.adaptive_low_disk.as_ref() {
-            adaptive_outcome = match self.buck_out_abs_path.as_ref() {
-                Some(buck_out_abs_path) => match disk_space_stats(&**buck_out_abs_path) {
-                    Ok(disk_stats) => {
-                        let mut params = params.clone();
-                        params.unmaterialize_active &= rematerialization_ttl.is_some();
-                        let adaptive = apply_adaptive_low_disk(
-                            &mut found_paths,
-                            disk_stats.free_space,
-                            disk_stats.total_space,
-                            &params,
-                        );
-                        stats.adaptive_free_bytes_before = adaptive.free_bytes_before;
-                        stats.adaptive_total_bytes = adaptive.total_bytes;
-                        stats.adaptive_bytes_needed = adaptive.bytes_needed;
-                        stats.adaptive_shortfall_bytes = adaptive.shortfall_bytes;
-                        record_unmaterialization_ineligibility = adaptive.reached_unmaterialization;
-                        adaptive_rounds = AdaptiveRounds::follow(params, &adaptive)
-                            .map(|rounds| (rounds, buck_out_abs_path.dupe()));
-                        adaptive.outcome
-                    }
-                    Err(e) => {
-                        soft_error_or_panic!("disk_space_stats", e);
-                        AdaptiveOutcome::DiskStatFailure
-                    }
-                },
-                None => AdaptiveOutcome::RootUnavailable,
-            };
-        }
-
-        stats.record_paths(&found_paths, record_unmaterialization_ineligibility);
-        stats.scan_duration_s = (Instant::now() - start_time).as_secs();
-
-        // Log limited number of untracked artifacts to avoid logging spikes if schema changes.
-        for (path, file_type) in found_paths
-            .iter()
-            .filter_map(|x| match x {
-                FoundPath::Untracked(path, file_type, _) => Some((path, file_type)),
-                _ => None,
-            })
-            .take(2000)
-        {
-            self.dispatcher.instant_event(buck2_data::UntrackedFile {
-                path: path.to_string(),
-                file_type: format!("{file_type:?}"),
-            });
-        }
-
-        if !liveliness_observer.is_alive_sync() {
-            return Ok(PendingCleanResult::Finished(CleanResult::new(
-                CleanStaleResultKind::Interrupted,
-                stats,
-                adaptive_outcome,
-            )));
-        }
-
-        // If no stale or retained artifact founds, the db should be empty.
-        if scan_error.is_none() && stats.stale_artifact_count + stats.retained_artifact_count == 0 {
-            // Just need to know if any entries exist, could be a simpler query.
-            // Checking the db directly in case tree is somehow not in sync.
-            let materializer_state = sqlite_db
-                .materializer_state_table()
-                .read_materializer_state(io.digest_config())
-                .map_err(|error| {
-                    CleanFailure::new(
-                        CleanFailurePhase::StateValidation,
-                        stats,
-                        adaptive_outcome,
-                        error,
-                    )
-                })?;
-
-            // Entries in the db should have been found in buck-out, return error and skip cleaning untracked artifacts.
-            if !materializer_state.is_empty() {
-                let state_error = CleanStaleError {
-                    db_size: materializer_state.len(),
-                    stats,
-                };
-                // The error is also returned, so report it quietly.
-                let error = tag_error!("clean_stale_error", state_error.into());
-                return Err(CleanFailure::new(
-                    CleanFailurePhase::StateValidation,
-                    stats,
-                    adaptive_outcome,
-                    error,
-                ));
-            }
-        }
-
-        if self.dry_run {
-            match scan_error {
-                Some(error) => Err(error.with_stats(stats, adaptive_outcome)),
-                None => Ok(PendingCleanResult::Finished(CleanResult::new(
-                    CleanStaleResultKind::SkippedDryRun,
-                    stats,
-                    adaptive_outcome,
-                ))),
-            }
-        } else {
-            let (candidates, found_paths) = match adaptive_rounds {
-                Some(_) => found_paths
-                    .into_iter()
-                    .partition(FoundPath::is_adaptive_candidate),
-                None => (Vec::new(), found_paths),
-            };
-            let first_round = create_clean_fut(
-                found_paths,
-                stats,
-                tree,
-                sqlite_db,
-                io,
-                materializer_stats,
-                cancellations,
-                liveliness_observer.dupe(),
-                rematerialization_ttl,
-                upload_config,
-                cleaning_version,
-                command_sender.dupe(),
-                scan_error,
-                adaptive_outcome,
-            )?;
-            Ok(PendingCleanResult::Pending(match adaptive_rounds {
-                Some((rounds, buck_out_abs_path)) => run_adaptive_rounds(
-                    first_round,
-                    AdaptiveCleanContinuation {
-                        rounds,
-                        candidates,
-                        liveliness_observer,
-                        upload_config: upload_config.cloned(),
-                        buck_out_abs_path,
-                    },
-                    io.dupe(),
-                    command_sender,
-                )
-                .boxed(),
-                None => first_round,
-            }))
         }
     }
 }
@@ -1019,8 +526,6 @@ pub(crate) trait CleanStaleStatsExt {
         paths: &[FoundPath],
         record_unmaterialization_ineligibility: bool,
     ) -> bool;
-
-    fn record_unmaterialization_result(&mut self, result: &UnmaterializeArtifactsResult) -> u64;
 
     fn record_unmaterialization_ineligibility_reason(
         &mut self,
@@ -1163,20 +668,6 @@ impl CleanStaleStatsExt for CleanStaleStats {
         promoted
     }
 
-    fn record_unmaterialization_result(&mut self, result: &UnmaterializeArtifactsResult) -> u64 {
-        let unmaterialized_bytes = result
-            .unmaterialized
-            .iter()
-            .map(|(_, size)| *size)
-            .sum::<u64>();
-        for artifact in &result.ineligible {
-            self.unmaterialization_ineligible_artifact_count += 1;
-            self.unmaterialization_ineligible_bytes += artifact.size;
-            self.record_unmaterialization_ineligibility_reason(artifact.reason, artifact.size);
-        }
-        unmaterialized_bytes
-    }
-
     fn record_unmaterialization_ineligibility_reason(
         &mut self,
         reason: UnmaterializationIneligibilityReason,
@@ -1199,10 +690,6 @@ impl CleanStaleStatsExt for CleanStaleStats {
             UnmaterializationIneligibilityReason::RemoteTtlTooShort => (
                 &mut self.unmaterialization_ineligible_remote_ttl_too_short_artifact_count,
                 &mut self.unmaterialization_ineligible_remote_ttl_too_short_bytes,
-            ),
-            UnmaterializationIneligibilityReason::Processing => (
-                &mut self.unmaterialization_ineligible_processing_artifact_count,
-                &mut self.unmaterialization_ineligible_processing_bytes,
             ),
             UnmaterializationIneligibilityReason::StateChanged => (
                 &mut self.unmaterialization_ineligible_state_changed_artifact_count,
@@ -1281,520 +768,12 @@ impl CleanStaleStatsExt for CleanStaleStats {
     }
 }
 
-/// What an adaptive clean carries from one deletion round to the next.
-pub(super) struct AdaptiveCleanContinuation {
-    rounds: AdaptiveRounds,
-    /// What the scan found that a later round may still promote.
-    candidates: Vec<FoundPath>,
-    liveliness_observer: Arc<dyn LivelinessObserverSync>,
-    upload_config: Option<UnmaterializationUploadConfig>,
-    buck_out_abs_path: Arc<AbsPathBuf>,
-}
-
-/// Runs the rounds of an adaptive clean that follow `first_round`, each on the free space measured
-/// after the previous one, for as long as `AdaptiveRounds` has another one.
-async fn run_adaptive_rounds<T: IoHandler>(
-    first_round: BoxFuture<'static, CleanOutcome>,
-    mut continuation: AdaptiveCleanContinuation,
-    io: Arc<T>,
-    command_sender: Arc<MaterializerSender<T>>,
-) -> CleanOutcome {
-    let mut result = first_round.await?;
-    let mut clean_duration_s = result.stats.clean_duration_s;
-    while result.kind == CleanStaleResultKind::Finished
-        && continuation.liveliness_observer.is_alive_sync()
-    {
-        let disk = match io
-            .synced_disk_space_stats(continuation.buck_out_abs_path.dupe())
-            .await
-        {
-            Ok(disk) => disk,
-            Err(e) => {
-                soft_error_or_panic!("disk_space_stats", e);
-                break;
-            }
-        };
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let command = Box::new(NextAdaptiveCleanRound {
-            continuation,
-            disk,
-            stats: *result.stats,
-            adaptive_outcome: result.adaptive_outcome,
-            sender,
-        });
-        if !command_sender.send_low_priority(
-            LowPriorityMaterializerCommand::NextAdaptiveCleanRound {
-                command,
-                dispatcher: get_dispatcher_opt(),
-            },
-        ) {
-            break;
-        }
-        let Ok(reply) = receiver.await else {
-            break;
-        };
-        match reply {
-            NextAdaptiveCleanRoundReply::Round(round, next) => {
-                result = round.await?;
-                clean_duration_s += result.stats.clean_duration_s;
-                continuation = next;
-            }
-            NextAdaptiveCleanRoundReply::Done(stats, adaptive_outcome) => {
-                result.stats = stats;
-                result.adaptive_outcome = adaptive_outcome;
-                break;
-            }
-            NextAdaptiveCleanRoundReply::Failed(failure) => return Err(failure),
-        }
-    }
-    result.stats.clean_duration_s = clean_duration_s;
-    Ok(result)
-}
-
-/// Starts the next round of an adaptive clean on the command thread, which owns the tree, or
-/// finishes the clean when no round follows.
-#[derive(Derivative)]
-#[derivative(Debug)]
-pub(super) struct NextAdaptiveCleanRound {
-    #[derivative(Debug = "ignore")]
-    continuation: AdaptiveCleanContinuation,
-    #[derivative(Debug = "ignore")]
-    disk: DiskSpaceStats,
-    stats: CleanStaleStats,
-    adaptive_outcome: AdaptiveOutcome,
-    #[derivative(Debug = "ignore")]
-    sender: Sender<NextAdaptiveCleanRoundReply>,
-}
-
-pub(super) enum NextAdaptiveCleanRoundReply {
-    Round(BoxFuture<'static, CleanOutcome>, AdaptiveCleanContinuation),
-    Done(Box<CleanStaleStats>, AdaptiveOutcome),
-    Failed(CleanFailure),
-}
-
-impl NextAdaptiveCleanRound {
-    pub(super) fn execute<T: IoHandler>(
-        self,
-        processor: &mut DeferredMaterializerCommandProcessor<T>,
-    ) {
-        let Self {
-            mut continuation,
-            disk,
-            mut stats,
-            adaptive_outcome,
-            sender,
-        } = self;
-        let cleaning_version = processor.next_version();
-        let reply = match processor.sqlite_db.as_mut() {
-            // A command sent since the previous round has interrupted the clean, so a live clean
-            // finds the tree as its scan did; the candidates are checked against it all the same.
-            Some(sqlite_db) if continuation.liveliness_observer.is_alive_sync() => {
-                continuation
-                    .candidates
-                    .retain(|path| is_still_candidate(&processor.tree, path));
-                match continuation
-                    .rounds
-                    .next(&mut continuation.candidates, &disk, &mut stats)
-                {
-                    Some(round) => {
-                        let (candidates, promoted) = mem::take(&mut continuation.candidates)
-                            .into_iter()
-                            .partition(FoundPath::is_adaptive_candidate);
-                        continuation.candidates = candidates;
-                        match create_clean_fut(
-                            promoted,
-                            stats,
-                            &mut processor.tree,
-                            sqlite_db,
-                            &processor.io,
-                            &processor.stats,
-                            processor.cancellations,
-                            continuation.liveliness_observer.dupe(),
-                            processor.rematerialization_ttl,
-                            continuation.upload_config.as_ref(),
-                            cleaning_version,
-                            processor.command_sender.dupe(),
-                            None,
-                            round.outcome,
-                        ) {
-                            Ok(round) => NextAdaptiveCleanRoundReply::Round(round, continuation),
-                            Err(failure) => NextAdaptiveCleanRoundReply::Failed(failure),
-                        }
-                    }
-                    None => {
-                        let adaptive_outcome =
-                            continuation
-                                .rounds
-                                .finish(adaptive_outcome, &disk, &mut stats);
-                        NextAdaptiveCleanRoundReply::Done(Box::new(stats), adaptive_outcome)
-                    }
-                }
-            }
-            _ => NextAdaptiveCleanRoundReply::Done(Box::new(stats), adaptive_outcome),
-        };
-        let _ignored = sender.send(reply);
-    }
-}
-
-/// Whether the tree still holds `path` as the scan found it: materialized, accessed at the same
-/// time, and as active as it was.
-fn is_still_candidate(tree: &ArtifactTree, path: &FoundPath) -> bool {
-    let FoundPath::Tracked { path, state, .. } = path else {
-        return false;
-    };
-    let (found_access_time, found_active) = match state {
-        TrackedState::Retained {
-            last_access_time, ..
-        } => (*last_access_time, false),
-        TrackedState::ActiveRetained {
-            last_access_time, ..
-        } => (*last_access_time, true),
-        TrackedState::Stale(_) | TrackedState::Unmaterialize => return false,
-    };
-    let mut components = path.iter();
-    let data = tree.prefix_get(&mut components).map(|data| &**data);
-    components.next().is_none()
-        && matches!(
-            data,
-            Some(ArtifactMaterializationData {
-                stage: ArtifactMaterializationStage::Materialized {
-                    last_access_time,
-                    active,
-                    ..
-                },
-                ..
-            }) if *last_access_time == found_access_time && *active == found_active
-        )
-}
-
-fn create_clean_fut<T: IoHandler>(
-    found_paths: Vec<FoundPath>,
-    mut stats: CleanStaleStats,
-    tree: &mut ArtifactTree,
-    sqlite_db: &mut MaterializerStateSqliteDb,
-    io: &Arc<T>,
-    materializer_stats: &Arc<DeferredMaterializerStats>,
-    cancellations: &'static CancellationContext,
-    liveliness_observer: Arc<dyn LivelinessObserverSync>,
-    rematerialization_ttl: Option<SignedDuration>,
-    upload_config: Option<&UnmaterializationUploadConfig>,
-    cleaning_version: Version,
-    command_sender: Arc<MaterializerSender<T>>,
-    scan_error: Option<PendingCleanFailure>,
-    mut adaptive_outcome: AdaptiveOutcome,
-) -> Result<BoxFuture<'static, CleanOutcome>, CleanFailure> {
-    let io = io.dupe();
-
-    let paths_to_invalidate: Vec<ProjectRelativePathBuf> = found_paths
-        .iter()
-        .filter_map(|x| match x {
-            FoundPath::Tracked {
-                path,
-                state: TrackedState::Stale(_),
-                ..
-            } => Some(path.clone()),
-            _ => None,
-        })
-        .collect();
-
-    let existing_clean_futs = tree
-        .invalidate_paths_and_collect_futures(
-            paths_to_invalidate,
-            Some(sqlite_db),
-            materializer_stats,
-        )
-        .map_err(|error| {
-            let mut failure_stats = stats;
-            failure_stats.record_materialized_sizes_after(materializer_stats.sizes());
-            CleanFailure::new(
-                CleanFailurePhase::Invalidation,
-                failure_stats,
-                adaptive_outcome,
-                error,
-            )
-        })?;
-    let mut existing_materialization_futs = vec![];
-    for data in tree.iter_without_paths() {
-        if let Some(active) = data.processing.active_ref()
-            && let ProcessingFuture::Materializing(future) = &active.future
-        {
-            existing_materialization_futs.push(future.clone());
-        }
-    }
-    let wait_for_existing_futs = async move {
-        join_all_existing_futs(existing_clean_futs).await?;
-        for fut in existing_materialization_futs {
-            fut.await.ok();
-        }
-        Ok::<(), buck2_error::Error>(())
-    }
-    .boxed()
-    .shared();
-
-    let paths_to_unmaterialize = found_paths
-        .iter()
-        .filter_map(|path| match path {
-            FoundPath::Tracked {
-                path,
-                size,
-                state: TrackedState::Unmaterialize,
-            } => Some((path.clone(), *size)),
-            _ => None,
-        })
-        .collect();
-    let rematerialization_deadline = rematerialization_deadline(rematerialization_ttl);
-    let unmaterialization = tree
-        .unmaterialize_artifacts(
-            paths_to_unmaterialize,
-            rematerialization_deadline,
-            upload_config.map(|config| config.max_bytes),
-            sqlite_db,
-            materializer_stats,
-        )
-        .map_err(|error| {
-            let mut failure_stats = stats;
-            failure_stats.record_materialized_sizes_after(materializer_stats.sizes());
-            CleanFailure::new(
-                CleanFailurePhase::Unmaterialization,
-                failure_stats,
-                adaptive_outcome,
-                error,
-            )
-        })?;
-    let unmaterialized_bytes = stats.record_unmaterialization_result(&unmaterialization);
-    let uploads = unmaterialization.uploads;
-    if matches!(
-        adaptive_outcome,
-        AdaptiveOutcome::SatisfiedByUnmaterialization | AdaptiveOutcome::InsufficientCandidates
-    ) {
-        stats.adaptive_shortfall_bytes = stats.adaptive_bytes_needed.saturating_sub(
-            stats
-                .adaptive_stale_bytes
-                .saturating_add(unmaterialized_bytes),
-        );
-        adaptive_outcome = if stats.adaptive_shortfall_bytes == 0 {
-            AdaptiveOutcome::SatisfiedByUnmaterialization
-        } else {
-            AdaptiveOutcome::InsufficientCandidates
-        };
-    }
-
-    let mut paths_to_clean: Vec<CleanupPath> = found_paths
-        .into_iter()
-        .filter_map(|path| match path {
-            FoundPath::Untracked(path, _, size) => Some(CleanupPath {
-                path,
-                size,
-                origin: CleanupOrigin::Untracked,
-            }),
-            FoundPath::Tracked {
-                path,
-                size,
-                state: TrackedState::Stale(_),
-            } => Some(CleanupPath {
-                path,
-                size,
-                origin: CleanupOrigin::Stale,
-            }),
-            _ => None,
-        })
-        .collect();
-    paths_to_clean.extend(
-        unmaterialization
-            .unmaterialized
-            .into_iter()
-            .map(|(path, size)| CleanupPath {
-                path,
-                size,
-                origin: CleanupOrigin::Unmaterialized,
-            }),
-    );
-
-    let mut clean_futs = Vec::with_capacity(paths_to_clean.len());
-    for CleanupPath { path, size, origin } in paths_to_clean {
-        let wait_for_existing_futs = wait_for_existing_futs.clone();
-        let io = io.dupe();
-        let liveliness_observer = liveliness_observer.dupe();
-        let path_to_clean = path.clone();
-        let clean_fut = async move {
-            match wait_for_existing_futs.await {
-                Ok(()) => {
-                    clean_artifact(path_to_clean, size, cancellations, &io, liveliness_observer)
-                        .await
-                }
-                Err(error) => CleanPathOutcome::Failed { size, error },
-            }
-        }
-        .boxed()
-        .shared();
-
-        if origin == CleanupOrigin::Unmaterialized {
-            let cleaning_fut = {
-                let clean_fut = clean_fut.clone();
-                async move {
-                    match clean_fut.await {
-                        CleanPathOutcome::Failed { error, .. } => Err(error),
-                        _ => Ok(()),
-                    }
-                }
-                .boxed()
-                .shared()
-            };
-            tree.attach_unmaterialization_future(&path, cleaning_fut, cleaning_version)
-                .map_err(|error| {
-                    let mut failure_stats = stats;
-                    failure_stats.record_materialized_sizes_after(materializer_stats.sizes());
-                    CleanFailure::new(
-                        CleanFailurePhase::Unmaterialization,
-                        failure_stats,
-                        adaptive_outcome,
-                        error,
-                    )
-                })?;
-        }
-
-        clean_futs.push((clean_fut, origin));
-    }
-
-    if let Some(upload_config) = upload_config.cloned() {
-        for upload in uploads {
-            stats.unmaterialization_upload_attempted_artifact_count += 1;
-            stats.unmaterialization_upload_attempted_bytes += upload.size;
-            let io = io.dupe();
-            let command_sender = command_sender.dupe();
-            let liveliness_observer = liveliness_observer.dupe();
-            let wait_for_existing_futs = wait_for_existing_futs.clone();
-            let path = upload.path.clone();
-            let size = upload.size;
-            let info = Arc::new(CasDownloadInfo::new_uploaded(upload_config.re_use_case));
-            let clean_fut = async move {
-                if let Err(error) = wait_for_existing_futs.await {
-                    return CleanPathOutcome::UploadFailed { size, error };
-                }
-                if !liveliness_observer.is_alive_sync() {
-                    return CleanPathOutcome::Interrupted(size);
-                }
-                if let Err(error) = io
-                    .upload_materialized_artifact(path.clone(), upload.entry.dupe(), info.dupe())
-                    .await
-                {
-                    return CleanPathOutcome::UploadFailed { size, error };
-                }
-
-                let (completion_sender, completion_receiver) = tokio::sync::oneshot::channel();
-                let attached_fut = async move {
-                    let _ignored = completion_receiver.await;
-                    Ok(())
-                }
-                .boxed()
-                .shared();
-                let (finish_sender, finish_receiver) = tokio::sync::oneshot::channel();
-                if !command_sender.send_low_priority(
-                    LowPriorityMaterializerCommand::FinishUnmaterializationUpload {
-                        command: FinishUnmaterializationUpload {
-                            upload,
-                            info,
-                            cleaning_fut: attached_fut,
-                            sender: finish_sender,
-                        },
-                        dispatcher: get_dispatcher_opt(),
-                    },
-                ) {
-                    return CleanPathOutcome::Failed {
-                        size,
-                        error: buck2_error!(
-                            ErrorTag::Tier0,
-                            "Materializer command processor stopped during unmaterialization"
-                        ),
-                    };
-                }
-                match finish_receiver.await {
-                    Ok(Ok(None)) => {}
-                    Ok(Ok(Some(ineligible))) => {
-                        let _ignored = completion_sender.send(());
-                        return CleanPathOutcome::UnmaterializationIneligible(ineligible);
-                    }
-                    Ok(Err(error)) => return CleanPathOutcome::Failed { size, error },
-                    Err(error) => {
-                        return CleanPathOutcome::Failed {
-                            size,
-                            error: error.into(),
-                        };
-                    }
-                }
-
-                let cleaned =
-                    clean_artifact(path.clone(), size, cancellations, &io, liveliness_observer)
-                        .await;
-                let result = match &cleaned {
-                    CleanPathOutcome::Failed { error, .. } => {
-                        Err(SharedMaterializingError::Error(error.dupe()))
-                    }
-                    _ => Ok(()),
-                };
-                let _ignored = command_sender.send_low_priority(
-                    LowPriorityMaterializerCommand::CleanupFinished {
-                        path,
-                        version: cleaning_version,
-                        result,
-                        dispatcher: get_dispatcher_opt(),
-                    },
-                );
-                let _ignored = completion_sender.send(());
-                cleaned
-            }
-            .boxed()
-            .shared();
-            clean_futs.push((clean_fut, CleanupOrigin::Uploaded));
-        }
-    }
-
-    let materializer_stats = materializer_stats.dupe();
-    let fut = async move {
-        let start_time = Instant::now();
-        let results = buck2_util::future::join_all(
-            clean_futs
-                .into_iter()
-                .map(|(clean_fut, origin)| clean_fut.map(move |cleaned| (cleaned, origin)))
-                .collect::<Vec<_>>()
-                .into_iter(),
-        )
-        .await;
-        stats.record_materialized_sizes_after(materializer_stats.sizes());
-
-        let mut first_error = scan_error;
-        for (cleaned, origin) in results {
-            let failure = stats.record_clean_outcome(cleaned, origin);
-            if first_error.is_none() {
-                first_error = failure;
-            }
-        }
-        stats.clean_duration_s = (Instant::now() - start_time).as_secs();
-        let kind = if !liveliness_observer.is_alive().await {
-            CleanStaleResultKind::Interrupted
-        } else {
-            CleanStaleResultKind::Finished
-        };
-        match first_error {
-            Some(error) => Err(error.with_stats(stats, adaptive_outcome)),
-            None => Ok(CleanResult::new(kind, stats, adaptive_outcome)),
-        }
-    };
-    Ok(fut.boxed())
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CleanupOrigin {
     Untracked,
     Stale,
     Unmaterialized,
     Uploaded,
-}
-
-struct CleanupPath {
-    path: ProjectRelativePathBuf,
-    size: u64,
-    origin: CleanupOrigin,
 }
 
 /// The latest a CAS copy may expire for an artifact to count as re-fetchable: the TTL refresher
@@ -1912,33 +891,12 @@ impl IoRequest for CleanInvalidatedPathRequest {
 /// Deletes everything under the scratch roots (`tmp`, `tmp-anon`, `tmp-bxl`): the local
 /// actions' `BUCK_SCRATCH_PATH`s. Scratch liveness is command-scoped — a scratch dir is only
 /// in use while its action runs, and the local executor wipes it before the same action's
-/// next run — so with no command active, everything under the roots is dead. The daemon
-/// sends this when it goes idle after a command.
+/// next run — so with no command active, everything under the roots is dead.
 ///
-/// The sweep holds the same clean guard as `clean --stale`: the moment any other
-/// materializer command arrives, deletion stops between paths. Entries below a root that the
-/// scan cannot read are counted, like in the artifact scan, but still deleted: the deletion adds
-/// owner permissions to the directories it removes. Entries that stay undeletable (permission
-/// denied, e.g. owned by another user) are counted and skipped.
-#[derive(Derivative)]
-#[derivative(Debug)]
-pub struct CleanScratchExtensionCommand {
-    #[derivative(Debug = "ignore")]
-    pub sender: Sender<BoxFuture<'static, buck2_error::Result<CleanResult>>>,
-}
-
-impl<T: IoHandler> ExtensionCommand<T> for CleanScratchExtensionCommand {
-    fn execute(self: Box<Self>, processor: &mut DeferredMaterializerCommandProcessor<T>) {
-        let (liveliness_observer, liveliness_guard) = LivelinessGuard::create_sync();
-        *processor.command_sender.clean_guard.write() = Some(liveliness_guard);
-        let io = processor.io.dupe();
-        let cancellations = processor.cancellations;
-        let fut =
-            async move { scratch_sweep(&io, cancellations, liveliness_observer).await }.boxed();
-        let _ignored = self.sender.send(fut);
-    }
-}
-
+/// Deletion stops between paths once `liveliness_observer` is no longer alive. Entries below a
+/// root that the scan cannot read are counted, like in the artifact scan, but still deleted: the
+/// deletion adds owner permissions to the directories it removes. Entries that stay undeletable
+/// (permission denied, e.g. owned by another user) are counted and skipped.
 pub(crate) async fn scratch_sweep<T: IoHandler>(
     io: &Arc<T>,
     cancellations: &'static CancellationContext,
@@ -2067,21 +1025,6 @@ pub fn get_size(path: &AbsNormPath, stats: &mut CleanStaleStats) -> buck2_error:
     Ok(result)
 }
 
-struct StaleFinder<'a, T: IoHandler> {
-    io: Arc<T>,
-    keep_since_time: Timestamp,
-    rematerialization_deadline: Timestamp,
-    found_paths: &'a mut Vec<FoundPath>,
-    unmaterialize_upload_enabled: bool,
-    stats: &'a mut CleanStaleStats,
-    liveliness_observer: Arc<dyn LivelinessObserverSync>,
-}
-
-enum ScanDirectoryOutcome {
-    Complete,
-    Failed(buck2_error::Error),
-}
-
 #[derive(Clone)]
 pub(crate) enum FoundPath {
     /// Will be deleted on disk.
@@ -2132,252 +1075,6 @@ pub(crate) enum TrackedState {
 pub(crate) enum StaleOrigin {
     Ttl,
     Adaptive,
-}
-
-impl<T: IoHandler> StaleFinder<'_, T> {
-    /// Start from `path` and `subtree` and visit everything below.
-    fn visit_recursively(
-        &mut self,
-        path: ProjectRelativePathBuf,
-        subtree: &DataTreeChildren<FileNameBuf, ArtifactTree>,
-    ) -> ScanDirectoryOutcome {
-        let mut queue = vec![(path, subtree)];
-
-        while let Some((path, tree)) = queue.pop() {
-            if !self.liveliness_observer.is_alive_sync() {
-                break;
-            }
-            if let Err(error) = self.visit(&path, tree, &mut queue) {
-                return ScanDirectoryOutcome::Failed(error);
-            }
-        }
-
-        ScanDirectoryOutcome::Complete
-    }
-
-    /// Visit one directory.
-    fn visit<'t>(
-        &mut self,
-        path: &ProjectRelativePath,
-        subtree: &'t DataTreeChildren<FileNameBuf, ArtifactTree>,
-        queue: &mut Vec<(
-            ProjectRelativePathBuf,
-            &'t DataTreeChildren<FileNameBuf, ArtifactTree>,
-        )>,
-    ) -> buck2_error::Result<()> {
-        let abs_path = self.io.fs().resolve(path);
-
-        let read_dir = match self.io.read_dir(&abs_path) {
-            Ok(read_dir) => read_dir,
-            Err(e) if e.has_tag(ErrorTag::IoPermissionDenied) => {
-                // Tracked entries beneath the skipped directory are deliberately
-                // left out of `found_paths`: they cannot be deleted through an
-                // unreadable parent anyway, and leaving their tree/db state
-                // untouched means a later scan (after permissions are repaired)
-                // sees them again with metadata intact.
-                self.stats.record_scan_unreadable();
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-
-        for child in read_dir {
-            let child = match child {
-                Ok(child) => child,
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                    self.stats.record_scan_unreadable();
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-
-            let file_name = child.file_name();
-            let file_name = file_name.to_str().and_then(|f| FileName::new(f).ok());
-
-            let file_name = match file_name {
-                Some(file_name) => file_name,
-                None => {
-                    // If the file name is invalid, then it can't be tracked by the materializer.
-                    // We should ideally delete this, but currently we don't support doing that.
-                    self.stats.scan_invalid_filename_count += 1;
-                    continue;
-                }
-            };
-
-            let path = path.join(file_name);
-
-            // `file_type()` falls back to an `lstat` on filesystems that don't
-            // report `d_type` (NFS, FUSE), which fails without search
-            // permission on the parent even though `read_dir` succeeded.
-            let file_type = match child.file_type() {
-                Ok(file_type) => FileType::from(file_type),
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-                    self.stats.record_scan_unreadable();
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-
-            let subtree = match subtree.get(file_name) {
-                Some(subtree) => subtree,
-                None => {
-                    // This path is not tracked by the materializer, we can delete it.
-                    tracing::trace!(path = %path, file_type = ?file_type, "marking as untracked");
-                    self.found_paths.push(FoundPath::Untracked(
-                        path,
-                        file_type,
-                        get_size(&child.path(), self.stats)?,
-                    ));
-                    continue;
-                }
-            };
-
-            match subtree {
-                ArtifactTree::Tree(subtree) if file_type.is_dir() => {
-                    queue.push((path, subtree));
-                }
-                ArtifactTree::Data(
-                    deref!(ArtifactMaterializationData {
-                        stage: ArtifactMaterializationStage::Materialized {
-                            active: false,
-                            last_access_time,
-                            metadata,
-                            ..
-                        },
-                        ..
-                    }),
-                ) if *last_access_time < self.keep_since_time => {
-                    // This is something we can invalidate.
-                    tracing::trace!(path = %path, file_type = ?file_type, "marking as stale");
-                    self.found_paths.push(FoundPath::Tracked {
-                        path,
-                        size: artifact_metadata_size(metadata),
-                        state: TrackedState::Stale(StaleOrigin::Ttl),
-                    });
-                }
-                ArtifactTree::Data(
-                    deref!(ArtifactMaterializationData {
-                        classification,
-                        stage: ArtifactMaterializationStage::Materialized {
-                            active: false,
-                            last_access_time,
-                            metadata,
-                            ..
-                        },
-                        ..
-                    }),
-                ) => {
-                    tracing::trace!(path = %path, file_type = ?file_type, "marking as retained");
-                    self.found_paths.push(FoundPath::Tracked {
-                        path,
-                        size: artifact_metadata_size(metadata),
-                        state: TrackedState::Retained {
-                            last_access_time: *last_access_time,
-                            classification: *classification,
-                        },
-                    });
-                }
-                ArtifactTree::Data(
-                    deref!(ArtifactMaterializationData {
-                        classification,
-                        stage: ArtifactMaterializationStage::Materialized {
-                            metadata,
-                            last_access_time,
-                            rematerialization_method,
-                            ..
-                        },
-                        ..
-                    }),
-                ) => {
-                    tracing::trace!(path = %path, file_type = ?file_type, "marking as active retained");
-                    let unmaterialization_eligibility =
-                        if *classification == ArtifactClassification::FinalOutput {
-                            UnmaterializationEligibility::Ineligible(
-                                UnmaterializationIneligibilityReason::FinalOutput,
-                            )
-                        } else {
-                            match rematerialization_method {
-                                Some(method) => method.unmaterialization_eligibility(
-                                    metadata,
-                                    self.rematerialization_deadline,
-                                ),
-                                None if self.unmaterialize_upload_enabled => {
-                                    UnmaterializationEligibility::EligibleAfterUpload
-                                }
-                                None => UnmaterializationEligibility::Ineligible(
-                                    UnmaterializationIneligibilityReason::NoRematerializationMethod,
-                                ),
-                            }
-                        };
-                    self.found_paths.push(FoundPath::Tracked {
-                        path,
-                        size: artifact_metadata_size(metadata),
-                        state: TrackedState::ActiveRetained {
-                            last_access_time: *last_access_time,
-                            classification: *classification,
-                            unmaterialization_eligibility,
-                        },
-                    });
-                }
-                _ => {
-                    // What we have on disk does not match what we have in the materializer (which is
-                    // not clean stale's problem to fix).
-                    tracing::trace!(path = %path, file_type = ?file_type, "skipping");
-                    self.stats.scan_tree_state_mismatch_count += 1;
-                }
-            }
-        }
-
-        Ok(())
-    }
-}
-
-fn find_stale_tracked_only(
-    tree: &ArtifactTree,
-    keep_since_time: Timestamp,
-    found_paths: &mut Vec<FoundPath>,
-) {
-    for (f_path, v) in tree.iter_with_paths() {
-        if let ArtifactMaterializationStage::Materialized {
-            last_access_time,
-            active,
-            ..
-        } = &v.stage
-        {
-            let path = ProjectRelativePathBuf::from(f_path);
-            if *last_access_time < keep_since_time && !active {
-                tracing::trace!(path = %path, "stale artifact");
-                found_paths.push(FoundPath::Tracked {
-                    path,
-                    size: 0,
-                    state: TrackedState::Stale(StaleOrigin::Ttl),
-                });
-            } else if *active {
-                tracing::trace!(path = %path, "retaining artifact (active)");
-                found_paths.push(FoundPath::Tracked {
-                    path,
-                    size: 0,
-                    state: TrackedState::ActiveRetained {
-                        last_access_time: *last_access_time,
-                        classification: v.classification,
-                        unmaterialization_eligibility: UnmaterializationEligibility::Ineligible(
-                            UnmaterializationIneligibilityReason::NoRematerializationMethod,
-                        ),
-                    },
-                });
-            } else {
-                tracing::trace!(path = %path, "retaining artifact");
-                found_paths.push(FoundPath::Tracked {
-                    path,
-                    size: 0,
-                    state: TrackedState::Retained {
-                        last_access_time: *last_access_time,
-                        classification: v.classification,
-                    },
-                });
-            }
-        }
-    }
 }
 
 pub(crate) struct AdaptiveCleanupResult {
@@ -2923,29 +1620,6 @@ impl CleanStaleConfig {
         })
     }
 
-    pub fn suppress_unmaterialize_without_ttl_refresh(&mut self, ttl_refresh_enabled: bool) {
-        if ttl_refresh_enabled {
-            return;
-        }
-        let Some(LowDiskCleanConfig {
-            mode:
-                LowDiskCleanMode::Adaptive {
-                    unmaterialize_active,
-                    ..
-                },
-            ..
-        }) = self.low_disk.as_mut()
-        else {
-            return;
-        };
-        if *unmaterialize_active {
-            tracing::info!(
-                "Disabling adaptive active-artifact unmaterialization because TTL refresh is disabled"
-            );
-            *unmaterialize_active = false;
-        }
-    }
-
     /// Invocation tags describing whether adaptive low-disk clean-stale is
     /// active and, if so, its parameters.
     pub fn adaptive_telemetry_tags(config: Option<&CleanStaleConfig>) -> Vec<String> {
@@ -3005,8 +1679,6 @@ mod tests {
     use crate::materializers::deferred::artifact_tree::ArtifactClassification;
     use crate::materializers::deferred::artifact_tree::UnmaterializationEligibility;
     use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibilityReason;
-    use crate::materializers::deferred::artifact_tree::UnmaterializationIneligibleArtifact;
-    use crate::materializers::deferred::artifact_tree::UnmaterializeArtifactsResult;
     use crate::materializers::deferred::clean_stale::AdaptiveLowDiskParams;
     use crate::materializers::deferred::clean_stale::AdaptiveRounds;
     use crate::materializers::deferred::clean_stale::CleanDiskSpace;
@@ -3867,43 +2539,6 @@ mod tests {
             1
         );
         assert_eq!(stats.unmaterialization_ineligible_final_output_bytes, 100);
-    }
-
-    #[test]
-    fn selected_unmaterializations_include_runtime_ineligible_artifacts() {
-        let result = UnmaterializeArtifactsResult {
-            uploads: Vec::new(),
-            unmaterialized: vec![(
-                ProjectRelativePathBuf::unchecked_new("selected".to_owned()),
-                10,
-            )],
-            ineligible: vec![UnmaterializationIneligibleArtifact {
-                reason: UnmaterializationIneligibilityReason::StateChanged,
-                size: 20,
-            }],
-        };
-        let mut stats = CleanStaleStats {
-            adaptive_unmaterialization_selected_artifact_count: 2,
-            adaptive_unmaterialization_selected_bytes: 30,
-            ..Default::default()
-        };
-
-        stats.record_unmaterialization_result(&result);
-
-        assert_eq!(
-            (
-                stats.adaptive_unmaterialization_selected_artifact_count,
-                stats.adaptive_unmaterialization_selected_bytes,
-                stats.unmaterialization_ineligible_artifact_count,
-                stats.unmaterialization_ineligible_bytes,
-                stats.adaptive_unmaterialization_statically_ineligible_artifact_count,
-                stats.adaptive_unmaterialization_statically_ineligible_bytes,
-                stats.unmaterialization_ineligible_state_changed_artifact_count,
-                stats.unmaterialization_ineligible_state_changed_bytes,
-            ),
-            (2, 30, 1, 20, 0, 0, 1, 20),
-            "runtime outcomes must not change adaptive selection counters",
-        );
     }
 
     #[test]

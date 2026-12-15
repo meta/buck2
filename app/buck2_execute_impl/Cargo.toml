@@ -39,7 +39,6 @@ itertools.workspace = true
 jiff.workspace = true
 mini_vec.workspace = true
 parking_lot.workspace = true
-pin-project.workspace = true
 prost.workspace = true
 regex.workspace = true
 remote_execution.workspace = true
@@ -49,7 +48,6 @@ tokio-retry.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true
-zstd.workspace = true
 
 [dev-dependencies]
 assert_matches.workspace = true

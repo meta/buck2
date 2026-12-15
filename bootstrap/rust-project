@@ -4,86 +4,86 @@
   "name": "rust-project",
   "platforms": {
     "macos-aarch64": {
-      "size": 815606,
+      "size": 819903,
       "hash": "blake3",
-      "digest": "b12e1f543d0f125dea612a9c1532da832b1e1d3a55699cf938707e503822b53a",
+      "digest": "d33b7a0f5290ae23402a54f66e10f9b3f50c06455fa9810c205c4a127da8d2a7",
       "format": "zst",
       "path": "rust-project-aarch64-apple-darwin",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-aarch64-apple-darwin.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-aarch64-apple-darwin.zst"
         }
       ]
     },
     "windows-aarch64": {
-      "size": 713925,
+      "size": 718397,
       "hash": "blake3",
-      "digest": "7a6733aed0c8f7e35fc2fdc2cedf7d66df0ba60756ad6d6caa6742d2d1a0b8ef",
+      "digest": "30f7ce1503102b692da97f86f76894388fedc4a7c76f2774c32bd9707ce1562f",
       "format": "zst",
       "path": "rust-project-aarch64-pc-windows-msvc.exe",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-aarch64-pc-windows-msvc.exe.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-aarch64-pc-windows-msvc.exe.zst"
         }
       ]
     },
     "linux-aarch64": {
-      "size": 936174,
+      "size": 940368,
       "hash": "blake3",
-      "digest": "6e1ff4203a2dccbccc6857741e0276ebc06dccbd62e1a460b8f41a0133d75231",
+      "digest": "081af40bd626b10428b9de43916a8320fe60116915111918e7f23ab0898bf75c",
       "format": "zst",
       "path": "rust-project-aarch64-unknown-linux-musl",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-aarch64-unknown-linux-musl.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-aarch64-unknown-linux-musl.zst"
         }
       ]
     },
     "linux-riscv64": {
-      "size": 1184506,
+      "size": 1190887,
       "hash": "blake3",
-      "digest": "cf48ea317b71263d5463f1c5a848594b49f32be37cde6766344b3b4dd4f8bb07",
+      "digest": "8b08d2ee8ba8fa14d5b5439b8c2da5e38bf1d30cee39f075e1eebc92c9e2b31d",
       "format": "zst",
       "path": "rust-project-riscv64gc-unknown-linux-gnu",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-riscv64gc-unknown-linux-gnu.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-riscv64gc-unknown-linux-gnu.zst"
         }
       ]
     },
     "macos-x86_64": {
-      "size": 873068,
+      "size": 875502,
       "hash": "blake3",
-      "digest": "81d69f7a8ec230199b987550c2f393d6d1de7c754c884898b0840140061ca2c9",
+      "digest": "72012be00c4859121f07196284fbbd648c216f9858b52e311979a9a129eb24af",
       "format": "zst",
       "path": "rust-project-x86_64-apple-darwin",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-x86_64-apple-darwin.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-x86_64-apple-darwin.zst"
         }
       ]
     },
     "windows-x86_64": {
-      "size": 756110,
+      "size": 761376,
       "hash": "blake3",
-      "digest": "8168658791a8ef216f13a2bea37709a6467041cb0d10c6f775976cc9ca83c8e3",
+      "digest": "031d22785ae5ca841890782cce8319105d6f6ecc653bf5468829abab7cdd07d2",
       "format": "zst",
       "path": "rust-project-x86_64-pc-windows-msvc.exe",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-x86_64-pc-windows-msvc.exe.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-x86_64-pc-windows-msvc.exe.zst"
         }
       ]
     },
     "linux-x86_64": {
-      "size": 1005895,
+      "size": 1012770,
       "hash": "blake3",
-      "digest": "0e5a8e5addc4d745a73d35b60dda603b3bf77d79434d6c79f16089194ea1b87d",
+      "digest": "23b4f20759b171cabb20bd0ad48e1f61ceeac67a3d6eecb7249ced5ec5b8c561",
       "format": "zst",
       "path": "rust-project-x86_64-unknown-linux-musl",
       "providers": [
         {
-          "url": "https://github.com/meta/buck2/releases/download/2026-12-01/rust-project-x86_64-unknown-linux-musl.zst"
+          "url": "https://github.com/meta/buck2/releases/download/2026-12-15/rust-project-x86_64-unknown-linux-musl.zst"
         }
       ]
     }

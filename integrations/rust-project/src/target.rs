@@ -186,6 +186,14 @@ impl TargetInfo {
         }
     }
 
+    /// The crates.io version of a vendored crate.
+    pub(crate) fn version(&self) -> Option<String> {
+        if !self.is_reindeer_third_party() {
+            return None;
+        }
+        self.env.get("CARGO_PKG_VERSION").cloned()
+    }
+
     pub(crate) fn root_module(&self, project_root: &Path) -> PathBuf {
         let p = self.source_folder.join(&self.crate_root);
         canonicalize_to_vcs_path(&p, project_root)

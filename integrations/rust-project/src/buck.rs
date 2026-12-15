@@ -256,6 +256,7 @@ pub(crate) fn to_project_json(
             display_name: Some(info.display_name()),
             root_module,
             edition,
+            version: info.version(),
             deps,
             is_workspace_member,
             source: Some(Source {

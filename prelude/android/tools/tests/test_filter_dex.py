@@ -162,6 +162,33 @@ class BelongsInPrimaryDexTest(unittest.TestCase):
         self.assertFalse(self._belongs("com/app/MainActivity", ["^-Activity"]))
         self.assertTrue(self._belongs("com/app/MainActivity", ["^-com/app/.*Activity"]))
 
+    def test_redundant_nested_and_adjacent_prefixes_match_identically(self) -> None:
+        patterns = [
+            "^com/app/core/",
+            "^com/app/core/Sub",
+            "^com/app/core/Sub$Inner",
+            "^com/app/core2/",
+            "^com/app/exact^",
+            "/Suffix^",
+            "MidToken",
+        ]
+        flt = ClassNameFilter(patterns)
+        for cls, expected in [
+            ("com/app/core/Foo", True),
+            ("com/app/core/Sub", True),
+            ("com/app/core/Sub$Inner", True),
+            ("com/app/core2/Bar", True),
+            ("com/app/core", False),
+            ("com/app/core3/Baz", False),
+            ("com/app/exact", True),
+            ("com/app/exact2", False),
+            ("x/y/Suffix", True),
+            ("x/y/MidTokenZ", True),
+            ("other/Cls", False),
+        ]:
+            with self.subTest(cls=cls):
+                self.assertEqual(flt.class_name_matches_filter(cls), expected)
+
 
 class ParseDexUnitsTest(unittest.TestCase):
     def _parse(self, contents: str, class_names: list[str] | None = None):

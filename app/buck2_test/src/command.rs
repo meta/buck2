@@ -46,6 +46,7 @@ use buck2_cli_proto::HasClientContext;
 use buck2_cli_proto::TestRequest;
 use buck2_cli_proto::TestResponse;
 use buck2_cli_proto::representative_config_flag;
+use buck2_cli_proto::test_executor::RunVerdict;
 use buck2_cli_proto::test_executor::test_executor_error;
 use buck2_common::dice::cells::HasCellResolver;
 use buck2_common::events::HasEvents;
@@ -156,10 +157,6 @@ impl TestOutcome {
     }
 }
 
-/// Exit code for a run in which tests failed;
-/// matches `RunVerdict::Fail` in the OSS test runner
-const TESTS_FAILED_EXIT_CODE: i32 = 32;
-
 #[derive(Default)]
 struct ExecutorReport {
     /// Exit code reported by the external test executor via
@@ -191,12 +188,13 @@ impl ExecutorReport {
     /// Verdict for the whole run. The executor's exit code is authoritative
     /// unless it reports success while internal-runner tests failed.
     fn exit_code(&self) -> Option<i32> {
-        match self.executor_exit_code {
-            Some(0) if self.used_internal_runner && self.statuses.has_failures() => {
-                Some(TESTS_FAILED_EXIT_CODE)
+        let exit_code = self.executor_exit_code?;
+        Some(match RunVerdict::from_exit_code(exit_code) {
+            Some(RunVerdict::Pass) if self.used_internal_runner && self.statuses.has_failures() => {
+                RunVerdict::Fail.exit_code()
             }
-            code => code,
-        }
+            _ => exit_code,
+        })
     }
 }
 

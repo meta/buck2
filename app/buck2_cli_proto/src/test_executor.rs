@@ -10,6 +10,46 @@
 
 use crate::test_response::TestStatuses;
 
+/// How a test run ended. A test executor reports it to buck2 as an exit code, and `buck2 test`
+/// exits with that code. buck2 reads the code to categorize a run that did not pass, and
+/// replaces it where the executor's verdict does not cover the whole run.
+///
+/// The exit codes are those of `RunVerdict` in tpx. The OSS test runner reports `Pass` and
+/// `Fail`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunVerdict {
+    /// No test failed, and none was skipped.
+    Pass = 0,
+    /// At least one test was cancelled.
+    CompletedWithCancellations = 2,
+    /// At least one test failed.
+    Fail = 32,
+    NeedsBaseRevisionRetry = 42,
+    NeedsAdditionalVerification = 43,
+    /// No test failed, but some were skipped.
+    PassWithWarnings = 64,
+}
+
+impl RunVerdict {
+    pub fn exit_code(self) -> i32 {
+        self as i32
+    }
+
+    /// `None` for an exit code that is not a verdict.
+    pub fn from_exit_code(exit_code: i32) -> Option<Self> {
+        [
+            Self::Pass,
+            Self::CompletedWithCancellations,
+            Self::Fail,
+            Self::NeedsBaseRevisionRetry,
+            Self::NeedsAdditionalVerification,
+            Self::PassWithWarnings,
+        ]
+        .into_iter()
+        .find(|verdict| verdict.exit_code() == exit_code)
+    }
+}
+
 #[derive(Debug, buck2_error::Error)]
 #[buck2(tag = TestExecutor)]
 enum ExecutorError {
@@ -59,16 +99,19 @@ enum TestStatusError {
 impl ExecutorError {
     fn new(exit_code: i32, test_statuses: &TestStatuses) -> Option<Self> {
         let status_error = TestStatusError::new(test_statuses);
-        // exit codes from tpx::outcome::RunVerdict
-        match exit_code {
-            0 => None,
-            1 => Some(Self::InternalError),
-            2 => Some(Self::CompletedWithCancellations),
-            32 => Some(Self::Fail(status_error)),
-            42 => Some(Self::NeedsBaseRevisionRetry(status_error)),
-            43 => Some(Self::NeedsAdditionalVerification(status_error)),
-            64 => Some(Self::PassWithWarnings),
-            _ => Some(Self::UnexpectedExitCode(exit_code)),
+        match RunVerdict::from_exit_code(exit_code) {
+            Some(RunVerdict::Pass) => None,
+            Some(RunVerdict::CompletedWithCancellations) => Some(Self::CompletedWithCancellations),
+            Some(RunVerdict::Fail) => Some(Self::Fail(status_error)),
+            Some(RunVerdict::NeedsBaseRevisionRetry) => {
+                Some(Self::NeedsBaseRevisionRetry(status_error))
+            }
+            Some(RunVerdict::NeedsAdditionalVerification) => {
+                Some(Self::NeedsAdditionalVerification(status_error))
+            }
+            Some(RunVerdict::PassWithWarnings) => Some(Self::PassWithWarnings),
+            None if exit_code == 1 => Some(Self::InternalError),
+            None => Some(Self::UnexpectedExitCode(exit_code)),
         }
     }
 }
@@ -121,5 +164,19 @@ pub fn test_executor_error(
         Some(error)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_run_verdict_from_exit_code() {
+        for exit_code in [0, 2, 32, 42, 43, 64] {
+            let verdict = RunVerdict::from_exit_code(exit_code).expect("A verdict");
+            assert_eq!(verdict.exit_code(), exit_code);
+        }
+        assert_eq!(RunVerdict::from_exit_code(1), None);
     }
 }

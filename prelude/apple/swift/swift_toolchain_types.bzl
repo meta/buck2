@@ -164,36 +164,16 @@ def _add_clang_importer_flags(module_info: SwiftCompiledModuleInfo):
     else:
         return [module_info.clang_importer_args] if module_info.clang_importer_args else []
 
-def _swift_module_map_struct(module_info: SwiftCompiledModuleInfo):
+def _swift_module_map_inputs(module_info: SwiftCompiledModuleInfo) -> cmd_args:
     if module_info.is_swiftmodule:
-        # Swiftmodule files compiled from swiftinterface files embed the paths
-        # which are verified during compilation of rdeps, so we need to add
-        # the swiftinterface files as hidden inputs.
-        module_path = cmd_args(
-            module_info.output_artifact,
-            delimiter = "",
-        )
-
-        return struct(
-            isFramework = module_info.is_framework,
-            moduleName = module_info.module_name,
-            modulePath = module_path,
-        )
-    else:
-        return struct(
-            isFramework = module_info.is_framework,
-            moduleName = module_info.module_name,
-            clangModulePath = module_info.output_artifact,
-            clangModuleMapPath = cmd_args(module_info.clang_modulemap_path, delimiter = ""),
-        )
+        return cmd_args(module_info.output_artifact)
+    return cmd_args(module_info.output_artifact, module_info.clang_modulemap_path)
 
 SwiftCompiledModuleTset = transitive_set(
     args_projections = {
         "clang_importer_flags": _add_clang_importer_flags,  # Additional clang flags required for compilation.
         "clang_module_file_flags": _add_clang_module_file_flags,  # Projects pcm modules as cli flags.
         "module_search_path": _add_swiftmodule_search_path,
-    },
-    json_projections = {
-        "swift_module_map": _swift_module_map_struct,
+        "swift_module_map_inputs": _swift_module_map_inputs,
     },
 )

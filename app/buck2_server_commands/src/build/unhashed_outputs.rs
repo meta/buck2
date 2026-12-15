@@ -25,8 +25,6 @@ use buck2_execute::materialize::materializer::MaterializeRequest;
 use buck2_execute::materialize::materializer::Materializer;
 use buck2_fs::paths::forward_rel_path::ForwardRelativePathBuf;
 use buck2_hash::BuckMutInsertionMap;
-use buck2_util::future::try_join_all;
-use dupe::Dupe;
 use itertools::Itertools;
 use tracing::info;
 
@@ -100,15 +98,15 @@ async fn create_unhashed_outputs_via_materializer_impl(
     re_use_case: RemoteExecutorUseCase,
 ) -> buck2_error::Result<()> {
     let unhashed_to_hashed = unhashed_output_links(provider_artifacts, artifact_fs)?;
-    let mut declarations = Vec::new();
+    let mut symlinks = Vec::new();
 
     for (unhashed, hashed_set) in unhashed_to_hashed {
         if let Ok((hashed, (value, projected_path))) = hashed_set.iter().exactly_one() {
             let mut builder = ArtifactValueBuilder::new(artifact_fs.fs(), digest_config);
-            // The symlink's target goes into the value as a dep, with what is there: a
-            // materializer that materializes the symlink by its value must see the output as it
-            // is, not a stand-in. A projection knows only its part of the output, which is the
-            // dep it carries, at the part's own path under the hashed path.
+            // The symlink's target goes into the value as a dep, with what is there, so that
+            // the materializer puts the output at the target. A projection knows only its part
+            // of the output, which is the dep it carries, at the part's own path under the
+            // hashed path.
             if projected_path.is_empty() {
                 builder.add_symlinked(value, hashed.clone(), &unhashed)?;
             } else {
@@ -116,7 +114,7 @@ async fn create_unhashed_outputs_via_materializer_impl(
                 builder.add_input_value(hashed.join(projected_path), value)?;
             }
             let symlink_value = builder.build(&unhashed)?;
-            declarations.push((unhashed, symlink_value));
+            symlinks.push((unhashed, symlink_value));
         } else {
             info!(
                 "The following outputs have a conflicting unhashed path at {}: {:?}",
@@ -124,13 +122,6 @@ async fn create_unhashed_outputs_via_materializer_impl(
             );
         }
     }
-    // Nothing produces these symlinks, so they are declared rather than reported.
-    try_join_all(
-        declarations
-            .iter()
-            .map(|(path, value)| materializer.declare_copy(path.clone(), value.dupe(), Vec::new())),
-    )
-    .await?;
     let required = match materializations {
         Materializations::Skip => return Ok(()),
         Materializations::Default => false,
@@ -138,7 +129,7 @@ async fn create_unhashed_outputs_via_materializer_impl(
     };
     let response = materializer
         .materialize(MaterializeRequest {
-            artifacts: declarations,
+            artifacts: symlinks,
             outputs: Vec::new(),
             purpose: MaterializationPurpose::FinalOutput { required },
             re_use_case,

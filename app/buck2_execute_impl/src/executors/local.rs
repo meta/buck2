@@ -69,8 +69,6 @@ use buck2_execute::execute::request::NetworkAccess;
 use buck2_execute::execute::result::CommandCancellationReason;
 use buck2_execute::execute::result::CommandExecutionMetadata;
 use buck2_execute::execute::result::CommandExecutionResult;
-use buck2_execute::execute::result::ContentBasedOutputsAt;
-use buck2_execute::execute::result::HeldOutputs;
 use buck2_execute::incremental_state::IncrementalRecord;
 use buck2_execute::incremental_state::IncrementalStore;
 use buck2_execute::incremental_state::RecordedOutput;
@@ -663,20 +661,15 @@ impl LocalExecutor {
         // This call holds the leases to its end, and so does a worker's request, which may still
         // be running the command after this call has returned.
         let held: Arc<dyn Any + Send + Sync> = Arc::new((inputs_lease, outputs_lease.dupe()));
-        // Set once the run's outputs have been collected: the leases `publish` returned over
-        // them, none under the disk-state core, which join the outputs lease for the result's
-        // readers.
-        let mut published = None;
+        // Set once the run's outputs have been reported, from when on the lease over them is the
+        // result's readers'.
+        let mut reported = false;
 
         let mut result = async {
             manager.start_waiting_category(WaitingCategory::Unknown);
 
             // TODO: Release here.
             let manager = manager.claim().boxed().await;
-
-            if let Err(e) = self.materializer.start_writing(&outputs_lease).await {
-                return manager.error("start_writing_failed", e);
-            }
 
             if let Some(incremental) = incremental {
                 let start = Instant::now();
@@ -854,9 +847,9 @@ impl LocalExecutor {
                         .finalize_outputs(request, digest_config, &outputs_lease)
                         .await
                     {
-                        Ok((output_values, hashing_time, leases)) => {
-                            published = Some(leases);
-                            (output_values, hashing_time)
+                        Ok(finalized) => {
+                            reported = true;
+                            finalized
                         }
                         Err(e) => {
                             return manager.error("calculate_output_values_failed", e);
@@ -966,9 +959,9 @@ impl LocalExecutor {
                         .finalize_outputs(request, digest_config, &outputs_lease)
                         .await
                     {
-                        Ok((output_values, hashing_time, leases)) => {
-                            published = Some(leases);
-                            (output_values, hashing_time)
+                        Ok(finalized) => {
+                            reported = true;
+                            finalized
                         }
                         Err(e) => {
                             return manager.error("calculate_output_values_failed", e);
@@ -991,12 +984,8 @@ impl LocalExecutor {
             }
         }
         .await;
-        if let Some(mut published) = published {
-            published.push(ReadLease::new(outputs_lease));
-            result.held_outputs = Some(HeldOutputs {
-                lease: ReadLease::join(published),
-                content_based_at: self.content_based_outputs_at(),
-            });
+        if reported {
+            result.held_outputs = Some(ReadLease::new(outputs_lease));
         }
 
         result
@@ -1011,7 +1000,6 @@ impl LocalExecutor {
     ) -> buck2_error::Result<(
         BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
         HashingInfo,
-        Vec<ReadLease>,
     )> {
         executor_stage_async(
             buck2_data::LocalStage {
@@ -1031,7 +1019,6 @@ impl LocalExecutor {
     ) -> buck2_error::Result<(
         BuckMutInsertionMap<CommandExecutionOutput, ArtifactValue>,
         HashingInfo,
-        Vec<ReadLease>,
     )> {
         let mut builder = inputs_directory(request.inputs(), digest_config, &self.artifact_fs)?;
 
@@ -1064,7 +1051,6 @@ impl LocalExecutor {
         }
 
         let mut to_declare = vec![];
-        let mut to_publish = vec![];
         let mut mapped_outputs = BuckMutInsertionMap::with_capacity(entries.len());
 
         // Test outputs are reported like build outputs: the test orchestrator asks the
@@ -1073,40 +1059,20 @@ impl LocalExecutor {
             let value = extract_artifact_value(&builder, &output_path, digest_config)?;
             if let Some(value) = value {
                 // A content-based output is produced at a placeholder path, since its real path
-                // is only known once the content is hashed. The placeholder is scratch shared by
-                // every configuration of this action, which `HostSharingRequirements` keeps from
-                // running at once; this run still holds that permit. The deferred core's
-                // consumers copy from the declared path, and the permit is all that keeps the
-                // next configuration out of the placeholder, so there the output moves to its
-                // content path now. The disk-state core's consumers find content by digest, so
-                // there it is reported where it is, and the lease the result carries keeps the
-                // next configuration out until the result's readers are done.
-                if output.as_ref().has_content_based_path()
-                    && self.content_based_outputs_at() == ContentBasedOutputsAt::ContentPath
-                {
-                    let content_path = output
-                        .as_ref()
-                        .resolve(&self.artifact_fs, Some(&value.content_based_path_hash()))?
-                        .into_path();
-                    to_publish.push((output_path, content_path, value.dupe()));
-                } else {
-                    to_declare.push(DeclareArtifactPayload {
-                        path: output_path,
-                        artifact: value.dupe(),
-                    });
-                }
-
+                // is only known once the content is hashed, and is reported where it is: its
+                // consumers find the content by digest. The placeholder is shared by every
+                // configuration of this action, and the lease the result carries keeps the next
+                // configuration out until the result's readers are done.
+                to_declare.push(DeclareArtifactPayload {
+                    path: output_path,
+                    artifact: value.dupe(),
+                });
                 mapped_outputs.insert(output, value);
             }
         }
 
         self.materializer
             .declare_existing(outputs_lease, to_declare)
-            .await?;
-        let published =
-            buck2_util::future::try_join_all(to_publish.into_iter().map(|(src, dest, value)| {
-                self.materializer.publish(outputs_lease, src, dest, value)
-            }))
             .await?;
 
         Ok((
@@ -1115,17 +1081,7 @@ impl LocalExecutor {
                 hashing_duration: total_hashing_time,
                 hashed_artifacts_count: total_hashed_outputs,
             },
-            published,
         ))
-    }
-
-    /// Where this executor leaves a content-based output once it has hashed it.
-    fn content_based_outputs_at(&self) -> ContentBasedOutputsAt {
-        if self.materializer.is_disk_state() {
-            ContentBasedOutputsAt::WrittenPath
-        } else {
-            ContentBasedOutputsAt::ContentPath
-        }
     }
 
     async fn acquire_worker_permit(
@@ -1284,15 +1240,7 @@ impl LocalExecutor {
                 continue;
             };
             if let Some(recorded) = recorded.get(artifact.path()) {
-                let left_at = if artifact.is_content_based_path()
-                    && self.content_based_outputs_at() == ContentBasedOutputsAt::ContentPath
-                {
-                    self.artifact_fs
-                        .resolve_build(artifact, Some(&recorded.content_based_path_hash()?))?
-                } else {
-                    path.clone()
-                };
-                left.push((outputs.len(), recorded, left_at));
+                left.push((outputs.len(), recorded, path.clone()));
             }
             outputs.push(IncrementalOutput {
                 path,
@@ -1586,7 +1534,6 @@ pub async fn materialize_inputs(
 ) -> buck2_error::Result<MaterializedInputPaths> {
     let mut artifacts = vec![];
     let mut scratch = ScratchPath(None);
-    let mut configuration_path_to_content_based_path_symlinks = vec![];
 
     for input in request.inputs().iter().chain(
         request
@@ -1620,8 +1567,6 @@ pub async fn materialize_inputs(
                                     &configuration_hash_path,
                                 )?;
                                 let symlink_value = builder.build(&configuration_hash_path)?;
-                                configuration_path_to_content_based_path_symlinks
-                                    .push((configuration_hash_path.clone(), symlink_value.dupe()));
                                 artifacts.push((configuration_hash_path, symlink_value));
                             }
                         } else {
@@ -1659,16 +1604,6 @@ pub async fn materialize_inputs(
             }
         }
     }
-
-    // No producer declares these symlinks, so the consumer does, as it always has. A
-    // materializer that takes the requested values as the truth about disk ignores this
-    // declaration and creates the symlink from the pair in the request instead.
-    buck2_util::future::try_join_all(
-        configuration_path_to_content_based_path_symlinks
-            .into_iter()
-            .map(|(path, value)| materializer.declare_copy(path, value, vec![])),
-    )
-    .await?;
 
     let paths = artifacts.iter().map(|(path, _)| path.clone()).collect();
     let response = materializer

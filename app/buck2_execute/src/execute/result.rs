@@ -286,29 +286,11 @@ pub struct CommandExecutionResult {
     /// Data about time spent waiting (not on critical path) during command execution.
     pub waiting_data: WaitingData,
 
-    /// The outputs on this machine's disk, held for the readers that come after the run, the
-    /// cache upload among them. `None` when the run did not report its outputs, or from an
-    /// executor whose outputs are not on this machine's disk.
-    pub held_outputs: Option<HeldOutputs>,
-}
-
-/// A run's outputs on disk, under a lease for their readers.
-#[derive(Debug)]
-pub struct HeldOutputs {
-    pub lease: ReadLease,
-    /// Where a content-based output among them is.
-    pub content_based_at: ContentBasedOutputsAt,
-}
-
-/// Where a local run leaves a content-based output, which it writes at a placeholder path since
-/// the content path is known only once the content is hashed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ContentBasedOutputsAt {
-    /// At the placeholder path: the disk-state core's, whose consumers find content by digest.
-    WrittenPath,
-    /// At its content path, published there: the deferred core's, whose consumers copy from the
-    /// declared path, and which keeps no reader out of the placeholder.
-    ContentPath,
+    /// The lease over the outputs on this machine's disk, where the run wrote them, held for
+    /// the readers that come after the run, the cache upload among them. `None` when the run
+    /// did not report its outputs, or from an executor whose outputs are not on this machine's
+    /// disk.
+    pub held_outputs: Option<ReadLease>,
 }
 
 impl CommandExecutionResult {
@@ -397,10 +379,7 @@ impl CommandExecutionResult {
             &'a ArtifactValue,
         )>,
     > + 'a {
-        let at_written_path = self
-            .held_outputs
-            .as_ref()
-            .is_some_and(|held| held.content_based_at == ContentBasedOutputsAt::WrittenPath);
+        let at_written_path = self.held_outputs.is_some();
         self.outputs.iter().map(move |(output, value)| {
             let has_content_based_path = output.has_content_based_path();
             let resolved = output.as_ref().resolve(

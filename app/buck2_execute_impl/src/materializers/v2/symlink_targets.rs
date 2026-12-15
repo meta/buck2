@@ -28,7 +28,7 @@ use buck2_hash::BuckMutMap;
 use buck2_hash::BuckMutSet;
 use dupe::Dupe;
 
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+use crate::materializers::v2::entry::ArtifactMetadata;
 
 /// One path with the entry that is, or is to be, there. Never a non-exhaustive directory: those
 /// are scaffolding around the roots inside them and are split up front.

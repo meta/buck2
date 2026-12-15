@@ -21,7 +21,7 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_events::daemon_id::DaemonId;
 use buck2_execute::digest_config::DigestConfig;
 use buck2_execute::execute::blocking::BlockingExecutor;
-use buck2_execute_impl::materializers::deferred::clean_stale::DEFAULT_CLEAN_STALE_TTL_DAYS;
+use buck2_execute_impl::materializers::v2::clean_stale_policy::DEFAULT_CLEAN_STALE_TTL_DAYS;
 use buck2_execute_impl::sqlite::dep_file_state_db::DEP_FILE_DB_SCHEMA_VERSION;
 use buck2_execute_impl::sqlite::dep_file_state_db::DepFileStateSqliteDb;
 use buck2_execute_impl::sqlite::incremental_state_db::INCREMENTAL_DB_SCHEMA_VERSION;

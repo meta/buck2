@@ -13,16 +13,18 @@ use std::fmt;
 use buck2_core::fs::project_rel_path::ProjectRelativePath;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_error::internal_error;
+use buck2_execute::materialize::materializer::CasNotFoundError;
 use dice_futures::cancellation::CancellationContext;
 use dice_futures::cancellation::CancellationHandle;
 use dice_futures::spawn::CancellableJoinHandle;
 use dice_futures::spawn::WeakFutureError;
 use dice_futures::spawn::spawn_dropcancel;
 use dice_futures::spawner::TokioSpawner;
+use dupe::Dupe;
 use futures::future::BoxFuture;
 
-use crate::materializers::deferred::SharedMaterializingError;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+use crate::materializers::v2::entry::ArtifactMetadata;
+use crate::materializers::v2::io_handler::MaterializeEntryError;
 use crate::materializers::v2::symlink_targets::LinkTypes;
 
 /// The IO that puts one root on disk, running in a task of its own so that it outlives the
@@ -116,5 +118,22 @@ impl fmt::Debug for Task {
             .field("root", &self.root)
             .field("cancelled", &self.is_cancelled())
             .finish_non_exhaustive()
+    }
+}
+
+// NOTE: This doesn't derive `Error` and that's on purpose.  We don't want to make it easy (or
+// possible, in fact) to add  `context` to this SharedProcessingError and lose the variant.
+#[derive(Debug, Clone, Dupe)]
+pub enum SharedMaterializingError {
+    Error(buck2_error::Error),
+    NotFound(CasNotFoundError),
+}
+
+impl From<MaterializeEntryError> for SharedMaterializingError {
+    fn from(e: MaterializeEntryError) -> SharedMaterializingError {
+        match e {
+            MaterializeEntryError::Error(e) => Self::Error(e),
+            MaterializeEntryError::NotFound(e) => Self::NotFound(e),
+        }
     }
 }

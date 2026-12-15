@@ -146,7 +146,7 @@ mod tests {
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
-    use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+    use crate::materializers::v2::entry::ArtifactMetadata;
 
     fn file(content: &str) -> ArtifactMetadata {
         DirectoryEntry::Leaf(ActionDirectoryMember::File(FileMetadata {

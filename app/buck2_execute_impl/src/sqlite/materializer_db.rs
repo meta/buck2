@@ -25,8 +25,8 @@ use buck2_hash::IntentionallyStdHashMap;
 use dupe::Dupe;
 use jiff::Timestamp;
 
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+use crate::materializers::v2::entry::ArtifactClassification;
+use crate::materializers::v2::entry::ArtifactMetadata;
 use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::sqlite::tables::materializer_state_table::MaterializerStateSqliteTable;
 

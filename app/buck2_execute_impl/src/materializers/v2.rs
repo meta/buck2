@@ -13,12 +13,19 @@
 
 pub(crate) mod children;
 pub(crate) mod clean_stale;
+pub mod clean_stale_policy;
+pub(crate) mod cleanup_gate;
+pub mod config;
 pub mod core;
 pub(crate) mod entry;
 pub(crate) mod index;
+pub(crate) mod io_handler;
+#[cfg(test)]
+pub(crate) mod io_stub;
 pub mod symlink_targets;
 pub(crate) mod task;
 pub(crate) mod tree;
+pub(crate) mod tree_structure;
 
 #[cfg(test)]
 mod tests;

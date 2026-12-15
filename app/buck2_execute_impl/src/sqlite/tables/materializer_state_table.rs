@@ -49,7 +49,7 @@ use crate::materializers::artifact_type::ARTIFACT_TYPE_EXTERNAL_SYMLINK;
 use crate::materializers::artifact_type::ARTIFACT_TYPE_FILE;
 use crate::materializers::artifact_type::ARTIFACT_TYPE_SYMLINK;
 use crate::materializers::artifact_type::ArtifactType;
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
+use crate::materializers::v2::entry::ArtifactClassification;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::symlink_targets::LinkType;
 use crate::materializers::v2::symlink_targets::LinkTypes;
@@ -756,7 +756,7 @@ mod tests {
     use dupe::Dupe;
 
     use super::*;
-    use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
+    use crate::materializers::v2::entry::ArtifactMetadata;
 
     fn artifact_metadata_eq(a: &ArtifactMetadata, b: &ArtifactMetadata) -> bool {
         match (a, b) {

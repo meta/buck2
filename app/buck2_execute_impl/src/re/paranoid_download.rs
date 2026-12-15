@@ -14,9 +14,17 @@ use std::sync::Arc;
 use allocative::Allocative;
 use buck2_core::fs::project::ProjectRoot;
 use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
+use buck2_directory::directory::directory::Directory;
+use buck2_directory::directory::directory_iterator::DirectoryIterator;
+use buck2_directory::directory::directory_iterator::DirectoryIteratorPathStack;
+use buck2_directory::directory::entry::DirectoryEntry;
+use buck2_directory::directory::walk::unordered_entry_walk;
 use buck2_events::dispatch::EventDispatcher;
 use buck2_events::dispatch::get_dispatcher_opt;
 use buck2_events::dispatch::with_dispatcher_opt_async;
+use buck2_execute::artifact_value::ArtifactValue;
+use buck2_execute::digest::CasDigestToReExt;
+use buck2_execute::directory::ActionDirectoryMember;
 use buck2_execute::execute::blocking::BlockingExecutor;
 use buck2_execute::execute::blocking::IoRequest;
 use buck2_execute::execute::clean_output_paths::CleanOutputPaths;
@@ -35,8 +43,10 @@ use dupe::Dupe;
 use futures::future::BoxFuture;
 use futures::future::FutureExt;
 use futures::future::Shared;
+use remote_execution::NamedDigest;
+use remote_execution::NamedDigestWithPermissions;
 
-use crate::materializers::immediate::cas_download;
+use crate::materializers::v2::tree_structure::MaterializeTreeStructure;
 
 /// Download eagerly from RE, without taking a claim until the files are on disk.
 #[derive(Allocative, Dupe, Clone)]
@@ -280,4 +290,65 @@ impl IoRequest for MoveOutputsIntoPlace {
 
         Ok(())
     }
+}
+
+/// Downloads `artifacts` from the CAS to their paths, clearing whatever is there first.
+async fn cas_download(
+    fs: &ProjectRoot,
+    io: &dyn BlockingExecutor,
+    re: &ReConnectionManager,
+    info: &CasDownloadInfo,
+    artifacts: Vec<(ProjectRelativePathBuf, ArtifactValue)>,
+    cancellations: &CancellationContext,
+) -> buck2_error::Result<()> {
+    io.execute_io(
+        Box::new(CleanOutputPaths {
+            paths: artifacts
+                .iter()
+                .map(|(p, _)| p.to_owned())
+                .collect::<Vec<_>>(),
+        }),
+        cancellations,
+    )
+    .await?;
+
+    for (path, value) in artifacts.iter() {
+        io.execute_io(
+            Box::new(MaterializeTreeStructure {
+                path: path.to_owned(),
+                entry: value.entry().dupe(),
+                plan: None,
+            }),
+            cancellations,
+        )
+        .await?;
+    }
+
+    let mut files = Vec::new();
+    for (path, value) in artifacts.iter() {
+        let mut walk = unordered_entry_walk(value.entry().as_ref().map_dir(Directory::as_ref));
+        while let Some((entry_path, entry)) = walk.next() {
+            if let DirectoryEntry::Leaf(ActionDirectoryMember::File(m)) = entry {
+                files.push(NamedDigestWithPermissions {
+                    named_digest: NamedDigest {
+                        digest: m.digest.to_re(),
+                        name: fs
+                            .resolve(path.join(entry_path.get()))
+                            .as_maybe_relativized_str()?
+                            .to_owned(),
+                        ..Default::default()
+                    },
+                    is_executable: m.is_executable,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    let re_conn = re.get_re_connection();
+    let re_client = re_conn.get_client().with_use_case(info.re_use_case);
+    cancellations
+        .critical_section(|| re_client.materialize_files(files, info))
+        .await?;
+    Ok(())
 }

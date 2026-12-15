@@ -56,10 +56,9 @@ use remote_execution::TCode;
 use remote_execution::TDigest;
 use tracing::instrument;
 
-use crate::materializers::deferred::MaterializeEntryError;
-use crate::materializers::deferred::clean_stale::CleanInvalidatedPathRequest;
-use crate::materializers::io::MaterializeTreeStructure;
+use crate::materializers::v2::clean_stale_policy::CleanInvalidatedPathRequest;
 use crate::materializers::v2::symlink_targets::PlannedRoots;
+use crate::materializers::v2::tree_structure::MaterializeTreeStructure;
 
 #[derive(Allocative)]
 pub struct DefaultIoHandler {
@@ -481,4 +480,21 @@ fn maybe_tombstone_digest(digest: &FileDigest) -> buck2_error::Result<&FileDiges
     }
 
     Ok(digest)
+}
+
+#[derive(buck2_error::Error, Debug)]
+#[buck2(tag = Tier0)]
+pub enum MaterializeEntryError {
+    #[error(transparent)]
+    Error(buck2_error::Error),
+
+    /// The artifact wasn't found. This typically means it expired in the CAS.
+    #[error(transparent)]
+    NotFound(CasNotFoundError),
+}
+
+impl From<buck2_error::Error> for MaterializeEntryError {
+    fn from(e: buck2_error::Error) -> MaterializeEntryError {
+        Self::Error(e)
+    }
 }

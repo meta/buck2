@@ -57,9 +57,9 @@ use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 use dupe::Dupe;
 use jiff::Timestamp;
 
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
 use crate::materializers::v2::children::Children;
+use crate::materializers::v2::entry::ArtifactClassification;
+use crate::materializers::v2::entry::ArtifactMetadata;
 use crate::materializers::v2::entry::DiskEntry;
 use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::materializers::v2::task::Task;
@@ -1620,7 +1620,7 @@ mod tests {
     use futures::FutureExt;
 
     use super::*;
-    use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
+    use crate::materializers::v2::entry::artifact_metadata_matches_entry;
     use crate::materializers::v2::symlink_targets::LinkType;
 
     /// The reply handle in these tests is a label the test picks for the request.

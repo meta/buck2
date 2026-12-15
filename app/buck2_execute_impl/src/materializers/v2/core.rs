@@ -127,25 +127,23 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::materializers::deferred::AccessTimesUpdates;
-use crate::materializers::deferred::MaterializeEntryError;
-use crate::materializers::deferred::MaterializerConfigs;
-use crate::materializers::deferred::MaterializerSizeStats;
-use crate::materializers::deferred::SharedMaterializingError;
-use crate::materializers::deferred::artifact_tree::ArtifactClassification;
-use crate::materializers::deferred::artifact_tree::ArtifactMetadata;
-use crate::materializers::deferred::artifact_tree::artifact_metadata_matches_entry;
-use crate::materializers::deferred::clean_stale::CleanStaleConfig;
-use crate::materializers::deferred::io_handler::DefaultIoHandler;
-use crate::materializers::deferred::io_handler::IoHandler;
-use crate::materializers::deferred::io_handler::NoDiskIoHandler;
 use crate::materializers::v2::clean_stale::Cleaner;
+use crate::materializers::v2::clean_stale_policy::CleanStaleConfig;
+use crate::materializers::v2::config::AccessTimesUpdates;
+use crate::materializers::v2::config::MaterializerConfigs;
+use crate::materializers::v2::entry::ArtifactClassification;
+use crate::materializers::v2::entry::ArtifactMetadata;
 use crate::materializers::v2::entry::DiskEntry;
+use crate::materializers::v2::entry::artifact_metadata_matches_entry;
 use crate::materializers::v2::index::DigestIndex;
+use crate::materializers::v2::io_handler::DefaultIoHandler;
+use crate::materializers::v2::io_handler::IoHandler;
+use crate::materializers::v2::io_handler::NoDiskIoHandler;
 use crate::materializers::v2::symlink_targets::LinkTypes;
 use crate::materializers::v2::symlink_targets::PlannedRoots;
 use crate::materializers::v2::symlink_targets::Root;
 use crate::materializers::v2::task::Outcome;
+use crate::materializers::v2::task::SharedMaterializingError;
 use crate::materializers::v2::task::Task;
 use crate::materializers::v2::tree::DiskTree;
 use crate::materializers::v2::tree::Effects;
@@ -1407,7 +1405,7 @@ fn download_task<T: IoHandler>(
                 .map_err(SharedMaterializingError::Error)?;
             io.materialize_entry(root, info, delta, roots, dispatcher, cancellations)
                 .await
-                .map_err(shared)
+                .map_err(SharedMaterializingError::from)
         };
         maybe_proxy_current_span(parent_span, move || with_dispatcher_async(scope, download))
             .boxed()
@@ -1531,13 +1529,6 @@ fn started(
             "A materialization task was cancelled before it started"
         ))
     })
-}
-
-fn shared(e: MaterializeEntryError) -> SharedMaterializingError {
-    match e {
-        MaterializeEntryError::Error(e) => SharedMaterializingError::Error(e),
-        MaterializeEntryError::NotFound(e) => SharedMaterializingError::NotFound(e),
-    }
 }
 
 /// Removes what is at `root` and not in `entry`, leaving the excluded paths untouched. Without
@@ -1855,6 +1846,13 @@ enum Command {
     Sync(Box<dyn FnOnce(&mut Processor) + Send>),
     /// Ends the processor with whatever it holds: the materializer is gone.
     Abort,
+}
+
+/// The logical bytes of the tracked roots, by classification.
+#[derive(Allocative, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MaterializerSizeStats {
+    pub(crate) final_output: u64,
+    pub(crate) intermediate_only: u64,
 }
 
 /// What the requesters read without asking the processor: the queue's depth, and the tracked
@@ -2387,8 +2385,8 @@ mod tests {
     use buck2_fs::paths::forward_rel_path::ForwardRelativePath;
 
     use super::*;
-    use crate::materializers::io::materialize_dirs_and_syms;
     use crate::materializers::v2::symlink_targets::LinkType;
+    use crate::materializers::v2::tree_structure::materialize_dirs_and_syms;
 
     fn path(s: &str) -> ProjectRelativePathBuf {
         ProjectRelativePathBuf::unchecked_new(s.to_owned())

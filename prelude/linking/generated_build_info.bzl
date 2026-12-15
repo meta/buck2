@@ -10,6 +10,7 @@ load("@prelude//:artifact_tset.bzl", "make_artifact_tset")
 load("@prelude//cxx:cxx_context.bzl", "get_cxx_toolchain_info")
 load("@prelude//cxx:cxx_library.bzl", "cxx_compile_srcs")
 load("@prelude//cxx:cxx_sources.bzl", "CxxSrcWithFlags")
+load("@prelude//cxx:cxx_toolchain_types.bzl", "MultiArchFatCompile")
 load("@prelude//cxx:cxx_types.bzl", "CxxRuleConstructorParams")
 load("@prelude//cxx:headers.bzl", "CxxHeadersLayout", "CxxHeadersNaming")
 load("@prelude//cxx:link.bzl", "cxx_link_shared_library")
@@ -151,6 +152,16 @@ def _generated_build_info_config(ctx: AnalysisContext, stable_placeholder: bool 
         fail("_gen_build_info must be set when generated build info is enabled")
     return (spec, tool[RunInfo])
 
+def _fat_gen_build_info_tool(ctx: AnalysisContext) -> RunInfo | None:
+    # The fat variant of the generator is configured for the fat exec
+    # group, so its interpreter resolves for that platform instead of the
+    # target's own exec platform. Only present when the target opted into
+    # a group toolchain (which is also what routes the action below).
+    if getattr(ctx.attrs, "_cxx_toolchain_for_exec_group", None) == None:
+        return None
+    dep = getattr(ctx.attrs, "_gen_build_info_for_exec_group", None)
+    return dep[RunInfo] if dep != None else None
+
 def _generate_build_info_data(
     ctx: AnalysisContext,
     spec,
@@ -158,6 +169,7 @@ def _generate_build_info_data(
     generator_args: list[typing.Any] = [],
     invalidation_inputs: list[typing.Any] = [],
     output_suffix: str = "",
+    fat_tool: RunInfo | None = None,
 ) -> GeneratedBuildInfoData:
     output_dir = GENERATED_BUILD_INFO_OUTPUT_DIR + output_suffix
     json = getattr(ctx.attrs, "_generated_build_info_data", None)
@@ -174,7 +186,7 @@ def _generate_build_info_data(
         json = ctx.actions.declare_output(output_dir, "build_info.json")
         manifest_entries = ctx.actions.declare_output(output_dir, "manifest_entries.json") if spec.get("emit_manifest_entries", False) else None
         command = cmd_args(
-            tool,
+            fat_tool if fat_tool != None else tool,
             generator_args,
             "--spec-json",
             generator_spec,
@@ -191,6 +203,7 @@ def _generate_build_info_data(
             identifier = output_suffix.removeprefix("-") if output_suffix else None,
             local_only = spec["local_only"],
             allow_cache_upload = spec["allow_cache_upload"],
+            exec_group = MultiArchFatCompile if fat_tool != None else None,
         )
     return GeneratedBuildInfoData(
         json = json,
@@ -215,6 +228,7 @@ def generate_build_info_data(
         generator_args = generator_args,
         invalidation_inputs = invalidation_inputs,
         output_suffix = output_suffix,
+        fat_tool = _fat_gen_build_info_tool(ctx),
     )
 
 # Expected `_generated_build_info_spec` shape:
@@ -237,7 +251,7 @@ def generate_build_info(
     if config == None:
         return None
     spec, tool = config
-    return _generate_build_info(ctx, spec, tool, generator_args, invalidation_inputs, output_suffix)
+    return _generate_build_info(ctx, spec, tool, generator_args, invalidation_inputs, output_suffix, fat_tool = _fat_gen_build_info_tool(ctx))
 
 def _generate_build_info(
     ctx: AnalysisContext,
@@ -246,8 +260,9 @@ def _generate_build_info(
     generator_args: list[typing.Any] = [],
     invalidation_inputs: list[typing.Any] = [],
     output_suffix: str = "",
+    fat_tool: RunInfo | None = None,
 ) -> GeneratedBuildInfo:
-    data = _generate_build_info_data(ctx, spec, tool, generator_args, invalidation_inputs, output_suffix = output_suffix)
+    data = _generate_build_info_data(ctx, spec, tool, generator_args, invalidation_inputs, output_suffix = output_suffix, fat_tool = fat_tool)
 
     output_dir = GENERATED_BUILD_INFO_OUTPUT_DIR + output_suffix
     # The object output is named after the source basename, so a second
@@ -291,6 +306,7 @@ def generate_build_info_shared_library(
     if config == None:
         return None
     spec, tool = config
+    fat_tool = None if stable_placeholder else _fat_gen_build_info_tool(ctx)
     if stable_placeholder:
         # Stable generation ignores per-build `-c build_info.*` overrides,
         # so the config-baked tool would re-run on every host change with
@@ -314,6 +330,7 @@ def generate_build_info_shared_library(
         spec,
         tool,
         output_suffix = output_suffix,
+        fat_tool = fat_tool,
         generator_args = generator_args
         + [
             cmd_args(

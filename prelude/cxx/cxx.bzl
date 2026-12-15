@@ -1303,6 +1303,7 @@ cxx_binary = prelude_rule(
         | {
             "build_info_as_shared_library": attrs.bool(default = False),
             "_gen_build_info": attrs.option(attrs.exec_dep(providers = [RunInfo], exec_group = DefaultExecGroup), default = None),
+            "_gen_build_info_for_exec_group": attrs.option(attrs.exec_dep(providers = [RunInfo], exec_group = MultiArchFatCompile), default = None),
             "_generated_build_info_data": attrs.option(attrs.source(), default = None),
             "_generated_build_info_enabled": attrs.bool(default = False),
             "_generated_build_info_mode": attrs.enum(["full", "stable"], default = "stable"),

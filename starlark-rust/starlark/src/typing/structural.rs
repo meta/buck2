@@ -38,8 +38,8 @@ use crate::values::namespace::Namespace;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::structs::Struct;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 
 #[derive(Allocative, Eq, PartialEq, Hash, Debug, Clone, Copy, Dupe, Pagable)]
 #[pagable_typetag(TypeMatcherDyn)]

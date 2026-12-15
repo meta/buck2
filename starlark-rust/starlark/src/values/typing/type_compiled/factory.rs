@@ -20,12 +20,12 @@ use crate::typing::Ty;
 use crate::values::Heap;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
 use crate::values::typing::type_compiled::matchers::IsAny;
 use crate::values::typing::type_compiled::matchers::IsBool;
 use crate::values::typing::type_compiled::matchers::IsInt;
 use crate::values::typing::type_compiled::matchers::IsNone;
 use crate::values::typing::type_compiled::matchers::IsStr;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 
 // Static type-compiled values for common types.
 static_type_compiled!(pub(crate) TYPE_COMPILED_NONE: IsNone, Ty::none());

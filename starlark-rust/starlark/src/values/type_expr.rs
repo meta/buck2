@@ -552,7 +552,7 @@ mod tests {
     use crate::values::types::set::value::SetData;
     use crate::values::typing::StarlarkIter;
     use crate::values::typing::TypeCompiled;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
     use crate::values::unpack::type_matcher;
 
     fn values<'v>(heap: Heap<'v>) -> Vec<Value<'v>> {

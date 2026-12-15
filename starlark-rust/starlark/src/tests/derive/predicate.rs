@@ -717,9 +717,9 @@ fn test_pagable_round_trip() {
     use pagable::testing::TestingSerializer;
 
     use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
     let ty = StarlarkShape::starlark_type_repr();
     let mut ser = TestingSerializer::new();
@@ -751,9 +751,9 @@ fn test_recursive_type_pagable_round_trip() {
     use pagable::testing::TestingSerializer;
 
     use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
     let ty = StarlarkShapes::starlark_type_repr();
     let mut ser = TestingSerializer::new();

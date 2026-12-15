@@ -34,8 +34,8 @@ use crate::typing::error::InternalError;
 use crate::values::Value;
 use crate::values::recursive_type::RecursiveType;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 
 /// Matches the values of a recursive type, by the check its `get` is.
 #[derive(Allocative, Debug, Clone, Pagable)]

@@ -31,13 +31,13 @@ use crate::typing::error::InternalError;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::ty::TypeRenderConfig;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
 use crate::values::typing::type_compiled::matchers::IsTupleElems;
 use crate::values::typing::type_compiled::matchers::IsTupleElems0;
 use crate::values::typing::type_compiled::matchers::IsTupleElems1;
 use crate::values::typing::type_compiled::matchers::IsTupleElems2;
 use crate::values::typing::type_compiled::matchers::IsTupleOf;
 use crate::values::typing::type_compiled::matchers::StarlarkTypeIdMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
 #[derive(
     Eq, PartialEq, Hash, Clone, Dupe, Debug, Ord, PartialOrd, Allocative, Pagable

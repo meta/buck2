@@ -2801,8 +2801,8 @@ fn test_type_compiled_impl_as_starlark_value_round_trip() -> crate::Result<()> {
 fn test_type_compiled_impl_with_is_str_round_trip() -> crate::Result<()> {
     use crate::typing::Ty;
     use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
     use crate::values::typing::type_compiled::matchers::IsStr;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 
     let heap = ErasingHeap::new();
     let original_ty = Ty::string();
@@ -2832,8 +2832,8 @@ fn test_type_compiled_impl_with_is_str_round_trip() -> crate::Result<()> {
 fn test_type_compiled_impl_with_is_int_round_trip() -> crate::Result<()> {
     use crate::typing::Ty;
     use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
     use crate::values::typing::type_compiled::matchers::IsInt;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 
     let heap = ErasingHeap::new();
     let original_ty = Ty::int();
@@ -2863,11 +2863,11 @@ fn test_type_compiled_impl_with_is_int_round_trip() -> crate::Result<()> {
 fn test_type_compiled_impl_with_is_any_of_round_trip() -> crate::Result<()> {
     use crate::typing::Ty;
     use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
     use crate::values::typing::type_compiled::matchers::IsAnyOf;
     use crate::values::typing::type_compiled::matchers::IsInt;
     use crate::values::typing::type_compiled::matchers::IsStr;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
 
     let inners = vec![TypeMatcherBox::new(IsStr), TypeMatcherBox::new(IsInt)];
     let heap = ErasingHeap::new();

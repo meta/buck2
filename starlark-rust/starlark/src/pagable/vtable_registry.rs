@@ -537,8 +537,8 @@ mod tests {
         // in the binary registers its vtable through a load-time constructor,
         // so this lookup succeeding proves the constructor path ran.
         use crate::values::typing::type_compiled::compiled::TypeCompiledImplAsStarlarkValue;
-        use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
         use crate::values::typing::type_compiled::matchers::IsListOf;
+        use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
         let type_id =
             DeserTypeId::of::<TypeCompiledImplAsStarlarkValue<IsListOf<TypeMatcherBox>>>();
         let vtable = lookup_vtable(type_id);

@@ -24,11 +24,11 @@ use crate::values::dict::Dict;
 use crate::values::dict::DictMut;
 use crate::values::dict::DictRef;
 use crate::values::typing::type_compiled::compiled::TypeCompiled;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
 use crate::values::typing::type_compiled::matchers::IsAnyOfTwo;
 use crate::values::typing::type_compiled::matchers::IsDictOf;
 use crate::values::typing::type_compiled::matchers::IsInt;
 use crate::values::typing::type_compiled::matchers::IsStr;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 
 #[test]
 fn test_types() {

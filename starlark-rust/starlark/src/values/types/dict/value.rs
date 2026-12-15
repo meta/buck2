@@ -1222,10 +1222,10 @@ mod tests {
     use crate::values::dict::DictMut;
     use crate::values::dict::DictRef;
     use crate::values::dict::value::MutableDict;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
     use crate::values::typing::type_compiled::matchers::DictMatcherId;
     use crate::values::typing::type_compiled::matchers::IsDictOf;
     use crate::values::typing::type_compiled::matchers::IsInt;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 
     #[test]
     fn test_mutate_dict() {

@@ -66,8 +66,8 @@ use crate::values::typing::type_compiled::factory::TYPE_COMPILED_INT;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_NONE;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_STRING;
 use crate::values::typing::type_compiled::factory::TypeCompiledFactory;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 
 // Static type-compiled value for `typing.Any`.
 static_type_compiled!(TYPE_COMPILED_ANY: IsAny, Ty::any());

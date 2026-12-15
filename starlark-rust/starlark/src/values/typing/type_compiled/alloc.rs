@@ -20,8 +20,6 @@ use starlark_syntax::slice_vec_ext::SliceExt;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::starlark_value::TyStarlarkValue;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
 use crate::values::typing::type_compiled::matchers::IsAny;
 use crate::values::typing::type_compiled::matchers::IsAnyOf;
 use crate::values::typing::type_compiled::matchers::IsAnyOfTwo;
@@ -40,6 +38,8 @@ use crate::values::typing::type_compiled::matchers::IsSetOf;
 use crate::values::typing::type_compiled::matchers::IsStr;
 use crate::values::typing::type_compiled::matchers::IsType;
 use crate::values::typing::type_compiled::matchers::StarlarkTypeIdMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
 /// Allocate runtime type matcher, either in starlark heap or in malloc.
 pub trait TypeMatcherAlloc: Sized {
@@ -324,10 +324,10 @@ mod tests {
     use crate::typing::TyBasic;
     use crate::values::Value;
     use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
     use crate::values::typing::type_compiled::matchers::IsAny;
     use crate::values::typing::type_compiled::matchers::IsInt;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
     /// A union with `typing.Any` takes every value. `Ty` folds such a union into
     /// `typing.Any` before a matcher is made of it, so only a test reaches these.

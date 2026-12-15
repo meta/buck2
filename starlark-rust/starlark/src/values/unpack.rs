@@ -66,7 +66,7 @@ pub(crate) fn check_matches_agreement<'v, T: StarlarkTypeExpr<'v>>(
     value: Value<'v>,
     matched: bool,
 ) {
-    use crate::values::typing::type_compiled::matcher::TypeMatcher;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 
     let by_type = type_matcher::<T>().matches(value);
     if by_type != matched {
@@ -102,7 +102,7 @@ pub(crate) fn changed_since_checked_error<'v, T: StarlarkTypeExpr<'v>>(
 /// checks compare an implementation against.
 #[cfg(any(debug_assertions, test))]
 pub(crate) fn type_matcher<'v, T: StarlarkTypeExpr<'v>>()
--> std::sync::Arc<crate::values::typing::type_compiled::matcher::TypeMatcherBox> {
+-> std::sync::Arc<crate::values::typing::type_compiled::type_matcher::TypeMatcherBox> {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -111,8 +111,8 @@ pub(crate) fn type_matcher<'v, T: StarlarkTypeExpr<'v>>()
     use dupe::Dupe;
 
     use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-    use crate::values::typing::type_compiled::matcher::TypeMatcherBoxAlloc;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
+    use crate::values::typing::type_compiled::type_matcher::TypeMatcherBoxAlloc;
 
     // Keyed by the type name: `TypeId::of` wants `'static`, the handle types carry `'v`, and
     // `StarlarkTypeExpr` does not require the `ProvidesStaticType` that would erase it. The name

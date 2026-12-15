@@ -37,9 +37,9 @@ use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::tuple::value::Tuple;
 use crate::values::types::int::int_or_big::StarlarkIntRef;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::matcher::TypeMatcher;
-use crate::values::typing::type_compiled::matcher::TypeMatcherBox;
-use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherBox;
+use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 
 #[derive(Clone, Copy, Dupe, Allocative, Debug, Pagable)]
 #[pagable_typetag(TypeMatcherDyn)]

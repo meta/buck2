@@ -185,7 +185,7 @@ impl KillallFilter {
 ///
 /// Like clap, the last occurrence wins when the flag is given both before and after the
 /// subcommand, and arguments after `--` belong to the program being run, not to buck2.
-fn parse_isolation_dir(cmd: &[String]) -> Option<String> {
+pub fn parse_isolation_dir(cmd: &[String]) -> Option<String> {
     let mut isolation_dir = None;
     let mut args = cmd.iter();
     while let Some(arg) = args.next() {

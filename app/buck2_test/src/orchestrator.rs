@@ -560,6 +560,7 @@ impl<'a> BuckTestOrchestrator<'a> {
             execution_kind,
             outputs,
             command_execution,
+            error,
             ..
         } = prepare_and_execute(
             &mut self.dice.dupe().ctx(),
@@ -582,6 +583,10 @@ impl<'a> BuckTestOrchestrator<'a> {
             &self.internal_runner_config,
         )
         .await?;
+
+        if let Some(error) = error {
+            self.session.record_execution_error(error);
+        }
 
         Self::require_alive(self.liveliness_observer.dupe()).await?;
 
@@ -1079,7 +1084,10 @@ impl TestOrchestrator for BuckTestOrchestrator<'_> {
                     None => None,
                 }))
             }
-            Err(ExecuteError::Error(e)) => Err(e),
+            Err(ExecuteError::Error(e)) => {
+                self.session.record_execution_error(e.dupe());
+                Err(e)
+            }
         }
     }
 
@@ -1354,6 +1362,8 @@ struct ExecuteData {
     pub execution_kind: Option<CommandExecutionKind>,
     pub outputs: Vec<(BuckOutTestPath, ArtifactValue)>,
     pub command_execution: Option<buck2_data::CommandExecution>,
+    /// The error that kept the command from running to an exit status, if any.
+    pub error: Option<buck2_error::Error>,
     #[allocative(skip)]
     pub waiting_data: WaitingData,
 }
@@ -1596,6 +1606,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind: Some(execution_kind),
                 outputs,
                 command_execution,
+                error: None,
                 waiting_data,
             },
             CommandExecutionStatus::Failure { execution_kind, .. }
@@ -1609,6 +1620,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind: Some(execution_kind),
                 outputs,
                 command_execution,
+                error: None,
                 waiting_data,
             },
             CommandExecutionStatus::TimedOut {
@@ -1622,6 +1634,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind: Some(execution_kind),
                 outputs,
                 command_execution,
+                error: None,
                 waiting_data,
             },
             CommandExecutionStatus::Error {
@@ -1638,6 +1651,7 @@ impl BuckTestOrchestrator<'_> {
                 execution_kind,
                 outputs,
                 command_execution,
+                error: Some(error),
                 waiting_data,
             },
             CommandExecutionStatus::Cancelled {

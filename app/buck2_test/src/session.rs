@@ -11,6 +11,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
@@ -100,6 +101,9 @@ pub struct TestSession {
     /// Options overriding the behavior of tests executed in this session. This is primarily
     /// intended for unstable or debugging features.
     options: TestSessionOptions,
+    /// The first error buck2 returned to the test runner for an execution it asked for. A runner
+    /// may end the run on such an error.
+    first_execution_error: OnceLock<buck2_error::Error>,
     /// Leases over what the test runner reads out of process, by the output root of the
     /// execution they belong to: a run's outputs, or the inputs of a command the runner executes
     /// itself. Each is held until the runner comes back to its root or the session ends.
@@ -116,6 +120,7 @@ impl TestSession {
             next_id: AtomicU64::new(0),
             labels: BuckDashMap::default(),
             options,
+            first_execution_error: OnceLock::new(),
             held: BuckDashMap::default(),
             slot: TestSessionSlot::acquire(),
         }
@@ -145,6 +150,16 @@ impl TestSession {
         self.options
     }
 
+    /// Keeps `error` if it is the first that buck2 returns to the test runner for an execution.
+    pub fn record_execution_error(&self, error: buck2_error::Error) {
+        let _ignored = self.first_execution_error.set(error);
+    }
+
+    /// The first error buck2 returned to the test runner for an execution, if any.
+    pub fn first_execution_error(&self) -> Option<&buck2_error::Error> {
+        self.first_execution_error.get()
+    }
+
     /// Insert a new provider and retrieve the matching handle.
     pub fn register(&self, label: ConfiguredProvidersLabel) -> ConfiguredTargetHandle {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed).into();
@@ -166,6 +181,9 @@ impl TestSession {
 
 #[cfg(test)]
 mod tests {
+    use buck2_error::ErrorTag;
+    use buck2_error::buck2_error;
+
     use super::*;
 
     #[test]
@@ -189,5 +207,18 @@ mod tests {
         let s1 = TestSession::new(TestSessionOptions::default());
         let s2 = TestSession::new(TestSessionOptions::default());
         assert_ne!(s1.slot(), s2.slot());
+    }
+
+    #[test]
+    fn test_first_execution_error_is_kept() {
+        let session = TestSession::new(TestSessionOptions::default());
+        assert!(session.first_execution_error().is_none());
+
+        session.record_execution_error(buck2_error!(ErrorTag::ReUnavailable, "First"));
+        session.record_execution_error(buck2_error!(ErrorTag::ReInternal, "Second"));
+        let kept = session
+            .first_execution_error()
+            .expect("An error was recorded");
+        assert_eq!(kept.to_string(), "First", "Later errors do not replace it");
     }
 }

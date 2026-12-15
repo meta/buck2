@@ -106,10 +106,10 @@ async fn test_external_buckconfigs(buck: &Buck, tmp_path: &Path) -> anyhow::Resu
         extra_external_config(buck).as_str()
     );
     let values = external_path_configs["values"].as_array().unwrap();
-    assert_eq!(values.len(), 6);
+    assert_eq!(values.len(), 5);
 
-    // Our tests inject file_watcher, the materializer settings, readonly_outputs and share_daemon
-    // to external configs in test setup stage
+    // Our tests inject file_watcher, materializer_strict_leases, readonly_outputs and
+    // share_daemon to external configs in test setup stage
     assert_config_value(
         &values[0],
         "buck2",
@@ -124,11 +124,10 @@ async fn test_external_buckconfigs(buck: &Buck, tmp_path: &Path) -> anyhow::Resu
         "true",
         false,
     );
-    assert_config_value(&values[2], "buck2", "materializer_v2_version", "0", false);
-    assert_config_value(&values[3], "buck2", "readonly_outputs", "true", false);
-    assert_config_value(&values[4], "buck2", "share_daemon", "false", false);
+    assert_config_value(&values[2], "buck2", "readonly_outputs", "true", false);
+    assert_config_value(&values[3], "buck2", "share_daemon", "false", false);
     assert_config_value(
-        &values[5],
+        &values[4],
         "external_path_configs_section",
         "external_path_configs_key",
         "external_path_configs_value",
@@ -466,7 +465,7 @@ async fn test_log_external_configs(buck: &Buck) -> anyhow::Result<()> {
         .collect();
     let extra_external_config = extra_external_config(buck);
     let expected = [
-        // Our tests inject file_watcher, the materializer settings, readonly_outputs and
+        // Our tests inject file_watcher, materializer_strict_leases, readonly_outputs and
         // share_daemon to external configs in test setup stage
         ExternalConfigsLog {
             descriptor: "buck2.file_watcher = fs_hash_crawler",
@@ -474,10 +473,6 @@ async fn test_log_external_configs(buck: &Buck) -> anyhow::Result<()> {
         },
         ExternalConfigsLog {
             descriptor: "buck2.materializer_strict_leases = true",
-            origin: Some(&extra_external_config),
-        },
-        ExternalConfigsLog {
-            descriptor: "buck2.materializer_v2_version = 0",
             origin: Some(&extra_external_config),
         },
         ExternalConfigsLog {
@@ -502,7 +497,7 @@ async fn test_log_external_configs(buck: &Buck) -> anyhow::Result<()> {
             origin: Some("cli"),
         },
     ];
-    assert_eq!(external_configs.len(), 8);
+    assert_eq!(external_configs.len(), 7);
 
     for (s, e) in external_configs.iter().zip(&expected) {
         assert_eq!(s.descriptor, e.descriptor);

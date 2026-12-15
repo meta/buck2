@@ -456,8 +456,6 @@ impl BuckTest {
         extra_config.push_str("[buck2]\nreadonly_outputs = true\n");
         // Each test gets its own daemons unless it opts into sharing with `share_daemon`.
         extra_config.push_str(&daemon_routing_config(false));
-        // Every `ROLLOUT_VERSION` is at least 0.
-        extra_config.push_str("[buck2]\nmaterializer_v2_version = 0\n");
         if is_core_test() && self.strict_leases {
             extra_config.push_str("[buck2]\nmaterializer_strict_leases = true\n");
         }

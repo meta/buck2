@@ -520,10 +520,6 @@ pub struct DaemonStartupOptions {
     pub source_digest_algorithm: Option<String>,
     pub paranoid: bool,
     pub materializations: Option<String>,
-    /// `buck2.materializer_v2_version`: an unshared daemon runs the disk-state materializer when
-    /// its `ROLLOUT_VERSION` is at least this, and the deferred one when this is unset. A shared
-    /// daemon runs the disk-state materializer whatever this says.
-    pub materializer_v2_version: Option<u32>,
     /// Identifies how tenants of this daemon configure their RE clients, so that a daemon serves
     /// only tenants that configure them the same way. A digest rather than the configuration:
     /// the startup config is passed on the daemon's command line and shown by `buck2 status`,
@@ -625,10 +621,6 @@ impl DaemonStartupConfig {
             source_digest_algorithm: settings.digest.source_algorithm(&mut buckconfig)?,
             paranoid,
             materializations: settings.materializer.materializations(&mut buckconfig)?,
-            materializer_v2_version: config.parse(BuckconfigKeyRef {
-                section: "buck2",
-                property: "materializer_v2_version",
-            })?,
             re_client_config_digest: re_client_config_digest(config),
             http: HttpConfig::from_settings(&settings.http, config)?,
             resource_control: ResourceControlConfig::from_settings(
@@ -689,7 +681,6 @@ impl DaemonStartupConfig {
             source_digest_algorithm: None,
             paranoid: false,
             materializations: None,
-            materializer_v2_version: None,
             re_client_config_digest: re_client_config_digest(&LegacyBuckConfig::empty()),
             http: HttpConfig::default(),
             resource_control: ResourceControlConfig::testing_default(),

@@ -56,7 +56,6 @@ use buck2_core::cells::name::CellName;
 use buck2_core::execution_types::executor_config::RemoteExecutorUseCase;
 use buck2_core::facebook_only;
 use buck2_core::fs::project::ProjectRoot;
-use buck2_core::fs::project_rel_path::ProjectRelativePathBuf;
 use buck2_core::is_open_source;
 use buck2_core::rollout_percentage::RolloutPercentage;
 use buck2_core::soft_error_or_panic;
@@ -94,17 +93,13 @@ use buck2_execute::re::ttl_refresh::TtlRefresher;
 use buck2_execute_impl::executors::local::ForkserverAccess;
 use buck2_execute_impl::executors::worker::WorkerPool;
 use buck2_execute_impl::materializers::deferred::AccessTimesUpdates;
-use buck2_execute_impl::materializers::deferred::DeferredMaterializer;
 use buck2_execute_impl::materializers::deferred::DeferredMaterializerConfigs;
 use buck2_execute_impl::materializers::deferred::TtlRefreshConfiguration;
 use buck2_execute_impl::materializers::deferred::clean_stale::CleanStaleConfig;
-use buck2_execute_impl::materializers::v2::core as disk_state;
 use buck2_execute_impl::materializers::v2::core::DiskStateMaterializer;
 use buck2_execute_impl::re::paranoid_download::ParanoidDownloader;
 use buck2_execute_impl::sqlite::dep_file_state_db::PersistedDepFileStore;
 use buck2_execute_impl::sqlite::incremental_state_db::IncrementalDbState;
-use buck2_execute_impl::sqlite::materializer_db::MaterializerState;
-use buck2_execute_impl::sqlite::materializer_db::MaterializerStateSqliteDb;
 use buck2_file_watcher::dep_files::DepFileCache;
 use buck2_file_watcher::dep_files::create_dep_file_cache;
 use buck2_file_watcher::file_watcher::FileWatcher;
@@ -358,9 +353,6 @@ pub struct RepoState {
 
     /// A unique identifier for the materializer state.
     pub materializer_state_identity: Option<SqliteIdentity>,
-
-    /// Which materializer `materializer` is, `deferred` or `v2`; reported in command metadata.
-    pub materializer_implementation: &'static str,
 
     /// Tracks data about previous command (e.g. configs)
     pub previous_command_data: Arc<LockedPreviousCommandData>,
@@ -658,8 +650,6 @@ impl TenantState {
         let cache_dir_path = paths.cache_dir_path();
         let valid_cache_dirs = paths.valid_cache_dirs();
 
-        let disk_state_core =
-            disk_state::selected_by(&init_ctx.daemon_startup_config.startup_options);
         let deferred_materializer_configs = {
             let defer_write_actions = root_config
                 .parse::<RolloutPercentage>(BuckconfigKeyRef {
@@ -713,11 +703,7 @@ impl TenantState {
                 })?
                 .unwrap_or(false);
 
-            let mut clean_stale_config = CleanStaleConfig::from_buck_config(root_config)?;
-            // The disk-state core's TTLs are refreshed by the daemon-wide walk whatever the knob
-            // says of the deferred core's own refresher.
-            clean_stale_config
-                .suppress_unmaterialize_without_ttl_refresh(ttl_refresh_enabled || disk_state_core);
+            let clean_stale_config = CleanStaleConfig::from_buck_config(root_config)?;
             let readonly_outputs = root_config
                 .parse::<RolloutPercentage>(BuckconfigKeyRef {
                     section: "buck2",
@@ -850,16 +836,9 @@ impl TenantState {
             }
             None => (tenant_stash, blocking_executor.dupe()),
         };
-        if disk_state_core {
-            // The daemon has one stash, started empty; every tenant after the first finds it
-            // attached.
-            BlobStore::global().attach_stash(stash, digest_config.cas_digest_config(), stash_io);
-        } else {
-            // Nothing refers to what a previous daemon left, whichever core it ran.
-            buck2_execute::blob_store::discard_stash(&stash, stash_io);
-        }
-        let materializer = RepoState::create_materializer(
-            disk_state_core,
+        // The daemon has one stash, started empty; every tenant after the first finds it attached.
+        BlobStore::global().attach_stash(stash, digest_config.cas_digest_config(), stash_io);
+        let materializer: Arc<dyn Materializer> = Arc::new(DiskStateMaterializer::new(
             io.project_root().dupe(),
             digest_config,
             paths.buck_out_dir(),
@@ -869,7 +848,7 @@ impl TenantState {
             materializer_db,
             materializer_state,
             daemon_dispatcher,
-        )?;
+        )?);
         tracing::info!("Creating tenting ACL provider...");
         let tenting_acl_provider = create_tenting_acl_provider(fb, paths.project_root());
 
@@ -1026,7 +1005,6 @@ impl TenantState {
             disk_state_options,
             create_unhashed_outputs_lock: Arc::new(Mutex::new(())),
             materializer_state_identity,
-            materializer_implementation: if disk_state_core { "v2" } else { "deferred" },
             previous_command_data: LockedPreviousCommandData::new(),
             incremental_db_state,
             persisted_dep_file_cache,
@@ -1102,45 +1080,6 @@ impl RepoState {
             .dupe();
         pool.begin_command(graceful_shutdown_timeout_s, idle_timeout);
         pool
-    }
-
-    fn create_materializer(
-        disk_state_core: bool,
-        fs: ProjectRoot,
-        digest_config: DigestConfig,
-        buck_out_path: ProjectRelativePathBuf,
-        re_client_manager: Arc<ReConnectionManager>,
-        blocking_executor: Arc<dyn BlockingExecutor>,
-        deferred_materializer_configs: DeferredMaterializerConfigs,
-        materializer_db: Option<MaterializerStateSqliteDb>,
-        materializer_state: Option<MaterializerState>,
-        daemon_dispatcher: EventDispatcher,
-    ) -> buck2_error::Result<Arc<dyn Materializer>> {
-        if disk_state_core {
-            Ok(Arc::new(DiskStateMaterializer::new(
-                fs,
-                digest_config,
-                buck_out_path,
-                re_client_manager,
-                blocking_executor,
-                deferred_materializer_configs,
-                materializer_db,
-                materializer_state,
-                daemon_dispatcher,
-            )?))
-        } else {
-            Ok(Arc::new(DeferredMaterializer::new(
-                fs,
-                digest_config,
-                buck_out_path,
-                re_client_manager,
-                blocking_executor,
-                deferred_materializer_configs,
-                materializer_db,
-                materializer_state,
-                daemon_dispatcher,
-            )?))
-        }
     }
 }
 

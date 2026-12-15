@@ -266,8 +266,6 @@ async def buck_fixture(  # noqa C901 : "too complex"
         extra_config_lines.append("[buck2]\nreadonly_outputs = true\n")
         # Each test gets its own daemons; the Rust harness has the opt-in to sharing.
         extra_config_lines.append(_daemon_routing_config(share_daemon=False))
-        # Every `ROLLOUT_VERSION` is at least 0.
-        extra_config_lines.append("[buck2]\nmaterializer_v2_version = 0\n")
         if _is_core_test():
             # A root leaves disk the moment its last lease does, so that buck2 reading one
             # without a lease fails here rather than by chance in use.

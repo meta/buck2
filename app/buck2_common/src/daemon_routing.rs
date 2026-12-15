@@ -122,20 +122,6 @@ mod tests {
             routing("[buck2]\nshare_daemon = hostname:1.0").unwrap(),
             expected
         );
-        // The materializer rollout does not select the routing; a shared daemon runs the
-        // disk-state materializer either way.
-        assert_eq!(
-            routing("[buck2]\nshare_daemon = true\nmaterializer_v2_version = 0").unwrap(),
-            expected
-        );
-        assert_eq!(
-            routing(&format!(
-                "[buck2]\nshare_daemon = true\nmaterializer_v2_version = {}",
-                u32::MAX
-            ))
-            .unwrap(),
-            expected
-        );
     }
 
     #[test]

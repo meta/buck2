@@ -2767,6 +2767,42 @@ fn test_starlark_any_complex_round_trip() -> crate::Result<()> {
 
     Ok(())
 }
+/// A compiled type is written out with its matcher and read back as one that says the same.
+#[test]
+fn test_compiled_type_round_trip() -> crate::Result<()> {
+    use crate::values::Heap;
+    use crate::values::dict::AllocDict;
+    use crate::values::typing::type_compiled::compiled::CompiledType;
+
+    let heap = ErasingHeap::new();
+    let ty = Ty::union2(Ty::none(), Ty::dict(Ty::string(), Ty::list(Ty::int())));
+    let root = heap.alloc_simple(CompiledType::of(&ty));
+    let heap_ref = heap.into_ref_named(TestHeapName::heap_name("test_compiled_type"));
+
+    let restored = round_trip_owned(heap_ref, root)?;
+    let got: &CompiledType = restored
+        .as_ref()
+        .value()
+        .downcast_ref::<CompiledType>()
+        .unwrap();
+    assert_eq!(got.ty(), &ty);
+    Heap::temp(|heap| {
+        let ints = heap.alloc(AllocList([1i32]));
+        let strs = heap.alloc(AllocList(["b"]));
+        assert!(got.matcher().matches(Value::new_none()));
+        assert!(
+            got.matcher()
+                .matches(heap.alloc(AllocDict([("a", ints)])).to_value())
+        );
+        assert!(
+            !got.matcher()
+                .matches(heap.alloc(AllocDict([("a", strs)])).to_value())
+        );
+    });
+
+    Ok(())
+}
+
 #[test]
 fn test_type_compiled_impl_as_starlark_value_round_trip() -> crate::Result<()> {
     use crate::typing::Ty;

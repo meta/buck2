@@ -28,6 +28,7 @@ use pagable::pagable_typetag;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
+use crate::typing::TyStarlarkValue;
 use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
 use crate::typing::error::TypingNoContextError;
@@ -170,6 +171,14 @@ impl TyStructural {
             }))
         } else {
             Err((a, b))
+        }
+    }
+
+    /// The Starlark type whose values the values of this type are.
+    pub(crate) fn starlark_value(&self) -> TyStarlarkValue {
+        match self.kind {
+            TyStructuralKind::Struct => TyStarlarkValue::new::<Struct>(),
+            TyStructuralKind::Namespace => TyStarlarkValue::new::<Namespace<'static>>(),
         }
     }
 

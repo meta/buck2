@@ -390,6 +390,14 @@ impl TyStarlarkValue {
         self == TyStarlarkValue::int()
     }
 
+    pub(crate) fn is_bool(self) -> bool {
+        self.vtable.starlark_type_id == StarlarkTypeId::of::<StarlarkBool>()
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        self.vtable.starlark_type_id == StarlarkTypeId::of::<NoneType>()
+    }
+
     pub(crate) fn is_list(self) -> bool {
         self == TyStarlarkValue::new::<StarlarkList>()
     }

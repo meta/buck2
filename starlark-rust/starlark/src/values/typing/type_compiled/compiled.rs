@@ -66,6 +66,7 @@ use crate::values::typing::type_compiled::factory::TYPE_COMPILED_INT;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_NONE;
 use crate::values::typing::type_compiled::factory::TYPE_COMPILED_STRING;
 use crate::values::typing::type_compiled::factory::TypeCompiledFactory;
+use crate::values::typing::type_compiled::matcher::Matcher;
 use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
 use crate::values::typing::type_compiled::type_matcher::TypeMatcherDyn;
 
@@ -175,6 +176,78 @@ where
             type_compiled_impl: imp,
             ty,
         })
+    }
+}
+
+/// A compiled type: a type, and its test at run time.
+#[derive(
+    Clone,
+    Debug,
+    Allocative,
+    ProvidesStaticType,
+    NoSerialize,
+    StarlarkPagable
+)]
+pub struct CompiledType {
+    #[starlark_pagable(pagable)]
+    matcher: Matcher,
+    #[starlark_pagable(pagable)]
+    ty: Ty,
+}
+
+// Not used yet: `TypeCompiled` moves to it in the next diff.
+#[allow(dead_code)]
+impl CompiledType {
+    /// The type, compiled.
+    pub(crate) fn of(ty: &Ty) -> CompiledType {
+        CompiledType {
+            matcher: Matcher::of(ty),
+            ty: ty.clone(),
+        }
+    }
+
+    pub(crate) fn matcher(&self) -> &Matcher {
+        &self.matcher
+    }
+
+    pub(crate) fn ty(&self) -> &Ty {
+        &self.ty
+    }
+}
+
+impl TypeCompiledDyn for CompiledType {
+    fn as_ty_dyn(&self) -> &Ty {
+        &self.ty
+    }
+    fn is_runtime_wildcard_dyn(&self) -> bool {
+        self.matcher.is_wildcard()
+    }
+    fn to_frozen_dyn<'f>(&self, heap: FrozenHeap<'f>) -> TypeCompiled<'f> {
+        TypeCompiled(heap.alloc_simple_typed(self.clone()).to_value())
+    }
+}
+
+#[starlark_value]
+impl<'v> StarlarkValue<'v> for CompiledType {
+    type Type = TypeCompiled<'v>;
+
+    #[inline]
+    fn get_typed(this: ValueTyped<'v, Self>) -> TypeCompiled<'v> {
+        TypeCompiled(this.to_value())
+    }
+
+    fn type_matches_value(&self, value: Value<'v>, _private: Private) -> bool {
+        self.matcher.matches(value)
+    }
+
+    fn as_type_compiled_dyn(&'v self, _private: Private) -> Option<&'v dyn TypeCompiledDyn> {
+        Some(self)
+    }
+}
+
+impl Display for CompiledType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.ty, f)
     }
 }
 

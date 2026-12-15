@@ -146,6 +146,10 @@ impl TyUser {
     pub(crate) fn base(&self) -> TyStarlarkValue {
         self.base
     }
+
+    pub(crate) fn id(&self) -> TypeInstanceId {
+        self.id
+    }
 }
 
 impl PartialEq for TyUser {

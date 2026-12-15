@@ -527,6 +527,8 @@ pub fn type_repr_from_attr_impl<'v, T: AllocValue<'v>, V, E>(
 
 #[cfg(test)]
 mod tests {
+    use std::marker::PhantomData;
+
     use either::Either;
     use num_bigint::BigInt;
 
@@ -544,6 +546,7 @@ mod tests {
     use crate::values::tuple::StarlarkTuple;
     use crate::values::type_expr::StarlarkTypeExpr;
     use crate::values::type_expr::StarlarkTypeExprHashable;
+    use crate::values::type_expr::StarlarkTypeExprStable;
     use crate::values::types::bytes::value::StarlarkBytes;
     use crate::values::types::float::StarlarkFloat;
     use crate::values::types::int::view::IntView;
@@ -552,6 +555,7 @@ mod tests {
     use crate::values::types::set::value::SetData;
     use crate::values::typing::StarlarkIter;
     use crate::values::typing::TypeCompiled;
+    use crate::values::typing::type_compiled::matcher::Matcher;
     use crate::values::typing::type_compiled::type_matcher::TypeMatcher;
     use crate::values::unpack::type_matcher;
 
@@ -625,6 +629,59 @@ mod tests {
         always_hashes::<Either<bool, StarlarkStr>>();
         always_hashes::<(StarlarkStr, NoneType)>();
         always_hashes::<StarlarkTuple<StarlarkBytes>>();
+    }
+
+    /// The runtime matcher of a type expression is stable where the expression says it is,
+    /// except that a recursive type's matcher never is.
+    #[test]
+    fn test_matcher_is_stable_where_the_type_expr_is() {
+        // Whether the type implements `StarlarkTypeExprStable`, found by method resolution:
+        // the impl on `Probe<T>` is found before the one on `&Probe<T>` when it applies.
+        struct Probe<T>(PhantomData<T>);
+        trait Unstable {
+            fn is_stable(&self) -> bool {
+                false
+            }
+        }
+        impl<T> Unstable for &Probe<T> {}
+        trait Stable {
+            fn is_stable(&self) -> bool {
+                true
+            }
+        }
+        impl<'v, T: StarlarkTypeExprStable<'v>> Stable for Probe<T> {}
+
+        macro_rules! agrees {
+            ($t:ty) => {
+                assert_eq!(
+                    (&Probe::<$t>(PhantomData)).is_stable(),
+                    Matcher::of(&<$t>::starlark_type_repr()).is_stable(),
+                    "`{}`",
+                    stringify!($t),
+                );
+            };
+        }
+
+        agrees!(bool);
+        agrees!(NoneType);
+        agrees!(StarlarkStr);
+        agrees!(IntView);
+        agrees!(Value);
+        agrees!(TypeCompiled);
+        agrees!(StarlarkList);
+        agrees!(StarlarkList<IntView>);
+        agrees!(StarlarkList<StarlarkStr>);
+        agrees!(StarlarkDict);
+        agrees!(StarlarkDict<IntView, StarlarkStr>);
+        agrees!(StarlarkSet);
+        agrees!(StarlarkSet<StarlarkStr>);
+        agrees!(StarlarkTuple<IntView>);
+        agrees!(StarlarkTuple<StarlarkList<IntView>>);
+        agrees!((IntView, StarlarkStr));
+        agrees!((IntView, StarlarkList<IntView>));
+        agrees!(Either<NoneType, StarlarkStr>);
+        agrees!(Either<NoneType, StarlarkList<StarlarkStr>>);
+        agrees!(StarlarkIter<IntView>);
     }
 
     #[test]

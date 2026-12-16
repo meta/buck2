@@ -755,8 +755,7 @@ def get_public_link_group_nodes(
             return False
 
         if new_group == NO_MATCH_LABEL:
-            # Using NO_MATCH with an explicitly defined root_link_group is undefined behavior
-            expect(root_link_group == None or root_link_group == NO_MATCH_LABEL)
+            # NO_MATCH targets belong to the executable and never cross into a group.
             return False
 
         # private node in link group
@@ -927,7 +926,8 @@ def find_relevant_roots(
 
         if node_link_group == MATCH_ALL_LABEL:
             roots.append(node_target)
-        elif node_link_group == link_group:
+        elif node_link_group == link_group or node_link_group == NO_MATCH_LABEL:
+            # NO_MATCH nodes belong to the executable.
             roots.append(node_target)
 
             # For MATCH_DIRECT_DEPS support: if this node has a direct dep on a MATCH_DIRECT_DEPS target,

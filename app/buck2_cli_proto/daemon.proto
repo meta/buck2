@@ -797,6 +797,9 @@ message UnstableCrashRequest {
     PANIC = 0;
     ABORT = 2;
     OOM = 3;
+    // Reports a failed allocation to the runtime, which aborts the daemon, as
+    // it does when the daemon is out of memory.
+    ALLOC_FAILURE = 4;
   }
   CrashType crash_type = 1;
   // Number of bytes to allocate to trigger OOM killing (only used with OOM

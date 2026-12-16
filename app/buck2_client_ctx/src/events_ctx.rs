@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::io;
+use std::io::SeekFrom;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
@@ -23,7 +25,9 @@ use buck2_error::BuckErrorContext;
 use buck2_error::BuckErrorOptionContext;
 use buck2_error::ErrorTag;
 use buck2_event_log::stream_value::StreamValue;
+use buck2_event_observer::humanized::HumanizedBytes;
 use buck2_events::BuckEvent;
+use buck2_fs::paths::abs_norm_path::AbsNormPath;
 use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_fs::paths::abs_path::AbsPathBuf;
 use buck2_wrapper_common::invocation_id::TraceId;
@@ -33,6 +37,8 @@ use futures::Stream;
 use futures::StreamExt;
 use futures::stream;
 use futures::stream::FuturesUnordered;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncSeekExt;
 use tokio::runtime::Runtime;
 
 use crate::client_ctx::AgentAdvice;
@@ -49,6 +55,7 @@ use crate::exit_result::ExitResult;
 use crate::file_tailers::tailers::FileTailers;
 use crate::restarter::RestartRequest;
 use crate::restarter::RestartState;
+use crate::subscribers::classify_server_stderr::out_of_memory_allocation_bytes;
 use crate::subscribers::recorder::InvocationRecorder;
 use crate::subscribers::subscriber::EventSubscriber;
 use crate::ticker::Tick;
@@ -65,6 +72,15 @@ const TICKS_PER_SECOND: u32 = 10;
 /// client loop future to get dropped when the user interrupts us, even if we're
 /// processing continuous streams of messages from the server.
 const STREAM_PROCESSING_YIELD_INTERVAL: Duration = Duration::from_millis(125);
+
+/// How much of what the daemon wrote to its stderr during a command is searched, from the end,
+/// for what the daemon said as it died. Stack traces can follow that, and this leaves room for
+/// them.
+const DAEMON_STDERR_TAIL_BYTES: u64 = 1024 * 1024;
+
+/// What usually makes a daemon run out of memory, for the errors that say it did.
+const OUT_OF_MEMORY_CAUSES: &str = "Common causes are large or numerous build or test targets or \
+    too many Buck2 daemons running simultaneously";
 
 #[derive(Debug, buck2_error::Error)]
 #[allow(clippy::large_enum_variant)]
@@ -144,6 +160,8 @@ pub struct DaemonEventsCtx<'a> {
     ticker: Ticker,
     /// `None` if the events are not those of a command that a daemon is running.
     client_snapshots: Option<ClientSnapshots>,
+    /// `None` if the daemon's stderr file was not opened.
+    daemon_stderr: Option<DaemonStderr>,
 }
 
 impl<'a> DaemonEventsCtx<'a> {
@@ -163,11 +181,16 @@ impl<'a> DaemonEventsCtx<'a> {
         events_ctx: &'a mut EventsCtx,
     ) -> buck2_error::Result<Self> {
         let tailers = FileTailers::new(&client.daemon_dir)?;
+        // Only Windows reads it: see `out_of_memory_allocation_bytes`.
+        let daemon_stderr = cfg!(windows)
+            .then(|| DaemonStderr::from_now(&client.daemon_dir.buckd_stderr()))
+            .flatten();
         Ok(Self {
             inner: events_ctx,
             tailers,
             ticker: Ticker::new(TICKS_PER_SECOND),
             client_snapshots: Some(ClientSnapshots::new(client)),
+            daemon_stderr,
         })
     }
 
@@ -177,6 +200,20 @@ impl<'a> DaemonEventsCtx<'a> {
             tailers: FileTailers::empty(),
             ticker: Ticker::new(TICKS_PER_SECOND),
             client_snapshots: None,
+            daemon_stderr: None,
+        }
+    }
+
+    /// The size of the allocation that the daemon's stderr says it failed to make during this
+    /// command for lack of memory. A daemon aborts after it says so.
+    async fn daemon_out_of_memory_allocation(&mut self) -> Option<u64> {
+        let stderr = self.daemon_stderr.as_mut()?;
+        match stderr.read(DAEMON_STDERR_TAIL_BYTES).await {
+            Ok(written) => out_of_memory_allocation_bytes(&String::from_utf8_lossy(&written)),
+            Err(error) => {
+                tracing::debug!("Failed to read daemon stderr: {error}");
+                None
+            }
         }
     }
 
@@ -197,19 +234,32 @@ impl<'a> DaemonEventsCtx<'a> {
                 Ok(next) => next,
                 Err(e) => {
                     self.inner.handle_events(events, shutdown).await?;
+                    if shutdown.is_some() {
+                        // The command fails with the shutdown that the daemon announced, and
+                        // not with this error.
+                        return Err(e);
+                    }
                     let oom_reason = self.inner.daemon_oom_reason().await?;
                     return if let Some(oom_reason) = oom_reason {
                         Err(e)
-                            .buck_error_context(
-                                format!("Buck2 daemon was killed by an OOM killer due to high memory pressure ({oom_reason}). \
-                                Common causes are large or numerous build or test targets or \
-                                too many Buck2 daemons running simultaneously."))
+                            .buck_error_context(format!(
+                                "Buck2 daemon was killed by an OOM killer due to high memory \
+                                pressure ({oom_reason}). {OUT_OF_MEMORY_CAUSES}."
+                            ))
                             .tag(ErrorTag::ClientGrpcStream)
                             .tag(ErrorTag::DaemonOomKilled)
                     } else {
                         let mut error: buck2_error::Result<ControlFlow<Box<CommandResult>, ()>> =
                             Err(e);
-                        if self.inner.daemon_was_sigkilled().await {
+                        if let Some(bytes) = self.daemon_out_of_memory_allocation().await {
+                            error = error
+                                .buck_error_context(format!(
+                                    "Buck2 daemon ran out of memory: an allocation of {} \
+                                    failed. {OUT_OF_MEMORY_CAUSES}",
+                                    HumanizedBytes::new(bytes)
+                                ))
+                                .tag(ErrorTag::ServerAllocationFailed);
+                        } else if self.inner.daemon_was_sigkilled().await {
                             error = error
                                 .buck_error_context(
                                     "Buck2 daemon was killed with SIGKILL. `buck2 kill` of an \
@@ -464,6 +514,49 @@ impl<'a> DaemonEventsCtx<'a> {
         self.inner.tick(&tick).await?;
 
         Ok(())
+    }
+}
+
+/// The file that a daemon's stderr goes to, and how much of it was there before a command
+/// started.
+struct DaemonStderr {
+    /// Stays the daemon's file when a daemon that starts later moves it away.
+    file: tokio::fs::File,
+    /// The length of the file when the command started. What follows was written during the
+    /// command.
+    start: u64,
+}
+
+impl DaemonStderr {
+    /// For a command that starts now. `None` if the file at `path` cannot be opened.
+    fn from_now(path: &AbsNormPath) -> Option<Self> {
+        let open = || {
+            let file = std::fs::File::open(path)?;
+            let start = file.metadata()?.len();
+            io::Result::Ok(Self {
+                file: tokio::fs::File::from_std(file),
+                start,
+            })
+        };
+        open()
+            .inspect_err(|error| {
+                tracing::debug!("Failed to open daemon stderr `{path}`: {error}");
+            })
+            .ok()
+    }
+
+    /// What was written since the command started, or the last `max_len` bytes of that if it
+    /// is longer.
+    async fn read(&mut self, max_len: u64) -> io::Result<Vec<u8>> {
+        let len = self.file.metadata().await?.len();
+        let from = self.start.max(len.saturating_sub(max_len));
+        self.file.seek(SeekFrom::Start(from)).await?;
+        let mut written = Vec::new();
+        (&mut self.file)
+            .take(max_len)
+            .read_to_end(&mut written)
+            .await?;
+        Ok(written)
     }
 }
 
@@ -907,21 +1000,27 @@ pub enum EventsCtxError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+    use std::io::Write;
     use std::time::Duration;
     use std::time::SystemTime;
 
     use async_trait::async_trait;
     use buck2_cli_proto::StatusResponse;
     use buck2_error::ErrorTag;
+    use buck2_error::ExitCode;
     use buck2_error::buck2_error;
     use buck2_event_log::stream_value::StreamValue;
+    use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
     use buck2_fs::paths::abs_path::AbsPathBuf;
     use buck2_wrapper_common::invocation_id::TraceId;
     use futures::stream;
 
     use crate::command_outcome::CommandOutcome;
     use crate::daemon::client::NoPartialResultHandler;
+    use crate::daemon::client::tonic_status_to_error;
     use crate::events_ctx::DaemonEventsCtx;
+    use crate::events_ctx::DaemonStderr;
     use crate::events_ctx::EventsCtx;
     use crate::exit_result::ExitResult;
     use crate::restarter::RestartState;
@@ -1084,6 +1183,118 @@ mod tests {
             !error.has_tag(ErrorTag::InterruptedByDaemonShutdown),
             "{error:?}"
         );
+    }
+
+    /// The error of a command whose stream fails, when the daemon had written `before` to its
+    /// stderr by the time the command started and wrote `during` after that.
+    fn lost_daemon_error(before: &str, during: &str) -> buck2_error::Error {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = AbsNormPathBuf::new(dir.path().join("buckd.stderr")).unwrap();
+        std::fs::write(&path, before).unwrap();
+        let mut ctx = EventsCtx::new(None, vec![]);
+        let failure = tonic_status_to_error(tonic::Status::unknown("connection reset"));
+        let outcome: buck2_error::Result<CommandOutcome<StatusResponse>> =
+            runtime.block_on(async {
+                let mut daemon_ctx = DaemonEventsCtx::without_tailers(&mut ctx);
+                daemon_ctx.daemon_stderr = DaemonStderr::from_now(&path);
+                let mut daemon = OpenOptions::new().append(true).open(&path).unwrap();
+                daemon.write_all(during.as_bytes()).unwrap();
+                daemon_ctx
+                    .unpack_stream(
+                        &mut NoPartialResultHandler,
+                        stream::iter([buck2_error::Result::<StreamValue>::Err(failure)]),
+                        None,
+                    )
+                    .await
+            });
+        outcome.err().expect("A stream that fails is an error")
+    }
+
+    #[test]
+    fn test_lost_daemon_that_failed_an_allocation_ran_out_of_memory() {
+        // Tools outside Buck2 match this sentence, so it stays the first line whatever follows.
+        let event_bus_error = "Buck daemon event bus encountered an error, the root cause (if \
+            available) is displayed above this message.";
+        let failed_allocation = "memory allocation of 2048 bytes failed\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+
+        let error = lost_daemon_error("Starting\n", failed_allocation);
+        assert_eq!(error.to_string(), event_bus_error);
+        assert!(error.has_tag(ErrorTag::ClientGrpcStream), "{error:?}");
+        if cfg!(windows) {
+            assert!(
+                format!("{error:?}")
+                    .contains("Buck2 daemon ran out of memory: an allocation of 2.0KiB failed"),
+                "{error:?}"
+            );
+            assert_eq!(error.best_tag(), Some(ErrorTag::ServerAllocationFailed));
+            assert_eq!(
+                error.exit_code().exit_code(),
+                ExitCode::FatalOom.exit_code()
+            );
+        } else {
+            // Not a sign that the machine ran out of memory where the kernel overcommits.
+            assert!(
+                !format!("{error:?}").contains("ran out of memory"),
+                "{error:?}"
+            );
+            assert!(
+                !error.has_tag(ErrorTag::ServerAllocationFailed),
+                "{error:?}"
+            );
+        }
+
+        // A process that the daemon outlived can have said the same in the daemon's stderr
+        // earlier, and an allocation of an implausible size does not fail for lack of memory.
+        for (before, during) in [
+            ("Starting\n", "warning: something unrelated to memory\n"),
+            (
+                failed_allocation,
+                "warning: something unrelated to memory\n",
+            ),
+            (failed_allocation, ""),
+            (
+                "Starting\n",
+                "memory allocation of 7956009159074344562 bytes failed\n",
+            ),
+        ] {
+            let error = lost_daemon_error(before, during);
+            assert_eq!(error.to_string(), event_bus_error);
+            assert!(error.has_tag(ErrorTag::ClientGrpcStream), "{error:?}");
+            assert!(
+                !error.has_tag(ErrorTag::ServerAllocationFailed),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_daemon_stderr_is_what_the_daemon_wrote_since_the_command_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = AbsNormPathBuf::new(dir.path().join("buckd.stderr")).unwrap();
+        std::fs::write(&path, "before").unwrap();
+        let mut stderr = DaemonStderr::from_now(&path).unwrap();
+        assert_eq!(stderr.read(100).await.unwrap(), b"");
+
+        let mut daemon = OpenOptions::new().append(true).open(&path).unwrap();
+        daemon.write_all(b"0123456789").unwrap();
+        assert_eq!(stderr.read(100).await.unwrap(), b"0123456789");
+        assert_eq!(stderr.read(4).await.unwrap(), b"6789");
+
+        // A daemon that starts moves the file away and writes to a new one in its place.
+        let moved = AbsNormPathBuf::new(dir.path().join("moved")).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, "what another daemon wrote").unwrap();
+        daemon.write_all(b"!").unwrap();
+        assert_eq!(stderr.read(100).await.unwrap(), b"0123456789!");
+
+        // A file that is shorter than it was has been written anew.
+        std::fs::write(&moved, "new").unwrap();
+        assert_eq!(stderr.read(100).await.unwrap(), b"");
     }
 
     /// A subscriber that takes longer than the cleanup budget is reported as a timeout, and the

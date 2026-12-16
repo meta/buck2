@@ -480,6 +480,42 @@ async fn test_daemon_abort(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[buck_test(write_invocation_record = true)]
+async fn test_daemon_failed_allocation(buck: &Buck) -> anyhow::Result<()> {
+    buck.build(&[]).await?;
+
+    let res = buck
+        .debug(&["crash", "alloc-failure"])
+        .await
+        .expect_failure();
+    res.assert_stderr_matches("Buck daemon event bus encountered an error");
+    let record = res.invocation_record()?;
+    let error = record.single_error();
+
+    if !cfg!(windows) {
+        // Only Windows refuses memory that it cannot back. Elsewhere this is a crash like any
+        // other abort.
+        assert!(!res.stderr.contains("ran out of memory"), "{}", res.stderr);
+        assert!(
+            !has_tag(error, "SERVER_ALLOCATION_FAILED"),
+            "{}",
+            error["tags"]
+        );
+        assert_ne!(res.exit_code(), Some(ExitCode::FatalOom as i32));
+        return Ok(());
+    }
+
+    res.assert_exit_code(ExitCode::FatalOom);
+    // Tools match the event bus line, so it stays first.
+    res.assert_stderr_matches(
+        r"Buck daemon event bus encountered an error.*Buck2 daemon ran out of memory: an allocation of 1\.0GiB failed",
+    );
+    assert_eq!(error["best_tag"], "SERVER_ALLOCATION_FAILED");
+    assert_eq!(error["category_key"], "SERVER_ALLOCATION_FAILED");
+    assert_eq!(error["category"], "ENVIRONMENT");
+    Ok(())
+}
+
 #[buck_test(
     skip_for_os = ["darwin", "windows"],
     write_invocation_record = true,

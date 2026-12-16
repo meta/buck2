@@ -200,6 +200,9 @@ fn tag_metadata(tag: ErrorTag) -> TagMetadata {
         ErrorTag::DaemonOomKilled => rank!(environment)
             .exit_code(ExitCode::FatalOom)
             .root_cause(),
+        ErrorTag::ServerAllocationFailed => rank!(environment)
+            .exit_code(ExitCode::FatalOom)
+            .root_cause(),
         // Note: This is only true internally due to buckwrapper
         ErrorTag::NoBuckRoot => rank!(environment),
         ErrorTag::InstallerEnvironment => rank!(environment).hidden(),
@@ -688,6 +691,28 @@ mod tests {
             Some(ErrorTag::ServerSigkill),
             best_tag([ErrorTag::ServerSigkill, ErrorTag::DaemonDisconnect])
         );
+        for how_it_died in [ErrorTag::ServerSigabrt, ErrorTag::DaemonDisconnect] {
+            assert_eq!(
+                Some(ErrorTag::ServerAllocationFailed),
+                best_tag([how_it_died, ErrorTag::ServerAllocationFailed])
+            );
+        }
+        assert_eq!(
+            Some(ErrorTag::DaemonOomKilled),
+            best_tag([ErrorTag::ServerAllocationFailed, ErrorTag::DaemonOomKilled])
+        );
+    }
+
+    #[test]
+    fn test_daemon_out_of_memory_exit_code() {
+        for tag in [ErrorTag::DaemonOomKilled, ErrorTag::ServerAllocationFailed] {
+            assert_eq!(error_tag_category(tag), Some(Tier::Environment));
+            assert_eq!(
+                tag.exit_code().exit_code(),
+                ExitCode::FatalOom.exit_code(),
+                "Callers tell a daemon that ran out of memory by this exit code"
+            );
+        }
     }
 
     #[test]

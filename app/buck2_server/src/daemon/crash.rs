@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::alloc::Layout;
+use std::alloc::handle_alloc_error;
 use std::thread;
 use std::time::Duration;
 
@@ -32,6 +34,11 @@ pub(crate) async fn crash(req: UnstableCrashRequest) -> buck2_error::Result<Gene
             crash_on_dedicated_thread(|| std::process::abort())
         }
         CrashType::Oom => allocate_memory(req.bytes).await,
+        CrashType::AllocFailure => {
+            // The runtime does with this what it does with an allocation that failed: it says
+            // so on stderr and aborts.
+            crash_on_dedicated_thread(|| handle_alloc_error(Layout::new::<[u8; 1 << 30]>()))
+        }
     }
 }
 

@@ -371,8 +371,7 @@ def __patch_subprocess_run(saved_env: dict[str, str]) -> None:
             and (env is None or "PYTHONHOME" not in env)
         ):
             # make subprocess.run work with par files when invoking sys.executable
-            if env is None:
-                env = os.environ.copy()
+            env = os.environ.copy() if env is None else dict(env)
             # Resolve /proc/self/fd/<N> paths (used by fastzip PARs) to real
             # filesystem paths so the child process can find modules (including
             # sitecustomize.py which clears PYTHONHOME).

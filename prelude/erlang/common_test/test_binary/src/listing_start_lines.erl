@@ -13,10 +13,10 @@
 -export([start_lines_for_suite_beam/3]).
 -export_type([start_lines/0]).
 
--type start_lines() :: #{mfa() => non_neg_integer()}.
+-type start_lines() :: #{mfa() => pos_integer()}.
 
 -doc """
-Resolves zero-based source start lines for Common Test breakpoints from the
+Resolves one-based source start lines for Common Test breakpoints from the
 suite beam's debug info.
 
 Both inputs are binaries: `Beam` is the suite beam path and `SuiteSourcePath`
@@ -68,7 +68,7 @@ from_reported_file(true, FileBase, ExpectedBase) ->
     FileBase =/= undefined andalso FileBase =:= ExpectedBase.
 
 -spec read_abstract_forms(Beam) ->
-    {ok, {module(), boolean(), #{{atom(), arity()} => {non_neg_integer(), binary() | undefined}}}} | error
+    {ok, {module(), boolean(), #{{atom(), arity()} => {pos_integer(), binary() | undefined}}}} | error
 when
     Beam :: binary().
 read_abstract_forms(Beam) ->
@@ -86,7 +86,7 @@ read_abstract_forms(Beam) ->
     end.
 
 -spec collect_function_starts(Forms) ->
-    {boolean(), #{{atom(), arity()} => {non_neg_integer(), binary() | undefined}}}
+    {boolean(), #{{atom(), arity()} => {pos_integer(), binary() | undefined}}}
 when
     Forms :: [erl_parse:abstract_form()].
 collect_function_starts(Forms) ->
@@ -114,10 +114,10 @@ collect_function_starts(Forms) ->
     ),
     {HasFileAttrs, FunLines}.
 
--spec function_start(Anno) -> {ok, non_neg_integer()} | error when Anno :: erl_anno:anno().
+-spec function_start(Anno) -> {ok, pos_integer()} | error when Anno :: erl_anno:anno().
 function_start(Anno) ->
     case erl_anno:line(Anno) of
-        Line when is_integer(Line), Line >= 1 -> {ok, Line - 1};
+        Line when is_integer(Line), Line >= 1 -> {ok, Line};
         _ -> error
     end.
 

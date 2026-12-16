@@ -31,7 +31,7 @@ Listing entry point with start lines. Callers without source metadata use
     OutputDir :: file:filename_all(),
     TestCase :: #test_spec_test_case{},
     SuiteSourcePath :: binary() | undefined,
-    StartLines :: #{mfa() => non_neg_integer()}.
+    StartLines :: #{mfa() => pos_integer()}.
 produce_json_file(OutputDir, TestCase, SuiteSourcePath, StartLines) ->
     Filename = filename:join(OutputDir, ~"result"),
     {ok, Fd} = file:open(Filename, [write, raw, binary]),
@@ -50,7 +50,7 @@ produce_json_file(OutputDir, TestCase, SuiteSourcePath, StartLines) ->
 -spec test_info_to_json_line(TestInfo, SuiteSourcePath, StartLines) -> iodata() when
     TestInfo :: #test_spec_test_info{},
     SuiteSourcePath :: binary() | undefined,
-    StartLines :: #{mfa() => non_neg_integer()}.
+    StartLines :: #{mfa() => pos_integer()}.
 test_info_to_json_line(TestInfo, SuiteSourcePath, StartLines) ->
     {M, F, A} = TestInfo#test_spec_test_info.breakpoint,
     BreakpointFun = unicode_characters_to_binary(io_lib:format(~"~s:~s/~p", [M, F, A])),
@@ -70,8 +70,8 @@ test_info_to_json_line(TestInfo, SuiteSourcePath, StartLines) ->
 
 -spec add_start_line(Entry, StartLine) -> map() when
     Entry :: map(),
-    StartLine :: non_neg_integer() | undefined.
-add_start_line(Entry, Start) when is_integer(Start), Start >= 0 ->
+    StartLine :: pos_integer() | undefined.
+add_start_line(Entry, Start) when is_integer(Start), Start >= 1 ->
     Entry#{start_line => Start};
 add_start_line(Entry, _) ->
     Entry.

@@ -51,9 +51,9 @@ beam_macro_multiclause_exact(_Config) ->
     SourcePath = ~"test/fixtures/start_line_beam_SUITE.erl",
     ?assertEqual(
         #{
-            {start_line_beam_SUITE, all, 0} => 16,
-            {start_line_beam_SUITE, macro_multi, 1} => 19,
-            {start_line_beam_SUITE, plain_one, 1} => 23
+            {start_line_beam_SUITE, all, 0} => 17,
+            {start_line_beam_SUITE, macro_multi, 1} => 20,
+            {start_line_beam_SUITE, plain_one, 1} => 24
         },
         listing_start_lines:start_lines_for_suite_beam(Beam, SourcePath, [
             {start_line_beam_SUITE, all, 0},
@@ -77,7 +77,7 @@ beam_partial_mix_keeps_valid(_Config) ->
     Beam = require_beam(start_line_beam_SUITE),
     SourcePath = ~"test/fixtures/start_line_beam_SUITE.erl",
     ?assertEqual(
-        #{{start_line_beam_SUITE, plain_one, 1} => 23},
+        #{{start_line_beam_SUITE, plain_one, 1} => 24},
         listing_start_lines:start_lines_for_suite_beam(Beam, SourcePath, [
             {start_line_beam_SUITE, plain_one, 1},
             {start_line_beam_SUITE, no_such_function, 2},
@@ -99,7 +99,7 @@ beam_bad_anno_keeps_valid(Config) ->
     BeamPath = filename:join(priv_dir(Config), "bad_anno.beam"),
     ok = file:write_file(BeamPath, Bin, [raw]),
     ?assertEqual(
-        #{{bad_anno_mod, good_one, 0} => 4},
+        #{{bad_anno_mod, good_one, 0} => 5},
         listing_start_lines:start_lines_for_suite_beam(list_to_binary(BeamPath), ~"bad_anno.erl", [
             {bad_anno_mod, good_one, 0},
             {bad_anno_mod, bad_start, 0}
@@ -111,8 +111,8 @@ beam_file_directive_base_zero(_Config) ->
     SourcePath = ~"test/fixtures/start_line_anno_SUITE.erl",
     ?assertEqual(
         #{
-            {start_line_anno_SUITE, good_one, 1} => 15,
-            {start_line_anno_SUITE, zero_line, 1} => 0
+            {start_line_anno_SUITE, good_one, 1} => 16,
+            {start_line_anno_SUITE, zero_line, 1} => 1
         },
         listing_start_lines:start_lines_for_suite_beam(Beam, SourcePath, [
             {start_line_anno_SUITE, good_one, 1},
@@ -144,7 +144,7 @@ beam_stripped_missing_omitted(Config) ->
 real_provider_fixture_exact(_Config) ->
     Beam = require_beam(provider_listing_SUITE),
     ?assertEqual(
-        #{{provider_listing_SUITE, test_pass, 1} => 18},
+        #{{provider_listing_SUITE, test_pass, 1} => 19},
         listing_start_lines:start_lines_for_suite_beam(
             Beam, ~"test/fixtures/provider_listing_SUITE.erl", [{provider_listing_SUITE, test_pass, 1}]
         )
@@ -153,7 +153,7 @@ real_provider_fixture_exact(_Config) ->
 encoder_start_line_only_with_filename(Config) ->
     Info = #test_spec_test_info{name = ~"t", filter = ~"t", breakpoint = {s, foo, 1}},
     Case = #test_spec_test_case{suite = ~"s", testcases = [Info]},
-    StartLines = #{{s, foo, 1} => 2},
+    StartLines = #{{s, foo, 1} => 1},
 
     Out = filename:join(priv_dir(Config), "with_file"),
     ok = file:make_dir(Out),
@@ -164,7 +164,7 @@ encoder_start_line_only_with_filename(Config) ->
             <<"testcase">> => ~"t",
             <<"filter">> => ~"t",
             <<"filename">> => ~"suite.erl",
-            <<"start_line">> => 2,
+            <<"start_line">> => 1,
             <<"breakpoint">> => #{
                 <<"type">> => <<"function">>, <<"functionName">> => <<"s:foo/1">>
             }
@@ -202,7 +202,7 @@ encoder_preserves_shared_breakpoint(Config) ->
         }
     ],
     Case = #test_spec_test_case{suite = ~"ps", testcases = Infos},
-    StartLines = #{{ps, test_pass, 1} => 18},
+    StartLines = #{{ps, test_pass, 1} => 19},
     Out = filename:join(priv_dir(Config), "shared"),
     ok = file:make_dir(Out),
     ok = listing_interfacer:produce_json_file(Out, Case, ~"ps.erl", StartLines),
@@ -212,8 +212,8 @@ encoder_preserves_shared_breakpoint(Config) ->
     D2 = json:decode(L2),
     ?assertEqual(~".test_pass", maps:get(<<"testcase">>, D1)),
     ?assertEqual(~"outer.test_pass", maps:get(<<"testcase">>, D2)),
-    ?assertEqual(18, maps:get(<<"start_line">>, D1)),
-    ?assertEqual(18, maps:get(<<"start_line">>, D2)).
+    ?assertEqual(19, maps:get(<<"start_line">>, D1)),
+    ?assertEqual(19, maps:get(<<"start_line">>, D2)).
 
 live_listing_end_to_end(Config) ->
     OutputDir = filename:join(priv_dir(Config), "live"),
@@ -227,7 +227,7 @@ live_listing_end_to_end(Config) ->
     [
         begin
             ?assertEqual(~"test/fixtures/provider_listing_SUITE.erl", maps:get(<<"filename">>, Decoded)),
-            ?assertEqual(18, maps:get(<<"start_line">>, Decoded)),
+            ?assertEqual(19, maps:get(<<"start_line">>, Decoded)),
             ?assertNot(maps:is_key(<<"end_line">>, Decoded)),
             ?assertEqual(
                 <<"provider_listing_SUITE:test_pass/1">>,

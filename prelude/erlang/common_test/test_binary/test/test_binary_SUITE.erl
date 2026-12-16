@@ -140,7 +140,7 @@ test_listing_preserves_order(Config) ->
                 <<"testcase">> => TestName,
                 <<"filter">> => TestName,
                 <<"filename">> => SuiteSourcePath,
-                <<"start_line">> => 18,
+                <<"start_line">> => 19,
                 <<"breakpoint">> => #{
                     <<"type">> => <<"function">>, <<"functionName">> => <<"provider_listing_SUITE:test_pass/1">>
                 }

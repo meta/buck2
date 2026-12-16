@@ -11,6 +11,8 @@
 package com.facebook.kotlin.compilerplugins.common
 
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import org.jetbrains.kotlin.com.intellij.openapi.fileTypes.FileType
 import org.jetbrains.kotlin.com.intellij.openapi.vfs.VirtualFile
 import org.jetbrains.kotlin.com.intellij.openapi.vfs.local.CoreLocalFileSystem
@@ -53,8 +55,20 @@ fun createNewKtFile(
         writeText(content)
         setWritable(writable)
       }
-  val virtualFile = CoreLocalVirtualFile(CoreLocalFileSystem(), file.toPath())
+  val virtualFile = PhysicalVirtualFile(CoreLocalFileSystem(), file.toPath())
   return KtFile(SingleRootFileViewProvider(fileManager, virtualFile), false)
+}
+
+/**
+ * Since Kotlin 2.5.0, [CoreLocalVirtualFile.contentsToByteArray] reads through `EelFiles`, whose
+ * service lookup fails with `ServiceConfigurationError` because the compiler jar registers an
+ * `EelPlatformUtilFallbackAccessor` provider it does not ship. Read the bytes directly instead.
+ */
+private class PhysicalVirtualFile(
+    fileSystem: CoreLocalFileSystem,
+    private val nioPath: Path,
+) : CoreLocalVirtualFile(fileSystem, nioPath) {
+  override fun contentsToByteArray(): ByteArray = Files.readAllBytes(nioPath)
 }
 
 /**

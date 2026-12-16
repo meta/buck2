@@ -173,7 +173,6 @@ fn mock_analysis_for_action_resolution(
                 0,
                 0,
                 None,
-                Vec::new(),
                 node.rule_type().dupe(),
             )
             .expect("test analysis should have valid providers"),

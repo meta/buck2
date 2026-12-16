@@ -717,7 +717,6 @@ mod tests {
                 0,
                 0,
                 None,
-                Vec::new(),
                 RuleType::Forward,
             )
             .expect("test analysis should have valid providers"),
@@ -805,7 +804,6 @@ mod tests {
                 0,
                 0,
                 None,
-                Vec::new(),
                 RuleType::Forward,
             )
             .expect("test analysis should have valid providers"),

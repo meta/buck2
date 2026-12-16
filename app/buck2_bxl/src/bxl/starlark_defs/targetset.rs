@@ -455,7 +455,6 @@ starlark::__starlark_pagable_only! {
                 0,
                 0,
                 None,
-                Vec::new(),
                 RuleType::Forward,
             ).expect("test analysis should have valid providers");
             let node = ActionQueryNode::new_analysis(ConfiguredProvidersLabel::default_for(label), analysis);

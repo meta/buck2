@@ -21,7 +21,6 @@ use crate::agent_config_change::AgentConfigChange;
 use crate::agent_interactive::AgentInteractive;
 use crate::agent_materialization::AgentMaterialization;
 use crate::agent_recursive_patterns::AgentRecursivePatterns;
-use crate::analysis::Analysis;
 use crate::buck_out::BuckOut;
 use crate::buckconfig::BuckconfigSource;
 use crate::build_metrics::BuildMetrics;
@@ -213,7 +212,6 @@ macro_rules! buck_settings {
 
 buck_settings! {
     daemon {
-        analysis: Analysis,
         daemon: Daemon,
         digest: Digest,
         event_forwarding: EventForwarding,

@@ -41,7 +41,6 @@ use buck2_build_api::deferred::calculation::DeferredHolder;
 use buck2_build_api::deferred::calculation::EVAL_ANON_TARGET;
 use buck2_build_api::deferred::calculation::GET_PROMISED_ARTIFACT;
 use buck2_build_api::interpreter::rule_defs::context::AnalysisContext;
-use buck2_build_api::interpreter::rule_defs::context::PromisesRun;
 use buck2_build_api::interpreter::rule_defs::plugins::AnalysisPlugins;
 use buck2_build_api::interpreter::rule_defs::provider::collection::ProviderCollection;
 use buck2_build_signals::env::WaitingData;
@@ -246,7 +245,7 @@ impl BuildSignalsNodeKeyImpl for AnonTargetKey {
 }
 
 impl AnonTargetKey {
-    pub(crate) fn downcast(key: Arc<dyn BaseDeferredKeyDyn>) -> buck2_error::Result<Self> {
+    fn downcast(key: Arc<dyn BaseDeferredKeyDyn>) -> buck2_error::Result<Self> {
         Ok(AnonTargetKey(
             key.into_any()
                 .downcast()
@@ -435,16 +434,6 @@ impl AnonTargetKey {
         dice.compute(self).await?.as_ref().duped_err()
     }
 
-    /// Like [`Self::resolve`], also returning the key allocation DICE holds
-    /// for this anon target, shared by all its requesters.
-    pub(crate) async fn resolve_with_key<'d>(
-        &self,
-        dice: &mut DiceComputations<'d>,
-    ) -> buck2_error::Result<(Arc<AnonTargetKey>, &'d AnalysisResult)> {
-        let (key, result) = dice.compute_with_key(self).await?;
-        Ok((key, result.as_ref().duped_err()?))
-    }
-
     fn run_analysis<'a>(
         &'a self,
         dice: &'a mut DiceComputations<'_>,
@@ -586,10 +575,7 @@ impl AnonTargetKey {
                 Ok((ctx, list_res))
             })?;
 
-            let PromisesRun {
-                split_instants,
-                requested_anon_targets,
-            } = ctx
+            let split_instants = ctx
                 .actions
                 .run_promises(&mut RunAnonPromisesAccessorPair(&mut reentrant_eval, dice))
                 .await?;
@@ -635,7 +621,6 @@ impl AnonTargetKey {
                         num_declared_actions,
                         num_declared_artifacts,
                         validations,
-                        requested_anon_targets,
                         RuleType::Starlark(self.0.rule_type().dupe()),
                     )?,
                     split_instants,

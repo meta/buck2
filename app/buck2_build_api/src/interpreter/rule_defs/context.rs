@@ -16,7 +16,6 @@ use std::fmt::Formatter;
 use std::time::Instant;
 
 use allocative::Allocative;
-use buck2_core::deferred::base_deferred_key::BaseDeferredKey;
 use buck2_core::provider::label::ConfiguredProvidersLabel;
 use buck2_core::provider::label::ProvidersName;
 use buck2_core::target::configured_target_label::ConfiguredTargetLabel;
@@ -25,10 +24,8 @@ use buck2_error::BuckErrorOptionContext;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
 use buck2_execute::digest_config::DigestConfig;
-use buck2_hash::BuckMutInsertionSet;
 use buck2_interpreter::late_binding_ty::AnalysisContextReprLate;
 use buck2_interpreter::types::configured_providers_label::StarlarkConfiguredProvidersLabel;
-use buck2_settings::dice::HasBuckSettings;
 use derive_more::Display;
 use dice::DiceComputations;
 use futures::FutureExt;
@@ -68,15 +65,6 @@ pub struct AnalysisActions<'v> {
     pub digest_config: DigestConfig,
 }
 
-/// What one `AnalysisActions::run_promises` call did.
-pub struct PromisesRun {
-    /// Timestamps around promise resolution.
-    pub split_instants: Option<AnalysisSplitInstants>,
-    /// The anon targets those promises requested, deduplicated, in first-request
-    /// order; empty when recording is off.
-    pub requested_anon_targets: Vec<BaseDeferredKey>,
-}
-
 impl<'v> AnalysisActions<'v> {
     pub fn state(&self) -> buck2_error::Result<RefMut<'_, AnalysisRegistry<'v>>> {
         let state = self
@@ -90,45 +78,23 @@ impl<'v> AnalysisActions<'v> {
     }
 
     /// Resolves every pending promise (looping, since `promise.map` can enqueue more), then
-    /// asserts short paths and resolves consumer promise artifacts.
+    /// asserts short paths and resolves consumer promise artifacts. Returns the timestamps
+    /// around the resolution if any promise was resolved.
     pub async fn run_promises<'a, 'e: 'a>(
         &self,
         accessor: &mut dyn RunAnonPromisesAccessor<'v, 'a, 'e>,
-    ) -> buck2_error::Result<PromisesRun>
+    ) -> buck2_error::Result<Option<AnalysisSplitInstants>>
     where
         'v: 'a,
     {
         let pre_promises = Instant::now();
         let mut resolved_any = false;
-        let mut record_requested = None;
-        let mut requested_anon_targets: BuckMutInsertionSet<BaseDeferredKey> =
-            BuckMutInsertionSet::new();
         loop {
             // Bind first so the state borrow ends before the promises run.
             let promises = self.state()?.take_promises();
             let Some(promises) = promises else { break };
             resolved_any = true;
-            let record = match record_requested {
-                Some(record) => record,
-                None => {
-                    let record = accessor
-                        .with_dice(|dice| {
-                            async move {
-                                buck2_error::Ok(
-                                    dice.global_data()
-                                        .get_buck_settings()
-                                        .analysis
-                                        .record_requested_anon_targets(),
-                                )
-                            }
-                            .boxed_local()
-                        })
-                        .await?;
-                    record_requested = Some(record);
-                    record
-                }
-            };
-            requested_anon_targets.extend(promises.run_promises(accessor, record).await?);
+            promises.run_promises(accessor).await?;
         }
 
         accessor
@@ -136,13 +102,10 @@ impl<'v> AnalysisActions<'v> {
             .await?;
         let post_promises = Instant::now();
 
-        Ok(PromisesRun {
-            split_instants: resolved_any.then_some(AnalysisSplitInstants {
-                pre_promises,
-                post_promises,
-            }),
-            requested_anon_targets: requested_anon_targets.into_iter().collect(),
-        })
+        Ok(resolved_any.then_some(AnalysisSplitInstants {
+            pre_promises,
+            post_promises,
+        }))
     }
 
     // Called after `run_promises()` to assert short paths and resolve consumer's promise artifacts.

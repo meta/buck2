@@ -102,7 +102,6 @@ fn mock_analysis_for_tsets(
                     0,
                     0,
                     None,
-                    Vec::new(),
                     RuleType::Forward,
                 )
                 .expect("test analysis should have valid providers"),

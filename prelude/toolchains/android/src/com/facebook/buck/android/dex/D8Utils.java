@@ -309,6 +309,7 @@ public class D8Utils {
         };
 
     Map<String, DexUnitInfo> dexUnits = new ConcurrentHashMap<>();
+    Map<String, byte[]> dexUnitPayloads = new ConcurrentHashMap<>();
     D8Command.Builder builder =
         D8Command.builder(diagnosticsHandler)
             .setSyntheticInfoConsumer(syntheticInfoConsumer)
@@ -344,12 +345,13 @@ public class D8Utils {
                 });
 
     if (selectedClasses.isPresent()) {
+      Set<String> selected = selectedClasses.get();
       Set<String> matchedClasses = new HashSet<>();
       for (Path input : inputs) {
         builder.addProgramResourceProvider(
-            createSelectedDexProvider(input, selectedClasses.get(), matchedClasses));
+            createSelectedDexProvider(input, selected, matchedClasses));
       }
-      requireSelectedClasses(selectedClasses.get(), matchedClasses);
+      requireSelectedClasses(selected, matchedClasses);
     } else {
       builder.addProgramFiles(inputs);
     }
@@ -363,8 +365,7 @@ public class D8Utils {
       Preconditions.checkState(!outputToDex && FileUtils.isArchive(output));
       Preconditions.checkState(primaryDexClassNamesPath.isEmpty() && selectedClasses.isEmpty());
       builder.setProgramConsumer(
-          new DexFilePerClassFileConsumer.ForwardingConsumer(
-              new DexFilePerClassFileConsumer.ArchiveConsumer(output)) {
+          new DexFilePerClassFileConsumer() {
             @Override
             public void accept(
                 String primaryClassDescriptor,
@@ -372,11 +373,14 @@ public class D8Utils {
                 Set<String> descriptors,
                 DiagnosticsHandler handler) {
               writtenDescriptors.addAll(descriptors);
-              dexUnits.put(
-                  primaryClassDescriptor.substring(1, primaryClassDescriptor.length() - 1),
-                  new DexUnitInfo(data, descriptors));
-              super.accept(primaryClassDescriptor, data, descriptors, handler);
+              String internalName =
+                  primaryClassDescriptor.substring(1, primaryClassDescriptor.length() - 1);
+              dexUnits.put(internalName, new DexUnitInfo(data, descriptors));
+              dexUnitPayloads.put(internalName + ".dex", data.copyByteData());
             }
+
+            @Override
+            public void finished(DiagnosticsHandler handler) {}
           });
       // Leave the global consumer unset: debug intermediate D8 would otherwise enable optional
       // lambda-origin annotations. Required globals still trigger D8's missing-consumer error.
@@ -415,7 +419,8 @@ public class D8Utils {
             ? ImmutableMap.of()
             : outputClassDescriptorConsumer.getOutputClassDescriptors(),
         syntheticToSynthesizingContext,
-        dexUnits);
+        dexUnits,
+        dexUnitPayloads);
   }
 
   private static final String DEX_UNIT_METADATA = ".buck-dex-units.tsv";
@@ -451,37 +456,96 @@ public class D8Utils {
       try (InputStream stream = Objects.requireNonNull(zip.getInputStream(manifest))) {
         metadata = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
       }
-      for (String line : metadata.split("\n")) {
+      int len = metadata.length();
+      int lineStart = 0;
+      while (lineStart < len) {
+        int lineEnd = metadata.indexOf('\n', lineStart);
+        if (lineEnd < 0) {
+          lineEnd = len;
+        }
+        String line = metadata.substring(lineStart, lineEnd);
+        lineStart = lineEnd + 1;
         if (line.isEmpty()) {
           continue;
         }
-        String[] parts = line.split("\t");
+        String[] parts = line.split("\t", -1);
         if (parts.length < 6) {
           throw new IOException("Malformed dex unit metadata in " + archive + ": " + line);
         }
-        Set<String> members = new HashSet<>();
-        for (int i = 5; i < parts.length; i++) {
-          members.add(parts[i] + ".class");
-        }
-        if (Collections.disjoint(members, selectedClasses)) {
+        if (parts.length == 6) {
+          // Common single-member unit fast path: avoid allocating a HashSet per line.
+          String memberClass = parts[5] + ".class";
+          if (!selectedClasses.contains(memberClass)) {
+            continue;
+          }
+          if (!parts[5].equals(parts[0])) {
+            throw new IOException(
+                "Selection splits class-owned dex unit " + parts[0] + " in " + archive);
+          }
+          String name = parts[0] + ".dex";
+          if (zip.getEntry(name) == null) {
+            throw new IOException("Missing selected dex unit " + name + " in " + archive);
+          }
+          selectedEntries.add(name);
+          matchedClasses.add(memberClass);
           continue;
         }
-        if (!members.contains(parts[0] + ".class") || !selectedClasses.containsAll(members)) {
-          throw new IOException(
-              "Selection splits class-owned dex unit " + parts[0] + " in " + archive);
+        boolean anySelected = false;
+        boolean allSelected = true;
+        boolean ownerPresent = false;
+        String owner = parts[0];
+        for (int i = 5; i < parts.length; i++) {
+          if (parts[i].equals(owner)) {
+            ownerPresent = true;
+          }
+          if (selectedClasses.contains(parts[i] + ".class")) {
+            anySelected = true;
+          } else {
+            allSelected = false;
+          }
         }
-        String name = parts[0] + ".dex";
-        ZipEntry entry = zip.getEntry(name);
-        if (entry == null) {
+        if (!anySelected) {
+          continue;
+        }
+        if (!ownerPresent || !allSelected) {
+          throw new IOException(
+              "Selection splits class-owned dex unit " + owner + " in " + archive);
+        }
+        String name = owner + ".dex";
+        if (zip.getEntry(name) == null) {
           throw new IOException("Missing selected dex unit " + name + " in " + archive);
         }
         selectedEntries.add(name);
-        matchedClasses.addAll(members);
+        for (int i = 5; i < parts.length; i++) {
+          matchedClasses.add(parts[i] + ".class");
+        }
       }
     }
     ImmutableSet<String> entries = selectedEntries.build();
     return Objects.requireNonNull(
         ArchiveProgramResourceProvider.fromArchive(archive, entries::contains));
+  }
+
+  /**
+   * Writes all per-class dex payloads and the dex-unit manifest into {@code archive} in a single
+   * deterministic zip pass, avoiding the decompress/recompress rewrite of {@link
+   * #writeDexUnitMetadata}.
+   */
+  static void writeDexUnitArchive(
+      Path archive, Map<String, byte[]> dexUnitPayloads, List<String> lines) throws IOException {
+    List<String> sortedNames = new ArrayList<>(dexUnitPayloads.keySet());
+    Collections.sort(sortedNames);
+    try (CustomZipOutputStream output = ZipOutputStreams.newOutputStream(archive)) {
+      for (String entryName : sortedNames) {
+        output.putNextEntry(new ZipEntry(entryName));
+        output.write(Objects.requireNonNull(dexUnitPayloads.get(entryName)));
+        output.closeEntry();
+      }
+      output.putNextEntry(new ZipEntry(DEX_UNIT_METADATA));
+      output.write(String.join("\n", lines).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      output.closeEntry();
+    }
+    ZipScrubber.scrubZip(archive);
   }
 
   static void writeDexUnitMetadata(Path archive, List<String> lines) throws IOException {

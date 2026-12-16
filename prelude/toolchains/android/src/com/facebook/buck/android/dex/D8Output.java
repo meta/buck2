@@ -40,21 +40,47 @@ public class D8Output {
 
   private final ImmutableMap<String, DexUnitInfo> dexUnits;
 
+  /**
+   * Raw DEX bytes keyed by archive entry name (e.g. "com/example/Foo.dex") for single-pass write.
+   */
+  private final ImmutableMap<String, byte[]> dexUnitPayloads;
+
   public D8Output(
       Collection<String> referencedResources,
       Collection<String> writtenClassDescriptors,
       Map<Integer, ImmutableSet<String>> outputClassDescriptors,
       Map<String, String> syntheticToSynthesizingContext,
       Map<String, DexUnitInfo> dexUnits) {
+    this(
+        referencedResources,
+        writtenClassDescriptors,
+        outputClassDescriptors,
+        syntheticToSynthesizingContext,
+        dexUnits,
+        ImmutableMap.of());
+  }
+
+  public D8Output(
+      Collection<String> referencedResources,
+      Collection<String> writtenClassDescriptors,
+      Map<Integer, ImmutableSet<String>> outputClassDescriptors,
+      Map<String, String> syntheticToSynthesizingContext,
+      Map<String, DexUnitInfo> dexUnits,
+      Map<String, byte[]> dexUnitPayloads) {
     this.referencedResources = referencedResources;
     this.writtenClassDescriptors = writtenClassDescriptors;
     this.outputClassDescriptors = ImmutableMap.copyOf(outputClassDescriptors);
     this.syntheticToSynthesizingContext = ImmutableMap.copyOf(syntheticToSynthesizingContext);
     this.dexUnits = ImmutableMap.copyOf(dexUnits);
+    this.dexUnitPayloads = ImmutableMap.copyOf(dexUnitPayloads);
   }
 
   public ImmutableMap<String, DexUnitInfo> getDexUnits() {
     return dexUnits;
+  }
+
+  public ImmutableMap<String, byte[]> getDexUnitPayloads() {
+    return dexUnitPayloads;
   }
 
   public Collection<String> getResources() {

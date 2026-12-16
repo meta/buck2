@@ -329,4 +329,25 @@ public class D8UtilsTest {
         output.getWrittenClassDescriptors().contains("Lsecondary/dex07/Canary;"));
     assertTrue("D8 should emit classes.dex", Files.exists(outputDir.resolve("classes.dex")));
   }
+
+  @Test
+  public void testWriteDexUnitArchiveSinglePassSupportsSelection() throws Exception {
+    Path archive = tmp.getRoot().toPath().resolve("single-pass.dex.jar");
+    D8Utils.writeDexUnitArchive(
+        archive,
+        Map.of(
+            "com/Beta.dex", new byte[] {4, 5, 6},
+            "com/Alpha.dex", new byte[] {1, 2, 3}),
+        List.of("com/Alpha\t3\t0\t0\t0\tcom/Alpha", "com/Beta\t3\t0\t0\t0\tcom/Beta"));
+
+    ProgramResourceProvider provider =
+        D8Utils.createSelectedDexProvider(archive, Set.of("com/Alpha.class"));
+    List<ProgramResource> resources = List.copyOf(provider.getProgramResources());
+    assertEquals(1, resources.size());
+    assertEquals("com/Alpha.dex", resources.get(0).getOrigin().part());
+    try (InputStream stream = resources.get(0).getByteStream()) {
+      assertArrayEquals(new byte[] {1, 2, 3}, stream.readAllBytes());
+    }
+    provider.finished(new D8Utils.D8DiagnosticsHandler());
+  }
 }

@@ -322,7 +322,7 @@ public class D8ExecutableMain {
       Collection<String> referencedResources = d8InternalData.getResources();
       Collection<String> writtenClassDescriptors = d8InternalData.getWrittenClassDescriptors();
 
-      if (d8Output.endsWith(DEX_JAR_SUFFIX)) {
+      if (d8Output.endsWith(DEX_JAR_SUFFIX) && !filePerClassFile) {
         ZipScrubber.scrubZip(d8Output);
       }
 
@@ -393,11 +393,19 @@ public class D8ExecutableMain {
         // AARs). In that case, writing "0 0 0" is correct -- the library contributes no
         // method/field/type refs to any dex file.
         if (outputPath.toString().endsWith(DEX_JAR_SUFFIX)) {
-          try (ZipFile dexJar = new ZipFile(outputPath.toFile())) {
-            DexRefCounts jarCounts = readDexRefCountsFromJar(dexJar);
-            methodRefCount = jarCounts.methodIds;
-            fieldRefCount = jarCounts.fieldIds;
-            typeRefCount = jarCounts.typeIds;
+          if (filePerClassFile) {
+            for (DexUnitInfo unit : d8InternalData.getDexUnits().values()) {
+              methodRefCount += unit.getMethodRefs();
+              fieldRefCount += unit.getFieldRefs();
+              typeRefCount += unit.getTypeRefs();
+            }
+          } else {
+            try (ZipFile dexJar = new ZipFile(outputPath.toFile())) {
+              DexRefCounts jarCounts = readDexRefCountsFromJar(dexJar);
+              methodRefCount = jarCounts.methodIds;
+              fieldRefCount = jarCounts.fieldIds;
+              typeRefCount = jarCounts.typeIds;
+            }
           }
           if (wantsClassRefCounts(
               classRefCounts,
@@ -492,7 +500,7 @@ public class D8ExecutableMain {
                 d8InternalData.getDexUnits(),
                 sourceClassWeights,
                 weightFactor == null ? 1 : Integer.parseInt(weightFactor));
-        D8Utils.writeDexUnitMetadata(outputPath, unitLines);
+        D8Utils.writeDexUnitArchive(outputPath, d8InternalData.getDexUnitPayloads(), unitLines);
         if (dexUnitsOutput != null) {
           Files.write(Paths.get(dexUnitsOutput), unitLines);
         }

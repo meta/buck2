@@ -641,11 +641,13 @@ def get_filtered_labels_to_links_map(
     # Pre-compute which MATCH_DIRECT_DEPS targets should be included in this link group.
     # A MATCH_DIRECT_DEPS target is included only if there's a target in the current
     # link group which has a direct dependency on that MATCH_DIRECT_DEPS target.
+    # Executable-owned NO_MATCH targets count as parents for executable links.
     match_direct_deps_for_current_group = set()
     if build_context.may_have_match_direct_deps:
         for target in linkables:
             target_link_group = build_context.link_group_mappings.get(target)
-            if target_link_group == link_group or target_link_group == MATCH_ALL_LABEL:
+            is_exe_owned_no_match = is_executable_link and target_link_group == NO_MATCH_LABEL
+            if target_link_group == link_group or target_link_group == MATCH_ALL_LABEL or is_exe_owned_no_match:
                 node = build_context.linkable_graph.nodes[target]
                 for dep in node.deps + node.exported_deps:
                     dep_link_group = build_context.link_group_mappings.get(dep)

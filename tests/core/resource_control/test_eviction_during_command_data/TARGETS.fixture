@@ -1,0 +1,11 @@
+load(":defs.bzl", "held_copy")
+
+held_copy(
+    name = "held_a",
+    src = "src.txt",
+)
+
+held_copy(
+    name = "held_b",
+    src = "src.txt",
+)

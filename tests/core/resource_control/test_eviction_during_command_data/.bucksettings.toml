@@ -1,0 +1,8 @@
+[hydration]
+enable_paging = true
+page_out_on_idle = true
+# Under this policy a daemon pages out on idle only with a memory tracker.
+eviction_policy = "on_memory_pressure"
+# The tests page whatever disk space and volume their temporary directory has.
+page_on_remote_volume = true
+page_out_min_free_disk_gb = 0

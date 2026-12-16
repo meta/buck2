@@ -23,6 +23,12 @@
 //! With `on_idle_lru`, the same task then reclaims cold backed values. Reclaim can
 //! also run alone, without write candidates or disk headroom.
 //!
+//! Under a memory-pressure policy the task evicts as well once backed values have been
+//! evicted during a command. That eviction freed only what the command did not use: the
+//! values it had looked up stayed in memory until it ended, and the ones it computed had
+//! no row to be read back from. The task keeps evicting after each command until one of
+//! its page-outs and evictions has run to its end: a command that arrives first cancels it.
+//!
 //! Concurrency: automatic page-out deliberately does *not* take the DICE
 //! exclusivity lock the explicit command uses, so it never blocks an incoming
 //! command. Instead it only starts when no command is active and the daemon is
@@ -214,6 +220,9 @@ impl PagingManager {
             self.total_disk_space_bytes,
         );
         let command_evictions = self.command_evictions();
+        if triggers_idle_page_out && command_evictions.is_some_and(|e| e.values_evicted > 0) {
+            self.tenant.eviction_gate.evicted_in_command();
+        }
         let page_in_by_key_type =
             compute_page_in_delta(&self.page_in_baseline, &page_in_proto_map(&self.tenant));
         let command_page_in = page_in_total(&page_in_by_key_type);
@@ -375,14 +384,20 @@ enum PagingWork {
 }
 
 impl PagingWork {
+    /// `idle_eviction_pending` is [`EvictionGate::idle_eviction_pending`].
     fn on_idle(
         policy: Option<EvictionPolicy>,
         counts: &PagableNodeCounts,
         write_blocked: Option<buck2_data::PageOutStarted>,
+        idle_eviction_pending: bool,
     ) -> Result<Option<Self>, buck2_data::PageOutStarted> {
-        let lru = policy == Some(EvictionPolicy::OnIdle(EvictionStrategy::Lru));
+        let reclaims = match policy {
+            Some(EvictionPolicy::OnIdle(EvictionStrategy::Lru)) => true,
+            Some(EvictionPolicy::OnMemoryPressure(_)) => idle_eviction_pending,
+            Some(EvictionPolicy::OnIdle(EvictionStrategy::Default)) | None => false,
+        };
         if write_blocked.is_none() && counts.candidates > 0 {
-            return Ok(Some(if lru {
+            return Ok(Some(if reclaims {
                 Self::PageOutAndReclaim
             } else {
                 Self::PageOut
@@ -390,7 +405,7 @@ impl PagingWork {
         }
         // Committed backing needs no new writes, so reclaim can run without disk
         // headroom or fresh serialization candidates.
-        if lru && counts.backed > 0 {
+        if reclaims && counts.backed > 0 {
             return Ok(Some(Self::Reclaim));
         }
         match write_blocked {
@@ -409,8 +424,23 @@ impl PagingWork {
             Some(EvictionPolicy::OnIdle(EvictionStrategy::Default)) => true,
             // A page-out leaves its values resident, and the reclaim evicts the cold ones.
             Some(EvictionPolicy::OnIdle(EvictionStrategy::Lru)) => self != Self::PageOut,
-            Some(EvictionPolicy::OnMemoryPressure(_)) | None => false,
+            // A page-out leaves its values resident, and the reclaim evicts what memory
+            // pressure does.
+            Some(EvictionPolicy::OnMemoryPressure(_)) => self != Self::PageOut,
+            None => false,
         }
+    }
+
+    /// Whether this work, ended as given, has written and evicted all it is there to: it
+    /// evicts, no command cut it short, and it left no value still to write.
+    fn finishes_idle_eviction(
+        self,
+        policy: Option<EvictionPolicy>,
+        failed: bool,
+        cancelled: bool,
+        candidates_left: usize,
+    ) -> bool {
+        self.evicts(policy) && !failed && !cancelled && candidates_left == 0
     }
 }
 
@@ -456,7 +486,17 @@ async fn run_paging(
         }
     }
     let reclaimed = if matches!(work, PagingWork::Reclaim | PagingWork::PageOutAndReclaim) {
-        dice.reclaim(ReclaimOptions::default(), cancelled).await
+        match dice.eviction_policy() {
+            // Not once a command is running: it holds what this would evict.
+            Some(policy) if policy.evicts_on_memory_pressure() => {
+                if cancelled() {
+                    0
+                } else {
+                    dice.evict_backed_on_memory_pressure().await
+                }
+            }
+            _ => dice.reclaim(ReclaimOptions::default(), cancelled).await,
+        }
     } else {
         0
     };
@@ -655,6 +695,7 @@ pub(crate) async fn spawn_page_out_on_idle(
         tenant.dice_manager.unsafe_dice().eviction_policy(),
         counts,
         should_page_out_decision(free_disk_bytes, thresholds),
+        tenant.eviction_gate.idle_eviction_pending(),
     ) {
         Ok(work) => work,
         Err(reason) => return reason,
@@ -671,6 +712,8 @@ pub(crate) async fn spawn_page_out_on_idle(
         return PageOutStarted::OtherCommandsActive;
     }
     let Some(work) = work else {
+        // Nothing to write or evict is left of an eviction during a command either.
+        tenant.eviction_gate.idle_eviction_completed();
         return PageOutStarted::NothingToPageOut;
     };
 
@@ -771,6 +814,14 @@ async fn page_out_on_idle(
             paging.await
         }
     };
+    if work.finishes_idle_eviction(
+        dice.eviction_policy(),
+        result.is_err(),
+        summary.cancelled,
+        dice.pagable_node_counts().await.candidates,
+    ) {
+        gate.idle_eviction_completed();
+    }
     summary.page_out_started = Some(buck2_data::PageOutStarted::Started as i32);
     summary.metadata.extend(tenant_metadata);
     set_command_evictions(&mut summary, command_evictions);
@@ -1024,6 +1075,8 @@ struct EvictionGateState {
     dep_files: Vec<Weak<dyn DepFileCache>>,
     /// What the engine's evictions freed while the daemon was idle; `None` until one ran.
     idle_evictions: Option<IdleEvictions>,
+    /// See [`EvictionGate::idle_eviction_pending`].
+    idle_eviction_pending: bool,
 }
 
 /// What evictions freed while the daemon was idle (see [`daemon_is_idle`]), when the change in
@@ -1100,6 +1153,22 @@ impl EvictionGate {
         let mut state = self.state.lock();
         state.dep_files.retain(|cache| cache.strong_count() != 0);
         state.dep_files.push(Arc::downgrade(dep_files));
+    }
+
+    /// Backed values were evicted while a command ran.
+    fn evicted_in_command(&self) {
+        self.state.lock().idle_eviction_pending = true;
+    }
+
+    /// Whether backed values have been evicted while a command ran, and no idle page-out and
+    /// eviction has run to its end since. Such an eviction leaves in memory what its command
+    /// used and computed, for the idle work to evict.
+    fn idle_eviction_pending(&self) -> bool {
+        self.state.lock().idle_eviction_pending
+    }
+
+    fn idle_eviction_completed(&self) {
+        self.state.lock().idle_eviction_pending = false;
     }
 
     fn record_idle_eviction(&self, eviction: IdleEvictions) {
@@ -1390,8 +1459,11 @@ mod tests {
             (Some(on_idle(EvictionStrategy::Default)), &works[..]),
             // A page-out alone leaves what it wrote resident.
             (Some(on_idle(EvictionStrategy::Lru)), &works[1..]),
-            (Some(on_memory_pressure(EvictionStrategy::Default)), &[][..]),
-            (Some(on_memory_pressure(EvictionStrategy::Lru)), &[][..]),
+            (
+                Some(on_memory_pressure(EvictionStrategy::Default)),
+                &works[1..],
+            ),
+            (Some(on_memory_pressure(EvictionStrategy::Lru)), &works[1..]),
             // No pagable storage, and so no policy.
             (None, &[][..]),
         ] {
@@ -1584,7 +1656,7 @@ mod tests {
             Some(PageOutStarted::FreeDiskUnknown),
         ] {
             assert_eq!(
-                PagingWork::on_idle(idle_lru, &counts, blocked),
+                PagingWork::on_idle(idle_lru, &counts, blocked, false),
                 Ok(Some(PagingWork::Reclaim))
             );
             for policy in [
@@ -1593,7 +1665,7 @@ mod tests {
                 EvictionPolicy::OnMemoryPressure(EvictionStrategy::Lru),
             ] {
                 assert_eq!(
-                    PagingWork::on_idle(Some(policy), &counts, blocked),
+                    PagingWork::on_idle(Some(policy), &counts, blocked, false),
                     blocked.map_or(Ok(None), Err)
                 );
             }
@@ -1603,11 +1675,11 @@ mod tests {
             ..counts
         };
         assert_eq!(
-            PagingWork::on_idle(idle_lru, &counts, None),
+            PagingWork::on_idle(idle_lru, &counts, None, false),
             Ok(Some(PagingWork::PageOutAndReclaim))
         );
         assert_eq!(
-            PagingWork::on_idle(Some(EvictionPolicy::default()), &counts, None),
+            PagingWork::on_idle(Some(EvictionPolicy::default()), &counts, None, false),
             Ok(Some(PagingWork::PageOut))
         );
         let counts = PagableNodeCounts {
@@ -1618,10 +1690,85 @@ mod tests {
             PagingWork::on_idle(
                 idle_lru,
                 &counts,
-                Some(PageOutStarted::InsufficientDiskHeadroom)
+                Some(PageOutStarted::InsufficientDiskHeadroom),
+                false,
             ),
             Err(PageOutStarted::InsufficientDiskHeadroom)
         );
+    }
+
+    #[test]
+    fn memory_pressure_policy_evicts_at_idle_while_an_idle_eviction_is_pending() {
+        let blocked = Some(PageOutStarted::InsufficientDiskHeadroom);
+        let counts = PagableNodeCounts {
+            backed: 3,
+            candidates: 1,
+            resident: 4,
+            paged_out: 0,
+            backed_bytes: 0,
+        };
+        for strategy in [EvictionStrategy::Default, EvictionStrategy::Lru] {
+            let policy = Some(EvictionPolicy::OnMemoryPressure(strategy));
+            assert_eq!(
+                PagingWork::on_idle(policy, &counts, None, true),
+                Ok(Some(PagingWork::PageOutAndReclaim))
+            );
+            // What is backed can be evicted without the write.
+            assert_eq!(
+                PagingWork::on_idle(policy, &counts, blocked, true),
+                Ok(Some(PagingWork::Reclaim))
+            );
+            assert_eq!(
+                PagingWork::on_idle(policy, &counts, None, false),
+                Ok(Some(PagingWork::PageOut))
+            );
+            let nothing_backed = PagableNodeCounts {
+                backed: 0,
+                candidates: 0,
+                ..counts
+            };
+            assert_eq!(
+                PagingWork::on_idle(policy, &nothing_backed, None, true),
+                Ok(None)
+            );
+        }
+        // A policy that evicts at idle does so whatever commands saw.
+        assert_eq!(
+            PagingWork::on_idle(
+                Some(EvictionPolicy::OnIdle(EvictionStrategy::Default)),
+                &counts,
+                None,
+                true,
+            ),
+            Ok(Some(PagingWork::PageOut))
+        );
+    }
+
+    #[test]
+    fn idle_eviction_stays_pending_until_idle_work_writes_and_evicts_everything() {
+        let gate = Arc::new(EvictionGate::default());
+        assert!(!gate.idle_eviction_pending());
+        gate.evicted_in_command();
+        // Not for one command only: the command that cancels the idle work is another.
+        let _later_command = gate.command_started();
+        assert!(gate.idle_eviction_pending());
+
+        let policy = Some(EvictionPolicy::OnMemoryPressure(EvictionStrategy::Default));
+        let finishes = |work: PagingWork, failed, cancelled, candidates_left| {
+            work.finishes_idle_eviction(policy, failed, cancelled, candidates_left)
+        };
+        for work in [PagingWork::Reclaim, PagingWork::PageOutAndReclaim] {
+            assert!(!finishes(work, true, false, 0), "{work:?} failed");
+            assert!(!finishes(work, false, true, 0), "{work:?} was cancelled");
+            // Without disk headroom to write them.
+            assert!(!finishes(work, false, false, 1), "{work:?} left candidates");
+            assert!(finishes(work, false, false, 0), "{work:?}");
+        }
+        // A page-out alone evicts nothing under this policy.
+        assert!(!finishes(PagingWork::PageOut, false, false, 0));
+
+        gate.idle_eviction_completed();
+        assert!(!gate.idle_eviction_pending());
     }
 
     #[test]

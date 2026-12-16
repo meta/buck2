@@ -25,6 +25,12 @@ buck2_core_tests(
                 "windows",
             ],
         },
+        "test_eviction_during_command": {
+            "skip_for_os": [
+                "darwin",
+                "windows",
+            ],
+        },
         "test_hybrid_execution_resource_control": {
             "env": {
                 "USE_SOME_MEMORY_BIN": "$(location //buck2/shed/cgroups/use_some_memory:use_some_memory)",

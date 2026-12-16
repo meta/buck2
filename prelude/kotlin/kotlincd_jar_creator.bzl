@@ -1506,7 +1506,7 @@ def _define_kotlincd_action(
         exe = exe,
         local_only = local_only,
         low_pass_filter = False,
-        weight = 2,
+        weight = 1,
         error_handler = kotlin_toolchain.kotlin_error_handler,
         **incremental_run_params,
     )

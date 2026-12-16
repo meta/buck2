@@ -429,7 +429,7 @@ def _define_javacd_action(
         exe = exe,
         local_only = local_only,
         low_pass_filter = False,
-        weight = 2,
+        weight = 1,
         error_handler = java_toolchain.java_error_handler,
     )
 

@@ -3222,7 +3222,6 @@ dependencies = [
  "futures 0.3.34",
  "itertools 0.16.0",
  "jiff",
- "regex",
  "serde_json",
  "tokio",
  "tokio-stream",

@@ -30,6 +30,18 @@ const baseRedirects = [
     {
       to: '/docs/prelude/rules',
       from: '/docs/prelude/globals',
+    },
+    {
+      to: '/docs/rfcs/drafts/persistent_modifiers/main',
+      from: '/docs/rfcs/drafts/unified_constraint_resolution/main',
+    },
+    {
+      to: '/docs/rfcs/drafts/persistent_modifiers/problems',
+      from: '/docs/rfcs/drafts/unified_constraint_resolution/problems',
+    },
+    {
+      to: '/docs/rfcs/drafts/persistent_modifiers/main',
+      from: '/docs/rfcs/drafts/unified_constraint_resolution/use_cases',
     }
   ];
 

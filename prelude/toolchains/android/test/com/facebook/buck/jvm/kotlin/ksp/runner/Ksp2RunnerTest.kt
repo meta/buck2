@@ -409,6 +409,61 @@ class Ksp2RunnerTest {
     )
   }
 
+  @Test
+  fun failsWhenRequestedProcessorsYieldNoProviders() {
+    val root = tempFolder.newFolder("missing_providers")
+    val srcFile = File(root, "Sample.kt").apply { writeText("package com.example\nclass Sample\n") }
+    val emptyJar = File(root, "empty-processor.jar")
+    ZipOutputStream(Files.newOutputStream(emptyJar.toPath())).use {}
+    val sourcesFile = File(root, "sources.txt").apply { writeText("${srcFile.absolutePath}\n") }
+    val classpathFile = File(root, "classpath.txt").apply { writeText("") }
+    val processorClasspathFile =
+        File(root, "proc_cp.txt").apply { writeText("${emptyJar.absolutePath}\n") }
+    val processorNamesFile =
+        File(root, "proc_names.txt").apply {
+          writeText("KSP:com.example.MissingProcessorProvider\n")
+        }
+    val emptyNamesFile = File(root, "empty_names.txt").apply { writeText("") }
+
+    for ((label, namesFile) in
+        listOf("with_names" to processorNamesFile, "classpath_only" to emptyNamesFile)) {
+      val generatedZip = File(root, "out_$label/generated.src.zip")
+      val generatedDir = File(root, "out_$label/generated_sources")
+      val classesOut = File(root, "out_$label/classes_and_resources")
+      val workDir = File(root, "work_$label").apply { mkdirs() }
+
+      val rc =
+          Ksp2Runner.execute(
+              arrayOf(
+                  "--module_name",
+                  "com.example.missing.$label",
+                  "--language_version",
+                  "2.4",
+                  "--sources",
+                  sourcesFile.absolutePath,
+                  "--classpath",
+                  classpathFile.absolutePath,
+                  "--processor_classpath",
+                  processorClasspathFile.absolutePath,
+                  "--processor_names",
+                  namesFile.absolutePath,
+                  "--generated_sources_zip",
+                  generatedZip.absolutePath,
+                  "--generated_sources_dir",
+                  generatedDir.absolutePath,
+                  "--classes_and_resources_output",
+                  classesOut.absolutePath,
+                  "--no_jdk",
+              ),
+              workDir,
+          )
+
+      assertEquals("$label should exit non-zero when 0 providers are discovered", 1, rc)
+      assertFalse("$label must not write empty generated.src.zip", generatedZip.exists())
+      assertFalse("$label must not write empty generated_sources dir", generatedDir.exists())
+    }
+  }
+
   private fun buildOptionGatedShortcutProcessorJar(dest: File): File {
     val providerClass = FailingIfInvokedProvider::class.java
     val classesToInclude =

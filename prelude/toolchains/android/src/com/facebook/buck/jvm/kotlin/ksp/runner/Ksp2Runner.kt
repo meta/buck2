@@ -180,6 +180,18 @@ object Ksp2Runner {
                   )
                   .toList() as List<SymbolProcessorProvider>
 
+          if (
+              providers.isEmpty() &&
+                  (processorNames.isNotEmpty() || processorClasspath.isNotEmpty())
+          ) {
+            System.err.println(
+                "Ksp2Runner: requested KSP processors (names=$processorNames, " +
+                    "classpath=${processorClasspath.size} entries) but ServiceLoader discovered " +
+                    "0 SymbolProcessorProvider implementations",
+            )
+            return@use 1
+          }
+
           val providerClassNames = providers.map { it::class.java.name }
           val shortcutResult = runShortcutOrKsp2(
               processorClassLoader = processorClassLoader,

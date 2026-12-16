@@ -29,9 +29,9 @@ def _is_ident_part(ch: str) -> bool:
 
 
 def _skip_block_comment(source: str, i: int, is_kotlin: bool) -> int:
-    n = len(source)
-    i += 2
-    depth = 1
+    n, i, depth = len(source), i + 2, 1
+    if not is_kotlin and type(source) is str:
+        return end + 2 if (end := source.find("*/", i)) != -1 else n
     while i < n and depth > 0:
         if is_kotlin and source.startswith("/*", i):
             depth += 1

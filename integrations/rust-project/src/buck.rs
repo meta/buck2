@@ -84,6 +84,7 @@ pub(crate) fn to_project_json(
         queried_proc_macros: proc_macros,
         resolved_deps: target_map,
         aliases: _,
+        sysroot: _,
     } = expanded_and_resolved;
 
     let target_index = merge_unit_test_targets(target_map);

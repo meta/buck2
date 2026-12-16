@@ -31,6 +31,15 @@ pub(crate) enum SysrootConfig {
     Rustup,
 }
 
+/// Where a project's sysroot comes from.
+pub(crate) enum SysrootSource {
+    /// `--sysroot` or rustup.
+    Configured(Sysroot),
+    /// The buckconfig, with the rustc and proc macro server of the targets' toolchain when it has
+    /// them.
+    BuckConfig(Sysroot),
+}
+
 /// Requested targets become rust-analyzer workspace members.
 #[derive(Debug, PartialEq)]
 pub(crate) struct RequestedWorkspaceTargets {
@@ -110,11 +119,11 @@ pub(crate) fn resolve_buckconfig_sysroot(
             let mut sysroot_project = develop_with_sysroot(
                 buck,
                 sysroot_targets,
-                Sysroot {
+                SysrootSource::Configured(Sysroot {
                     sysroot: sysroot.clone(),
                     sysroot_src: Some(sysroot_src.clone()),
                     sysroot_project: None,
-                },
+                }),
                 true,
                 false,
                 false,

@@ -17,11 +17,25 @@ MacroOutput = record(
     dylib = Artifact,
 )
 
+# The toolchain of one configured target.
+TargetToolchain = record(
+    in_workspace = bool,
+    # The toolchain's `rust_analyzer_sysroot`.
+    sysroot = Artifact | None,
+)
+
+# What rust-analyzer needs from the toolchain that most requested targets use.
+SysrootInfo = record(
+    # The toolchain's `rust_analyzer_sysroot`.
+    root = Artifact | None,
+)
+
 ExpandedAndResolved = record(
     aliases = dict[TargetLabel, TargetLabel],
     expanded_targets = list[TargetLabel],
     queried_proc_macros = dict[TargetLabel, MacroOutput],
     resolved_deps = dict[TargetLabel, TargetInfo],
+    sysroot = SysrootInfo,
 )
 
 def materialize(ctx: bxl.Context, target: bxl.ConfiguredTargetNode) -> Artifact:
@@ -221,7 +235,7 @@ def gather_unconfigured_deps(ctx: bxl.Context, targets: list[TargetLabel]) -> di
 
 def gather_deps(
     ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResult], workspaces: list[TargetLabel], exclude_workspaces: bool
-) -> dict[TargetLabel, TargetInfo]:
+) -> (dict[TargetLabel, TargetInfo], list[TargetToolchain]):
     targets = set()
     for _target, analysis in target_analysis.items():
         info = analysis.providers().get(RustAnalyzerInfo)
@@ -236,6 +250,7 @@ def gather_deps(
     # Eagerly analyze targets
     analysis = ctx.analysis(outputs)
 
+    toolchains = []
     for target in outputs:
         attrs = target.attrs_lazy()
         label = target.label.with_sub_target()
@@ -260,16 +275,39 @@ def gather_deps(
         if is_generated and not exclude_workspaces:
             in_workspace = True
 
+        result = analysis[label]
         target_info = _process_target_config(
             ctx = ctx,
             target = target,
-            analysis = analysis[target.label.with_sub_target()],
+            analysis = result,
             in_workspace = in_workspace,
         )
 
         out[target.label.raw_target()] = target_info
+        ra_info = result.providers()[RustAnalyzerInfo]
+        toolchains.append(
+            TargetToolchain(
+                in_workspace = in_workspace,
+                sysroot = ra_info.sysroot,
+            ),
+        )
 
-    return out
+    return out, toolchains
+
+def _most_used(toolchains: list[TargetToolchain], value_of: typing.Callable[[TargetToolchain], typing.Any]) -> typing.Any:
+    """
+    The non-`None` value of `value_of` that most requested targets have, then
+    most targets.
+    """
+    users = {}
+    for toolchain in toolchains:
+        value = value_of(toolchain)
+        if value != None:
+            requested, total = users.get(value, (0, 0))
+            users[value] = (requested + (1 if toolchain.in_workspace else 0), total + 1)
+    if not users:
+        return None
+    return max(users.keys(), key = lambda value: (users[value], str(value)))
 
 def expand_proc_macros(ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResult]) -> dict[TargetLabel, MacroOutput]:
     macros = set()
@@ -374,7 +412,7 @@ def resolve_targets_impl(ctx: bxl.Context) -> None:
 
     target_analysis, workspaces = expand_targets(ctx, targets, ctx.cli_args.exclude_workspaces)
     queried_proc_macros = expand_proc_macros(ctx, target_analysis)
-    resolved_deps = gather_deps(ctx, target_analysis, workspaces, ctx.cli_args.exclude_workspaces)
+    resolved_deps, toolchains = gather_deps(ctx, target_analysis, workspaces, ctx.cli_args.exclude_workspaces)
     aliases = resolve_aliases(ctx, target_analysis)
 
     expanded_targets = [t.raw_target() for t in target_analysis.keys()]
@@ -399,6 +437,9 @@ def resolve_targets_impl(ctx: bxl.Context) -> None:
             expanded_targets = expanded_targets,
             queried_proc_macros = queried_proc_macros,
             resolved_deps = resolved_deps,
+            sysroot = SysrootInfo(
+                root = _most_used(toolchains, lambda toolchain: toolchain.sysroot),
+            ),
         ),
         with_inputs = True,
         absolute = True,

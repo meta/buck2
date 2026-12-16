@@ -193,6 +193,10 @@ rust_toolchain_attrs = {
     "sysroot_path": provider_field(Artifact | None, default = None),
     # See the documentation on the type for details
     "explicit_sysroot_deps": provider_field(RustExplicitSysrootDeps | None, default = None),
+    # A rustup-style toolchain directory with the `bin/rustc` and
+    # `libexec/rust-analyzer-proc-macro-srv` of `compiler`'s release, which
+    # rust-analyzer needs to expand the proc macros this toolchain builds.
+    "rust_analyzer_sysroot": provider_field(Artifact | None, default = None),
     # The panic runtime to use. This is a part of the target definition and is
     # normally inferred by rustc. This field:
     #

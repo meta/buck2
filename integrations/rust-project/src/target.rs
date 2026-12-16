@@ -249,6 +249,15 @@ pub(crate) struct ExpandedAndResolved {
     pub(crate) queried_proc_macros: FxHashMap<Target, MacroOutput>,
     pub(crate) resolved_deps: FxHashMap<Target, TargetInfo>,
     pub(crate) aliases: Option<FxHashMap<Target, Target>>,
+    /// What rust-analyzer needs from the toolchain that most requested targets use.
+    #[serde(default)]
+    pub(crate) sysroot: SysrootInfo,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+pub(crate) struct SysrootInfo {
+    /// A sysroot whose rustc and proc macro server match the toolchain.
+    pub(crate) root: Option<PathBuf>,
 }
 
 fn deserialize_named_deps<'de, D>(deserializer: D) -> Result<FxHashMap<String, Target>, D::Error>

@@ -975,6 +975,7 @@ message EvictTenantRequest {
 }
 
 message EvictTenantResponse {
+  // Whether there was a generation to evict; `generation` is its number.
   bool evicted = 1;
   uint64 generation = 2;
   // For a response that waited for completion: whether the daemon had committed

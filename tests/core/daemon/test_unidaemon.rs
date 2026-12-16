@@ -45,7 +45,6 @@ use common_unidaemon::proxy_slot;
 use common_unidaemon::start_generation;
 use common_unidaemon::status_json;
 use common_unidaemon::tenant_entry;
-use common_unidaemon::tenant_generation;
 use common_unidaemon::unidaemon_checkouts;
 use common_unidaemon::wait_for_evicted_generation;
 use common_unidaemon::wait_for_marker;
@@ -109,12 +108,6 @@ async fn finish(process: Option<BuckProcess>) {
     if let Some(process) = process {
         let _ignored = process.wait().await;
     }
-}
-
-#[track_caller]
-fn assert_evicted(outcome: Result<BuckOutput, BuckError>) {
-    let error = outcome.expect_err("The command was expected to fail");
-    assert!(error.to_string().contains("evicted"), "{error}");
 }
 
 /// Builds `//:tenant_value` in `tenant` and checks that the output holds `value` and lies in
@@ -478,10 +471,15 @@ async fn test_unidaemon_proxy_publishes_before_tenant_initializes(
     killed
 }
 
-#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
-async fn test_unidaemon_proxy_crash_during_initialization_evicts_generation(
+/// A proxy that crashes while its generation initializes evicts the generation, and the command
+/// registering it registers again. With another tenant registered it is served by a fresh
+/// generation of the same daemon. As the daemon's only tenant it is served by a fresh daemon, since
+/// the eviction ends the one it registered with. A daemon's first tenant initializes before its
+/// proxy is published, so the lone case is a tenant whose predecessor left while it initialized.
+async fn unidaemon_proxy_crash_during_initialization_registers_again(
     buck: &mut Buck,
     tmp_path: &Path,
+    other_tenant: bool,
 ) -> anyhow::Result<()> {
     let gate = tmp_path.join("initialization");
     buck.set_env(
@@ -493,26 +491,65 @@ async fn test_unidaemon_proxy_crash_during_initialization_evicts_generation(
     let mut build = None;
     let result = async {
         tenants[1].build(&["//:tenant_value"]).await?;
-        let daemon = daemon_pid(&tenants[1]).await?;
         build = Some(victim.build(&["//:tenant_value"]).spawn());
         wait_for_marker(&tmp_path.join("initialization.started"), &mut build).await?;
-        let generation = tenant_generation(&debug_tenants(&tenants[1]).await?, "initializing")?;
+        if !other_tenant {
+            tenants[1].kill().await?;
+        }
         let slot = proxy_slot(&victim);
+        let spec: Value =
+            serde_json::from_str(&std::fs::read_to_string(slot.join("proxy-spec.json"))?)?;
+        let generation = spec["reference"]["generation"]
+            .as_u64()
+            .context("the proxy spec names its generation")?;
+        let daemon = u32::try_from(
+            spec["daemon"]["pid"]
+                .as_u64()
+                .context("the proxy spec names its daemon")?,
+        )?;
         let proxy = proxy_pid(&victim)?;
         send_signal(proxy, Signal::Kill)?;
-        wait_for_evicted_generation(&tenants[1], "initializing", generation).await?;
+        // The daemon has evicted the generation once the proxy's loss is recorded.
+        tokio::time::timeout(THIRTY_SECONDS, async {
+            while !unidaemon_events(&victim).is_ok_and(|events| {
+                has_event(&events, "proxy-loss-eviction-start", Some(generation))
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("Timed out waiting for the proxy's loss to be recorded")?;
         touch(&tmp_path.join("initialization.release"))?;
-        assert_evicted(wait_within(build.take().unwrap(), THIRTY_SECONDS).await?);
-        victim.build(&["//:tenant_value"]).await?;
-        let entries = debug_tenants(&tenants[1]).await?;
-        let newer: Vec<bool> = entries
-            .iter()
-            .filter(|entry| entry["isolation"].as_str() == Some("initializing"))
-            .map(|entry| Ok(generation_of(entry)? > generation))
-            .collect::<anyhow::Result<_>>()?;
-        assert_eq!(newer, [true]);
+        let output = wait_within(build.take().unwrap(), THIRTY_SECONDS)
+            .await?
+            .with_context(|| {
+                format!(
+                    "The command did not register again; proxy events: {:?}",
+                    unidaemon_events(&victim)
+                )
+            })?;
+        assert_eq!(
+            output.stderr.contains("connecting again"),
+            !other_tenant,
+            "Only the daemon's last tenant meets it exiting: {}",
+            output.stderr
+        );
         assert_ne!(slot_pid(&slot.join("buckd.info")), Some(proxy));
-        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        if other_tenant {
+            let entries = debug_tenants(&tenants[1]).await?;
+            let newer: Vec<bool> = entries
+                .iter()
+                .filter(|entry| entry["isolation"].as_str() == Some("initializing"))
+                .map(|entry| Ok(generation_of(entry)? > generation))
+                .collect::<anyhow::Result<_>>()?;
+            assert_eq!(newer, [true]);
+            assert_eq!(daemon_pid(&victim).await?, daemon);
+        } else {
+            // The evicted generation was the daemon's only tenant, so the daemon exited when the
+            // eviction completed and the command registered with a fresh one.
+            assert_ne!(daemon_pid(&victim).await?, daemon);
+            assert_daemon_exits(daemon).await;
+        }
         anyhow::Ok(())
     }
     .await;
@@ -522,6 +559,145 @@ async fn test_unidaemon_proxy_crash_during_initialization_evicts_generation(
     result?;
     killed
 }
+
+bool_cases! { [mut buck, tmp_path] unidaemon_proxy_crash_during_initialization_registers_again {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_proxy_crash_during_initialization_registers_again_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_proxy_crash_during_initialization_registers_again_True(true);
+}}
+
+/// A `buck2 kill` of a shared daemon's last tenant ends the daemon. A command from another
+/// checkout that had already connected to that daemon, and registers once it is gone, connects
+/// again and is served by a fresh daemon. Before this stack it failed on the daemon it had
+/// connected to.
+#[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+async fn test_unidaemon_kill_of_the_last_tenant_does_not_fail_a_connected_command(
+    buck: &mut Buck,
+    tmp_path: &Path,
+) -> anyhow::Result<()> {
+    let gate = tmp_path.join("register");
+    buck.set_env(
+        "BUCK2_TEST_UNIDAEMON_REGISTER_GATE",
+        format!("arriving,{}", gate.display()),
+    );
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let leaving = &tenants[0];
+    let arriving = isolated_buck(&tenants[1], "arriving");
+    let mut build = None;
+    let result = async {
+        leaving.build(&["//:tenant_value"]).await?;
+        let old = daemon_pid(leaving).await?;
+        build = Some(arriving.build(&["//:tenant_value"]).spawn());
+        wait_for_marker(&tmp_path.join("register.started"), &mut build).await?;
+        leaving.kill().await?;
+        assert_daemon_exits(old).await;
+        touch(&tmp_path.join("register.release"))?;
+        let output = wait_within(build.take().unwrap(), THIRTY_SECONDS)
+            .await?
+            .context("The connected command failed once the daemon it connected to exited")?;
+        assert!(
+            output.stderr.contains("connecting again"),
+            "The command did not connect again: {}",
+            output.stderr
+        );
+        assert_ne!(daemon_pid(&arriving).await?, old);
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("register.release"))?;
+    finish(build).await;
+    let killed = kill_all([&arriving, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
+/// A `kill` in a tenant whose generation is still initializing fails the command that is
+/// registering it, with the daemon's refusal and at once: the refusal is not mistaken for a lost
+/// connection when the daemon goes on to exit because that was its only tenant, and is not held
+/// back by a wait for the daemon to go when another tenant keeps it up.
+async fn unidaemon_kill_during_registration_fails_the_command(
+    buck: &mut Buck,
+    tmp_path: &Path,
+    other_tenant: bool,
+) -> anyhow::Result<()> {
+    let gate = tmp_path.join("initialization");
+    buck.set_env(
+        "BUCK2_TEST_BLOCK_TENANT_INITIALIZATION",
+        format!("initializing,{}", gate.display()),
+    );
+    let tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let victim = isolated_buck(&tenants[0], "initializing");
+    let mut build = None;
+    let mut kill = None;
+    let result = async {
+        tenants[1].build(&["//:tenant_value"]).await?;
+        let daemon = daemon_pid(&tenants[1]).await?;
+        build = Some(victim.build(&["//:tenant_value"]).spawn());
+        wait_for_marker(&tmp_path.join("initialization.started"), &mut build).await?;
+        if !other_tenant {
+            tenants[1].kill().await?;
+        }
+        kill = Some(victim.kill().spawn());
+        // The kill has reached the daemon once the generation is gone from the registry; its
+        // initialization is still held, so the registering command has not been answered yet.
+        tokio::time::timeout(THIRTY_SECONDS, async {
+            while isolations(&debug_tenants(&victim).await.unwrap_or_default())
+                .is_ok_and(|isolations| isolations.contains(&"initializing"))
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("The kill did not evict the initializing generation")?;
+        let released = Instant::now();
+        touch(&tmp_path.join("initialization.release"))?;
+        let outcome = wait_within(build.take().unwrap(), THIRTY_SECONDS).await?;
+        let elapsed = Instant::now() - released;
+        wait_within(kill.take().unwrap(), THIRTY_SECONDS).await??;
+        let error = match outcome {
+            Ok(output) => anyhow::bail!(
+                "The kill was undone: the command succeeded with {}",
+                output.stderr
+            ),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(
+            error.contains("evicted"),
+            "The command did not fail with the daemon's refusal: {error}"
+        );
+        assert!(
+            !error.contains("connecting again"),
+            "The refusal was taken for a lost connection: {error}"
+        );
+        // Without a wait for the daemon's lifetime lock, the answer takes the eviction's time,
+        // well under the five seconds a daemon that is still up is otherwise given.
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "The refusal took {elapsed:?} to be reported"
+        );
+        if other_tenant {
+            assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        } else {
+            assert_daemon_exits(daemon).await;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("initialization.release"))?;
+    finish(build).await;
+    finish(kill).await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
+}
+
+bool_cases! { [mut buck, tmp_path] unidaemon_kill_during_registration_fails_the_command {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_kill_during_registration_fails_the_command_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_kill_during_registration_fails_the_command_True(true);
+}}
 
 /// Waits up to 30 seconds for `path` to be gone.
 async fn wait_for_missing_path(path: &Path) -> anyhow::Result<()> {
@@ -1851,18 +2027,21 @@ async fn unidaemon_corruption_recovery_scope(
         assert!(!process_terminated(daemon));
         if failure == "materializer-deadline" {
             // The eviction never drains, so the daemon's watchdog stops the daemon under the
-            // command that asked for the recovery; the next command gets a fresh daemon.
-            let outcome = wait_within(rebuilding.take().unwrap(), THIRTY_SECONDS).await?;
-            assert!(outcome.is_err(), "{outcome:?}");
+            // command that asked for the recovery. The command finds the daemon gone, connects
+            // again and is served by a fresh daemon, which recovers the corrupt database.
+            let result = wait_within(rebuilding.take().unwrap(), THIRTY_SECONDS)
+                .await?
+                .context("The command whose daemon the watchdog stopped failed")?;
+            assert!(
+                result.stderr.contains("connecting again"),
+                "The command did not connect again: {}",
+                result.stderr
+            );
             wait_for_terminated(daemon, Duration::from_secs(3)).await?;
             for proxy in proxies {
                 wait_for_terminated(proxy, Duration::from_secs(3)).await?;
             }
-            // The database is still the corrupt one; the next command that needs the
-            // missing output recovers it in a fresh daemon, with the eviction left to drain.
             touch(&tmp_path.join("eviction.release"))?;
-            let result = tenants[1].build(&["//:restart_consumer"]).await?;
-            assert!(result.stderr.contains("Your command will now restart"));
             assert_ne!(materializer_identity(&tenants[1], "tenant")?, identities[1]);
             assert_ne!(daemon_pid(&tenants[1]).await?, daemon);
             return anyhow::Ok(());

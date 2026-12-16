@@ -38,6 +38,8 @@ use futures::future::BoxFuture;
 
 use crate::registry;
 use crate::registry::proxy_key;
+use crate::slot::SLOT_LOCK_WAIT;
+use crate::slot::lock_legacy_slot;
 use crate::slot::proxy_dir;
 use crate::supervisor;
 
@@ -97,7 +99,12 @@ pub(crate) fn launch_sync(
     };
     let directory = proxy_dir(&spec)?;
     std::fs::create_dir_all(directory.path.as_path())?;
-    let spec_path = write_spec(&directory, &spec)?;
+    // The lock the supervisor of a lost proxy clears the slot under. Best-effort, since a client
+    // may hold it for longer.
+    let spec_path = {
+        let _lifecycle = lock_legacy_slot(&directory, SLOT_LOCK_WAIT).ok();
+        write_spec(&directory, &spec)?
+    };
     let launched = launch_spawned(
         &spec,
         &spec_path,
@@ -115,7 +122,7 @@ pub(crate) fn launch_sync(
             generation = spec.reference.generation,
             "Tenant proxy did not start: {error:#}"
         );
-        remove_spec_if_own(&spec_path, &spec);
+        remove_spec_if_own(&directory, &spec_path, &spec);
     }
     launched
 }
@@ -123,7 +130,9 @@ pub(crate) fn launch_sync(
 /// Removes the spec file written for `spec` unless another launch has replaced it. A spec that
 /// outlives its failed launch would leave the daemon's credentials in a directory the launch
 /// never came to own.
-fn remove_spec_if_own(spec_path: &AbsNormPathBuf, spec: &TenantProxySpec) {
+fn remove_spec_if_own(directory: &DaemonDir, spec_path: &AbsNormPathBuf, spec: &TenantProxySpec) {
+    // Best-effort, as the write: the credentials must not stay behind.
+    let _lifecycle = lock_legacy_slot(directory, SLOT_LOCK_WAIT).ok();
     let current = File::open(spec_path)
         .ok()
         .and_then(|file| serde_json::from_reader::<_, TenantProxySpec>(file).ok());

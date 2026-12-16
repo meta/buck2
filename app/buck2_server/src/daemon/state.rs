@@ -1213,6 +1213,43 @@ impl ExitGate {
     }
 }
 
+/// The eviction reason for a generation whose proxy was lost: the daemon's own doing, unlike a
+/// client's `kill` or `clean`.
+const PROXY_LOSS_EVICTION: &str = "proxy-loss";
+
+/// Why a generation is evicted.
+#[derive(Clone, Copy)]
+enum EvictionCause<'a> {
+    /// A client's command, named by its reason.
+    Client(&'a str),
+    /// The daemon's cleanup of a registration that failed, named by the registering command. Unlike
+    /// a client's command, it does not stand against the generation's other registrants.
+    FailedRegistration(&'a str),
+    /// The daemon's own doing, on the loss of the generation's proxy. `recovery_allowed` lets the
+    /// lost proxy's supervisor register a replacement once the eviction completes; nobody asked for
+    /// that, and a proxy stopped on purpose forgoes it. A registration in flight is a request and
+    /// is made again whatever lost the proxy.
+    ProxyLoss { recovery_allowed: bool },
+}
+
+impl<'a> EvictionCause<'a> {
+    fn reason(self) -> &'a str {
+        match self {
+            Self::Client(reason) | Self::FailedRegistration(reason) => reason,
+            Self::ProxyLoss { .. } => PROXY_LOSS_EVICTION,
+        }
+    }
+
+    fn recovery_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::ProxyLoss {
+                recovery_allowed: true
+            }
+        )
+    }
+}
+
 /// How long the registry may stay empty while an unbounded eviction drains before the daemon exits
 /// without it. Generous, because it only matters for a drain that never finishes; a bounded
 /// eviction has a client's budget instead.
@@ -1252,6 +1289,17 @@ impl ReservationFailure {
     }
 }
 
+/// Why a reserved tenant could not be registered.
+pub(crate) enum RegistrationFailure {
+    /// The generation was evicted by the loss of its proxy before its registration completed. The
+    /// tenant itself is fine and a new registration gets a fresh generation. An eviction a client
+    /// asked for, by `kill` or `clean`, is reported as [`Self::Failed`], since it meant to stop the
+    /// command.
+    Evicted(buck2_error::Error),
+    /// The tenant could not be initialized.
+    Failed(buck2_error::Error),
+}
+
 /// A tenant generation in the registry whose state has not been initialized by the caller yet.
 pub(crate) struct TenantReservation {
     paths: TenantPaths,
@@ -1266,6 +1314,14 @@ impl TenantReservation {
     /// Attaches a registrant to the generation for as long as the registration runs.
     pub(crate) fn registrant(&self) -> Registrant {
         Registrant::attach(&self.entry)
+    }
+
+    /// Whether the generation was evicted on its proxy's loss. Read after the registrant has left,
+    /// so the eviction and the registrant cannot both miss each other. An eviction that found the
+    /// registrant attached leaves the generation to it. One that found it gone may recover the
+    /// tenant too, through a registration that shares the next generation.
+    pub(crate) fn proxy_lost(&self) -> Arc<AtomicBool> {
+        self.entry.proxy_lost.dupe()
     }
 }
 
@@ -1288,7 +1344,9 @@ impl<T: Allocative> Registrant<T> {
     /// Detaches from the generation. Returns whether it was the last registrant of a generation
     /// whose state never initialized, which nothing else will evict.
     pub(crate) fn leave(self) -> bool {
-        let remaining = self.entry.registrants.fetch_sub(1, Ordering::AcqRel) - 1;
+        // Ordered with the eviction's reads of `proxy_lost` and `registrants`, so one of the two
+        // sees the other; see [`TenantReservation::proxy_lost`].
+        let remaining = self.entry.registrants.fetch_sub(1, Ordering::SeqCst) - 1;
         remaining == 0 && self.entry.state.get().is_none()
     }
 }
@@ -1301,6 +1359,10 @@ struct TenantStateSlot<T: Allocative> {
     disk_ownership: Arc<Semaphore>,
     cancellation: Arc<CancellationScope>,
     registrants: AtomicUsize,
+    /// The generation was evicted because its proxy was lost, not by a client's command, so a
+    /// registration it overtook may be made again. Shared with its eviction, which a client's
+    /// command may join.
+    proxy_lost: Arc<AtomicBool>,
 }
 
 impl<T: Allocative> Allocative for TenantStateSlot<T> {
@@ -1330,6 +1392,7 @@ impl<T: Allocative> TenantStateSlot<T> {
             disk_ownership,
             cancellation,
             registrants: AtomicUsize::new(0),
+            proxy_lost: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1592,7 +1655,12 @@ impl TenantStateRegistry {
                     .remove(key)
                     .expect("should be present: it was found under the lock");
                 // The next generation is reserved below, so the registry is never left empty.
-                Some(self.evict_entry_locked(&mut evictions, entry, false, reason, false))
+                Some(self.evict_entry_locked(
+                    &mut evictions,
+                    entry,
+                    EvictionCause::Client(reason),
+                    false,
+                ))
             }
             _ => None,
         };
@@ -1714,18 +1782,31 @@ impl TenantStateRegistry {
         expected: Option<u64>,
         reason: &str,
     ) -> Option<TenantEviction> {
-        self.evict_generation_impl(key, expected, false, reason)
+        self.evict_generation_impl(key, expected, EvictionCause::Client(reason))
+    }
+
+    /// Evicts generation `expected` of a tenant whose registration failed, if it is still current,
+    /// joining an eviction already under way.
+    fn evict_failed_generation(
+        &self,
+        key: &TenantKey,
+        expected: u64,
+        reason: &str,
+    ) -> Option<TenantEviction> {
+        self.evict_generation_impl(
+            key,
+            Some(expected),
+            EvictionCause::FailedRegistration(reason),
+        )
     }
 
     /// Evicts the tenant's generation, `expected` or the current one, joining an eviction already
-    /// under way. `recovery_allowed` lets a lost proxy register a replacement once the eviction
-    /// completes.
+    /// under way.
     fn evict_generation_impl(
         &self,
         key: &TenantKey,
         expected: Option<u64>,
-        recovery_allowed: bool,
-        reason: &str,
+        cause: EvictionCause,
     ) -> Option<TenantEviction> {
         let mut tenants = self
             .tenants
@@ -1735,32 +1816,39 @@ impl TenantStateRegistry {
             .evictions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(expected) = expected {
-            if let Some(eviction) = evictions.get(&(key.clone(), expected)) {
-                // A completed eviction's marks have already been read; a fenced request still
-                // reports it.
-                if !recovery_allowed && eviction.running() {
+        let under_way = match expected {
+            Some(expected) => evictions.get(&(key.clone(), expected)),
+            // A request for the current generation of a tenant that has none means the latest one
+            // still being evicted, if any.
+            None if !tenants.contains_key(key) => running_evictions(&evictions, key)
+                .max_by_key(|(generation, _)| *generation)
+                .map(|(_, eviction)| eviction),
+            None => None,
+        };
+        if let Some(eviction) = under_way {
+            // A completed eviction's marks have already been read; a fenced request still
+            // reports it.
+            if eviction.running() {
+                if !cause.recovery_allowed() {
                     eviction.recovery_allowed.store(false, Ordering::Release);
                 }
-                return Some(eviction.clone());
+                if let EvictionCause::Client(_) = cause {
+                    eviction.proxy_lost.store(false, Ordering::Release);
+                }
             }
-            if !tenants
+            return Some(eviction.clone());
+        }
+        if let Some(expected) = expected
+            && !tenants
                 .get(key)
                 .is_some_and(|entry| entry.generation == expected)
-            {
-                return None;
-            }
+        {
+            return None;
         }
         let entry = tenants.remove(key)?;
         self.exit.registry_changed_locked(&tenants);
         let empties_registry = tenants.is_empty();
-        Some(self.evict_entry_locked(
-            &mut evictions,
-            entry,
-            recovery_allowed,
-            reason,
-            empties_registry,
-        ))
+        Some(self.evict_entry_locked(&mut evictions, entry, cause, empties_registry))
     }
 
     /// Evicts `entry`, which the caller removed from `tenants` under the lock it still holds.
@@ -1768,12 +1856,14 @@ impl TenantStateRegistry {
         &self,
         evictions: &mut EvictionMap,
         entry: Arc<TenantStateSlot<TenantState>>,
-        recovery_allowed: bool,
-        reason: &str,
+        cause: EvictionCause,
         empties_registry: bool,
     ) -> TenantEviction {
         let key = entry.spec.key().clone();
-        self.record_eviction_reason(&key, reason);
+        self.record_eviction_reason(&key, cause.reason());
+        if let EvictionCause::ProxyLoss { .. } = cause {
+            entry.proxy_lost.store(true, Ordering::SeqCst);
+        }
         entry.cancellation.cancel();
         if let Some(state) = entry.state.get() {
             state.dice_manager.retire();
@@ -1781,10 +1871,11 @@ impl TenantStateRegistry {
         // A generation that never finished initializing has no tenant to give back. One still being
         // registered is its registrant's to register again: that client gets the failure and
         // decides whether to retry.
-        let recovery_allowed = recovery_allowed
+        let recovery_allowed = cause.recovery_allowed()
             && entry.state.get().is_some()
-            && entry.registrants.load(Ordering::Acquire) == 0;
+            && entry.registrants.load(Ordering::SeqCst) == 0;
         let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
+        let proxy_lost = entry.proxy_lost.dupe();
         let eviction = TenantEviction {
             generation: entry.generation,
             empties_registry,
@@ -1792,6 +1883,7 @@ impl TenantStateRegistry {
             started: Instant::now(),
             watchdog,
             recovery_allowed: Arc::new(AtomicBool::new(recovery_allowed)),
+            proxy_lost,
         };
         evictions.retain(|_, previous| previous.running());
         evictions.insert((key, eviction.generation), eviction.clone());
@@ -1850,15 +1942,22 @@ impl TenantStateRegistry {
         let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
         let keys: Vec<_> = evicted
             .iter()
-            .map(|entry| (entry.spec.key().clone(), entry.generation))
+            .map(|entry| {
+                (
+                    entry.spec.key().clone(),
+                    entry.generation,
+                    entry.proxy_lost.dupe(),
+                )
+            })
             .collect();
         evictions.retain(|_, previous| previous.running());
         // The project's evictions already under way count as this client's too, so no lost proxy's
-        // generation is recovered.
+        // generation is recovered, and no registration they overtook is made again.
         let mut under_way = Vec::new();
         for ((key, _), eviction) in evictions.iter() {
             if in_project(key) {
                 eviction.recovery_allowed.store(false, Ordering::Release);
+                eviction.proxy_lost.store(false, Ordering::Release);
                 under_way.push(eviction.completed.clone());
             }
         }
@@ -1873,7 +1972,7 @@ impl TenantStateRegistry {
         };
         under_way.push(completed.clone());
         let project_completed = join_all(under_way).map(|_| ()).boxed().shared();
-        for (key, generation) in keys {
+        for (key, generation, proxy_lost) in keys {
             evictions.insert(
                 (key, generation),
                 TenantEviction {
@@ -1883,6 +1982,7 @@ impl TenantStateRegistry {
                     started,
                     watchdog: watchdog.dupe(),
                     recovery_allowed: Arc::new(AtomicBool::new(false)),
+                    proxy_lost,
                 },
             );
         }
@@ -1910,6 +2010,7 @@ impl TenantStateRegistry {
                 state.dice_manager.retire();
             }
             let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
+            let proxy_lost = entry.proxy_lost.dupe();
             evictions.insert(
                 (key, entry.generation),
                 TenantEviction {
@@ -1924,6 +2025,7 @@ impl TenantStateRegistry {
                     started,
                     watchdog,
                     recovery_allowed: Arc::new(AtomicBool::new(false)),
+                    proxy_lost,
                 },
             );
         }
@@ -2136,6 +2238,8 @@ pub struct TenantEviction {
     pub(crate) started: Instant,
     pub(crate) watchdog: Arc<super::proxies::TenantEvictionWatchdog>,
     pub(crate) recovery_allowed: Arc<AtomicBool>,
+    /// The evicted generation's flag, cleared by a client's command that joins the eviction.
+    pub(crate) proxy_lost: Arc<AtomicBool>,
 }
 
 impl TenantEviction {
@@ -2466,10 +2570,14 @@ impl DaemonStateData {
         self: &Arc<Self>,
         reservation: TenantReservation,
         reject_materializer_state: Option<SqliteIdentity>,
-    ) -> buck2_error::Result<u64> {
+    ) -> Result<u64, RegistrationFailure> {
         let TenantReservation { paths, entry } = reservation;
+        // Whether the daemon evicted the generation on its proxy's loss before initialization
+        // returned. The eviction cancels initialization, which then fails or is thrown away.
+        let reserved = entry.dupe();
+        let evicted_by_proxy_loss = move || reserved.proxy_lost.load(Ordering::Acquire);
         let data = self.dupe();
-        let state = self
+        let initialized = self
             .tenants
             .initialize(
                 entry,
@@ -2488,25 +2596,42 @@ impl DaemonStateData {
                         .await
                 },
             )
-            .await?;
+            .await;
+        let state = match initialized {
+            Ok(state) => state,
+            Err(error) if evicted_by_proxy_loss() => {
+                return Err(RegistrationFailure::Evicted(error));
+            }
+            Err(error) => return Err(RegistrationFailure::Failed(error)),
+        };
         let key = TenantKey::from_tenant_paths(&state.repo.paths);
         let tenants = self
             .tenants
             .tenants
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let slot = tenants.get(&key).ok_or_else(|| {
-            buck2_error!(ErrorTag::Input, "Tenant was evicted during registration")
-        })?;
+        let overtaken = |error: buck2_error::Error| {
+            if evicted_by_proxy_loss() {
+                RegistrationFailure::Evicted(error)
+            } else {
+                RegistrationFailure::Failed(error)
+            }
+        };
+        let Some(slot) = tenants.get(&key) else {
+            return Err(overtaken(buck2_error!(
+                ErrorTag::Input,
+                "Tenant was evicted during registration"
+            )));
+        };
         if !slot
             .state
             .get()
             .is_some_and(|registered| Arc::ptr_eq(registered, &state))
         {
-            return Err(buck2_error!(
+            return Err(overtaken(buck2_error!(
                 ErrorTag::Input,
                 "Tenant generation changed during registration"
-            ));
+            )));
         }
         Ok(slot.generation)
     }
@@ -2568,6 +2693,22 @@ impl DaemonStateData {
         ))
     }
 
+    /// Evicts the generation whose registration by `client_context` failed; see
+    /// [`EvictionCause::FailedRegistration`].
+    pub(crate) fn evict_failed_tenant_generation(
+        &self,
+        client_context: &ClientContext,
+        generation: u64,
+    ) -> buck2_error::Result<Option<TenantEviction>> {
+        let paths = tenant_paths_from_client_context(client_context)?
+            .internal_error("Tenant eviction requires an identity")?;
+        Ok(self.tenants.evict_failed_generation(
+            &TenantKey::from_tenant_paths(&paths),
+            generation,
+            eviction_reason(client_context),
+        ))
+    }
+
     /// Whether the daemon has committed to exit. Nothing registers after this, and evictions under
     /// way leave their proxies to exit with the daemon.
     pub fn exiting(&self) -> bool {
@@ -2609,8 +2750,7 @@ impl DaemonStateData {
         Ok(self.tenants.evict_generation_impl(
             &TenantKey::from_tenant_paths(&paths),
             Some(generation),
-            recovery_allowed,
-            "proxy-loss",
+            EvictionCause::ProxyLoss { recovery_allowed },
         ))
     }
 

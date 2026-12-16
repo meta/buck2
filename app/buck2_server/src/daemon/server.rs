@@ -41,6 +41,7 @@ use buck2_certs::validate::validate_certs;
 use buck2_cli_proto::daemon_api_server::*;
 use buck2_cli_proto::*;
 use buck2_common::buckd_connection::BUCK_AUTH_TOKEN_HEADER;
+use buck2_common::buckd_connection::BUCK_DAEMON_EXITING_HEADER;
 use buck2_common::cancellation::CancellationScope;
 use buck2_common::ignores::ignore_set::IgnoreSet;
 use buck2_common::init::DaemonStartupConfig;
@@ -131,6 +132,7 @@ use tonic::Code;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::metadata::MetadataValue;
 use tonic::service::Interceptor;
 use tonic::service::InterceptorLayer;
 
@@ -148,6 +150,8 @@ use crate::daemon::multi_event_stream::MultiEventStream;
 use crate::daemon::server_allocative::spawn_allocative;
 use crate::daemon::state::DaemonState;
 use crate::daemon::state::Registrant;
+use crate::daemon::state::RegistrationFailure;
+use crate::daemon::state::ReservationFailure;
 use crate::daemon::state::TenantEviction;
 use crate::daemon::state::TenantReservation;
 use crate::file_status::file_status_command;
@@ -289,7 +293,7 @@ struct DaemonShuttingDown(buck2_data::DaemonShutdown);
 
 impl From<DaemonShuttingDown> for Status {
     fn from(error: DaemonShuttingDown) -> Self {
-        Status::failed_precondition(error.to_string())
+        exiting_status(error.to_string())
     }
 }
 
@@ -558,6 +562,52 @@ impl Drop for PendingRegistration {
     }
 }
 
+/// Why one registration of a tenant generation did not complete.
+enum Registration {
+    /// The daemon evicted the generation on its proxy's loss; the tenant is fine.
+    Evicted(buck2_error::Error),
+    Failed(Status),
+}
+
+impl From<Status> for Registration {
+    fn from(status: Status) -> Self {
+        Self::Failed(status)
+    }
+}
+
+impl From<RegistrationFailure> for Registration {
+    fn from(failure: RegistrationFailure) -> Self {
+        match failure {
+            RegistrationFailure::Evicted(error) => Self::Evicted(error),
+            RegistrationFailure::Failed(error) => {
+                Self::Failed(Status::failed_precondition(format!("{error:#}")))
+            }
+        }
+    }
+}
+
+/// The status for a failed reservation. A refusal because the daemon has committed to exit says so,
+/// so the client can wait for the daemon to be gone and start its own.
+fn registry_status(failure: ReservationFailure) -> Status {
+    let exiting = matches!(failure, ReservationFailure::Exiting);
+    let message = format!("{:#}", failure.into_error());
+    if exiting {
+        exiting_status(message)
+    } else {
+        Status::failed_precondition(message)
+    }
+}
+
+/// The status of a request refused because the daemon has committed to exit; see
+/// `BUCK_DAEMON_EXITING_HEADER`.
+fn exiting_status(message: String) -> Status {
+    let mut status = Status::failed_precondition(message);
+    status
+        .metadata_mut()
+        .insert(BUCK_DAEMON_EXITING_HEADER, MetadataValue::from_static("1"));
+    status
+}
+
 impl DaemonShutdown {
     /// Starts the shutdown the registry decides on; see `DaemonStateData::on_exit_committed`.
     pub(crate) fn start_after_final_tenant_eviction(&self) {
@@ -624,20 +674,54 @@ impl BuckdServer {
     /// published before the tenant initializes, so that a `kill` that arrives during
     /// initialization reaches the tenant through the proxy as it does afterwards. Returns the
     /// generation and the proxy's connection record.
+    ///
+    /// A generation evicted on its proxy's loss while it registered says nothing against the
+    /// tenant: it is registered again, once, with a fresh generation. A second such eviction is
+    /// reported, so a tenant evicted on every registration is noticed. An eviction a `kill` or
+    /// `clean` asked for fails the registration, since it meant to stop the command.
     async fn register_tenant_with_proxy(
         &self,
         context: &ClientContext,
         reject_materializer_state: Option<SqliteIdentity>,
-        reservation: Option<TenantReservation>,
+        mut reservation: Option<TenantReservation>,
     ) -> Result<(u64, DaemonProcessInfo), Status> {
+        let mut first = None;
+        loop {
+            let error = match self
+                .register_tenant_generation(
+                    context,
+                    reject_materializer_state.clone(),
+                    reservation.take(),
+                )
+                .await
+            {
+                Ok(registered) => return Ok(registered),
+                Err(Registration::Failed(status)) => return Err(status),
+                Err(Registration::Evicted(error)) => error,
+            };
+            self.check_if_accepting_requests()?;
+            if let Some(first) = first {
+                return Err(Status::failed_precondition(format!(
+                    "Tenant was evicted during two registrations in a row: {error:#}; the first: {first:#}"
+                )));
+            }
+            tracing::info!("Registering again after an eviction by proxy loss: {error:#}");
+            first = Some(error);
+        }
+    }
+
+    async fn register_tenant_generation(
+        &self,
+        context: &ClientContext,
+        reject_materializer_state: Option<SqliteIdentity>,
+        reservation: Option<TenantReservation>,
+    ) -> Result<(u64, DaemonProcessInfo), Registration> {
         let data = self.0.daemon_state.data().clone();
         let reservation = match reservation {
             Some(reservation) => reservation,
             None => data
                 .reserve_tenant_for_client_context(context)
-                .map_err(|failure| {
-                    Status::failed_precondition(format!("{:#}", failure.into_error()))
-                })?,
+                .map_err(registry_status)?,
         };
         let generation = reservation.generation();
         let mut pending = PendingRegistration {
@@ -665,25 +749,59 @@ impl BuckdServer {
                 pending.disarm();
                 self.evict_failed_registration(context, generation, false)
                     .await;
-                return Err(Status::internal(format!(
-                    "Launching tenant proxy: {error:#}"
-                )));
+                return Err(Status::internal(format!("Launching tenant proxy: {error:#}")).into());
             }
         };
+        let proxy_lost = reservation.proxy_lost();
         match data
             .register_reserved_tenant(reservation, reject_materializer_state)
             .await
         {
             Ok(generation) => {
                 pending.disarm();
+                // Read after the registrant has left; see `TenantReservation::proxy_lost`. The lost
+                // proxy is gone, so there is none to retire.
+                if proxy_lost.load(Ordering::SeqCst) {
+                    self.evict_failed_registration(context, generation, false)
+                        .await;
+                    let error = buck2_error!(
+                        ErrorTag::Environment,
+                        "Tenant proxy was lost as the registration completed"
+                    );
+                    return Err(Self::unless_client_evicted(
+                        RegistrationFailure::Evicted(error),
+                        &proxy_lost,
+                    ));
+                }
                 Ok((generation, published))
             }
-            Err(error) => {
+            Err(failure) => {
                 pending.disarm();
-                self.evict_failed_registration(context, generation, true)
+                let proxy_remains = matches!(failure, RegistrationFailure::Failed(_));
+                self.evict_failed_registration(context, generation, proxy_remains)
                     .await;
-                Err(Status::failed_precondition(format!("{error:#}")))
+                Err(Self::unless_client_evicted(failure, &proxy_lost))
             }
+        }
+    }
+
+    /// The failure of a registration overtaken by proxy loss, once the eviction completed. If a
+    /// client's command joined the eviction meanwhile, it stands against the registration, which is
+    /// not made again.
+    fn unless_client_evicted(
+        failure: RegistrationFailure,
+        proxy_lost: &AtomicBool,
+    ) -> Registration {
+        match failure {
+            RegistrationFailure::Evicted(error) if !proxy_lost.load(Ordering::SeqCst) => {
+                RegistrationFailure::Failed(
+                    error.context(
+                        "Tenant was evicted by a client's command during its registration",
+                    ),
+                )
+                .into()
+            }
+            failure => failure.into(),
         }
     }
 
@@ -703,7 +821,7 @@ impl BuckdServer {
             .0
             .daemon_state
             .data()
-            .evict_tenant_generation(context, Some(generation))
+            .evict_failed_tenant_generation(context, generation)
         {
             Ok(Some(eviction)) => {
                 daemon_exits = self.exits_after(&eviction).await;
@@ -1448,7 +1566,18 @@ impl BuckdServer {
 
     /// Checks if the server is accepting requests.
     fn check_if_accepting_requests(&self) -> Result<(), DaemonShuttingDown> {
-        self.0.daemon_shutdown.check_not_triggered()
+        self.0.daemon_shutdown.check_not_triggered()?;
+        // The registry commits to exit before the shutdown is triggered, while its last eviction
+        // drains; a command that arrives in between is refused the same way.
+        if self.0.daemon_state.data().exiting() {
+            return Err(DaemonShuttingDown(buck2_data::DaemonShutdown {
+                reason: "The final tenant was evicted".to_owned(),
+                callers: Vec::new(),
+                error_tag: None,
+                restart_error: None,
+            }));
+        }
+        Ok(())
     }
 
     fn note_command_activity(&self, activity: DaemonActivity) {
@@ -2412,9 +2541,7 @@ impl DaemonApi for BuckdServer {
             {
                 let (eviction, reserved) = data
                     .replace_tenant_generation(&context, generation)
-                    .map_err(|failure| {
-                        Status::failed_precondition(format!("{:#}", failure.into_error()))
-                    })?;
+                    .map_err(registry_status)?;
                 if let Some(eviction) = eviction {
                     super::proxies::arm_tenant_eviction_watchdog(
                         &eviction,

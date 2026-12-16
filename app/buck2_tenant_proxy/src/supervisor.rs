@@ -40,7 +40,8 @@ use crate::registry::ProxyExit;
 use crate::registry::ProxyKey;
 use crate::registry::forget_retire;
 use crate::registry::take_recovery_budget;
-use crate::slot::legacy_lock;
+use crate::slot::SLOT_LOCK_WAIT;
+use crate::slot::lock_legacy_slot;
 use crate::slot::slot_files;
 use crate::slot::slot_matches;
 
@@ -155,7 +156,10 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
         "proxy-loss-eviction-start",
         "generation-retired",
     );
-    let recovery_candidate = requested_recovery && legacy_lock(&watched.directory).is_ok();
+    // A client holding the slot's lock is replacing the tenant, which rules recovery out. A
+    // launcher holds it only for a moment, which is waited out.
+    let recovery_candidate =
+        requested_recovery && lock_legacy_slot(&watched.directory, SLOT_LOCK_WAIT).is_ok();
     if requested_recovery && !recovery_candidate {
         record_proxy_event(
             &watched.spec,
@@ -194,9 +198,10 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
         return;
     }
     {
-        // Hold the lock only for the check that the slot still names this proxy, not
-        // across the replacement's launch.
-        let Ok(_lifecycle) = legacy_lock(&watched.directory) else {
+        // The lock covers only the check that the slot still names this proxy, not the
+        // replacement's launch. A launcher writing a spec holds it for a moment, which is
+        // waited out; a client holding it longer rules the recovery out.
+        let Ok(_lifecycle) = lock_legacy_slot(&watched.directory, SLOT_LOCK_WAIT) else {
             return;
         };
         if !slot_matches(&watched.spec, &watched.directory, watched.pid) {
@@ -220,7 +225,9 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
 /// Leaves the slot as a stopped daemon leaves it, empty rather than naming a dead process, when
 /// nothing replaces the lost proxy and the slot still names it.
 fn clear_slot_if_owned(watched: &Watched) {
-    if let Ok(_lifecycle) = legacy_lock(&watched.directory)
+    // A launcher writing a replacement's spec holds the lock for a moment. Waited out, so the lost
+    // proxy's record does not stay beside the replacement's spec.
+    if let Ok(_lifecycle) = lock_legacy_slot(&watched.directory, SLOT_LOCK_WAIT)
         && slot_matches(&watched.spec, &watched.directory, watched.pid)
     {
         remove_slot_files(watched);

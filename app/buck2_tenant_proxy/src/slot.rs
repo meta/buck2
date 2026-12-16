@@ -53,6 +53,11 @@ pub(crate) fn legacy_lock(directory: &DaemonDir) -> buck2_error::Result<File> {
     Ok(file)
 }
 
+/// How long the daemon's side waits for `buckd.lifecycle`. Enough for the supervisor's slot check
+/// or a launcher's spec write, which are what it contends with. A client holds the lock for longer,
+/// and the caller then goes ahead without it.
+pub(crate) const SLOT_LOCK_WAIT: Duration = Duration::from_secs(1);
+
 /// Takes `buckd.lifecycle`, waiting out a client that holds it for discovery or a kill.
 pub(crate) fn lock_legacy_slot(
     directory: &DaemonDir,

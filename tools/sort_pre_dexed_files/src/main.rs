@@ -40,6 +40,21 @@ use serde::de::Visitor;
 const ROOT_MODULE: &str = "dex";
 const DEX_REF_LIMIT: i64 = 65536;
 const CANARY_TYPE_REF_COUNT: i64 = 2;
+const DEFAULT_STABLE_SECONDARY_BUCKETS: usize = 64;
+const MIN_LIBS_FOR_STABLE_BUCKETS: usize = 256;
+const MIN_SHARDS_PER_STABLE_BUCKET: usize = 6;
+
+/// Deterministic 64-bit FNV-1a hash for stable target -> bucket assignment.
+fn stable_bucket_index(owner_target: &str, num_buckets: usize) -> usize {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in owner_target.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    (hash as usize) % num_buckets
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "sort_pre_dexed_files")]
@@ -64,6 +79,13 @@ struct Args {
     /// Whether to enable bootstrap dexes
     #[arg(long = "enable-bootstrap-dexes", default_value_t = false)]
     enable_bootstrap_dexes: bool,
+
+    /// Number of hash buckets for root-module secondary dex packing (1 = legacy sequential)
+    #[arg(
+        long = "stable-secondary-buckets",
+        default_value_t = DEFAULT_STABLE_SECONDARY_BUCKETS
+    )]
+    stable_secondary_buckets: usize,
 
     /// Output dex plan JSON file
     #[arg(long = "output", required = true)]
@@ -764,18 +786,107 @@ fn parse_module_graph(
     Ok((target_to_module, module_metadata))
 }
 
+/// Emits bucket groups layer-by-layer (all full base layers `0..min_depth` first, then
+/// sparse tail layers). Because secondary DEX numbering (`secondary-1..N.dex`) must remain
+/// contiguous without empty holes, full base layers stay index-invariant even when a bucket
+/// grows by a shard, while only the sparse tail layers absorb bucket-depth changes.
+fn interleave_bucket_groups<'a>(buckets: Vec<GroupAccumulator<'a>>) -> Vec<DexGroup<'a>> {
+    let total_groups: usize = buckets.iter().map(|b| b.groups.len()).sum();
+    let max_layers = buckets.iter().map(|b| b.groups.len()).max().unwrap_or(0);
+    let mut bucket_iters: Vec<std::vec::IntoIter<DexGroup<'a>>> =
+        buckets.into_iter().map(|b| b.groups.into_iter()).collect();
+    let mut out = Vec::with_capacity(total_groups);
+    for _ in 0..max_layers {
+        for iter in &mut bucket_iters {
+            if let Some(group) = iter.next() {
+                out.push(group);
+            }
+        }
+    }
+    out
+}
+
 fn sort_pre_dexed_files<'a>(
     mut filter_dex_data: FxHashMap<Cow<'a, str>, FilterDexInfo<'a>>,
     lib_metadata: &'a IndexMap<Cow<'a, str>, Cow<'a, str>>,
     target_to_module: &'a FxHashMap<String, String>,
     weight_limit: i64,
     enable_bootstrap_dexes: bool,
+    stable_secondary_buckets: usize,
 ) -> anyhow::Result<IndexMap<&'a str, ModuleAccumulators<'a>>> {
     let mut sorted_inputs: IndexMap<&'a str, ModuleAccumulators<'a>> = IndexMap::new();
     let primary_limit = if enable_bootstrap_dexes {
         Some(weight_limit)
     } else {
         None
+    };
+
+    let (root_lib_count, estimated_root_secondary_shards) = if stable_secondary_buckets > 1 {
+        let mut count = 0usize;
+        let mut total_weight = 0i64;
+        let mut total_method_refs = 0i64;
+        let mut total_field_refs = 0i64;
+        let mut total_type_refs = 0i64;
+        for (id, target) in lib_metadata {
+            let Some(info) = filter_dex_data.get(id.as_ref()) else {
+                continue;
+            };
+            let is_root = target_to_module
+                .get(target.as_ref())
+                .map(String::as_str)
+                .unwrap_or(ROOT_MODULE)
+                == ROOT_MODULE;
+            if !is_root {
+                continue;
+            }
+            count += 1;
+            if let Some(units) = &info.dex_units {
+                for unit in units {
+                    if !unit.primary {
+                        total_weight = total_weight.saturating_add(unit.weight_estimate.max(0));
+                        total_method_refs =
+                            total_method_refs.saturating_add(unit.method_ref_count.max(0));
+                        total_field_refs =
+                            total_field_refs.saturating_add(unit.field_ref_count.max(0));
+                        total_type_refs =
+                            total_type_refs.saturating_add(unit.type_ref_count.max(0));
+                    }
+                }
+            } else if !info.secondary_dex_class_names.is_empty() {
+                total_weight = total_weight
+                    .saturating_add(info.weight_estimate.parse::<i64>().unwrap_or(0).max(0));
+                total_method_refs = total_method_refs
+                    .saturating_add(info.method_ref_count.parse::<i64>().unwrap_or(0).max(0));
+                total_field_refs = total_field_refs
+                    .saturating_add(info.field_ref_count.parse::<i64>().unwrap_or(0).max(0));
+                total_type_refs = total_type_refs
+                    .saturating_add(info.type_ref_count.parse::<i64>().unwrap_or(0).max(0));
+            }
+        }
+        let type_budget = (DEX_REF_LIMIT - CANARY_TYPE_REF_COUNT).max(1);
+        let by_weight = if weight_limit > 0 {
+            total_weight / weight_limit
+        } else {
+            0
+        };
+        let estimated = by_weight
+            .max(total_method_refs / DEX_REF_LIMIT)
+            .max(total_field_refs / DEX_REF_LIMIT)
+            .max(total_type_refs / type_budget);
+        (count, estimated)
+    } else {
+        (0, 0)
+    };
+    let min_shards = (stable_secondary_buckets.saturating_mul(MIN_SHARDS_PER_STABLE_BUCKET)) as i64;
+    let use_stable_buckets = stable_secondary_buckets > 1
+        && root_lib_count >= MIN_LIBS_FOR_STABLE_BUCKETS
+        && estimated_root_secondary_shards >= min_shards;
+    let mut root_secondary_buckets: Vec<GroupAccumulator<'a>> = if use_stable_buckets {
+        (0..stable_secondary_buckets)
+            .map(|_| GroupAccumulator::default())
+            .collect()
+    } else {
+        Vec::new()
     };
 
     for (identifier, owner_target) in lib_metadata {
@@ -793,6 +904,13 @@ fn sort_pre_dexed_files<'a>(
             .entry(module)
             .or_insert_with(ModuleAccumulators::default);
 
+        let secondary_target = if is_root && use_stable_buckets {
+            let bucket = stable_bucket_index(owner_target.as_ref(), stable_secondary_buckets);
+            &mut root_secondary_buckets[bucket]
+        } else {
+            &mut acc.secondary
+        };
+
         if let Some(units) = filter_info.dex_units {
             let mut primary_units = Vec::new();
             let mut secondary_units = Vec::new();
@@ -809,7 +927,7 @@ fn sort_pre_dexed_files<'a>(
             }
             acc.primary
                 .organize_dex_units(id_str, primary_units, primary_limit, 0)?;
-            acc.secondary.organize_dex_units(
+            secondary_target.organize_dex_units(
                 id_str,
                 secondary_units,
                 Some(weight_limit),
@@ -861,7 +979,7 @@ fn sort_pre_dexed_files<'a>(
             &filter_info.class_ref_counts,
             0,
         );
-        acc.secondary.organize_lib(
+        secondary_target.organize_lib(
             id_str,
             weight_estimate,
             secondary_dex_class_names,
@@ -872,6 +990,12 @@ fn sort_pre_dexed_files<'a>(
             &filter_info.class_ref_counts,
             CANARY_TYPE_REF_COUNT,
         );
+    }
+
+    if use_stable_buckets {
+        if let Some(root_acc) = sorted_inputs.get_mut(ROOT_MODULE) {
+            root_acc.secondary.groups = interleave_bucket_groups(root_secondary_buckets);
+        }
     }
 
     Ok(sorted_inputs)
@@ -959,6 +1083,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         &target_to_module,
         args.weight_limit,
         args.enable_bootstrap_dexes,
+        args.stable_secondary_buckets.max(1),
     )?;
 
     let serialized_modules: Vec<(&str, Vec<Vec<u8>>, Vec<Vec<u8>>)> = pool.install(|| {
@@ -1081,7 +1206,8 @@ mod tests {
         meta.insert(Cow::Borrowed("lib1"), Cow::Borrowed("//t:lib1"));
         let t2m = FxHashMap::default();
 
-        let sorted = sort_pre_dexed_files(filter, &meta, &t2m, 1000, false).expect("sort failed");
+        let sorted =
+            sort_pre_dexed_files(filter, &meta, &t2m, 1000, false, 1).expect("sort failed");
         let root = &sorted[ROOT_MODULE];
         assert_eq!(root.primary.groups.len(), 1);
         assert_eq!(root.secondary.groups.len(), 2);
@@ -1114,7 +1240,7 @@ mod tests {
         let mut meta = IndexMap::new();
         meta.insert(Cow::Borrowed("lib1"), Cow::Borrowed("//t:lib1"));
         let t2m = FxHashMap::default();
-        let err = sort_pre_dexed_files(filter, &meta, &t2m, 1000, false).unwrap_err();
+        let err = sort_pre_dexed_files(filter, &meta, &t2m, 1000, false, 1).unwrap_err();
         assert!(err.to_string().contains("method_ref_count"));
     }
 
@@ -1140,7 +1266,8 @@ mod tests {
         let mut meta = IndexMap::new();
         meta.insert(Cow::Borrowed("lib1"), Cow::Borrowed("//t:lib1"));
         let t2m = FxHashMap::default();
-        let sorted = sort_pre_dexed_files(filter, &meta, &t2m, 10000, false).expect("sort failed");
+        let sorted =
+            sort_pre_dexed_files(filter, &meta, &t2m, 10000, false, 1).expect("sort failed");
         assert_eq!(sorted[ROOT_MODULE].secondary.groups.len(), 2);
     }
 
@@ -1168,7 +1295,8 @@ mod tests {
         let mut t2m = FxHashMap::default();
         t2m.insert("//t:lib1".to_owned(), "voltron_mod".to_owned());
 
-        let sorted = sort_pre_dexed_files(filter, &meta, &t2m, 10000, false).expect("sort failed");
+        let sorted =
+            sort_pre_dexed_files(filter, &meta, &t2m, 10000, false, 1).expect("sort failed");
         let mod_acc = &sorted["voltron_mod"];
         assert!(mod_acc.primary.groups.is_empty());
         assert_eq!(mod_acc.secondary.groups.len(), 1);
@@ -1430,8 +1558,15 @@ mod tests {
         meta.insert(Cow::Borrowed("mc"), Cow::Borrowed("//apps:mc"));
         let t2m = FxHashMap::default();
 
-        let sorted = sort_pre_dexed_files(filter, &meta, &t2m, 5_242_880, false)
-            .expect("mobileconfig fixture sort failed");
+        let sorted = sort_pre_dexed_files(
+            filter,
+            &meta,
+            &t2m,
+            5_242_880,
+            false,
+            DEFAULT_STABLE_SECONDARY_BUCKETS,
+        )
+        .expect("mobileconfig fixture sort failed");
         let groups: Vec<Vec<String>> = sorted[ROOT_MODULE]
             .secondary
             .groups
@@ -1465,5 +1600,182 @@ mod tests {
             vec![[135, 6807, 148], [55, 49155, 61], [2, 16405, 4]],
             "per-group ref counts must match mobileconfig_definition_lib_ref_count.json"
         );
+    }
+
+    #[test]
+    fn test_stable_buckets_isolate_single_library_edit() {
+        let num_libs = 1024usize;
+        let ids: Vec<String> = (0..num_libs).map(|i| format!("lib_{i}")).collect();
+        let targets: Vec<String> = (0..num_libs)
+            .map(|i| format!("//app/pkg_{i}:lib_{i}"))
+            .collect();
+        let classes: Vec<String> = (0..num_libs)
+            .map(|i| format!("com/pkg/C{i}.class"))
+            .collect();
+        let extra_class = "com/pkg/CExtra.class".to_owned();
+
+        let make_run = |edit_idx: Option<usize>, buckets: usize| -> Vec<Vec<String>> {
+            let mut filter = FxHashMap::default();
+            let mut meta = IndexMap::new();
+            for i in 0..num_libs {
+                let w = 180 + ((i as i64 * 73) % 140);
+                let mut units = vec![unit(w, 10, 10, 10, false, &[classes[i].as_str()])];
+                if edit_idx == Some(i) {
+                    units.push(unit(50, 10, 10, 10, false, &[extra_class.as_str()]));
+                }
+                filter.insert(
+                    Cow::Borrowed(ids[i].as_str()),
+                    FilterDexInfo {
+                        dex_units: Some(units),
+                        primary_dex_class_names: vec![],
+                        secondary_dex_class_names: vec![],
+                        weight_estimate: Cow::Borrowed(""),
+                        method_ref_count: Cow::Borrowed(""),
+                        field_ref_count: Cow::Borrowed(""),
+                        type_ref_count: Cow::Borrowed(""),
+                        class_ref_counts: FxHashMap::default(),
+                    },
+                );
+                meta.insert(
+                    Cow::Borrowed(ids[i].as_str()),
+                    Cow::Borrowed(targets[i].as_str()),
+                );
+            }
+            let t2m = FxHashMap::default();
+            let sorted = sort_pre_dexed_files(filter, &meta, &t2m, 1000, false, buckets)
+                .expect("sort failed");
+            sorted[ROOT_MODULE]
+                .secondary
+                .groups
+                .iter()
+                .map(|g| {
+                    g.iter()
+                        .flat_map(|e| e.class_names.iter().map(|c| c.to_string()))
+                        .collect()
+                })
+                .collect()
+        };
+
+        let seq_base = make_run(None, 1);
+        let stab_base = make_run(None, 16);
+
+        // Every original class must appear in exactly one group.
+        let mut all_classes: Vec<String> = stab_base.iter().flatten().cloned().collect();
+        all_classes.sort();
+        let mut expected = classes.clone();
+        expected.sort();
+        assert_eq!(all_classes, expected);
+
+        let diff_count = |a: &[Vec<String>], b: &[Vec<String>]| -> usize {
+            a.iter().zip(b.iter()).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len())
+        };
+
+        let mut seq_total = 0usize;
+        let mut stab_total = 0usize;
+        for edit_idx in [10, 50, 100, 150, 200, 250, 300, 350] {
+            seq_total += diff_count(&seq_base, &make_run(Some(edit_idx), 1));
+            stab_total += diff_count(&stab_base, &make_run(Some(edit_idx), 16));
+        }
+
+        assert!(
+            stab_total * 5 < seq_total,
+            "expected bucketed packing to cut invalidated shards >5x (seq_total={seq_total}, stab_total={stab_total})"
+        );
+    }
+
+    #[test]
+    fn test_stable_buckets_threshold_counts_root_module_only() {
+        let voltron_libs = 300usize;
+        let root_libs = 20usize;
+        let total = voltron_libs + root_libs;
+        let ids: Vec<String> = (0..total).map(|i| format!("lib_{i}")).collect();
+        let targets: Vec<String> = (0..total).map(|i| format!("//app:lib_{i}")).collect();
+        let classes: Vec<String> = (0..total).map(|i| format!("com/pkg/C{i}.class")).collect();
+
+        let mut filter = FxHashMap::default();
+        let mut meta = IndexMap::new();
+        let mut t2m = FxHashMap::default();
+        for i in 0..total {
+            filter.insert(
+                Cow::Borrowed(ids[i].as_str()),
+                FilterDexInfo {
+                    dex_units: Some(vec![unit(10, 5, 5, 5, false, &[classes[i].as_str()])]),
+                    primary_dex_class_names: vec![],
+                    secondary_dex_class_names: vec![],
+                    weight_estimate: Cow::Borrowed(""),
+                    method_ref_count: Cow::Borrowed(""),
+                    field_ref_count: Cow::Borrowed(""),
+                    type_ref_count: Cow::Borrowed(""),
+                    class_ref_counts: FxHashMap::default(),
+                },
+            );
+            meta.insert(
+                Cow::Borrowed(ids[i].as_str()),
+                Cow::Borrowed(targets[i].as_str()),
+            );
+            if i < voltron_libs {
+                t2m.insert(targets[i].clone(), "voltron_mod".to_owned());
+            }
+        }
+
+        let sorted = sort_pre_dexed_files(
+            filter,
+            &meta,
+            &t2m,
+            10000,
+            false,
+            DEFAULT_STABLE_SECONDARY_BUCKETS,
+        )
+        .expect("sort failed");
+        // Only 20 tiny root libs (< 256 threshold): must pack into 1 root secondary dex,
+        // not fragment across ~20 buckets.
+        assert_eq!(sorted[ROOT_MODULE].secondary.groups.len(), 1);
+    }
+
+    #[test]
+    fn test_stable_buckets_skipped_for_many_small_root_libs() {
+        // 300 small root libs that sequentially fit in 4 secondary dexes (75 libs/dex).
+        // Default 64-way bucketing must stay disabled so mid-size apps do not fragment
+        // into ~60 underfilled dexes.
+        let num_libs = 300usize;
+        let ids: Vec<String> = (0..num_libs).map(|i| format!("lib_{i}")).collect();
+        let targets: Vec<String> = (0..num_libs).map(|i| format!("//app:lib_{i}")).collect();
+        let classes: Vec<String> = (0..num_libs)
+            .map(|i| format!("com/pkg/C{i}.class"))
+            .collect();
+
+        let mut filter = FxHashMap::default();
+        let mut meta = IndexMap::new();
+        for i in 0..num_libs {
+            filter.insert(
+                Cow::Borrowed(ids[i].as_str()),
+                FilterDexInfo {
+                    dex_units: Some(vec![unit(10, 5, 5, 5, false, &[classes[i].as_str()])]),
+                    primary_dex_class_names: vec![],
+                    secondary_dex_class_names: vec![],
+                    weight_estimate: Cow::Borrowed(""),
+                    method_ref_count: Cow::Borrowed(""),
+                    field_ref_count: Cow::Borrowed(""),
+                    type_ref_count: Cow::Borrowed(""),
+                    class_ref_counts: FxHashMap::default(),
+                },
+            );
+            meta.insert(
+                Cow::Borrowed(ids[i].as_str()),
+                Cow::Borrowed(targets[i].as_str()),
+            );
+        }
+
+        let t2m = FxHashMap::default();
+        let sorted = sort_pre_dexed_files(
+            filter,
+            &meta,
+            &t2m,
+            750,
+            false,
+            DEFAULT_STABLE_SECONDARY_BUCKETS,
+        )
+        .expect("sort failed");
+        assert_eq!(sorted[ROOT_MODULE].secondary.groups.len(), 4);
     }
 }

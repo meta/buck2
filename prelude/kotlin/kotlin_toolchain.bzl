@@ -108,6 +108,12 @@ KotlinToolchainInfo = provider(
         "track_files_which_skipped_compilation": provider_field(bool, default = False),
         "typechecker_cli": provider_field(typing.Any, default = None),
         "typechecker_enabled": provider_field(bool, default = False),
+        # The standalone Ksp2Runner (`DefaultInfo` jar), the `JvmLauncherRuntimeInfo` that starts it and an optional
+        # `JvmAotCacheInfo` for the `[typecheck]` subtarget's own full-mode KSP2 action. Without a runner or a launcher
+        # runtime, `[typecheck]` reads KSP output from the library compile instead.
+        "typechecker_ksp2_aot_cache": provider_field(typing.Any, default = None),
+        "typechecker_ksp2_launcher_runtime": provider_field(typing.Any, default = None),
+        "typechecker_ksp2_runner": provider_field(typing.Any, default = None),
         "typechecker_wrapper": provider_field(typing.Any, default = None),
     },
 )

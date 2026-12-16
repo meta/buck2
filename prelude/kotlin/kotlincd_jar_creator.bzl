@@ -735,6 +735,15 @@ def _ksp_options(
                     options.extend(sampled_options)
     return options
 
+def library_ksp_options(kotlin_toolchain: KotlinToolchainInfo, annotation_processor_properties: AnnotationProcessorProperties, label: Label) -> list[str]:
+    """The `option=value` KSP options that the library action of `label` gives KSP2 (`libraryKspOptions`)."""
+    return _ksp_options(
+        kotlin_toolchain.library_ksp_options,
+        annotation_processor_properties,
+        qualified_name = base_qualified_name(label),
+        sampled_by_processor = kotlin_toolchain.sampled_library_ksp_options,
+    )
+
 def _command_builder(
     label: Label,
     srcs: list[Artifact],

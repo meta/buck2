@@ -183,6 +183,74 @@ class Ksp2RunnerTest {
   }
 
   @Test
+  fun fullModeWritesGeneratedSourcesDirMatchingZip() {
+    val root = tempFolder.newFolder("full")
+    val srcFile =
+        File(root, "Sample.kt").apply {
+          writeText("package com.example\nclass Sample\n")
+        }
+    val processorJar = buildTestProcessorJar(File(root, "processor.jar"), withShortcut = false)
+    fun listFile(name: String, vararg lines: String): File =
+        File(root, name).apply { writeText(lines.joinToString("") { "$it\n" }) }
+    val generatedZip = File(root, "out/generated.src.zip")
+    val generatedDir = File(root, "out/generated_sources")
+    val workDir = File(root, "work").apply { mkdirs() }
+
+    val rc =
+        Ksp2Runner.execute(
+            arrayOf(
+                "--module_name",
+                "com.example.test",
+                "--language_version",
+                "2.4",
+                "--sources",
+                listFile("sources.txt", srcFile.absolutePath).absolutePath,
+                "--classpath",
+                listFile("classpath.txt").absolutePath,
+                "--processor_classpath",
+                listFile("proc_cp.txt", processorJar.absolutePath).absolutePath,
+                "--processor_names",
+                listFile(
+                    "proc_names.txt",
+                    "KSP:com.facebook.metagen.processor.kspmetagen.MetagenKspProcessorProvider",
+                )
+                    .absolutePath,
+                "--ap_options",
+                listFile("ap_options.txt", "keep.opt=keep_val").absolutePath,
+                "--generated_sources_zip",
+                generatedZip.absolutePath,
+                "--generated_sources_dir",
+                generatedDir.absolutePath,
+                "--classes_and_resources_output",
+                File(root, "out/classes_and_resources").absolutePath,
+                "--no_jdk",
+            ),
+            workDir,
+        )
+
+    assertEquals(0, rc)
+    val dirEntries =
+        generatedDir
+            .walkTopDown()
+            .filter { it.isFile }
+            .associate {
+              it.relativeTo(generatedDir).invariantSeparatorsPath to
+                  it.readText(StandardCharsets.UTF_8)
+            }
+    assertEquals(readZipEntries(generatedZip), dirEntries)
+    assertEquals(
+        setOf("com/example/Generated.kt", "com/example/GeneratedJava.java"),
+        dirEntries.keys,
+    )
+    val generatedKt = dirEntries.getValue("com/example/Generated.kt")
+    assertTrue(
+        "full mode must not set generating_abi: $generatedKt",
+        "generating_abi=null" in generatedKt,
+    )
+    assertTrue("should preserve ap_options: $generatedKt", "keep.opt=keep_val" in generatedKt)
+  }
+
+  @Test
   fun skipsKsp2WhenInertShortcutAnswersOnRemoteExecution() {
     val root = tempFolder.newFolder("shortcut")
     val srcFile = File(root, "Empty.kt").apply { writeText("package com.example\n") }

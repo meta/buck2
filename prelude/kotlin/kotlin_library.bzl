@@ -44,6 +44,7 @@ load(
     "AnnotationProcessorProperties",
     "create_annotation_processor_properties",
     "create_ksp_annotation_processor_properties",
+    "is_ksp_processor",
 )
 load("@prelude//java/plugins:java_plugin.bzl", "create_plugin_params")
 load("@prelude//java/utils:java_more_utils.bzl", "get_path_separator_for_exec_os")
@@ -57,13 +58,14 @@ load(
     "get_java_version_attributes",
 )
 load("@prelude//jvm:attrs.bzl", "jvm_common", "min_sdk_version", "pre_dex_desugar_classpath_view")
+load("@prelude//jvm:launcher_runtime.bzl", "KSP2_RUNNER_JVM_ARGS", "KSP2_RUNNER_MAIN_CLASS", "jvm_tool_command")
 load("@prelude//jvm:nullsafe.bzl", "get_nullsafe_info")
 load(
     "@prelude//kotlin:kotlin_toolchain.bzl",
     "KotlinToolchainInfo",
 )
 load("@prelude//kotlin:kotlin_utils.bzl", "get_friend_paths", "get_kotlinc_compatible_target", "kotlinc_arg_text")
-load("@prelude//kotlin:kotlincd_jar_creator.bzl", "create_jar_artifact_kotlincd")
+load("@prelude//kotlin:kotlincd_jar_creator.bzl", "create_jar_artifact_kotlincd", "ksp2_jvm_default_mode", "library_ksp_options")
 load("@prelude//utils:argfile.bzl", "at_argfile")
 load("@prelude//utils:expect.bzl", "expect")
 load("@prelude//utils:lazy.bzl", "lazy")
@@ -854,10 +856,40 @@ def _typecheck_subtarget(
     has_plugins = bool(ctx.attrs.kotlin_compiler_plugins) or has_processors
 
     # Of what kotlincd generates, only annotation processor output is compiler
-    # input; compiler plugins run inside kotlinc. Without processors there is
-    # nothing generated to check, and an input on the generated-sources dir
-    # would only make this action wait for kotlincd.
-    checked_generated_sources = generated_sources if has_processors else []
+    # input; compiler plugins run inside kotlinc. kotlincd runs KSP processors
+    # with KSP2 and every other processor that is not `runs_on_java_only`
+    # through kapt, both before kotlinc; javac runs `runs_on_java_only`
+    # processors after kotlinc, so Kotlin sources cannot reference their output.
+    # KSP output comes from this subtarget's own `typecheck_ksp` action, so a
+    # body error fails only kotlinc and not the inputs of this check. kapt
+    # output, which KSP2 also reads, still comes from the library compile.
+    all_processors = annotation_processor_properties.annotation_processors + ksp_annotation_processor_properties.annotation_processors
+    ksp_processors = [ap for ap in all_processors if is_ksp_processor(ap)]
+    runs_kapt = lazy.is_any(lambda ap: not is_ksp_processor(ap) and not ap.runs_on_java_only, all_processors)
+    typecheck_ksp_outputs = None
+    if ksp_processors and not runs_kapt:
+        typecheck_ksp_outputs = _typecheck_ksp(
+            ctx,
+            kotlin_toolchain,
+            srcs,
+            ksp_processors,
+            AnnotationProcessorProperties(
+                annotation_processors = all_processors,
+                annotation_processor_params = annotation_processor_properties.annotation_processor_params,
+            ),
+            cmd_args(
+                compiling_deps_tset.project_as_args("args_for_compiling", ordering = "topological") if compiling_deps_tset else [],
+                bootclasspath_entries,
+            ),
+            friend_jars,
+            target_level,
+        )
+    if typecheck_ksp_outputs:
+        checked_generated_sources = [typecheck_ksp_outputs.generated_sources_dir]
+    elif runs_kapt or ksp_processors:
+        checked_generated_sources = generated_sources
+    else:
+        checked_generated_sources = []
 
     # kotlinc matches a flag on the exact text of its argument, so each
     # decision below reads an element's text as kotlinc receives it. A
@@ -942,9 +974,109 @@ def _typecheck_subtarget(
         args.add(["--jdk-base", jdk_base_jar])
     hidden = cmd_args([compiling_classpath, kt_srcs, zip_srcs, java_srcs, checked_generated_sources, classpath_file])
     ctx.actions.run(cmd_args(args, hidden = hidden), category = "typecheck")
-    return extra_sub_targets | {
+    extra_sub_targets = extra_sub_targets | {
         "typecheck": [DefaultInfo(default_output = report)],
     }
+    if typecheck_ksp_outputs:
+        extra_sub_targets = extra_sub_targets | {
+            "typecheck_ksp": [DefaultInfo(default_output = typecheck_ksp_outputs.generated_sources_zip)],
+        }
+    return extra_sub_targets
+
+_TypecheckKspOutputs = record(
+    generated_sources_dir = Artifact,
+    generated_sources_zip = Artifact,
+)
+
+def _typecheck_ksp(
+    ctx: AnalysisContext,
+    kotlin_toolchain: KotlinToolchainInfo,
+    srcs: list[Artifact],
+    ksp_processors: list,
+    annotation_processor_properties: AnnotationProcessorProperties,
+    classpath: cmd_args,
+    friend_jars: list[Artifact],
+    target_level: int,
+) -> _TypecheckKspOutputs | None:
+    """
+    Runs every KSP processor of the target with the standalone Ksp2Runner as
+    kotlincd's library compile runs them (`KspStepsBuilder` and `Ksp2Step`):
+    the same sources, classpath, friends, processor options and library KSP
+    options, without source-only ABI options. Returns None when the toolchain
+    has no runner or launcher runtime.
+    """
+    runner = kotlin_toolchain.typechecker_ksp2_runner
+    launcher_runtime = kotlin_toolchain.typechecker_ksp2_launcher_runtime
+    if runner == None or launcher_runtime == None:
+        return None
+
+    def write_lines(name, lines):
+        return ctx.actions.write("typecheck_ksp/" + name, lines, allow_args = True, has_content_based_path = False)
+
+    sources_file, _ = write_lines("sources.txt", srcs)
+    classpath_file, _ = write_lines("classpath.txt", classpath)
+    friends_file, _ = write_lines("friends.txt", friend_jars)
+    processor_classpath = cmd_args([ap.deps.project_as_args("full_jar_args") for ap in ksp_processors if ap.deps])
+    processor_classpath_file, _ = write_lines("processor_classpath.txt", processor_classpath)
+    processor_names_file, _ = write_lines("processor_names.txt", [name for ap in ksp_processors for name in ap.processors])
+
+    # kotlincd gives KSP2 the processor parameters as a sorted set.
+    ap_options_file, _ = write_lines("ap_options.txt", sorted({param: None for param in annotation_processor_properties.annotation_processor_params}.keys()))
+    ksp_options_file, _ = write_lines("ksp_options.txt", library_ksp_options(kotlin_toolchain, annotation_processor_properties, ctx.label))
+
+    generated_sources_zip = ctx.actions.declare_output("typecheck_ksp/generated.src.zip")
+    generated_sources_dir = ctx.actions.declare_output("typecheck_ksp/generated_sources", dir = True)
+    classes_and_resources = ctx.actions.declare_output("typecheck_ksp/classes_and_resources", dir = True)
+    command, env = jvm_tool_command(
+        launcher_runtime = launcher_runtime,
+        tool_jar = runner[DefaultInfo].default_outputs[0],
+        main_class = KSP2_RUNNER_MAIN_CLASS,
+        jvm_args = KSP2_RUNNER_JVM_ARGS,
+        aot_cache = kotlin_toolchain.typechecker_ksp2_aot_cache,
+    )
+    command.add(
+        "--module_name",
+        ctx.label.package.replace("/", ".") + "." + ctx.label.name,
+        "--jvm_target",
+        get_kotlinc_compatible_target(str(target_level)),
+        "--language_version",
+        get_language_version(ctx),
+        "--jvm_default_mode",
+        ksp2_jvm_default_mode(ctx.attrs.extra_kotlinc_arguments or []),
+        "--sources",
+        sources_file,
+        "--classpath",
+        classpath_file,
+        "--friends",
+        friends_file,
+        "--processor_classpath",
+        processor_classpath_file,
+        "--processor_names",
+        processor_names_file,
+        "--ap_options",
+        ap_options_file,
+        "--ksp_options",
+        ksp_options_file,
+        "--generated_sources_zip",
+        generated_sources_zip.as_output(),
+        "--generated_sources_dir",
+        generated_sources_dir.as_output(),
+        "--classes_and_resources_output",
+        classes_and_resources.as_output(),
+    )
+
+    # kotlincd sets KSP2's JDK home only from `java_binary_for_kotlincd`.
+    if kotlin_toolchain.java_binary_for_kotlincd == None:
+        command.add("--no_jdk")
+    ctx.actions.run(
+        cmd_args(command, hidden = [srcs, classpath, friend_jars, processor_classpath]),
+        env = env,
+        category = "typecheck_ksp",
+    )
+    return _TypecheckKspOutputs(
+        generated_sources_dir = generated_sources_dir,
+        generated_sources_zip = generated_sources_zip,
+    )
 
 kotlin_library = prelude_rule(
     name = "kotlin_library",

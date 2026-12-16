@@ -33,8 +33,9 @@ import kotlin.system.exitProcess
 /**
  * Runs KSP2 as a standalone JVM process without loading `kotlinc`, matching `kotlincd`'s `Ksp2Step`
  * and `KspStepsBuilder` configuration. Writes generated Kotlin and Java sources to a deterministic
- * `.src.zip`, generated classes and resources to `--classes_and_resources_output`, and optional
- * class-usage access history to `--ksp_dep_file`.
+ * `.src.zip` (and, with `--generated_sources_dir`, also as plain files to that directory),
+ * generated classes and resources to `--classes_and_resources_output`, and optional class-usage
+ * access history to `--ksp_dep_file`.
  *
  * Supports `KspInertShortcut` (`META-INF/kotlincd/ksp-inert-shortcut`): in `skip` mode on Remote
  * Execution (or with `--executes_remotely`), answered shortcuts bypass `KotlinSymbolProcessing`.
@@ -241,7 +242,9 @@ object Ksp2Runner {
             File(javaOutput, FINAL_ROUND_PLACEHOLDER).delete()
             File(kotlinOutput, FINAL_ROUND_PLACEHOLDER).delete()
           }
-          zipSources(listOf(kotlinOutput, javaOutput), File(args.require("generated_sources_zip")))
+          val generatedRoots = listOf(kotlinOutput, javaOutput)
+          zipSources(generatedRoots, File(args.require("generated_sources_zip")))
+          args.optional("generated_sources_dir")?.let { copySources(generatedRoots, File(it)) }
           0
         }
   }
@@ -417,7 +420,8 @@ object Ksp2Runner {
     return result
   }
 
-  private fun zipSources(roots: List<File>, output: File) {
+  /** Generated files by path relative to their root; the first root that has a path wins. */
+  private fun generatedEntries(roots: List<File>): Map<String, File> {
     val entries = sortedMapOf<String, File>()
     for (root in roots) {
       root
@@ -427,6 +431,21 @@ object Ksp2Runner {
             entries.putIfAbsent(it.relativeTo(root).invariantSeparatorsPath, it)
           }
     }
+    return entries
+  }
+
+  /** Copies the entries [zipSources] would write into [output], as plain files. */
+  private fun copySources(roots: List<File>, output: File) {
+    output.mkdirs()
+    for ((name, file) in generatedEntries(roots)) {
+      val target = File(output, name)
+      target.parentFile.mkdirs()
+      Files.copy(file.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+  }
+
+  private fun zipSources(roots: List<File>, output: File) {
+    val entries = generatedEntries(roots)
     output.parentFile?.mkdirs()
     ZipOutputStream(Files.newOutputStream(output.toPath())).use { zip ->
       for ((name, file) in entries) {

@@ -57,7 +57,7 @@ clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 common-path = "1.0.0"
 compact_str = { version = "0.10.0", features = ["serde"] }
-console = "0.16.4"
+console = "0.16.8"
 const_format = "0.2.37"
 constant_time_eq = "0.6.1"
 convert_case = "0.12"

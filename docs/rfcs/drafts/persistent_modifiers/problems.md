@@ -1,4 +1,7 @@
 # Where existing solutions fall short
+
+<div id="case-1-always-require--m-cfgncclversionlatest-to-be-used-with--m-sanitizer" className="anchorWithStickyNavbar"></div>
+
 ## Requiring `macos` to be used with `xcode`
 
 In theory, we could require every user to pass `xcode` whenever `macos` is used, producing an incompatibility error whenever `macos` runs with `clang` or `msvc`.
@@ -19,6 +22,8 @@ buck2 build //app:bin \
 # Impossible for a cross-platform release bundle
 buck2 build //app:release_bundle -m ???
 ```
+
+<div id="case-2-use-conditional-modifiers" className="anchorWithStickyNavbar"></div>
 
 ## Root `PACKAGE` conditional modifiers
 
@@ -63,6 +68,8 @@ modifiers_list.extend(RUSTC_PLATFORM_MODIFIERS)
 ```
 
 Even if that were fixed, modifiers resolve eagerly once at top-level targets before transitions run. A split transition producing `linux`, `macos`, and `windows` configurations therefore inherits the top-level target's already-flattened `compiler` instead of re-evaluating per OS split.
+
+<div id="case-3-use-a-transition-function" className="anchorWithStickyNavbar"></div>
 
 ## Transition functions
 
@@ -128,6 +135,8 @@ Under the hood, `constraint_overrides` only stamps each listed `ConstraintValueI
 Trying to add conditionality via `select()` inside `constraint_overrides` (or any incoming transition attr) is also unsound. Incoming transitions run to produce the target's post-transition configuration, whereas `select()` on a target attribute is supposed to evaluate against that post-transition configuration, creating a circular dependency. Today, Buck2 papers over this by resolving the `select()` twice (once pre-transition to feed the transition, and again post-transition) and failing the build if the two results diverge. As a result, a `select()` in `constraint_overrides` breaks whenever the transition itself changes a constraint that the `select()` reads (including via `platform_override`), and still cannot react to transitions elsewhere in the graph.
 
 Because transitions cannot read resolved providers from rule attributes, every supported value in `constraint_overrides` and `platform_override` also has to be pre-registered in a repo-wide registry (`buck2.constraints` / `constraint_override_registry`). This makes the registry heavy to maintain and unsuitable for decentralized conditional rules. Like custom transitions, it only runs on rules wired with the transition.
+
+<div id="case-4-use-nested-selects" className="anchorWithStickyNavbar"></div>
 
 ## Nested `select()`s
 

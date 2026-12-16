@@ -104,12 +104,18 @@ Each target's configuration resolves at `select()` time as follows:
 - On the `macos` split of `:my_bin`, the transition changes only `os` to `macos`. `clang_on_windows` stays skipped, and `compiler`'s conditional `default` re-evaluates to `xcode`.
 - On the `windows` split of `:my_bin`, `os` becomes `windows`. `clang_on_windows` activates (`active = True`) and resolves `compiler` to `clang` instead of the repo default `msvc`.
 
+<div id="basic-api" className="anchorWithStickyNavbar"></div>
+<div id="default" className="anchorWithStickyNavbar"></div>
+
 ### Core API primitives
 
 The walkthrough above uses two core primitives of the basic API. The third, `active`, scopes constraints that only apply in specific contexts and is covered in the next section.
 
 - A `constraint()`'s **conditional** **`default`** accepts a `select()` (as on `compiler` above). This gives the repo one source of truth for dependent defaults while still letting projects override the value where valid.
 - A persistent **`conditional_modifier()`** lets projects define scoped overrides (as with `clang_on_windows` above) without modifying the constraint definition or clobbering other OSes. Setting `active = False` skips only that modifier so lower-precedence `PACKAGE` modifiers or `default` still apply, and it does not make the target constraint inactive.
+
+<div id="invariant" className="anchorWithStickyNavbar"></div>
+<div id="compatibility" className="anchorWithStickyNavbar"></div>
 
 ### Active constraints and incompatibility
 
@@ -360,6 +366,8 @@ Cycles in the constraint dependency graph are not allowed. Because `default` and
 
 Execution transitions replace the target configuration with execution modifiers from targets and selected execution platform rather than inheriting target-platform modifiers. Target `PACKAGE` modifiers, CLI target modifiers, and persistent `conditional_modifier()` targets therefore do not leak into execution dependencies. Execution platforms can still define their own constraints and conditional defaults independently.
 
+<div id="configurationinfo-and-platforminfo-api-changes" className="anchorWithStickyNavbar"></div>
+
 ## `ConfigurationInfo` API and Starlark contract
 
 Under the unified constraint rule, `ConfigurationInfo` exposes `.get()`, mutable 1-arg `.insert(value)`, `.pop(key)`, and `.copy()` (alongside the legacy `.constraints` dict being deprecated). Under this RFC, `ConfigurationInfo` stores an ordered list of modifiers per constraint, `.apply()` replaces `.insert()` for applying modifiers, and `.eval()` resolves a constraint to a value:
@@ -390,6 +398,8 @@ To keep select-time modifier resolution debuggable, we will update `buck2 audit`
 We will also add a BXL API that can inspect stored modifiers, resolution traces, and `select_incompatible(...)` results directly from a configuration (surfacing incompatibility on the returned inspection result rather than aborting the BXL script), mirroring the `audit` commands above.
 
 ---
+
+<div id="migrationdeprecation" className="anchorWithStickyNavbar"></div>
 
 # Migration, Deprecation, and Architecture Changes
 

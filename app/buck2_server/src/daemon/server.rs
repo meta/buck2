@@ -747,6 +747,9 @@ impl BuckdServer {
             }
             Err(error) => {
                 pending.disarm();
+                // The eviction completes once the generation's state is released, and the
+                // reservation holds it.
+                drop(reservation);
                 self.evict_failed_registration(context, generation, false)
                     .await;
                 return Err(Status::internal(format!("Launching tenant proxy: {error:#}")).into());

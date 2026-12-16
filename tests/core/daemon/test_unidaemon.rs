@@ -1582,20 +1582,6 @@ async fn unidaemon_proxy_exit_at_startup_is_reported(
             None
         };
         let failure = victim.build(&["//:tenant_value"]).await.expect_failure();
-        let Some(daemon) = daemon else {
-            // FIXME: The daemon never answers the registration of its first tenant. The eviction
-            // of the failed registration does not complete, the daemon's watchdog ends the daemon,
-            // and the command, taking it for an exiting daemon, meets the same on a second one.
-            failure.assert_stderr_matches(
-                "The shared daemon was exiting on two connections in a row",
-            );
-            assert!(
-                !failure.stderr.contains("Launching tenant proxy"),
-                "{}",
-                failure.stderr
-            );
-            return anyhow::Ok(());
-        };
         failure
             .assert_stderr_matches(
                 r"Launching tenant proxy: Tenant proxy exited during startup \(exit status: [1-9]\d*\)",
@@ -1607,9 +1593,18 @@ async fn unidaemon_proxy_exit_at_startup_is_reported(
         let again = victim.build(&["//:tenant_value"]).await.expect_failure();
         assert_eq!(quoted(&again.stderr), quoted(&failure.stderr), "{}", again.stderr);
         assert!(!proxy_slot(&victim).join("buckd.info").exists());
-        let entries = debug_tenants(&tenants[1]).await?;
-        assert!(!isolations(&entries)?.contains(&"exiting"));
-        assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        if let Some(daemon) = daemon {
+            let entries = debug_tenants(&tenants[1]).await?;
+            assert!(!isolations(&entries)?.contains(&"exiting"));
+            assert_eq!(daemon_pid(&tenants[1]).await?, daemon);
+        } else {
+            // The daemon answered: the command did not take it for one that exited under it.
+            assert!(
+                !failure.stderr.contains("connecting again"),
+                "{}",
+                failure.stderr
+            );
+        }
         anyhow::Ok(())
     }
     .await;

@@ -70,6 +70,8 @@ public class ApkJarBuilder {
 
   public static final Set<String> ALLOWLISTED_META_INF_SERVICES_FILES =
       ImmutableSet.of(
+          "META-INF/services/androidx.xr.runtime.internal.PerceptionRuntimeFactory",
+          "META-INF/services/androidx.xr.runtime.internal.RenderingRuntimeFactory",
           "META-INF/services/kotlin.reflect.jvm.internal.impl.builtins.BuiltInsLoader",
           "META-INF/services/kotlin.reflect.jvm.internal.impl.km.internal.extensions.MetadataExtensions",
           "META-INF/services/kotlinx.coroutines.CoroutineExceptionHandler",

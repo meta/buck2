@@ -112,6 +112,34 @@ public class ApkJarBuilderTest {
   }
 
   @Test
+  public void packagesAndroidXrRuntimeFactoryServices() throws Exception {
+    String perception = "META-INF/services/androidx.xr.runtime.internal.PerceptionRuntimeFactory";
+    String rendering = "META-INF/services/androidx.xr.runtime.internal.RenderingRuntimeFactory";
+    String extender = "META-INF/services/androidx.xr.runtime.StateExtender";
+    byte[] provider = "example.Provider\n".getBytes(StandardCharsets.UTF_8);
+
+    Path resources = tmp.getRoot().toPath().resolve("services.jar");
+    try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(resources))) {
+      putEntry(zip, perception, ZipEntry.DEFLATED, provider);
+      putEntry(zip, rendering, ZipEntry.DEFLATED, provider);
+      putEntry(zip, extender, ZipEntry.DEFLATED, provider);
+    }
+
+    Path apk = tmp.getRoot().toPath().resolve("out.apk");
+    try (OutputStream out = Files.newOutputStream(apk);
+        InputStream in = Files.newInputStream(resources)) {
+      ApkJarBuilder builder = new ApkJarBuilder(out, false);
+      builder.writeZip(in, null);
+      builder.close();
+    }
+
+    List<Entry> actual = readEntries(apk);
+    assertEquals(List.of(perception, rendering), names(actual));
+    assertArrayEquals(provider, actual.get(0).content);
+    assertArrayEquals(provider, actual.get(1).content);
+  }
+
+  @Test
   public void deflatesAtLevelFour() throws Exception {
     byte[] dex = compressible(200_000, 6);
     Path apk = tmp.getRoot().toPath().resolve("out.apk");

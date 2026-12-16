@@ -349,7 +349,7 @@ crossbeam = "0.8.5"
 crossbeam-channel = "0.5.17"
 crossterm = { version = "0.29", features = ["event-stream", "serde"] }
 csv = "1.4.0"
-ctor = "1.0.13"
+ctor = "1.0.14"
 dashmap = { version = "6.2.1", features = ["rayon", "serde"] }
 debugserver-types = "0.5.0"
 derivative = "2.2"

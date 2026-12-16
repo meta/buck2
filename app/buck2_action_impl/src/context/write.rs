@@ -47,14 +47,12 @@ use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
-use starlark::values::list_or_tuple::StarlarkListOrTuple;
 use starlark::values::none::NoneOr;
 use starlark::values::none::NoneType;
 
 use crate::actions::impls::dep_file_fingerprint::DepFileFingerprintFormat;
 use crate::actions::impls::dep_file_fingerprint::StarlarkDepFileFingerprint;
 use crate::actions::impls::write::UnregisteredWriteAction;
-use crate::actions::impls::write_cas_metadata::UnregisteredWriteCasMetadata;
 use crate::actions::impls::write_hmap::HmapMappings;
 use crate::actions::impls::write_hmap::UnregisteredWriteHmapAction;
 use crate::actions::impls::write_hmap::visit_hmap_artifacts;
@@ -147,35 +145,6 @@ impl<'v> CommandLineArtifactVisitor<'v> for CommandLineInputVisitor {
 
 #[starlark_methods]
 pub(crate) static WRITE_METHODS: MemberTable<AnalysisActions> = {
-    /// Writes version-1 path/digest JSON for file and directory artifacts. Directory digests
-    /// identify RE Directory messages. The invocation's CAS must hold the selected artifacts
-    /// and all of their children before the output is declared.
-    #[starlark(method)]
-    fn write_cas_metadata<'v>(
-        this: &AnalysisActions<'v>,
-        #[starlark(require = pos)] output: OutputArtifactArg<'v>,
-        #[starlark(require = pos)] artifacts: ValueOf<
-            'v,
-            StarlarkListOrTuple<'v, StarlarkArtifactView<'v>>,
-        >,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<ValueTyped<'v, StarlarkDeclaredArtifact<'v>>> {
-        let inputs = artifacts
-            .try_items::<StarlarkArtifactView>()
-            .map(|a| Ok(a?.as_input_artifact_like().get_artifact_group()?))
-            .collect::<starlark::Result<BuckMutInsertionSet<_>>>()?;
-        let mut registry = this.state()?;
-        let (declaration, output) =
-            registry.get_or_declare_output(eval, output, OutputType::File, None)?;
-        registry.register_action(
-            buck_mut_insertion_set![output],
-            UnregisteredWriteCasMetadata { inputs },
-            None,
-            None,
-        )?;
-        Ok(declaration.into_declared_artifact(AssociatedArtifacts::new()))
-    }
-
     /// Returns an `artifact` whose contents are `content` written as a JSON value.
     ///
     /// * `output`: can be a string, or an existing artifact created with `declare_output`

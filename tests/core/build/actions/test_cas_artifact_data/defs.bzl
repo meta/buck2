@@ -23,13 +23,12 @@ cas_artifact_out_of_range_expiration = rule(
 )
 
 def _cas_artifact_impl(ctx):
-    out = ctx.actions.declare_output("out", dir = ctx.attrs.is_directory, has_content_based_path = False)
+    out = ctx.actions.declare_output("out", has_content_based_path = False)
     ctx.actions.cas_artifact(
         out.as_output(),
         ctx.attrs.digest,
         ctx.attrs.use_case,
         expires_after_timestamp = ctx.attrs.expires_after_timestamp,
-        is_directory = ctx.attrs.is_directory,
         has_content_based_path = False,
     )
     return [DefaultInfo(default_output = out)]
@@ -40,7 +39,6 @@ cas_artifact = rule(
     attrs = {
         "digest": attrs.string(),
         "expires_after_timestamp": attrs.int(default = 0),
-        "is_directory": attrs.bool(default = False),
         "use_case": attrs.string(default = "buck2-testing"),
     },
 )
@@ -105,23 +103,3 @@ generate = rule(
         "size": attrs.int(),
     },
 )
-
-def _publish_impl(ctx):
-    tree = ctx.actions.declare_output("tree", dir = True)
-    ctx.actions.run(
-        cmd_args(
-            "sh",
-            "-c",
-            'mkdir -p "$1/bin" && printf %s "$2" > "$1/bin/tool" && chmod +x "$1/bin/tool"',
-            "--",
-            tree.as_output(),
-            ctx.attrs.content,
-        ),
-        category = "local_tree",
-        local_only = True,
-        allow_cache_upload = False,
-    )
-    metadata = ctx.actions.write_cas_metadata("metadata.json", [tree, tree.project("bin/tool")])
-    return [DefaultInfo(default_output = metadata)]
-
-publish = rule(impl = _publish_impl, attrs = {"content": attrs.string()})

@@ -8,9 +8,6 @@
  * above-listed licenses.
  */
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 use buck2_e2e::BuckOutput;
 use buck2_e2e::http::sha1_hex;
 use buck2_e2e::prelude::*;
@@ -203,60 +200,5 @@ async fn test_cas_artifact_with_a_sha1_digest_reconciles_under_a_blake3_daemon(
         .build(&["root//:canonical", "-c", &digest_config])
         .await?;
     assert_eq!(read_output(&canonical, "root//:canonical")?, content);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[buck_test(meta_only = "remote execution")]
-async fn test_write_cas_metadata_publishes_local_directory(buck: &Buck) -> anyhow::Result<()> {
-    let content = random_string();
-    let digest = format!("{}:{}", sha1_hex(content.as_bytes()), content.len());
-    buck.build(&[
-        "root//:missing",
-        "-c",
-        &format!("test.missing_digest={digest}"),
-    ])
-    .await
-    .expect_failure()
-    .assert_stderr_matches(&not_found(&digest));
-
-    let res = buck
-        .build(&[
-            "root//:publish",
-            "--no-remote-cache",
-            "-c",
-            &format!("test.content={content}"),
-        ])
-        .await?;
-    let metadata: serde_json::Value =
-        serde_json::from_slice(&read_output(&res, "root//:publish")?)?;
-    assert_eq!(metadata["version"], 1);
-    let entries = metadata["digests"].as_array().unwrap();
-    assert_eq!(entries.len(), 2);
-    assert!(entries[0]["path"].as_str().unwrap().ends_with("/tree"));
-    assert!(
-        entries[1]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("/tree/bin/tool")
-    );
-    assert_eq!(entries[1]["digest"], digest);
-    let tree = entries[0]["digest"].as_str().unwrap();
-
-    // A new daemon and a digest-only target cannot satisfy this read from the producer action.
-    buck.kill().await?;
-    let result = buck
-        .build(&[
-            "root//:published_tree",
-            "-c",
-            &format!("test.tree_digest={tree}"),
-        ])
-        .await?;
-    let tool = result
-        .build_report()?
-        .output_for_target("root//:published_tree")?
-        .join("bin/tool");
-    assert_eq!(std::fs::read_to_string(&tool)?, content);
-    assert_ne!(std::fs::metadata(tool)?.permissions().mode() & 0o111, 0);
     Ok(())
 }

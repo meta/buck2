@@ -960,9 +960,11 @@ def _typecheck_subtarget(
         args.add("--plugins")
 
     # The checker generates plugin declarations (e.g. kotlinx.serialization
-    # `serializer()`) only for plugins the compilation registers.
+    # `serializer()`) only for plugins the compilation registers, matching each
+    # plugin by JAR filename without opening the JAR. Passing the basename
+    # avoids materializing compiler-plugin fat JARs as action inputs.
     for plugin, _options in ctx.attrs.kotlin_compiler_plugins:
-        args.add(["--kotlin-plugin", plugin[DefaultInfo].default_outputs[0]])
+        args.add(["--kotlin-plugin", plugin[DefaultInfo].default_outputs[0].basename])
 
     # Friend jars ride the classpath like any dep; the checker must also know
     # they are friends (kotlinc -Xfriend-paths) to see their internals.

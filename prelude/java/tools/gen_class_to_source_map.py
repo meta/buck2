@@ -19,12 +19,12 @@ from typing import TextIO
 from class_to_source_map import build_class_entries, write_sources_jar
 
 
-def _base_class_name_matches_base_source_path(
-    base_class_name: str, base_source_path: str
-) -> bool:
-    return base_class_name == base_source_path or base_source_path.endswith(
-        "/" + base_class_name
-    )
+def _first_matching_source(base: str, sources: dict[str, str]) -> str | None:
+    suffix = "/" + base
+    for source_base, source_path in sources.items():
+        if source_base == base or source_base.endswith(suffix):
+            return source_path
+    return None
 
 
 def _load_debug_class_to_source_map(path: str | None) -> dict[str, str]:
@@ -50,17 +50,17 @@ def _load_debug_class_to_source_map(path: str | None) -> dict[str, str]:
 
 def _legacy_source_for_class(class_name: str, sources: dict[str, str]) -> str | None:
     base_class_name = class_name.replace(".", "/")
-    for source_base, source_path in sources.items():
-        if _base_class_name_matches_base_source_path(base_class_name, source_base):
-            return source_path
-    # Only a class with no source of its own is a Kotlin file facade (`Foo.kt` -> `FooKt`).
-    if base_class_name.endswith("Kt"):
-        for source_base, source_path in sources.items():
-            if _base_class_name_matches_base_source_path(
-                base_class_name[:-2], source_base
-            ):
-                return source_path
-    return None
+    match = _first_matching_source(base_class_name, sources)
+    if match is not None:
+        return match
+
+    # A class named FooKt may have a source named FooKt.kt.
+    # Only look for Foo.kt after the class's own source fails to match.
+    if not base_class_name.endswith("Kt"):
+        return None
+
+    facade_name = base_class_name[:-2]
+    return _first_matching_source(facade_name, sources)
 
 
 def _resolve_source_path(

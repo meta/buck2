@@ -15,17 +15,21 @@ declaration stubs (their top-level types resolve imports; they are never
 checked).
 
 Result contract:
-- The report (`--output`) is the result. It records the real exit code
-  (0 clean, 1 type errors or -Werror, 2 not checked) plus the facts that let
-  readers tell not-checked from clean.
-- The action always exits 0. A nonzero exit would fail the build, Buck would
-  not materialize the report of the failed action, and the result would not
-  be reused from the action cache.
-- When the check fails or does not run (report exit code 1 or 2), the action
-  prints a short summary to stderr: the counts and the first blocking
-  diagnostics as `file:line:col: severity: CODE: message`. A clean check
-  prints nothing. The summary is a pure function of the report, so a cached
-  result replays the same text.
+- The report (`--output`) is the result. It records the check exit code
+  (0 clean, 1 type errors or -Werror, 2 tool error / not checked) plus the
+  facts that let readers tell not-checked from clean.
+- Deterministic verdicts (report exit code 0 or 1) exit 0, so Buck materializes
+  the report and can cache and reuse the result in the Action Cache.
+- Transient or operational tool errors (report exit code 2: timeout, exec
+  failure, missing required JDK, malformed/non-JSON output, ICE/panic/signal
+  kill, bad args, or wrapper crash) write the report, print a concise
+  `[typecheck] NOT CHECKED: ERROR: ...` line to stderr, and exit 2 so Buck
+  fails the action and never uploads the failure to the Action Cache.
+- When the check fails with diagnostics (report exit code 1), the action prints
+  a short summary to stderr: the counts and the first blocking diagnostics as
+  `file:line:col: severity: CODE: message`. A clean check prints nothing. The
+  summary is a pure function of the report, so a cached result replays the same
+  text.
 - The report's `telemetry` object holds one telemetry row for this action in
   the field names of the rokoko telemetry wrapper payload. The action only
   writes it: it makes no network call and reads no host or user state. The
@@ -238,6 +242,20 @@ def _parse_check_json(stdout, returncode):
     ]
 
 
+def _tool_error(prefix, stderr):
+    detail = stderr.strip() or "no output"
+    budget = _TOOL_ERROR_MAX_CHARS - len(prefix) - 2
+    if budget <= 0:
+        return prefix[:_TOOL_ERROR_MAX_CHARS]
+    if len(detail) > budget:
+        marker = "...(truncated)\n"
+        if budget > len(marker):
+            detail = marker + detail[-(budget - len(marker)) :]
+        else:
+            detail = detail[-budget:]
+    return f"{prefix}: {detail}"
+
+
 def _classify_exit(returncode, stderr, diagnostics, werror):
     # Derive the report exit code from the checker result: 1 when error
     # diagnostics (or werror-escalated warnings) were recorded, or when a
@@ -248,15 +266,22 @@ def _classify_exit(returncode, stderr, diagnostics, werror):
     # report.
     # Severity vocabulary is ERROR/WARNING/INFO; compare case-insensitively
     # so a non-uppercase emitter cannot slip an error past as exit 0.
+    if returncode < 0:
+        return 2, _tool_error(f"checker killed by signal {-returncode}", stderr)
     if diagnostics is None:
-        return 2, (stderr.strip() or "no output")[-_TOOL_ERROR_MAX_CHARS:]
+        if not stderr.strip():
+            return 2, f"checker exited {returncode} with no output"
+        return 2, stderr.strip()[-_TOOL_ERROR_MAX_CHARS:]
+    if returncode not in (0, 1):
+        return 2, _tool_error(f"checker exited {returncode}", stderr)
     has_error = any(d["severity"].upper() == "ERROR" for d in diagnostics)
     has_warning = any(d["severity"].upper() == "WARNING" for d in diagnostics)
     if has_error or (werror and has_warning) or (werror and returncode == 1):
         return 1, None
     if returncode != 0:
-        msg = f"checker exited {returncode} with no error diagnostics: {stderr.strip() or 'no output'}"
-        return 2, msg[-_TOOL_ERROR_MAX_CHARS:]
+        return 2, _tool_error(
+            f"checker exited {returncode} with no error diagnostics", stderr
+        )
     return 0, None
 
 
@@ -287,7 +312,7 @@ def _run(args, t0):  # noqa: C901
                 outcome="empty_sources",
                 category="none",
             )
-            return
+            return 0
         # All CLI args go through an argfile: fleet classpaths exceed the
         # 128KB single-argument OS limit.
         #
@@ -303,7 +328,7 @@ def _run(args, t0):  # noqa: C901
                 outcome="jdk_unavailable",
                 category="jdk",
             )
-            return
+            return 2
         arg_paths = [classpath] if classpath else []
         if args.jdk_base:
             arg_paths.append(args.jdk_base)
@@ -357,8 +382,10 @@ def _run(args, t0):  # noqa: C901
             except (ValueError, KeyError, TypeError) as e:
                 diagnostics = []
                 exit_code = 2
-                msg = f"checker exited {proc.returncode} without a JSON report ({e!r}): {proc.stderr.strip() or 'no output'}"
-                tool_error = msg[-_TOOL_ERROR_MAX_CHARS:]
+                tool_error = _tool_error(
+                    f"checker exited {proc.returncode} without a JSON report ({e!r})",
+                    proc.stderr,
+                )
                 outcome, category = "non_json_output", "parse_output"
             else:
                 outcome, category = _outcome(diagnostics, proc.returncode, args.werror)
@@ -397,6 +424,7 @@ def _run(args, t0):  # noqa: C901
             classpath=classpath,
             phases=_read_phases(phase_out),
         )
+        return 0 if exit_code in (0, 1) else 2
 
 
 def _outcome(diagnostics, returncode, werror):
@@ -405,6 +433,8 @@ def _outcome(diagnostics, returncode, werror):
     # the checker wrote no report. Mirrors _classify_exit.
     if diagnostics is None:
         return "missing_report", "cli"
+    if returncode not in (0, 1):
+        return "unexpected_error", "cli"
     if any(d["severity"].upper() == "ERROR" for d in diagnostics):
         return "type_error", "none"
     has_warning = any(d["severity"].upper() == "WARNING" for d in diagnostics)
@@ -483,13 +513,20 @@ def _summary_lines(report):
     if report["exit_code"] != 1:
         reason = (report.get("tool_error") or "unknown error").strip()
         first = reason.splitlines()[0] if reason else "unknown error"
-        if len(reason) >= _TOOL_ERROR_MAX_CHARS:
-            # The start of a cut message is a fragment, not the reason.
+        if len(reason) >= _TOOL_ERROR_MAX_CHARS and not reason.startswith(
+            ("checker ", "wrapper crash:")
+        ):
+            # The start of a cut raw-stderr message is a fragment, not the reason.
             outcome = report.get("telemetry", {}).get("outcome", "unknown")
-            first = f"{outcome}; the start of the checker output was cut"
+            cli_rc = report.get("cli_exit_code")
+            if isinstance(cli_rc, int) and cli_rc < 0:
+                first = f"{outcome} (signal {-cli_rc}); the start of the checker output was cut"
+            elif isinstance(cli_rc, int):
+                first = f"{outcome} (cli exit {cli_rc}); the start of the checker output was cut"
+            else:
+                first = f"{outcome}; the start of the checker output was cut"
         return [
-            f"[typecheck] NOT CHECKED: {first[:_SUMMARY_MAX_MESSAGE_CHARS]}",
-            _SUMMARY_REPORT_HINT,
+            f"[typecheck] NOT CHECKED: ERROR: {first[:_SUMMARY_MAX_MESSAGE_CHARS]}",
         ]
     blocking = _blocking(report)
     errors = sum(1 for d in blocking if d["severity"].upper() == "ERROR")
@@ -547,27 +584,28 @@ def _write_crash_report(
     outcome="wrapper_crash",
     category="wrapper",
 ):
-    _write_report(
-        output,
-        {
-            "exit_code": 2,
-            "cli_exit_code": None,
-            "plugins_unchecked": args.plugins if args else False,
-            "werror": args.werror if args else False,
-            "nowarn": args.nowarn if args else False,
-            "language_version": args.language_version if args else None,
-            "java_sources_skipped": args.java_sources_skipped if args else 0,
-            # Crash reports check nothing, so the count is always 0 (even
-            # when sources were already collected before the crash).
-            "sources_checked": 0,
-            "duration_s": duration_s,
-            "diagnostics": [],
-            "tool_error": tool_error,
-        },
-        args,
-        outcome=outcome,
-        category=category,
-    )
+    report = {
+        "exit_code": 2,
+        "cli_exit_code": None,
+        "plugins_unchecked": args.plugins if args else False,
+        "werror": args.werror if args else False,
+        "nowarn": args.nowarn if args else False,
+        "language_version": args.language_version if args else None,
+        "java_sources_skipped": args.java_sources_skipped if args else 0,
+        # Crash reports check nothing, so the count is always 0 (even
+        # when sources were already collected before the crash).
+        "sources_checked": 0,
+        "duration_s": duration_s,
+        "diagnostics": [],
+        "tool_error": tool_error,
+    }
+    try:
+        _write_report(output, report, args, outcome=outcome, category=category)
+    except OSError:
+        # Output path itself is unwritable: still surface the diagnostic on
+        # stderr so callers see the failure reason and we exit 2 cleanly.
+        for line in _summary_lines(report):
+            print(line, file=sys.stderr)
 
 
 def _output_from_argv(argv):
@@ -584,10 +622,11 @@ def main():
     try:
         args = _parse_args()
     except SystemExit as e:
-        # argparse failure (e.g. a value starting with `-`): no args were
-        # parsed, but the action must still succeed. Recover --output from
-        # argv; without it there is nowhere to write, so re-raise (a broken
-        # bzl invocation must fail loud).
+        if e.code == 0:
+            return 0
+        # argparse failure (e.g. a value starting with `-`): recover --output
+        # from argv to record the crash report before exiting 2 (uncacheable);
+        # without --output, re-raise so a broken bzl invocation fails loud.
         output = _output_from_argv(sys.argv)
         if output is None:
             raise
@@ -598,19 +637,18 @@ def main():
             outcome="bad_args",
             category="args",
         )
-        return
+        return 2
     try:
-        _run(args, t0)
+        return _run(args, t0)
     except Exception as e:
-        # Shadow integrity: the action never fails. Record the crash and exit 0.
         _write_crash_report(
             args.output,
-            f"wrapper crash: {repr(e)[-_TOOL_ERROR_MAX_CHARS:]}",
+            _tool_error("wrapper crash", repr(e)),
             round(time.time() - t0, 2),
             args,
         )
+        return 2
 
 
 if __name__ == "__main__":
-    main()
-    sys.exit(0)
+    sys.exit(main())

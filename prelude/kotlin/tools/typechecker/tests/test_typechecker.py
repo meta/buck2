@@ -109,8 +109,32 @@ class TypecheckerReportTest(unittest.TestCase):
         ]
         stderr = io.StringIO()
         with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr):
-            typechecker.main()
+            self.last_rc = typechecker.main()
         return json.loads(self.output.read_text()), stderr.getvalue()
+
+    def _run_subprocess(self, stdout, rc=0, extra=(), binary=None):
+        (self.dir / "stdout").write_text(stdout)
+        (self.dir / "rc").write_text(str(rc))
+        return subprocess.run(
+            [
+                sys.executable,
+                typechecker.__file__,
+                "--typechecker-binary",
+                str(binary if binary is not None else self.cli),
+                "--classpath-file",
+                str(self.dir / "classpath"),
+                "--srcs",
+                str(self.src),
+                "--output",
+                str(self.output),
+                "--language-version",
+                "2.4",
+                *extra,
+            ],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+        )
 
     def _report(self, diagnostics, rc=0, extra=()):
         return self._run(json.dumps({"diagnostics": diagnostics}), rc, extra)
@@ -340,29 +364,170 @@ class TypecheckerReportTest(unittest.TestCase):
         self.assertEqual(report["tool_error"], "JDK unavailable; target unchecked")
         self.assertNotIn("command_mode", report)
 
-    def test_wrapper_exits_0_on_a_failed_check(self):
-        (self.dir / "stdout").write_text("")
-        (self.dir / "rc").write_text("101")
-        proc = subprocess.run(
-            [
-                sys.executable,
-                typechecker.__file__,
-                "--typechecker-binary",
-                str(self.cli),
-                "--classpath-file",
-                str(self.dir / "classpath"),
-                "--srcs",
-                str(self.src),
-                "--output",
-                str(self.output),
-            ],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ),
+    def test_wrapper_process_exits_0_on_clean_pass(self):
+        proc = self._run_subprocess(json.dumps({"diagnostics": []}), rc=0)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(self.output.read_text())["exit_code"], 0)
+        self.assertEqual(proc.stderr, "")
+
+    def test_wrapper_process_exits_0_on_diagnostic_failure(self):
+        proc = self._run_subprocess(
+            json.dumps(
+                {
+                    "diagnostics": [
+                        _record(
+                            "ERROR",
+                            "UNRESOLVED_REFERENCE",
+                            message="Unresolved reference 'x'.",
+                        )
+                    ]
+                }
+            ),
+            rc=1,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(self.output.read_text())["exit_code"], 1)
+        self.assertIn("[typecheck] FAILED: 1 error;", proc.stderr)
+        self.assertIn(typechecker._SUMMARY_REPORT_HINT, proc.stderr)
+
+    def test_wrapper_process_exits_0_on_werror_failure(self):
+        proc = self._run_subprocess(
+            json.dumps({"diagnostics": [_record("WARNING", "UNUSED_VARIABLE")]}),
+            rc=1,
+            extra=["--werror"],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(self.output.read_text())["exit_code"], 1)
+        self.assertIn("[typecheck] FAILED:", proc.stderr)
+
+    def test_wrapper_process_exits_2_on_cli_crash_and_ice(self):
+        proc = self._run_subprocess("", rc=101)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertEqual(json.loads(self.output.read_text())["exit_code"], 2)
-        self.assertIn("[typecheck] NOT CHECKED: ", proc.stderr)
+        self.assertIn("[typecheck] NOT CHECKED: ERROR: ", proc.stderr)
+        self.assertNotIn(typechecker._SUMMARY_REPORT_HINT, proc.stderr)
+
+        # Even if the CLI emitted an ERROR diagnostic before an ICE (rc=2),
+        # treat it as an uncacheable tool error.
+        proc_ice = self._run_subprocess(
+            json.dumps({"diagnostics": [_record("ERROR", "UNRESOLVED_REFERENCE")]}),
+            rc=2,
+        )
+        self.assertEqual(proc_ice.returncode, 2, proc_ice.stderr)
+        report_ice = json.loads(self.output.read_text())
+        self.assertEqual(report_ice["exit_code"], 2)
+        self.assertEqual(report_ice["telemetry"]["outcome"], "unexpected_error")
+        self.assertIn(
+            "[typecheck] NOT CHECKED: ERROR: checker exited 2", proc_ice.stderr
+        )
+
+    def test_wrapper_process_exits_2_on_non_json_output(self):
+        proc = self._run_subprocess("not json output\n", rc=1)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["telemetry"]["outcome"], "non_json_output")
+        self.assertIn(
+            "[typecheck] NOT CHECKED: ERROR: checker exited 1 without a JSON report",
+            proc.stderr,
+        )
+        self.assertNotIn(typechecker._SUMMARY_REPORT_HINT, proc.stderr)
+
+    def test_wrapper_process_exits_2_on_timeout(self):
+        slow_cli = self.dir / "slow_cli"
+        slow_cli.write_text("#!/bin/sh\nsleep 5\n")
+        slow_cli.chmod(0o755)
+        proc = self._run_subprocess("", extra=["--timeout", "1"], binary=slow_cli)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["tool_error"], "type checker timed out after 1s")
+        self.assertEqual(
+            proc.stderr.splitlines(),
+            ["[typecheck] NOT CHECKED: ERROR: type checker timed out after 1s"],
+        )
+
+    def test_wrapper_process_exits_2_on_missing_jdk(self):
+        proc = self._run_subprocess("", extra=["--jdk-required"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["tool_error"], "JDK unavailable; target unchecked")
+        self.assertEqual(
+            proc.stderr.splitlines(),
+            ["[typecheck] NOT CHECKED: ERROR: JDK unavailable; target unchecked"],
+        )
+
+    def test_wrapper_process_exits_2_on_missing_binary_oserror(self):
+        proc = self._run_subprocess("", binary=self.dir / "does_not_exist")
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("FileNotFoundError", report["tool_error"])
+        self.assertIn("[typecheck] NOT CHECKED: ERROR: wrapper crash:", proc.stderr)
+        self.assertNotIn(typechecker._SUMMARY_REPORT_HINT, proc.stderr)
+
+    def test_wrapper_process_exits_2_on_bad_args(self):
+        proc = self._run_subprocess("", extra=["--generated-sources-source", "bogus"])
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["telemetry"]["outcome"], "bad_args")
+        self.assertIn(
+            "[typecheck] NOT CHECKED: ERROR: wrapper crash: argument parsing failed",
+            proc.stderr,
+        )
+
+    def test_wrapper_process_exits_2_on_unwritable_output(self):
+        # Passing a directory (or missing parent dir) as --output makes
+        # open(output, "w") fail with OSError; the wrapper must still print
+        # `[typecheck] NOT CHECKED: ERROR: ...` and exit 2 (never 1).
+        unwritable = self.dir / "missing_parent" / "report.json"
+        for extra in ((), ("--generated-sources-source", "bogus")):
+            (self.dir / "stdout").write_text(json.dumps({"diagnostics": []}))
+            (self.dir / "rc").write_text("0")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    typechecker.__file__,
+                    "--typechecker-binary",
+                    str(self.cli),
+                    "--classpath-file",
+                    str(self.dir / "classpath"),
+                    "--srcs",
+                    str(self.src),
+                    "--output",
+                    str(unwritable),
+                    "--language-version",
+                    "2.4",
+                    *extra,
+                ],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ),
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("[typecheck] NOT CHECKED: ERROR: wrapper crash:", proc.stderr)
+            self.assertNotIn(typechecker._SUMMARY_REPORT_HINT, proc.stderr)
+
+    def test_signal_killed_checker_with_diagnostics_is_a_tool_error(self):
+        def killed(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                -11,
+                json.dumps({"diagnostics": [_record("ERROR", "UNRESOLVED_REFERENCE")]}),
+                "segfault",
+            )
+
+        with mock.patch.object(typechecker.subprocess, "run", killed):
+            report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["cli_exit_code"], -11)
+        self.assertIn("checker killed by signal 11", report["tool_error"])
+        self.assertIn(
+            "[typecheck] NOT CHECKED: ERROR: checker killed by signal 11", stderr
+        )
 
     # The stderr summary (UX contract).
 
@@ -442,9 +607,10 @@ class TypecheckerReportTest(unittest.TestCase):
 
         with mock.patch.object(typechecker.subprocess, "run", timeout):
             _report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
         self.assertEqual(
-            stderr.splitlines()[0],
-            "[typecheck] NOT CHECKED: type checker timed out after 120s",
+            stderr.splitlines(),
+            ["[typecheck] NOT CHECKED: ERROR: type checker timed out after 120s"],
         )
 
     def test_not_checked_does_not_print_a_fragment_of_cut_output(self):
@@ -454,11 +620,98 @@ class TypecheckerReportTest(unittest.TestCase):
 
         with mock.patch.object(typechecker.subprocess, "run", crash):
             report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
         self.assertEqual(len(report["tool_error"]), typechecker._TOOL_ERROR_MAX_CHARS)
         self.assertEqual(
-            stderr.splitlines()[0],
-            "[typecheck] NOT CHECKED: missing_report; "
-            "the start of the checker output was cut",
+            stderr.splitlines(),
+            [
+                "[typecheck] NOT CHECKED: ERROR: missing_report (cli exit 3); "
+                "the start of the checker output was cut"
+            ],
+        )
+
+    def test_long_stderr_preserves_signal_and_exit_prefix_in_summary(self):
+        trace = "\n".join(f"\tat a.B.c(B.java:{i})" for i in range(300))
+
+        def oom_with_diags(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                -9,
+                json.dumps({"diagnostics": [_record("ERROR", "E")]}),
+                "Boom\n" + trace,
+            )
+
+        with mock.patch.object(typechecker.subprocess, "run", oom_with_diags):
+            report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
+        self.assertLessEqual(
+            len(report["tool_error"]), typechecker._TOOL_ERROR_MAX_CHARS
+        )
+        self.assertTrue(report["tool_error"].startswith("checker killed by signal 9: "))
+        self.assertEqual(
+            stderr.splitlines(),
+            [
+                "[typecheck] NOT CHECKED: ERROR: "
+                "checker killed by signal 9: ...(truncated)"
+            ],
+        )
+
+        def ice_with_diags(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd,
+                2,
+                json.dumps({"diagnostics": [_record("ERROR", "E")]}),
+                "Boom\n" + trace,
+            )
+
+        with mock.patch.object(typechecker.subprocess, "run", ice_with_diags):
+            report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
+        self.assertTrue(report["tool_error"].startswith("checker exited 2: "))
+        self.assertEqual(
+            stderr.splitlines(),
+            ["[typecheck] NOT CHECKED: ERROR: checker exited 2: ...(truncated)"],
+        )
+
+        def oom_without_stdout(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, -9, "", "Boom\n" + trace)
+
+        with mock.patch.object(typechecker.subprocess, "run", oom_without_stdout):
+            report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
+        self.assertTrue(report["tool_error"].startswith("checker killed by signal 9: "))
+        self.assertEqual(
+            stderr.splitlines(),
+            [
+                "[typecheck] NOT CHECKED: ERROR: "
+                "checker killed by signal 9: ...(truncated)"
+            ],
+        )
+
+    def test_signal_kill_without_report_and_empty_stderr_names_signal(self):
+        def oom_silent(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, -9, "", "")
+
+        with mock.patch.object(typechecker.subprocess, "run", oom_silent):
+            report, stderr = self._run_with_stderr("")
+        self.assertEqual(self.last_rc, 2)
+        self.assertEqual(report["exit_code"], 2)
+        self.assertEqual(report["cli_exit_code"], -9)
+        self.assertEqual(report["tool_error"], "checker killed by signal 9: no output")
+        self.assertEqual(
+            stderr.splitlines(),
+            ["[typecheck] NOT CHECKED: ERROR: checker killed by signal 9: no output"],
+        )
+
+        # Silent non-zero exit without JSON report also names the exit code.
+        report_crash, stderr_crash = self._run_with_stderr("", rc=101)
+        self.assertEqual(self.last_rc, 2)
+        self.assertEqual(
+            report_crash["tool_error"], "checker exited 101 with no output"
+        )
+        self.assertEqual(
+            stderr_crash.splitlines(),
+            ["[typecheck] NOT CHECKED: ERROR: checker exited 101 with no output"],
         )
 
     def test_summary_is_the_same_on_every_run(self):
@@ -502,11 +755,12 @@ class TypecheckerReportTest(unittest.TestCase):
         report, stderr = self._run_with_stderr(
             "", extra=["--generated-sources-source", "bogus"]
         )
+        self.assertEqual(self.last_rc, 2)
         self.assertSchema(report)
         self.assertEqual(report["exit_code"], 2)
         self.assertIn("argument parsing failed", report["tool_error"])
         self.assertEqual(report["telemetry"]["outcome"], "bad_args")
-        self.assertIn("[typecheck] NOT CHECKED: wrapper crash", stderr)
+        self.assertIn("[typecheck] NOT CHECKED: ERROR: wrapper crash", stderr)
 
     # The telemetry row.
 

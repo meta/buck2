@@ -29,6 +29,7 @@ class ValidatingTaskListenerFactory implements CompilerTreeApiTest.TaskListenerF
   private final Set<String> targetsAvailableForSoruceOnly = new HashSet<>();
   private boolean requiredForSourceAbi = false;
   private boolean inheritedMemberTypesOnly = false;
+  private Diagnostic.Kind messageKind = Diagnostic.Kind.ERROR;
   private ValidatingTaskListener lastListener = null;
 
   ValidatingTaskListenerFactory(String ruleName, Set<String> typesFromNonAbiProcessors) {
@@ -42,6 +43,11 @@ class ValidatingTaskListenerFactory implements CompilerTreeApiTest.TaskListenerF
 
   public void setInheritedMemberTypesOnly(boolean value) {
     this.inheritedMemberTypesOnly = value;
+  }
+
+  /** The kind of the validator's diagnostics: ERROR for source_only, WARNING when migrating. */
+  public void setMessageKind(Diagnostic.Kind value) {
+    this.messageKind = value;
   }
 
   public void addTargetAvailableForSourceOnlyAbi(String target) {
@@ -110,7 +116,7 @@ class ValidatingTaskListenerFactory implements CompilerTreeApiTest.TaskListenerF
           }
         },
         () -> false,
-        Diagnostic.Kind.ERROR,
+        messageKind,
         inheritedMemberTypesOnly,
         typesFromNonAbiProcessors,
         action -> {

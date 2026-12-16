@@ -12,6 +12,8 @@ package com.facebook.buck.jvm.java;
 
 import static com.facebook.buck.jvm.java.JavacLanguageLevelOptions.TARGETED_JAVA_VERSION;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -231,6 +233,168 @@ public class Jsr199JavacTest {
             diagnostics,
             "package p; public record Foo(int value) {}",
             false));
+  }
+
+  @Test
+  public void classesFromNonAbiProcessorsAreNotBridgeChecked() throws Exception {
+    for (boolean ksp : ImmutableList.of(false, true)) {
+      String nonAbi = compileGeneratedBridge(ksp, true);
+      assertFalse(nonAbi, nonAbi.contains("bridge methods of p.Gen"));
+      String abiAffecting = compileGeneratedBridge(ksp, false);
+      assertTrue(abiAffecting, abiAffecting.contains("bridge methods of p.Gen"));
+    }
+  }
+
+  @Test
+  public void bridgeFindingsFailASourceOnlyCompile() throws Exception {
+    String diagnostics = compileGeneratedBridge(false, false, AbiGenerationMode.SOURCE_ONLY);
+    assertTrue(
+        diagnostics,
+        diagnostics.contains(
+            "error: Source-only ABI generation cannot compute bridge methods of p.Gen"));
+    assertTrue(diagnostics, diagnostics.contains("KOSABI_JASABI_MISSING_SUPERTYPES: dep.Box"));
+  }
+
+  /**
+   * Compiles a class `p.Gen` with a bridge whose supertype is off the reduced classpath, generated
+   * by a javac annotation processor or, for `ksp`, taken from a KSP sources archive, and returns
+   * the diagnostics of a compile migrating to source-only ABIs, which passes. `nonAbi` marks the
+   * processor, or the archive, as not affecting the ABI.
+   */
+  private String compileGeneratedBridge(boolean ksp, boolean nonAbi) throws Exception {
+    return compileGeneratedBridge(ksp, nonAbi, AbiGenerationMode.MIGRATING_TO_SOURCE_ONLY);
+  }
+
+  /**
+   * As {@link #compileGeneratedBridge(boolean, boolean)}, in {@code mode}: a source_only compile
+   * with a finding fails.
+   */
+  private String compileGeneratedBridge(boolean ksp, boolean nonAbi, AbiGenerationMode mode)
+      throws Exception {
+    Path root = temporaryFolder.newFolder().toPath();
+    Path dependencies = Files.createDirectory(root.resolve("dependencies"));
+    Path boxSource = root.resolve("Box.java");
+    Files.writeString(
+        boxSource, "package dep; public abstract class Box<T> { public abstract T get(); }");
+    assertEquals(
+        0,
+        ToolProvider.getSystemJavaCompiler()
+            .run(null, null, null, "-d", dependencies.toString(), boxSource.toString()));
+    String gen =
+        "package p; public class Gen extends dep.Box<String> { public String get() { return"
+            + " null; } }";
+    Files.writeString(root.resolve("Foo.java"), "package p; public class Foo {}");
+    ImmutableSortedSet.Builder<RelPath> sources =
+        ImmutableSortedSet.orderedBy(RelPath.comparator()).add(RelPath.get("Foo.java"));
+    ImmutableList<Path> nonAbiArchives = ImmutableList.of();
+    JavacPluginParams annotationProcessors = JavacPluginParams.EMPTY;
+    if (ksp) {
+      Path archive = root.resolve("generated.src.zip");
+      try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+        zip.putNextEntry(new ZipEntry("p/Gen.java"));
+        zip.write(gen.getBytes(StandardCharsets.UTF_8));
+        zip.closeEntry();
+      }
+      sources.add(RelPath.get("generated.src.zip"));
+      if (nonAbi) {
+        // Not normalized: the archive must still match the compiled one.
+        nonAbiArchives = ImmutableList.of(root.resolve("dependencies/../generated.src.zip"));
+      }
+    } else {
+      Path processorSource = root.resolve("GenProcessor.java");
+      Files.writeString(
+          processorSource,
+          "public class GenProcessor extends javax.annotation.processing.AbstractProcessor {"
+              + " private boolean done; public java.util.Set<String> getSupportedAnnotationTypes()"
+              + " { return java.util.Set.of(\"*\"); } public javax.lang.model.SourceVersion"
+              + " getSupportedSourceVersion() { return"
+              + " javax.lang.model.SourceVersion.latestSupported(); } public boolean"
+              + " process(java.util.Set<? extends javax.lang.model.element.TypeElement>"
+              + " annotations, javax.annotation.processing.RoundEnvironment round) { if (done)"
+              + " return false; done = true; try (java.io.Writer w ="
+              + " processingEnv.getFiler().createSourceFile(\"p.Gen\").openWriter()) {"
+              + " w.write(\""
+              + gen.replace("\"", "\\\"")
+              + "\"); } catch (java.io.IOException e) { throw new"
+              + " java.io.UncheckedIOException(e); } return false; } }");
+      Path processorClasses = Files.createDirectory(root.resolve("processor"));
+      assertEquals(
+          0,
+          ToolProvider.getSystemJavaCompiler()
+              .run(
+                  null, null, null, "-d", processorClasses.toString(), processorSource.toString()));
+      annotationProcessors =
+          new JavacPluginParams(
+              ImmutableList.of(
+                  new ResolvedJavacPluginProperties(
+                      false,
+                      nonAbi,
+                      true,
+                      true,
+                      ImmutableSortedSet.of("GenProcessor"),
+                      ImmutableList.of(RelPath.get("processor")),
+                      ImmutableMap.of(),
+                      ImmutableList.of())),
+              ImmutableSortedSet.of());
+    }
+    Path classes = Files.createDirectory(root.resolve("classes"));
+    CompilerOutputPaths paths =
+        new CompilerOutputPaths(
+            RelPath.get("classes"),
+            RelPath.get("."),
+            Optional.empty(),
+            RelPath.get("annotations"),
+            RelPath.get("srcs"),
+            RelPath.get("working"),
+            Optional.of(RelPath.get("library.jar")),
+            RelPath.get("mapping.json"));
+    SourceOnlyAbiRuleInfoFactory factory =
+        new ReducedClasspathSourceOnlyAbiRuleInfoFactory(
+            new DefaultSourceOnlyAbiRuleInfoFactory("//:test", false),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            nonAbiArchives);
+    ByteArrayOutputStream diagnostics = new ByteArrayOutputStream();
+    try (ClassLoaderCache cache = new ClassLoaderCache();
+        PrintStream stderr = new PrintStream(diagnostics, true, StandardCharsets.UTF_8);
+        Jsr199JavacInvocation invocation =
+            new Jsr199JavacInvocation(
+                ToolProvider::getSystemJavaCompiler,
+                new JavacExecutionContext(
+                    stderr,
+                    cache,
+                    Verbosity.STANDARD_INFORMATION,
+                    AbsPath.of(root),
+                    RelPath.get("buck-out")),
+                new BuildTargetValue(Type.LIBRARY, "//:test"),
+                new CompilerOutputPathsValue("//:test", paths, paths, paths),
+                ImmutableList.of(
+                    "-d",
+                    classes.toString(),
+                    "-s",
+                    Files.createDirectory(root.resolve("generated")).toString(),
+                    "-classpath",
+                    dependencies.toString(),
+                    ksp ? "-proc:none" : "-proc:full"),
+                annotationProcessors,
+                JavacPluginParams.EMPTY,
+                sources.build(),
+                RelPath.get("srcs"),
+                false,
+                null,
+                null,
+                mode,
+                AbiGenerationMode.CLASS,
+                factory,
+                ImmutableList.of())) {
+      int result = invocation.buildClasses();
+      if (mode == AbiGenerationMode.SOURCE_ONLY) {
+        assertNotEquals(diagnostics.toString(StandardCharsets.UTF_8), 0, result);
+      } else {
+        assertEquals(diagnostics.toString(StandardCharsets.UTF_8), 0, result);
+      }
+    }
+    return diagnostics.toString(StandardCharsets.UTF_8);
   }
 
   private int compileInheritedMember(

@@ -13,6 +13,8 @@ package com.facebook.buck.jvm.java.abi.source;
 import com.facebook.buck.jvm.java.abi.source.CompletionSimulator.CompletedType;
 import com.facebook.buck.jvm.java.abi.source.TreeBackedTypeResolutionSimulator.TreeBackedResolvedType;
 import com.facebook.buck.jvm.java.abi.source.api.SourceOnlyAbiRuleInfoFactory.SourceOnlyAbiRuleInfo;
+import com.facebook.buck.jvm.java.lang.model.BridgeMethod;
+import com.facebook.buck.jvm.java.lang.model.ElementsExtended;
 import com.facebook.buck.jvm.java.plugin.adapter.BuckJavacTask;
 import com.facebook.infer.annotation.Nullsafe;
 import com.sun.source.tree.AnnotationTree;
@@ -31,6 +33,8 @@ import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.Trees;
 import com.sun.tools.javac.api.BasicJavacTask;
+import com.sun.tools.javac.code.Flags;
+import com.sun.tools.javac.code.Symbol;
 import com.sun.tools.javac.util.Context;
 import com.sun.tools.javac.util.Log;
 import java.lang.annotation.Retention;
@@ -48,24 +52,33 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
+import javax.lang.model.element.AnnotationMirror;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
+import javax.lang.model.element.ModuleElement;
 import javax.lang.model.element.Name;
 import javax.lang.model.element.NestingKind;
 import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.QualifiedNameable;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.element.VariableElement;
+import javax.lang.model.type.ArrayType;
 import javax.lang.model.type.DeclaredType;
+import javax.lang.model.type.ExecutableType;
+import javax.lang.model.type.IntersectionType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
+import javax.lang.model.type.TypeVariable;
+import javax.lang.model.type.WildcardType;
 import javax.lang.model.util.ElementFilter;
 import javax.lang.model.util.Elements;
 import javax.lang.model.util.Types;
@@ -92,9 +105,9 @@ import org.jspecify.annotations.Nullable;
  */
 @Nullsafe(Nullsafe.Mode.LOCAL)
 class InterfaceValidator {
-  private final Elements elements;
   private static final Logger LOG = Logger.getLogger(InterfaceValidator.class.getName());
 
+  private final ElementsExtended elements;
   private final Diagnostic.Kind messageKind;
   private final Types types;
   private final Trees trees;
@@ -105,6 +118,9 @@ class InterfaceValidator {
   private final Set<String> typesFromNonAbiProcessors;
   private final BridgeCheckSkips bridgeCheckSkips = new BridgeCheckSkips();
   private final DeferredBridgeChecks bridgeChecks;
+  // The bridge checks run after javac has finished, when it may no longer map source classes to
+  // their trees, so the classes declared in this compilation are recorded while it enters them.
+  private final Set<TypeElement> sourceTypes = new HashSet<>();
 
   /** Makes reading javac's log fail when the validator is created, for tests. */
   static volatile boolean javacLogFailureForTesting = false;
@@ -112,8 +128,14 @@ class InterfaceValidator {
   /** Makes the bridge method checks find no way to drop javac's diagnostics, for tests. */
   static volatile boolean discardUnavailableForTesting = false;
 
+  /** Makes installing the handler that drops javac's diagnostics fail, for tests. */
+  static volatile boolean discardHandlerFailureForTesting = false;
+
   /** Runs inside the bridge method check of each class, so tests can make the check throw. */
   @Nullable static volatile Consumer<TypeElement> bridgeCheckFaultForTesting = null;
+
+  /** Sees each class whose bridge methods the check computes, for tests. */
+  @Nullable static volatile Consumer<TypeElement> bridgeComputationForTesting = null;
 
   public InterfaceValidator(
       Diagnostic.Kind messageKind, BuckJavacTask task, SourceOnlyAbiRuleInfo ruleInfo) {
@@ -174,11 +196,24 @@ class InterfaceValidator {
       noLogReason = e.getClass().getName();
     }
     bridgeChecks =
-        new DeferredBridgeChecks(javacLog, noLogReason, bridgeCheckSkips, untrackedReads);
+        new DeferredBridgeChecks(
+            messageKind, javacLog, noLogReason, bridgeCheckSkips, untrackedReads, trees);
   }
 
   public void validate(List<? extends CompilationUnitTree> compilationUnits) {
     InterfaceScanner interfaceScanner = new InterfaceScanner(trees, reducedClasspathChecksOnly);
+    for (CompilationUnitTree compilationUnit : compilationUnits) {
+      new TreePathScanner<Void, Void>() {
+        @Override
+        public Void visitClass(ClassTree node, Void unused) {
+          Element element = trees.getElement(getCurrentPath());
+          if (element instanceof TypeElement) {
+            sourceTypes.add((TypeElement) element);
+          }
+          return super.visitClass(node, unused);
+        }
+      }.scan(compilationUnit, null);
+    }
     for (CompilationUnitTree compilationUnit : compilationUnits) {
       ValidatingListener listener =
           new ValidatingListener(
@@ -193,6 +228,7 @@ class InterfaceValidator {
               reducedClasspathChecksOnly,
               typesFromNonAbiProcessors,
               bridgeCheckSkips,
+              sourceTypes,
               bridgeChecks);
       interfaceScanner.findReferences(compilationUnit, listener);
       listener.reportStarImports();
@@ -200,50 +236,127 @@ class InterfaceValidator {
   }
 
   /**
-   * Runs the bridge method checks once javac has finished the compilation, and reports the skipped
-   * classes. Bridge computation reads class files javac may never need, and reading one can make
-   * javac warn, which fails a compile with {@code -Werror}. Run after every read javac makes
-   * itself, the checks can only read what javac never needed, so what javac reports while they run
-   * is dropped without changing the compile's result.
+   * Runs the bridge method checks once javac has finished the compilation, reports their findings
+   * as {@code messageKind} and notes the skipped classes. Bridge computation reads class files
+   * javac may never need, and reading one can make javac warn, which fails a compile with {@code
+   * -Werror}. Run after every read javac makes itself, the checks can only read what javac never
+   * needed, so what javac reports while they run is dropped without changing the compile's result.
+   * A compile javac fails already fails the build, so its checks are dropped; they report once it
+   * compiles.
+   *
+   * @param javacGeneratedClasses javac has generated the classes, so each holds every bridge method
+   *     javac gives it, and a class without one is not checked
    */
-  public void finishBridgeChecks() {
-    bridgeChecks.runAll();
+  public void finishBridgeChecks(boolean javacGeneratedClasses) {
+    if (bridgeChecks.javacReportedErrors()) {
+      bridgeChecks.dropAll();
+      return;
+    }
+    bridgeChecks.runAll(javacGeneratedClasses);
     bridgeCheckSkips.report(trees);
   }
 
   /** The bridge method checks waiting for javac to finish the compilation. */
   private static class DeferredBridgeChecks {
+    private final Diagnostic.Kind messageKind;
     @Nullable private final Log log;
     private final String noLogReason;
     private final BridgeCheckSkips skips;
     private final List<Map.Entry<TreePath, Runnable>> pending = new ArrayList<>();
-    private final List<Runnable> notes = new ArrayList<>();
+    private final List<Runnable> findings = new ArrayList<>();
+    private final Map<String, SuperclassLostBridges> superclassLostBridges = new TreeMap<>();
+    private final Trees trees;
 
     private final Consumer<Runnable> untrackedReads;
+    private boolean javacGeneratedClasses;
 
     DeferredBridgeChecks(
+        Diagnostic.Kind messageKind,
         @Nullable Log log,
         String noLogReason,
         BridgeCheckSkips skips,
-        Consumer<Runnable> untrackedReads) {
+        Consumer<Runnable> untrackedReads,
+        Trees trees) {
+      this.messageKind = messageKind;
       this.untrackedReads = untrackedReads;
       this.log = log;
       this.noLogReason = noLogReason;
       this.skips = skips;
+      this.trees = trees;
+    }
+
+    /**
+     * Records the bridges {@code subclass} re-emits because {@code superclass}'s ABI lacks them.
+     * Each superclass gets one finding after all checks, naming every such bridge of the
+     * compilation.
+     */
+    void superclassLostBridges(
+        TypeElement superclass,
+        Set<String> bridges,
+        Set<String> bridgedTypes,
+        TypeElement subclass,
+        TreePath subclassPath) {
+      SuperclassLostBridges lost =
+          superclassLostBridges.computeIfAbsent(
+              superclass.getQualifiedName().toString(), it -> new SuperclassLostBridges());
+      lost.bridges.addAll(bridges);
+      lost.bridgedTypes.addAll(bridgedTypes);
+      lost.subclasses.putIfAbsent(subclass.getQualifiedName().toString(), subclassPath);
+    }
+
+    private void reportSuperclassLostBridges() {
+      for (Map.Entry<String, SuperclassLostBridges> entry : superclassLostBridges.entrySet()) {
+        String superclass = entry.getKey();
+        SuperclassLostBridges lost = entry.getValue();
+        TreePath path = lost.subclasses.values().iterator().next();
+        String finding =
+            String.format(
+                "The ABI of %s lacks bridge methods javac gives it, so javac re-emits them in its"
+                    + " subclasses %s.\n"
+                    + "Bridge methods: %s, declared by %s\n"
+                    + "The target that provides %s reports the types its reduced classpath lacks in"
+                    + " its own compile; their providers in its source_only_abi_deps restore these"
+                    + " bridges.\n"
+                    + "KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES: %s: %s",
+                superclass,
+                String.join(", ", lost.subclasses.keySet()),
+                String.join(", ", lost.bridges),
+                String.join(", ", lost.bridgedTypes),
+                superclass,
+                superclass,
+                String.join(", ", lost.bridgedTypes));
+        findings.add(
+            () ->
+                trees.printMessage(
+                    messageKind, finding, path.getLeaf(), path.getCompilationUnit()));
+      }
+      superclassLostBridges.clear();
     }
 
     void defer(TreePath path, Runnable check) {
       pending.add(new AbstractMap.SimpleImmutableEntry<>(path, check));
     }
 
-    void note(Runnable note) {
-      notes.add(note);
+    boolean javacReportedErrors() {
+      Log currentLog = log;
+      return currentLog != null && currentLog.nerrors > 0;
     }
 
-    void runAll() {
+    void dropAll() {
+      pending.clear();
+      findings.clear();
+      superclassLostBridges.clear();
+    }
+
+    void report(Runnable finding) {
+      findings.add(finding);
+    }
+
+    void runAll(boolean javacGeneratedClasses) {
       if (pending.isEmpty()) {
         return;
       }
+      this.javacGeneratedClasses = javacGeneratedClasses;
       List<Map.Entry<TreePath, Runnable>> checks = new ArrayList<>(pending);
       pending.clear();
       Log currentLog = discardUnavailableForTesting ? null : log;
@@ -256,6 +369,9 @@ class InterfaceValidator {
       }
       Log.DiagnosticHandler discard;
       try {
+        if (discardHandlerFailureForTesting) {
+          throw new LinkageError("simulated");
+        }
         // javac 21 declares the handler static, taking the log; later javac nests it in the log.
         // Either way its constructor takes the log, and constructing it installs it.
         discard =
@@ -276,17 +392,109 @@ class InterfaceValidator {
       } finally {
         currentLog.popDiagnosticHandler(discard);
       }
-      List<Runnable> toReport = new ArrayList<>(notes);
-      notes.clear();
-      for (Runnable note : toReport) {
-        note.run();
+      reportSuperclassLostBridges();
+      List<Runnable> toReport = new ArrayList<>(findings);
+      findings.clear();
+      for (Runnable finding : toReport) {
+        finding.run();
       }
     }
+  }
+
+  /** The bridges the subclasses of this compilation re-emit for one superclass, sorted. */
+  private static class SuperclassLostBridges {
+    final Set<String> bridges = new TreeSet<>();
+    final Set<String> bridgedTypes = new TreeSet<>();
+    final SortedMap<String, TreePath> subclasses = new TreeMap<>();
   }
 
   /** The classes whose bridge method check stopped on an unexpected failure and was skipped. */
   public int getBridgeCheckSkips() {
     return bridgeCheckSkips.count;
+  }
+
+  /**
+   * The class a type erases to, or null for primitives, void and a wildcard without an upper bound.
+   * Arrays are unwrapped however deeply they nest, and a type variable whose bounds lead back to it
+   * erases to null.
+   */
+  @Nullable
+  static TypeElement erasedClass(TypeMirror type) {
+    Set<Element> typeVariables = new HashSet<>();
+    while (true) {
+      switch (type.getKind()) {
+        case DECLARED:
+          return (TypeElement) ((DeclaredType) type).asElement();
+        case ARRAY:
+          type = ((ArrayType) type).getComponentType();
+          break;
+        case TYPEVAR:
+          if (!typeVariables.add(((TypeVariable) type).asElement())) {
+            return null;
+          }
+          type = ((TypeVariable) type).getUpperBound();
+          break;
+        case INTERSECTION:
+          type = ((IntersectionType) type).getBounds().get(0);
+          break;
+        case WILDCARD:
+          TypeMirror bound = ((WildcardType) type).getExtendsBound();
+          if (bound == null) {
+            return null;
+          }
+          type = bound;
+          break;
+        // $CASES-OMITTED$
+        default:
+          return null;
+      }
+    }
+  }
+
+  /**
+   * Whether {@code type} inherits {@code method}: a method of {@code type} itself always; a private
+   * method never; a static method of an interface never; a protected or other public method always;
+   * a package-private one only when {@code type} and every class on its superclass chain up to the
+   * method's class are in the method's package. After MethodSymbol.isInheritedIn (Symbol.java, JDK
+   * 21 lines 2197-2203; JDK 25.0.5.1 lines 2206-2212) and Symbol.isInheritedIn (JDK 21 line 653;
+   * JDK 25.0.5.1 line 673), with two differences: javac never lets an interface inherit a protected
+   * or package-private method, and it treats an erroneous class on the chain as inheriting; callers
+   * here pass classes of a complete classpath. (the cited methods' bytecode is identical in JDK 21
+   * and 25.0.5.1; Buck runs the bundled Temurin 25.0.5.1.)
+   */
+  static boolean isInheritedIn(Elements elements, ExecutableElement method, TypeElement type) {
+    TypeElement methodOwner = (TypeElement) method.getEnclosingElement();
+    if (methodOwner == type) {
+      return true;
+    }
+    Set<Modifier> modifiers = method.getModifiers();
+    if (modifiers.contains(Modifier.PRIVATE)) {
+      return false;
+    }
+    if (modifiers.contains(Modifier.STATIC) && methodOwner.getKind().isInterface()) {
+      return false;
+    }
+    if (modifiers.contains(Modifier.PUBLIC) || modifiers.contains(Modifier.PROTECTED)) {
+      return true;
+    }
+    PackageElement methodPackage = elements.getPackageOf(method);
+    for (TypeElement current = type;
+        current != null && current != methodOwner;
+        current = superclassOf(current)) {
+      if (!elements.getPackageOf(current).equals(methodPackage)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** The class {@code type} extends, or null for {@code Object}, interfaces and the like. */
+  @Nullable
+  static TypeElement superclassOf(TypeElement type) {
+    TypeMirror superclass = type.getSuperclass();
+    return superclass.getKind() == TypeKind.DECLARED
+        ? (TypeElement) ((DeclaredType) superclass).asElement()
+        : null;
   }
 
   /**
@@ -340,7 +548,8 @@ class InterfaceValidator {
 
   private static class ValidatingListener implements InterfaceScanner.Listener {
     private final Diagnostic.Kind messageKind;
-    private final Elements elements;
+    private final ElementsExtended elements;
+    private final Types types;
     private final Trees trees;
     private final SourceOnlyAbiRuleInfo ruleInfo;
     private final TreeBackedTypeResolutionSimulator treeBackedResolver;
@@ -351,8 +560,10 @@ class InterfaceValidator {
     private final boolean reducedClasspathChecksOnly;
     private final Set<String> typesFromNonAbiProcessors;
     private final BridgeCheckSkips bridgeCheckSkips;
+    private final Set<TypeElement> sourceTypes;
     private final DeferredBridgeChecks bridgeChecks;
     private final Map<TypeElement, Set<TypeElement>> exposedSupertypes = new HashMap<>();
+    private final Map<TypeElement, Set<TypeElement>> subclassableSupertypes = new HashMap<>();
     private final Map<CompilationUnitTree, UnitImports> importsByUnit = new HashMap<>();
     private final CompilationUnitTree compilationUnit;
     private final PackageElement enclosingPackage;
@@ -363,7 +574,7 @@ class InterfaceValidator {
 
     public ValidatingListener(
         Diagnostic.Kind messageKind,
-        Elements elements,
+        ElementsExtended elements,
         Types types,
         Trees trees,
         SourceOnlyAbiRuleInfo ruleInfo,
@@ -373,14 +584,17 @@ class InterfaceValidator {
         boolean reducedClasspathChecksOnly,
         Set<String> typesFromNonAbiProcessors,
         BridgeCheckSkips bridgeCheckSkips,
+        Set<TypeElement> sourceTypes,
         DeferredBridgeChecks bridgeChecks) {
       this.messageKind = messageKind;
+      this.elements = elements;
+      this.types = types;
       this.reducedClasspathChecksOnly = reducedClasspathChecksOnly;
       this.typesFromNonAbiProcessors = typesFromNonAbiProcessors;
       this.bridgeCheckSkips = bridgeCheckSkips;
+      this.sourceTypes = sourceTypes;
       this.bridgeChecks = bridgeChecks;
       this.trees = trees;
-      this.elements = elements;
       this.ruleInfo = ruleInfo;
       this.fileManager = fileManager;
       this.compilerResolver = compilerResolver;
@@ -419,19 +633,1024 @@ class InterfaceValidator {
       }
     }
 
+    /**
+     * Source-only ABI generation computes the bridge methods of a class from what the reduced
+     * classpath resolves. Reports the bridges it cannot compute:
+     *
+     * <ul>
+     *   <li>every bridge of a class with a transitive supertype off the reduced classpath, since
+     *       the supertype's methods are unknown;
+     *   <li>otherwise, a bridge to a method of a source type in this compilation whose erased
+     *       signature, thrown types included, names a class off the reduced classpath, unless
+     *       source-only ABI generation writes the bridge from a later method with that descriptor
+     *       and the same thrown types;
+     *   <li>a bridge whose implementation's parameters take a class off the reduced classpath from
+     *       a type argument the class passes to the bridged method's class, when javac then loses
+     *       the implementation to a method of the same name with the same arguments where they
+     *       resolve (see {@link #implementationLossClasses}).
+     * </ul>
+     *
+     * <p>javac gives a class one bridge per descriptor and takes it, thrown types included, from
+     * the first method with that descriptor it bridges, so only that method decides the bridge.
+     * Source-only ABI generation takes it from the first such method whose erasure it can compute.
+     *
+     * <p>A bridge that javac re-emits here because a superclass read from a class file lacks it is
+     * reported once against that superclass: the superclass's own source-only ABI lost it, and an
+     * edge in the superclass's target restores it for every subclass. A private class, or a class
+     * nested in one, is reported only when code outside its top-level class can subclass a class
+     * that inherits its methods: such a subclass, compiled against a source-only ABI that lacks one
+     * of their bridges, adds that bridge itself. Nor is a class generated by an annotation
+     * processor that does not affect the ABI, or a class nested in one: source-only ABI generation
+     * does not run that processor, so no source-only ABI contains the class.
+     */
     private void checkBridgeInputs(TypeElement type, TreePath path) {
-      // The check only reports, so an unexpected failure on one class must never fail the compile:
-      // the class is skipped and counted.
+      // An unexpected failure leaves the class undecided, which must never fail the compile: the
+      // class is skipped, counted and noted.
       try {
         Consumer<TypeElement> fault = bridgeCheckFaultForTesting;
         if (fault != null) {
           fault.accept(type);
         }
-      } catch (RuntimeException | StackOverflowError | LinkageError | AssertionError e) {
+        checkBridgeInputsOf(type, path);
+      } catch (Throwable e) {
         // This includes javac's completion failure for a class file the check reads but the
-        // compile never needs: escaping a task listener, it would fail a compile javac passes.
+        // compile never needs, and any other error: escaping a task listener, it would fail a
+        // compile javac passes. Running out of memory and other VM failures stay fatal.
+        if (e instanceof VirtualMachineError && !(e instanceof StackOverflowError)) {
+          throw (VirtualMachineError) e;
+        }
         bridgeCheckSkips.record(type, path, e);
       }
+    }
+
+    private void checkBridgeInputsOf(TypeElement type, TreePath path) {
+      TypeElement topLevel = type;
+      boolean inPrivateClass = false;
+      for (Element scope = type;
+          scope instanceof TypeElement;
+          scope = scope.getEnclosingElement()) {
+        NestingKind nestingKind = ((TypeElement) scope).getNestingKind();
+        if (nestingKind == NestingKind.LOCAL || nestingKind == NestingKind.ANONYMOUS) {
+          return;
+        }
+        inPrivateClass |= isPrivate(scope);
+        topLevel = (TypeElement) scope;
+      }
+      if (inPrivateClass && !isReachableThroughAccessibleClass(type, topLevel)) {
+        return;
+      }
+      if (typesFromNonAbiProcessors.contains(topLevel.getQualifiedName().toString())) {
+        return;
+      }
+      // Every bridge this check reports is one javac gives the class, so a class javac generated
+      // without any has none to lose.
+      if (bridgeChecks.javacGeneratedClasses && !hasBridgeMembers(type)) {
+        return;
+      }
+      Consumer<TypeElement> computation = bridgeComputationForTesting;
+      if (computation != null) {
+        computation.accept(type);
+      }
+      List<BridgeMethod> bridgeMethods = elements.getAllBridgeMethods(type);
+      if (bridgeMethods.isEmpty()) {
+        return;
+      }
+
+      Set<String> missingTypes = new TreeSet<>();
+      collectMissingSupertypes(type, new HashSet<>(), missingTypes);
+      Map<TypeElement, Set<String>> inheritedLostBridges = new HashMap<>();
+      Map<TypeElement, Set<String>> inheritedBridgedTypes = new HashMap<>();
+      List<BridgeMethod> ownBridges = new ArrayList<>();
+      for (BridgeMethod bridgeMethod : bridgeMethods) {
+        // With a missing transitive supertype, every bridge is this class's own finding.
+        TypeElement superclass =
+            missingTypes.isEmpty() ? lostInSuperclass(type, bridgeMethod) : null;
+        if (superclass == null) {
+          ownBridges.add(bridgeMethod);
+        } else {
+          inheritedLostBridges
+              .computeIfAbsent(superclass, it -> new TreeSet<>())
+              .add(describeBridge(bridgeMethod.to));
+          inheritedBridgedTypes
+              .computeIfAbsent(superclass, it -> new TreeSet<>())
+              .add(owner(bridgeMethod.to).getQualifiedName().toString());
+        }
+      }
+      if (!inheritedLostBridges.isEmpty()) {
+        Tree extendsClause =
+            path.getLeaf() instanceof ClassTree
+                ? ((ClassTree) path.getLeaf()).getExtendsClause()
+                : null;
+        TreePath superclassPath = extendsClause == null ? path : new TreePath(path, extendsClause);
+        for (Map.Entry<TypeElement, Set<String>> entry : inheritedLostBridges.entrySet()) {
+          bridgeChecks.superclassLostBridges(
+              entry.getKey(),
+              entry.getValue(),
+              inheritedBridgedTypes.getOrDefault(entry.getKey(), Collections.emptySet()),
+              type,
+              superclassPath);
+        }
+      }
+      if (ownBridges.isEmpty()) {
+        return;
+      }
+
+      Set<String> lostBridges = new TreeSet<>();
+      if (!missingTypes.isEmpty()) {
+        for (BridgeMethod bridgeMethod : ownBridges) {
+          lostBridges.add(describeBridge(bridgeMethod.to));
+        }
+      } else {
+        TypeMirror typeMirror = type.asType();
+        if (!(typeMirror instanceof DeclaredType)) {
+          throw new IllegalStateException("Not a declared type: " + typeMirror);
+        }
+        // javac gives a class one bridge per descriptor. TransTypes.addBridges (JDK 21 lines
+        // 406-410 and 418-427; JDK 25.0.5.1 lines 413-417 and 425-434; the cited methods' bytecode
+        // is identical)
+        // visits the members of each superclass and then that superclass's interfaces, depth first,
+        // and then the class's own interfaces; addBridge (JDK 21 lines 234-280; JDK 25.0.5.1 lines
+        // 241-287) builds the bridge, thrown types included, from the erasure of the first method
+        // it bridges and enters it in the class, so a later method with that descriptor finds it
+        // and adds nothing. The bridge model lists bridges in that order, so only the first one of
+        // a descriptor decides the bridge.
+        Set<String> decidedBridges = new HashSet<>();
+        for (int i = 0; i < ownBridges.size(); i++) {
+          BridgeMethod bridgeMethod = ownBridges.get(i);
+          String bridge = describeBridge(bridgeMethod.to);
+          if (!decidedBridges.add(bridge)) {
+            continue;
+          }
+          ExecutableType asMember =
+              executable(types.asMemberOf((DeclaredType) typeMirror, bridgeMethod.to));
+          ExecutableType overridden = executable(bridgeMethod.to.asType());
+          Set<TypeElement> compared =
+              new HashSet<>(implementationLossClasses(type, bridgeMethod, asMember));
+          if (sourceTypes.contains(owner(bridgeMethod.to))
+              && !isWrittenFromALaterDeclaration(ownBridges, i, overridden)) {
+            compared.addAll(signatureClasses(overridden));
+            compared.addAll(thrownClasses(overridden));
+          }
+          Set<TypeElement> missing = new HashSet<>();
+          for (TypeElement erased : compared) {
+            if (isMissing(erased)) {
+              missing.add(erased);
+            }
+          }
+          if (missing.isEmpty()) {
+            continue;
+          }
+          for (TypeElement erased : missing) {
+            missingTypes.add(erased.getQualifiedName().toString());
+          }
+          lostBridges.add(bridge);
+        }
+      }
+      if (lostBridges.isEmpty()) {
+        return;
+      }
+
+      String finding = bridgeFinding(type, lostBridges, missingTypes);
+      bridgeChecks.report(
+          () ->
+              trees.printMessage(messageKind, finding, path.getLeaf(), path.getCompilationUnit()));
+    }
+
+    /**
+     * Whether source-only ABI generation writes the bridge that {@code ownBridges.get(first)}
+     * decides as javac does, from a later method with the same descriptor. It leaves out a bridge
+     * to a source method whose erased signature or thrown types name a class off the reduced
+     * classpath, since javac has only an error type for that class, and writes the first remaining
+     * bridge of each descriptor, taking its thrown types from the method it bridges. A class file
+     * names every class of its methods' descriptors and thrown types.
+     */
+    private boolean isWrittenFromALaterDeclaration(
+        List<BridgeMethod> ownBridges, int first, ExecutableType overridden) {
+      String bridge = describeBridge(ownBridges.get(first).to);
+      for (int i = first + 1; i < ownBridges.size(); i++) {
+        ExecutableElement later = ownBridges.get(i).to;
+        if (describeBridge(later).equals(bridge) && hasResolvedErasure(later)) {
+          return erasedThrownTypes(executable(later.asType()))
+              .equals(erasedThrownTypes(overridden));
+        }
+      }
+      return false;
+    }
+
+    /** Whether source-only ABI generation can compute a bridge to {@code method}. */
+    private boolean hasResolvedErasure(ExecutableElement method) {
+      if (!sourceTypes.contains(owner(method))) {
+        return true;
+      }
+      ExecutableType methodType = executable(method.asType());
+      Set<TypeElement> named = signatureClasses(methodType);
+      named.addAll(thrownClasses(methodType));
+      for (TypeElement erased : named) {
+        if (isMissing(erased)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    private List<String> erasedThrownTypes(ExecutableType method) {
+      List<String> result = new ArrayList<>();
+      for (TypeMirror thrown : method.getThrownTypes()) {
+        result.add(types.erasure(thrown).toString());
+      }
+      return result;
+    }
+
+    /**
+     * The finding for {@code type}'s lost bridges. A class an annotation processor that does not
+     * affect the ABI generates in this compilation has no provider to add: source-only ABI
+     * generation lacks it because it does not run that processor.
+     */
+    private String bridgeFinding(
+        TypeElement type, Set<String> lostBridges, Set<String> missingTypes) {
+      Set<String> generated = new TreeSet<>();
+      Set<String> provided = new TreeSet<>();
+      for (String missingType : missingTypes) {
+        (isNamedFromNonAbiProcessor(missingType) ? generated : provided).add(missingType);
+      }
+      if (generated.isEmpty()) {
+        return String.format(
+            "Source-only ABI generation cannot compute bridge methods of %s, because types"
+                + " that decide them are missing from the reduced classpath.\n"
+                + "Bridge methods: %s\n"
+                + "Add the providers of the following classes to source_only_abi_deps in %s.\n"
+                + "KOSABI_JASABI_MISSING_SUPERTYPES: %s",
+            type.getQualifiedName(),
+            String.join(", ", lostBridges),
+            ruleInfo.getRuleName(),
+            String.join(", ", missingTypes));
+      }
+      String generatedNames = String.join(", ", generated);
+      return String.format(
+          "Source-only ABI generation cannot compute bridge methods of %s, because it lacks types"
+              + " that decide them: an annotation processor that does not affect the ABI"
+              + " generates %s in this compilation, and source-only ABI generation does not run"
+              + " it%s.\n"
+              + "Bridge methods: %s\n"
+              + "Declare that processor as affecting the ABI, or keep %s out of the supertypes and"
+              + " bridged method signatures of %s%s.\n"
+              + "KOSABI_JASABI_MISSING_SUPERTYPES: %s",
+          type.getQualifiedName(),
+          generatedNames,
+          provided.isEmpty()
+              ? ""
+              : String.format("; the reduced classpath lacks %s", String.join(", ", provided)),
+          String.join(", ", lostBridges),
+          generatedNames,
+          type.getQualifiedName(),
+          provided.isEmpty()
+              ? ""
+              : String.format(
+                  ", and add the providers of %s to source_only_abi_deps in %s",
+                  String.join(", ", provided), ruleInfo.getRuleName()),
+          String.join(", ", missingTypes));
+    }
+
+    /**
+     * Whether the class {@code qualifiedName} names, or a class enclosing it, is one an annotation
+     * processor that does not affect the ABI generates in this compilation.
+     */
+    private boolean isNamedFromNonAbiProcessor(String qualifiedName) {
+      for (int dot = qualifiedName.indexOf('.');
+          dot != -1;
+          dot = qualifiedName.indexOf('.', dot + 1)) {
+        if (typesFromNonAbiProcessors.contains(qualifiedName.substring(0, dot))) {
+          return true;
+        }
+      }
+      return typesFromNonAbiProcessors.contains(qualifiedName);
+    }
+
+    /**
+     * The missing classes a type argument passes to the implementation of {@code bridgeMethod} when
+     * through them source-only ABI generation loses that implementation, or an empty set. The
+     * implementation's parameters take the type argument where the bridged method declares a type
+     * variable ({@link #typeArgumentClasses}). On the reduced classpath javac reads a missing class
+     * that a source names as an error type, which its same-type test takes for any type ({@link
+     * #isMissingWildcard}).
+     *
+     * <p>The clause models a subset of the decision and is silent for a bridge whose decision
+     * involves anything outside it ({@link #unmodelledConstruct}), static and generic methods
+     * included. Within the subset it compares methods with {@link #matchOnReducedClasspath} and
+     * takes the implementation as lost when:
+     *
+     * <ul>
+     *   <li>an earlier method of the implementation's class has the same arguments ({@code
+     *       Relation.SAME_ARGUMENTS}), or a later one that names a missing class has a subsignature
+     *       of the implementation's, both compared as declared. This follows the source-only ABIs
+     *       that source-only ABI generation produces, not a step of javac's member entry: {@code
+     *       Check.checkUnique} (JDK 21 lines 4011-4044; JDK 25.0.5.1 lines 4162-4195) enters a
+     *       method whose own type is erroneous without comparing it, skips methods flagged {@code
+     *       CLASH}, reports methods that differ only in varargs, and enters a method that collides
+     *       with an earlier one only by erasure, flagging it {@code CLASH};
+     *   <li>a method of the checked class, whatever its access, or a method the checked class
+     *       inherits ({@link #isInheritedIn}) from a class between it and the implementation's
+     *       class has a subsignature of the implementation's, both read as members of the class
+     *       that declares that method ({@code MethodSymbol.overrides}, JDK 21 lines 2141-2171; JDK
+     *       25.0.5.1 lines 2150-2180, over the members {@code JavacElements.addMembers} collects,
+     *       JDK 21 lines 553-570; JDK 25.0.5.1 lines 566-583).
+     * </ul>
+     *
+     * <p>The type-argument classes are reported when their providers alone break the match ({@code
+     * Match.alone}); when the other method's own missing classes decide the match, this clause does
+     * not report the bridge. (the cited methods' bytecode is identical in JDK 21 and 25.0.5.1; Buck
+     * runs the bundled Temurin 25.0.5.1.)
+     */
+    private Set<TypeElement> implementationLossClasses(
+        TypeElement type, BridgeMethod bridgeMethod, ExecutableType asMember) {
+      ExecutableElement implementation = bridgeMethod.from;
+      ExecutableElement overridden = bridgeMethod.to;
+      TypeElement implementationClass = owner(implementation);
+      if (implementation == overridden || !sourceTypes.contains(implementationClass)) {
+        return Collections.emptySet();
+      }
+      Set<TypeElement> typeArguments = typeArgumentClasses(bridgeMethod, asMember);
+      if (typeArguments.isEmpty()
+          || unmodelledConstruct(type, implementation, overridden) != null) {
+        return Collections.emptySet();
+      }
+      boolean inherited = implementationClass != type;
+      boolean lost = false;
+      List<ExecutableElement> overloads = overloadsOf(implementationClass, implementation);
+      int implementationIndex = overloads.indexOf(implementation);
+      for (int i = 0; i < overloads.size(); i++) {
+        ExecutableElement overload = overloads.get(i);
+        if (overload == implementation) {
+          continue;
+        }
+        if (i < implementationIndex) {
+          Match dropping =
+              matchOnReducedClasspath(null, implementation, overload, Relation.SAME_ARGUMENTS);
+          if (dropping != null) {
+            lost |= decidedBy(dropping, typeArguments);
+            continue;
+          }
+        }
+        if ((inherited && (i < implementationIndex || !isInheritedIn(elements, overload, type)))
+            || !signatureMentionsMissingClass(overload)) {
+          continue;
+        }
+        lost |=
+            decidedBy(
+                matchOnReducedClasspath(null, implementation, overload, Relation.SUBSIGNATURE),
+                typeArguments);
+      }
+      for (TypeElement below = type;
+          below != null && below != implementationClass;
+          below = superclassOf(below)) {
+        for (ExecutableElement method : overloadsOf(below, implementation)) {
+          // isInheritedIn is true for a method of the checked class itself; the first test states
+          // that its methods always count.
+          if (below != type && !isInheritedIn(elements, method, type)) {
+            continue;
+          }
+          lost |=
+              decidedBy(
+                  matchOnReducedClasspath(below, implementation, method, Relation.SUBSIGNATURE),
+                  typeArguments);
+        }
+      }
+      return lost ? typeArguments : Collections.emptySet();
+    }
+
+    /** Whether the providers of {@code typeArguments} alone break {@code match}. */
+    private static boolean decidedBy(@Nullable Match match, Set<TypeElement> typeArguments) {
+      return match != null && !Collections.disjoint(match.alone, typeArguments);
+    }
+
+    /**
+     * The first construct in the decision on the bridge from {@code implementation} to {@code
+     * overridden} that {@link #implementationLossClasses} does not model, or null. The decision
+     * reads the implementation, the bridged method, and every method with their name and arity,
+     * abstract, default or static, in the checked class and each of its supertypes: the classes
+     * between, the class files that source-only ABI generation falls back to, and every interface
+     * they implement. Each method's parameter types are read as declared and as members of the
+     * checked class, with the bounds of the type variables they use. Not modelled:
+     *
+     * <ul>
+     *   <li>a static method: how javac enters it and whether it hides the implementation;
+     *   <li>a generic method: javac compares methods with type parameters by their bounds and, for
+     *       a subsignature, never through the erasure of one generic method against another ({@code
+     *       HasSameArgs.visitForAll}, JDK 21 lines 3286-3291; JDK 25.0.5.1 lines 3307-3312);
+     *   <li>an array, varargs included: source-only ABI generation lets a method whose missing
+     *       class faces an array stand in for a dropped implementation ({@code
+     *       ElementsExtendedImpl.standsInForDroppedOverload}, which checks neither access nor
+     *       return type: its caller first requires the method to override the bridged method with
+     *       an eligible return type), and the bridge takes the access of the method it selects;
+     *   <li>a raw type, which javac matches against a parameterized type by erasure in one
+     *       direction only ({@code Types.isSubSignature}); how source-only ABI generation then
+     *       selects the implementation is not modelled;
+     *   <li>a wildcard, a missing class inside a parameterized type, or a missing class in the
+     *       bound of a type variable: {@link #sameType} treats such a missing class as itself,
+     *       where javac's error type is the same as any type at any depth;
+     *   <li>a type variable bounded by an intersection: javac compares the interfaces of an
+     *       intersection as a set ({@code Types.isSameTypeVisitor.visitClassType}, lines 1396-1424
+     *       in JDK 21 and 25.0.5.1);
+     *   <li>an implementation that a class-file superclass could supply ({@link
+     *       #classFileImplementation}): source-only ABI generation searches class files only when
+     *       no method of the checked class's members is taken as the implementation or left
+     *       undecided ({@code ElementsExtendedImpl.findHiddenImplementation}), and the bridge then
+     *       takes the access of the method found.
+     * </ul>
+     */
+    @Nullable
+    private String unmodelledConstruct(
+        TypeElement type, ExecutableElement implementation, ExecutableElement overridden) {
+      List<ExecutableElement> decision = new ArrayList<>();
+      decision.add(implementation);
+      decision.add(overridden);
+      Deque<TypeElement> supertypes = new ArrayDeque<>();
+      Set<TypeElement> visited = new HashSet<>();
+      supertypes.add(type);
+      while (!supertypes.isEmpty()) {
+        TypeElement current = supertypes.pop();
+        if (!visited.add(current)) {
+          continue;
+        }
+        decision.addAll(overloadsOf(current, implementation));
+        TypeElement superclass = superclassOf(current);
+        if (superclass != null) {
+          supertypes.add(superclass);
+        }
+        for (TypeMirror superinterface : current.getInterfaces()) {
+          if (superinterface.getKind() == TypeKind.DECLARED) {
+            supertypes.add((TypeElement) ((DeclaredType) superinterface).asElement());
+          }
+        }
+      }
+      for (ExecutableElement method : decision) {
+        if (method.getModifiers().contains(Modifier.STATIC)) {
+          return "static method";
+        }
+        if (!method.getTypeParameters().isEmpty()) {
+          return "generic method";
+        }
+        List<TypeMirror> parameterTypes =
+            new ArrayList<>(executable(method.asType()).getParameterTypes());
+        parameterTypes.addAll(memberType(type, method).getParameterTypes());
+        for (TypeMirror parameterType : parameterTypes) {
+          String construct = unmodelledConstruct(parameterType, false, new HashSet<>());
+          if (construct != null) {
+            return construct;
+          }
+        }
+      }
+      return classFileImplementation(type, overridden) != null ? "class-file implementation" : null;
+    }
+
+    /**
+     * The construct of {@code type} that the clause does not model, as listed above, or null.
+     * {@code nested} tells whether {@code type} sits inside a parameterized type or a bound; {@code
+     * variables} holds the type variables whose bounds are being read, so a bound that refers to
+     * its own variable ends the walk.
+     */
+    @Nullable
+    private String unmodelledConstruct(TypeMirror type, boolean nested, Set<Element> variables) {
+      switch (type.getKind()) {
+        case ARRAY:
+          return "array";
+        case WILDCARD:
+          return "wildcard";
+        case TYPEVAR:
+          TypeVariable variable = (TypeVariable) type;
+          if (!variables.add(variable.asElement())) {
+            return null;
+          }
+          TypeMirror bound = variable.getUpperBound();
+          return bound.getKind() == TypeKind.INTERSECTION
+              ? "intersection bound"
+              : unmodelledConstruct(bound, true, variables);
+        case DECLARED:
+          DeclaredType declared = (DeclaredType) type;
+          TypeElement element = (TypeElement) declared.asElement();
+          if (nested && isMissing(element)) {
+            return "missing class in a type argument or bound";
+          }
+          if (!element.getTypeParameters().isEmpty() && declared.getTypeArguments().isEmpty()) {
+            return "raw type";
+          }
+          for (TypeMirror argument : declared.getTypeArguments()) {
+            String construct = unmodelledConstruct(argument, true, variables);
+            if (construct != null) {
+              return construct;
+            }
+          }
+          TypeMirror enclosing = declared.getEnclosingType();
+          return enclosing.getKind() == TypeKind.DECLARED
+              ? unmodelledConstruct(enclosing, nested, variables)
+              : null;
+        // $CASES-OMITTED$
+        default:
+          return null;
+      }
+    }
+
+    /**
+     * The missing classes a type argument passes to the parameters of the bridged method: those its
+     * parameters as a member of the class name where the bridged method declares a type variable,
+     * through every supertype in between.
+     */
+    private Set<TypeElement> typeArgumentClasses(
+        BridgeMethod bridgeMethod, ExecutableType asMember) {
+      Set<TypeElement> result = new HashSet<>();
+      List<? extends TypeMirror> declared =
+          executable(bridgeMethod.to.asType()).getParameterTypes();
+      List<? extends TypeMirror> substituted = asMember.getParameterTypes();
+      for (int i = 0; i < declared.size() && i < substituted.size(); i++) {
+        TypeMirror parameter = declared.get(i);
+        while (parameter.getKind() == TypeKind.ARRAY) {
+          parameter = ((ArrayType) parameter).getComponentType();
+        }
+        if (parameter.getKind() == TypeKind.TYPEVAR) {
+          TypeElement erased = erasedClass(substituted.get(i));
+          if (erased != null && isMissing(erased)) {
+            result.add(erased);
+          }
+        }
+      }
+      return result;
+    }
+
+    /**
+     * Whether javac, compiling against the reduced classpath, takes {@code type} for any type
+     * there: a class missing from the reduced classpath that a source of this compilation names.
+     * javac has only an error type for it, which matches every type
+     * (Types.isSameTypeVisitor.visitErrorType, line 1480 in JDK 21 and 25.0.5.1). A class file
+     * names a missing class by its binary name, a class type whose completion fails, which matches
+     * only itself.
+     */
+    private boolean isMissingWildcard(TypeMirror type, boolean sourceDeclared) {
+      return sourceDeclared && isMissingClass(type);
+    }
+
+    /** How {@link #matchOnReducedClasspath} relates two methods' parameters. */
+    private enum Relation {
+      /**
+       * The same parameter types ({@code Types.hasSameArgs}, for methods without type parameters).
+       */
+      SAME_ARGUMENTS,
+      /**
+       * The other method's type is a subsignature of the method's ({@code
+       * Types.isSubSignature(other, method)}), as an overriding or a hiding method's must be.
+       */
+      SUBSIGNATURE,
+    }
+
+    /**
+     * How two methods match on the reduced classpath: the missing classes at the positions where
+     * they differ.
+     */
+    private static final class Match {
+      final Set<TypeElement> missing = new HashSet<>();
+
+      /**
+       * The missing classes at positions where the other method names none: with their providers
+       * alone, the two methods no longer match.
+       */
+      final Set<TypeElement> alone = new HashSet<>();
+    }
+
+    /**
+     * How two methods without type parameters match on the reduced classpath, where a parameter
+     * that is a missing class a source names matches any type and one that a class file names
+     * matches only itself ({@link #isMissingWildcard}). They match when, at every position that is
+     * not such a missing class, their parameter types are the same ({@link #sameType}) or, for
+     * {@code Relation.SUBSIGNATURE}, those of {@code other} are the erasures of {@code method}'s
+     * (Types.isSubSignature, JDK 21 line 2802; JDK 25.0.5.1 line 2823). The types are read as
+     * declared or, with {@code memberOf}, as members of that class. Returns null when the methods
+     * do not match, or when they match without a missing class. The caller has ruled out generic
+     * methods, arrays, wildcards and missing classes inside parameterized types ({@link
+     * #unmodelledConstruct}). (the cited methods' bytecode is identical in JDK 21 and 25.0.5.1;
+     * Buck runs the bundled Temurin 25.0.5.1.)
+     */
+    @Nullable
+    private Match matchOnReducedClasspath(
+        @Nullable TypeElement memberOf,
+        ExecutableElement method,
+        ExecutableElement other,
+        Relation relation) {
+      ExecutableType methodType =
+          memberOf == null ? executable(method.asType()) : memberType(memberOf, method);
+      ExecutableType otherType =
+          memberOf == null ? executable(other.asType()) : memberType(memberOf, other);
+      boolean methodInSource = sourceTypes.contains(owner(method));
+      boolean otherInSource = sourceTypes.contains(owner(other));
+      List<? extends TypeMirror> parameters = methodType.getParameterTypes();
+      List<? extends TypeMirror> otherParameters = otherType.getParameterTypes();
+      if (parameters.size() != otherParameters.size()) {
+        return null;
+      }
+      Match match = new Match();
+      boolean same = true;
+      boolean otherErasures = true;
+      for (int i = 0; i < parameters.size(); i++) {
+        TypeMirror parameter = parameters.get(i);
+        TypeMirror otherParameter = otherParameters.get(i);
+        TypeElement missingClass = missingClass(parameter, methodInSource);
+        TypeElement otherMissingClass = missingClass(otherParameter, otherInSource);
+        if (missingClass == null && otherMissingClass == null) {
+          same &= sameType(parameter, otherParameter);
+          otherErasures &= sameType(types.erasure(parameter), otherParameter);
+          continue;
+        }
+        if (namesClass(otherParameter, missingClass) || namesClass(parameter, otherMissingClass)) {
+          // A class both methods name matches whether or not it is on the reduced classpath.
+          continue;
+        }
+        if (missingClass != null) {
+          match.missing.add(missingClass);
+          if (otherMissingClass == null) {
+            match.alone.add(missingClass);
+          }
+        }
+        if (otherMissingClass != null) {
+          match.missing.add(otherMissingClass);
+          if (missingClass == null) {
+            match.alone.add(otherMissingClass);
+          }
+        }
+      }
+      boolean related;
+      switch (relation) {
+        case SAME_ARGUMENTS:
+          related = same;
+          break;
+        case SUBSIGNATURE:
+          related = same || otherErasures;
+          break;
+        default:
+          throw new AssertionError(relation);
+      }
+      return related && !match.missing.isEmpty() ? match : null;
+    }
+
+    /**
+     * Whether two types are the same: declared types of one class with the same type arguments and
+     * enclosing types, the same type variable, and anything else by {@code Types.isSameType}. This
+     * is its own recursion, not javac's {@code Types.isSameTypeVisitor} (lines 1351-1480 in JDK 21
+     * and 25.0.5.1), which takes an error type for any type at any depth: here a missing class is
+     * the class itself.
+     */
+    private boolean sameType(TypeMirror type, TypeMirror other) {
+      if (type.getKind() != other.getKind()) {
+        return false;
+      }
+      switch (type.getKind()) {
+        case DECLARED:
+          DeclaredType declared = (DeclaredType) type;
+          DeclaredType otherDeclared = (DeclaredType) other;
+          if (!declared.asElement().equals(otherDeclared.asElement())) {
+            return false;
+          }
+          List<? extends TypeMirror> arguments = declared.getTypeArguments();
+          List<? extends TypeMirror> otherArguments = otherDeclared.getTypeArguments();
+          if (arguments.size() != otherArguments.size()) {
+            return false;
+          }
+          for (int i = 0; i < arguments.size(); i++) {
+            if (!sameType(arguments.get(i), otherArguments.get(i))) {
+              return false;
+            }
+          }
+          TypeMirror enclosing = declared.getEnclosingType();
+          return enclosing.getKind() != TypeKind.DECLARED
+              || sameType(enclosing, otherDeclared.getEnclosingType());
+        case TYPEVAR:
+          return ((TypeVariable) type).asElement().equals(((TypeVariable) other).asElement());
+        // $CASES-OMITTED$
+        default:
+          return types.isSameType(type, other);
+      }
+    }
+
+    /**
+     * The class that javac reads as an error type on the reduced classpath at this position of a
+     * method declared in a source of this compilation ({@code sourceDeclared}) or in a class file,
+     * or null.
+     */
+    @Nullable
+    private TypeElement missingClass(TypeMirror type, boolean sourceDeclared) {
+      return isMissingWildcard(type, sourceDeclared)
+          ? (TypeElement) ((DeclaredType) type).asElement()
+          : null;
+    }
+
+    private static boolean namesClass(TypeMirror type, @Nullable TypeElement element) {
+      return element != null
+          && type.getKind() == TypeKind.DECLARED
+          && ((DeclaredType) type).asElement().equals(element);
+    }
+
+    /**
+     * Whether javac reads the method's type as erroneous on the reduced classpath, which makes it
+     * enter the method whatever it matches.
+     */
+    private boolean signatureMentionsMissingClass(ExecutableElement method) {
+      ExecutableType type = executable(method.asType());
+      if (mentionsMissingClass(type.getReturnType())) {
+        return true;
+      }
+      for (TypeMirror parameter : type.getParameterTypes()) {
+        if (mentionsMissingClass(parameter)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private boolean mentionsMissingClass(TypeMirror type) {
+      switch (type.getKind()) {
+        case ARRAY:
+          return mentionsMissingClass(((ArrayType) type).getComponentType());
+        case WILDCARD:
+          WildcardType wildcard = (WildcardType) type;
+          TypeMirror bound =
+              wildcard.getExtendsBound() != null
+                  ? wildcard.getExtendsBound()
+                  : wildcard.getSuperBound();
+          return bound != null && mentionsMissingClass(bound);
+        case DECLARED:
+          DeclaredType declared = (DeclaredType) type;
+          if (isMissing((TypeElement) declared.asElement())) {
+            return true;
+          }
+          for (TypeMirror argument : declared.getTypeArguments()) {
+            if (mentionsMissingClass(argument)) {
+              return true;
+            }
+          }
+          TypeMirror enclosing = declared.getEnclosingType();
+          return enclosing.getKind() == TypeKind.DECLARED && mentionsMissingClass(enclosing);
+        // $CASES-OMITTED$
+        default:
+          return false;
+      }
+    }
+
+    /** The methods of {@code type} with the name and arity of {@code method}, in source order. */
+    private static List<ExecutableElement> overloadsOf(TypeElement type, ExecutableElement method) {
+      List<ExecutableElement> result = new ArrayList<>();
+      for (ExecutableElement candidate : ElementFilter.methodsIn(type.getEnclosedElements())) {
+        if (candidate.getSimpleName().contentEquals(method.getSimpleName())
+            && candidate.getParameters().size() == method.getParameters().size()) {
+          result.add(candidate);
+        }
+      }
+      return result;
+    }
+
+    private ExecutableType memberType(TypeElement type, ExecutableElement method) {
+      try {
+        return executable(types.asMemberOf((DeclaredType) type.asType(), method));
+      } catch (IllegalArgumentException e) {
+        return executable(method.asType());
+      }
+    }
+
+    /**
+     * A method of a class-file superclass of {@code type} that source-only ABI generation could
+     * take as the implementation of {@code overridden} ({@code
+     * ElementsExtendedImpl.findHiddenImplementation}, which reads class-file superclasses only), or
+     * null: the bridged method is abstract or a default method; the method is not abstract, the
+     * checked class inherits it ({@link #isInheritedIn}), its type as a member of the checked class
+     * is a subsignature of the bridged method's ({@code Types.isSubSignature}), and its return type
+     * passes {@link #returnTypeSubstitutable}; its class is not a subtype of the bridged method's
+     * class, which would have its own bridge. A missing class both name is one class in this
+     * compilation. Static methods never get here: the clause is silent when one has the bridged
+     * method's name and arity. Unlike source-only ABI generation, this searches whether or not a
+     * method of the checked class's members was taken as the implementation or left undecided.
+     */
+    @Nullable
+    private ExecutableElement classFileImplementation(
+        TypeElement type, ExecutableElement overridden) {
+      Set<Modifier> overriddenModifiers = overridden.getModifiers();
+      if (!overriddenModifiers.contains(Modifier.ABSTRACT)
+          && !overriddenModifiers.contains(Modifier.DEFAULT)) {
+        return null;
+      }
+      TypeMirror erasedOverriddenOwner = types.erasure(owner(overridden).asType());
+      ExecutableType overriddenType = memberType(type, overridden);
+      for (TypeElement current = superclassOf(type);
+          current != null;
+          current = superclassOf(current)) {
+        if (sourceTypes.contains(current)
+            || types.isSubtype(types.erasure(current.asType()), erasedOverriddenOwner)) {
+          continue;
+        }
+        for (ExecutableElement candidate : overloadsOf(current, overridden)) {
+          if (candidate.getModifiers().contains(Modifier.ABSTRACT)
+              || !isInheritedIn(elements, candidate, type)
+              || !types.isSubsignature(memberType(type, candidate), overriddenType)
+              || !returnTypeSubstitutable(candidate, overridden)) {
+            continue;
+          }
+          return candidate;
+        }
+      }
+      return null;
+    }
+
+    /**
+     * Whether source-only ABI generation accepts {@code candidate}'s return type for an
+     * implementation of {@code overridden}, as {@code ElementsExtendedImpl.returnTypeSubstitutable}
+     * does (fbcode/buck2/prelude/toolchains/android/src/com/facebook/buck/jvm/java/plugin/adapter/
+     * ElementsExtendedImpl.java, lines 537-554 at master {@code 58e07303ab77}): {@code void} only
+     * for {@code void}, a primitive only for the same primitive, and any reference type for any
+     * reference type.
+     */
+    private static boolean returnTypeSubstitutable(
+        ExecutableElement candidate, ExecutableElement overridden) {
+      if (candidate == overridden) {
+        return true;
+      }
+      TypeMirror candidateReturn = ((ExecutableType) candidate.asType()).getReturnType();
+      TypeMirror overriddenReturn = overridden.getReturnType();
+      boolean candidateVoid = candidateReturn.getKind() == TypeKind.VOID;
+      boolean overriddenVoid = overriddenReturn.getKind() == TypeKind.VOID;
+      if (candidateVoid || overriddenVoid) {
+        return candidateVoid == overriddenVoid;
+      }
+      if (candidateReturn.getKind().isPrimitive() || overriddenReturn.getKind().isPrimitive()) {
+        return candidateReturn.getKind() == overriddenReturn.getKind();
+      }
+      return true;
+    }
+
+    private boolean isMissingClass(TypeMirror type) {
+      return type.getKind() == TypeKind.DECLARED
+          && isMissing((TypeElement) ((DeclaredType) type).asElement());
+    }
+
+    /**
+     * The superclass whose ABI lost {@code bridgeMethod}, or null when the bridge is the class's
+     * own. javac adds a bridge whose implementation a superclass declares only when the VM would
+     * not reach it otherwise; when that superclass is itself a subtype of the bridged method's
+     * type, javac gives the superclass the bridge too, so its class ABI carries it and an edge in
+     * its target restores it. kotlinc does not write such bridges, so a Kotlin superclass never
+     * carries one and the bridge stays the subclass's own.
+     */
+    @Nullable
+    private TypeElement lostInSuperclass(TypeElement type, BridgeMethod bridgeMethod) {
+      if (bridgeMethod.from == bridgeMethod.to) {
+        return null;
+      }
+      TypeElement implementationOwner = owner(bridgeMethod.from);
+      if (implementationOwner == type
+          || sourceTypes.contains(implementationOwner)
+          || isKotlinCompiled(implementationOwner)) {
+        return null;
+      }
+      TypeElement bridgedOwner = owner(bridgeMethod.to);
+      return types.isSubtype(
+              types.erasure(implementationOwner.asType()), types.erasure(bridgedOwner.asType()))
+          ? implementationOwner
+          : null;
+    }
+
+    private static boolean isKotlinCompiled(TypeElement type) {
+      for (AnnotationMirror annotation : type.getAnnotationMirrors()) {
+        Element annotationType = annotation.getAnnotationType().asElement();
+        if (annotationType instanceof TypeElement
+            && ((TypeElement) annotationType).getQualifiedName().contentEquals("kotlin.Metadata")) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private static TypeElement owner(Element member) {
+      Element enclosing = member.getEnclosingElement();
+      if (!(enclosing instanceof TypeElement)) {
+        throw new IllegalStateException("Not a type member: " + member);
+      }
+      return (TypeElement) enclosing;
+    }
+
+    private static ExecutableType executable(TypeMirror type) {
+      if (!(type instanceof ExecutableType)) {
+        throw new IllegalStateException("Not an executable type: " + type);
+      }
+      return (ExecutableType) type;
+    }
+
+    /**
+     * Whether source-only ABI generation lacks {@code type}. A class that an annotation processor
+     * which does not affect the ABI generates in this compilation counts as missing: source-only
+     * ABI generation does not run that processor.
+     */
+    private boolean isMissing(TypeElement type) {
+      return !isInSystemModule(type)
+          && ((!sourceTypes.contains(type) && !fileManager.typeWillBeAvailable(type))
+              || isFromNonAbiProcessor(type));
+    }
+
+    private boolean isFromNonAbiProcessor(TypeElement type) {
+      Element topLevel = type;
+      while (topLevel.getEnclosingElement() instanceof TypeElement) {
+        topLevel = topLevel.getEnclosingElement();
+      }
+      return topLevel instanceof TypeElement
+          && typesFromNonAbiProcessors.contains(
+              ((TypeElement) topLevel).getQualifiedName().toString());
+    }
+
+    /**
+     * Whether the members javac holds for {@code type} include a bridge method. Once javac has
+     * generated {@code type}, they include every bridge method javac gives it. True when the
+     * members are not known.
+     */
+    private static boolean hasBridgeMembers(TypeElement type) {
+      if (!(type instanceof Symbol.ClassSymbol)) {
+        return true;
+      }
+      Iterable<Symbol> members = javacMembers((Symbol.ClassSymbol) type);
+      if (members == null) {
+        return true;
+      }
+      for (Symbol member : members) {
+        if (member instanceof Symbol.MethodSymbol && (member.flags() & Flags.BRIDGE) != 0) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /** The members javac holds for {@code type}, or null when they are not known. */
+    @Nullable
+    private static Iterable<Symbol> javacMembers(Symbol.ClassSymbol type) {
+      com.sun.tools.javac.code.Scope.WriteableScope members;
+      try {
+        members = type.members();
+      } catch (Symbol.CompletionFailure e) {
+        return null;
+      }
+      return members == null ? null : members.getSymbols();
+    }
+
+    private void collectMissingSupertypes(
+        TypeElement type, Set<TypeElement> visited, Set<String> missingTypes) {
+      for (TypeMirror supertype : directSupertypes(type)) {
+        if (supertype.getKind() != TypeKind.DECLARED) {
+          continue;
+        }
+        TypeElement supertypeElement = (TypeElement) ((DeclaredType) supertype).asElement();
+        if (!visited.add(supertypeElement)) {
+          continue;
+        }
+        if (isMissing(supertypeElement)) {
+          missingTypes.add(supertypeElement.getQualifiedName().toString());
+        }
+        collectMissingSupertypes(supertypeElement, visited, missingTypes);
+      }
+    }
+
+    private static Set<TypeElement> signatureClasses(ExecutableType method) {
+      Set<TypeElement> result = new HashSet<>();
+      List<TypeMirror> signature = new ArrayList<>(method.getParameterTypes());
+      signature.add(method.getReturnType());
+      for (TypeMirror type : signature) {
+        TypeElement erased = erasedClass(type);
+        if (erased != null) {
+          result.add(erased);
+        }
+      }
+      return result;
+    }
+
+    /**
+     * The classes the thrown types of a method erase to. A bridge carries the erased thrown types
+     * of the method it bridges, so a missing one gets the wrong `Exceptions` attribute or loses the
+     * bridge, as a missing parameter or return class does.
+     */
+    private static Set<TypeElement> thrownClasses(ExecutableType method) {
+      Set<TypeElement> result = new HashSet<>();
+      for (TypeMirror thrown : method.getThrownTypes()) {
+        TypeElement erased = erasedClass(thrown);
+        if (erased != null) {
+          result.add(erased);
+        }
+      }
+      return result;
+    }
+
+    /**
+     * Whether the type comes from a named module. Buck compiles against the system modules and the
+     * classpath only, so a named module is a system module, which source-only ABI generation always
+     * has. Without the module system (source level 8), JDK types come from the platform classpath,
+     * which the availability check already covers.
+     */
+    private boolean isInSystemModule(TypeElement type) {
+      ModuleElement module = elements.getModuleOf(type);
+      return module != null && !module.isUnnamed();
+    }
+
+    private String describeBridge(ExecutableElement overridden) {
+      return overridden.getSimpleName() + types.erasure(overridden.asType()).toString();
     }
 
     private void ensureAbsentOrComplete(TypeMirror typeMirror, TreePath path) {
@@ -1141,6 +2360,98 @@ class InterfaceValidator {
 
     private static String packageName(CompilationUnitTree unit) {
       return unit.getPackageName() == null ? "" : unit.getPackageName().toString();
+    }
+
+    /**
+     * Whether code outside {@code topLevel} can subclass a class that inherits the methods of
+     * {@code type}, which is or is nested in a private class: a class it can name that is not
+     * final, and is {@code type} or a subtype of it.
+     */
+    private boolean isReachableThroughAccessibleClass(TypeElement type, TypeElement topLevel) {
+      return subclassableSupertypes
+          .computeIfAbsent(topLevel, this::subclassableSupertypes)
+          .contains(type);
+    }
+
+    /**
+     * The classes of {@code topLevel} that code outside it can name and that are not final, with
+     * their supertypes. Code outside names {@code topLevel} and the member classes of every class
+     * it names that are not private (see {@link #memberClasses}). A final class has no subclass
+     * that could copy the bridges it inherits.
+     */
+    private Set<TypeElement> subclassableSupertypes(TypeElement topLevel) {
+      Map<TypeElement, List<TypeElement>> members = new HashMap<>();
+      Set<TypeElement> nameable = new LinkedHashSet<>();
+      Deque<TypeElement> queue = new ArrayDeque<>();
+      queue.add(topLevel);
+      while (!queue.isEmpty()) {
+        TypeElement next = queue.removeFirst();
+        if (!nameable.add(next)) {
+          continue;
+        }
+        queue.addAll(memberClasses(next, topLevel, members));
+      }
+      Set<TypeElement> result = new HashSet<>();
+      for (TypeElement type : nameable) {
+        if (!type.getModifiers().contains(Modifier.FINAL)) {
+          result.add(type);
+          addSupertypes(type, result);
+        }
+      }
+      return result;
+    }
+
+    /**
+     * The member classes of {@code type} that are not private and that {@code topLevel} declares:
+     * those {@code type} declares, and those it inherits from its supertypes in {@code topLevel}
+     * unless a member class {@code type} declares, private or not, hides them by name (JLS 8.5).
+     * Only a class of {@code topLevel} can extend one of its private classes, so supertypes outside
+     * it pass on none of the classes this check looks for.
+     */
+    private List<TypeElement> memberClasses(
+        TypeElement type, TypeElement topLevel, Map<TypeElement, List<TypeElement>> members) {
+      List<TypeElement> known = members.get(type);
+      if (known != null) {
+        return known;
+      }
+      List<TypeElement> result = new ArrayList<>();
+      Set<String> declared = new HashSet<>();
+      for (TypeElement member :
+          Objects.requireNonNull(ElementFilter.typesIn(type.getEnclosedElements()))) {
+        declared.add(member.getSimpleName().toString());
+        if (!isPrivate(member)) {
+          result.add(member);
+        }
+      }
+      List<TypeMirror> supertypes = new ArrayList<>(type.getInterfaces());
+      supertypes.add(type.getSuperclass());
+      for (TypeMirror supertype : supertypes) {
+        if (!(supertype instanceof DeclaredType)
+            || !(((DeclaredType) supertype).asElement() instanceof TypeElement)) {
+          continue;
+        }
+        TypeElement supertypeElement = (TypeElement) ((DeclaredType) supertype).asElement();
+        if (outermostClass(supertypeElement) != topLevel) {
+          continue;
+        }
+        for (TypeElement inherited : memberClasses(supertypeElement, topLevel, members)) {
+          if (!declared.contains(inherited.getSimpleName().toString())) {
+            result.add(inherited);
+          }
+        }
+      }
+      members.put(type, result);
+      return result;
+    }
+
+    private static TypeElement outermostClass(TypeElement type) {
+      TypeElement result = type;
+      for (Element scope = type.getEnclosingElement();
+          scope instanceof TypeElement;
+          scope = scope.getEnclosingElement()) {
+        result = (TypeElement) scope;
+      }
+      return result;
     }
 
     /**

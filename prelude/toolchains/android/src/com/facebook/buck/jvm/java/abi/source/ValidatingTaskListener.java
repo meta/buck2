@@ -139,7 +139,11 @@ public class ValidatingTaskListener implements TaskListener {
     InterfaceValidator current = validator;
     if (current != null) {
       if (e.getKind() == TaskEvent.Kind.COMPILATION) {
-        current.finishBridgeChecks();
+        // javac has generated every class unless it stopped early: after an error, which drops the
+        // checks, or after the ABI of a `source` mode compile, which this listener does not run
+        // for (`Jsr199JavacInvocation`; Buck2 runs `migrating_to_source_only` targets in `source`
+        // mode, see `get_abi_generation_mode` in `prelude/java/utils/java_utils.bzl`).
+        current.finishBridgeChecks(true);
       }
     }
   }
@@ -152,7 +156,7 @@ public class ValidatingTaskListener implements TaskListener {
   public void finishBridgeChecks() {
     InterfaceValidator current = validator;
     if (current != null) {
-      current.finishBridgeChecks();
+      current.finishBridgeChecks(false);
     }
   }
 }

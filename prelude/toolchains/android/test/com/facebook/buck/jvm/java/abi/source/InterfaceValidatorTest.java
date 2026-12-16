@@ -12,12 +12,14 @@ package com.facebook.buck.jvm.java.abi.source;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import com.facebook.buck.jvm.java.testutil.compiler.CompilerTreeApiTest;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.sun.source.tree.CompilationUnitTree;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -29,14 +31,20 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.RoundEnvironment;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.TypeElement;
+import javax.lang.model.type.TypeMirror;
+import javax.tools.Diagnostic;
 import javax.tools.ToolProvider;
 import org.junit.Before;
 import org.junit.Test;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 public class InterfaceValidatorTest extends CompilerTreeApiTest {
   final ImmutableMap<String, String> CLASSPATH_WITH_COMPLEX_MEMBER_TYPES =
@@ -68,6 +76,14 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
                   "    public class Innerer { }",
                   "  }",
                   "}"));
+
+  private static final String PROPS_SETTER_WITH_BRIDGE =
+      Joiner.on('\n')
+          .join(
+              "package com.facebook.foo;",
+              "public class Foo$$PropsSetter extends com.facebook.bar.Bar<String> {",
+              "  @Override public String get() { return null; }",
+              "}");
 
   private ValidatingTaskListenerFactory taskListenerFactory;
 
@@ -1686,6 +1702,742 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
                 "  KOSABI_JASABI_MISSING_SUPERTYPES: com.facebook.bar.Bar"));
   }
 
+  @Test
+  public void testBridgeMethodsBehindMissingSupertypeAreReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends com.facebook.bar.Bar<String> {",
+                "  @Override public String get() { return null; }",
+                "}"));
+
+    String note = assertBridgeFinding("com.facebook.bar.Bar");
+    assertTrue(
+        note,
+        note.contains(
+            "Source-only ABI generation cannot compute bridge methods of com.facebook.foo.Foo,"
+                + " because types that decide them are missing from the reduced classpath."));
+    assertTrue(note, note.contains("Bridge methods: get()java.lang.Object"));
+  }
+
+  @Test
+  public void testBridgeMethodsBehindMissingTransitiveSupertypeNameOnlyTheMissingOne()
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> extends com.facebook.baz.Baz<T>"
+                + " { }",
+            "com/facebook/baz/Baz.java",
+            "package com.facebook.baz; public abstract class Baz<T> { public abstract T get(); }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends com.facebook.bar.Bar<String> {",
+                "  @Override public String get() { return null; }",
+                "}"));
+    assertBridgeFinding("com.facebook.baz.Baz");
+  }
+
+  @Test
+  public void testMissingSupertypeWithoutBridgeMethodsIsNotReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public abstract class Foo extends com.facebook.bar.Bar<String> {",
+                "  public void run() {}",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsWithAvailableSupertypesAreNotReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends com.facebook.bar.Bar<String> {",
+                "  @Override public String get() { return null; }",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfNestedClassBehindMissingInterfaceAreReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Source.java",
+            "package com.facebook.bar; public interface Source<T> { T next(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo {",
+                "  public static class Names implements com.facebook.bar.Source<String> {",
+                "    @Override public String next() { return null; }",
+                "  }",
+                "}"));
+    assertBridgeFinding("com.facebook.bar.Source");
+  }
+
+  @Test
+  public void
+      testBridgeMethodsBehindMissingTypeArgumentAreNotReportedWithoutAnotherSameShapeMethod()
+          throws IOException {
+    // The bridge `post(Object)` has the descriptor of `Task.post`, which resolves, and the only
+    // `post` with one parameter is the implementation, so source-only ABI generation emits the
+    // bridge although `Result` is missing.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Task.java",
+            "package com.facebook.bar; public abstract class Task<R> { protected void post(R r) {}"
+                + " }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Result;",
+                "public abstract class Foo extends com.facebook.bar.Task<Result> {",
+                "  @Override protected void post(Result r) {}",
+                "  protected void post(Result r, int attempt) {}",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsBehindMissingTypeArgumentAreReportedWithAnotherSameShapeMethod()
+      throws IOException {
+    // `post(String)` and `post(Result)` match each other while `Result` is missing, which hides the
+    // implementation of `Task.post` from source-only ABI generation.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Task.java",
+            "package com.facebook.bar; public abstract class Task<R> { protected void post(R r) {}"
+                + " }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Result;",
+                "public abstract class Foo extends com.facebook.bar.Task<Result> {",
+                "  protected void post(String s) {}",
+                "  @Override protected void post(Result r) {}",
+                "}"));
+    String note = assertBridgeFinding("com.facebook.baz.Result");
+    assertTrue(note, note.contains("Bridge methods: post(java.lang.Object)void"));
+  }
+
+  @Test
+  public void testABridgeLostToAnOverloadOfASourceSupertypeIsLeftToTheSameNameCheck()
+      throws IOException {
+    // `Writer.put(Ctx, boolean)` names a missing class, so javac does not enter the later
+    // `put(T, boolean)` in `Writer` and `Foo` loses the bridge `put(Object, boolean)`. `Ctx`'s
+    // provider restores it and `Result`'s alone does not, so the check of same-name methods
+    // reports it, naming `Ctx`; the type argument `Result` decides nothing here.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }",
+            "com/facebook/baz/Ctx.java",
+            "package com.facebook.baz; public class Ctx { }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Writer.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "public interface Writer<T> {",
+                    "  default void put(com.facebook.baz.Ctx c, boolean b) {}",
+                    "  void put(T t, boolean b);",
+                    "}"),
+            "Foo.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.baz.Result;",
+                    "public class Foo implements Writer<Result> {",
+                    "  @Override public void put(Result r, boolean b) {}",
+                    "}")));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeLostToAnOverloadOfASourceInterfaceAboveAClassFileIsLeftToTheSameNameCheck()
+      throws IOException {
+    // In a mixed module, javac reads the module's Kotlin classes as class files: `Mid` comes from a
+    // class file, and its supertype `Writer` is a source of this compilation. As without `Mid`,
+    // `Writer`'s own overload naming `Ctx` drops `put(T, boolean)`: the check of same-name methods
+    // reports it.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String writer =
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public interface Writer<T> {",
+                "  default void put(com.facebook.baz.Ctx c, boolean b) {}",
+                "  void put(T t, boolean b);",
+                "}");
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }",
+            "com/facebook/baz/Ctx.java",
+            "package com.facebook.baz; public class Ctx { }",
+            "com/facebook/foo/Writer.java",
+            writer,
+            "com/facebook/bar/Mid.java",
+            "package com.facebook.bar; public interface Mid<T> extends com.facebook.foo.Writer<T> {"
+                + " }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Writer.java",
+            writer,
+            "Foo.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.baz.Result;",
+                    "public class Foo implements com.facebook.bar.Mid<Result> {",
+                    "  @Override public void put(Result r, boolean b) {}",
+                    "}")));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeLostToAnOverloadOfASourceClassAboveAClassFileIsLeftToTheSameNameCheck()
+      throws IOException {
+    // `Writer`'s own overload naming `Ctx` drops `put(T, boolean)`: the check of same-name methods
+    // reports it.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String writer =
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public abstract class Writer<T> {",
+                "  public void put(com.facebook.baz.Ctx c, boolean b) {}",
+                "  public abstract void put(T t, boolean b);",
+                "}");
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }",
+            "com/facebook/baz/Ctx.java",
+            "package com.facebook.baz; public class Ctx { }",
+            "com/facebook/foo/Writer.java",
+            writer,
+            "com/facebook/bar/Mid.java",
+            "package com.facebook.bar; public abstract class Mid<T> extends"
+                + " com.facebook.foo.Writer<T> { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Writer.java",
+            writer,
+            "Foo.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.baz.Result;",
+                    "public class Foo extends com.facebook.bar.Mid<Result> {",
+                    "  @Override public void put(Result r, boolean b) {}",
+                    "}")));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeLostToAStaticMethodOfASourceClassAboveAClassFileIsLeftToTheSameNameCheck()
+      throws IOException {
+    // While `Ctx` is missing, the static `Base.post(Ctx)` hides `Task.post` in the source-only
+    // ABI's view of `Foo`: the check of same-name methods reports it, naming `Ctx`.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String base =
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public abstract class Base<R> extends com.facebook.bar.Task<R> {",
+                "  public static void post(com.facebook.baz.Ctx c) {}",
+                "}");
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Task.java",
+            "package com.facebook.bar; public abstract class Task<R> { public void post(R r) {} }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }",
+            "com/facebook/baz/Ctx.java",
+            "package com.facebook.baz; public class Ctx { }",
+            "com/facebook/foo/Base.java",
+            base,
+            "com/facebook/bar/Mid.java",
+            "package com.facebook.bar; public abstract class Mid<R> extends"
+                + " com.facebook.foo.Base<R> { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Base.java",
+            base,
+            "Foo.java",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "import com.facebook.baz.Result;",
+                    "public abstract class Foo extends com.facebook.bar.Mid<Result> {",
+                    "  @Override public void post(Result r) {}",
+                    "}")));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testConfusableMethodsOfOneBridgeDoNotReportTheTypeArgumentOfAnother()
+      throws IOException {
+    // While `Ctx` is missing, `setContext(Ctx)` and `setContext(Object)` match each other, and the
+    // source-only ABI loses the bridge `setContext(Object)Builder`; `Ctx` comes from no type
+    // argument, so this check leaves that loss to the check of same-name methods. `post(Object)`
+    // keeps its bridge: no method can be confused with its implementation, and `Result`, which
+    // only `post` takes from the type argument, decides nothing (its provider alone does not
+    // restore `setContext(Object)Builder`).
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Builder.java",
+            "package com.facebook.bar; public abstract class Builder<T> { public abstract void"
+                + " post(T t); public Builder<T> setContext(Object o) { return this; } }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }",
+            "com/facebook/baz/Ctx.java",
+            "package com.facebook.baz; public class Ctx { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Ctx;",
+                "import com.facebook.baz.Result;",
+                "public class Foo extends com.facebook.bar.Builder<Result> {",
+                "  @Override public void post(Result r) {}",
+                "  @Override public Foo setContext(Object o) { return this; }",
+                "  public Foo setContext(Ctx c) { return this; }",
+                "}"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsWithMissingThrownTypeOfClassFileMethodAreNotReported()
+      throws IOException {
+    // The class file names the thrown class, so source-only ABI generation computes the bridge.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Deriver.java",
+            "package com.facebook.bar; public interface Deriver {"
+                + " Object update(byte[] input) throws com.facebook.baz.CryptoException; }",
+            "com/facebook/baz/CryptoException.java",
+            "package com.facebook.baz; public class CryptoException extends Exception { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.CryptoException;",
+                "public class Foo implements com.facebook.bar.Deriver {",
+                "  @Override public Foo update(byte[] input) throws CryptoException { return this;"
+                    + " }",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsWithMissingThrownTypeOfSourceMethodAreReported() throws IOException {
+    // The shape of `FeO2NoiseSymmetricState.update`: a covariant-return bridge of a method of a
+    // source type in the same target that throws an exception off the reduced classpath.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/CryptoException.java",
+            "package com.facebook.baz; public class CryptoException extends Exception { }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Deriver.java",
+            "package com.facebook.foo; public interface Deriver {"
+                + " Object update(byte[] input) throws com.facebook.baz.CryptoException; }",
+            "Foo.java",
+            "package com.facebook.foo; public class Foo implements Deriver {"
+                + " @Override public Foo update(byte[] input)"
+                + " throws com.facebook.baz.CryptoException { return this; } }"));
+    assertBridgeFinding("com.facebook.baz.CryptoException");
+  }
+
+  @Test
+  public void testBridgesThatAClassFileSuperclassLacksAreReportedOnceAgainstTheSuperclass()
+      throws IOException {
+    // `Base` comes from its target's source-only ABI, which lost the bridge `get()Object` because
+    // `Missing` is off that target's reduced classpath, while this target has it. javac re-emits
+    // the bridge in each subclass; the remedy is an edge in `Base`'s target, so it is reported
+    // once, there.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }"));
+    testCompiler.addClasspath(ImmutableList.of(writeBaseWithoutBridge(false)));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/baz:baz");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends com.facebook.bar.Base { }",
+            "Qux.java",
+            "package com.facebook.foo; public class Qux extends com.facebook.bar.Base { }"));
+    assertNoBridgeFindings();
+    List<String> findings = superclassFindings();
+    assertEquals(testCompiler.getErrorMessages(), findings);
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, findings.size());
+    assertTrue(
+        findings.get(0),
+        findings
+            .get(0)
+            .contains(
+                "KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES: com.facebook.bar.Base:"
+                    + " com.facebook.baz.Missing"));
+    assertTrue(
+        findings.get(0),
+        findings
+            .get(0)
+            .contains(
+                "Bridge methods: get()java.lang.Object, declared by"
+                    + " com.facebook.baz.Missing\n"));
+    assertTrue(
+        findings.get(0),
+        findings
+            .get(0)
+            .contains(
+                "The target that provides com.facebook.bar.Base reports the types its reduced"
+                    + " classpath lacks in its own compile"));
+  }
+
+  @Test
+  public void testOwnAndSuperclassLostBridgesOfOneClassAreBothReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }",
+            "com/facebook/qux/Maker.java",
+            "package com.facebook.qux; public interface Maker<T> { void make(T t); }",
+            "com/facebook/quux/Res.java",
+            "package com.facebook.quux; public class Res { }"));
+    testCompiler.addClasspath(ImmutableList.of(writeBaseWithoutBridge(false)));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/baz:baz");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/qux:qux");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends com.facebook.bar.Base",
+                "    implements com.facebook.qux.Maker<com.facebook.quux.Res> {",
+                "  public void make(String s) {}",
+                "  @Override public void make(com.facebook.quux.Res r) {}",
+                "}"));
+    String note = assertBridgeFinding("com.facebook.quux.Res");
+    assertTrue(note, note.contains("make(java.lang.Object)void"));
+    assertFalse(note, note.contains("get()"));
+    assertSuperclassFinding("com.facebook.bar.Base: com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testBridgesOfASubclassWithAMissingSupertypeStayItsOwn() throws IOException {
+    // `Missing` is off this target's reduced classpath too, so this target's own source-only ABI
+    // cannot compute the bridge either: the finding and its edge belong here.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }"));
+    testCompiler.addClasspath(ImmutableList.of(writeBaseWithoutBridge(false)));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        "package com.facebook.foo; public class Foo extends com.facebook.bar.Base { }");
+    String note = assertBridgeFinding("com.facebook.baz.Missing");
+    assertTrue(note, note.contains("get()java.lang.Object"));
+    assertNoSuperclassFindings();
+  }
+
+  @Test
+  public void testBridgesThatAKotlinSuperclassLacksAreNotAttributedToIt() throws IOException {
+    // kotlinc never writes the bridge javac re-emits in a Java subclass, so no edge in the Kotlin
+    // superclass's target changes either of its ABIs.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }",
+            "kotlin/Metadata.java",
+            "package kotlin; @java.lang.annotation.Retention("
+                + "java.lang.annotation.RetentionPolicy.RUNTIME) public @interface Metadata { }"));
+    testCompiler.addClasspath(ImmutableList.of(writeBaseWithoutBridge(true)));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/baz:baz");
+    compileWithValidation(
+        "package com.facebook.foo; public class Foo extends com.facebook.bar.Base { }");
+    assertNoErrors();
+    assertNoSuperclassFindings();
+  }
+
+  @Test
+  public void
+      testBridgesSubclassesReEmitForOneSuperclassAreNamedInOneFindingWhenTheOverriderComesFirst()
+          throws IOException {
+    // Sub1 overrides m, so only Sub2 re-emits m: the one finding for S names it whichever subclass
+    // the check visits first.
+    assertOneSuperclassFindingForBothSubclasses(true);
+  }
+
+  @Test
+  public void
+      testBridgesSubclassesReEmitForOneSuperclassAreNamedInOneFindingWhenTheOverriderComesLast()
+          throws IOException {
+    assertOneSuperclassFindingForBothSubclasses(false);
+  }
+
+  private void assertOneSuperclassFindingForBothSubclasses(boolean overriderFirst)
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/A.java",
+            "package com.facebook.baz; public interface A { Object m(); }",
+            "com/facebook/baz/B.java",
+            "package com.facebook.baz; public interface B { Object n(); }"));
+    testCompiler.addClasspath(ImmutableList.of(writeSuperclassWithoutTwoBridges()));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/baz:baz");
+    String overrider =
+        "package com.facebook.foo; public class Sub1 extends com.facebook.bar.S {"
+            + " @Override public String m() { return \"\"; } }";
+    String inheritor = "package com.facebook.foo; public class Sub2 extends com.facebook.bar.S { }";
+    compileWithValidation(
+        overriderFirst
+            ? ImmutableMap.of("Sub1.java", overrider, "Sub2.java", inheritor)
+            : ImmutableMap.of("Sub2.java", inheritor, "Sub1.java", overrider));
+    assertNoBridgeFindings();
+    List<String> findings = superclassFindings();
+    assertEquals(testCompiler.getErrorMessages(), findings);
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, findings.size());
+    String note = findings.get(0);
+    assertTrue(note, note.contains("Sub1.java"));
+    assertTrue(note, note.contains("subclasses com.facebook.foo.Sub1, com.facebook.foo.Sub2."));
+    assertTrue(note, note.contains("Bridge methods: m()java.lang.Object, n()java.lang.Object"));
+    assertTrue(
+        note,
+        note.contains(
+            "KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES: com.facebook.bar.S:"
+                + " com.facebook.baz.A, com.facebook.baz.B"));
+  }
+
+  /** {@code com.facebook.bar.S implements A, B}, with no bridges for its covariant m and n. */
+  private Path writeSuperclassWithoutTwoBridges() throws IOException {
+    ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+    writer.visit(
+        Opcodes.V1_8,
+        Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_SUPER,
+        "com/facebook/bar/S",
+        null,
+        "java/lang/Object",
+        new String[] {"com/facebook/baz/A", "com/facebook/baz/B"});
+    MethodVisitor init = writer.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+    init.visitCode();
+    init.visitVarInsn(Opcodes.ALOAD, 0);
+    init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+    init.visitInsn(Opcodes.RETURN);
+    init.visitMaxs(0, 0);
+    init.visitEnd();
+    for (String name : List.of("m", "n")) {
+      MethodVisitor method =
+          writer.visitMethod(Opcodes.ACC_PUBLIC, name, "()Ljava/lang/String;", null, null);
+      method.visitCode();
+      method.visitLdcInsn("");
+      method.visitInsn(Opcodes.ARETURN);
+      method.visitMaxs(0, 0);
+      method.visitEnd();
+    }
+    writer.visitEnd();
+    Path directory = Files.createTempDirectory("superclass-without-bridges");
+    Path classFile = directory.resolve("com/facebook/bar/S.class");
+    Files.createDirectories(classFile.getParent());
+    Files.write(classFile, writer.toByteArray());
+    return directory;
+  }
+
+  @Test
+  public void testAJavacErrorInABridgeCheckSkipsTheClassAndTheCompilePasses() throws Exception {
+    // javac's Abort extends Error: escaping the listener at the end of the compilation, it would
+    // fail a compile javac passes.
+    Error abort =
+        (Error) Class.forName("com.sun.tools.javac.util.Abort").getConstructor().newInstance();
+    assertEquals("[]", compileThroughJavacWithBridgeCheckFault(abort));
+    assertEquals(1, taskListenerFactory.getBridgeCheckSkips());
+    assertTrue(
+        testCompiler.getNoteMessages().toString(),
+        testCompiler.getNoteMessages().stream()
+            .anyMatch(
+                m ->
+                    m.contains(
+                        "Bridge method check skipped 1 classes: com.facebook.foo.Foo:"
+                            + " com.sun.tools.javac.util.Abort")));
+  }
+
+  @Test
+  public void testRunningOutOfMemoryInABridgeCheckStaysFatal() throws IOException {
+    OutOfMemoryError outOfMemory = new OutOfMemoryError("simulated");
+    try {
+      compileThroughJavacWithBridgeCheckFault(outOfMemory);
+    } catch (RuntimeException e) {
+      assertTrue(String.valueOf(e), e.getCause() == outOfMemory);
+      return;
+    }
+    throw new AssertionError("the compile passed");
+  }
+
+  /** Runs every javac phase with the check's listener; the check throws {@code fault}. */
+  private String compileThroughJavacWithBridgeCheckFault(Throwable fault) throws IOException {
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    initCompiler(
+        ImmutableMap.of(
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends com.facebook.bar.Bar<String> {"
+                + " @Override public String get() { return null; } }"));
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    testCompiler.setTaskListener(taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    InterfaceValidator.bridgeCheckFaultForTesting = type -> throwUnchecked(fault);
+    try {
+      testCompiler.compile();
+    } finally {
+      InterfaceValidator.bridgeCheckFaultForTesting = null;
+    }
+    return testCompiler.getErrorMessages().toString();
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <T extends Throwable> void throwUnchecked(Throwable throwable) throws T {
+    throw (T) throwable;
+  }
+
+  // A class file referenced from a classpath supertype but deleted: javac completes such classes
+  // lazily, and the check must leave the compile result as javac has it without the check.
+  @Test
+  public void testAClassFileMissingFromASupertypeThrowsClauseCompilesWithoutTheCheck()
+      throws IOException {
+    assertEquals("[]", compileAgainstDeletedClassFile(false, THROWS_GONE));
+  }
+
+  @Test
+  public void testAClassFileMissingFromASupertypeThrowsClauseCompilesWithTheCheck()
+      throws IOException {
+    // The check reads the bridged method's thrown types, which the compile never completes.
+    assertEquals("[]", compileAgainstDeletedClassFile(true, THROWS_GONE));
+    assertEquals(1, taskListenerFactory.getBridgeCheckSkips());
+    assertTrue(
+        testCompiler.getNoteMessages().toString(),
+        testCompiler.getNoteMessages().stream()
+            .anyMatch(
+                m ->
+                    m.contains(
+                        "Bridge method check skipped 1 classes: com.facebook.foo.Foo:"
+                            + " com.sun.tools.javac.code.Symbol$CompletionFailure")));
+  }
+
+  @Test
+  public void testAClassFileMissingFromADeepSupertypeFailsWithoutTheCheck() throws IOException {
+    String errors = compileAgainstDeletedClassFile(false, DEEP_SUPERTYPE_GONE);
+    assertTrue(errors, errors.contains("cannot access com.facebook.gone.Gone"));
+  }
+
+  @Test
+  public void testAClassFileMissingFromADeepSupertypeFailsOnlyAsJavacDoesWithTheCheck()
+      throws IOException {
+    String errors = compileAgainstDeletedClassFile(true, DEEP_SUPERTYPE_GONE);
+    assertTrue(errors, errors.contains("cannot access com.facebook.gone.Gone"));
+    assertEquals(errors, 1, testCompiler.getErrorMessages().size());
+    assertEquals(0, taskListenerFactory.getBridgeCheckSkips());
+  }
+
+  private static final ImmutableMap<String, String> THROWS_GONE =
+      ImmutableMap.of(
+          "com/facebook/bar/Base.java",
+          "package com.facebook.bar; public abstract class Base<T> {"
+              + " public abstract T get() throws com.facebook.gone.Gone; }",
+          "com/facebook/gone/Gone.java",
+          "package com.facebook.gone; public class Gone extends Exception { }");
+
+  private static final ImmutableMap<String, String> DEEP_SUPERTYPE_GONE =
+      ImmutableMap.of(
+          "com/facebook/bar/Base.java",
+          "package com.facebook.bar; public abstract class Base<T> implements I1 {"
+              + " public abstract T get(); }",
+          "com/facebook/bar/I1.java",
+          "package com.facebook.bar; public interface I1 extends com.facebook.gone.Gone { }",
+          "com/facebook/gone/Gone.java",
+          "package com.facebook.gone; public interface Gone { }");
+
+  /**
+   * Compiles {@code Foo extends Base<String>}, which needs the bridge {@code get()Object}, against
+   * {@code files} compiled with {@code com.facebook.gone.Gone}'s class file then deleted, and
+   * returns the errors.
+   */
   /**
    * A classpath class whose class file makes javac warn when read: its annotation's class file is
    * gone. Only the bridge computation reads it, through a method of the superclass the bridge does
@@ -1705,9 +2457,58 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
           "package com.facebook.bar; public abstract class Base<T> implements Runner<T> { public"
               + " abstract T get(); public void run(T value, com.facebook.odd.Odd odd) {} }");
 
+  @Test
+  public void testAClassFileThatWarnsWhenReadKeepsAWerrorCompilePassingWithoutTheCheck()
+      throws IOException {
+    assertEquals("[]", compileWerrorAgainstWarningClassFile(false));
+  }
+
+  @Test
+  public void testAClassFileThatWarnsWhenReadAddsNoWerrorErrorWithTheCheck() throws IOException {
+    // The only error is the class's own finding: javac's warning about the class file only the
+    // check reads is dropped.
+    compileWerrorAgainstWarningClassFile(true);
+    assertEquals(0, taskListenerFactory.getBridgeCheckSkips());
+    assertBridgeFinding("com.facebook.bar.Base, com.facebook.bar.Runner");
+  }
+
+  @Test
+  public void testAClassFileThatWarnsWhenReadKeepsAWerrorCompileWithoutFindingsPassingWithTheCheck()
+      throws IOException {
+    // With `Base`'s target on the reduced classpath there is no finding, so only javac's warning
+    // about the class file the check reads could fail this compile: the check drops it.
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    assertEquals("[]", compileWerrorAgainstWarningClassFile(true));
+    assertEquals(0, taskListenerFactory.getBridgeCheckSkips());
+    assertNoBridgeFindings();
+  }
+
   private static final String FOO_BRIDGING_BASE =
       "package com.facebook.foo; public abstract class Foo extends"
           + " com.facebook.bar.Base<String> { @Override public String get() { return \"\"; } }";
+
+  private static final Map<String, String> FOO_THEN_BAR_READING_ODD =
+      ImmutableMap.of(
+          "Foo.java",
+          FOO_BRIDGING_BASE,
+          "Bar.java",
+          "package com.facebook.foo; public class Bar { Object odd = new com.facebook.odd.Odd();"
+              + " }");
+
+  @Test
+  public void testAWarningJavacNeedsLaterFailsAWerrorCompileWithoutTheCheck() throws IOException {
+    assertEquals(
+        "[error: warnings found and -Werror specified]",
+        compileWerrorAgainstWarningClassFile(false, FOO_THEN_BAR_READING_ODD));
+  }
+
+  @Test
+  public void testAWarningJavacNeedsLaterFailsAWerrorCompileWithTheCheck() throws IOException {
+    // Foo's bridge computation reads Odd; javac attributes Bar, which needs Odd itself, after Foo.
+    assertEquals(
+        "[error: warnings found and -Werror specified]",
+        compileWerrorAgainstWarningClassFile(true, FOO_THEN_BAR_READING_ODD));
+  }
 
   @Test
   public void testABridgeCheckWhoseJavacLogCannotBeReadSaysSoAndTheCompilePasses()
@@ -1722,7 +2523,7 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
       InterfaceValidator.javacLogFailureForTesting = false;
     }
     assertEquals("[]", errors);
-    assertNoBridgeNotes();
+    assertNoBridgeFindings();
     List<String> checkNotes =
         testCompiler.getNoteMessages().stream()
             .filter(message -> message.contains("Bridge method check"))
@@ -1734,15 +2535,38 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
   }
 
   @Test
+  public void testTheSuperclassTargetReportsTheBridgeItsSubclassesInheritAsItsOwnFinding()
+      throws IOException {
+    // `Base`'s own target, where `Missing` is off the reduced classpath: the bridge its
+    // subclasses see lost (`com.facebook.bar.Base: get()java.lang.Object`) is `Base`'s own finding,
+    // with the marker kosabi_sodeps routes to an edge in this target.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Base.java",
+            "package com.facebook.bar; public abstract class Base implements"
+                + " com.facebook.baz.Missing { public String get() { return \"\"; } }"));
+    String note = assertBridgeFinding("com.facebook.baz.Missing");
+    assertTrue(note, note.contains("cannot compute bridge methods of com.facebook.bar.Base"));
+    assertTrue(note, note.contains("Bridge methods: get()java.lang.Object"));
+  }
+
+  @Test
   public void testBridgeChecksReadClassFilesUntracked() throws IOException {
     // The class files only the checks read must not count as used by the compile.
     InterfaceValidator.bridgeCheckFaultForTesting =
         type -> assertTrue(type.toString(), taskListenerFactory.untracked);
     try {
-      assertEquals("[]", compileWerrorAgainstWarningClassFile(true));
+      compileWerrorAgainstWarningClassFile(true);
     } finally {
       InterfaceValidator.bridgeCheckFaultForTesting = null;
     }
+    assertBridgeFinding("com.facebook.bar.Base, com.facebook.bar.Runner");
     assertEquals(1, taskListenerFactory.untrackedRuns);
     assertEquals(0, taskListenerFactory.getBridgeCheckSkips());
   }
@@ -1755,7 +2579,7 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
     } finally {
       InterfaceValidator.discardUnavailableForTesting = false;
     }
-    assertNoBridgeNotes();
+    assertNoBridgeFindings();
     List<String> checkNotes =
         testCompiler.getNoteMessages().stream()
             .filter(message -> message.contains("Bridge method check"))
@@ -1766,6 +2590,33 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
         checkNotes
             .get(0)
             .contains("Bridge method check did not run: no javac log to drop diagnostics into"));
+  }
+
+  @Test
+  public void testAFullCompileStillKnowsWhichSupertypesItCompiled() throws IOException {
+    // The check runs after javac has finished: Base is still a source type of this compilation,
+    // so its bridged method's signature is compared, and Base itself is not missing.
+    Path classes =
+        compileToDeletedClassFile(
+            ImmutableMap.of(
+                "com/facebook/gone/Gone.java",
+                "package com.facebook.gone; public class Gone {}",
+                "com/facebook/baz/Res.java",
+                "package com.facebook.baz; public class Res {}"));
+    testCompiler.addClasspath(ImmutableList.of(classes));
+    initCompiler(
+        ImmutableMap.of(
+            "Base.java",
+            "package com.facebook.foo; public abstract class Base<T> {"
+                + " public void take(T value, com.facebook.baz.Res extra) {} }",
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends Base<String> {"
+                + " @Override public void take(String value, com.facebook.baz.Res extra) {} }"));
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    testCompiler.setTaskListener(taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    testCompiler.setAllowCompilationErrors(true);
+    testCompiler.compile();
+    assertBridgeFinding("com.facebook.baz.Res");
   }
 
   /** Compiles Foo with {@code -Werror}, running every phase, and returns the errors. */
@@ -1806,6 +2657,529 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
     return classes;
   }
 
+  private String compileAgainstDeletedClassFile(boolean validate, Map<String, String> files)
+      throws IOException {
+    testCompiler.addClasspath(ImmutableList.of(compileToDeletedClassFile(files)));
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    testCompiler.setAllowCompilationErrors(true);
+    String source =
+        "package com.facebook.foo; public class Foo extends com.facebook.bar.Base<String> {"
+            + " @Override public String get() { return \"\"; } }";
+    if (validate) {
+      compileWithValidation(source);
+    } else {
+      compile(ImmutableMap.of("Foo.java", source));
+    }
+    return testCompiler.getErrorMessages().toString();
+  }
+
+  private void assertSuperclassFinding(String expected) {
+    List<String> findings = superclassFindings();
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, findings.size());
+    assertTrue(
+        findings.get(0),
+        findings.get(0).contains("KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES: " + expected));
+  }
+
+  private void assertNoSuperclassFindings() {
+    assertEquals(
+        testCompiler.getDiagnosticMessages().toString(),
+        0,
+        testCompiler.getDiagnosticMessages().stream()
+            .filter(m -> m.contains("KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES"))
+            .count());
+  }
+
+  private List<String> superclassFindings() {
+    return testCompiler.getErrorMessages().stream()
+        .filter(m -> m.contains("KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES"))
+        .collect(Collectors.toList());
+  }
+
+  /**
+   * {@code com.facebook.bar.Base implements Missing}, with no bridge for its covariant {@code get};
+   * {@code kotlin} marks it as compiled by kotlinc.
+   */
+  private Path writeBaseWithoutBridge(boolean kotlin) throws IOException {
+    ClassWriter writer = new ClassWriter(ClassWriter.COMPUTE_MAXS | ClassWriter.COMPUTE_FRAMES);
+    writer.visit(
+        Opcodes.V1_8,
+        Opcodes.ACC_PUBLIC | Opcodes.ACC_ABSTRACT | Opcodes.ACC_SUPER,
+        "com/facebook/bar/Base",
+        null,
+        "java/lang/Object",
+        new String[] {"com/facebook/baz/Missing"});
+    if (kotlin) {
+      writer.visitAnnotation("Lkotlin/Metadata;", true).visitEnd();
+    }
+    MethodVisitor init = writer.visitMethod(Opcodes.ACC_PUBLIC, "<init>", "()V", null, null);
+    init.visitCode();
+    init.visitVarInsn(Opcodes.ALOAD, 0);
+    init.visitMethodInsn(Opcodes.INVOKESPECIAL, "java/lang/Object", "<init>", "()V", false);
+    init.visitInsn(Opcodes.RETURN);
+    init.visitMaxs(0, 0);
+    init.visitEnd();
+    MethodVisitor get =
+        writer.visitMethod(Opcodes.ACC_PUBLIC, "get", "()Ljava/lang/String;", null, null);
+    get.visitCode();
+    get.visitLdcInsn("");
+    get.visitInsn(Opcodes.ARETURN);
+    get.visitMaxs(0, 0);
+    get.visitEnd();
+    writer.visitEnd();
+    Path directory = Files.createTempDirectory("base-without-bridge");
+    Path classFile = directory.resolve("com/facebook/bar/Base.class");
+    Files.createDirectories(classFile.getParent());
+    Files.write(classFile, writer.toByteArray());
+    return directory;
+  }
+
+  @Test
+  public void testAccessBridgesWithMissingSignatureTypeAreReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Session.java", "package com.facebook.baz; public class Session { }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Base.java",
+            "package com.facebook.foo; abstract class Base {"
+                + " public void start(com.facebook.baz.Session session) {} }",
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends Base { }"));
+    assertBridgeFinding("com.facebook.baz.Session");
+  }
+
+  @Test
+  public void testUnrelatedMethodTypeOffReducedClasspathIsNotReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Result;",
+                "public class Foo extends com.facebook.bar.Bar<String> {",
+                "  @Override public String get() { return null; }",
+                "  public void accept(Result r) {}",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfPrivateNestedClassAreNotReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Source.java",
+            "package com.facebook.bar; public interface Source<T> { T next(); }"));
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo {",
+                "  private static class Names implements com.facebook.bar.Source<String> {",
+                "    @Override public String next() { return null; }",
+                "  }",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  /** Compiles Foo, whose nested classes {@code lines} declare, with `Source` off the classpath. */
+  private void compilePrivateNestedClassCase(String... lines) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Source.java",
+            "package com.facebook.bar; public interface Source<T> { T next(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                ImmutableList.<String>builder()
+                    .add("package com.facebook.foo;", "public class Foo {")
+                    .add(lines)
+                    .add("}")
+                    .build()));
+  }
+
+  @Test
+  public void testBridgeMethodsOfPrivateNestedClassAnAccessibleClassExtendsAreReported()
+      throws IOException {
+    // `Sub` inherits `next()Object` from `Names`, so a subclass of `Sub` compiled against a
+    // source-only ABI whose `Names` lacks the bridge adds it itself.
+    compilePrivateNestedClassCase(
+        "  private static class Names implements com.facebook.bar.Source<String> {",
+        "    @Override public String next() { return null; }",
+        "  }",
+        "  static class Sub extends Names {}");
+    String note = assertBridgeFinding("com.facebook.bar.Source");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo.Names,"));
+  }
+
+  @Test
+  public void testBridgeMethodsOfAClassAnAccessibleClassInheritsAsAMemberAreReported()
+      throws IOException {
+    // `Acc` inherits the member class `Names` from the private `Outer`, so code outside `Foo`
+    // can extend `Foo.Acc.Names`.
+    compilePrivateNestedClassCase(
+        "  private static class Outer {",
+        "    static class Names implements com.facebook.bar.Source<String> {",
+        "      @Override public String next() { return null; }",
+        "    }",
+        "  }",
+        "  static class Acc extends Outer {}");
+    String note = assertBridgeFinding("com.facebook.bar.Source");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo.Outer.Names,"));
+  }
+
+  @Test
+  public void testBridgeMethodsOfAPrivateMemberOfAnInheritedPrivateClassAreNotReported()
+      throws IOException {
+    // A private member class is not inherited, so `Acc` gives code outside `Foo` no way to reach
+    // `Names`.
+    compilePrivateNestedClassCase(
+        "  private static class Outer {",
+        "    private static class Names implements com.facebook.bar.Source<String> {",
+        "      @Override public String next() { return null; }",
+        "    }",
+        "  }",
+        "  static class Acc extends Outer {}");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfAPrivateClassAnInheritedMemberClassExtendsAreReported()
+      throws IOException {
+    // `Exposed` inherits the member class `Member` from the private `Library`, so code outside
+    // `Foo` can extend `Foo.Exposed.Member`, which inherits the bridge of the private `Bridge`.
+    compilePrivateNestedClassCase(
+        "  private static class Bridge implements com.facebook.bar.Source<String> {",
+        "    @Override public String next() { return null; }",
+        "  }",
+        "  private static class Library {",
+        "    static class Member extends Bridge {}",
+        "  }",
+        "  public static class Exposed extends Library {}");
+    String note = assertBridgeFinding("com.facebook.bar.Source");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo.Bridge,"));
+  }
+
+  @Test
+  public void testBridgeMethodsOfAMemberClassAPrivateMemberClassHidesAreNotReported()
+      throws IOException {
+    // `Exposed.Member` hides `Library.Member`, so `Foo.Exposed.Member` names the private class.
+    compilePrivateNestedClassCase(
+        "  private static class Library {",
+        "    static class Member implements com.facebook.bar.Source<String> {",
+        "      @Override public String next() { return null; }",
+        "    }",
+        "  }",
+        "  public static class Exposed extends Library {",
+        "    private static class Member {}",
+        "  }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfAPrivateClassOnlyAFinalClassExtendsAreNotReported()
+      throws IOException {
+    // No class can extend the final `Sub`, so none copies the bridge it inherits from `Names`.
+    compilePrivateNestedClassCase(
+        "  private static class Names implements com.facebook.bar.Source<String> {",
+        "    @Override public String next() { return null; }",
+        "  }",
+        "  static final class Sub extends Names {}");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAVisibilityBridgeOverAMissingPackagePrivateSuperclassIsReported()
+      throws IOException {
+    // javac gives the public `Foo` a bridge `stopTimeout()` for the public method it inherits from
+    // the package-private `Sup`; source-only ABI generation, without `Sup`, does not.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/foo/Sup.java",
+            "package com.facebook.foo; abstract class Sup { public void stopTimeout() {} }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation("package com.facebook.foo; public class Foo extends Sup { }");
+    String note = assertBridgeFinding("com.facebook.foo.Sup");
+    assertTrue(note, note.contains("Bridge methods: stopTimeout()void\n"));
+  }
+
+  @Test
+  public void testAVisibilityBridgeOfAClassInAPrivateClassIsNotReported() throws IOException {
+    // `Impl` is public, but code outside `Foo` cannot name the private `Holder`, nor subclass a
+    // class that inherits from `Impl`.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/foo/Sup.java",
+            "package com.facebook.foo; abstract class Sup { public void stopTimeout() {} }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo {",
+                "  private static class Holder {",
+                "    public class Impl extends Sup {}",
+                "  }",
+                "}"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAVisibilityBridgeOfAFinalClassOverAPrivateClassIsReported() throws IOException {
+    // The public `Sub` gets the bridge `next()Object` for the method it inherits from the private
+    // `Names` and loses it with `Source`; `Names` itself is not reported, since no class can
+    // extend the final `Sub`.
+    compilePrivateNestedClassCase(
+        "  private static class Names implements com.facebook.bar.Source<String> {",
+        "    @Override public String next() { return null; }",
+        "  }",
+        "  public static final class Sub extends Names {}");
+    String note = assertBridgeFinding("com.facebook.bar.Source");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo.Sub,"));
+  }
+
+  @Test
+  public void testBridgeMethodFindingIsAnErrorForSourceOnlyAbi() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends com.facebook.bar.Bar<String> {",
+                "  @Override public String get() { return null; }",
+                "}"));
+    assertTrue(
+        testCompiler.getDiagnosticMessages().toString(),
+        testCompiler.getDiagnosticMessages().stream().noneMatch(m -> m.contains("warning:")));
+    String finding = assertBridgeFinding("com.facebook.bar.Bar");
+    assertTrue(
+        finding,
+        finding.contains("error: Source-only ABI generation cannot compute bridge methods"));
+  }
+
+  @Test
+  public void testBridgeMethodFindingIsAWarningWhenMigratingToSourceOnlyAbi() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    taskListenerFactory.setMessageKind(Diagnostic.Kind.WARNING);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    compileWithValidation(
+        "package com.facebook.foo; public class Foo extends com.facebook.bar.Bar<String> {"
+            + " @Override public String get() { return null; } }");
+    assertNoErrors();
+    List<String> warnings =
+        testCompiler.getDiagnosticMessages().stream()
+            .filter(
+                m ->
+                    m.contains("warning: Source-only ABI generation cannot compute bridge methods"))
+            .collect(Collectors.toList());
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, warnings.size());
+    assertTrue(
+        warnings.get(0),
+        warnings.get(0).contains("KOSABI_JASABI_MISSING_SUPERTYPES: com.facebook.bar.Bar"));
+  }
+
+  @Test
+  public void testBridgeMethodsOfClassFromNonAbiProcessorAreNotReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.addProcessor(
+        new SourceGenerator("com.facebook.foo.Foo$$PropsSetter", PROPS_SETTER_WITH_BRIDGE), true);
+    compileWithValidation("package com.facebook.foo; public class Foo { }");
+
+    assertEquals(
+        ImmutableSet.of("com.facebook.foo.Foo$$PropsSetter"),
+        testCompiler.getTypesFromNonAbiProcessors());
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfClassFromAbiAffectingProcessorAreReported() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.addProcessor(
+        new SourceGenerator("com.facebook.foo.Foo$$PropsSetter", PROPS_SETTER_WITH_BRIDGE), false);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation("package com.facebook.foo; public class Foo { }");
+
+    assertEquals(ImmutableSet.of(), testCompiler.getTypesFromNonAbiProcessors());
+    String note = assertBridgeFinding("com.facebook.bar.Bar");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo$$PropsSetter,"));
+    assertTrue(note, note.contains("Bridge methods: get()java.lang.Object"));
+  }
+
+  @Test
+  public void testBridgeMethodsOfClassNestedInClassFromNonAbiProcessorAreNotReported()
+      throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.addProcessor(
+        new SourceGenerator(
+            "com.facebook.foo.Foo$$PropsSetter",
+            Joiner.on('\n')
+                .join(
+                    "package com.facebook.foo;",
+                    "public class Foo$$PropsSetter {",
+                    "  public static class Holder extends com.facebook.bar.Bar<String> {",
+                    "    @Override public String get() { return null; }",
+                    "  }",
+                    "}")),
+        true);
+    compileWithValidation("package com.facebook.foo; public class Foo { }");
+
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfClassFromNonAbiKspOutputAreNotReported() throws IOException {
+    // KSP output when every KSP processor of the target does not affect the ABI: source-only ABI
+    // generation does not run those processors, so no source-only ABI contains the class.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.recordTypesFromNonAbiGeneratedSources(
+        ImmutableSet.of("com.facebook.foo.Foo$$PropsSetter"));
+    compileWithValidation(ImmutableMap.of("Foo$$PropsSetter.java", PROPS_SETTER_WITH_BRIDGE));
+
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testBridgeMethodsOfClassFromAbiAffectingKspOutputAreReported() throws IOException {
+    // The React Native props processor affects the ABI: source-only ABI generation runs it, so its
+    // `$$PropsSetter` classes are in the source-only ABI and lose bridges there. Its KSP output,
+    // alone or beside processors that do not affect the ABI, is not recorded.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(ImmutableMap.of("Foo$$PropsSetter.java", PROPS_SETTER_WITH_BRIDGE));
+
+    String note = assertBridgeFinding("com.facebook.bar.Bar");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo$$PropsSetter,"));
+  }
+
+  @Test
+  public void testParameterBridgeWithOnlyTheOverridingReturnTypeMissingIsNotReported()
+      throws IOException {
+    // The bridge `apply(Object)Object` exists because the parameter erases differently. Its
+    // descriptor is the overridden method's erasure, so source-only ABI generation emits it
+    // although the overriding method's return type is missing.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Mapper.java",
+            "package com.facebook.bar; public abstract class Mapper<T> {"
+                + " public abstract Object apply(T input); }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Result;",
+                "public class Foo extends com.facebook.bar.Mapper<String> {",
+                "  @Override public Result apply(String input) { return null; }",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testCovariantReturnBridgeWithMissingOverridingReturnTypeIsNotReported()
+      throws IOException {
+    // The bridge `make()Object` has the overridden method's descriptor, and source-only ABI
+    // generation emits it although the overriding return type is missing, as for
+    // `FbPipelineDraweeController.getCachedImage()Object`, whose `CloseableReference` return type
+    // is
+    // off the reduced classpath.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Factory.java",
+            "package com.facebook.bar; public abstract class Factory {"
+                + " public abstract Object make(); }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Result;",
+                "public class Foo extends com.facebook.bar.Factory {",
+                "  @Override public Result make() { return null; }",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testParameterBridgeWithMissingReturnAndTypeArgumentParameterIsNotReported()
+      throws IOException {
+    // The bridge `apply(Object)Object` has the descriptor of `Mapper.apply`, and no other `apply`
+    // with one parameter can be taken for the implementation.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Mapper.java",
+            "package com.facebook.bar; public abstract class Mapper<T> {"
+                + " public abstract Object apply(T input); }",
+            "com/facebook/baz/Result.java",
+            "package com.facebook.baz; public class Result { }"));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Result;",
+                "public class Foo extends com.facebook.bar.Mapper<Result> {",
+                "  @Override public Result apply(Result input) { return null; }",
+                "}"));
+    assertNoErrors();
+    assertNoBridgeFindings();
+  }
+
   @Test
   public void testUnexpectedBridgeCheckFailureIsSkippedAndCounted() throws IOException {
     taskListenerFactory.setInheritedMemberTypesOnly(true);
@@ -1832,7 +3206,7 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
       InterfaceValidator.bridgeCheckFaultForTesting = null;
     }
     assertNoErrors();
-    assertNoBridgeNotes();
+    assertNoBridgeFindings();
     assertEquals(2, taskListenerFactory.getBridgeCheckSkips());
     List<String> skipNotes =
         testCompiler.getNoteMessages().stream()
@@ -1848,14 +3222,1896 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
                     + " java.lang.ClassCastException"));
   }
 
-  private List<String> bridgeNotes() {
-    return testCompiler.getNoteMessages().stream()
+  @Test
+  public void testSubclassOfClassFromNonAbiProcessorIsReported() throws IOException {
+    // Source-only ABI generation does not run the processor, so the generated superclass is
+    // missing there although this compilation has it.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    testCompiler.addProcessor(
+        new SourceGenerator(
+            "com.facebook.foo.GenBase",
+            "package com.facebook.foo; public abstract class GenBase<T> { public abstract T get();"
+                + " }"),
+        true);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends GenBase<String> {",
+                "  @Override public String get() { return null; }",
+                "}"));
+    String note = assertBridgeFinding("com.facebook.foo.GenBase");
+    assertTrue(note, note.contains("bridge methods of com.facebook.foo.Foo,"));
+    assertTrue(
+        note,
+        note.contains(
+            "an annotation processor that does not affect the ABI generates"
+                + " com.facebook.foo.GenBase in this compilation, and source-only ABI generation"
+                + " does not run it.\n"));
+    assertTrue(
+        note,
+        note.contains(
+            "Declare that processor as affecting the ABI, or keep com.facebook.foo.GenBase out of"
+                + " the supertypes and bridged method signatures of com.facebook.foo.Foo.\n"));
+    assertFalse(note, note.contains("source_only_abi_deps"));
+  }
+
+  @Test
+  public void testGeneratedAndClasspathTypesOfAFindingNameOnlyTheProvidedEdge() throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Getter.java",
+            "package com.facebook.baz; public interface Getter<T> { T get(); }"));
+    testCompiler.addProcessor(
+        new SourceGenerator(
+            "com.facebook.foo.GenBase",
+            "package com.facebook.foo; public abstract class GenBase<T> { public abstract T get();"
+                + " }"),
+        true);
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "public class Foo extends GenBase<String>",
+                "    implements com.facebook.baz.Getter<String> {",
+                "  @Override public String get() { return null; }",
+                "}"));
+    String note = assertBridgeFinding("com.facebook.baz.Getter, com.facebook.foo.GenBase");
+    assertTrue(
+        note,
+        note.contains(
+            "generates com.facebook.foo.GenBase in this compilation, and source-only ABI generation"
+                + " does not run it; the reduced classpath lacks com.facebook.baz.Getter.\n"));
+    assertTrue(
+        note,
+        note.contains(
+            "of com.facebook.foo.Foo, and add the providers of com.facebook.baz.Getter to"
+                + " source_only_abi_deps in "));
+  }
+
+  private static final ImmutableMap<String, String> J_S_OTHER_MISSING =
+      ImmutableMap.of(
+          "com/facebook/bar/J.java",
+          "package com.facebook.bar; public interface J<T> { void put(T t); }",
+          "com/facebook/bar/S.java",
+          "package com.facebook.bar; public interface S<T> { void put(T t, int i); }",
+          "com/facebook/baz/Other.java",
+          "package com.facebook.baz; public class Other { }",
+          "com/facebook/baz/Missing.java",
+          "package com.facebook.baz; public class Missing { }");
+
+  @Test
+  public void testBridgeMethodsWhoseSameNameMethodsDifferInAnotherParameterAreNotReported()
+      throws IOException {
+    // `put(Missing, int)` and `put(String, long)` share a name and a number of parameters, but
+    // `int` and `long` keep them apart while `Missing` is missing: the source-only ABI keeps both
+    // bridges, `put(Object)` and `put(Object, int)`, as the library and the class ABI have them.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(J_S_OTHER_MISSING);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Missing;",
+                "import com.facebook.baz.Other;",
+                "public class Foo",
+                "    implements com.facebook.bar.J<Other>, com.facebook.bar.S<Missing> {",
+                "  @Override public void put(Other o) {}",
+                "  @Override public void put(Missing m, int i) {}",
+                "  public void put(String s, long l) {}",
+                "}"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWhoseEarlierSameNameMethodDiffersInAnotherParameterIsNotReported()
+      throws IOException {
+    // `put(String, long)` comes first, but `long` and `int` keep it apart from `put(Missing, int)`
+    // while `Missing` is missing: javac enters both, and the source-only ABI keeps both bridges.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(J_S_OTHER_MISSING);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Missing;",
+                "import com.facebook.baz.Other;",
+                "public class Foo",
+                "    implements com.facebook.bar.J<Other>, com.facebook.bar.S<Missing> {",
+                "  @Override public void put(Other o) {}",
+                "  public void put(String s, long l) {}",
+                "  @Override public void put(Missing m, int i) {}",
+                "}"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeIsReportedWhenAnEarlierMethodCanBeTakenForItsImplementation()
+      throws IOException {
+    // While `Missing` is missing, the earlier `put(String, int)` matches `put(Missing, int)`, which
+    // javac then does not enter, and the source-only ABI loses the bridge `put(Object, int)`. Only
+    // that bridge is reported: nothing can be confused with `put(Other)`, whose bridge it keeps.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(J_S_OTHER_MISSING);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Missing;",
+                "import com.facebook.baz.Other;",
+                "public class Foo",
+                "    implements com.facebook.bar.J<Other>, com.facebook.bar.S<Missing> {",
+                "  @Override public void put(Other o) {}",
+                "  public void put(String s, int i) {}",
+                "  @Override public void put(Missing m, int i) {}",
+                "}"));
+    String note = assertBridgeFinding("com.facebook.baz.Missing");
+    assertTrue(note, note.contains("Bridge methods: put(java.lang.Object,int)void\n"));
+  }
+
+  @Test
+  public void testABridgeWhoseImplementationPrecedesAMethodTakingTheSameArgumentsIsNotReported()
+      throws IOException {
+    // While `Missing` is missing, `put(String, int)` matches the earlier `put(Missing, int)`, so
+    // javac does not enter `put(String, int)`: the implementation stays, and the source-only ABI
+    // keeps both bridges, as the library and the class ABI have them.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(J_S_OTHER_MISSING);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        Joiner.on('\n')
+            .join(
+                "package com.facebook.foo;",
+                "import com.facebook.baz.Missing;",
+                "import com.facebook.baz.Other;",
+                "public class Foo",
+                "    implements com.facebook.bar.J<Other>, com.facebook.bar.S<Missing> {",
+                "  @Override public void put(Other o) {}",
+                "  @Override public void put(Missing m, int i) {}",
+                "  public void put(String s, int i) {}",
+                "}"));
+    assertNoBridgeFindings();
+  }
+
+  private static final ImmutableMap<String, String> API_AND_MISSING_EXCEPTION =
+      ImmutableMap.of(
+          "com/facebook/bar/Api.java",
+          "package com.facebook.bar; public interface Api<T> { void use(T t); }",
+          "com/facebook/baz/MissingException.java",
+          "package com.facebook.baz; public class MissingException extends Exception { }");
+
+  private static final String LOCAL_THROWING_MISSING_EXCEPTION =
+      "package com.facebook.foo; public interface Local<T> {"
+          + " void use(T t) throws com.facebook.baz.MissingException; }";
+
+  @Test
+  public void testABridgeJavacTakesFromAMethodWithoutTheMissingThrownTypeIsNotReported()
+      throws IOException {
+    // javac gives `Foo` one bridge `use(Object)` and takes it from `Api.use`, the first method with
+    // that descriptor its translation visits (the superclasses, each followed by its interfaces,
+    // then the class's own interfaces): the bridge declares no thrown types, as the source-only
+    // ABI's does, and `Local.use`'s missing thrown type decides nothing.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(API_AND_MISSING_EXCEPTION);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Local.java",
+            LOCAL_THROWING_MISSING_EXCEPTION,
+            "Foo.java",
+            "package com.facebook.foo; public class Foo"
+                + " implements com.facebook.bar.Api<String>, Local<String> {"
+                + " @Override public void use(String s) {} }"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeJavacTakesFromAMethodWithAMissingThrownTypeIsReported()
+      throws IOException {
+    // With `Local` first, javac takes the bridge from `Local.use`: the library's bridge declares
+    // `MissingException`, and the source-only ABI's does not.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(API_AND_MISSING_EXCEPTION);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Local.java",
+            LOCAL_THROWING_MISSING_EXCEPTION,
+            "Foo.java",
+            "package com.facebook.foo; public class Foo"
+                + " implements Local<String>, com.facebook.bar.Api<String> {"
+                + " @Override public void use(String s) {} }"));
+    String note = assertBridgeFinding("com.facebook.baz.MissingException");
+    assertTrue(note, note.contains("Bridge methods: use(java.lang.Object)void\n"));
+  }
+
+  /**
+   * Class files on the reduced classpath (`com.facebook.bar`) and off it (`com.facebook.baz`)
+   * declaring methods whose descriptors name the missing `M` or `ME`.
+   */
+  private static final ImmutableMap<String, String> LATER_DECLARATION_CLASS_FILES =
+      ImmutableMap.<String, String>builder()
+          .put("com/facebook/baz/M.java", "package com.facebook.baz; public interface M { }")
+          .put(
+              "com/facebook/baz/ME.java",
+              "package com.facebook.baz; public class ME extends Exception { }")
+          .put(
+              "com/facebook/bar/C.java",
+              "package com.facebook.bar; public interface C { com.facebook.baz.M get(); }")
+          .put(
+              "com/facebook/bar/CX.java",
+              "package com.facebook.bar; public interface CX {"
+                  + " com.facebook.baz.M get() throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/CB.java",
+              "package com.facebook.bar; public abstract class CB {"
+                  + " public abstract com.facebook.baz.M get(); }")
+          .put(
+              "com/facebook/bar/CP.java",
+              "package com.facebook.bar; public interface CP {"
+                  + " Object take(com.facebook.baz.M m); }")
+          .put(
+              "com/facebook/bar/CE.java",
+              "package com.facebook.bar; public interface CE<T> {"
+                  + " void use(T t) throws com.facebook.baz.ME; }")
+          .build();
+
+  /** Source supertypes declaring methods whose erasures name the missing `M` or `ME`. */
+  private static final ImmutableMap<String, String> LATER_DECLARATION_SOURCES =
+      ImmutableMap.<String, String>builder()
+          .put(
+              "A.java",
+              "package com.facebook.foo; public interface A { com.facebook.baz.M get(); }")
+          .put(
+              "A2.java",
+              "package com.facebook.foo; public interface A2 { com.facebook.baz.M get(); }")
+          .put(
+              "AT.java",
+              "package com.facebook.foo; public interface AT {"
+                  + " com.facebook.baz.M get() throws java.io.IOException; }")
+          .put(
+              "SB.java",
+              "package com.facebook.foo; public abstract class SB {"
+                  + " public abstract com.facebook.baz.M get(); }")
+          .put(
+              "SBT.java",
+              "package com.facebook.foo; public abstract class SBT {"
+                  + " public abstract com.facebook.baz.M get() throws java.io.IOException; }")
+          .put(
+              "AP.java",
+              "package com.facebook.foo; public interface AP<T> { T take(com.facebook.baz.M m); }")
+          .put(
+              "AE.java",
+              "package com.facebook.foo; public interface AE<T> {"
+                  + " void use(T t) throws com.facebook.baz.ME; }")
+          .put(
+              "R.java",
+              "package com.facebook.foo; public interface R extends com.facebook.baz.M { }")
+          .build();
+
+  /** Compiles {@code declaration}, in Foo.java, against the declarations above. */
+  private void compileLaterDeclarationCase(String declaration) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(LATER_DECLARATION_CLASS_FILES);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.<String, String>builder()
+            .putAll(LATER_DECLARATION_SOURCES)
+            .put("Foo.java", "package com.facebook.foo; " + declaration)
+            .build());
+  }
+
+  @Test
+  public void testABridgeWrittenFromALaterClassFileInterfaceMethodIsNotReported()
+      throws IOException {
+    // javac takes the bridge `get()M` from `A.get`, the first method with that descriptor.
+    // Source-only ABI generation cannot compute a bridge to `A.get`, whose return class is
+    // missing, and writes it from `C.get`, which a class file declares: the same bridge.
+    compileLaterDeclarationCase(
+        "public interface Foo extends A, com.facebook.bar.C { @Override R get(); }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeTakenFromAClassFileInterfaceMethodFirstIsNotReported() throws IOException {
+    compileLaterDeclarationCase(
+        "public interface Foo extends com.facebook.bar.C, A { @Override R get(); }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeOnlyASourceMethodNamingAMissingReturnClassDecidesIsReported()
+      throws IOException {
+    // No method source-only ABI generation can compute declares `get()M`, so its ABI loses the
+    // bridge.
+    compileLaterDeclarationCase("public interface Foo extends A { @Override R get(); }");
+    assertBridgeFinding("com.facebook.baz.M");
+  }
+
+  @Test
+  public void testABridgeWrittenFromALaterMethodWithOtherThrownTypesIsReported()
+      throws IOException {
+    // javac's bridge throws `IOException`, as `AT.get` does; source-only ABI generation writes
+    // it from `C.get`, which throws nothing.
+    compileLaterDeclarationCase(
+        "public interface Foo extends AT, com.facebook.bar.C { @Override R get(); }");
+    assertBridgeFinding("com.facebook.baz.M");
+  }
+
+  @Test
+  public void testABridgeWrittenFromALaterClassFileMethodOfAClassIsNotReported()
+      throws IOException {
+    // javac takes the bridge from the source superclass's `SB.get`, source-only ABI generation
+    // from `C.get`: the same bridge.
+    compileLaterDeclarationCase(
+        "public class Foo extends SB implements com.facebook.bar.C {"
+            + " @Override public R get() { return null; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeToAClassFileSuperclassMethodIsNotReported() throws IOException {
+    compileLaterDeclarationCase(
+        "public class Foo extends com.facebook.bar.CB {"
+            + " @Override public R get() { return null; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeOnlyASourceSuperclassMethodNamingAMissingClassDecidesIsReported()
+      throws IOException {
+    compileLaterDeclarationCase(
+        "public class Foo extends SB { @Override public R get() { return null; } }");
+    assertBridgeFinding("com.facebook.baz.M");
+  }
+
+  @Test
+  public void testABridgeOfAClassWrittenFromALaterMethodWithOtherThrownTypesIsReported()
+      throws IOException {
+    compileLaterDeclarationCase(
+        "public class Foo extends SBT implements com.facebook.bar.C {"
+            + " @Override public R get() { return null; } }");
+    assertBridgeFinding("com.facebook.baz.M");
+  }
+
+  @Test
+  public void testABridgeWithAMissingParameterClassWrittenFromALaterClassFileMethodIsNotReported()
+      throws IOException {
+    compileLaterDeclarationCase(
+        "public class Foo implements AP<String>, com.facebook.bar.CP {"
+            + " @Override public String take(com.facebook.baz.M m) { return null; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWithAMissingParameterClassTakenFromAClassFileMethodIsNotReported()
+      throws IOException {
+    compileLaterDeclarationCase(
+        "public class Foo implements com.facebook.bar.CP, AP<String> {"
+            + " @Override public String take(com.facebook.baz.M m) { return null; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWithAMissingThrownClassWrittenFromALaterClassFileMethodIsNotReported()
+      throws IOException {
+    // The class file names `ME`, so source-only ABI generation writes `use(Object)` with the
+    // `Exceptions` javac takes from `AE.use`.
+    compileLaterDeclarationCase(
+        "public class Foo implements AE<String>, com.facebook.bar.CE<String> {"
+            + " @Override public void use(String s) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWithAMissingThrownClassTakenFromAClassFileMethodIsNotReported()
+      throws IOException {
+    compileLaterDeclarationCase(
+        "public class Foo implements com.facebook.bar.CE<String>, AE<String> {"
+            + " @Override public void use(String s) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWrittenFromTheFirstLaterMethodWhoseErasureResolvesIsNotReported()
+      throws IOException {
+    // Source-only ABI generation cannot compute `A2.get` either and writes the bridge from `C.get`.
+    compileLaterDeclarationCase(
+        "public interface Foo extends A, A2, com.facebook.bar.C { @Override R get(); }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWrittenFromAFirstResolvedLaterMethodWithOtherThrownTypesIsReported()
+      throws IOException {
+    // Source-only ABI generation passes over `A2.get` and writes the bridge from `CX.get`, which
+    // throws `IOException`; javac's bridge, from `A.get`, throws nothing.
+    compileLaterDeclarationCase(
+        "public interface Foo extends A, A2, com.facebook.bar.CX { @Override R get(); }");
+    assertBridgeFinding("com.facebook.baz.M");
+  }
+
+  @Test
+  public void testABridgeWrittenFromTheFirstOfTwoResolvedLaterMethodsIsNotReported()
+      throws IOException {
+    compileLaterDeclarationCase(
+        "public interface Foo extends A, com.facebook.bar.C, com.facebook.bar.CX {"
+            + " @Override R get(); }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testABridgeWrittenFromAFirstResolvedMethodWithOtherThrownTypesIsReported()
+      throws IOException {
+    // `CX.get` comes before `C.get`, so source-only ABI generation's bridge throws `IOException`.
+    compileLaterDeclarationCase(
+        "public interface Foo extends A, com.facebook.bar.CX, com.facebook.bar.C {"
+            + " @Override R get(); }");
+    assertBridgeFinding("com.facebook.baz.M");
+  }
+
+  @Test
+  public void testAMissingReturnClassOnlyAnOnDemandImportSuppliesIsReported() throws IOException {
+    // The on-demand import alone cannot tell source-only ABI generation `M`'s package, whichever
+    // method it writes the bridge from.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(LATER_DECLARATION_CLASS_FILES);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "R.java",
+            LATER_DECLARATION_SOURCES.get("R.java"),
+            "AS.java",
+            "package com.facebook.foo; import com.facebook.baz.*; public interface AS { M get(); }",
+            "Foo.java",
+            "package com.facebook.foo;"
+                + " public interface Foo extends AS, com.facebook.bar.C { @Override R get(); }"));
+    assertTrue(
+        testCompiler.getErrorMessages().toString(),
+        testCompiler.getErrorMessages().stream()
+            .anyMatch(m -> m.contains("KOSABI_JASABI_STAR_IMPORT: com.facebook.baz.M")));
+  }
+
+  /**
+   * Class files on the reduced classpath (`com.facebook.bar`) and off it (`com.facebook.baz`) for
+   * implementations whose parameters take the missing `Missing` from a type argument.
+   */
+  private static final ImmutableMap<String, String> TYPE_ARGUMENT_CLASS_FILES =
+      ImmutableMap.<String, String>builder()
+          .put(
+              "com/facebook/baz/Missing.java", "package com.facebook.baz; public class Missing { }")
+          .put("com/facebook/baz/Ctx.java", "package com.facebook.baz; public class Ctx { }")
+          .put(
+              "com/facebook/bar/S3.java",
+              "package com.facebook.bar; public interface S3 {"
+                  + " Object take(com.facebook.baz.Missing m); }")
+          .put(
+              "com/facebook/bar/I.java",
+              "package com.facebook.bar; public interface I<T> {"
+                  + " Number get(T t, java.util.List<String> l) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/I1.java",
+              "package com.facebook.bar; public interface I1<T> {"
+                  + " Number get(T t) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/S2.java",
+              "package com.facebook.bar; public interface S2<T> { void put(T t, int i); }")
+          .put(
+              "com/facebook/bar/S4.java",
+              "package com.facebook.bar; public interface S4<T> { void put(T t, Integer x); }")
+          .put(
+              "com/facebook/bar/S1.java",
+              "package com.facebook.bar; public interface S1<T> { void put(T t); }")
+          .put(
+              "com/facebook/bar/BinWild.java",
+              "package com.facebook.bar; public interface BinWild<T> { Number get(T t,"
+                  + " java.util.List<? extends Number> l) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/BinCtx.java",
+              "package com.facebook.bar; public interface BinCtx<T> {"
+                  + " Number get(T t, java.util.List<com.facebook.baz.Ctx> l)"
+                  + " throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/BinBound.java",
+              "package com.facebook.bar; public interface BinBound<T> {"
+                  + " <X extends Number & Runnable> Number get(T t, String s)"
+                  + " throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/ArrDefault.java",
+              "package com.facebook.bar; public interface ArrDefault {"
+                  + " default Integer get(boolean[] a, java.util.List<String> l) { return 0; } }")
+          .put(
+              "com/facebook/bar/BinGen.java",
+              "package com.facebook.bar; public interface BinGen<A> {"
+                  + " <T extends Number> Number get(A a, T t) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/BinSer.java",
+              "package com.facebook.bar; public class BinSer { public java.io.Serializable"
+                  + " get(com.facebook.baz.Missing m) { return null; } }")
+          .put(
+              "com/facebook/bar/WildDefault.java",
+              "package com.facebook.bar; public interface WildDefault {"
+                  + " default String get(java.util.List<? super String> l) { return \"\"; } }")
+          .put(
+              "com/facebook/bar/PlainDefault.java",
+              "package com.facebook.bar; public interface PlainDefault {"
+                  + " default String get(java.util.List<String> l) { return \"\"; } }")
+          .put(
+              "com/facebook/bar/S2Src.java",
+              "package com.facebook.bar; public interface S2Src<T> { void set(T t, Object o); }")
+          .put(
+              "com/facebook/bar/BinPair.java",
+              "package com.facebook.bar; public interface BinPair<T, V> { void put(T t, V v); }")
+          .put(
+              "com/facebook/bar/BinTwo.java",
+              "package com.facebook.bar; public interface BinTwo<T> {"
+                  + " Number get(T t, Integer x) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/GetBase.java",
+              "package com.facebook.bar; public class GetBase {"
+                  + " public Number get(com.facebook.baz.Missing m, Integer x) { return 0; } }")
+          .put(
+              "com/facebook/bar/S5.java",
+              "package com.facebook.bar; public interface S5<T, U> { void put(T t, U u); }")
+          .put(
+              "com/facebook/bar/Envelope.java",
+              "package com.facebook.bar; public class Envelope<E> { public class Member { } }")
+          .put(
+              "com/facebook/bar/BinEnv.java",
+              "package com.facebook.bar; public interface BinEnv<T> {"
+                  + " Number get(T t, Envelope<String>.Member m) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/BinRaw.java",
+              "package com.facebook.bar; @SuppressWarnings(\"rawtypes\") public interface BinRaw<T>"
+                  + " { Number get(T t, java.util.List l) throws java.io.IOException; }")
+          .put(
+              "com/facebook/bar/CBase.java",
+              "package com.facebook.bar; public class CBase {"
+                  + " public Integer get(com.facebook.baz.Missing m, java.util.List<String> l) {"
+                  + " return 0; } }")
+          .put(
+              "com/facebook/bar/CProt.java",
+              "package com.facebook.bar; public class CProt {"
+                  + " protected Integer get(com.facebook.baz.Missing m, java.util.List<String> l) {"
+                  + " return 0; } }")
+          .put(
+              "com/facebook/bar/Setter.java",
+              "package com.facebook.bar; public interface Setter<T> { void set(T v); }")
+          .put(
+              "com/facebook/bar/CImpl.java",
+              "package com.facebook.bar; public class CImpl {"
+                  + " public Integer get(com.facebook.baz.Missing m) { return 0; } }")
+          .build();
+
+  /** Compiles the sources {@code namesAndSources} lists, name then source, against those. */
+  private void compileTypeArgumentCase(String... namesAndSources) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(TYPE_ARGUMENT_CLASS_FILES);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    ImmutableMap.Builder<String, String> sources = ImmutableMap.builder();
+    for (int i = 0; i < namesAndSources.length; i += 2) {
+      sources.put(namesAndSources[i], "package com.facebook.foo; " + namesAndSources[i + 1]);
+    }
+    compileWithValidation(sources.build());
+  }
+
+  @Test
+  public void testAnEarlierOverloadWhoseResolvedTypeArgumentDiffersIsNotReported()
+      throws IOException {
+    // `List<Integer>` and `List<String>` keep `get(boolean, List<Integer>)` apart from the later
+    // `get(Missing, List<String>)` while `Missing` is missing: javac enters both, and the
+    // source-only ABI keeps the bridge `get(Object, List)Number`.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; import com.facebook.baz.Missing;"
+            + " public class Foo implements com.facebook.bar.I<Missing> {"
+            + " public Number get(boolean b, List<Integer> l) { return 0; }"
+            + " @Override public Integer get(Missing m, List<String> l) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnEarlierOverloadWithTheSameResolvedTypeArgumentsIsReported() throws IOException {
+    // `get(boolean, List<String>)` has the same arguments as the later `get(Missing, List<String>)`
+    // while `Missing` is missing, so javac does not enter the implementation, and the source-only
+    // ABI loses the bridge `get(Object, List)Number`.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; import com.facebook.baz.Missing;"
+            + " public class Foo implements com.facebook.bar.I<Missing> {"
+            + " public Number get(boolean b, List<String> l) { return 0; }"
+            + " @Override public Integer get(Missing m, List<String> l) { return 0; } }");
+    String note = assertBridgeFinding("com.facebook.baz.Missing");
+    assertTrue(note, note.contains("Bridge methods: get(java.lang.Object,java.util.List)"));
+  }
+
+  @Test
+  public void testATypeArgumentPassedThroughAnotherInterfaceIsReported() throws IOException {
+    // `Alias` passes `Missing` to `I`; as without it, the earlier `get(boolean, List<String>)`
+    // drops the implementation.
+    compileTypeArgumentCase(
+        "Alias.java",
+        "public interface Alias extends com.facebook.bar.I<com.facebook.baz.Missing> { }",
+        "Foo.java",
+        "import java.util.List; import com.facebook.baz.Missing;"
+            + " public class Foo implements Alias {"
+            + " public Number get(boolean b, List<String> l) { return 0; }"
+            + " @Override public Integer get(Missing m, List<String> l) { return 0; } }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testALaterOverloadThatMatchesOnlyThroughItsOwnMissingClassIsLeftToTheSameNameCheck()
+      throws IOException {
+    // The source-only ABI loses the bridge `put(Object, int)` to the later `put(Ctx, int)`, but
+    // `Ctx` decides it: `Missing`'s provider alone leaves the bridge lost and `Ctx`'s restores it,
+    // so the check of same-name methods reports it.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " @Override public void put(com.facebook.baz.Missing m, int i) {}"
+            + " public void put(com.facebook.baz.Ctx c, int i) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testALaterOverloadThatTheTypeArgumentTellsApartIsReported() throws IOException {
+    // `put(String, Ctx)` comes after the implementation and names a missing class itself; the
+    // source-only ABI loses the bridge `put(Object, Integer)`, and `Missing`'s provider alone
+    // restores it.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.S4<com.facebook.baz.Missing> {"
+            + " @Override public void put(com.facebook.baz.Missing m, Integer x) {}"
+            + " public void put(String s, com.facebook.baz.Ctx c) {} }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAnEarlierOverloadNamingAMissingClassReportsOnlyTheTypeArgument()
+      throws IOException {
+    // `handle(Object, Ctx)` drops the later implementation `handle(Missing, Integer)`; the
+    // providers
+    // of `Missing` and of `Ctx` each restore the bridge `handle(Object, Integer)`, and the finding
+    // names the type argument.
+    compileTypeArgumentCase(
+        "Handler.java",
+        "public abstract class Handler<T> { public abstract void handle(T call, Integer ix); }",
+        "Foo.java",
+        "public class Foo extends Handler<com.facebook.baz.Missing> {"
+            + " public void handle(Object call, com.facebook.baz.Ctx params) {}"
+            + " @Override public void handle(com.facebook.baz.Missing call, Integer ix) {} }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAnOverloadOfAnImplementationThatNamesTheMissingClassItselfIsNotReportedHere()
+      throws IOException {
+    // `S3.take(Missing)` names `Missing` itself, not through a type argument: the check of
+    // same-name methods reports the overload that drops `take(Missing)`.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.S3 {"
+            + " public String take(String s) { return null; }"
+            + " @Override public String take(com.facebook.baz.Missing m) { return null; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnInheritedImplementationThatAMethodOfTheClassReplacesIsReported()
+      throws IOException {
+    // While `Missing` is missing, javac takes `Foo.put(String, int)` to override the inherited
+    // `O.put(Missing, int)`, which leaves `Foo`'s members; source-only ABI generation finds no
+    // implementation in a class file and loses the bridge `put(Object, int)`.
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m, int i) {} }",
+        "Foo.java",
+        "public class Foo extends O implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " public void put(String s, int i) {} }");
+    String note = assertBridgeFinding("com.facebook.baz.Missing");
+    assertTrue(note, note.contains("Bridge methods: put(java.lang.Object,int)void\n"));
+  }
+
+  @Test
+  public void testAnInheritedImplementationThatAPrivateMethodOfTheClassReplacesIsReported()
+      throws IOException {
+    // javac's member closure takes the private `put(String, int)` to override `O.put(Missing,
+    // int)` too: it does not look at the overriding method's modifiers.
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m, int i) {} }",
+        "Foo.java",
+        "public class Foo extends O implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " private void put(String s, int i) {} }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAStaticMethodOfTheClassLeavesTheBridgeUnchecked() throws IOException {
+    // Not modelled: static methods.
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m, int i) {} }",
+        "Foo.java",
+        "public class Foo extends O implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " public static void put(String s, int i) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnInheritedImplementationThatAClassFileBetweenReplacesIsReported()
+      throws IOException {
+    // In a mixed module, javac reads the module's Kotlin classes as class files: `Mid` comes from a
+    // class file and replaces the implementation of its source superclass `O`.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String o =
+        "package com.facebook.foo; public abstract class O {"
+            + " public void put(com.facebook.baz.Missing m, int i) {} }";
+    withClasspath(
+        ImmutableMap.<String, String>builder()
+            .putAll(TYPE_ARGUMENT_CLASS_FILES)
+            .put("com/facebook/foo/O.java", o)
+            .put(
+                "com/facebook/bar/Mid.java",
+                "package com.facebook.bar; public abstract class Mid extends com.facebook.foo.O {"
+                    + " public void put(String s, int i) {} }")
+            .build());
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "O.java",
+            o,
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends com.facebook.bar.Mid"
+                + " implements com.facebook.bar.S2<com.facebook.baz.Missing> { }"));
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAClassFileBetweenWhoseOverloadNamesAMissingClassDoesNotReplaceTheImplementation()
+      throws IOException {
+    // A class file names `Ctx` by its binary name, which javac matches only to `Ctx` itself, so
+    // `Mid.put(String, Ctx)` does not replace `O.put(Missing, Integer)`: the source-only ABI keeps
+    // the bridge `put(Object, Integer)`.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String o =
+        "package com.facebook.foo; public abstract class O {"
+            + " public void put(com.facebook.baz.Missing m, Integer x) {} }";
+    withClasspath(
+        ImmutableMap.<String, String>builder()
+            .putAll(TYPE_ARGUMENT_CLASS_FILES)
+            .put("com/facebook/foo/O.java", o)
+            .put(
+                "com/facebook/bar/Mid.java",
+                "package com.facebook.bar; public abstract class Mid extends com.facebook.foo.O {"
+                    + " public void put(String s, com.facebook.baz.Ctx c) {} }")
+            .build());
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "O.java",
+            o,
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends com.facebook.bar.Mid"
+                + " implements com.facebook.bar.S4<com.facebook.baz.Missing> { }"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAClassFileBetweenReplacingTheImplementationNamesOnlyTheImplementationsClasses()
+      throws IOException {
+    // `O.put(Missing, Missing)` matches `Mid.put(String, Ctx)` through its own error types, so the
+    // source-only ABI loses the bridge; `Missing`'s provider restores it, and `Ctx`, which a class
+    // file names, decides nothing.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String o =
+        "package com.facebook.foo; public abstract class O {"
+            + " public void put(com.facebook.baz.Missing m, com.facebook.baz.Missing n) {} }";
+    withClasspath(
+        ImmutableMap.<String, String>builder()
+            .putAll(TYPE_ARGUMENT_CLASS_FILES)
+            .put("com/facebook/foo/O.java", o)
+            .put(
+                "com/facebook/bar/Mid.java",
+                "package com.facebook.bar; public abstract class Mid extends com.facebook.foo.O {"
+                    + " public void put(String s, com.facebook.baz.Ctx c) {} }")
+            .build());
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "O.java",
+            o,
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends com.facebook.bar.Mid implements"
+                + " com.facebook.bar.S5<com.facebook.baz.Missing, com.facebook.baz.Missing> { }"));
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testASourceClassBetweenWhoseOverloadNamesAMissingClassReplacesTheImplementation()
+      throws IOException {
+    // A source names `Ctx`, so javac has only an error type for it: `Mid.put(String, Ctx)` replaces
+    // `O.put(Missing, Integer)`, and the source-only ABI loses the bridge; `Missing`'s provider
+    // alone tells the two apart.
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m, Integer x) {} }",
+        "Mid.java",
+        "public abstract class Mid extends O {"
+            + " public void put(String s, com.facebook.baz.Ctx c) {} }",
+        "Foo.java",
+        "public class Foo extends Mid implements com.facebook.bar.S4<com.facebook.baz.Missing> {"
+            + " }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void
+      testAMethodOfTheClassThatMatchesOnlyThroughItsOwnMissingClassIsLeftToTheSameNameCheck()
+          throws IOException {
+    // `Foo.put(Ctx, int)` would still replace `O.put(Missing, int)` with `Missing` on the reduced
+    // classpath: `Ctx` decides, and the check of same-name methods reports it.
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m, int i) {} }",
+        "Foo.java",
+        "public class Foo extends O implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " public void put(com.facebook.baz.Ctx c, int i) {} }");
+    assertNoBridgeFindings();
+  }
+
+  /** Compiles {@code sources}, given whole, against the type-argument class files. */
+  private void compileTypeArgumentSources(Map<String, String> sources) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(TYPE_ARGUMENT_CLASS_FILES);
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(sources);
+  }
+
+  private static final String MISSING_SETTER_BASE =
+      "public abstract class XO { public void put(com.facebook.baz.Missing m, int i) {} }";
+
+  @Test
+  public void testAPrivateMethodOfAClassBetweenDoesNotReplaceTheImplementation()
+      throws IOException {
+    // `Foo` does not inherit the private `Mid.put(String, int)` (Symbol.isInheritedIn), so javac
+    // keeps `XO.put(Missing, int)` among `Foo`'s members and the source-only ABI keeps the bridge.
+    compileTypeArgumentCase(
+        "XO.java",
+        MISSING_SETTER_BASE,
+        "Mid.java",
+        "public abstract class Mid extends XO { private void put(String s, int i) {} }",
+        "Foo.java",
+        "public class Foo extends Mid implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAPackagePrivateMethodOfAClassBetweenInAnotherPackageDoesNotReplaceIt()
+      throws IOException {
+    compileTypeArgumentSources(
+        ImmutableMap.of(
+            "XO.java",
+            "package com.facebook.foo; " + MISSING_SETTER_BASE,
+            "a/Mid.java",
+            "package com.facebook.foo.a; public abstract class Mid extends com.facebook.foo.XO {"
+                + " void put(String s, int i) {} }",
+            "b/Foo.java",
+            "package com.facebook.foo.b; public class Foo extends com.facebook.foo.a.Mid"
+                + " implements com.facebook.bar.S2<com.facebook.baz.Missing> { }"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAPackagePrivateMethodOfAClassBetweenInThePackageReplacesTheImplementation()
+      throws IOException {
+    compileTypeArgumentCase(
+        "XO.java",
+        MISSING_SETTER_BASE,
+        "Mid.java",
+        "public abstract class Mid extends XO { void put(String s, int i) {} }",
+        "Foo.java",
+        "public class Foo extends Mid implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAPublicMethodOfAClassBetweenReplacesTheImplementation() throws IOException {
+    compileTypeArgumentCase(
+        "XO.java",
+        MISSING_SETTER_BASE,
+        "Mid.java",
+        "public abstract class Mid extends XO { public void put(String s, int i) {} }",
+        "Foo.java",
+        "public class Foo extends Mid implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAStaticMethodOfAClassBetweenLeavesTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "XO.java",
+        MISSING_SETTER_BASE,
+        "Mid.java",
+        "public abstract class Mid extends XO { public static void put(String s, int i) {} }",
+        "Foo.java",
+        "public class Foo extends Mid implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnEarlierStaticOverloadLeavesTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.I1<com.facebook.baz.Missing> {"
+            + " public static Integer get(boolean b) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAGenericOverloadOfAGenericImplementationLeavesTheBridgeUnchecked()
+      throws IOException {
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent { public <T extends Number> Integer get(com.facebook.baz.Missing m, T"
+            + " t) { return 0; } }",
+        "Foo.java",
+        "public class Foo extends Parent"
+            + " implements com.facebook.bar.BinGen<com.facebook.baz.Missing> {"
+            + " public <T extends Number> void get(boolean b, Number n) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAClassFileImplementationWithAnotherReferenceReturnLeavesTheBridgeUnchecked()
+      throws IOException {
+    // Source-only ABI generation accepts `BinSer.get`'s `Serializable` return for the bridged
+    // method's `Number` (ElementsExtendedImpl.returnTypeSubstitutable).
+    compileTypeArgumentCase(
+        "SupSer.java",
+        "public class SupSer extends com.facebook.bar.BinSer {"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }",
+        "Foo.java",
+        "public class Foo extends SupSer"
+            + " implements com.facebook.bar.I1<com.facebook.baz.Missing> {"
+            + " public void get(boolean b) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAMissingClassInTheBoundOfATypeVariableLeavesTheBridgeUnchecked()
+      throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo<U extends java.util.List<com.facebook.baz.Ctx>>"
+            + " implements com.facebook.bar.BinPair<com.facebook.baz.Missing, U> {"
+            + " public void put(boolean b, U u) {}"
+            + " @Override public void put(com.facebook.baz.Missing m, U u) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnEarlierOverloadWhoseEnclosingTypeArgumentDiffersIsNotReported()
+      throws IOException {
+    // `Envelope<Integer>.Member` and `Envelope<String>.Member` differ in their enclosing type.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import com.facebook.bar.Envelope;"
+            + " public class Foo implements com.facebook.bar.BinEnv<com.facebook.baz.Missing> {"
+            + " public Number get(boolean b, Envelope<Integer>.Member m) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m, Envelope<String>.Member e)"
+            + " { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnEarlierOverloadWithTheSameEnclosingTypeArgumentIsReported() throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import com.facebook.bar.Envelope;"
+            + " public class Foo implements com.facebook.bar.BinEnv<com.facebook.baz.Missing> {"
+            + " public Number get(boolean b, Envelope<String>.Member m) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m, Envelope<String>.Member e)"
+            + " { return 0; } }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAnEarlierGenericOverloadDoesNotDropANonGenericImplementation()
+      throws IOException {
+    // Not modelled: generic methods.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.I1<com.facebook.baz.Missing> {"
+            + " public <M extends Number> Integer get(boolean b) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnEarlierNonGenericOverloadDropsTheImplementation() throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.I1<com.facebook.baz.Missing> {"
+            + " public Integer get(boolean b) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAnImplementationAClassFileSuperclassDeclaresIsFoundAgain() throws IOException {
+    // The earlier `get(boolean, List<String>)` takes the implementation away, but source-only ABI
+    // generation finds `CBase.get(Missing, List<String>)` in the class file of `CBase`.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; public class Foo extends com.facebook.bar.CBase"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " public Number get(boolean b, List<String> l) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m, List<String> l)"
+            + " { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnImplementationFoundAgainBehindAPrivateEarlierOverloadIsNotReported()
+      throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; public class Foo extends com.facebook.bar.CBase"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " private Number get(boolean b, List<String> l) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m, List<String> l)"
+            + " { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnImplementationFoundAgainBehindAnOverloadNamingAMissingClassIsNotReported()
+      throws IOException {
+    // The earlier private `get(String, Ctx)` names a missing class itself; source-only ABI
+    // generation still gives `Foo` the bridge `get(Object, Integer)`, as javac does.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo extends com.facebook.bar.GetBase implements"
+            + " com.facebook.bar.BinTwo<com.facebook.baz.Missing> { private Number get(String s,"
+            + " com.facebook.baz.Ctx c) { return 0; } @Override public Number"
+            + " get(com.facebook.baz.Missing m, Integer x) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnImplementationAClassFileCouldSupplyLeavesTheBridgeUnchecked()
+      throws IOException {
+    // Not modelled: source-only ABI generation would take `CProt.get` only after no method of
+    // `Foo`'s members was taken, and its bridge would be protected where javac's is public.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; public class Foo extends com.facebook.bar.CProt"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " public Number get(boolean b, List<String> l) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m, List<String> l)"
+            + " { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testARawParameterLeavesTheBridgeUnchecked() throws IOException {
+    // Not modelled: `get(boolean, List)` is a subsignature of the erasure of
+    // `get(Missing, List<String>)` (Types.isSubSignature).
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent {"
+            + " public Integer get(com.facebook.baz.Missing m, java.util.List<String> l)"
+            + " { return 0; } }",
+        "Foo.java",
+        "@SuppressWarnings(\"rawtypes\") public class Foo extends Parent"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " public void get(boolean b, java.util.List l) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnOverloadThatAnErasedImplementationDoesNotTakeLeavesItAlone()
+      throws IOException {
+    // `get(boolean, List<String>)` is no subsignature of `get(Missing, List)`: the erasure goes one
+    // way only.
+    compileTypeArgumentCase(
+        "Parent.java",
+        "@SuppressWarnings(\"rawtypes\") public abstract class Parent {"
+            + " public Number get(com.facebook.baz.Missing m, java.util.List l) { return 0; } }",
+        "Foo.java",
+        "public class Foo extends Parent implements"
+            + " com.facebook.bar.BinRaw<com.facebook.baz.Missing> { public Number get(boolean b,"
+            + " java.util.List<String> l) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testASourceMethodWithAnArrayParameterLeavesTheBridgeUnchecked() throws IOException {
+    // Not modelled: arrays. (Source-only ABI generation takes `Mid.put(String[])` as the
+    // implementation, ElementsExtendedImpl.standsInForDroppedOverload, and keeps the bridge.)
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m) {} }",
+        "Mid.java",
+        "public abstract class Mid extends O { public void put(String[] s) {} }",
+        "Foo.java",
+        "public class Foo extends Mid implements com.facebook.bar.S1<com.facebook.baz.Missing> {"
+            + " }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAClassFileMethodWithAnArrayParameterLeavesTheBridgeUnchecked()
+      throws IOException {
+    // Not modelled: arrays.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    String o =
+        "package com.facebook.foo; public abstract class O {"
+            + " public void put(com.facebook.baz.Missing m) {} }";
+    withClasspath(
+        ImmutableMap.<String, String>builder()
+            .putAll(TYPE_ARGUMENT_CLASS_FILES)
+            .put("com/facebook/foo/O.java", o)
+            .put(
+                "com/facebook/bar/Mid.java",
+                "package com.facebook.bar; public abstract class Mid extends com.facebook.foo.O {"
+                    + " public void put(String[] s) {} }")
+            .build());
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    testCompiler.setAllowCompilationErrors(true);
+    compileWithValidation(
+        ImmutableMap.of(
+            "O.java",
+            o,
+            "Foo.java",
+            "package com.facebook.foo; public class Foo extends com.facebook.bar.Mid"
+                + " implements com.facebook.bar.S1<com.facebook.baz.Missing> { }"));
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnArrayOverloadBesideAScalarOneLeavesTheBridgeUnchecked() throws IOException {
+    // Not modelled: arrays. The scalar overload alone takes the implementation away; with the
+    // array overload source-only ABI generation keeps the bridge.
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent {"
+            + " public Integer get(com.facebook.baz.Missing m, java.util.List<String> l)"
+            + " { return 0; } }",
+        "Foo.java",
+        "import java.util.List; public class Foo extends Parent"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " public void get(boolean b, List<String> v) {}"
+            + " public Integer get(boolean[] a, List<String> v) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnArrayOverloadBeforeAScalarOneLeavesTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent {"
+            + " public Integer get(com.facebook.baz.Missing m, java.util.List<String> l)"
+            + " { return 0; } }",
+        "Foo.java",
+        "import java.util.List; public class Foo extends Parent"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " public Integer get(boolean[] a, List<String> v) { return 0; }"
+            + " public void get(boolean b, List<String> v) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testRawArrayAndScalarOverloadsLeaveTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent {"
+            + " public Integer get(com.facebook.baz.Missing m, java.util.List<String> l)"
+            + " { return 0; } }",
+        "Foo.java",
+        "@SuppressWarnings(\"rawtypes\") public class Foo extends Parent"
+            + " implements com.facebook.bar.I<com.facebook.baz.Missing> {"
+            + " public void get(boolean b, java.util.List v) {}"
+            + " public Integer get(boolean[] a, java.util.List v) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAVarargsOverloadLeavesTheBridgeUnchecked() throws IOException {
+    // A varargs parameter is an array, so the array rule covers it.
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent { public Integer get(com.facebook.baz.Missing m) { return 0; } }",
+        "Foo.java",
+        "public class Foo extends Parent"
+            + " implements com.facebook.bar.I1<com.facebook.baz.Missing> {"
+            + " public Integer get(boolean... b) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAWildcardParameterLeavesTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; public class Foo"
+            + " implements com.facebook.bar.BinWild<com.facebook.baz.Missing> {"
+            + " public Number get(boolean b, List<? extends Number> l) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m, List<? extends Number> l)"
+            + " { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAMissingClassInsideAParameterizedTypeLeavesTheBridgeUnchecked()
+      throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "import java.util.List; public class Foo"
+            + " implements com.facebook.bar.BinCtx<com.facebook.baz.Missing> {"
+            + " public Number get(boolean b, List<com.facebook.baz.Ctx> l) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Missing m,"
+            + " List<com.facebook.baz.Ctx> l) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAGenericOverloadWithSeveralBoundsLeavesTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.BinBound<com.facebook.baz.Missing> {"
+            + " public <X extends Number & Runnable> Number get(boolean b, String s) { return 0; }"
+            + " @Override public <X extends Number & Runnable> Integer"
+            + " get(com.facebook.baz.Missing m, String s) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testATypeVariableWithAnIntersectionBoundLeavesTheBridgeUnchecked()
+      throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo<U extends Number & Runnable>"
+            + " implements com.facebook.bar.BinPair<com.facebook.baz.Missing, U> {"
+            + " public void put(boolean b, U u) {}"
+            + " @Override public void put(com.facebook.baz.Missing m, U u) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnArrayParameterOfAnInterfaceMethodLeavesTheBridgeUnchecked() throws IOException {
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent {"
+            + " public Integer get(com.facebook.baz.Missing m, java.util.List<String> l)"
+            + " { return 0; } }",
+        "Foo.java",
+        "import java.util.List; public class Foo extends Parent implements"
+            + " com.facebook.bar.I<com.facebook.baz.Missing>, com.facebook.bar.ArrDefault { public"
+            + " void get(boolean b, List<String> v) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAMethodTakingTheErasureOfATypeVariableReplacesTheImplementation()
+      throws IOException {
+    // `put(String, Number)` is a subsignature of the erasure of `put(Missing, V)`, V bounded by
+    // `Number` (Types.isSubSignature).
+    compileTypeArgumentCase(
+        "O.java",
+        "public class O<U extends Number> { public void put(com.facebook.baz.Missing m, U u) {} }",
+        "Foo.java",
+        "public class Foo<V extends Number> extends O<V>"
+            + " implements com.facebook.bar.BinPair<com.facebook.baz.Missing, V> {"
+            + " public void put(String s, Number n) {} }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAMethodNotTakingTheErasureOfATypeVariableLeavesTheImplementation()
+      throws IOException {
+    compileTypeArgumentCase(
+        "O.java",
+        "public class O<U extends Number> { public void put(com.facebook.baz.Missing m, U u) {} }",
+        "Foo.java",
+        "public class Foo<V extends Number> extends O<V>"
+            + " implements com.facebook.bar.BinPair<com.facebook.baz.Missing, V> {"
+            + " public void put(String s, Integer n) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAWildcardInAnUnrelatedSameNameMethodLeavesTheBridgeUnchecked()
+      throws IOException {
+    // The decision covers every method with the name and arity, including one that can never
+    // match the implementation, such as an interface's `get(List<? super String>)`.
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent { public Integer get(com.facebook.baz.Missing m) { return 0; } }",
+        "Foo.java",
+        "public class Foo extends Parent implements"
+            + " com.facebook.bar.I1<com.facebook.baz.Missing>, com.facebook.bar.WildDefault {"
+            + " public void get(boolean b) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAnUnrelatedSameNameMethodWithoutAWildcardLeavesTheCheckOn() throws IOException {
+    compileTypeArgumentCase(
+        "Parent.java",
+        "public class Parent { public Integer get(com.facebook.baz.Missing m) { return 0; } }",
+        "Foo.java",
+        "public class Foo extends Parent implements"
+            + " com.facebook.bar.I1<com.facebook.baz.Missing>, com.facebook.bar.PlainDefault {"
+            + " public void get(boolean b) {} }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAWildcardOverloadBeforeTheImplementationLeavesTheBridgeUnchecked()
+      throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.S2Src<com.facebook.baz.Missing> {"
+            + " public void set(java.util.List<?> l, Object o) {}"
+            + " @Override public void set(com.facebook.baz.Missing c, Object o) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAParameterizedOverloadBeforeTheImplementationIsReported() throws IOException {
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo implements com.facebook.bar.S2Src<com.facebook.baz.Missing> {"
+            + " public void set(java.util.List<String> l, Object o) {}"
+            + " @Override public void set(com.facebook.baz.Missing c, Object o) {} }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAMissingSuperclassIsReportedWhateverTheOverloads() throws IOException {
+    // The silence for constructs the type-argument clause does not model leaves the
+    // missing-supertype rule alone.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo extends com.facebook.baz.Missing"
+            + " implements com.facebook.bar.I1<com.facebook.baz.Ctx> {"
+            + " public Integer get(boolean[] a) { return 0; }"
+            + " @Override public Integer get(com.facebook.baz.Ctx c) { return 0; } }");
+    assertBridgeFinding("com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAnInheritedImplementationThatNoMethodOfTheClassCanReplaceIsNotReported()
+      throws IOException {
+    compileTypeArgumentCase(
+        "O.java",
+        "public abstract class O { public void put(com.facebook.baz.Missing m, int i) {} }",
+        "Foo.java",
+        "public class Foo extends O implements com.facebook.bar.S2<com.facebook.baz.Missing> {"
+            + " public void put(String s, long l) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAPrivateMethodOfASourceInterfaceDoesNotTakeTheImplementationsPlace()
+      throws IOException {
+    compileTypeArgumentCase(
+        "PI.java",
+        "public interface PI<T> { Number get(T t) throws java.io.IOException;"
+            + " private void get(int i) {} }",
+        "Foo.java",
+        "public class Foo implements PI<com.facebook.baz.Missing> {"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAStaticMethodOfASourceInterfaceDoesNotTakeTheImplementationsPlace()
+      throws IOException {
+    compileTypeArgumentCase(
+        "SI.java",
+        "public interface SI<T> { Number get(T t) throws java.io.IOException;"
+            + " static void get(int i) {} }",
+        "Foo.java",
+        "public class Foo implements SI<com.facebook.baz.Missing> {"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAStaticMethodOfASourceSuperclassDoesNotTakeTheImplementationsPlace()
+      throws IOException {
+    compileTypeArgumentCase(
+        "SC.java",
+        "public abstract class SC<T> { public abstract Number get(T t) throws java.io.IOException;"
+            + " public static void get(int i) {} }",
+        "Foo.java",
+        "public class Foo extends SC<com.facebook.baz.Missing> {"
+            + " @Override public Integer get(com.facebook.baz.Missing m) { return 0; } }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAPrivateOverloadNextToAClassFileImplementationIsNotReported() throws IOException {
+    // Source-only ABI generation finds the implementation in the class file of `CImpl`.
+    compileTypeArgumentCase(
+        "Foo.java",
+        "public class Foo extends com.facebook.bar.CImpl"
+            + " implements com.facebook.bar.I1<com.facebook.baz.Missing> {"
+            + " private void get(int i) {} }");
+    assertNoBridgeFindings();
+  }
+
+  /**
+   * Compiles `Foo`, which implements `Setter<Missing>` with `set(Missing)`, below the source
+   * supertype {@code base}, which declares `set(Long)`. Source-only ABI generation matches a
+   * parameter that names a missing class only to one that names the same class, so `set(Long)`
+   * never takes the implementation's place, whatever its modifiers.
+   */
+  private void assertSupertypeOverloadIsNotReported(String base, String relation)
+      throws IOException {
+    compileTypeArgumentCase(
+        "Base.java",
+        base,
+        "Foo.java",
+        "public class Foo " + relation + " { public void set(com.facebook.baz.Missing r) {} }");
+    assertNoBridgeFindings();
+  }
+
+  @Test
+  public void testAPrivateOverloadOfASourceSuperclassIsNotReported() throws IOException {
+    assertSupertypeOverloadIsNotReported(
+        "class Base { private void set(Long v) {} }",
+        "extends Base implements com.facebook.bar.Setter<com.facebook.baz.Missing>");
+  }
+
+  @Test
+  public void testAPublicOverloadOfASourceSuperclassIsNotReported() throws IOException {
+    assertSupertypeOverloadIsNotReported(
+        "class Base { public void set(Long v) {} }",
+        "extends Base implements com.facebook.bar.Setter<com.facebook.baz.Missing>");
+  }
+
+  @Test
+  public void testAStaticOverloadOfASourceSuperclassIsNotReported() throws IOException {
+    assertSupertypeOverloadIsNotReported(
+        "class Base { public static void set(Long v) {} }",
+        "extends Base implements com.facebook.bar.Setter<com.facebook.baz.Missing>");
+  }
+
+  @Test
+  public void testAStaticOverloadOfASourceInterfaceIsNotReported() throws IOException {
+    assertSupertypeOverloadIsNotReported(
+        "interface Base { static void set(Long v) {} }",
+        "implements Base, com.facebook.bar.Setter<com.facebook.baz.Missing>");
+  }
+
+  @Test
+  public void testADefaultOverloadOfASourceInterfaceIsNotReported() throws IOException {
+    assertSupertypeOverloadIsNotReported(
+        "interface Base { default void set(Long v) {} }",
+        "implements Base, com.facebook.bar.Setter<com.facebook.baz.Missing>");
+  }
+
+  @Test
+  public void testIsInheritedInFollowsJavacMembership() throws IOException {
+    initCompiler(
+        ImmutableMap.of(
+            "p1/A.java",
+            "package p1; public class A { private void a() {} public static void s() {}"
+                + " public void pub() {} protected void prot() {} void pkg() {} }",
+            "p1/I.java",
+            "package p1; public interface I { static void is() {} default void d() {} }",
+            "p1/B.java",
+            "package p1; public class B extends A implements I { }",
+            "p2/C.java",
+            "package p2; public class C extends p1.B { }",
+            "p1/E.java",
+            "package p1; public class E extends p2.C { }"));
+    TypeElement a = elements.getTypeElement("p1.A");
+    TypeElement i = elements.getTypeElement("p1.I");
+    TypeElement b = elements.getTypeElement("p1.B");
+    TypeElement c = elements.getTypeElement("p2.C");
+    TypeElement e = elements.getTypeElement("p1.E");
+    assertTrue(InterfaceValidator.isInheritedIn(elements, findMethod("a", a), a));
+    assertFalse(InterfaceValidator.isInheritedIn(elements, findMethod("a", a), b));
+    assertTrue(InterfaceValidator.isInheritedIn(elements, findMethod("s", a), b));
+    assertFalse(InterfaceValidator.isInheritedIn(elements, findMethod("is", i), b));
+    assertTrue(InterfaceValidator.isInheritedIn(elements, findMethod("d", i), b));
+    assertTrue(InterfaceValidator.isInheritedIn(elements, findMethod("pub", a), c));
+    assertTrue(InterfaceValidator.isInheritedIn(elements, findMethod("prot", a), c));
+    assertTrue(InterfaceValidator.isInheritedIn(elements, findMethod("pkg", a), b));
+    // Package access ends at `C`, in another package, even though `E` is back in `p1`.
+    assertFalse(InterfaceValidator.isInheritedIn(elements, findMethod("pkg", a), c));
+    assertFalse(InterfaceValidator.isInheritedIn(elements, findMethod("pkg", a), e));
+  }
+
+  /** Compiles a source method bridged through a parameter array {@code depth} deep. */
+  private void assertDeepArrayBridgeIsReported(int depth) throws IOException {
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java", "package com.facebook.baz; public class Missing { }"));
+    testCompiler.setAllowCompilationErrors(true);
+    String array = "com.facebook.baz.Missing" + "[]".repeat(depth);
+    compileWithValidation(
+        ImmutableMap.of(
+            "Local.java",
+            "package com.facebook.foo; interface Local<T> { T use(" + array + " m); }",
+            "Foo.java",
+            "package com.facebook.foo; public class Foo implements Local<String> {"
+                + " @Override public String use("
+                + array
+                + " m) { return null; } }"));
+    String note = assertBridgeFinding("com.facebook.baz.Missing");
+    assertTrue(note, note.contains("Bridge methods: use(" + array + ")java.lang.Object\n"));
+  }
+
+  @Test
+  public void testABridgeThroughAnArrayFifteenDeepIsReported() throws IOException {
+    assertDeepArrayBridgeIsReported(15);
+  }
+
+  @Test
+  public void testABridgeThroughAnArraySixteenDeepIsReported() throws IOException {
+    assertDeepArrayBridgeIsReported(16);
+  }
+
+  @Test
+  public void testABridgeThroughAnArraySeventeenDeepIsReported() throws IOException {
+    assertDeepArrayBridgeIsReported(17);
+  }
+
+  @Test
+  public void testErasedClassFollowsWildcardsIntersectionsTypeVariablesAndDeepArrays()
+      throws IOException {
+    initCompiler(
+        ImmutableMap.of(
+            "Foo.java",
+            "package com.facebook.foo;"
+                + " public class Foo<T extends Number & Runnable, U extends T> { }"));
+    TypeElement foo = elements.getTypeElement("com.facebook.foo.Foo");
+    TypeElement number = elements.getTypeElement("java.lang.Number");
+    TypeMirror numberType = number.asType();
+    // `? extends Number` erases to `Number`; `?` and `? super Number` have no upper bound.
+    assertEquals(number, InterfaceValidator.erasedClass(types.getWildcardType(numberType, null)));
+    assertNull(InterfaceValidator.erasedClass(types.getWildcardType(null, null)));
+    assertNull(InterfaceValidator.erasedClass(types.getWildcardType(null, numberType)));
+    // `T`'s bound is the intersection `Number & Runnable`, which erases to its first bound.
+    assertEquals(number, InterfaceValidator.erasedClass(foo.getTypeParameters().get(0).asType()));
+    // `U` erases through its bound `T`.
+    assertEquals(number, InterfaceValidator.erasedClass(foo.getTypeParameters().get(1).asType()));
+    TypeMirror array = numberType;
+    for (int depth = 0; depth < 17; depth++) {
+      array = types.getArrayType(array);
+    }
+    assertEquals(number, InterfaceValidator.erasedClass(array));
+  }
+
+  @Test
+  public void testABridgeCheckWhoseDiagnosticHandlerCannotBeInstalledSaysSo() throws IOException {
+    InterfaceValidator.discardHandlerFailureForTesting = true;
+    try {
+      compileWerrorAgainstWarningClassFile(true, ImmutableMap.of("Foo.java", FOO_BRIDGING_BASE));
+    } finally {
+      InterfaceValidator.discardHandlerFailureForTesting = false;
+    }
+    assertNoBridgeFindings();
+    List<String> checkNotes =
+        testCompiler.getNoteMessages().stream()
+            .filter(message -> message.contains("Bridge method check"))
+            .collect(ImmutableList.toImmutableList());
+    assertEquals(checkNotes.toString(), 1, checkNotes.size());
+    assertTrue(
+        checkNotes.get(0),
+        checkNotes.get(0).contains("Bridge method check did not run: java.lang.LinkageError"));
+  }
+
+  /**
+   * Compiles {@code sources} through every javac phase with the bridge method checks and returns
+   * the classes whose bridge methods the checks computed: those javac generated with a bridge
+   * method.
+   */
+  private Set<String> compileThroughJavacWithBridgeChecks(Map<String, String> sources)
+      throws IOException {
+    Set<String> computed = new TreeSet<>();
+    testCompiler.setAllowCompilationErrors(true);
+    initCompiler(sources);
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    testCompiler.setTaskListener(taskListenerFactory.newTaskListener(testCompiler.getJavacTask()));
+    InterfaceValidator.bridgeComputationForTesting =
+        type -> computed.add(type.getQualifiedName().toString());
+    try {
+      testCompiler.compile();
+    } finally {
+      InterfaceValidator.bridgeComputationForTesting = null;
+    }
+    return computed;
+  }
+
+  private static final ImmutableMap<String, String> MID_BRIDGING_BAR_AND_SUB_INHERITING =
+      ImmutableMap.of(
+          "Mid.java",
+          "package com.facebook.foo; public class Mid extends com.facebook.bar.Bar<String> {"
+              + " @Override public String get() { return null; } }",
+          "Sub.java",
+          "package com.facebook.foo; public class Sub extends Mid { }");
+
+  @Test
+  public void testAClassWhoseBridgesAreAllInItsSuperclassIsSkipped() throws IOException {
+    // javac gives `Mid` the bridge `get()Object` and `Sub` none: `Sub` inherits it, so `Sub` has
+    // no bridge to lose and is not checked.
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    assertEquals(
+        ImmutableSet.of("com.facebook.foo.Mid"),
+        compileThroughJavacWithBridgeChecks(MID_BRIDGING_BAR_AND_SUB_INHERITING));
+    String finding = assertBridgeFinding("com.facebook.bar.Bar");
+    assertTrue(finding, finding.contains("bridge methods of com.facebook.foo.Mid,"));
+  }
+
+  @Test
+  public void testAClassWhoseBridgesAreAllInItsSuperclassIsNotReportedWhenChecked()
+      throws IOException {
+    // The same sources, entered only: the check computes `Sub`'s bridges, finds none, and reports
+    // exactly what the skipping compile reports.
+    taskListenerFactory.setInheritedMemberTypesOnly(true);
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    Set<String> computed = new TreeSet<>();
+    testCompiler.setAllowCompilationErrors(true);
+    InterfaceValidator.bridgeComputationForTesting =
+        type -> computed.add(type.getQualifiedName().toString());
+    try {
+      compileWithValidation(MID_BRIDGING_BAR_AND_SUB_INHERITING);
+    } finally {
+      InterfaceValidator.bridgeComputationForTesting = null;
+    }
+    assertEquals(ImmutableSet.of("com.facebook.foo.Mid", "com.facebook.foo.Sub"), computed);
+    String finding = assertBridgeFinding("com.facebook.bar.Bar");
+    assertTrue(finding, finding.contains("bridge methods of com.facebook.foo.Mid,"));
+  }
+
+  @Test
+  public void testMemberClassesWithBridgesInAClassWithoutOneAreNotSkipped() throws IOException {
+    // `Outer` has no bridge, while each of its member classes has one: the skip is decided per
+    // class, so all three are checked and reported.
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }",
+            "com/facebook/bar/Sink.java",
+            "package com.facebook.bar; public interface Sink<T> { void accept(T value); }"));
+    assertEquals(
+        ImmutableSet.of(
+            "com.facebook.foo.Outer.Inner",
+            "com.facebook.foo.Outer.NestedI",
+            "com.facebook.foo.Outer.SNested"),
+        compileThroughJavacWithBridgeChecks(
+            ImmutableMap.of(
+                "Outer.java",
+                "package com.facebook.foo; public class Outer {"
+                    + " public static class SNested extends com.facebook.bar.Bar<String> {"
+                    + " @Override public String get() { return null; } }"
+                    + " public class Inner extends com.facebook.bar.Bar<String> {"
+                    + " @Override public String get() { return null; } }"
+                    + " public interface NestedI extends com.facebook.bar.Sink<String> {"
+                    + " @Override default void accept(String value) {} } }")));
+    List<String> findings = bridgeFindings();
+    assertEquals(testCompiler.getErrorMessages(), findings);
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 3, findings.size());
+    for (String nested : ImmutableList.of("Inner", "NestedI", "SNested")) {
+      assertTrue(
+          findings.toString(),
+          findings.stream()
+              .anyMatch(
+                  f -> f.contains("bridge methods of com.facebook.foo.Outer." + nested + ",")));
+    }
+  }
+
+  @Test
+  public void testAMemberClassExtendingItsEnclosingClassHasNoBridgeToLoseInTheModel()
+      throws IOException {
+    // javac translates `NestedSub` before `OuterB` adds its bridge `get()Object`, so it writes that
+    // bridge in `NestedSub` too. The bridge model, which source-only ABI generation shares, gives
+    // `NestedSub` none once `OuterB`'s bridges are known, so the check reports `OuterB` and
+    // `NestedSub2` only: a known limit.
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Bar.java",
+            "package com.facebook.bar; public abstract class Bar<T> { public abstract T get(); }"));
+    assertEquals(
+        ImmutableSet.of(
+            "com.facebook.foo.OuterB",
+            "com.facebook.foo.OuterB.NestedSub",
+            "com.facebook.foo.OuterB.NestedSub2"),
+        compileThroughJavacWithBridgeChecks(
+            ImmutableMap.of(
+                "OuterB.java",
+                "package com.facebook.foo; public class OuterB extends com.facebook.bar.Bar<String>"
+                    + " { public String get() { return \"\"; } public static class NestedSub"
+                    + " extends OuterB { } public static class NestedSub2 extends OuterB { public"
+                    + " String get() { return \"n\"; } } }")));
+    List<String> findings = bridgeFindings();
+    assertEquals(testCompiler.getErrorMessages(), findings);
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 2, findings.size());
+    assertTrue(
+        findings.toString(),
+        findings.stream()
+            .anyMatch(f -> f.contains("bridge methods of com.facebook.foo.OuterB.NestedSub2,")));
+    assertFalse(
+        findings.toString(),
+        findings.stream()
+            .anyMatch(f -> f.contains("bridge methods of com.facebook.foo.OuterB.NestedSub,")));
+  }
+
+  @Test
+  public void testAClassJavacReEmitsABridgeInIsNotSkipped() throws IOException {
+    // `Base`'s class file lacks the bridge `get()Object`, so javac re-emits it in `Foo`, which
+    // declares no method: `Foo` is checked and the bridge is reported against `Base`.
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/baz/Missing.java",
+            "package com.facebook.baz; public interface Missing { Object get(); }"));
+    testCompiler.addClasspath(ImmutableList.of(writeBaseWithoutBridge(false)));
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/bar:bar");
+    taskListenerFactory.addTargetAvailableForSourceOnlyAbi("//com/facebook/baz:baz");
+    assertEquals(
+        ImmutableSet.of("com.facebook.foo.Foo"),
+        compileThroughJavacWithBridgeChecks(
+            ImmutableMap.of(
+                "Foo.java",
+                "package com.facebook.foo; public class Foo extends com.facebook.bar.Base { }")));
+    assertNoBridgeFindings();
+    assertEquals(testCompiler.getErrorMessages(), superclassFindings());
+    assertSuperclassFinding("com.facebook.bar.Base: com.facebook.baz.Missing");
+  }
+
+  @Test
+  public void testAClassInheritingItsImplementationOfAGenericMethodIsNotSkipped()
+      throws IOException {
+    // `Impl` declares no method; javac gives it the bridge `accept(Object)` to the `accept(String)`
+    // it inherits from `Base`, because `Impl` is the class that implements `Sink<String>`.
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Sink.java",
+            "package com.facebook.bar; public interface Sink<T> { void accept(T value); }"));
+    assertEquals(
+        ImmutableSet.of("com.facebook.foo.Impl"),
+        compileThroughJavacWithBridgeChecks(
+            ImmutableMap.of(
+                "Base.java",
+                "package com.facebook.foo; public class Base { public void accept(String value) {}"
+                    + " }",
+                "Impl.java",
+                "package com.facebook.foo; public class Impl extends Base implements"
+                    + " com.facebook.bar.Sink<String> { }")));
+    String finding = assertBridgeFinding("com.facebook.bar.Sink");
+    assertTrue(finding, finding.contains("bridge methods of com.facebook.foo.Impl,"));
+    assertTrue(finding, finding.contains("Bridge methods: accept(java.lang.Object)void"));
+  }
+
+  @Test
+  public void testAnInterfaceWithADefaultMethodBridgeIsNotSkipped() throws IOException {
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Sink.java",
+            "package com.facebook.bar; public interface Sink<T> { void accept(T value); }"));
+    assertEquals(
+        ImmutableSet.of("com.facebook.foo.StringSink"),
+        compileThroughJavacWithBridgeChecks(
+            ImmutableMap.of(
+                "StringSink.java",
+                "package com.facebook.foo; public interface StringSink extends"
+                    + " com.facebook.bar.Sink<String> { @Override default void accept(String"
+                    + " value) {} }")));
+    String finding = assertBridgeFinding("com.facebook.bar.Sink");
+    assertTrue(finding, finding.contains("bridge methods of com.facebook.foo.StringSink,"));
+  }
+
+  @Test
+  public void testAnEnumWithABridgeIsNotSkipped() throws IOException {
+    withClasspath(
+        ImmutableMap.of(
+            "com/facebook/bar/Source.java",
+            "package com.facebook.bar; public interface Source<T> { T get(); }"));
+    assertEquals(
+        ImmutableSet.of("com.facebook.foo.Color"),
+        compileThroughJavacWithBridgeChecks(
+            ImmutableMap.of(
+                "Color.java",
+                "package com.facebook.foo; public enum Color implements"
+                    + " com.facebook.bar.Source<String> { RED; @Override public String get() {"
+                    + " return \"\"; } }")));
+    String finding = assertBridgeFinding("com.facebook.bar.Source");
+    assertTrue(finding, finding.contains("bridge methods of com.facebook.foo.Color,"));
+  }
+
+  /**
+   * Asserts that the only errors are bridge findings, one of them a class's own, and returns that
+   * one.
+   */
+  private String assertBridgeFinding(String expectedMissing) {
+    List<String> findings = bridgeFindings();
+    assertEquals(testCompiler.getDiagnosticMessages().toString(), 1, findings.size());
+    assertTrue(
+        testCompiler.getDiagnosticMessages().toString(),
+        testCompiler.getErrorMessages().stream()
+            .allMatch(
+                m ->
+                    m.contains("Source-only ABI generation cannot compute bridge methods")
+                        || m.contains("KOSABI_JASABI_SUPERCLASS_LOST_BRIDGES")));
+    String finding = findings.get(0);
+    String marker = "KOSABI_JASABI_MISSING_SUPERTYPES: ";
+    assertTrue(finding, finding.contains(marker));
+    assertEquals(
+        expectedMissing, finding.substring(finding.indexOf(marker) + marker.length()).trim());
+    return finding;
+  }
+
+  private List<String> bridgeFindings() {
+    return testCompiler.getErrorMessages().stream()
         .filter(m -> m.contains("Source-only ABI generation cannot compute bridge methods"))
         .collect(Collectors.toList());
   }
 
-  private void assertNoBridgeNotes() {
-    assertEquals(testCompiler.getDiagnosticMessages().toString(), 0, bridgeNotes().size());
+  private void assertNoBridgeFindings() {
+    assertEquals(
+        testCompiler.getDiagnosticMessages().toString(),
+        0,
+        testCompiler.getDiagnosticMessages().stream()
+            .filter(m -> m.contains("Source-only ABI generation cannot compute bridge methods"))
+            .count());
   }
 
   @Test
@@ -3297,6 +6553,41 @@ public class InterfaceValidatorTest extends CompilerTreeApiTest {
             "                   ^",
             "Bar, Baz",
             "com.facebook.bar.Bar, com.facebook.bar.Baz"));
+  }
+
+  /** Generates one source file in the first round. */
+  private static class SourceGenerator extends AbstractProcessor {
+    private final String typeName;
+    private final String source;
+    private boolean generated = false;
+
+    private SourceGenerator(String typeName, String source) {
+      this.typeName = typeName;
+      this.source = source;
+    }
+
+    @Override
+    public Set<String> getSupportedAnnotationTypes() {
+      return ImmutableSet.of("*");
+    }
+
+    @Override
+    public SourceVersion getSupportedSourceVersion() {
+      return SourceVersion.latestSupported();
+    }
+
+    @Override
+    public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+      if (!generated) {
+        generated = true;
+        try (Writer writer = processingEnv.getFiler().createSourceFile(typeName).openWriter()) {
+          writer.write(source);
+        } catch (IOException e) {
+          throw new UncheckedIOException(e);
+        }
+      }
+      return false;
+    }
   }
 
   protected void compileWithValidation(String source) throws IOException {

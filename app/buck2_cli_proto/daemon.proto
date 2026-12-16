@@ -977,6 +977,12 @@ message EvictTenantRequest {
 message EvictTenantResponse {
   bool evicted = 1;
   uint64 generation = 2;
+  // For a response that waited for completion: whether the daemon had committed
+  // to exit when the eviction completed. That is final unless another eviction
+  // was still draining then; the last of them decides, and this stays false.
+  // For a response that did not wait: whether the daemon can exit, nothing
+  // being registered, though a tenant may still register before the eviction
+  // completes. With nothing evicted, whether the daemon is already exiting.
   bool shutting_down = 3;
 }
 

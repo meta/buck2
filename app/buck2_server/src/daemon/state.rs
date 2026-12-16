@@ -158,6 +158,7 @@ use crate::daemon::forkserver::launch_forkserver;
 use crate::daemon::io_provider::create_io_provider;
 use crate::daemon::panic::DaemonStatePanicDiceDump;
 use crate::daemon::server::BuckdServerInitPreferences;
+use crate::daemon::server::DaemonShutdown;
 use crate::daemon::server::TenantDiceInputs;
 use crate::daemon::server::TenantStateInitPreferences;
 use crate::daemon::tenting_provider::create_tenting_acl_provider;
@@ -1066,13 +1067,13 @@ struct TenantStateRegistry {
     disk_owners: StdMutex<BuckMutMap<TenantKey, Weak<Semaphore>>>,
     #[allocative(skip)]
     dice_engines: StdMutex<Vec<Weak<Dice>>>,
-    tenants: StdMutex<BuckMutMap<TenantKey, Arc<TenantStateSlot<TenantState>>>>,
+    tenants: Arc<StdMutex<TenantMap>>,
     #[allocative(skip)]
     next_generation: AtomicU64,
     #[allocative(skip)]
-    draining: AtomicBool,
+    exit: ExitGate,
     #[allocative(skip)]
-    evictions: StdMutex<BuckMutMap<(TenantKey, u64), TenantEviction>>,
+    evictions: Arc<StdMutex<EvictionMap>>,
     /// What last evicted each tenant key, reported by the next generation of that tenant.
     #[allocative(skip)]
     eviction_reasons: StdMutex<BuckMutMap<TenantKey, String>>,
@@ -1080,6 +1081,175 @@ struct TenantStateRegistry {
     unidaemon: bool,
     #[allocative(skip)]
     runtime: Handle,
+}
+
+/// The one decision that ends a shared daemon. It commits to exit when nothing is registered and no
+/// eviction is still draining, checked under the registry lock as each eviction completes. A
+/// registration either lands before the commit and is served, or finds it.
+#[derive(Clone, Dupe)]
+struct ExitGate(Arc<ExitGateState>);
+
+struct ExitGateState {
+    tenants: Arc<StdMutex<TenantMap>>,
+    /// Evictions begun and not yet settled. The daemon exits only after the last one, so it never
+    /// leaves while an eviction holds a tenant's disk.
+    draining: AtomicUsize,
+    /// Set once, under the `tenants` lock: no tenant registers after this.
+    committed: AtomicBool,
+    /// Started once, when the commit is made here. A whole-daemon shutdown that commits for itself
+    /// starts its own.
+    shutdown: OnceLock<Weak<DaemonShutdown>>,
+    /// When the registry last became empty, while it is empty. Kept under the `tenants` lock.
+    vacant_since: StdMutex<Option<Instant>>,
+    /// The registry's evictions, read for the bounds clients put on them.
+    evictions: Arc<StdMutex<EvictionMap>>,
+    /// The worker runtime, which evictions drain on. It is never shut down, so a drain outlives any
+    /// request and ends only with the process.
+    runtime: Handle,
+}
+
+impl Deref for ExitGate {
+    type Target = ExitGateState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ExitGate {
+    fn new(
+        tenants: Arc<StdMutex<TenantMap>>,
+        evictions: Arc<StdMutex<EvictionMap>>,
+        runtime: Handle,
+    ) -> Self {
+        Self(Arc::new(ExitGateState {
+            tenants,
+            draining: AtomicUsize::new(0),
+            committed: AtomicBool::new(false),
+            shutdown: OnceLock::new(),
+            vacant_since: StdMutex::new(None),
+            evictions,
+            runtime,
+        }))
+    }
+
+    fn exiting(&self) -> bool {
+        self.committed.load(Ordering::Acquire)
+    }
+
+    /// Records a change to the registry; called with the `tenants` lock held.
+    fn registry_changed_locked(&self, tenants: &TenantMap) {
+        let mut vacant_since = self
+            .vacant_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match (tenants.is_empty(), *vacant_since) {
+            (true, None) => *vacant_since = Some(Instant::now()),
+            (false, Some(_)) => *vacant_since = None,
+            _ => {}
+        }
+    }
+
+    /// Commits if nothing is registered and `admit` agrees. Runs under the `tenants` lock, the only
+    /// place a commit is made. Returns whether this call made it.
+    fn commit_if(&self, admit: impl FnOnce() -> bool) -> bool {
+        let committed_now = {
+            let tenants = self
+                .tenants
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // `admit` always runs, under the lock: `settle` counts its eviction out of `draining`
+            // in it, and the refusal to recreate an unshared daemon's tenant reads `draining` under
+            // the same lock.
+            let admitted = admit();
+            if !admitted || self.exiting() || !tenants.is_empty() {
+                return false;
+            }
+            // Installed before the daemon serves and dropped only as it exits. Committing with no
+            // shutdown to start would refuse every request for good.
+            let Some(shutdown) = self.shutdown.get().and_then(Weak::upgrade) else {
+                tracing::error!(
+                    "The registry has no shutdown to start, and does not commit to exit"
+                );
+                return false;
+            };
+            self.committed.store(true, Ordering::Release);
+            shutdown
+        };
+        committed_now.start_after_final_tenant_eviction();
+        true
+    }
+
+    /// Commits to exit when nothing has been registered for `at_least` and no running eviction is
+    /// bounded by a client's budget. For a drain that never finishes: the daemon exits anyway and
+    /// the shutdown watchdog ends the drain with the process. A bounded eviction is left to its
+    /// bound. Returns whether this call made the commit.
+    fn commit_if_vacant_for(&self, at_least: Duration) -> bool {
+        self.commit_if(|| {
+            self.vacant_since
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some_and(|since| Instant::now() - since >= at_least)
+                && !self
+                    .evictions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .values()
+                    .any(|eviction| eviction.running() && eviction.watchdog.armed())
+        })
+    }
+
+    /// Commits regardless of what is registered, for a whole-daemon shutdown its caller starts.
+    /// Called with the `tenants` lock held so nothing registers in between.
+    fn commit_locked(&self, _tenants: &TenantMap) {
+        self.committed.store(true, Ordering::Release);
+    }
+
+    /// Settles an eviction: commits if nothing is registered and no other eviction is draining.
+    /// Returns whether the daemon exits. Called once per eviction begun.
+    fn settle(&self) -> bool {
+        self.commit_if(|| self.draining.fetch_sub(1, Ordering::AcqRel) == 1);
+        self.exiting()
+    }
+}
+
+/// How long the registry may stay empty while an unbounded eviction drains before the daemon exits
+/// without it. Generous, because it only matters for a drain that never finishes; a bounded
+/// eviction has a client's budget instead.
+const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a drain past its budget is checked against [`FINAL_DRAIN_TIMEOUT`].
+const FINAL_DRAIN_POLL: Duration = Duration::from_secs(5);
+
+/// [`FINAL_DRAIN_TIMEOUT`], or what a test holding an eviction open allows instead.
+fn final_drain_timeout() -> Duration {
+    buck2_env!(
+        "BUCK2_TEST_UNIDAEMON_FINAL_DRAIN_TIMEOUT_S",
+        type = u64,
+        applicability = testing
+    )
+    .ok()
+    .flatten()
+    .map_or(FINAL_DRAIN_TIMEOUT, Duration::from_secs)
+}
+
+/// Why a tenant could not be reserved a generation.
+pub(crate) enum ReservationFailure {
+    /// The daemon has committed to exit; see [`DaemonStateData::exiting`].
+    Exiting,
+    Failed(buck2_error::Error),
+}
+
+impl ReservationFailure {
+    pub(crate) fn into_error(self) -> buck2_error::Error {
+        match self {
+            Self::Exiting => buck2_error!(
+                ErrorTag::Input,
+                "The daemon is shutting down after its final tenant was evicted"
+            ),
+            Self::Failed(error) => error,
+        }
+    }
 }
 
 /// A tenant generation in the registry whose state has not been initialized by the caller yet.
@@ -1215,10 +1385,16 @@ impl TenantStateRegistry {
             .state
             .set(initial_tenant.clone())
             .map_err(|_| buck2_error!(ErrorTag::Tier0, "Initial tenant slot should be empty"))?;
+        let tenants = Arc::new(StdMutex::new(BuckMutMap::from_iter([(
+            spec.key().clone(),
+            entry,
+        )])));
+        let evictions = Arc::new(StdMutex::new(BuckMutMap::default()));
         Ok(Self {
             initial_state: Arc::downgrade(&initial_tenant),
             initial_metadata: TenantStatusMetadata::new(&initial_tenant.repo),
-            tenants: StdMutex::new(BuckMutMap::from_iter([(spec.key().clone(), entry)])),
+            exit: ExitGate::new(tenants.dupe(), evictions.dupe(), runtime.clone()),
+            tenants,
             disk_owners: StdMutex::new(BuckMutMap::from_iter([(
                 spec.key().clone(),
                 Arc::downgrade(&disk_ownership),
@@ -1227,8 +1403,7 @@ impl TenantStateRegistry {
                 initial_tenant.dice_manager.unsafe_dice(),
             )]),
             next_generation: AtomicU64::new(TenantGeneration::INITIAL_NUMBER + 1),
-            draining: AtomicBool::new(false),
-            evictions: StdMutex::new(BuckMutMap::default()),
+            evictions,
             eviction_reasons: StdMutex::new(BuckMutMap::default()),
             unidaemon,
             runtime,
@@ -1248,7 +1423,9 @@ impl TenantStateRegistry {
             + 'static,
         Fut: Future<Output = buck2_error::Result<Arc<TenantState>>> + Send + 'static,
     {
-        let entry = self.reserve(&spec, allow_registration, expected_generation)?;
+        let entry = self
+            .reserve(&spec, allow_registration, expected_generation)
+            .map_err(ReservationFailure::into_error)?;
         self.initialize(entry, create).await
     }
 
@@ -1259,17 +1436,34 @@ impl TenantStateRegistry {
         key: &TenantKey,
         before_generation: u64,
     ) -> Vec<Shared<BoxFuture<'static, ()>>> {
-        self.evictions
+        let evictions = self
+            .evictions
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .filter(|((evicted, generation), eviction)| {
-                evicted == key
-                    && *generation < before_generation
-                    && eviction.completed.clone().now_or_never().is_none()
-            })
+            .unwrap_or_else(|error| error.into_inner());
+        running_evictions(&evictions, key)
+            .filter(|(generation, _)| *generation < before_generation)
             .map(|(_, eviction)| eviction.completed.clone())
             .collect()
+    }
+
+    /// An unshared daemon serves one tenant and does not recreate it. Once evicted, the tenant
+    /// leaves with the eviction and the next command starts a daemon of its own. Called with the
+    /// `tenants` lock held.
+    fn refuse_recreation_locked(
+        &self,
+        tenants: &TenantMap,
+        key: &TenantKey,
+    ) -> Result<(), ReservationFailure> {
+        if !self.unidaemon
+            && !tenants.contains_key(key)
+            && self.exit.draining.load(Ordering::Acquire) > 0
+        {
+            return Err(ReservationFailure::Failed(buck2_error!(
+                ErrorTag::Input,
+                "The daemon is shutting down: its tenant was evicted"
+            )));
+        }
+        Ok(())
     }
 
     /// The registry's entry for the tenant, created with a new generation if it has none. The
@@ -1279,78 +1473,135 @@ impl TenantStateRegistry {
         spec: &TenantSpec,
         allow_registration: bool,
         expected_generation: Option<u64>,
-    ) -> buck2_error::Result<Arc<TenantStateSlot<TenantState>>> {
+    ) -> Result<Arc<TenantStateSlot<TenantState>>, ReservationFailure> {
         let key = spec.key().clone();
-        let requested_spec = spec.clone();
         let entry = {
             let mut tenants = self
                 .tenants
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if self.draining.load(Ordering::Acquire) {
-                return Err(buck2_error!(
-                    ErrorTag::Input,
-                    "The daemon is shutting down after its final tenant was evicted"
-                ));
-            }
+            self.refuse_if_exiting()?;
+            self.refuse_recreation_locked(&tenants, &key)?;
             if self.unidaemon && !allow_registration {
-                let current = tenants
-                    .get(&key)
-                    .ok_or_else(|| buck2_error!(ErrorTag::Input, "Tenant requires registration"))?;
+                let current = tenants.get(&key).ok_or_else(|| {
+                    ReservationFailure::Failed(buck2_error!(
+                        ErrorTag::Input,
+                        "Tenant requires registration"
+                    ))
+                })?;
                 if expected_generation != Some(current.generation) {
-                    return Err(buck2_error!(
+                    return Err(ReservationFailure::Failed(buck2_error!(
                         ErrorTag::Input,
                         "Command addressed an evicted tenant generation"
-                    ));
+                    )));
                 }
             }
-            tenants
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
-                    // Consumed here: the reason names the eviction this generation replaces,
-                    // and a later generation joining a vacated slot is a plain join.
-                    let started_reason = match self
-                        .eviction_reasons
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&key)
-                    {
-                        Some(evicted_by) => format!("recreated:{evicted_by}"),
-                        None => "joined".to_owned(),
-                    };
-                    let mut owners = self
-                        .disk_owners
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    owners.retain(|_, gate| gate.strong_count() != 0);
-                    let disk_ownership =
-                        owners.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
-                            let gate = Arc::new(Semaphore::new(1));
-                            owners.insert(key.clone(), Arc::downgrade(&gate));
-                            gate
-                        });
-                    Arc::new(TenantStateSlot::new(
-                        spec.clone(),
-                        Arc::new(TenantGeneration::new(
-                            key.clone(),
-                            generation,
-                            started_reason,
-                        )),
-                        disk_ownership,
-                        Arc::new(CancellationScope::new()),
-                    ))
-                })
-                .clone()
+            let entry = tenants
+                .entry(key)
+                .or_insert_with(|| self.new_slot_locked(spec))
+                .clone();
+            self.exit.registry_changed_locked(&tenants);
+            entry
         };
-        if entry.spec != requested_spec {
-            return Err(buck2_error!(
-                buck2_error::ErrorTag::Input,
-                "Tenant key `{:?}` was requested with conflicting specifications",
-                key
-            ));
-        }
+        Self::check_spec(&entry, spec)?;
         Ok(entry)
+    }
+
+    fn refuse_if_exiting(&self) -> Result<(), ReservationFailure> {
+        if self.exit.exiting() {
+            return Err(ReservationFailure::Exiting);
+        }
+        Ok(())
+    }
+
+    fn check_spec(
+        entry: &TenantStateSlot<TenantState>,
+        spec: &TenantSpec,
+    ) -> Result<(), ReservationFailure> {
+        if entry.spec != *spec {
+            return Err(ReservationFailure::Failed(buck2_error!(
+                ErrorTag::Input,
+                "Tenant key `{:?}` was requested with conflicting specifications",
+                spec.key()
+            )));
+        }
+        Ok(())
+    }
+
+    /// A slot for a new generation of the tenant; called with the `tenants` lock held.
+    fn new_slot_locked(&self, spec: &TenantSpec) -> Arc<TenantStateSlot<TenantState>> {
+        let key = spec.key().clone();
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        // Taken here: the reason names the eviction this generation replaces. A later generation
+        // joining a vacated slot is a plain join.
+        let started_reason = match self
+            .eviction_reasons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key)
+        {
+            Some(evicted_by) => format!("recreated:{evicted_by}"),
+            None => "joined".to_owned(),
+        };
+        let mut owners = self
+            .disk_owners
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        owners.retain(|_, gate| gate.strong_count() != 0);
+        let disk_ownership = owners.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let gate = Arc::new(Semaphore::new(1));
+            owners.insert(key.clone(), Arc::downgrade(&gate));
+            gate
+        });
+        Arc::new(TenantStateSlot::new(
+            spec.clone(),
+            Arc::new(TenantGeneration::new(key, generation, started_reason)),
+            disk_ownership,
+            Arc::new(CancellationScope::new()),
+        ))
+    }
+
+    /// Evicts generation `generation` of the tenant, if it is the current one, and reserves the
+    /// next under the same lock. The tenant is never absent from the registry, so an exit decided
+    /// meanwhile cannot end the daemon under it, and an eviction of the tenant meanwhile takes the
+    /// next generation too.
+    fn replace_generation(
+        &self,
+        spec: &TenantSpec,
+        generation: u64,
+        reason: &str,
+    ) -> Result<(Option<TenantEviction>, Arc<TenantStateSlot<TenantState>>), ReservationFailure>
+    {
+        let key = spec.key();
+        let mut tenants = self
+            .tenants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut evictions = self
+            .evictions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.refuse_if_exiting()?;
+        self.refuse_recreation_locked(&tenants, key)?;
+        if let Some(current) = tenants.get(key) {
+            Self::check_spec(current, spec)?;
+        }
+        let eviction = match tenants.get(key) {
+            Some(current) if current.generation == generation => {
+                let entry = tenants
+                    .remove(key)
+                    .expect("should be present: it was found under the lock");
+                // The next generation is reserved below, so the registry is never left empty.
+                Some(self.evict_entry_locked(&mut evictions, entry, false, reason, false))
+            }
+            _ => None,
+        };
+        let entry = tenants
+            .entry(key.clone())
+            .or_insert_with(|| self.new_slot_locked(spec))
+            .clone();
+        self.exit.registry_changed_locked(&tenants);
+        Ok((eviction, entry))
     }
 
     /// Waits for the entry's tenant state, initializing it if no one has.
@@ -1441,9 +1692,7 @@ impl TenantStateRegistry {
             .flatten()
     }
 
-    fn count_initialized(
-        tenants: &BuckMutMap<TenantKey, Arc<TenantStateSlot<TenantState>>>,
-    ) -> usize {
+    fn count_initialized(tenants: &TenantMap) -> usize {
         tenants
             .values()
             .filter(|entry| entry.is_initialized())
@@ -1465,28 +1714,19 @@ impl TenantStateRegistry {
         expected: Option<u64>,
         reason: &str,
     ) -> Option<TenantEviction> {
-        self.evict_generation_impl(
-            key,
-            expected,
-            GenerationEviction::Retire {
-                recovery_allowed: false,
-            },
-            reason,
-        )
+        self.evict_generation_impl(key, expected, false, reason)
     }
 
+    /// Evicts the tenant's generation, `expected` or the current one, joining an eviction already
+    /// under way. `recovery_allowed` lets a lost proxy register a replacement once the eviction
+    /// completes.
     fn evict_generation_impl(
         &self,
         key: &TenantKey,
         expected: Option<u64>,
-        intent: GenerationEviction,
+        recovery_allowed: bool,
         reason: &str,
     ) -> Option<TenantEviction> {
-        let (recovery_allowed, drains) = match intent {
-            GenerationEviction::Retire { recovery_allowed } => (recovery_allowed, true),
-            GenerationEviction::Replace => (false, false),
-        };
-        let started = Instant::now();
         let mut tenants = self
             .tenants
             .lock()
@@ -1497,7 +1737,9 @@ impl TenantStateRegistry {
             .unwrap_or_else(|error| error.into_inner());
         if let Some(expected) = expected {
             if let Some(eviction) = evictions.get(&(key.clone(), expected)) {
-                if !recovery_allowed {
+                // A completed eviction's marks have already been read; a fenced request still
+                // reports it.
+                if !recovery_allowed && eviction.running() {
                     eviction.recovery_allowed.store(false, Ordering::Release);
                 }
                 return Some(eviction.clone());
@@ -1510,30 +1752,50 @@ impl TenantStateRegistry {
             }
         }
         let entry = tenants.remove(key)?;
-        self.record_eviction_reason(key, reason);
+        self.exit.registry_changed_locked(&tenants);
+        let empties_registry = tenants.is_empty();
+        Some(self.evict_entry_locked(
+            &mut evictions,
+            entry,
+            recovery_allowed,
+            reason,
+            empties_registry,
+        ))
+    }
+
+    /// Evicts `entry`, which the caller removed from `tenants` under the lock it still holds.
+    fn evict_entry_locked(
+        &self,
+        evictions: &mut EvictionMap,
+        entry: Arc<TenantStateSlot<TenantState>>,
+        recovery_allowed: bool,
+        reason: &str,
+        empties_registry: bool,
+    ) -> TenantEviction {
+        let key = entry.spec.key().clone();
+        self.record_eviction_reason(&key, reason);
         entry.cancellation.cancel();
         if let Some(state) = entry.state.get() {
             state.dice_manager.retire();
         }
-        // A generation that never finished initializing has no tenant to give back: the client
-        // that registered it gets the failure and decides whether to try again.
-        let recovery_allowed = recovery_allowed && entry.state.get().is_some();
-        let final_tenant = drains && tenants.is_empty();
-        if final_tenant {
-            self.draining.store(true, Ordering::Release);
-        }
+        // A generation that never finished initializing has no tenant to give back. One still being
+        // registered is its registrant's to register again: that client gets the failure and
+        // decides whether to retry.
+        let recovery_allowed = recovery_allowed
+            && entry.state.get().is_some()
+            && entry.registrants.load(Ordering::Acquire) == 0;
         let watchdog = Arc::new(super::proxies::TenantEvictionWatchdog::default());
         let eviction = TenantEviction {
             generation: entry.generation,
-            final_tenant,
-            completed: Self::finish_eviction(vec![entry], Some(watchdog.clone()), !final_tenant),
-            started,
+            empties_registry,
+            completed: Self::finish_eviction(vec![entry], Some(watchdog.dupe()), self.exit.dupe()),
+            started: Instant::now(),
             watchdog,
             recovery_allowed: Arc::new(AtomicBool::new(recovery_allowed)),
         };
-        evictions.retain(|_, previous| previous.completed.clone().now_or_never().is_none());
-        evictions.insert((key.clone(), eviction.generation), eviction.clone());
-        Some(eviction)
+        evictions.retain(|_, previous| previous.running());
+        evictions.insert((key, eviction.generation), eviction.clone());
+        eviction
     }
 
     /// Must be called with the `tenants` lock held so a replacement cannot register in between.
@@ -1561,9 +1823,12 @@ impl TenantStateRegistry {
             .unwrap_or_else(|error| error.into_inner());
         let mut generations = Vec::new();
         let mut evicted = Vec::new();
+        let in_project = |key: &TenantKey| {
+            key.project_root() == project_root
+                && isolation.is_none_or(|isolation| key.isolation() == isolation)
+        };
         tenants.retain(|key, entry| {
-            let matches = key.project_root() == project_root
-                && isolation.is_none_or(|isolation| key.isolation() == isolation);
+            let matches = in_project(key);
             if matches {
                 self.record_eviction_reason(key, reason);
                 entry.cancellation.cancel();
@@ -1575,11 +1840,8 @@ impl TenantStateRegistry {
             }
             !matches
         });
+        self.exit.registry_changed_locked(&tenants);
         generations.sort_unstable();
-        let final_tenant = !generations.is_empty() && tenants.is_empty();
-        if final_tenant {
-            self.draining.store(true, Ordering::Release);
-        }
         // The evictions are recorded per generation like any other, so that a registration of
         // one of these tenants waits for them and a fenced request for a generation joins them.
         // No request of its own bounds a project eviction; a fenced request for one of its
@@ -1590,25 +1852,43 @@ impl TenantStateRegistry {
             .iter()
             .map(|entry| (entry.spec.key().clone(), entry.generation))
             .collect();
-        let completed = Self::finish_eviction(evicted, Some(watchdog.clone()), !final_tenant);
-        evictions.retain(|_, previous| previous.completed.clone().now_or_never().is_none());
+        evictions.retain(|_, previous| previous.running());
+        // The project's evictions already under way count as this client's too, so no lost proxy's
+        // generation is recovered.
+        let mut under_way = Vec::new();
+        for ((key, _), eviction) in evictions.iter() {
+            if in_project(key) {
+                eviction.recovery_allowed.store(false, Ordering::Release);
+                under_way.push(eviction.completed.clone());
+            }
+        }
+        // Nothing evicted means nothing to settle: a project with no tenant here does not decide
+        // the daemon's exit. The project's eviction completes together with the evictions already
+        // under way; each generation keeps its own record.
+        let empties_registry = !evicted.is_empty() && tenants.is_empty();
+        let completed = if evicted.is_empty() {
+            futures::future::ready(()).boxed().shared()
+        } else {
+            Self::finish_eviction(evicted, Some(watchdog.dupe()), self.exit.dupe())
+        };
+        under_way.push(completed.clone());
+        let project_completed = join_all(under_way).map(|_| ()).boxed().shared();
         for (key, generation) in keys {
             evictions.insert(
                 (key, generation),
                 TenantEviction {
                     generation,
-                    final_tenant,
+                    empties_registry,
                     completed: completed.clone(),
                     started,
-                    watchdog: watchdog.clone(),
+                    watchdog: watchdog.dupe(),
                     recovery_allowed: Arc::new(AtomicBool::new(false)),
                 },
             );
         }
         ProjectTenantEviction {
             generations,
-            final_tenant,
-            completed,
+            completed: project_completed,
         }
     }
 
@@ -1622,7 +1902,7 @@ impl TenantStateRegistry {
             .evictions
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.draining.store(true, Ordering::Release);
+        self.exit.commit_locked(&tenants);
         for (key, entry) in tenants.drain() {
             self.record_eviction_reason(&key, reason);
             entry.cancellation.cancel();
@@ -1634,9 +1914,13 @@ impl TenantStateRegistry {
                 (key, entry.generation),
                 TenantEviction {
                     generation: entry.generation,
-                    // The whole-daemon shutdown waits for every generation before exiting.
-                    final_tenant: false,
-                    completed: Self::finish_eviction(vec![entry], Some(watchdog.clone()), false),
+                    empties_registry: true,
+                    // Bounded by the shutdown its caller starts.
+                    completed: Self::finish_eviction(
+                        vec![entry],
+                        Some(watchdog.dupe()),
+                        self.exit.dupe(),
+                    ),
                     started,
                     watchdog,
                     recovery_allowed: Arc::new(AtomicBool::new(false)),
@@ -1652,13 +1936,14 @@ impl TenantStateRegistry {
             .collect()
     }
 
-    /// Cancels the generations and waits for their work to stop. With `retire_proxies`, their
-    /// proxies are then told to exit; an eviction the daemon exits with leaves its proxies to exit
-    /// when they see the daemon gone, so that a client waiting for a proxy waits for the daemon too.
+    /// Cancels the generations, waits for their work to stop, then lets the daemon decide whether
+    /// it exits. If it continues, the generations' proxies are told to exit. If it exits, the
+    /// proxies are left to notice it gone, so a client waiting on a proxy also waits for the
+    /// daemon.
     fn finish_eviction(
         entries: Vec<Arc<TenantStateSlot<TenantState>>>,
         watchdog: Option<Arc<super::proxies::TenantEvictionWatchdog>>,
-        retire_proxies: bool,
+        exit: ExitGate,
     ) -> Shared<BoxFuture<'static, ()>> {
         let scopes = entries
             .iter()
@@ -1677,7 +1962,21 @@ impl TenantStateRegistry {
                 .any(|entry| entry.spec.key().isolation().as_str() == *isolation)
         })
         .map(|(_, path)| path.to_owned());
-        let cleanup = tokio::spawn(async move {
+        let proxies: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.spec.key().project_root().to_string(),
+                    entry.spec.key().isolation().to_string(),
+                    entry.generation,
+                )
+            })
+            .collect();
+        // Under the caller's `tenants` lock, so no commit is decided between the tenant leaving the
+        // registry and its eviction counting as draining.
+        exit.draining.fetch_add(1, Ordering::AcqRel);
+        let runtime = exit.runtime.clone();
+        let drained = runtime.spawn(async move {
             if let Some(gate) = gate {
                 tokio::fs::write(format!("{gate}.started"), b"evicting")
                     .await
@@ -1686,16 +1985,6 @@ impl TenantStateRegistry {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             }
-            let proxies: Vec<_> = entries
-                .iter()
-                .map(|entry| {
-                    (
-                        entry.spec.key().project_root().to_string(),
-                        entry.spec.key().isolation().to_string(),
-                        entry.generation,
-                    )
-                })
-                .collect();
             // The generations' work refers to their state too. Waiting for it first makes
             // the references given up below the last ones, so that the state is dropped
             // there and not by whichever task ends last.
@@ -1713,6 +2002,35 @@ impl TenantStateRegistry {
                 .buffer_unordered(16)
                 .collect::<Vec<_>>()
                 .await;
+        });
+        // On its own task: a drain that panics must still leave the daemon exiting when nothing is
+        // registered, instead of lingering with no tenant.
+        let settled = runtime.spawn(async move {
+            let mut drained = drained;
+            // A drain past its budget does not keep a tenantless daemon alive. Once nothing has
+            // been registered for the budget, the daemon exits without the drain and the shutdown
+            // watchdog ends it with the process. With a tenant registered the drain goes on, and
+            // the eviction settles when it finishes.
+            let outcome = loop {
+                match tokio::time::timeout(FINAL_DRAIN_POLL, &mut drained).await {
+                    Ok(outcome) => break outcome,
+                    Err(_) => {
+                        if exit.commit_if_vacant_for(final_drain_timeout()) {
+                            tracing::warn!(
+                                "Tenant eviction outlasted its budget; the daemon exits without it"
+                            );
+                            if let Some(watchdog) = watchdog {
+                                watchdog.complete();
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Err(error) = outcome {
+                tracing::warn!("Tenant cancellation cleanup did not finish: {error:#}");
+            }
+            let retire_proxies = !exit.settle();
             if let (true, Some(retire)) = (retire_proxies, super::proxies::RETIRE_PROXY.get()) {
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     for (project_root, isolation, generation) in &proxies {
@@ -1728,12 +2046,11 @@ impl TenantStateRegistry {
                 watchdog.complete();
             }
         });
-        cleanup
+        settled
             .map(|result| {
-                // The task does not finish when the runtime shuts down with the daemon, or when
-                // it panicked; a waiter outside the runtime must not turn either into an abort.
+                // A task that panicked is reported here, not to whoever waits for the eviction.
                 if let Err(error) = result {
-                    tracing::warn!("Tenant cancellation cleanup did not finish: {error:#}");
+                    tracing::warn!("Tenant eviction did not settle: {error:#}");
                 }
             })
             .boxed()
@@ -1793,28 +2110,45 @@ pub struct TenantStateInfo {
     pub pending_registrations: usize,
 }
 
-/// Whether the daemon may drain when the evicted generation was its last tenant.
-#[derive(Clone, Copy)]
-enum GenerationEviction {
-    /// The tenant is leaving the daemon.
-    Retire { recovery_allowed: bool },
-    /// The same tenant registers again as soon as the eviction completes.
-    Replace,
+type TenantMap = BuckMutMap<TenantKey, Arc<TenantStateSlot<TenantState>>>;
+type EvictionMap = BuckMutMap<(TenantKey, u64), TenantEviction>;
+
+/// The evictions of the tenant still running, by generation.
+fn running_evictions<'a>(
+    evictions: &'a EvictionMap,
+    key: &'a TenantKey,
+) -> impl Iterator<Item = (u64, &'a TenantEviction)> + 'a {
+    evictions
+        .iter()
+        .filter(move |((evicted, _), eviction)| evicted == key && eviction.running())
+        .map(|((_, generation), eviction)| (*generation, eviction))
 }
 
+/// An eviction under way. Whether the daemon exits after it is the registry's call once `completed`
+/// resolves; see [`DaemonStateData::exiting`].
 #[derive(Clone)]
 pub struct TenantEviction {
     pub generation: u64,
-    pub final_tenant: bool,
+    /// The eviction began with nothing else registered. It ends the daemon unless a tenant
+    /// registers before it completes.
+    pub empties_registry: bool,
     pub(crate) completed: Shared<BoxFuture<'static, ()>>,
     pub(crate) started: Instant,
     pub(crate) watchdog: Arc<super::proxies::TenantEvictionWatchdog>,
     pub(crate) recovery_allowed: Arc<AtomicBool>,
 }
 
+impl TenantEviction {
+    /// Whether the eviction has not completed.
+    pub(crate) fn running(&self) -> bool {
+        self.completed.clone().now_or_never().is_none()
+    }
+}
+
+/// The evictions of a project's tenants. Whether the daemon exits after them is the registry's call
+/// once `completed` resolves; see [`DaemonStateData::exiting`].
 pub struct ProjectTenantEviction {
     pub generations: Vec<u64>,
-    pub final_tenant: bool,
     pub(crate) completed: Shared<BoxFuture<'static, ()>>,
 }
 
@@ -2103,33 +2437,16 @@ impl DaemonStateData {
         }
     }
 
-    pub async fn register_tenant_for_client_context(
-        self: &Arc<Self>,
-        client_context: &ClientContext,
-    ) -> buck2_error::Result<u64> {
-        self.register_tenant_with_rejected_materializer(client_context, None)
-            .await
-    }
-
-    pub(crate) async fn register_tenant_with_rejected_materializer(
-        self: &Arc<Self>,
-        client_context: &ClientContext,
-        reject_materializer_state: Option<SqliteIdentity>,
-    ) -> buck2_error::Result<u64> {
-        let reservation = self.reserve_tenant_for_client_context(client_context)?;
-        self.register_reserved_tenant(reservation, reject_materializer_state)
-            .await
-    }
-
     /// Gives the tenant addressed by a registering client its generation without initializing
     /// it, so that the generation can be published before the initialization that a kill of it
     /// has to wait for.
     pub(crate) fn reserve_tenant_for_client_context(
         &self,
         client_context: &ClientContext,
-    ) -> buck2_error::Result<TenantReservation> {
-        let paths = tenant_paths_from_client_context(client_context)?
-            .internal_error("Tenant registration requires an identity")?;
+    ) -> Result<TenantReservation, ReservationFailure> {
+        let paths = tenant_paths_from_client_context(client_context)
+            .and_then(|paths| paths.internal_error("Tenant registration requires an identity"))
+            .map_err(ReservationFailure::Failed)?;
         let spec = TenantSpec::from_tenant_paths(&paths);
         let entry = self.tenants.reserve(&spec, true, None)?;
         Ok(TenantReservation { paths, entry })
@@ -2251,6 +2568,36 @@ impl DaemonStateData {
         ))
     }
 
+    /// Whether the daemon has committed to exit. Nothing registers after this, and evictions under
+    /// way leave their proxies to exit with the daemon.
+    pub fn exiting(&self) -> bool {
+        self.tenants.exit.exiting()
+    }
+
+    /// Installs the shutdown the registry starts when it commits to exit.
+    pub(crate) fn on_exit_committed(&self, shutdown: Weak<DaemonShutdown>) {
+        if self.tenants.exit.shutdown.set(shutdown).is_err() {
+            tracing::warn!("The exit shutdown was already installed");
+        }
+    }
+
+    /// Evicts generation `generation` of the tenant, if it is still current, and reserves the next
+    /// in the same step, so the tenant is never absent from the registry.
+    pub(crate) fn replace_tenant_generation(
+        &self,
+        client_context: &ClientContext,
+        generation: u64,
+    ) -> Result<(Option<TenantEviction>, TenantReservation), ReservationFailure> {
+        let paths = tenant_paths_from_client_context(client_context)
+            .and_then(|paths| paths.internal_error("Tenant replacement requires an identity"))
+            .map_err(ReservationFailure::Failed)?;
+        let spec = TenantSpec::from_tenant_paths(&paths);
+        let (eviction, entry) =
+            self.tenants
+                .replace_generation(&spec, generation, eviction_reason(client_context))?;
+        Ok((eviction, TenantReservation { paths, entry }))
+    }
+
     pub fn evict_tenant_after_proxy_loss(
         &self,
         context: &ClientContext,
@@ -2262,25 +2609,8 @@ impl DaemonStateData {
         Ok(self.tenants.evict_generation_impl(
             &TenantKey::from_tenant_paths(&paths),
             Some(generation),
-            GenerationEviction::Retire { recovery_allowed },
+            recovery_allowed,
             "proxy-loss",
-        ))
-    }
-
-    /// Evicts a tenant generation that the caller registers again as soon as the eviction
-    /// completes, so the daemon keeps serving even when the generation was its last tenant.
-    pub fn evict_tenant_generation_for_replacement(
-        &self,
-        client_context: &ClientContext,
-        generation: u64,
-    ) -> buck2_error::Result<Option<TenantEviction>> {
-        let paths = tenant_paths_from_client_context(client_context)?
-            .internal_error("Tenant replacement requires an identity")?;
-        Ok(self.tenants.evict_generation_impl(
-            &TenantKey::from_tenant_paths(&paths),
-            Some(generation),
-            GenerationEviction::Replace,
-            eviction_reason(client_context),
         ))
     }
 

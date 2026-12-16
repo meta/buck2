@@ -155,8 +155,7 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
         "proxy-loss-eviction-start",
         "generation-retired",
     );
-    let recovery_candidate =
-        requested_recovery && !eviction.final_tenant && legacy_lock(&watched.directory).is_ok();
+    let recovery_candidate = requested_recovery && legacy_lock(&watched.directory).is_ok();
     if requested_recovery && !recovery_candidate {
         record_proxy_event(
             &watched.spec,
@@ -165,7 +164,7 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
             "no-recovery",
         );
     }
-    futures::executor::block_on(eviction.completed);
+    let daemon_exits = futures::executor::block_on(eviction.completed);
     record_proxy_event(
         &watched.spec,
         watched.pid,
@@ -180,9 +179,17 @@ fn retire_after_loss(watched: &Watched, eviction: ProxyEviction, requested_recov
         let _ignored = child.0.kill();
         let _ignored = child.0.wait();
     }
+    if daemon_exits && recovery_candidate {
+        record_proxy_event(
+            &watched.spec,
+            watched.pid,
+            "proxy-recovery-skipped",
+            "daemon-exiting",
+        );
+    }
     // The registry keeps this proxy's entry, marked lost, so that a registration of the
     // retired generation arriving late fails instead of launching a proxy for it.
-    if !(recovery_candidate && eviction.recovery_allowed.load(Ordering::Acquire)) {
+    if daemon_exits || !(recovery_candidate && eviction.recovery_allowed.load(Ordering::Acquire)) {
         clear_slot_if_owned(watched);
         return;
     }

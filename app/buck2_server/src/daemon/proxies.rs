@@ -52,9 +52,9 @@ pub fn proxy_exit_at_startup_gate() -> buck2_error::Result<Option<&'static str>>
 pub const PROXY_EVICTION_TIMEOUT: Duration = Duration::from_millis(3500);
 
 pub struct ProxyEviction {
-    pub completed: BoxFuture<'static, ()>,
+    /// Resolves when the eviction completes, to whether the daemon exits after it.
+    pub completed: BoxFuture<'static, bool>,
     pub recovery_allowed: Arc<AtomicBool>,
-    pub final_tenant: bool,
 }
 
 #[derive(Clone)]
@@ -111,6 +111,16 @@ impl TenantEvictionWatchdog {
             .unwrap_or_else(|error| error.into_inner())
             .finished = true;
         self.changed.notify_all();
+    }
+
+    /// Whether a bound is set, still ahead, and the eviction has not completed. A bound already
+    /// passed had no thread to enforce it and counts for nothing.
+    pub fn armed(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .deadline
+            .is_some_and(|deadline| deadline > Instant::now())
+            && !state.finished
     }
 
     pub fn wait_for_expiry(&self) -> bool {

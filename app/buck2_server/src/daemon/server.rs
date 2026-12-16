@@ -148,6 +148,8 @@ use crate::daemon::multi_event_stream::MultiEventStream;
 use crate::daemon::server_allocative::spawn_allocative;
 use crate::daemon::state::DaemonState;
 use crate::daemon::state::Registrant;
+use crate::daemon::state::TenantEviction;
+use crate::daemon::state::TenantReservation;
 use crate::file_status::file_status_command;
 use crate::hydration::hydration_command;
 use crate::memory_pressure_restart::wait_for_restart_reason;
@@ -232,7 +234,7 @@ impl DaemonInactivityConfig {
 }
 
 #[derive(Allocative)]
-struct DaemonShutdown {
+pub(crate) struct DaemonShutdown {
     /// The shutdown that was triggered, once one was.
     triggered: OnceLock<buck2_data::DaemonShutdown>,
     /// This channel is used to trigger a graceful shutdown of the grpc server. After
@@ -556,9 +558,10 @@ impl Drop for PendingRegistration {
     }
 }
 
-impl BuckdServer {
-    fn shutdown_after_final_tenant_eviction(&self) {
-        self.0.daemon_shutdown.start_shutdown(
+impl DaemonShutdown {
+    /// Starts the shutdown the registry decides on; see `DaemonStateData::on_exit_committed`.
+    pub(crate) fn start_after_final_tenant_eviction(&self) {
+        self.start_shutdown(
             buck2_data::DaemonShutdown {
                 reason: "The final tenant was evicted".to_owned(),
                 callers: Vec::new(),
@@ -567,6 +570,16 @@ impl BuckdServer {
             },
             None,
         );
+    }
+}
+
+impl BuckdServer {
+    /// Whether the daemon had committed to exit when the eviction completed. With other evictions
+    /// still draining then, the last of them decides and this is false; the callers treat a false
+    /// as "not yet", never as a promise that the daemon stays.
+    async fn exits_after(&self, eviction: &TenantEviction) -> bool {
+        eviction.completed.clone().await;
+        self.0.daemon_state.data().exiting()
     }
 
     /// The spec of the proxy for a tenant generation, from what is known before the tenant
@@ -615,11 +628,17 @@ impl BuckdServer {
         &self,
         context: &ClientContext,
         reject_materializer_state: Option<SqliteIdentity>,
+        reservation: Option<TenantReservation>,
     ) -> Result<(u64, DaemonProcessInfo), Status> {
         let data = self.0.daemon_state.data().clone();
-        let reservation = data
-            .reserve_tenant_for_client_context(context)
-            .map_err(|error| Status::failed_precondition(format!("{error:#}")))?;
+        let reservation = match reservation {
+            Some(reservation) => reservation,
+            None => data
+                .reserve_tenant_for_client_context(context)
+                .map_err(|failure| {
+                    Status::failed_precondition(format!("{:#}", failure.into_error()))
+                })?,
+        };
         let generation = reservation.generation();
         let mut pending = PendingRegistration {
             server: Some(BuckdServer(self.0.dupe())),
@@ -687,13 +706,10 @@ impl BuckdServer {
             .evict_tenant_generation(context, Some(generation))
         {
             Ok(Some(eviction)) => {
-                eviction.completed.await;
-                daemon_exits = eviction.final_tenant;
-                if daemon_exits {
-                    self.shutdown_after_final_tenant_eviction();
-                }
+                daemon_exits = self.exits_after(&eviction).await;
             }
-            Ok(None) => {}
+            // Already completed and forgotten, so the answer is settled.
+            Ok(None) => daemon_exits = self.0.daemon_state.data().exiting(),
             Err(error) => {
                 tracing::warn!(generation, "Evicting a failed registration: {error:#}");
             }
@@ -746,18 +762,10 @@ impl BuckdServer {
                     &eviction,
                     super::proxies::PROXY_EVICTION_TIMEOUT,
                 );
-                let final_tenant = eviction.final_tenant;
                 let recovery_allowed = eviction.recovery_allowed.clone();
                 Ok(Some(super::proxies::ProxyEviction {
-                    final_tenant,
                     recovery_allowed,
-                    completed: async move {
-                        eviction.completed.await;
-                        if final_tenant {
-                            server.shutdown_after_final_tenant_eviction();
-                        }
-                    }
-                    .boxed(),
+                    completed: async move { server.exits_after(&eviction).await }.boxed(),
                 }))
             }),
             register_replacement: Arc::new(move |previous| {
@@ -786,7 +794,7 @@ impl BuckdServer {
                         return Ok(None);
                     }
                     let (_, published) = server
-                        .register_tenant_with_proxy(&context, None)
+                        .register_tenant_with_proxy(&context, None, None)
                         .await
                         .map_err(|status| {
                             buck2_error::buck2_error!(
@@ -913,6 +921,9 @@ impl BuckdServer {
             log_reload_handle,
             rt,
         }));
+        daemon_state
+            .data()
+            .on_exit_committed(Arc::downgrade(&api_server.0.daemon_shutdown));
 
         let (shutdown, shutdown_deadline) = server_shutdown_signal(
             command_receiver,
@@ -2381,10 +2392,10 @@ impl DaemonApi for BuckdServer {
         let context = req
             .context
             .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        // A rejected materializer database belongs to one generation of the tenant. That
-        // generation is evicted, bounded as a client's direct eviction is, so that the
-        // registration below creates one with a fresh database. The daemon keeps serving
-        // through the eviction even when the generation was its only tenant.
+        // A rejected materializer database belongs to one generation of the tenant. The generation
+        // is evicted and replaced in one step, so the daemon keeps serving even when it was the
+        // only tenant.
+        let mut reservation = None;
         if let Some(rejected) = &req.reject_materializer_state {
             let data = self.0.daemon_state.data();
             let current = data
@@ -2398,16 +2409,27 @@ impl DaemonApi for BuckdServer {
                     .ok()
                     .and_then(|metadata| metadata.materializer_state_identity)
                     .is_some_and(|identity| identity.to_string() == *rejected)
-                && let Some(eviction) = data
-                    .evict_tenant_generation_for_replacement(&context, generation)
-                    .map_err(|error| Status::internal(format!("{error:#}")))?
             {
-                super::proxies::arm_tenant_eviction_watchdog(&eviction, Duration::from_secs(10));
-                eviction.completed.await;
+                let (eviction, reserved) = data
+                    .replace_tenant_generation(&context, generation)
+                    .map_err(|failure| {
+                        Status::failed_precondition(format!("{:#}", failure.into_error()))
+                    })?;
+                if let Some(eviction) = eviction {
+                    super::proxies::arm_tenant_eviction_watchdog(
+                        &eviction,
+                        Duration::from_secs(10),
+                    );
+                }
+                reservation = Some(reserved);
             }
         }
         let (generation, _) = self
-            .register_tenant_with_proxy(&context, req.reject_materializer_state.map(Into::into))
+            .register_tenant_with_proxy(
+                &context,
+                req.reject_materializer_state.map(Into::into),
+                reservation,
+            )
             .await?;
         let materializer_state_identity = self
             .0
@@ -2437,46 +2459,29 @@ impl DaemonApi for BuckdServer {
         let context = req
             .context
             .ok_or_else(|| Status::invalid_argument("missing tenant client context"))?;
-        let eviction = self
-            .0
-            .daemon_state
-            .data()
+        let data = self.0.daemon_state.data();
+        let eviction = data
             .evict_tenant_generation(&context, req.expected_generation)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        let shutting_down = eviction
-            .as_ref()
-            .is_some_and(|eviction| eviction.final_tenant);
         // The watchdog stops the whole process tree, which is only a fallback for a shared
         // daemon; an unshared daemon's eviction is its shutdown.
         if let (Some(eviction), Some(timeout)) = (&eviction, timeout)
-            && self.0.daemon_state.data().routing().is_shared()
+            && data.routing().is_shared()
         {
             super::proxies::arm_tenant_eviction_watchdog(eviction, timeout);
         }
-        if shutting_down && req.expected_generation.is_none() && timeout.is_none() {
-            self.shutdown_after_final_tenant_eviction();
-        }
-        if shutting_down && (req.expected_generation.is_some() || timeout.is_some()) {
-            // A fenced or bounded eviction of the final tenant shuts the daemon down once the
-            // eviction completes, whether or not this request waits for it.
-            let completed = eviction.as_ref().map(|eviction| eviction.completed.clone());
-            let server = BuckdServer(self.0.dupe());
-            let shutdown = async move {
-                if let Some(completed) = completed {
-                    completed.await;
-                }
-                server.shutdown_after_final_tenant_eviction();
-            };
-            if req.wait_for_completion.unwrap_or(true) {
-                shutdown.await;
-            } else {
-                tokio::spawn(shutdown);
+        // Evicting the final tenant shuts the daemon down when the eviction completes, whether or
+        // not this request waits, unless a tenant registers first.
+        let shutting_down = match &eviction {
+            // Nothing to evict, or an eviction already completed: the answer is settled.
+            None => data.exiting(),
+            Some(eviction) if req.wait_for_completion.unwrap_or(true) => {
+                self.exits_after(eviction).await
             }
-        } else if req.wait_for_completion.unwrap_or(true)
-            && let Some(eviction) = &eviction
-        {
-            eviction.completed.clone().await;
-        }
+            // Before the eviction completes, only whether it can end the daemon is known. An
+            // eviction joined after completion is settled.
+            Some(eviction) => data.exiting() || (eviction.running() && eviction.empties_registry),
+        };
         Ok(Response::new(EvictTenantResponse {
             evicted: eviction.is_some(),
             generation: eviction.as_ref().map_or(0, |eviction| eviction.generation),
@@ -2504,13 +2509,11 @@ impl DaemonApi for BuckdServer {
             .data()
             .evict_project_tenants_for_client_context(&context, isolation)
             .map_err(|e| Status::invalid_argument(format!("{e:#}")))?;
-        if eviction.final_tenant {
-            self.shutdown_after_final_tenant_eviction();
-        }
         eviction.completed.await;
+        // The evictions have completed, so the answer is settled.
         Ok(Response::new(EvictProjectTenantsResponse {
+            shutting_down: self.0.daemon_state.data().exiting(),
             generations: eviction.generations,
-            shutting_down: eviction.final_tenant,
         }))
     }
 

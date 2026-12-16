@@ -111,7 +111,6 @@ async fn finish(process: Option<BuckProcess>) {
     }
 }
 
-/// What `assertRaisesRegex(BuckException, "evicted")` checked: the command failed, saying so.
 #[track_caller]
 fn assert_evicted(outcome: Result<BuckOutput, BuckError>) {
     let error = outcome.expect_err("The command was expected to fail");
@@ -258,6 +257,153 @@ async fn test_unidaemon_unawaited_final_eviction_stops_daemon(
         .await?;
     assert_daemon_exits(pid).await;
     Ok(())
+}
+
+bool_cases! { [buck, tmp_path] unidaemon_registration_during_final_drain_is_served {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_registration_during_final_drain_is_served_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"])]
+    fn test_unidaemon_registration_during_final_drain_is_served_True(true);
+}}
+
+/// A command arriving while the daemon drains after its final tenant's eviction registers with that
+/// daemon and is served by it, and the daemon stays up. This holds for another checkout and for the
+/// evicted tenant itself, whose next generation waits inside the daemon for the evicted one's disk.
+async fn unidaemon_registration_during_final_drain_is_served(
+    buck: &Buck,
+    tmp_path: &Path,
+    same_tenant: bool,
+) -> anyhow::Result<()> {
+    let mut tenants = unidaemon_checkouts(buck, tmp_path, false)?;
+    let mut victim = isolated_buck(&tenants[0], "draining");
+    let gate = tmp_path.join("eviction");
+    {
+        let [one, two] = tenants.as_mut_slice() else {
+            unreachable!()
+        };
+        let mut all = [one, two, &mut victim];
+        set_gate(
+            &mut all,
+            "BUCK2_TEST_UNIDAEMON_EVICTION_GATE",
+            "draining",
+            &gate,
+        );
+        // The gate holds the drain open for as long as the arrival takes; that must not count as a
+        // drain that never finishes.
+        for tenant in all {
+            tenant.set_env("BUCK2_TEST_UNIDAEMON_FINAL_DRAIN_TIMEOUT_S", "600");
+        }
+    }
+    let mut arriving = None;
+    let result = async {
+        victim.build(&["//:tenant_value"]).await?;
+        let old = daemon_pid(&victim).await?;
+        let entries = debug_tenants(&victim).await?;
+        let [entry] = entries.as_slice() else {
+            anyhow::bail!("Expected one tenant, got {entries:?}");
+        };
+        let evicted = generation_of(entry)?;
+        // An eviction nobody waits for and nothing bounds: no client holds the tenant's lifecycle
+        // lock, no watchdog ends the daemon if it overruns, and the gate holds it open. So the
+        // daemon is draining and alive when the next command arrives.
+        victim
+            .debug(&[
+                "tenants",
+                "--evict-generation",
+                &evicted.to_string(),
+                "--no-wait",
+            ])
+            .await?;
+        wait_for_path(&tmp_path.join("eviction.started")).await?;
+        assert!(
+            !process_terminated(old),
+            "The daemon exited before its drain finished"
+        );
+        let client = if same_tenant { &victim } else { &tenants[1] };
+        arriving = Some(client.build(&["//:tenant_value"]).spawn());
+        // The arrival registers while the eviction is still held open. Another checkout's
+        // registration publishes its proxy at once. The evicted tenant's next generation first
+        // waits inside the daemon for the eviction to complete, so its reservation is read from the
+        // registry through a tenant registered for that purpose. That tenant keeps the daemon up by
+        // itself, so the other-checkout case is the one that shows a lone registration keeping the
+        // daemon up; this case shows the evicted tenant's command being served by the draining
+        // daemon rather than starting its own after the eviction.
+        if same_tenant {
+            tenants[1].build(&["//:tenant_value"]).await?;
+        }
+        let slot = proxy_slot(client);
+        let mut last_seen = String::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let registered = if same_tenant {
+                    let seen = debug_tenants(&tenants[1]).await;
+                    last_seen = format!("{seen:?}");
+                    seen.is_ok_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry["isolation"].as_str() == Some("draining")
+                                && generation_of(entry).is_ok_and(|generation| generation > evicted)
+                        })
+                    })
+                } else {
+                    std::fs::read_to_string(slot.join("proxy-spec.json"))
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|spec| spec["reference"]["generation"].as_u64())
+                        .is_some_and(|generation| generation > evicted)
+                };
+                if registered || arriving.as_mut().unwrap().try_wait().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!("The arriving command did not register during the drain; registry: {last_seen}")
+        })?;
+        // Another checkout's command may finish this early. The evicted tenant's may not: its disk
+        // still belongs to the evicted generation, so an early finish means it was served without
+        // that disk or rejected by the draining daemon.
+        if arriving.as_mut().unwrap().try_wait().is_some() {
+            let outcome = arriving.take().unwrap().wait().await;
+            if same_tenant {
+                anyhow::bail!(
+                    "The evicted tenant's command finished before the eviction released its disk: {outcome:?}"
+                );
+            }
+            outcome.context("The command arriving during the final drain failed")?;
+        }
+        touch(&tmp_path.join("eviction.release"))?;
+        if let Some(process) = arriving.take() {
+            wait_within(process, THIRTY_SECONDS).await??;
+        }
+        assert_eq!(
+            daemon_pid(client).await?,
+            old,
+            "The arriving command was not served by the draining daemon"
+        );
+        assert!(
+            !process_terminated(old),
+            "The daemon exited although a tenant registered during its final eviction"
+        );
+        if same_tenant {
+            // Without the tenant registered to read the registry, the evicted tenant's own
+            // registration is what keeps the daemon up.
+            tenants[1].kill().await?;
+            assert_eq!(daemon_pid(&victim).await?, old);
+            assert!(
+                !process_terminated(old),
+                "The daemon exited although the evicted tenant registered again"
+            );
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    touch(&tmp_path.join("eviction.release"))?;
+    finish(arriving).await;
+    let killed = kill_all([&victim, &tenants[0], &tenants[1]]).await;
+    result?;
+    killed
 }
 
 /// The tenant's slot is served while its generation still initializes: the proxy there

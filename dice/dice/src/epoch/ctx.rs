@@ -12,7 +12,6 @@ use std::any::Any;
 use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
-use std::sync::Arc as StdArc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::task::Context;
@@ -131,24 +130,6 @@ impl<'d> TrackedComputations<'d> {
         self.ctx_data()
             .compute_opaque(key)
             .map(move |r| r.map(|opaque| self.opaque_into_value(opaque)))
-    }
-
-    /// Like [`Self::compute`], but also returns the key allocation DICE
-    /// retains for `key`. Equal keys share one allocation regardless of who
-    /// requested them, so this costs an index lookup by position, not a hash.
-    pub(crate) fn compute_with_key<'a, K>(
-        &'a mut self,
-        key: &K,
-    ) -> impl Future<Output = DiceResult<(StdArc<K>, &'d <K as Key>::Value)>> + use<'a, 'd, K>
-    where
-        K: Key,
-    {
-        self.ctx_data().compute_opaque(key).map(move |r| {
-            r.map(|opaque| {
-                let key = self.ctx_data().canonical_key::<K>(opaque.derive_from_key);
-                (key, self.opaque_into_value(opaque))
-            })
-        })
     }
 
     /// Compute "opaque" value where the value is only accessible via projections.
@@ -607,17 +588,6 @@ impl ComputeCtx {
 
     fn record_dependency_failure(&self) {
         self.dependency_failed.store(true, Ordering::Relaxed);
-    }
-
-    /// The allocation the key index holds for an already indexed `key`.
-    pub(crate) fn canonical_key<K: Key>(&self, key: DiceKey) -> StdArc<K> {
-        self.transaction_data
-            .dice
-            .key_index
-            .get(key)
-            .dupe()
-            .downcast::<K>()
-            .expect("a key indexed as `K` is stored as `K`")
     }
 
     /// Compute "opaque" value where the value is only accessible via projections.

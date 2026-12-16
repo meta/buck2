@@ -169,6 +169,7 @@ pub(crate) async fn end_logs(deadline: tokio::time::Instant) {
 
 /// What the two ends of the queue of events to write share.
 struct Queue {
+    /// How many bytes of events are queued and not written yet.
     queued_bytes: AtomicUsize,
     /// The most that `queued_bytes` has been.
     peak_queued_bytes: AtomicUsize,
@@ -383,7 +384,8 @@ impl DaemonEventLogEvents {
             .internal_error("The command's event log is open")?
             .display()
             .to_string();
-        let writer = Writer::new(Logs::new(logs, &self.soft_errors), &trace_id);
+        let logs = Logs::new(logs, &self.soft_errors);
+        let writer = Writer::new(logs, &self.queue, &trace_id);
         tokio::spawn(write_events(writer, self, active));
 
         Ok(buck2_data::DaemonEventLog {
@@ -400,16 +402,7 @@ impl DaemonEventLogEvents {
     /// Waits for what is queued and appends it to `batch`. Returns false once no more can be
     /// queued.
     async fn recv(&mut self, batch: &mut Vec<Queued>) -> bool {
-        let received = batch.len();
-        if self.events.recv_many(batch, 1000).await == 0 {
-            return false;
-        }
-        for queued in &batch[received..] {
-            self.queue
-                .queued_bytes
-                .fetch_sub(queued.bytes(), Ordering::Relaxed);
-        }
-        true
+        self.events.recv_many(batch, 1000).await != 0
     }
 }
 
@@ -499,6 +492,7 @@ impl Logs {
 /// Writes what is queued for a command's event log to the log and to its copies.
 struct Writer {
     logs: Logs,
+    queue: Arc<Queue>,
     trace_id: TraceId,
     /// Whether the log says that the daemon is shutting down. It is then flushed after every
     /// batch.
@@ -506,9 +500,10 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(logs: Logs, trace_id: &TraceId) -> Self {
+    fn new(logs: Logs, queue: &Arc<Queue>, trace_id: &TraceId) -> Self {
         Self {
             logs,
+            queue: queue.dupe(),
             trace_id: trace_id.dupe(),
             shutting_down: false,
         }
@@ -547,7 +542,7 @@ impl Writer {
             match queued {
                 Queued::Event(record) => events.extend_from_slice(&record),
                 Queued::Result(result) => {
-                    self.logs.write(Write::Events(&events)).await;
+                    self.write(&events, false).await;
                     self.logs.write(Write::Result(&result)).await;
                     return false;
                 }
@@ -562,9 +557,12 @@ impl Writer {
     }
 
     /// Writes `events`, each encoded as `Queued::Event` holds it, to the log, and flushes
-    /// it if `flush`.
+    /// it if `flush`. They are queued until then.
     async fn write(&mut self, events: &[u8], flush: bool) {
         self.logs.write(Write::Events(events)).await;
+        self.queue
+            .queued_bytes
+            .fetch_sub(events.len(), Ordering::Relaxed);
         if flush {
             self.logs.write(Write::Flush).await;
         }
@@ -710,7 +708,7 @@ mod tests {
         )?;
         log.open(trace_id.dupe(), SystemTime::now()).await?;
         let logs = Logs::new(vec![log], &events.soft_errors);
-        Ok(Writer::new(logs, trace_id))
+        Ok(Writer::new(logs, &events.queue, trace_id))
     }
 
     /// The one log in `dir`.
@@ -766,6 +764,15 @@ mod tests {
             .collect()
     }
 
+    /// Has `writer` write what is queued.
+    async fn write_queued(writer: &mut Writer, events: &mut DaemonEventLogEvents) {
+        let mut batch = Vec::new();
+        while !events.events.is_empty() {
+            assert!(events.recv(&mut batch).await);
+        }
+        assert!(writer.write_batch(batch).await);
+    }
+
     async fn queued(events: &mut DaemonEventLogEvents) -> Vec<String> {
         let events = queued_events(events).await;
         events.iter().map(|e| message(e).to_owned()).collect()
@@ -818,11 +825,14 @@ mod tests {
     /// The command's result says the most that waited at one time to be written, to the
     /// client and in the log, though less than that waits when it is sent.
     #[tokio::test]
-    async fn test_result_has_the_most_that_waited() {
+    async fn test_result_has_the_most_that_waited() -> buck2_error::Result<()> {
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
+        let dir = tempfile::tempdir()?;
         let (sink, mut events, mut client) = sink(10);
+        let mut writer = open_writer(&dir, &events, &TraceId::new()).await?;
         sink.send(event("a"));
         sink.send(event("b"));
-        assert_eq!(queued(&mut events).await, ["a", "b"]);
+        write_queued(&mut writer, &mut events).await;
         sink.send(event("c"));
         sink.send(Event::CommandResult(Box::default()));
 
@@ -837,6 +847,7 @@ mod tests {
             peak(queued_events(&mut events).await.pop()),
             Some(two_events)
         );
+        Ok(())
     }
 
     /// A flush puts what is queued in the log's file, so that the size of the log that the
@@ -1012,17 +1023,33 @@ mod tests {
         assert_eq!(queued(&mut events).await, ["a", "b", "c"]);
     }
 
-    /// Events that have been received no longer count towards the large size.
+    /// Events that the writer has taken to write still count towards the large size.
     #[tokio::test]
-    async fn test_received_events_no_longer_wait() {
+    async fn test_received_events_wait_until_written() {
         let (sink, mut events, _client) = sink(2);
         sink.send(event("a"));
         sink.send(event("b"));
         assert_eq!(queued(&mut events).await, ["a", "b"]);
+        assert!(!events.is_queue_large());
+
+        sink.send(event("c"));
+        assert!(events.is_queue_large());
+    }
+
+    /// Events that have been written no longer count towards the large size.
+    #[tokio::test]
+    async fn test_written_events_no_longer_wait() -> buck2_error::Result<()> {
+        let _guard = active_logs_test(REGISTRY_TEST_LOCK.lock().await);
+        let dir = tempfile::tempdir()?;
+        let (sink, mut events, _client) = sink(2);
+        let mut writer = open_writer(&dir, &events, &TraceId::new()).await?;
+        sink.send(event("a"));
+        sink.send(event("b"));
+        write_queued(&mut writer, &mut events).await;
 
         sink.send(event("c"));
         sink.send(event("d"));
-        assert_eq!(queued(&mut events).await, ["c", "d"]);
         assert!(!events.is_queue_large());
+        Ok(())
     }
 }

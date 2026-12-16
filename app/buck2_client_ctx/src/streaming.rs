@@ -304,7 +304,7 @@ impl<T: StreamingCommand> BuckSubcommand for T {
             };
 
             events_ctx.daemon_pid = Some(buckd.daemon_pid);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             events_ctx.monitor_daemon_exit(buckd.daemon_pid);
             events_ctx.cgroup_path_of_buck2_daemon = buckd.cgroup_path_of_buck2_daemon.clone();
             events_ctx.daemon_start_instant = buckd.daemon_start_instant;
@@ -320,6 +320,8 @@ impl<T: StreamingCommand> BuckSubcommand for T {
         let result = with_simple_sigint_handler(work)
             .await
             .unwrap_or_else(ExitResult::signal_interrupt);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        events_ctx.stop_monitoring_daemon_exit();
 
         // The in-process daemon dies with this client: by exit, or by `run` replacing the client
         // with the target. The command is done or interrupted, so the record goes now, before

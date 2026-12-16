@@ -56,6 +56,10 @@ use crate::file_tailers::tailers::FileTailers;
 use crate::restarter::RestartRequest;
 use crate::restarter::RestartState;
 use crate::subscribers::classify_server_stderr::out_of_memory_allocation_bytes;
+#[cfg(target_os = "windows")]
+use crate::subscribers::daemon_exit_windows::DaemonExitMonitor;
+#[cfg(target_os = "macos")]
+use crate::subscribers::oom_macos::DaemonExitMonitor;
 use crate::subscribers::recorder::InvocationRecorder;
 use crate::subscribers::subscriber::EventSubscriber;
 use crate::ticker::Tick;
@@ -251,6 +255,9 @@ impl<'a> DaemonEventsCtx<'a> {
                     } else {
                         let mut error: buck2_error::Result<ControlFlow<Box<CommandResult>, ()>> =
                             Err(e);
+                        if let Some(exit) = self.inner.daemon_abnormal_exit().await {
+                            error = error.buck_error_context(exit);
+                        }
                         if let Some(bytes) = self.daemon_out_of_memory_allocation().await {
                             error = error
                                 .buck_error_context(format!(
@@ -602,8 +609,8 @@ pub struct EventsCtx {
     // Internal commands triggered by other commands should not log an invocation record.
     pub log_invocation_record: bool,
     pub daemon_pid: Option<i64>,
-    #[cfg(target_os = "macos")]
-    daemon_exit_monitor: Option<crate::subscribers::oom_macos::DaemonExitMonitor>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    daemon_exit_monitor: Option<DaemonExitMonitor>,
     // The daemon process's cgroup path as read from /proc/{pid}/cgroup by the client. Unlike the
     // `daemon_cgroup_path` the daemon reports about itself, this is available even when the daemon
     // isn't running with resource control.
@@ -630,7 +637,7 @@ impl EventsCtx {
             command_report_path: None,
             log_invocation_record: true,
             daemon_pid: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             daemon_exit_monitor: None,
             cgroup_path_of_buck2_daemon: None,
             daemon_start_instant: None,
@@ -639,19 +646,26 @@ impl EventsCtx {
         }
     }
 
-    /// Starts watching for the daemon's exit, which `daemon_oom_reason` reads the cause of. To
-    /// be called while the daemon is known to be alive, before it is sent a command.
-    #[cfg(target_os = "macos")]
+    /// Starts watching for the daemon's exit, which is how this later knows what the daemon
+    /// died of. To be called while the daemon is known to be alive, before it is sent a command.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn monitor_daemon_exit(&mut self, pid: i64) {
         // An in-process daemon exits with this client, which is then not there to ask why.
         if pid == i64::from(std::process::id()) {
             return;
         }
-        self.daemon_exit_monitor = crate::subscribers::oom_macos::DaemonExitMonitor::try_new(pid)
+        self.daemon_exit_monitor = DaemonExitMonitor::try_new(pid)
             .inspect_err(|error| {
-                tracing::debug!("Failed to monitor daemon PID {pid} for OOM: {error}");
+                tracing::debug!("Failed to watch for the exit of daemon PID {pid}: {error}");
             })
             .ok();
+    }
+
+    /// Stops watching for the daemon's exit. To be called when the connection to the daemon is
+    /// released: on Windows the watch keeps the PID of a daemon that has exited in use.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn stop_monitoring_daemon_exit(&mut self) {
+        self.daemon_exit_monitor = None;
     }
 
     /// Describes why the daemon is believed to have been OOM-killed, if it was.
@@ -698,6 +712,18 @@ impl EventsCtx {
     #[cfg(not(target_os = "macos"))]
     pub(crate) async fn daemon_was_sigkilled(&self) -> bool {
         false
+    }
+
+    /// How the daemon exited, if it has and not with success, which only the watch on Windows
+    /// reports. A daemon that is still running is given a moment to exit first.
+    #[cfg(target_os = "windows")]
+    pub(crate) async fn daemon_abnormal_exit(&self) -> Option<String> {
+        self.daemon_exit_monitor.as_ref()?.abnormal_exit().await
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    pub(crate) async fn daemon_abnormal_exit(&self) -> Option<String> {
+        None
     }
 
     async fn handle_tailer_stderr(&mut self, stderr: &[u8]) -> buck2_error::Result<()> {

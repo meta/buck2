@@ -538,6 +538,21 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn test_process_that_exited_does_not_exist() {
+        // 259 is also the exit code that Windows gives for a process that is running.
+        for exit_code in [0, 259] {
+            let mut command = background_command("cmd");
+            command.args(["/c", &format!("exit {exit_code}")]);
+            let mut child = command.spawn().unwrap();
+            let pid = Pid::from_u32(child.id()).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(exit_code));
+            // `child` is a handle to the process, which keeps its PID in use.
+            assert!(!process_exists(pid).unwrap(), "exit code {exit_code}");
+        }
+    }
+
     #[test]
     fn test_process_exists_kill() {
         let mut command = if !cfg!(windows) {

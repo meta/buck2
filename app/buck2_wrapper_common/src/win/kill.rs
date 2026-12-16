@@ -23,7 +23,11 @@ pub(crate) fn process_creation_time(process: &Process) -> Option<Duration> {
 }
 
 pub(crate) fn process_exists(pid: Pid) -> buck2_error::Result<bool> {
-    Ok(WinapiProcessHandle::open_for_info(pid).is_some())
+    // A process that has exited keeps its PID for as long as anything holds a handle to it.
+    match WinapiProcessHandle::open_for_wait(pid) {
+        Some(handle) => Ok(!handle.has_ended()?),
+        None => Ok(false),
+    }
 }
 
 pub(crate) fn kill(pid: Pid) -> buck2_error::Result<Option<KilledProcessHandleImpl>> {

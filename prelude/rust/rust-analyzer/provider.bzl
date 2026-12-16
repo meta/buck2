@@ -26,6 +26,7 @@ load(
     "RustProcMacroArchInfo",
     "RustProcMacroMarker",
     "attr_crate",
+    "gather_explicit_sysroot_deps",
     "get_available_proc_macros",
     "resolve_listed_deps",
 )
@@ -52,6 +53,9 @@ RustAnalyzerInfo = provider(
         "rustc_flags": cmd_args,
         # The toolchain's `rust_analyzer_sysroot`.
         "sysroot": Artifact | None,
+        # The toolchain's explicit sysroot deps when `rust.sysroot_src_path` is unset, which are not
+        # part of `rust_deps`.
+        "sysroot_deps": list[Dependency],
         "target_kind": RustAnalyzerTargetKind,
         # The list of recursive rust dependencies for this target, including proc macros. Useful for
         # identifying the targets needing to be collected into Rust Analyzer's crate graph. Notably,
@@ -61,24 +65,12 @@ RustAnalyzerInfo = provider(
 )
 
 def _compute_rust_deps(ctx: AnalysisContext, dep_ctx: DepCollectionContext) -> list[Dependency]:
-    # Modeled after https://rust-analyzer.github.io/book/non_cargo_based_projects.html:
-    #
-    # "If provided, rust-analyzer automatically adds dependencies on sysroot crates. Conversely, if
-    # you omit this path, you can specify sysroot dependencies yourself..."
-    #
-    # In the case of buck2, if you do not supply rust.sysroot_src_path, then we will model the sysroot
-    # as explicit dependencies in the crate graph.
-    if _SYSROOT_SRC_PATH:
-        explicit_sysroot_deps = None
-    else:
-        explicit_sysroot_deps = dep_ctx.explicit_sysroot_deps
-
     dep_ctx = DepCollectionContext(
-        advanced_unstable_linking = dep_ctx.advanced_unstable_linking if explicit_sysroot_deps != None else False,
+        advanced_unstable_linking = False,
         # Include doc deps here for any doctests that may be present in the target.
         include_doc_deps = True,
         is_proc_macro = dep_ctx.is_proc_macro,
-        explicit_sysroot_deps = explicit_sysroot_deps,
+        explicit_sysroot_deps = None,
         panic_runtime = dep_ctx.panic_runtime,
     )
 
@@ -87,6 +79,12 @@ def _compute_rust_deps(ctx: AnalysisContext, dep_ctx: DepCollectionContext) -> l
     ]
 
     return first_order_deps + [dep for dep in get_available_proc_macros(ctx).values() if RustAnalyzerInfo in dep]
+
+def _compute_sysroot_deps(dep_ctx: DepCollectionContext) -> list[Dependency]:
+    # With `rust.sysroot_src_path` set, rust-analyzer finds the sysroot crates there instead.
+    if _SYSROOT_SRC_PATH:
+        return []
+    return [dep.dep for dep in gather_explicit_sysroot_deps(dep_ctx) if RustLinkInfo in dep.dep and RustAnalyzerInfo in dep.dep]
 
 def _compute_transitive_target_set(ctx: AnalysisContext, first_order_deps: list[Dependency]) -> set[ConfiguredTargetLabel]:
     transitive_targets = set([ctx.label.configured_target()])
@@ -117,6 +115,7 @@ def _compute_rustc_flags(ctx: AnalysisContext, compile_ctx: CompileContext) -> c
 def rust_analyzer_provider(ctx: AnalysisContext, compile_ctx: CompileContext, default_roots: list[str]) -> RustAnalyzerInfo:
     toolchain_info = compile_ctx.toolchain_info
     rust_deps = _compute_rust_deps(ctx, compile_ctx.dep_ctx)
+    sysroot_deps = _compute_sysroot_deps(compile_ctx.dep_ctx)
     return RustAnalyzerInfo(
         available_proc_macros = [dep for dep in get_available_proc_macros(ctx).values() if RustAnalyzerInfo in dep],
         crate = attr_crate(ctx),
@@ -127,6 +126,7 @@ def rust_analyzer_provider(ctx: AnalysisContext, compile_ctx: CompileContext, de
         rust_deps = rust_deps,
         rustc_flags = _compute_rustc_flags(ctx, compile_ctx),
         sysroot = toolchain_info.rust_analyzer_sysroot,
+        sysroot_deps = sysroot_deps,
         target_kind = RustAnalyzerTargetKind(ctx.attrs._rust_analyzer_target_kind),
-        transitive_target_set = _compute_transitive_target_set(ctx, rust_deps),
+        transitive_target_set = _compute_transitive_target_set(ctx, rust_deps + sysroot_deps),
     )

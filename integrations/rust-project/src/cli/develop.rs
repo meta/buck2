@@ -32,6 +32,7 @@ use crate::sysroot::SysrootConfig;
 use crate::sysroot::SysrootSource;
 use crate::sysroot::resolve_buckconfig_sysroot;
 use crate::sysroot::resolve_rustup_sysroot;
+use crate::sysroot::standard_library_sysroot;
 use crate::target::AliasedTargetInfo;
 use crate::target::Target;
 
@@ -324,7 +325,11 @@ impl Develop {
                 let requested = RequestedWorkspaceTargets::new(targets, sysroot_src.as_deref());
                 let sysroot =
                     resolve_buckconfig_sysroot(buck, &project_root, sysroot_src, &requested)?;
-                (SysrootSource::BuckConfig(sysroot), requested.project)
+                let sysroot = match sysroot.sysroot_src {
+                    Some(_) => SysrootSource::BuckConfig(sysroot),
+                    None => SysrootSource::Deps(sysroot.sysroot),
+                };
+                (sysroot, requested.project)
             }
             SysrootConfig::Rustup => (
                 SysrootSource::Configured(resolve_rustup_sysroot()?),
@@ -417,16 +422,19 @@ pub(crate) fn develop_with_sysroot(
         None => buck.query_aliased_libraries(&expanded_and_resolved.expanded_targets, &targets)?,
     };
 
+    let toolchain_root = expanded_and_resolved.sysroot.root.clone();
     let sysroot = match sysroot {
         SysrootSource::Configured(sysroot) => sysroot,
         SysrootSource::BuckConfig(sysroot) => Sysroot {
-            sysroot: expanded_and_resolved
-                .sysroot
-                .root
-                .clone()
-                .unwrap_or(sysroot.sysroot),
+            sysroot: toolchain_root.unwrap_or(sysroot.sysroot),
             ..sysroot
         },
+        SysrootSource::Deps(sysroot) => standard_library_sysroot(
+            buck,
+            toolchain_root.unwrap_or(sysroot),
+            &expanded_and_resolved,
+            &aliased_libraries,
+        )?,
     };
 
     info!(kind = "progress", "generating rust-project.json");

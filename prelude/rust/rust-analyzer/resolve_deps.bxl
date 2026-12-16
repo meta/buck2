@@ -6,8 +6,10 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+load("@prelude//:paths.bzl", "paths")
 load("@prelude//rust:link_info.bzl", "RustProcMacroInfo")
 load("@prelude//rust/rust-analyzer:provider.bzl", "RustAnalyzerInfo")
+load("@prelude//utils:graph_utils.bzl", "depth_first_traversal_by")
 load("@prelude//utils:type_defs.bzl", "is_list")
 
 TargetInfo = dict[str, typing.Any]
@@ -22,12 +24,22 @@ TargetToolchain = record(
     in_workspace = bool,
     # The toolchain's `rust_analyzer_sysroot`.
     sysroot = Artifact | None,
+    # The toolchain's explicit sysroot deps when `rust.sysroot_src_path` is unset.
+    sysroot_deps = list[TargetLabel],
+)
+
+StandardLibrary = record(
+    # The directory holding the standard library's sources.
+    src = str,
+    resolved_deps = dict[TargetLabel, TargetInfo],
 )
 
 # What rust-analyzer needs from the toolchain that most requested targets use.
 SysrootInfo = record(
     # The toolchain's `rust_analyzer_sysroot`.
     root = Artifact | None,
+    # The standard library, when the toolchain adds it as explicit deps.
+    standard_library = StandardLibrary | None,
 )
 
 ExpandedAndResolved = record(
@@ -289,6 +301,7 @@ def gather_deps(
             TargetToolchain(
                 in_workspace = in_workspace,
                 sysroot = ra_info.sysroot,
+                sysroot_deps = [dep.label.raw_target() for dep in ra_info.sysroot_deps],
             ),
         )
 
@@ -308,6 +321,84 @@ def _most_used(toolchains: list[TargetToolchain], value_of: typing.Callable[[Tar
     if not users:
         return None
     return max(users.keys(), key = lambda value: (users[value], str(value)))
+
+def _crate_deps(info: TargetInfo, aliases: dict[TargetLabel, TargetLabel]) -> list[TargetLabel]:
+    named_deps = info.get("named_deps", {})
+    named = named_deps[1:] if is_list(named_deps) else list(named_deps.values())
+    return [aliases.get(dep, dep) for dep in info.get("deps", []) + named]
+
+def _reachable(
+    resolved_deps: dict[TargetLabel, TargetInfo], roots: list[TargetLabel], excluded: set[TargetLabel], aliases: dict[TargetLabel, TargetLabel]
+) -> set[TargetLabel]:
+    def deps(target: TargetLabel) -> list[TargetLabel]:
+        if target not in resolved_deps:
+            return []
+        return [dep for dep in _crate_deps(resolved_deps[target], aliases) if dep not in excluded]
+
+    visited = depth_first_traversal_by(None, [aliases.get(root, root) for root in roots], deps)
+    return set([target for target in visited if target in resolved_deps])
+
+def _root_module(info: TargetInfo) -> str:
+    return paths.join(paths.dirname(info["project_relative_buildfile"]), info["crate_root"])
+
+def split_standard_library(
+    ctx: bxl.Context, resolved_deps: dict[TargetLabel, TargetInfo], toolchains: list[TargetToolchain], aliases: dict[TargetLabel, TargetLabel]
+) -> (dict[TargetLabel, TargetInfo], StandardLibrary | None):
+    """
+    Moves the standard library out of `resolved_deps`: the crates reachable from
+    the toolchain's explicit sysroot deps or with sources in its `library`
+    directory. Those that other crates depend on directly stay there too. With
+    several toolchain versions, only the standard library most requested crates
+    use is kept, as rust-analyzer supports one per project.
+    """
+    explicit = set([aliases.get(dep, dep) for toolchain in toolchains for dep in toolchain.sysroot_deps])
+
+    # `library/core/src/lib.rs` -> `library`
+    libraries = {
+        target: paths.dirname(paths.dirname(paths.dirname(_root_module(resolved_deps[target]))))
+        for target in explicit
+        if resolved_deps.get(target, {}).get("crate") == "core"
+    }
+    if not libraries:
+        return resolved_deps, None
+
+    def core_of(toolchain: TargetToolchain) -> TargetLabel | None:
+        for dep in toolchain.sysroot_deps:
+            dep = aliases.get(dep, dep)
+            if dep in libraries:
+                return dep
+        return None
+
+    def in_library(info: TargetInfo, library: str) -> bool:
+        return _root_module(info).startswith(library + "/")
+
+    core = _most_used(toolchains, core_of)
+    other_libraries = set(
+        [target for target, info in resolved_deps.items() for other, library in libraries.items() if other != core and in_library(info, library)]
+    )
+
+    roots = [target for target, info in resolved_deps.items() if target not in other_libraries and (target in explicit or in_library(info, libraries[core]))]
+    in_standard_library = _reachable(resolved_deps, roots, other_libraries, aliases)
+
+    shared = [
+        dep
+        for target, info in resolved_deps.items()
+        if target not in in_standard_library and target not in other_libraries
+        for dep in _crate_deps(info, aliases)
+        if dep in in_standard_library and dep not in explicit
+    ]
+    shared = _reachable(resolved_deps, shared, explicit, aliases)
+
+    regular_deps = {}
+    standard_library_deps = {}
+    for target, info in resolved_deps.items():
+        if target in other_libraries:
+            continue
+        if target in in_standard_library:
+            standard_library_deps[target] = info
+        if target not in in_standard_library or target in shared:
+            regular_deps[target] = info
+    return regular_deps, StandardLibrary(src = paths.join(ctx.root(), libraries[core]), resolved_deps = standard_library_deps)
 
 def expand_proc_macros(ctx: bxl.Context, target_analysis: dict[Label, bxl.AnalysisResult]) -> dict[TargetLabel, MacroOutput]:
     macros = set()
@@ -428,6 +519,7 @@ def resolve_targets_impl(ctx: bxl.Context) -> None:
         expanded_targets.extend(unconfigured_deps.keys())
 
     expanded_targets = sorted(expanded_targets)
+    resolved_deps, standard_library = split_standard_library(ctx, resolved_deps, toolchains, aliases)
 
     artifact = actions.declare_output("resolve_targets.json", has_content_based_path = False)
     artifacts = actions.write_json(
@@ -439,6 +531,7 @@ def resolve_targets_impl(ctx: bxl.Context) -> None:
             resolved_deps = resolved_deps,
             sysroot = SysrootInfo(
                 root = _most_used(toolchains, lambda toolchain: toolchain.sysroot),
+                standard_library = standard_library,
             ),
         ),
         with_inputs = True,

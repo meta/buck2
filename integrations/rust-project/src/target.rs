@@ -258,6 +258,15 @@ pub(crate) struct ExpandedAndResolved {
 pub(crate) struct SysrootInfo {
     /// A sysroot whose rustc and proc macro server match the toolchain.
     pub(crate) root: Option<PathBuf>,
+    /// The standard library, when the toolchain adds it as explicit deps.
+    pub(crate) standard_library: Option<StandardLibrary>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub(crate) struct StandardLibrary {
+    /// The directory holding the standard library's sources.
+    pub(crate) src: PathBuf,
+    pub(crate) resolved_deps: FxHashMap<Target, TargetInfo>,
 }
 
 fn deserialize_named_deps<'de, D>(deserializer: D) -> Result<FxHashMap<String, Target>, D::Error>

@@ -15,13 +15,18 @@ use std::process::Stdio;
 
 #[cfg(not(fbcode_build))]
 use anyhow::Context;
+use rustc_hash::FxHashMap;
 use tracing::instrument;
 
 use crate::buck::Buck;
+use crate::buck::to_project_json;
 use crate::buck::truncate_line_ending;
 use crate::buck::utf8_output;
 use crate::cli::develop_with_sysroot;
+use crate::project_json::Crate;
 use crate::project_json::Sysroot;
+use crate::target::AliasedTargetInfo;
+use crate::target::ExpandedAndResolved;
 use crate::target::Target;
 
 #[derive(Debug)]
@@ -38,6 +43,9 @@ pub(crate) enum SysrootSource {
     /// The buckconfig, with the rustc and proc macro server of the targets' toolchain when it has
     /// them.
     BuckConfig(Sysroot),
+    /// The standard library the toolchain adds as explicit deps, with the rustc and proc macro
+    /// server of the targets' toolchain, or of this sysroot when it has none.
+    Deps(PathBuf),
 }
 
 /// Requested targets become rust-analyzer workspace members.
@@ -131,14 +139,7 @@ pub(crate) fn resolve_buckconfig_sysroot(
                 &[],
                 None,
             )?;
-            for krate in &mut sysroot_project.crates {
-                if let Some(display_name) = &mut krate.display_name {
-                    *display_name = display_name
-                        .strip_suffix("-0.0.0") // rust-analyzer identifies lang crates by name, so we need `core-0.0.0` to be `core`
-                        .unwrap_or(display_name)
-                        .to_owned();
-                }
-            }
+            strip_lang_crate_versions(&mut sysroot_project.crates);
 
             (Some(sysroot_src), Some(sysroot_project))
         }
@@ -161,6 +162,60 @@ fn is_in_package_tree(target: &Target, package: &str) -> bool {
     target
         .strip_prefix(package)
         .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('/'))
+}
+
+/// The sysroot made of the standard library that `expanded_and_resolved` depends on, with the
+/// rustc and proc macro server in `sysroot`.
+pub(crate) fn standard_library_sysroot(
+    buck: &Buck,
+    sysroot: PathBuf,
+    expanded_and_resolved: &ExpandedAndResolved,
+    aliases: &FxHashMap<Target, AliasedTargetInfo>,
+) -> Result<Sysroot, anyhow::Error> {
+    let Some(standard_library) = &expanded_and_resolved.sysroot.standard_library else {
+        return Ok(Sysroot {
+            sysroot,
+            sysroot_src: None,
+            sysroot_project: None,
+        });
+    };
+
+    let mut sysroot = Sysroot {
+        sysroot,
+        sysroot_src: Some(standard_library.src.clone()),
+        sysroot_project: None,
+    };
+    let standard_library = ExpandedAndResolved {
+        queried_proc_macros: expanded_and_resolved.queried_proc_macros.clone(),
+        resolved_deps: standard_library.resolved_deps.clone(),
+        ..Default::default()
+    };
+    let mut project = to_project_json(
+        sysroot.clone(),
+        standard_library,
+        aliases.clone(),
+        false,
+        false,
+        &[],
+        &[],
+        buck,
+        None,
+    )?;
+    strip_lang_crate_versions(&mut project.crates);
+    sysroot.sysroot_project = Some(project);
+    Ok(sysroot)
+}
+
+/// rust-analyzer identifies lang crates by name, so `core-0.0.0` needs to be `core`.
+fn strip_lang_crate_versions(crates: &mut [Crate]) {
+    for krate in crates {
+        if let Some(display_name) = &mut krate.display_name {
+            *display_name = display_name
+                .strip_suffix("-0.0.0")
+                .unwrap_or(display_name)
+                .to_owned();
+        }
+    }
 }
 
 #[instrument(ret)]

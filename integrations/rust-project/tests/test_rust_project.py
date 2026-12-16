@@ -148,14 +148,19 @@ class RustProjectTest(BuckTestCase):
             "fbcode//buck2/integrations/rust-project/tests/targets/foo:f"
         ]
 
-        sysroot_crates = {
-            dep.rsplit(":", 1)[1]
+        assert not any(
+            dep.startswith("fbsource//third-party/rust-toolchain")
             for dep in target["deps"]
-            if dep.startswith("fbsource//third-party/rust-toolchain/")
-        }
-        assert {"core", "std"} <= sysroot_crates, target["deps"]
+        ), target["deps"]
+
         sysroot = result["sysroot"]
         assert sysroot["root"].endswith("/rustup/basic"), sysroot
+        standard_library = sysroot["standard_library"]
+        standard_library_crates = {
+            info["crate"] for info in standard_library["resolved_deps"].values()
+        }
+        assert {"core", "std"} <= standard_library_crates, standard_library_crates
+        assert standard_library["src"].endswith("/library"), standard_library["src"]
 
     @buck_test(inplace=True, skip_for_os=["darwin", "windows"])
     async def test_resolve_owning_buildfile_no_extra_targets(self, buck: Buck) -> None:

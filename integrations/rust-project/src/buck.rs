@@ -592,6 +592,9 @@ impl Buck {
 
     pub(crate) fn resolve_sysroot_src(&self) -> Result<Option<PathBuf>, anyhow::Error> {
         let mut command = self.command(["audit", "config"]);
+        if let Some(mode) = &self.mode {
+            command.arg(mode);
+        }
         command.args(["--json", "--", "rust.sysroot_src_path"]);
         command
             .stderr(Stdio::null())

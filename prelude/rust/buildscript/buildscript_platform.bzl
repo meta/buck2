@@ -27,23 +27,30 @@ transition_alias = rule(
     supports_incoming_transition = True,
 )
 
+def _set_constraint(platform: PlatformInfo, constraint: ConstraintValueInfo, unset: bool) -> PlatformInfo:
+    constraints = dict(platform.configuration.constraints)
+    if unset:
+        constraints.pop(constraint.setting.label, None)
+    else:
+        constraints[constraint.setting.label] = constraint
+    return PlatformInfo(
+        label = platform.label,
+        configuration = ConfigurationInfo(
+            constraints = constraints,
+            values = platform.configuration.values,
+        ),
+    )
+
 def _transitions_for_constraint_impl(ctx: AnalysisContext) -> list[Provider]:
     sub_targets = {}
 
     for name, constraint_value in ctx.attrs.constraint[DefaultInfo].sub_targets.items():
+        constraint = constraint_value[ConstraintValueInfo]
+        unset = ctx.attrs.unset_default and constraint.label == constraint.setting.default
         sub_targets[name] = [
             TransitionInfo(
-                impl = lambda platform, constraint = constraint_value[ConstraintValueInfo]: PlatformInfo(
-                    label = platform.label,
-                    configuration = ConfigurationInfo(
-                        constraints = platform.configuration.constraints
-                        | {
-                            constraint.setting.label: constraint,
-                        },
-                        values = platform.configuration.values,
-                    ),
-                ),
-            )
+                impl = lambda platform, constraint = constraint, unset = unset: _set_constraint(platform, constraint, unset),
+            ),
         ]
 
     return [DefaultInfo(sub_targets = sub_targets)]
@@ -54,6 +61,9 @@ transitions_for_constraint = rule(
     impl = _transitions_for_constraint_impl,
     attrs = {
         "constraint": attrs.dep(),
+        # The default value's transition removes the constraint instead, so that it gives the same
+        # configuration as not setting the constraint.
+        "unset_default": attrs.bool(default = False),
     },
     is_configuration_rule = True,
 )

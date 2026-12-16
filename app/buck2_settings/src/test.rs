@@ -85,4 +85,15 @@ pub struct Test {
         overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
     )]
     inherit_client_coding_agent_metadata: Option<bool>,
+    /// Whether a run that an AI agent started (an `id` in its agent context)
+    /// in which at least one test passed and none failed exits 0 even when
+    /// tests were skipped, instead of with the executor's pass-with-warnings
+    /// code. A run in which no test passed keeps the executor's code.
+    #[setting(
+        buckconfig_fallback = "buck2.agent_test_pass_with_skips_is_success",
+        internal_default = false,
+        oss_default = false,
+        overridable_in(CommandLine, HomeLocalSettings, RepoLocalSettings)
+    )]
+    agent_pass_with_skips_is_success: Option<bool>,
 }

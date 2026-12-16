@@ -432,7 +432,7 @@ async fn test_inner(
 
     // Where a setting is unset, its buckconfig fallback is read from the root cell's config
     // through DICE.
-    let (test_builds_targets, test_executor_config) = {
+    let (test_builds_targets, test_executor_config, agent_pass_with_skips_is_success) = {
         let settings = &server_ctx.buck_settings().invocation.test;
         let mut dice = ctx.ctx();
         let root_config = dice.get_legacy_root_config_on_dice().await?;
@@ -442,6 +442,7 @@ async fn test_inner(
             settings
                 .executor(&mut buckconfig)?
                 .filter(|s| !s.is_empty()),
+            settings.agent_pass_with_skips_is_success(&mut buckconfig)?,
         )
     };
     let build_default_info = request.build_default_info.unwrap_or(test_builds_targets);
@@ -596,7 +597,7 @@ async fn test_inner(
         graph_properties,
     );
 
-    let test_outcome = maybe_stream_build_reports(
+    let mut test_outcome = maybe_stream_build_reports(
         test_future,
         build_opts,
         ctx.dupe(),
@@ -615,7 +616,25 @@ async fn test_inner(
     );
 
     // TODO(bobyf) remap exit code for buck reserved exit code
-    let executor_exit_code = test_outcome.exit_code()?;
+    let mut executor_exit_code = test_outcome.exit_code()?;
+    if agent_pass_with_skips_is_success
+        && agent_passed_with_skips(
+            executor_exit_code,
+            &test_outcome.executor_report.statuses,
+            &client_ctx.agent_context,
+        )
+    {
+        let skipped = test_outcome.executor_report.statuses.skipped.count;
+        test_outcome.executor_report.info_messages.push(format!(
+            "Every test passed or was skipped ({skipped} skipped): reporting success instead of the test executor's exit code {executor_exit_code}, as `test.agent_pass_with_skips_is_success` asks for a run an AI agent started"
+        ));
+        ctx.per_transaction_data()
+            .get_dispatcher()
+            .instant_event(buck2_data::TagEvent {
+                tags: vec![AGENT_PASS_WITH_SKIPS_TAG.to_owned()],
+            });
+        executor_exit_code = 0;
+    }
 
     let test_statuses = buck2_cli_proto::test_response::TestStatuses {
         passed: Some(
@@ -2110,6 +2129,32 @@ fn post_process_test_executor(s: &str) -> buck2_error::Result<ExecutorProgram> {
     }
 }
 
+/// Exit code of a run with no failures in which some tests were skipped;
+/// matches `RunVerdict::PassWithWarnings` in the test executor.
+const PASS_WITH_WARNINGS_EXIT_CODE: i32 = 64;
+
+/// Invocation tag of a run whose pass-with-warnings exit code was reported as
+/// success because an AI agent started it.
+const AGENT_PASS_WITH_SKIPS_TAG: &str = "agent_pass_with_skips_as_success";
+
+/// Whether `exit_code` is the executor's pass-with-warnings code for a run that an AI agent
+/// started (an `id` in `agent_context`) in which at least one test passed and none failed.
+/// Such a run is reported as a success: the non-zero code reads as a failure to an agent, which
+/// answers it by running the same tests again. A run in which no test passed keeps the code, so
+/// an empty or entirely skipped selection still stands out.
+fn agent_passed_with_skips(
+    exit_code: i32,
+    statuses: &TestStatuses,
+    agent_context: &[buck2_data::AgentContextEntry],
+) -> bool {
+    exit_code == PASS_WITH_WARNINGS_EXIT_CODE
+        && statuses.passed.count > 0
+        && !statuses.has_failures()
+        && agent_context
+            .iter()
+            .any(|entry| entry.key == buck2_data::AgentContextEntry::KEY_ID)
+}
+
 /// Generates `--tags` TPX args from agent context entries.
 /// Tags exceeding 80 chars are silently dropped to avoid TPX failures
 /// (testinfra MAXIMUM_TAG_LENGTH = 80).
@@ -2208,7 +2253,10 @@ mod tests {
 
     use crate::command::ExecutorReport;
     use crate::command::InternalRunnerConfig;
+    use crate::command::PASS_WITH_WARNINGS_EXIT_CODE;
     use crate::command::TestLabelFiltering;
+    use crate::command::TestStatuses;
+    use crate::command::agent_passed_with_skips;
     use crate::command::ai_agent_tpx_args;
     use crate::command::executor_termination_error;
     use crate::command::generate_config_entry_args;
@@ -2228,6 +2276,82 @@ mod tests {
             core_dumped,
             stdout: String::new(),
             stderr: String::new(),
+        }
+    }
+
+    fn statuses(passed: u64, skipped: u64, failed: u64) -> TestStatuses {
+        let mut statuses = TestStatuses::default();
+        for _ in 0..passed {
+            statuses.passed.add("passes");
+        }
+        for _ in 0..skipped {
+            statuses.skipped.add("skips");
+        }
+        for _ in 0..failed {
+            statuses.failed.add("fails");
+        }
+        statuses
+    }
+
+    fn agent_context() -> Vec<AgentContextEntry> {
+        vec![AgentContextEntry {
+            key: AgentContextEntry::KEY_ID.to_owned(),
+            value: "claude_code".to_owned(),
+        }]
+    }
+
+    #[test]
+    fn agent_run_that_passed_with_skips_is_a_success() {
+        assert!(agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 0),
+            &agent_context()
+        ));
+    }
+
+    #[test]
+    fn pass_with_skips_keeps_its_exit_code_without_an_agent() {
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 0),
+            &[]
+        ));
+        let direct_call_only = vec![AgentContextEntry {
+            key: AgentContextEntry::KEY_DIRECT_CALL.to_owned(),
+            value: "true".to_owned(),
+        }];
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 0),
+            &direct_call_only
+        ));
+    }
+
+    #[test]
+    fn pass_with_skips_keeps_its_exit_code_when_nothing_passed() {
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(0, 2, 0),
+            &agent_context()
+        ));
+    }
+
+    #[test]
+    fn pass_with_skips_keeps_its_exit_code_with_a_failure() {
+        assert!(!agent_passed_with_skips(
+            PASS_WITH_WARNINGS_EXIT_CODE,
+            &statuses(1, 1, 1),
+            &agent_context()
+        ));
+    }
+
+    #[test]
+    fn other_exit_codes_are_not_a_pass_with_skips() {
+        for exit_code in [0, 1, 2, 32] {
+            assert!(
+                !agent_passed_with_skips(exit_code, &statuses(1, 1, 0), &agent_context()),
+                "exit code {exit_code}"
+            );
         }
     }
 

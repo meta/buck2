@@ -230,6 +230,7 @@ def cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
             dep[LinkableGraph].nodes.value.linkable.link_infos[LibOutputStyle("pic_archive")].default for dep in ctx.attrs.runtime_library_files
         ],
         supports_distributed_thinlto = ctx.attrs.supports_distributed_thinlto,
+        supports_pie_linker_flags = ctx.attrs.supports_pie_linker_flags,
         shared_dep_runtime_ld_flags = ctx.attrs.shared_dep_runtime_ld_flags,
         shared_library_name_default_prefix = _get_shared_library_name_default_prefix(ctx),
         shared_library_name_format = _get_shared_library_name_format(ctx),
@@ -395,6 +396,7 @@ def cxx_toolchain_extra_attributes(is_toolchain_rule: bool) -> dict[str, Attr]:
         "supports_content_based_paths": attrs.bool(default = False),
         "supports_content_based_paths_for_archiving": attrs.bool(default = False),
         "supports_distributed_thinlto": attrs.bool(default = False),
+        "supports_pie_linker_flags": attrs.bool(default = True),
         "supports_shared_libraries": attrs.bool(default = True),
         "supports_two_phase_compilation": attrs.bool(default = False),
         "target_stats_tools": attrs.option(dep_type(providers = [TargetStatsToolsInfo]), default = None),

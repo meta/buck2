@@ -2773,12 +2773,14 @@ def rust_link_binary(
             # very large binaries overflow the 32-bit `.debug_str` offsets in
             # `.debug_names`.
             "-Wl,-O1",
+        ]
+
+        if compile_ctx.cxx_toolchain_info.linker_info.supports_pie_linker_flags:
             # The objects were codegened at the relocation model chosen in
             # `_get_reloc_model`, which the toolchain's link flags cannot know
             # about. Pin the PIE-ness of the executable to match, as rustc does
             # for links it drives.
-            "-no-pie" if reloc_model == RelocModel("static") else "-pie",
-        ]
+            flags.append("-no-pie" if reloc_model == RelocModel("static") else "-pie")
 
         # On ELF, rustc-instrumented objects carry no reference to the
         # profile runtime's registration object (clang-instrumented ones

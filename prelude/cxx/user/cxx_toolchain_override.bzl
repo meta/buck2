@@ -183,6 +183,7 @@ def _cxx_toolchain_override(ctx):
         requires_objects = base_linker_info.requires_objects,
         runtime_library_files = base_linker_info.runtime_library_files,
         supports_distributed_thinlto = base_linker_info.supports_distributed_thinlto,
+        supports_pie_linker_flags = base_linker_info.supports_pie_linker_flags,
         independent_shlib_interface_linker_flags = base_linker_info.independent_shlib_interface_linker_flags,
         sanitizer_runtime_enabled = value_or(ctx.attrs.sanitizer_runtime_enabled, base_linker_info.sanitizer_runtime_enabled),
         sanitizer_runtime_files = value_or(sanitizer_runtime_files, base_linker_info.sanitizer_runtime_files),

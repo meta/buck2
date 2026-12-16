@@ -100,6 +100,8 @@ LinkerInfo = provider(
         "requires_archives": provider_field(bool | None, default = None),
         "requires_objects": provider_field(bool | None, default = None),
         "supports_distributed_thinlto": provider_field(bool | None, default = None),
+        # Whether GNU-style compiler drivers accept `-pie` and `-no-pie`.
+        "supports_pie_linker_flags": provider_field(bool, default = True),
         "independent_shlib_interface_linker_flags": provider_field(list[CmdArgsLike] | None, default = None),
         "thin_lto_double_codegen_enabled": provider_field(bool, default = False),
         "type": LinkerType,

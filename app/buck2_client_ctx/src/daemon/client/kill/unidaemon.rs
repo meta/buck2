@@ -12,6 +12,7 @@
 //! directory, as a client of any release does. For a shared tenant that is the proxy of its
 //! generation, whose Kill evicts exactly that generation from the shared daemon.
 
+use std::fs::File;
 use std::io::ErrorKind;
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use buck2_cli_proto::DaemonProcessInfo;
 use buck2_cli_proto::KillRequest;
 use buck2_cli_proto::daemon_api_client::DaemonApiClient;
 use buck2_common::daemon_compatibility::TENANT_PROXY_SPEC_FILE;
+use buck2_common::daemon_compatibility::TenantProxySpec;
 use buck2_common::daemon_dir::DaemonDir;
 #[cfg(target_os = "linux")]
 use buck2_error::ErrorTag;
@@ -42,6 +44,11 @@ use crate::daemon::client::tenant_slot::probe_slot_dir;
 /// second of it for forcing the daemon; every caller here holds the tenant directory's lock for
 /// the whole eviction, so nothing forces a deadline that short.
 const EVICTION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a proxy that has stopped answering is given to exit on its own. A proxy whose daemon
+/// is gone leaves within a poll interval of noticing; one that has not left by then is stopped,
+/// since nothing can reach it any more.
+const UNANSWERING_PROXY_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// Stops a shared daemon whose process-wide state is corrupt, together with its actions: the
 /// forkserver and working directory are shared by every tenant, so nothing of it may survive into
@@ -150,21 +157,39 @@ impl TenantShutdownCommand {
 /// `expected_daemon`, only the proxy of that daemon, or an owner that does not answer, is stopped;
 /// a directory that another daemon's proxy has taken over meanwhile is left alone. The caller
 /// holds the directory's lifecycle lock through this and any file deletion that follows.
+///
+/// Returns once the directory's previous owner is gone. A proxy that is alive but no longer
+/// answers has stopped serving and is on its way out, or is stuck: its connection files stay
+/// until it exits, and the next proxy does not publish over a live owner, so it is waited out
+/// here and stopped if it does not leave.
 pub async fn kill_unidaemon_tenant(
     lifecycle: &BuckdLifecycleLock,
     command: TenantShutdownCommand,
     expected_daemon: Option<&str>,
 ) -> buck2_error::Result<()> {
-    let proxy = match (
-        probe_slot_dir(lifecycle.daemon_dir()).await?,
-        expected_daemon,
-    ) {
+    let directory = lifecycle.daemon_dir();
+    let proxy = match (probe_slot_dir(directory).await?, expected_daemon) {
         (SlotOwner::Proxy(proxy), expected)
             if expected.is_none_or(|daemon_id| daemon_id == proxy.daemon_id) =>
         {
             proxy
         }
-        (SlotOwner::Proxy(_) | SlotOwner::Legacy(_) | SlotOwner::Vacant, Some(_)) => {
+        (SlotOwner::Unreachable(info), expected) if is_tenant_proxy(&info) => {
+            if let Some(daemon_id) = expected
+                && tenant_proxy_spec(directory)
+                    .is_none_or(|spec| spec.reference.daemon_id != daemon_id)
+            {
+                return Ok(());
+            }
+            return wait_out_unanswering_proxy(directory, &info, command.quiet()).await;
+        }
+        (
+            SlotOwner::Proxy(_)
+            | SlotOwner::Legacy(_)
+            | SlotOwner::Vacant
+            | SlotOwner::Unreachable(_),
+            Some(_),
+        ) => {
             return Ok(());
         }
         _ => {
@@ -198,6 +223,73 @@ pub async fn kill_unidaemon_tenant(
     }
     if !command.quiet() {
         crate::eprintln!("Evicted tenant generation {}", generation)?;
+    }
+    Ok(())
+}
+
+/// Whether the process a slot record names is a tenant proxy: the recorded process, by its start
+/// time, running as one.
+fn is_tenant_proxy(info: &DaemonProcessInfo) -> bool {
+    let Ok(pid) = Pid::from_i64(info.pid) else {
+        return false;
+    };
+    if info.pid_start_time == 0 || kill::process_start_time(Some(pid)) != Some(info.pid_start_time)
+    {
+        return false;
+    }
+    std::fs::read(format!("/proc/{}/cmdline", info.pid))
+        .unwrap_or_default()
+        .split(|byte| *byte == 0)
+        .any(|arg| {
+            arg == kill::TENANT_PROXY_ARG0.as_bytes()
+                || arg.strip_prefix(b"--") == Some(kill::TENANT_PROXY_FILE_FLAG.as_bytes())
+        })
+}
+
+/// The spec of the proxy launched into `directory`, if one is there and readable.
+fn tenant_proxy_spec(directory: &DaemonDir) -> Option<TenantProxySpec> {
+    let path = directory
+        .path
+        .join(FileName::unchecked_new(TENANT_PROXY_SPEC_FILE));
+    File::open(path)
+        .ok()
+        .and_then(|file| serde_json::from_reader(file).ok())
+}
+
+/// Waits for a proxy that no longer answers to exit, stops it if it does not, and clears the
+/// connection files it leaves.
+async fn wait_out_unanswering_proxy(
+    directory: &DaemonDir,
+    info: &DaemonProcessInfo,
+    quiet: bool,
+) -> buck2_error::Result<()> {
+    if tokio::time::timeout(UNANSWERING_PROXY_EXIT_WAIT, wait_for_exit(info))
+        .await
+        .is_err()
+    {
+        if !quiet {
+            crate::eprintln!(
+                "stopping tenant proxy {}, which no longer answers",
+                info.pid
+            )?;
+        }
+        tracing::warn!(
+            "Tenant proxy {} stopped answering but did not exit; stopping it",
+            info.pid
+        );
+        // Checked again: a pid freed meanwhile may name another process by now.
+        if is_tenant_proxy(info) {
+            super::hard_kill(info).await?;
+        }
+    }
+    let directory = directory.clone();
+    let info = info.clone();
+    let removed = tokio::task::spawn_blocking(move || remove_slot_files(&directory, &info))
+        .await
+        .map_err(buck2_error::Error::from)
+        .and_then(|removed| removed);
+    if let Err(error) = removed {
+        tracing::warn!("Left the exited proxy's connection files in place: {error:#}");
     }
     Ok(())
 }

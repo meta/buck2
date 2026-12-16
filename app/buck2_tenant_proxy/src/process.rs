@@ -36,6 +36,7 @@ use buck2_fs::paths::abs_norm_path::AbsNormPathBuf;
 use buck2_server::daemon::daemon_tcp::create_listener;
 use buck2_server::daemon::proxies::proxy_close_liveness_gate;
 use buck2_server::daemon::proxies::proxy_exit_at_startup_gate;
+use buck2_server::daemon::proxies::proxy_hold_exit_gate;
 use buck2_util::threads::thread_spawn;
 use buck2_wrapper_common::kill;
 
@@ -238,6 +239,13 @@ pub fn run(path: &Path, descriptor: Option<i32>) -> buck2_error::Result<()> {
         }
         Ok::<_, buck2_error::Error>(())
     })?;
+    if let Some((isolation, hold)) = proxy_hold_exit_gate()?.and_then(|gate| gate.split_once(','))
+        && isolation == state.spec.tenant.isolation
+    {
+        while Path::new(hold).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     state.cleanup();
     Ok(())
 }

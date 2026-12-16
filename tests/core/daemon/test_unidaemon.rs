@@ -2151,6 +2151,95 @@ cases! { [buck] unidaemon_corruption_recovery_scope {
     fn test_unidaemon_corruption_recovery_scope_True_True_materializer_deadline("materializer-deadline", true, true);
 }}
 
+/// A stopped daemon leaves its proxies to notice its exit and leave on their own, so a command
+/// that replaces the daemon can find a tenant's old proxy still alive, without a server, in the
+/// slot its replacement must publish in. The command waits that proxy out before it registers;
+/// one that does not leave is stopped. The same holds for a command in the other checkout, whose
+/// own old proxy is in the same state.
+async fn unidaemon_restart_waits_out_exiting_proxies(
+    buck: &Buck,
+    proxies_leave: bool,
+) -> anyhow::Result<()> {
+    let tmp_path = buck.cwd().parent().unwrap().join("exiting-proxies");
+    std::fs::create_dir(&tmp_path)?;
+    let mut tenants = unidaemon_checkouts(buck, &tmp_path, false)?;
+    let hold = tmp_path.join("hold-exit");
+    for tenant in &mut tenants {
+        let config = tenant.cwd().join(".buckconfig");
+        std::fs::write(
+            &config,
+            std::fs::read_to_string(&config)?.replace("execution_platforms = root//:platforms", "")
+                + "\n[buck2]\nrestarter = true\n",
+        )?;
+        std::fs::write(tenant.cwd().join("restart-source"), "forkserver recovery")?;
+        let targets = tenant.cwd().join("TARGETS.fixture");
+        std::fs::write(
+            &targets,
+            std::fs::read_to_string(&targets)?
+                + "\nload(\":defs.bzl\", \"restart_copy\")\n\
+                   restart_copy(name = \"restart_seed\", src = \"restart-source\")\n\
+                   restart_copy(name = \"restart_producer\", src = \":restart_seed\")\n\
+                   restart_copy(name = \"restart_consumer\", src = \":restart_producer\", local_only = True)\n",
+        )?;
+        tenant.set_env(
+            "BUCK2_TEST_PROXY_HOLD_EXIT",
+            format!("tenant,{}", hold.display()),
+        );
+    }
+    let mut rebuilding = None;
+    let result = async {
+        for tenant in &tenants {
+            tenant.build(&["//:restart_producer"]).await?;
+        }
+        let status = status_json(&tenants[0]).await?;
+        let daemon = pid_of(&status)?;
+        let forkserver = forkserver_pid(&status)?;
+        let proxies = [proxy_pid(&tenants[0])?, proxy_pid(&tenants[1])?];
+        touch(&hold)?;
+        kill_process(forkserver, Signal::Kill)?;
+        wait_for_terminated(forkserver, Duration::from_secs(3)).await?;
+        rebuilding = Some(tenants[1].build(&["//:restart_consumer"]).spawn());
+        wait_for_terminated(daemon, Duration::from_secs(20)).await?;
+        if proxies_leave {
+            // The proxies have noticed the daemon gone by now, and leave once released.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            remove_file_if_exists(&hold)?;
+        }
+        let result = wait_within(rebuilding.take().unwrap(), Duration::from_secs(20))
+            .await?
+            .context("The command that replaced the daemon failed")?;
+        assert!(result.stderr.contains("Restarting rejected unidaemon"));
+        assert!(
+            !result.stderr.contains("connecting again"),
+            "The command registered with its first replacement: {}",
+            result.stderr
+        );
+        assert!(process_terminated(proxies[1]));
+        assert_ne!(proxy_pid(&tenants[1])?, proxies[1]);
+        // The other checkout's command finds its own old proxy in the same state.
+        tenants[0].build(&["//:tenant_value"]).await?;
+        assert!(process_terminated(proxies[0]));
+        assert_ne!(proxy_pid(&tenants[0])?, proxies[0]);
+        let replacement = daemon_pid(&tenants[0]).await?;
+        assert_ne!(replacement, daemon);
+        assert_eq!(daemon_pid(&tenants[1]).await?, replacement);
+        anyhow::Ok(())
+    }
+    .await;
+    remove_file_if_exists(&hold)?;
+    finish(rebuilding).await;
+    let killed = kill_all(&tenants).await;
+    result?;
+    killed
+}
+
+bool_cases! { [buck] unidaemon_restart_waits_out_exiting_proxies {
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], allow_soft_errors = true)]
+    fn test_unidaemon_restart_waits_out_exiting_proxies_False(false);
+    #[buck_test(data_dir = "test_daemon_data", skip_for_os = ["windows", "darwin"], allow_soft_errors = true)]
+    fn test_unidaemon_restart_waits_out_exiting_proxies_True(true);
+}}
+
 async fn unidaemon_client_without_trace_preference_follows_its_proxy(
     buck: &Buck,
     tmp_path: &Path,

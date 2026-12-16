@@ -44,6 +44,13 @@ pub fn proxy_exit_at_startup_gate() -> buck2_error::Result<Option<&'static str>>
     buck2_env!("BUCK2_TEST_PROXY_EXIT_AT_STARTUP", applicability = testing)
 }
 
+/// Test gate of a tenant proxy, `<isolation>,<path>`: while `<path>` exists, that tenant's proxy
+/// stays alive after it has stopped serving, with its connection files still in place. Declared
+/// here for the same reason as [`proxy_before_evict_gate`].
+pub fn proxy_hold_exit_gate() -> buck2_error::Result<Option<&'static str>> {
+    buck2_env!("BUCK2_TEST_PROXY_HOLD_EXIT", applicability = testing)
+}
+
 /// The budget of an eviction the daemon starts on its own, when a proxy's liveness is lost. A
 /// released client hard-kills a proxy `GRACEFUL_SHUTDOWN_TIMEOUT` (four seconds, in
 /// `buck2_client_ctx::daemon::client::kill`) after sending Kill and then starts a daemon of its

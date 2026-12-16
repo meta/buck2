@@ -96,6 +96,7 @@ async def buck_fixture(  # noqa C901 : "too complex"
     env.pop("BUCK2_TEST_UNIDAEMON_EVICTION_GATE", None)
     env.pop("BUCK2_TEST_PROXY_BEFORE_EVICT", None)
     env.pop("BUCK2_TEST_PROXY_CLOSE_LIVENESS", None)
+    env.pop("BUCK2_TEST_PROXY_HOLD_EXIT", None)
     # This is necessary for static linking on Linux.
     if platform.system() != "Windows":
         env["BUCKD_STARTUP_TIMEOUT"] = "120"

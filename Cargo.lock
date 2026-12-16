@@ -10147,6 +10147,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sort_pre_dexed_files"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argfile",
+ "clap",
+ "indexmap",
+ "rayon",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sorted_vector_map"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

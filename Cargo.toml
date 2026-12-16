@@ -200,6 +200,7 @@ members = [
   "starlark-rust/starlark_map",
   "starlark-rust/starlark_syntax",
   "tools/retrace",
+  "tools/sort_pre_dexed_files",
   "tools/starlark_fmt",
 ]
 exclude = ["superconsole"]

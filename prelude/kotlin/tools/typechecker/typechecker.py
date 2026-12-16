@@ -12,9 +12,24 @@ Reads the compiling classpath from a file, unzips kotlinc-style source
 archives (.src.zip, -sources.jar), checks every .kt source with the
 typechecker CLI (`check --format=json`), and forwards .java sources as
 declaration stubs (their top-level types resolve imports; they are never
-checked). Shadow mode: always exits 0. The report records the real exit code
-plus some additional information so the dashboard distinguishes not-checked
-from clean.
+checked).
+
+Result contract:
+- The report (`--output`) is the result. It records the real exit code
+  (0 clean, 1 type errors or -Werror, 2 not checked) plus the facts that let
+  readers tell not-checked from clean.
+- The action always exits 0. A nonzero exit would fail the build, Buck would
+  not materialize the report of the failed action, and the result would not
+  be reused from the action cache.
+- When the check fails or does not run (report exit code 1 or 2), the action
+  prints a short summary to stderr: the counts and the first blocking
+  diagnostics as `file:line:col: severity: CODE: message`. A clean check
+  prints nothing. The summary is a pure function of the report, so a cached
+  result replays the same text.
+- The report's `telemetry` object holds one telemetry row for this action in
+  the field names of the rokoko telemetry wrapper payload. The action only
+  writes it: it makes no network call and reads no host or user state. The
+  process that reads the report (for example rokoko-check) ships the row.
 """
 
 import argparse
@@ -29,6 +44,36 @@ from tempfile import TemporaryDirectory
 
 
 _DEFAULT_TIMEOUT_S = 120
+
+# Where the generated sources that the action checks come from, as the rule
+# reports it with --generated-sources-source: the typecheck_ksp action, the
+# kotlincd jar action, no generated sources, or a degraded source (the rule
+# could not supply the real generated sources). Omitted: the rule does not
+# say, and the report records null.
+_GENERATED_SOURCES_SOURCES = ("typecheck_ksp", "kotlincd", "none", "degraded")
+
+# The summary lists at most this many blocking diagnostics.
+# `tool_error` keeps the tail of a longer message, up to this many characters.
+_TOOL_ERROR_MAX_CHARS = 2000
+_SUMMARY_MAX_DIAGNOSTICS = 10
+_SUMMARY_MAX_MESSAGE_CHARS = 300
+# The action cannot print the report's final path: Buck can write the output
+# under a placeholder path and move it afterwards.
+_SUMMARY_REPORT_HINT = (
+    "[typecheck] all diagnostics: typecheck_report.json "
+    "(buck2 build --show-full-output prints its path)"
+)
+
+# Limits of the telemetry row; the rokoko telemetry crate applies the same
+# limits to the rows that it ships.
+_TELEMETRY_MAX_DIAGNOSTICS = 50
+_TELEMETRY_MAX_MESSAGE_CHARS = 500
+_TELEMETRY_PHASE_FIELDS = (
+    "classpath_load_ms",
+    "raw_fir_ms",
+    "resolve_ms",
+    "checkers_ms",
+)
 
 
 def _parse_args():
@@ -111,6 +156,18 @@ def _parse_args():
         default=_DEFAULT_TIMEOUT_S,
         help="typechecker CLI timeout in seconds",
     )
+    p.add_argument(
+        "--has-processors",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="the target runs annotation processors (recorded; omitted: null)",
+    )
+    p.add_argument(
+        "--generated-sources-source",
+        choices=_GENERATED_SOURCES_SOURCES,
+        default=None,
+        help="origin of the --generated dirs (recorded; omitted: null)",
+    )
     return p.parse_args()
 
 
@@ -192,14 +249,14 @@ def _classify_exit(returncode, stderr, diagnostics, werror):
     # Severity vocabulary is ERROR/WARNING/INFO; compare case-insensitively
     # so a non-uppercase emitter cannot slip an error past as exit 0.
     if diagnostics is None:
-        return 2, (stderr.strip() or "no output")[-2000:]
+        return 2, (stderr.strip() or "no output")[-_TOOL_ERROR_MAX_CHARS:]
     has_error = any(d["severity"].upper() == "ERROR" for d in diagnostics)
     has_warning = any(d["severity"].upper() == "WARNING" for d in diagnostics)
     if has_error or (werror and has_warning) or (werror and returncode == 1):
         return 1, None
     if returncode != 0:
         msg = f"checker exited {returncode} with no error diagnostics: {stderr.strip() or 'no output'}"
-        return 2, msg[-2000:]
+        return 2, msg[-_TOOL_ERROR_MAX_CHARS:]
     return 0, None
 
 
@@ -212,22 +269,24 @@ def _run(args, t0):  # noqa: C901
             # Nothing to check (e.g. a java-only target): report clean with
             # zero sources rather than invoking the CLI with no inputs
             # (which it rejects, producing a bogus tool_error).
-            with open(args.output, "w") as f:
-                json.dump(
-                    {
-                        "exit_code": 0,
-                        "cli_exit_code": None,
-                        "plugins_unchecked": args.plugins,
-                        "werror": args.werror,
-                        "nowarn": args.nowarn,
-                        "language_version": args.language_version,
-                        "java_sources_skipped": args.java_sources_skipped,
-                        "sources_checked": 0,
-                        "duration_s": round(time.time() - t0, 2),
-                        "diagnostics": [],
-                    },
-                    f,
-                )
+            _write_report(
+                args.output,
+                {
+                    "exit_code": 0,
+                    "cli_exit_code": None,
+                    "plugins_unchecked": args.plugins,
+                    "werror": args.werror,
+                    "nowarn": args.nowarn,
+                    "language_version": args.language_version,
+                    "java_sources_skipped": args.java_sources_skipped,
+                    "sources_checked": 0,
+                    "duration_s": round(time.time() - t0, 2),
+                    "diagnostics": [],
+                },
+                args,
+                outcome="empty_sources",
+                category="none",
+            )
             return
         # All CLI args go through an argfile: fleet classpaths exceed the
         # 128KB single-argument OS limit.
@@ -240,11 +299,9 @@ def _run(args, t0):  # noqa: C901
                 args.output,
                 "JDK unavailable; target unchecked",
                 round(time.time() - t0, 2),
-                plugins=args.plugins,
-                werror=args.werror,
-                nowarn=args.nowarn,
-                language_version=args.language_version,
-                java_sources_skipped=args.java_sources_skipped,
+                args,
+                outcome="jdk_unavailable",
+                category="jdk",
             )
             return
         arg_paths = [classpath] if classpath else []
@@ -278,8 +335,14 @@ def _run(args, t0):  # noqa: C901
         if args.timeout <= 0:
             raise ValueError(f"--timeout must be positive, got {args.timeout}")
         # The report is the record of this run: the CLI logs no telemetry of
-        # its own here.
-        env = dict(os.environ, ROKOKO_TELEMETRY_PARENT="buck_typecheck")
+        # its own here. It only writes its phase timings to a file in this
+        # action's temporary directory, for the report's telemetry row.
+        phase_out = tmp + "/phase.json"
+        env = dict(
+            os.environ,
+            ROKOKO_TELEMETRY_PARENT="buck_typecheck",
+            ROKOKO_TELEMETRY_PHASE_OUT=phase_out,
+        )
         try:
             proc = subprocess.run(
                 [args.typechecker_binary, "check", "--format=json", "@" + argfile],
@@ -295,8 +358,10 @@ def _run(args, t0):  # noqa: C901
                 diagnostics = []
                 exit_code = 2
                 msg = f"checker exited {proc.returncode} without a JSON report ({e!r}): {proc.stderr.strip() or 'no output'}"
-                tool_error = msg[-2000:]
+                tool_error = msg[-_TOOL_ERROR_MAX_CHARS:]
+                outcome, category = "non_json_output", "parse_output"
             else:
+                outcome, category = _outcome(diagnostics, proc.returncode, args.werror)
                 exit_code, tool_error = _classify_exit(
                     proc.returncode, proc.stderr, diagnostics, args.werror
                 )
@@ -306,6 +371,7 @@ def _run(args, t0):  # noqa: C901
             exit_code = 2
             diagnostics = []
             tool_error = f"type checker timed out after {args.timeout}s"
+            outcome, category = "timeout", "timeout"
         report = {
             "exit_code": exit_code,
             "cli_exit_code": cli_exit_code,
@@ -321,39 +387,187 @@ def _run(args, t0):  # noqa: C901
         }
         if tool_error:
             report["tool_error"] = tool_error
-        with open(args.output, "w") as f:
-            json.dump(report, f)
+        _write_report(
+            args.output,
+            report,
+            args,
+            outcome=outcome,
+            category=category,
+            sources=sources,
+            classpath=classpath,
+            phases=_read_phases(phase_out),
+        )
+
+
+def _outcome(diagnostics, returncode, werror):
+    # The telemetry outcome and tool_error_category of a check that ran, in
+    # the vocabulary of the rokoko telemetry rows. `diagnostics` is None when
+    # the checker wrote no report. Mirrors _classify_exit.
+    if diagnostics is None:
+        return "missing_report", "cli"
+    if any(d["severity"].upper() == "ERROR" for d in diagnostics):
+        return "type_error", "none"
+    has_warning = any(d["severity"].upper() == "WARNING" for d in diagnostics)
+    if (werror and has_warning) or (werror and returncode == 1):
+        return "werror", "none"
+    if returncode != 0:
+        return "unexpected_error", "cli"
+    return "pass", "none"
+
+
+def _read_phases(path):
+    # The CLI's phase-timing handoff, or {} when it wrote none (a crash, a
+    # timeout, or a CLI built without telemetry).
+    try:
+        with open(path) as f:
+            parsed = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _blocking(report):
+    # The diagnostics that make the report fail: errors, plus warnings under
+    # -Werror.
+    severities = ("ERROR", "WARNING") if report["werror"] else ("ERROR",)
+    return [d for d in report["diagnostics"] if d["severity"].upper() in severities]
+
+
+def _telemetry_row(report, args, outcome, category, sources, classpath, phases):
+    # One telemetry row in the field names of the rokoko telemetry wrapper
+    # payload. Every value comes from this action's inputs and results.
+    diagnostics = [
+        dict(d, message=(d.get("message") or "")[:_TELEMETRY_MAX_MESSAGE_CHARS])
+        for d in report["diagnostics"][:_TELEMETRY_MAX_DIAGNOSTICS]
+    ]
+    row = {
+        "surface": "buck_typecheck",
+        "language_version": report["language_version"],
+        "werror": report["werror"],
+        "nowarn": report["nowarn"],
+        "has_processors": report["has_processors"],
+        "kt_file_count": sum(1 for s in sources if s.endswith(".kt")),
+        "java_file_count": sum(1 for s in sources if s.endswith(".java")),
+        "checked_file_count": report["sources_checked"],
+        "classpath_jar_count": len([e for e in classpath.split(os.pathsep) if e]),
+        "plugin_count": len(args.kotlin_plugin) if args else 0,
+        "friend_count": len(args.friend_path) if args else 0,
+        "exit_code": report["exit_code"],
+        "cli_exit_code": report["cli_exit_code"],
+        "outcome": outcome,
+        "tool_error_category": category,
+        "tool_error_message": report.get("tool_error"),
+        "typecheck_ms": int(round(report["duration_s"] * 1000)),
+        "diagnostics": diagnostics,
+        "client_metadata": {
+            "plugins_unchecked": str(report["plugins_unchecked"]).lower(),
+        },
+    }
+    if report["generated_sources_source"] is not None:
+        row["client_metadata"]["generated_sources_source"] = report[
+            "generated_sources_source"
+        ]
+    for field in _TELEMETRY_PHASE_FIELDS:
+        if type(phases.get(field)) is int:
+            row[field] = phases[field]
+    if isinstance(phases.get("rokoko_version"), str):
+        row["rokoko_version"] = phases["rokoko_version"]
+    return row
+
+
+def _summary_lines(report):
+    # The stderr summary of a report that failed (exit 1) or did not check
+    # (exit 2). A clean report has no summary.
+    if report["exit_code"] == 0:
+        return []
+    if report["exit_code"] != 1:
+        reason = (report.get("tool_error") or "unknown error").strip()
+        first = reason.splitlines()[0] if reason else "unknown error"
+        if len(reason) >= _TOOL_ERROR_MAX_CHARS:
+            # The start of a cut message is a fragment, not the reason.
+            outcome = report.get("telemetry", {}).get("outcome", "unknown")
+            first = f"{outcome}; the start of the checker output was cut"
+        return [
+            f"[typecheck] NOT CHECKED: {first[:_SUMMARY_MAX_MESSAGE_CHARS]}",
+            _SUMMARY_REPORT_HINT,
+        ]
+    blocking = _blocking(report)
+    errors = sum(1 for d in blocking if d["severity"].upper() == "ERROR")
+    warnings = len(blocking) - errors
+    counts = f"{errors} error{'' if errors == 1 else 's'}"
+    if warnings:
+        counts += f", {warnings} warning{'' if warnings == 1 else 's'} (-Werror)"
+    if not blocking:
+        counts = "-Werror failed on a warning that has no location"
+    lines = [
+        f"[typecheck] FAILED: {counts}; "
+        f"{report['sources_checked']} source files checked"
+    ]
+    for d in blocking[:_SUMMARY_MAX_DIAGNOSTICS]:
+        message = (d.get("message") or "").strip().splitlines()
+        message = message[0][:_SUMMARY_MAX_MESSAGE_CHARS] if message else ""
+        lines.append(
+            f"{d['file']}:{d['line']}:{d['col']}: {d['severity'].lower()}: "
+            f"{d['code']}: {message}"
+        )
+    if len(blocking) > _SUMMARY_MAX_DIAGNOSTICS:
+        lines.append(f"... {len(blocking) - _SUMMARY_MAX_DIAGNOSTICS} more")
+    lines.append(_SUMMARY_REPORT_HINT)
+    return lines
+
+
+def _write_report(
+    output,
+    report,
+    args,
+    outcome,
+    category,
+    sources=(),
+    classpath="",
+    phases=None,
+):
+    # Adds the rule-reported facts and the telemetry row, writes the report,
+    # then prints the summary of a failed report to stderr.
+    report["has_processors"] = args.has_processors if args else None
+    report["generated_sources_source"] = args.generated_sources_source if args else None
+    report["telemetry"] = _telemetry_row(
+        report, args, outcome, category, sources, classpath, phases or {}
+    )
+    with open(output, "w") as f:
+        json.dump(report, f)
+    for line in _summary_lines(report):
+        print(line, file=sys.stderr)
 
 
 def _write_crash_report(
     output,
     tool_error,
     duration_s,
-    plugins=False,
-    werror=False,
-    nowarn=False,
-    language_version=None,
-    java_sources_skipped=0,
+    args=None,
+    outcome="wrapper_crash",
+    category="wrapper",
 ):
-    with open(output, "w") as f:
-        json.dump(
-            {
-                "exit_code": 2,
-                "cli_exit_code": None,
-                "plugins_unchecked": plugins,
-                "werror": werror,
-                "nowarn": nowarn,
-                "language_version": language_version,
-                "java_sources_skipped": java_sources_skipped,
-                # Crash reports check nothing, so the count is always 0 (even
-                # when sources were already collected before the crash).
-                "sources_checked": 0,
-                "duration_s": duration_s,
-                "diagnostics": [],
-                "tool_error": tool_error,
-            },
-            f,
-        )
+    _write_report(
+        output,
+        {
+            "exit_code": 2,
+            "cli_exit_code": None,
+            "plugins_unchecked": args.plugins if args else False,
+            "werror": args.werror if args else False,
+            "nowarn": args.nowarn if args else False,
+            "language_version": args.language_version if args else None,
+            "java_sources_skipped": args.java_sources_skipped if args else 0,
+            # Crash reports check nothing, so the count is always 0 (even
+            # when sources were already collected before the crash).
+            "sources_checked": 0,
+            "duration_s": duration_s,
+            "diagnostics": [],
+            "tool_error": tool_error,
+        },
+        args,
+        outcome=outcome,
+        category=category,
+    )
 
 
 def _output_from_argv(argv):
@@ -381,6 +595,8 @@ def main():
             output,
             f"wrapper crash: argument parsing failed (exit {e.code})",
             round(time.time() - t0, 2),
+            outcome="bad_args",
+            category="args",
         )
         return
     try:
@@ -389,13 +605,9 @@ def main():
         # Shadow integrity: the action never fails. Record the crash and exit 0.
         _write_crash_report(
             args.output,
-            f"wrapper crash: {repr(e)[-2000:]}",
+            f"wrapper crash: {repr(e)[-_TOOL_ERROR_MAX_CHARS:]}",
             round(time.time() - t0, 2),
-            plugins=args.plugins,
-            werror=args.werror,
-            nowarn=args.nowarn,
-            language_version=args.language_version,
-            java_sources_skipped=args.java_sources_skipped,
+            args,
         )
 
 

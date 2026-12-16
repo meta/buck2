@@ -7,6 +7,8 @@
 # of this source tree. You may select, at your option, one of the
 # above-listed licenses.
 
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -31,6 +33,9 @@ REPORT_SCHEMA = {
     "sources_checked": (int,),
     "duration_s": (int, float),
     "diagnostics": (list,),
+    "has_processors": (bool, type(None)),
+    "generated_sources_source": (str, type(None)),
+    "telemetry": (dict,),
 }
 DIAGNOSTIC_SCHEMA = {
     "file": str,
@@ -49,6 +54,8 @@ if [ "$#" -ne 3 ] || [ "$1" != check ] || [ "$2" != --format=json ]; then
 fi
 case "$3" in @*) ;; *) echo "no argfile: $3" >&2; exit 64 ;; esac
 printf '%s' "$ROKOKO_TELEMETRY_PARENT" > "{dir}/telemetry_parent"
+printf '%s' "$ROKOKO_TELEMETRY_PHASE_OUT" > "{dir}/phase_out"
+if [ -f "{dir}/phase" ]; then cp "{dir}/phase" "$ROKOKO_TELEMETRY_PHASE_OUT"; fi
 cat "{dir}/stdout"
 exit "$(cat {dir}/rc)"
 """
@@ -81,6 +88,9 @@ class TypecheckerReportTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _run(self, stdout, rc=0, extra=()):
+        return self._run_with_stderr(stdout, rc, extra)[0]
+
+    def _run_with_stderr(self, stdout, rc=0, extra=()):
         (self.dir / "stdout").write_text(stdout)
         (self.dir / "rc").write_text(str(rc))
         argv = [
@@ -97,12 +107,18 @@ class TypecheckerReportTest(unittest.TestCase):
             "2.4",
             *extra,
         ]
-        with mock.patch.object(sys, "argv", argv):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stderr(stderr):
             typechecker.main()
-        return json.loads(self.output.read_text())
+        return json.loads(self.output.read_text()), stderr.getvalue()
 
     def _report(self, diagnostics, rc=0, extra=()):
         return self._run(json.dumps({"diagnostics": diagnostics}), rc, extra)
+
+    def _report_with_stderr(self, diagnostics, rc=0, extra=()):
+        return self._run_with_stderr(
+            json.dumps({"diagnostics": diagnostics}), rc, extra
+        )
 
     def assertSchema(self, report):
         for key, types in REPORT_SCHEMA.items():
@@ -346,3 +362,277 @@ class TypecheckerReportTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(self.output.read_text())["exit_code"], 2)
+        self.assertIn("[typecheck] NOT CHECKED: ", proc.stderr)
+
+    # The stderr summary (UX contract).
+
+    def test_failed_check_prints_counts_and_file_line_col(self):
+        report, stderr = self._report_with_stderr(
+            [
+                _record(
+                    "ERROR", "UNRESOLVED_REFERENCE", message="Unresolved reference 'x'."
+                )
+            ],
+            rc=1,
+        )
+        self.assertEqual(report["exit_code"], 1)
+        self.assertEqual(
+            stderr.splitlines(),
+            [
+                "[typecheck] FAILED: 1 error; 1 source files checked",
+                "A.kt:3:5: error: UNRESOLVED_REFERENCE: Unresolved reference 'x'.",
+                typechecker._SUMMARY_REPORT_HINT,
+            ],
+        )
+
+    def test_clean_check_prints_nothing(self):
+        _report, stderr = self._report_with_stderr([])
+        self.assertEqual(stderr, "")
+
+    def test_warning_without_werror_prints_nothing(self):
+        report, stderr = self._report_with_stderr(
+            [_record("WARNING", "UNUSED_VARIABLE")]
+        )
+        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(stderr, "")
+
+    def test_summary_lists_errors_not_warnings(self):
+        _report, stderr = self._report_with_stderr(
+            [
+                _record("WARNING", "DEPRECATION", line=1),
+                _record("ERROR", "TYPE_MISMATCH", line=2),
+            ],
+            rc=1,
+        )
+        self.assertIn("[typecheck] FAILED: 1 error; ", stderr)
+        self.assertIn("A.kt:2:5: error: TYPE_MISMATCH: m", stderr)
+        self.assertNotIn("DEPRECATION", stderr)
+
+    def test_werror_summary_lists_warnings(self):
+        _report, stderr = self._report_with_stderr(
+            [_record("WARNING", "UNUSED_VARIABLE")], rc=1, extra=["--werror"]
+        )
+        self.assertIn("[typecheck] FAILED: 0 errors, 1 warning (-Werror); ", stderr)
+        self.assertIn("A.kt:3:5: warning: UNUSED_VARIABLE: m", stderr)
+
+    def test_werror_failure_without_records_says_so(self):
+        _report, stderr = self._report_with_stderr([], rc=1, extra=["--werror"])
+        self.assertIn("-Werror failed on a warning that has no location", stderr)
+
+    def test_summary_lists_at_most_10_diagnostics(self):
+        records = [_record("ERROR", "E", line=i) for i in range(1, 13)]
+        _report, stderr = self._report_with_stderr(records, rc=1)
+        lines = stderr.splitlines()
+        self.assertEqual(
+            lines[0], "[typecheck] FAILED: 12 errors; 1 source files checked"
+        )
+        self.assertEqual(len([ln for ln in lines if ln.startswith("A.kt:")]), 10)
+        self.assertIn("... 2 more", lines)
+
+    def test_summary_keeps_the_first_message_line(self):
+        _report, stderr = self._report_with_stderr(
+            [_record("ERROR", "E", message="first line\nsecond line")], rc=1
+        )
+        self.assertIn("A.kt:3:5: error: E: first line", stderr)
+        self.assertNotIn("second line", stderr)
+
+    def test_timeout_prints_not_checked(self):
+        def timeout(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        with mock.patch.object(typechecker.subprocess, "run", timeout):
+            _report, stderr = self._run_with_stderr("")
+        self.assertEqual(
+            stderr.splitlines()[0],
+            "[typecheck] NOT CHECKED: type checker timed out after 120s",
+        )
+
+    def test_not_checked_does_not_print_a_fragment_of_cut_output(self):
+        def crash(cmd, **kwargs):
+            trace = "\n".join(f"\tat a.B.c(B.java:{i})" for i in range(300))
+            return subprocess.CompletedProcess(cmd, 3, "", "Boom\n" + trace)
+
+        with mock.patch.object(typechecker.subprocess, "run", crash):
+            report, stderr = self._run_with_stderr("")
+        self.assertEqual(len(report["tool_error"]), typechecker._TOOL_ERROR_MAX_CHARS)
+        self.assertEqual(
+            stderr.splitlines()[0],
+            "[typecheck] NOT CHECKED: missing_report; "
+            "the start of the checker output was cut",
+        )
+
+    def test_summary_is_the_same_on_every_run(self):
+        # A cached result replays the stderr of the run that produced it, so
+        # the summary must not carry run-dependent values such as durations.
+        records = [_record("ERROR", "TYPE_MISMATCH")]
+        first = self._report_with_stderr(records, rc=1)[1]
+        second = self._report_with_stderr(records, rc=1)[1]
+        self.assertEqual(first, second)
+
+    # Rule-reported facts.
+
+    def test_rule_facts_are_null_when_the_rule_omits_them(self):
+        report = self._report([])
+        self.assertSchema(report)
+        self.assertIsNone(report["has_processors"])
+        self.assertIsNone(report["generated_sources_source"])
+        self.assertIsNone(report["telemetry"]["has_processors"])
+        self.assertNotIn(
+            "generated_sources_source", report["telemetry"]["client_metadata"]
+        )
+
+    def test_rule_facts_are_recorded(self):
+        for flag, expected in (
+            ("--has-processors", True),
+            ("--no-has-processors", False),
+        ):
+            for source in ("typecheck_ksp", "kotlincd", "none", "degraded"):
+                report = self._report(
+                    [], extra=[flag, "--generated-sources-source", source]
+                )
+                self.assertIs(report["has_processors"], expected)
+                self.assertEqual(report["generated_sources_source"], source)
+                self.assertIs(report["telemetry"]["has_processors"], expected)
+                self.assertEqual(
+                    report["telemetry"]["client_metadata"]["generated_sources_source"],
+                    source,
+                )
+
+    def test_unknown_generated_sources_source_is_a_crash_report(self):
+        report, stderr = self._run_with_stderr(
+            "", extra=["--generated-sources-source", "bogus"]
+        )
+        self.assertSchema(report)
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("argument parsing failed", report["tool_error"])
+        self.assertEqual(report["telemetry"]["outcome"], "bad_args")
+        self.assertIn("[typecheck] NOT CHECKED: wrapper crash", stderr)
+
+    # The telemetry row.
+
+    def test_telemetry_row_of_a_failed_check(self):
+        report = self._report(
+            [_record("ERROR", "TYPE_MISMATCH")],
+            rc=1,
+            extra=["--has-processors", "--generated-sources-source", "kotlincd"],
+        )
+        row = report["telemetry"]
+        self.assertEqual(row["surface"], "buck_typecheck")
+        self.assertEqual(row["outcome"], "type_error")
+        self.assertEqual(row["tool_error_category"], "none")
+        self.assertIsNone(row["tool_error_message"])
+        self.assertEqual(row["exit_code"], 1)
+        self.assertEqual(row["cli_exit_code"], 1)
+        self.assertEqual(row["language_version"], "2.4")
+        self.assertEqual(row["kt_file_count"], 1)
+        self.assertEqual(row["java_file_count"], 0)
+        self.assertEqual(row["checked_file_count"], 1)
+        self.assertEqual(row["classpath_jar_count"], 1)
+        self.assertEqual(row["plugin_count"], 0)
+        self.assertEqual(row["friend_count"], 0)
+        self.assertIsInstance(row["typecheck_ms"], int)
+        self.assertEqual(row["diagnostics"], report["diagnostics"])
+        self.assertEqual(row["client_metadata"]["plugins_unchecked"], "false")
+
+    def test_telemetry_outcomes(self):
+        def timeout(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+        with mock.patch.object(typechecker.subprocess, "run", timeout):
+            row = self._run("")["telemetry"]
+        self.assertEqual(
+            (row["outcome"], row["tool_error_category"]), ("timeout", "timeout")
+        )
+        self.assertEqual(row["tool_error_message"], "type checker timed out after 120s")
+        cases = (
+            (([], 0, ()), ("pass", "none")),
+            (([_record("WARNING", "W")], 1, ("--werror",)), ("werror", "none")),
+            (([_record("WARNING", "W")], 1, ()), ("unexpected_error", "cli")),
+        )
+        for (records, rc, extra), expected in cases:
+            row = self._report(records, rc, extra)["telemetry"]
+            self.assertEqual((row["outcome"], row["tool_error_category"]), expected)
+        row = self._run("", rc=101)["telemetry"]
+        self.assertEqual(
+            (row["outcome"], row["tool_error_category"]), ("missing_report", "cli")
+        )
+        row = self._run("not json", rc=1)["telemetry"]
+        self.assertEqual(
+            (row["outcome"], row["tool_error_category"]),
+            ("non_json_output", "parse_output"),
+        )
+        row = self._run("", extra=["--jdk-required"])["telemetry"]
+        self.assertEqual(
+            (row["outcome"], row["tool_error_category"]), ("jdk_unavailable", "jdk")
+        )
+
+    def test_telemetry_of_a_target_without_sources(self):
+        argv = [
+            "typechecker.py",
+            "--typechecker-binary",
+            str(self.cli),
+            "--classpath-file",
+            str(self.dir / "classpath"),
+            "--srcs",
+            "--output",
+            str(self.output),
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            typechecker.main()
+        row = json.loads(self.output.read_text())["telemetry"]
+        self.assertEqual((row["outcome"], row["kt_file_count"]), ("empty_sources", 0))
+
+    def test_telemetry_caps_diagnostics_and_messages(self):
+        records = [
+            _record("ERROR", "E", line=i, message="x" * 900) for i in range(1, 61)
+        ]
+        report = self._report(records, rc=1)
+        self.assertEqual(len(report["diagnostics"]), 60)
+        row = report["telemetry"]
+        self.assertEqual(len(row["diagnostics"]), 50)
+        self.assertEqual(len(row["diagnostics"][0]["message"]), 500)
+        self.assertEqual(len(report["diagnostics"][0]["message"]), 900)
+
+    def test_telemetry_folds_the_cli_phase_timings(self):
+        (self.dir / "phase").write_text(
+            json.dumps(
+                {
+                    "classpath_load_ms": 11,
+                    "raw_fir_ms": 22,
+                    "resolve_ms": 33,
+                    "checkers_ms": 44,
+                    "rokoko_version": "0.1.0",
+                }
+            )
+        )
+        row = self._report([])["telemetry"]
+        self.assertEqual(
+            [
+                row["classpath_load_ms"],
+                row["raw_fir_ms"],
+                row["resolve_ms"],
+                row["checkers_ms"],
+            ],
+            [11, 22, 33, 44],
+        )
+        self.assertEqual(row["rokoko_version"], "0.1.0")
+        # The handoff file lives in the action's temporary directory, never
+        # next to the declared output.
+        phase_out = pathlib.Path((self.dir / "phase_out").read_text())
+        self.assertEqual(phase_out.name, "phase.json")
+        self.assertNotEqual(phase_out.parent, self.output.parent)
+        self.assertFalse(phase_out.exists())
+
+    def test_telemetry_ignores_phase_values_that_are_not_integers(self):
+        (self.dir / "phase").write_text(
+            json.dumps({"resolve_ms": True, "checkers_ms": "7", "rokoko_version": 1})
+        )
+        row = self._report([])["telemetry"]
+        self.assertNotIn("resolve_ms", row)
+        self.assertNotIn("checkers_ms", row)
+        self.assertNotIn("rokoko_version", row)
+
+    def test_telemetry_without_phase_timings_has_no_phase_fields(self):
+        row = self._report([])["telemetry"]
+        for field in ("classpath_load_ms", "raw_fir_ms", "resolve_ms", "checkers_ms"):
+            self.assertNotIn(field, row)

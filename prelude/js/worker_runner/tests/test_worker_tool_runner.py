@@ -108,6 +108,29 @@ def run_batch(exit_codes):
         raise AssertionError("main() returned without exiting")
 
 
+class CrashingWorker:
+    """Stands in for a worker process that writes to its stderr file and exits before
+    the handshake."""
+
+    def __init__(self, stderr):
+        stderr.write("Error: Cannot find module 'x' { code: 'MODULE_NOT_FOUND' }\n")
+        stderr.flush()
+        stderr.buffer.write(b"\xff\n")
+        stderr.flush()
+        self.args = ["crashing-worker"]
+        self.stdin = io.BytesIO()
+        self.stdout = io.BytesIO()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def wait(self):
+        return 1
+
+
 class WorkerToolRunnerTest(unittest.TestCase):
     def test_a_failure_before_a_success_is_reported_with_its_output(self):
         exit_code, printed = run_batch([1, 0])
@@ -147,3 +170,38 @@ class WorkerToolRunnerTest(unittest.TestCase):
         self.assertEqual(
             expanded, ["yy", "yy", "fileval", "x/yy", "xB", "$ABC", "$AX", "$"]
         )
+
+    def test_a_handshake_failure_reports_the_whole_worker_stderr(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            batch_path = os.path.join(tmp_dir, "batch.json")
+            with open(batch_path, "w") as batch_file:
+                json.dump(
+                    {
+                        "version": worker_tool_runner.AGGREGATE_COMMAND_ARGS_VERSION,
+                        "commands": [{"command": "transform"}],
+                    },
+                    batch_file,
+                )
+            argv = [
+                "worker_tool_runner.py",
+                "--worker-tool",
+                "crashing-worker",
+                "--command-args-file",
+                batch_path,
+                "--command-args-file-range",
+                "0:1",
+            ]
+            printed = io.StringIO()
+            with (
+                mock.patch.object(sys, "argv", argv),
+                mock.patch(
+                    "subprocess.Popen",
+                    side_effect=lambda *args, stderr, **kwargs: CrashingWorker(stderr),
+                ),
+                contextlib.redirect_stdout(printed),
+                contextlib.redirect_stderr(printed),
+            ):
+                with self.assertRaises(SystemExit) as exit_request:
+                    worker_tool_runner.main()
+        self.assertEqual(exit_request.exception.code, 1)
+        self.assertIn("{ code: 'MODULE_NOT_FOUND' }", printed.getvalue())

@@ -34,6 +34,7 @@ import com.facebook.buck.util.Verbosity;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSortedSet;
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -66,6 +67,117 @@ public class KotlincStepTest {
             "-P",
             "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:source-only-abi-classpath="),
         options);
+  }
+
+  @Test
+  public void structuredOptionsPassTheTargetsOwnGeneratedClassRoots() {
+    ImmutableList<String> options =
+        KotlincStep.getKosabiApplicabilityPluginOptions(
+            "fbcode//example:target",
+            TEST_ROOT,
+            ImmutableList.of(path("ksp_classes"), path("abi/a.jar")),
+            ImmutableList.of(),
+            ImmutableList.of(path("ksp_classes"), path("kapt_classes")),
+            Optional.of(path("fbcode")));
+
+    assertEquals(
+        ImmutableList.of(
+            "-P",
+            "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:own-generated-class-roots="
+                + path("ksp_classes").getPath()
+                + File.pathSeparator
+                + path("kapt_classes").getPath()),
+        options.subList(options.size() - 2, options.size()));
+  }
+
+  @Test
+  public void structuredOptionsPassClasspathOriginsEntryForEntry() {
+    ImmutableList<String> options =
+        KotlincStep.getKosabiApplicabilityPluginOptions(
+            "fbcode//example:target",
+            TEST_ROOT,
+            ImmutableList.of(path("availability/0/a.jar"), path("sdk/android.jar")),
+            ImmutableList.of(path("abi/a.jar"), path("sdk/android.jar")),
+            Optional.of(path("fbcode")));
+
+    assertEquals(
+        ImmutableList.of(
+            "-P",
+            "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:source-only-abi-classpath-origins="
+                + path("abi/a.jar").getPath()
+                + File.pathSeparator
+                + path("sdk/android.jar").getPath()),
+        options.subList(options.size() - 2, options.size()));
+    assertThrows(
+        IllegalStateException.class,
+        () ->
+            KotlincStep.getKosabiApplicabilityPluginOptions(
+                "fbcode//example:target",
+                TEST_ROOT,
+                ImmutableList.of(path("availability/0/a.jar")),
+                ImmutableList.of(path("abi/a.jar"), path("abi/b.jar")),
+                Optional.of(path("fbcode"))));
+  }
+
+  @Test
+  public void stepPassesClasspathOriginsAndOwnGeneratedClassRootsToThePlugin() {
+    BuildTargetValue rule = mock(BuildTargetValue.class);
+    when(rule.isLibraryJar()).thenReturn(true);
+    when(rule.getFullyQualifiedName()).thenReturn("fbcode//example:target");
+    IsolatedExecutionContext context = mock(IsolatedExecutionContext.class);
+    when(context.getRuleCellRoot()).thenReturn(TEST_ROOT);
+    when(context.getVerbosity()).thenReturn(Verbosity.STANDARD_INFORMATION);
+    KotlincStep step =
+        new KotlincStep(
+            rule,
+            Paths.get("lib"),
+            ImmutableSortedSet.orderedBy(RelPath.comparator()).build(),
+            Paths.get("sources.list"),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            RelPath.get("reports"),
+            mock(Kotlinc.class),
+            ImmutableList.of(),
+            ImmutableList.of(),
+            mock(CompilerOutputPaths.class),
+            false,
+            RelPath.get("buck-out"),
+            ImmutableMap.of(
+                KosabiConfig.PROPERTY_KOSABI_APPLICABILITY_PLUGIN,
+                path("applicability.jar"),
+                KosabiConfig.PROPERTY_KOSABI_APPLICABILITY_CELL_ROOT,
+                path("fbcode")),
+            null,
+            ImmutableList.of(),
+            ImmutableList.of(path("availability/0/a.jar"), path("sdk/android.jar")),
+            ImmutableList.of(path("abi/a.jar"), path("sdk/android.jar")),
+            ImmutableList.of(path("ksp_classes")),
+            true,
+            ImmutableList.of(),
+            Optional.empty(),
+            KotlincMode.NonIncremental.INSTANCE,
+            mock(KotlinCDAnalytics.class),
+            mock(LanguageVersion.class),
+            true,
+            false,
+            "off",
+            ImmutableList.of(),
+            false);
+
+    ImmutableList<String> options = step.getOptions(context, ImmutableList.of());
+
+    assertTrue(
+        options.toString(),
+        options.contains(
+            "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:source-only-abi-classpath-origins="
+                + path("abi/a.jar").getPath()
+                + File.pathSeparator
+                + path("sdk/android.jar").getPath()));
+    assertTrue(
+        options.toString(),
+        options.contains(
+            "plugin:com.facebook.kotlin.compilerplugins.kosabiapplicability:own-generated-class-roots="
+                + path("ksp_classes").getPath()));
   }
 
   @Test
@@ -594,6 +706,8 @@ public class KotlincStepTest {
             ImmutableMap.of(
                 KosabiConfig.PROPERTY_KOSABI_JVM_ABI_GEN_K2_PLUGIN, path("k2-jvm-abi-gen.jar")),
             null,
+            ImmutableList.of(),
+            ImmutableList.of(),
             ImmutableList.of(),
             ImmutableList.of(),
             false,

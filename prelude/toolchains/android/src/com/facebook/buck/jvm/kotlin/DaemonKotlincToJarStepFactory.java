@@ -41,11 +41,13 @@ import com.facebook.buck.step.isolatedsteps.common.MakeCleanDirectoryIsolatedSte
 import com.facebook.buck.step.isolatedsteps.common.MkdirIsolatedStep;
 import com.facebook.buck.step.isolatedsteps.java.JarDirectoryStep;
 import com.facebook.infer.annotation.Nullsafe;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
 import org.jspecify.annotations.Nullable;
@@ -260,7 +262,17 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
               .addAll(kspClasspaths)
               .addAll(kaptClasspaths)
               .addAll(extraParams.getApplicabilityClasspath())
+              .addAll(extraParams.getExtraClassPaths())
               .build();
+      ImmutableList<AbsPath> applicabilityClasspathOrigins =
+          extraParams.getApplicabilityClasspathOrigins().isEmpty()
+              ? ImmutableList.of()
+              : ImmutableList.<AbsPath>builder()
+                  .addAll(kspClasspaths)
+                  .addAll(kaptClasspaths)
+                  .addAll(extraParams.getApplicabilityClasspathOrigins())
+                  .addAll(extraParams.getExtraClassPaths())
+                  .build();
 
       KotlinCStepsBuilder.prepareKotlinCompilation(
           buckOut,
@@ -290,6 +302,8 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
               .addAll(compilationClasspathBuilder.build())
               .build(),
           applicabilityClasspath,
+          applicabilityClasspathOrigins,
+          ownGeneratedClassRoots(annotationProcessorParams, kspClasspaths, kaptClasspaths),
           postKotlinCompilationFailureSteps,
           classpathSnapshots,
           kotlinCDAnalytics);
@@ -405,5 +419,31 @@ public class DaemonKotlincToJarStepFactory extends BaseCompileToJarStepFactory<K
             .collect(Collectors.toList()));
 
     return compilationClasspathBuilder;
+  }
+
+  /**
+   * The target's own KSP and KAPT class output directories whose classes the source-only ABI action
+   * also produces: those that only processors affecting the ABI write. A processor marked
+   * `does_not_affect_abi` does not run there, so a directory it writes to stays of unknown origin.
+   */
+  private static ImmutableList<AbsPath> ownGeneratedClassRoots(
+      JavacPluginParams annotationProcessorParams,
+      ImmutableList<AbsPath> kspClasspaths,
+      ImmutableList<AbsPath> kaptClasspaths) {
+    ImmutableList<ResolvedJavacPluginProperties> processors =
+        AnnotationProcessorUtils.getAnnotationProcessors(annotationProcessorParams);
+    ImmutableList.Builder<AbsPath> roots = ImmutableList.builder();
+    if (everyProcessorAffectsAbi(KspStepsBuilder.getKspAnnotationProcessors(processors))) {
+      roots.addAll(kspClasspaths);
+    }
+    if (everyProcessorAffectsAbi(KaptStepsBuilder.getKaptAnnotationProcessors(processors))) {
+      roots.addAll(kaptClasspaths);
+    }
+    return roots.build();
+  }
+
+  @VisibleForTesting
+  static boolean everyProcessorAffectsAbi(List<ResolvedJavacPluginProperties> processors) {
+    return processors.stream().noneMatch(ResolvedJavacPluginProperties::getDoesNotAffectAbi);
   }
 }

@@ -49,6 +49,7 @@ data class KotlinExtraParams(
     val shouldReclaimReadOnlyOutputs: Boolean = false,
     val sourceOnlyAbiKspOptions: ImmutableList<String> = ImmutableList.of(),
     val libraryKspOptions: ImmutableList<String> = ImmutableList.of(),
+    val applicabilityClasspathOrigins: ImmutableList<AbsPath> = ImmutableList.of(),
 ) : CompileToJarStepFactory.ExtraParams {
 
   val shouldActionRunIncrementally: Boolean = shouldKotlincRunIncrementally

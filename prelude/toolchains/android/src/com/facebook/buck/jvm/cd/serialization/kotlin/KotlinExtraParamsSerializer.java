@@ -102,6 +102,9 @@ public class KotlinExtraParamsSerializer {
         kotlinExtraParams.getShouldTrackIncrementalInputs(),
         kotlinExtraParams.getShouldReclaimReadOnlyOutputs(),
         ImmutableList.copyOf(kotlinExtraParams.getSourceOnlyAbiKspOptionsList()),
-        ImmutableList.copyOf(kotlinExtraParams.getLibraryKspOptionsList()));
+        ImmutableList.copyOf(kotlinExtraParams.getLibraryKspOptionsList()),
+        kotlinExtraParams.getApplicabilityClasspathOriginsList().stream()
+            .map(AbsPathSerializer::deserialize)
+            .collect(ImmutableList.toImmutableList()));
   }
 }

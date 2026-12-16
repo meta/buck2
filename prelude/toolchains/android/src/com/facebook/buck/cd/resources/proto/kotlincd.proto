@@ -70,6 +70,11 @@ message KotlinExtraParams {
   // from compileTimeClasspathPaths which contains the full dep set during
   // library builds.
   repeated string applicabilityClasspath = 31;
+  // The jars that the applicabilityClasspath entries stand for, in the same
+  // order, when those entries are availability jars. The applicability plugin
+  // matches the compiler's binary class files against these. Empty when the
+  // entries are the jars themselves.
+  repeated string applicabilityClasspathOrigins = 43;
   // Records only directly-referenced classes in Kosabi source-only ABI dep
   // files, recursing into supertypes for the target's own supertype chain.
   bool shouldKosabiUseShallowClassUsage = 32;

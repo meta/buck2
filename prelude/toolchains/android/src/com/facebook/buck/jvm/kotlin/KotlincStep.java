@@ -100,6 +100,11 @@ public class KotlincStep implements IsolatedStep {
   private final ImmutableList<AbsPath> compilationClasspath;
   // Reduced SO-ABI classpath for the applicability plugin (rfsoa + source_only_abi_deps only).
   private final ImmutableList<AbsPath> applicabilityClasspath;
+  // The jars that applicabilityClasspath stands for, in its order, when it holds availability jars;
+  // empty when it holds the jars themselves.
+  private final ImmutableList<AbsPath> applicabilityClasspathOrigins;
+  // The target's own KSP and KAPT class output directories on applicabilityClasspath.
+  private final ImmutableList<AbsPath> ownGeneratedClassRoots;
   private final boolean verifySourceOnlyAbiConstraints;
   private ImmutableList<IsolatedStep> postKotlinCompilationFailureSteps;
   private final Optional<AbsPath> depTrackerPath;
@@ -169,6 +174,8 @@ public class KotlincStep implements IsolatedStep {
       @Nullable String kosabiEarlyTerminationMessagePrefix,
       ImmutableList<AbsPath> compilationClasspath,
       ImmutableList<AbsPath> applicabilityClasspath,
+      ImmutableList<AbsPath> applicabilityClasspathOrigins,
+      ImmutableList<AbsPath> ownGeneratedClassRoots,
       boolean verifySourceOnlyAbiConstraints,
       ImmutableList<IsolatedStep> postKotlinCompilationFailureSteps,
       Optional<AbsPath> depTrackerPath,
@@ -198,6 +205,8 @@ public class KotlincStep implements IsolatedStep {
         kosabiEarlyTerminationMessagePrefix,
         compilationClasspath,
         applicabilityClasspath,
+        applicabilityClasspathOrigins,
+        ownGeneratedClassRoots,
         verifySourceOnlyAbiConstraints,
         postKotlinCompilationFailureSteps,
         depTrackerPath,
@@ -232,6 +241,8 @@ public class KotlincStep implements IsolatedStep {
       @Nullable String kosabiEarlyTerminationMessagePrefix,
       ImmutableList<AbsPath> compilationClasspath,
       ImmutableList<AbsPath> applicabilityClasspath,
+      ImmutableList<AbsPath> applicabilityClasspathOrigins,
+      ImmutableList<AbsPath> ownGeneratedClassRoots,
       boolean verifySourceOnlyAbiConstraints,
       ImmutableList<IsolatedStep> postKotlinCompilationFailureSteps,
       Optional<AbsPath> depTrackerPath,
@@ -271,6 +282,8 @@ public class KotlincStep implements IsolatedStep {
     this.kosabiEarlyTerminationMessagePrefix = kosabiEarlyTerminationMessagePrefix;
     this.compilationClasspath = compilationClasspath;
     this.applicabilityClasspath = applicabilityClasspath;
+    this.applicabilityClasspathOrigins = applicabilityClasspathOrigins;
+    this.ownGeneratedClassRoots = ownGeneratedClassRoots;
     this.verifySourceOnlyAbiConstraints = verifySourceOnlyAbiConstraints;
     this.postKotlinCompilationFailureSteps = postKotlinCompilationFailureSteps;
     this.depTrackerPath = depTrackerPath;
@@ -876,6 +889,8 @@ public class KotlincStep implements IsolatedStep {
             invokingRule.getFullyQualifiedName(),
             sourceRoot,
             applicabilityClasspath,
+            applicabilityClasspathOrigins,
+            ownGeneratedClassRoots,
             Optional.ofNullable(
                 resolvedKosabiPluginOptionPath.get(
                     KosabiConfig.PROPERTY_KOSABI_APPLICABILITY_CELL_ROOT))));
@@ -976,6 +991,33 @@ public class KotlincStep implements IsolatedStep {
       AbsPath sourceRoot,
       ImmutableList<AbsPath> classpath,
       Optional<AbsPath> cellRoot) {
+    return getKosabiApplicabilityPluginOptions(
+        targetLabel, sourceRoot, classpath, ImmutableList.of(), cellRoot);
+  }
+
+  @VisibleForTesting
+  static ImmutableList<String> getKosabiApplicabilityPluginOptions(
+      String targetLabel,
+      AbsPath sourceRoot,
+      ImmutableList<AbsPath> classpath,
+      ImmutableList<AbsPath> classpathOrigins,
+      Optional<AbsPath> cellRoot) {
+    return getKosabiApplicabilityPluginOptions(
+        targetLabel, sourceRoot, classpath, classpathOrigins, ImmutableList.of(), cellRoot);
+  }
+
+  @VisibleForTesting
+  static ImmutableList<String> getKosabiApplicabilityPluginOptions(
+      String targetLabel,
+      AbsPath sourceRoot,
+      ImmutableList<AbsPath> classpath,
+      ImmutableList<AbsPath> classpathOrigins,
+      ImmutableList<AbsPath> ownGeneratedClassRoots,
+      Optional<AbsPath> cellRoot) {
+    if (!classpathOrigins.isEmpty() && classpathOrigins.size() != classpath.size()) {
+      throw new IllegalStateException(
+          "Kosabi applicability classpath origins must match the classpath entry for entry");
+    }
     int cellSeparator = targetLabel.indexOf("//");
     if (cellSeparator <= 0) {
       throw new IllegalStateException(
@@ -1005,6 +1047,20 @@ public class KotlincStep implements IsolatedStep {
         "source-only-abi-classpath",
         Joiner.on(File.pathSeparator)
             .join(transform(classpath, path -> path.getPath().toString())));
+    if (!classpathOrigins.isEmpty()) {
+      addApplicabilityPluginOption(
+          builder,
+          "source-only-abi-classpath-origins",
+          Joiner.on(File.pathSeparator)
+              .join(transform(classpathOrigins, path -> path.getPath().toString())));
+    }
+    if (!ownGeneratedClassRoots.isEmpty()) {
+      addApplicabilityPluginOption(
+          builder,
+          "own-generated-class-roots",
+          Joiner.on(File.pathSeparator)
+              .join(transform(ownGeneratedClassRoots, path -> path.getPath().toString())));
+    }
     return builder.build();
   }
 

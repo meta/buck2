@@ -203,6 +203,7 @@ def create_jar_artifact_kotlincd(
     # available during source-only-abi generation (only deps with
     # required_for_source_only_abi=True or in source_only_abi_deps).
     source_only_abi_applicability_classpath = cmd_args()
+    source_only_abi_applicability_classpath_origins = []
     so_abi_deps = None
     if actual_abi_generation_mode == AbiGenerationMode("source_only"):
         so_abi_deps = get_source_only_abi_compiling_deps(actions, compiling_deps_tset, source_only_abi_deps)
@@ -212,11 +213,15 @@ def create_jar_artifact_kotlincd(
         if kotlin_toolchain.kosabi_availability_jars != None and should_kotlinc_run_incrementally:
             # The jars themselves are inputs that no dep file covers, so any change to them would rerun
             # this compile; the availability jars change only when what the checks read changes.
+            # The checks still match the compiler's binary class files against the jars themselves,
+            # so those go on the command too, in the same order, under the compile classpath's dep
+            # file tag: the checks read only their paths.
+            source_only_abi_applicability_classpath_origins = get_source_only_abi_jars(so_abi_deps, compiling_deps_tset, source_only_abi_deps)
             source_only_abi_applicability_classpath = _availability_jars(
                 actions,
                 actions_identifier,
                 kotlin_toolchain.kosabi_availability_jars,
-                get_source_only_abi_jars(so_abi_deps, compiling_deps_tset, source_only_abi_deps),
+                source_only_abi_applicability_classpath_origins,
             )
         else:
             source_only_abi_applicability_classpath = cmd_args(so_abi_deps.project_as_args("source_only_abi_jars"))
@@ -302,6 +307,8 @@ def create_jar_artifact_kotlincd(
             qualified_name = base_qualified_name(label),
             sampled_by_processor = kotlin_toolchain.sampled_library_ksp_options,
         ),
+        source_only_abi_applicability_classpath_origins = source_only_abi_applicability_classpath_origins,
+        classpath_jars_tag = library_classpath_jars_tag,
     )
 
     rokoko_library_outputs = None
@@ -624,6 +631,8 @@ def _encode_kotlin_extra_params(
     incremental_state_dir: Artifact | None,
     language_version: str,
     source_only_abi_applicability_classpath: cmd_args = cmd_args(),
+    source_only_abi_applicability_classpath_origins: list[Artifact] = [],
+    classpath_jars_tag: ArtifactTag | None = None,
     kosabi_jvm_abi_gen_options: list[str] = [],
     source_only_abi_ksp_options: list[str] = [],
     library_ksp_options: list[str] = [],
@@ -660,6 +669,12 @@ def _encode_kotlin_extra_params(
         optional_params["sourceOnlyAbiKspOptions"] = source_only_abi_ksp_options
     if library_ksp_options:
         optional_params["libraryKspOptions"] = library_ksp_options
+
+    # Only availability jars have origins; leaving the field out otherwise keeps every other
+    # compile command unchanged.
+    if source_only_abi_applicability_classpath_origins:
+        expect(classpath_jars_tag != None, "applicabilityClasspathOrigins requires classpath_jars_tag")
+        optional_params["applicabilityClasspathOrigins"] = classpath_jars_tag.tag_artifacts(cmd_args(source_only_abi_applicability_classpath_origins))
 
     return struct(
         extraClassPaths = bootclasspath_entries,

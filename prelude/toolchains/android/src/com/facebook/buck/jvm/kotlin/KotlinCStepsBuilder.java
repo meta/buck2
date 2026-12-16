@@ -55,6 +55,8 @@ public class KotlinCStepsBuilder {
       KosabiPluginOptions kosabiPluginOptions,
       ImmutableList<AbsPath> compilationClasspath,
       ImmutableList<AbsPath> applicabilityClasspath,
+      ImmutableList<AbsPath> applicabilityClasspathOrigins,
+      ImmutableList<AbsPath> ownGeneratedClassRoots,
       ImmutableList.Builder<IsolatedStep> postKotlinCompilationFailureSteps,
       ImmutableList<AbsPath> classpathSnapshots,
       KotlinCDAnalytics kotlinCDAnalytics) {
@@ -89,6 +91,8 @@ public class KotlinCStepsBuilder {
             extraParams.getKosabiJvmAbiGenEarlyTerminationMessagePrefix().orElse(null),
             compilationClasspath,
             applicabilityClasspath,
+            applicabilityClasspathOrigins,
+            ownGeneratedClassRoots,
             extraParams.getShouldVerifySourceOnlyAbiConstraints(),
             postKotlinCompilationFailureSteps.build(),
             extraParams.getDepTrackerPlugin(),

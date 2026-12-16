@@ -21,9 +21,32 @@ import os
 import re
 import sys
 from collections.abc import Iterable
-from xml.sax.saxutils import quoteattr
+from html import escape
 
 PACKAGE = re.compile(r"^\s*package\s+([A-Za-z_][\w.]*)", re.MULTILINE)
+
+
+def quoteattr(value: str) -> str:
+    r"""Quote an XML attribute, preserving the generator's existing output.
+
+    >>> quoteattr('a"b') == "'a\"b'"
+    True
+    >>> quoteattr("&<>\t\r\n") == '"&amp;&lt;&gt;&#9;&#13;&#10;"'
+    True
+    >>> quoteattr("a'\"b") == '"a\'&quot;b"'
+    True
+    """
+    value = (
+        escape(value, quote=False)
+        .replace("\n", "&#10;")
+        .replace("\r", "&#13;")
+        .replace("\t", "&#9;")
+    )
+    if '"' not in value:
+        return f'"{value}"'
+    if "'" not in value:
+        return f"'{value}'"
+    return '"' + value.replace('"', "&quot;") + '"'
 
 
 def package_of(path: str) -> str:

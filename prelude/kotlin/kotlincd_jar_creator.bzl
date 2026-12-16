@@ -863,15 +863,22 @@ def _kotlincd_small_action_jvm_args(
         ab_salt = "kotlincd_jit:",
     )
 
-def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
-    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to `_in_jit_ab_arm` (`kotlincd_jit:`).
-    # To recompute offline:
-    # `Math.floorMod(("rokoko_kosabi_v1:" + "cell//path:name").hashCode(), 100) < percent`.
+_ROKOKO_KOSABI_COHORT_SALT = "rokoko_kosabi_v1:"
+_ROKOKO_KOSABI_TIER1_SERVE_SALT = "rokoko_kosabi_tier1_serve_v1:"
+_ROKOKO_KOSABI_TIER2_SERVE_SALT = "rokoko_kosabi_tier2_serve_v1:"
+
+def _in_rokoko_kosabi_arm(qualified_name: str, percent: int, salt: str) -> bool:
     if percent <= 0:
         return False
     if percent >= 100:
         return True
-    return hash("rokoko_kosabi_v1:" + qualified_name.split("[")[0]) % 100 < percent
+    return hash(salt + qualified_name.split("[")[0]) % 100 < percent
+
+def _in_rokoko_kosabi_cohort_arm(qualified_name: str, percent: int) -> bool:
+    # The `rokoko_kosabi_v1:` salt keeps this split orthogonal to `_in_jit_ab_arm` (`kotlincd_jit:`).
+    # To recompute offline:
+    # `Math.floorMod(("rokoko_kosabi_v1:" + "cell//path:name").hashCode(), 100) < percent`.
+    return _in_rokoko_kosabi_arm(qualified_name, percent, _ROKOKO_KOSABI_COHORT_SALT)
 
 def _matches_rokoko_kosabi_target_or_prefix(
     label: Label,
@@ -923,6 +930,62 @@ def is_rokoko_kosabi_in_cohort(
     ):
         return False
     return _in_rokoko_kosabi_cohort_arm(qualified_name, kotlin_toolchain.rokoko_kosabi_target_percent)
+
+def _has_rokoko_kosabi_shadow_serving(kotlin_toolchain: KotlinToolchainInfo) -> bool:
+    return (
+        kotlin_toolchain.rokoko_kosabi_tier1_serve_percent > 0
+        or bool(kotlin_toolchain.rokoko_kosabi_tier1_serve_targets)
+        or kotlin_toolchain.rokoko_kosabi_tier2_serve_percent > 0
+        or bool(kotlin_toolchain.rokoko_kosabi_tier2_serve_targets)
+    )
+
+def is_rokoko_kosabi_tier_selected_for_serving(
+    label: Label,
+    tier: KosabiTier,
+    kotlin_toolchain: KotlinToolchainInfo,
+) -> bool:
+    """Per-tier serving selector overlay used when `[rokoko_kosabi] mode = shadow`.
+
+    Default-off (`0` percent and empty target/prefix lists) so unselected targets
+    keep byte-identical `kotlincd` shadow action keys.
+
+    Precedence per tier:
+    1. Explicit `serve_targets` matches unconditionally (even when `serve_percent == 0`).
+    2. Otherwise, if `serve_percent <= 0`, the target is not selected.
+    3. If `serve_prefixes` is non-empty, `serve_percent` applies across `serve_prefixes`.
+    4. Else if `serve_targets` is non-empty, non-allowlisted targets stay unselected
+       (preventing allowlists from leaking into inherited cohort targets).
+    5. Otherwise `serve_percent` inherits `[rokoko_kosabi] targets` / `target_prefixes`.
+    """
+    if tier == KosabiTier("tier1"):
+        serve_targets = kotlin_toolchain.rokoko_kosabi_tier1_serve_targets
+        serve_prefixes = kotlin_toolchain.rokoko_kosabi_tier1_serve_target_prefixes
+        serve_percent = kotlin_toolchain.rokoko_kosabi_tier1_serve_percent
+        salt = _ROKOKO_KOSABI_TIER1_SERVE_SALT
+    elif tier == KosabiTier("tier2_ksp2"):
+        serve_targets = kotlin_toolchain.rokoko_kosabi_tier2_serve_targets
+        serve_prefixes = kotlin_toolchain.rokoko_kosabi_tier2_serve_target_prefixes
+        serve_percent = kotlin_toolchain.rokoko_kosabi_tier2_serve_percent
+        salt = _ROKOKO_KOSABI_TIER2_SERVE_SALT
+    else:
+        return False
+
+    qualified_name = base_qualified_name(label)
+    if serve_targets and _matches_rokoko_kosabi_target_or_prefix(label, qualified_name, serve_targets, []):
+        return True
+    if serve_percent <= 0:
+        return False
+    if serve_prefixes:
+        scope_targets = []
+        scope_prefixes = serve_prefixes
+    elif serve_targets:
+        return False
+    else:
+        scope_targets = kotlin_toolchain.rokoko_kosabi_targets
+        scope_prefixes = kotlin_toolchain.rokoko_kosabi_target_prefixes
+    if not _matches_rokoko_kosabi_target_or_prefix(label, qualified_name, scope_targets, scope_prefixes):
+        return False
+    return _in_rokoko_kosabi_arm(qualified_name, serve_percent, salt)
 
 def is_rokoko_kosabi_cohort_eligible(
     label: Label,
@@ -1156,7 +1219,8 @@ def try_create_rokoko_kosabi_abi_jar(
 ) -> KosabiActionOutputs | None:
     if ctx == None or actual_abi_generation_mode != AbiGenerationMode("source_only"):
         return None
-    if kotlin_toolchain.rokoko_kosabi_mode not in ("fallback", "native", "ksp2_native", "ksp2_fallback"):
+    is_shadow_overlay = kotlin_toolchain.rokoko_kosabi_mode == "shadow" and _has_rokoko_kosabi_shadow_serving(kotlin_toolchain)
+    if not is_shadow_overlay and kotlin_toolchain.rokoko_kosabi_mode not in ("fallback", "native", "ksp2_native", "ksp2_fallback"):
         return None
     if debug_port != None or kotlin_toolchain.kotlincd_debug_port != None:
         return None
@@ -1164,10 +1228,9 @@ def try_create_rokoko_kosabi_abi_jar(
         return None
     if resources_map or plugin_params != None or not bootclasspath_entries:
         return None
-    if not is_rokoko_kosabi_in_cohort(label, kotlin_toolchain):
+    if not is_shadow_overlay and not is_rokoko_kosabi_in_cohort(label, kotlin_toolchain):
         return None
 
-    mode = parse_kosabi_mode(kotlin_toolchain.rokoko_kosabi_mode)
     tier = classify_kosabi_tier(
         srcs = srcs,
         annotation_processor_properties = annotation_processor_properties,
@@ -1176,10 +1239,19 @@ def try_create_rokoko_kosabi_abi_jar(
     )
     if tier == KosabiTier("ineligible"):
         return None
+
+    if is_shadow_overlay:
+        if not is_rokoko_kosabi_tier_selected_for_serving(label, tier, kotlin_toolchain):
+            return None
+        mode = KosabiMode("fallback") if tier == KosabiTier("tier1") else KosabiMode("ksp2_fallback")
+    else:
+        mode = parse_kosabi_mode(kotlin_toolchain.rokoko_kosabi_mode)
+
     if tier == KosabiTier("tier2_ksp2"):
-        # Tier 2 fallback stays fail-closed on `kotlincd` until standalone
-        # `stubgen_binary` is wired and proven on a real KSP processor fixture.
-        if mode == KosabiMode("ksp2_fallback"):
+        # Tier 2 serving (`mode=shadow` overlay or `ksp2_fallback`) stays fail-closed
+        # on `kotlincd` until standalone `stubgen_binary` is wired and proven on a
+        # real KSP processor fixture (kotlincd runs stubgen before KSP2).
+        if is_shadow_overlay or mode == KosabiMode("ksp2_fallback"):
             return None
         if (
             mode != KosabiMode("ksp2_native")
@@ -1259,6 +1331,7 @@ def try_create_rokoko_kosabi_abi_jar(
         fallback_cmd = fallback_cmd,
         fallback_env = fallback_env,
         fallback_dep_file_fingerprints = fallback_dep_file_fingerprints,
+        kosabi_timeout_ms = kotlin_toolchain.rokoko_kosabi_timeout_ms,
         additional_compiler_depth = additional_compiler_depth,
     )
 

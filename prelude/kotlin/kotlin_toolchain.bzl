@@ -94,6 +94,13 @@ KotlinToolchainInfo = provider(
         "rokoko_kosabi_target_percent": provider_field(int, default = 0),
         "rokoko_kosabi_target_prefixes": provider_field(list[str], default = []),
         "rokoko_kosabi_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier1_serve_percent": provider_field(int, default = 0),
+        "rokoko_kosabi_tier1_serve_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier1_serve_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier2_serve_percent": provider_field(int, default = 0),
+        "rokoko_kosabi_tier2_serve_target_prefixes": provider_field(list[str], default = []),
+        "rokoko_kosabi_tier2_serve_targets": provider_field(list[str], default = []),
+        "rokoko_kosabi_timeout_ms": provider_field(int, default = 0),
         "rokoko_stubgen_so": provider_field(typing.Any, default = None),
         # Optional sampled library KSP options (`processor -> (per_mille, options)`): given only to
         # targets whose deterministic label hash falls in `[0, per_mille)` mod 1000. Kept separate

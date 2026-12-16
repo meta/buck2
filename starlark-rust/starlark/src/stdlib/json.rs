@@ -260,7 +260,10 @@ pub(crate) fn json(globals: &mut GlobalsBuilder) {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use crate::assert::Assert;
+    use crate::wasm::is_wasm;
 
     #[test]
     fn test_json_encode() {
@@ -276,20 +279,27 @@ mod tests {
 
     #[test]
     fn test_json_encode_deeply_nested() {
+        // Keep the stack bounded so this tests the guard, not the test runner's stack size.
+        if !is_wasm() {
+            thread::Builder::new()
+                .stack_size(1024 * 1024)
+                .spawn(|| {
+                    let a = Assert::new();
+                    a.fail(
+                        "def f():\n    x = []\n    for _ in range(10000):\n        x = [x]\n    return json.encode(x)\nf()",
+                        "nested too deeply",
+                    );
+                    a.fail(
+                        "def f():\n    x = {}\n    for _ in range(10000):\n        x = {'a': x}\n    return json.encode(x)\nf()",
+                        "nested too deeply",
+                    );
+                })
+                .expect("spawn JSON stack guard test")
+                .join()
+                .expect("JSON stack guard test failed");
+        }
+
         let a = Assert::new();
-
-        // Deeply nested values are rejected rather than overflowing the native stack. How deep we
-        // get before that depends on how much stack is left, so this uses a value deep enough to
-        // be rejected on any stack we might run on.
-        a.fail(
-            "def f():\n    x = []\n    for _ in range(10000):\n        x = [x]\n    return json.encode(x)\nf()",
-            "nested too deeply",
-        );
-        a.fail(
-            "def f():\n    x = {}\n    for _ in range(10000):\n        x = {'a': x}\n    return json.encode(x)\nf()",
-            "nested too deeply",
-        );
-
         // Ordinary nesting is unaffected.
         a.eq(
             "'%s0%s' % ('[' * 50, ']' * 50)",

@@ -17,7 +17,6 @@
 use std::mem;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -171,9 +170,8 @@ pub(crate) async fn end_logs(deadline: tokio::time::Instant) {
 /// What the two ends of the queue of events to write share.
 struct Queue {
     queued_bytes: AtomicUsize,
-    /// Set once more than `large_queue_bytes` have waited to be written, for the writer to
-    /// report.
-    large: AtomicBool,
+    /// The most that `queued_bytes` has been.
+    peak_queued_bytes: AtomicUsize,
     /// How many bytes of the log, compressed, are in its file.
     written_bytes: Arc<AtomicU64>,
 }
@@ -182,13 +180,14 @@ struct Queue {
 pub(crate) struct DaemonEventLogSender {
     events: UnboundedSender<Queued>,
     queue: Arc<Queue>,
-    large_queue_bytes: usize,
 }
 
 /// The events of a command that are to be written to the daemon's event log.
 pub(crate) struct DaemonEventLogEvents {
     events: UnboundedReceiver<Queued>,
     queue: Arc<Queue>,
+    /// The writer reports it once more than this many bytes have waited to be written.
+    large_queue_bytes: usize,
     /// When the queue was made, which is before the command's first event. It is the start
     /// time in the log's header.
     started: SystemTime,
@@ -228,18 +227,18 @@ fn queue(
     let (send, recv) = tokio::sync::mpsc::unbounded_channel();
     let queue = Arc::new(Queue {
         queued_bytes: AtomicUsize::new(0),
-        large: AtomicBool::new(false),
+        peak_queued_bytes: AtomicUsize::new(0),
         written_bytes: Arc::new(AtomicU64::new(0)),
     });
     (
         DaemonEventLogSender {
             events: send,
             queue: queue.dupe(),
-            large_queue_bytes,
         },
         DaemonEventLogEvents {
             events: recv,
             queue,
+            large_queue_bytes,
             started: SystemTime::now(),
             soft_errors,
         },
@@ -274,11 +273,10 @@ impl DaemonEventLogSender {
             return;
         };
         let bytes = queued.bytes();
-        if self.queue.queued_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes
-            > self.large_queue_bytes
-        {
-            self.queue.large.store(true, Ordering::Relaxed);
-        }
+        let queued_bytes = self.queue.queued_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.queue
+            .peak_queued_bytes
+            .fetch_max(queued_bytes, Ordering::Relaxed);
         let _ignored = self.events.send(queued);
     }
 }
@@ -390,6 +388,11 @@ impl DaemonEventLogEvents {
             path,
             recompressed_for_upload,
         })
+    }
+
+    /// Whether more than `large_queue_bytes` have waited at one time to be written.
+    fn is_queue_large(&self) -> bool {
+        self.queue.peak_queued_bytes.load(Ordering::Relaxed) > self.large_queue_bytes
     }
 
     /// Waits for what is queued and appends it to `batch`. Returns false once no more can be
@@ -586,7 +589,7 @@ async fn write_events(mut writer: Writer, mut events: DaemonEventLogEvents, _act
             _ = flush.tick() => {
                 writer.write_shutdown().await;
                 writer.write(&[], true).await;
-                if !reported_large_queue && events.queue.large.load(Ordering::Relaxed) {
+                if !reported_large_queue && events.is_queue_large() {
                     reported_large_queue = true;
                     report_large_queue(&events.soft_errors);
                 }
@@ -976,10 +979,10 @@ mod tests {
         let (sink, mut events, _client) = sink(2);
         sink.send(event("a"));
         sink.send(event("b"));
-        assert!(!events.queue.large.load(Ordering::Relaxed));
+        assert!(!events.is_queue_large());
 
         sink.send(event("c"));
-        assert!(events.queue.large.load(Ordering::Relaxed));
+        assert!(events.is_queue_large());
         assert_eq!(queued(&mut events).await, ["a", "b", "c"]);
     }
 
@@ -994,6 +997,6 @@ mod tests {
         sink.send(event("c"));
         sink.send(event("d"));
         assert_eq!(queued(&mut events).await, ["c", "d"]);
-        assert!(!events.queue.large.load(Ordering::Relaxed));
+        assert!(!events.is_queue_large());
     }
 }

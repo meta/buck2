@@ -444,6 +444,31 @@ def create_jar_artifact_kotlincd(
             rokoko_kosabi_bin = rokoko_kosabi_bin,
         )
 
+        fallback_abi_kotlin_extra_params_builder = (
+            partial(
+                _encode_kotlin_extra_params,
+                kotlin_toolchain = kotlin_toolchain,
+                kotlin_compiler_plugins = abi_affecting_plugins(kotlin_compiler_plugins),
+                extra_kotlinc_arguments = extra_kotlinc_arguments,
+                bootclasspath_entries = bootclasspath_entries,
+                bootclasspath_snapshot_entries = bootclasspath_snapshot_entries,
+                friend_paths = source_only_friend_abis,
+                target_level = target_level,
+                should_use_jvm_abi_gen = should_use_jvm_abi_gen,
+                kosabi_applicability_cell_root = None,
+                should_kotlinc_run_incrementally = False,
+                incremental_state_dir = None,
+                language_version = language_version,
+                source_only_abi_applicability_classpath = cmd_args(),
+                kosabi_jvm_abi_gen_options = kotlin_toolchain.kosabi_jvm_abi_gen_options
+                + _kosabi_member_order_options(kotlin_toolchain, extra_kotlinc_arguments),
+                source_only_abi_ksp_options = _ksp_options(kotlin_toolchain.source_only_abi_ksp_options, annotation_processor_properties),
+                rokoko_kosabi_bin = None,
+            )
+            if rokoko_kosabi_bin != None
+            else abi_kotlin_extra_params_builder
+        )
+
         additional_compiler_depth = max_compiler_depth([friend_abi_compiler_depths[abi] for abi in source_only_friend_abis])
         kosabi_outputs = try_create_rokoko_kosabi_abi_jar(
             ctx = ctx,
@@ -468,7 +493,7 @@ def create_jar_artifact_kotlincd(
             so_abi_deps = so_abi_deps,
             additional_compiler_depth = additional_compiler_depth,
             command_builder = command_builder,
-            abi_kotlin_extra_params_builder = abi_kotlin_extra_params_builder,
+            abi_kotlin_extra_params_builder = fallback_abi_kotlin_extra_params_builder,
             debug_port = debug_port,
         )
 
@@ -958,9 +983,11 @@ def build_rokoko_kosabi_extra_args(
             continue
         args.append(raw_arg)
 
-    enable_compose_emulation = _has_compose_compiler_plugin(kotlin_compiler_plugins)
-    if enable_compose_emulation:
-        args.extend(["-P", "plugin:com.facebook.k2.jvm.abi.gen:enableComposeAbiEmulation=true"])
+    # `rokoko-kosabi` derives Compose ABI emulation automatically from the
+    # `-Xplugin=` Compose JAR path (`compose.rs:buck_enables_compose_emulation`);
+    # also passing `enableComposeAbiEmulation=true` triggers a repeated-option
+    # refusal (`RokokoKosabiShadowRunner.java:708-756`).
+    has_compose_plugin = _has_compose_compiler_plugin(kotlin_compiler_plugins)
 
     abi_gen_options = []
     if kotlin_toolchain.kosabi_shallow_class_usage:
@@ -980,7 +1007,7 @@ def build_rokoko_kosabi_extra_args(
         name = option.split("=", 1)[0]
         if name in _EXCLUDED_KOSABI_ABI_GEN_OPTIONS:
             continue
-        if enable_compose_emulation and name == "enableComposeAbiEmulation":
+        if has_compose_plugin and name == "enableComposeAbiEmulation":
             continue
         args.extend(["-P", prefix + option])
 
@@ -1052,11 +1079,21 @@ def _build_kotlincd_fallback_cmd(
         post_build_params["depFile"] = fallback_dep_file.as_output()
 
     proto = declare_prefixed_output(actions, source_only_abi_identifier, "jar_command.proto.json", has_content_based_path = True)
-    proto_for_args = actions.write_json(
-        proto,
-        struct(buildCommand = encoded_command, postBuildParams = post_build_params),
-        with_inputs = True,
-    )
+    fallback_dep_file_fingerprints = []
+    if fallback_dep_file != None and fallback_classpath_jars_tag != None:
+        proto, proto_fp = actions.write_json(
+            proto,
+            struct(buildCommand = encoded_command, postBuildParams = post_build_params),
+            dep_files_fingerprint_using_canonical_paths = True,
+        )
+        proto_for_args = fallback_classpath_jars_tag.tag_artifacts(proto)
+        fallback_dep_file_fingerprints.append(proto_fp)
+    else:
+        proto_for_args = actions.write_json(
+            proto,
+            struct(buildCommand = encoded_command, postBuildParams = post_build_params),
+            with_inputs = True,
+        )
 
     compiler = kotlin_toolchain.kotlincd[DefaultInfo].default_outputs[0]
     exe, _ = prepare_cd_exe(
@@ -1088,6 +1125,7 @@ def _build_kotlincd_fallback_cmd(
         fallback_classpath_jars_tag,
         fallback_cmd,
         fallback_env,
+        fallback_dep_file_fingerprints,
     )
 
 def try_create_rokoko_kosabi_abi_jar(
@@ -1118,7 +1156,9 @@ def try_create_rokoko_kosabi_abi_jar(
 ) -> KosabiActionOutputs | None:
     if ctx == None or actual_abi_generation_mode != AbiGenerationMode("source_only"):
         return None
-    if kotlin_toolchain.rokoko_kosabi_mode not in ("fallback", "native", "ksp2_native"):
+    if kotlin_toolchain.rokoko_kosabi_mode not in ("fallback", "native", "ksp2_native", "ksp2_fallback"):
+        return None
+    if debug_port != None or kotlin_toolchain.kotlincd_debug_port != None:
         return None
     if kotlin_toolchain.rokoko_kosabi_bin == None or kotlin_toolchain.rokoko_kosabi_runner == None:
         return None
@@ -1137,6 +1177,10 @@ def try_create_rokoko_kosabi_abi_jar(
     if tier == KosabiTier("ineligible"):
         return None
     if tier == KosabiTier("tier2_ksp2"):
+        # Tier 2 fallback stays fail-closed on `kotlincd` until standalone
+        # `stubgen_binary` is wired and proven on a real KSP processor fixture.
+        if mode == KosabiMode("ksp2_fallback"):
+            return None
         if (
             mode != KosabiMode("ksp2_native")
             or kotlin_toolchain.rokoko_kosabi_ksp2_launcher_runtime == None
@@ -1155,8 +1199,9 @@ def try_create_rokoko_kosabi_abi_jar(
     classpath_jars_tag = None
     fallback_cmd = None
     fallback_env = None
-    if mode == KosabiMode("fallback") and tier == KosabiTier("tier1"):
-        output_jar, output_dir, dep_file, classpath_jars_tag, fallback_cmd, fallback_env = _build_kotlincd_fallback_cmd(
+    fallback_dep_file_fingerprints = []
+    if (mode == KosabiMode("fallback") and tier == KosabiTier("tier1")) or mode == KosabiMode("ksp2_fallback"):
+        output_jar, output_dir, dep_file, classpath_jars_tag, fallback_cmd, fallback_env, fallback_dep_file_fingerprints = _build_kotlincd_fallback_cmd(
             actions = actions,
             source_only_abi_identifier = source_only_abi_identifier,
             label = label,
@@ -1193,6 +1238,7 @@ def try_create_rokoko_kosabi_abi_jar(
         jvm_default_mode = None,
         ksp2_jvm_default_mode = ksp2_jvm_default_mode(extra_kotlinc_arguments),
         kotlinc_version = kotlin_toolchain.kotlin_version,
+        certify_language_version_2_4 = bool(kotlin_toolchain.kotlin_version and kotlin_toolchain.kotlin_version.startswith("2.4.")),
         extra_kosabi_args = build_rokoko_kosabi_extra_args(
             kotlin_toolchain = kotlin_toolchain,
             kotlin_compiler_plugins = kotlin_compiler_plugins,
@@ -1203,6 +1249,7 @@ def try_create_rokoko_kosabi_abi_jar(
         identifier = source_only_abi_identifier,
         track_class_usage = effective_track_class_usage,
         track_class_usage_plugin = kotlin_toolchain.track_class_usage_plugin,
+        use_abi_dirs = kotlin_toolchain.dep_files == DepFiles("per_class"),
         emit_abi_as_dir = True,
         uses_content_based_paths = True,
         output_jar = output_jar,
@@ -1211,6 +1258,7 @@ def try_create_rokoko_kosabi_abi_jar(
         classpath_jars_tag = classpath_jars_tag,
         fallback_cmd = fallback_cmd,
         fallback_env = fallback_env,
+        fallback_dep_file_fingerprints = fallback_dep_file_fingerprints,
         additional_compiler_depth = additional_compiler_depth,
     )
 

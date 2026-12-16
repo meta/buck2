@@ -168,6 +168,8 @@ CxxRuleConstructorParams = record(
     # Additional information used to preprocess every unit of translation in the rule.
     extra_preprocessors = field(list[CPreprocessor], []),
     extra_preprocessors_info = field(list[CPreprocessorInfo], []),
+    # Private preprocessor inputs not exposed through the test-private provider or header-map subtarget.
+    extra_owner_preprocessors = field(list[CPreprocessor], []),
     # Additional preprocessor info to export to other rules.
     extra_exported_preprocessors = field(list[CPreprocessor], []),
     # Additional information used to link every object produced by the rule,

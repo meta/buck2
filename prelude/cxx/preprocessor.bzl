@@ -436,8 +436,9 @@ def cxx_private_preprocessor_info(
     extra_preprocessors: list[CPreprocessor] = [],
     non_exported_deps: list[Dependency] = [],
     is_test: bool = False,
+    header_map_name: str = "buck-private-headers",
 ) -> (CPreprocessor, list[CPreprocessor]):
-    private_preprocessor = _cxx_private_preprocessor_info(ctx, headers_layout, raw_headers, extra_preprocessors)
+    private_preprocessor = _cxx_private_preprocessor_info(ctx, headers_layout, raw_headers, extra_preprocessors, header_map_name)
 
     test_preprocessors = []
     if is_test:
@@ -449,7 +450,11 @@ def cxx_private_preprocessor_info(
     return (private_preprocessor, test_preprocessors)
 
 def _cxx_private_preprocessor_info(
-    ctx: AnalysisContext, headers_layout: CxxHeadersLayout, raw_headers: list[Artifact], extra_preprocessors: list[CPreprocessor]
+    ctx: AnalysisContext,
+    headers_layout: CxxHeadersLayout,
+    raw_headers: list[Artifact],
+    extra_preprocessors: list[CPreprocessor],
+    header_map_name: str,
 ) -> CPreprocessor:
     """
     This rule's preprocessor info which is only applied to the compilation of
@@ -505,7 +510,7 @@ def _cxx_private_preprocessor_info(
     else:
         include_dirs.extend([ctx.label.path.add(x) for x in ctx.attrs.include_directories])
 
-    args = _get_private_preprocessor_args(ctx, header_map, compiler_type, all_raw_headers)
+    args = _get_private_preprocessor_args(ctx, header_map, compiler_type, all_raw_headers, header_map_name)
 
     # The remaining CPreprocessor fields use their defaults below, so these
     # checks cover every field in the record.
@@ -521,7 +526,7 @@ def _cxx_private_preprocessor_info(
     )
 
 def _get_private_preprocessor_args(
-    ctx: AnalysisContext, headers: dict[str, Artifact], compiler_type: str, all_raw_headers: list[Artifact]
+    ctx: AnalysisContext, headers: dict[str, Artifact], compiler_type: str, all_raw_headers: list[Artifact], header_map_name: str
 ) -> CPreprocessorArgs:
     # Create private header tree and propagate via args.
     args = get_target_sdk_version_flags(ctx)
@@ -534,7 +539,7 @@ def _get_private_preprocessor_args(
         ctx.actions,
         cxx_toolchain_info,
         headers,
-        "buck-private-headers",
+        header_map_name,
         header_mode = header_mode,
         allow_cache_upload = allow_cache_upload,
         uses_content_based_paths = True,

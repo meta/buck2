@@ -697,6 +697,10 @@ apple_library = prelude_rule(
                     "config//build_mode/constraints:distributed-thin-lto[enabled]": True,
                 })
             ),
+            "enable_internal_swift_objc_header": attrs.bool(
+                default = False,
+                doc = "For mixed Swift/Objective-C WMO libraries, expose public and internal declarations through `<Module>-Swift-Internal.h` in the owning Objective-C sources and Clang-only private headers. Use it instead of the public `<Module>-Swift.h` in a translation unit. Neither generated header may be imported by the target's internal bridging header, directly or transitively.",
+            ),
             "enable_library_evolution": attrs.option(attrs.bool(), default = None),
             "exported_lang_preprocessor_flags": attrs.dict(key = attrs.enum(CxxSourceType), value = attrs.list(attrs.arg()), sorted = False, default = {}),
             "exported_post_linker_flags": attrs.list(attrs.arg(), default = []),

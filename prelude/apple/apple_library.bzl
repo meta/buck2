@@ -81,11 +81,7 @@ load(
     "CxxSrcWithFlags",  # @unused Used as a type
     "get_srcs_with_flags",
 )
-load(
-    "@prelude//cxx:cxx_toolchain_types.bzl",
-    "CxxToolchainInfo",  # @unused Used as type
-    "LinkerType",
-)
+load("@prelude//cxx:cxx_toolchain_types.bzl", "CxxToolchainInfo", "LinkerType")
 load(
     "@prelude//cxx:cxx_types.bzl",
     "CxxRuleAdditionalParams",
@@ -95,7 +91,7 @@ load(
     "xcode_data_enabled",
 )
 load("@prelude//cxx:cxx_utility.bzl", "cxx_attrs_get_allow_cache_upload")
-load("@prelude//cxx:headers.bzl", "cxx_attr_exported_headers", "cxx_attr_headers_list")
+load("@prelude//cxx:headers.bzl", "CHeader", "cxx_attr_exported_headers", "cxx_attr_headers_list")
 load("@prelude//cxx:link.bzl", "cxx_link_shared_library")
 load(
     "@prelude//cxx:link_groups.bzl",
@@ -507,6 +503,7 @@ def apple_library_rule_constructor_params_and_swift_providers(
                     mockingbird_gen_sources.append(src)
 
     cxx_srcs, swift_srcs = _filter_swift_srcs(ctx, mockingbird_gen_sources)
+    emit_internal_swift_objc_header = getattr(ctx.attrs, "enable_internal_swift_objc_header", False)
 
     header_layout = get_apple_cxx_headers_layout(ctx)
     exported_hdrs = cxx_attr_exported_headers(ctx, header_layout)
@@ -543,8 +540,25 @@ def apple_library_rule_constructor_params_and_swift_providers(
         framework_search_paths_flags,
         params.extra_swift_compiler_flags,
         is_test_target = is_test_target,
+        emit_internal_objc_header = emit_internal_swift_objc_header,
     )
     swift_compile = swift_compile_result.swift_compilation
+    owner_preprocessors = []
+    # Only the owner's Clang sources and their nested includes get this lookup entry.
+    if swift_compile and swift_compile.internal_swift_header:
+        header = swift_compile.internal_swift_header
+        owner_preprocessors.append(
+            CPreprocessor(
+                headers = [
+                    CHeader(
+                        artifact = header,
+                        name = header.basename,
+                        namespace = "",
+                        named = False,
+                    )
+                ]
+            )
+        )
     objc_swift_interface = swift_compile_result.objc_swift_interface
     swift_object_files = swift_compile.object_files if swift_compile else []
 
@@ -720,6 +734,7 @@ def apple_library_rule_constructor_params_and_swift_providers(
         extra_link_input = swift_object_files,
         extra_link_input_has_external_debug_info = True,
         extra_preprocessors = [swift_pre, modular_pre],
+        extra_owner_preprocessors = owner_preprocessors,
         extra_exported_preprocessors = filter(None, [exported_pre]),
         srcs = cxx_srcs,
         target_stats_cycle_mode = "file",

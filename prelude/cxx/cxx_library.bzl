@@ -503,7 +503,18 @@ def cxx_library_parameterized(ctx: AnalysisContext, impl_params: CxxRuleConstruc
         impl_params.headers_layout,
         extra_preprocessors = impl_params.extra_exported_preprocessors,
     )
-    own_preprocessors = [own_non_exported_preprocessor_info, own_exported_preprocessor_info] + test_preprocessor_infos
+    # Named tests, including their Swift bridge PCH, use the ordinary private
+    # lookup map via CPreprocessorForTestsInfo. Keep owner-only entries separate.
+    owner_preprocessor_info = own_non_exported_preprocessor_info
+    if impl_params.extra_owner_preprocessors:
+        owner_preprocessor_info, _ = cxx_private_preprocessor_info(
+            ctx = ctx,
+            raw_headers = ctx.attrs.raw_headers,
+            headers_layout = impl_params.headers_layout,
+            extra_preprocessors = impl_params.extra_preprocessors + impl_params.extra_owner_preprocessors,
+            header_map_name = "buck-owner-headers",
+        )
+    own_preprocessors = [owner_preprocessor_info, own_exported_preprocessor_info] + test_preprocessor_infos
     own_exported_preprocessors = [own_exported_preprocessor_info]
 
     # Add framework search paths to exported preprocessors if frameworks attribute is set.

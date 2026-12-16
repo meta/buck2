@@ -374,7 +374,7 @@ embed_derive = { path = "gazebo/embed_derive" }
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"
 equivalent = "1.0.3"
-erased-serde = "0.4.11"
+erased-serde = "0.4.12"
 faccess = "0.2.4"
 fancy-regex = "0.21.0"
 fbinit = "0.2"

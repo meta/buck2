@@ -50,6 +50,7 @@ RIOT_USE_CASES = [
     "wearables-human-lease",
     "wearables-mqb",
     "wearables-other",
+    "xrtech-diff",
 ]
 SUPPORTED_POOLS = ["EUREKA_POOL", "HOLLYWOOD_POOL", "STAGE_DELPHI_POOL", "PANTHER_POOL", "SEACLIFF_POOL"]
 SUPPORTED_PLATFORMS = ["riot", "android-emulator", "rl-emulator"]

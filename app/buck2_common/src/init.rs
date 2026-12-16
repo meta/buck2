@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn test_startup_config_serialization() -> buck2_error::Result<()> {
         let settings = resolve_setting_flags(vec![table(
-            "[agent_materialization]\nenabled = true\n[analysis]\nrecord_requested_anon_targets = false",
+            "[agent_materialization]\nenabled = true\n[hydration]\npage_out_on_idle = false",
         )])?;
         let mut config =
             DaemonStartupConfig::new(&LegacyBuckConfig::empty(), &settings.daemon, false)?;
@@ -723,7 +723,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&serialized)?;
         assert_eq!(json["daemon_buster"], "test");
         assert_eq!(
-            json["buck_settings"]["analysis"]["record_requested_anon_targets"],
+            json["buck_settings"]["hydration"]["page_out_on_idle"],
             false
         );
         assert!(json["buck_settings"].get("agent_materialization").is_none());

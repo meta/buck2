@@ -409,7 +409,7 @@ mod tests {
             r#"{"agent_interactive":{"enabled":true},"hydration":{"enable_paging":true},"log_download":{"log_url":"old\nvalue","log_use_manifold":true}}"#,
         ).unwrap();
         let current: BuckSettings = serde_json::from_str(
-            r#"{"agent_materialization":{"enabled":false},"analysis":{"record_requested_anon_targets":false},"log_download":{"log_url":"new\"value","log_use_manifold":true}}"#,
+            r#"{"agent_materialization":{"enabled":false},"digest":{"source_algorithm":"SHA1"},"log_download":{"log_url":"new\"value","log_use_manifold":true}}"#,
         ).unwrap();
 
         let changes = current.daemon.changes_from(&previous.daemon);
@@ -417,9 +417,9 @@ mod tests {
             changes,
             vec![
                 BuckSettingChange {
-                    key: "analysis.record_requested_anon_targets".to_owned(),
+                    key: "digest.source_algorithm".to_owned(),
                     old_value: Value::Null,
-                    new_value: Value::Bool(false),
+                    new_value: Value::String("SHA1".to_owned()),
                 },
                 BuckSettingChange {
                     key: "hydration.enable_paging".to_owned(),
@@ -462,7 +462,7 @@ mod tests {
             let request = serde_json::to_string(&current.invocation)?;
             let values: Value = serde_json::from_str(&request)?;
             assert_eq!(values[section][name], true);
-            assert!(values.get("analysis").is_none());
+            assert!(values.get("hydration").is_none());
             assert!(values.get("log_download").is_none());
             assert_eq!(
                 InvocationBuckSettings::from_request(Some(&request))?,
@@ -492,10 +492,10 @@ mod tests {
     #[test]
     fn test_flat_settings_roundtrip() -> buck2_error::Result<()> {
         let settings: BuckSettings = serde_json::from_str(
-            r#"{"agent_materialization":{"enabled":true},"analysis":{"record_requested_anon_targets":false},"log_download":{"log_url":"https://example.com/"}}"#,
+            r#"{"agent_materialization":{"enabled":true},"hydration":{"page_out_on_idle":true},"log_download":{"log_url":"https://example.com/"}}"#,
         )?;
         assert!(settings.invocation.agent_materialization.enabled());
-        assert!(!settings.daemon.analysis.record_requested_anon_targets());
+        assert!(settings.daemon.hydration.page_out_on_idle());
         assert_eq!(
             settings
                 .daemon
@@ -507,7 +507,7 @@ mod tests {
         let serialized = serde_json::to_value(&settings)?;
         // The flat form has no scope groups: `daemon` here is the section of
         // that name.
-        assert!(serialized["daemon"].get("analysis").is_none());
+        assert!(serialized["daemon"].get("hydration").is_none());
         assert_eq!(serialized["daemon"]["buster"], Value::Null);
         assert!(serialized.get("invocation").is_none());
         assert_eq!(serialized["agent_materialization"]["enabled"], true);
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn test_invocation_sections_roundtrip() -> buck2_error::Result<()> {
         let client: BuckSettings = serde_json::from_str(
-            r#"{"agent_materialization":{"enabled":false},"agent_interactive":{"enabled":true,"killall_enabled":true},"analysis":{"record_requested_anon_targets":false}}"#,
+            r#"{"agent_materialization":{"enabled":false},"agent_interactive":{"enabled":true,"killall_enabled":true},"hydration":{"page_out_on_idle":true}}"#,
         )?;
         let request = serde_json::to_string(&client.invocation)?;
         let values: serde_json::Map<String, Value> = serde_json::from_str(&request)?;
@@ -579,7 +579,7 @@ mod tests {
             "not json",
             r#"{"agent_materialization":{"enabled":"true"}}"#,
             r#"{"unknown_section":{"enabled":true}}"#,
-            r#"{"analysis":{"record_requested_anon_targets":true}}"#,
+            r#"{"hydration":{"page_out_on_idle":true}}"#,
         ] {
             let error = InvocationBuckSettings::from_request(Some(request)).unwrap_err();
             assert!(format!("{error:#}").contains("Invalid invocation Buck Settings"));

@@ -2722,7 +2722,7 @@ mod tests {
     #[test]
     fn test_buck_settings_mismatch() {
         for settings in [
-            r#"{"analysis":{"record_requested_anon_targets":false}}"#,
+            r#"{"digest":{"source_algorithm":"SHA1"}}"#,
             r#"{"hydration":{"enable_paging":true}}"#,
             r#"{"log_download":{"log_url":"https://example.com/"}}"#,
             r#"{"package_visibility":{"default_intersection":"enforce"}}"#,

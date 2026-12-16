@@ -43,7 +43,7 @@ fn entries(report: &Value) -> BTreeMap<String, &Value> {
 async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()> {
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
-        "[analysis]\nrecord_requested_anon_targets = false\n",
+        "[hydration]\npage_out_min_free_disk_gb = 50\n",
     )?;
     let repo_local = buck.cwd().join(".bucksettings.local.toml");
     std::fs::write(
@@ -82,10 +82,10 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
     assert!(layers.contains(&(&json!("command_line"), &json!(true))));
 
     let entries = entries(&report);
-    let anon = entries["analysis.record_requested_anon_targets"];
-    assert_eq!(anon["value"], false);
-    assert_eq!(anon["origin"]["kind"], "repository");
-    assert_eq!(anon["internal_default"], true);
+    let free_disk = entries["hydration.page_out_min_free_disk_gb"];
+    assert_eq!(free_disk["value"], 50);
+    assert_eq!(free_disk["origin"]["kind"], "repository");
+    assert_eq!(free_disk["internal_default"], 100);
 
     let log_url = entries["log_download.log_url"];
     assert_eq!(log_url["value"], "https://repo-local/");
@@ -140,17 +140,13 @@ async fn test_report_names_values_and_origins(buck: &Buck) -> anyhow::Result<()>
 async fn test_text_report(buck: &Buck) -> anyhow::Result<()> {
     std::fs::write(
         buck.cwd().join(".bucksettings.toml"),
-        "[analysis]\nrecord_requested_anon_targets = false\n",
+        "[hydration]\npage_out_min_free_disk_gb = 50\n",
     )?;
     let result = buck.audit(&["settings", "--detailed"]).await?;
     assert!(result.stdout.contains("Buck settings buck2settings-"));
     assert!(result.stdout.contains("Layers, lowest priority first:"));
-    assert!(result.stdout.contains("[analysis]  daemon scope, version"));
-    assert!(
-        result
-            .stdout
-            .contains("record_requested_anon_targets = false")
-    );
+    assert!(result.stdout.contains("[hydration]  daemon scope, version"));
+    assert!(result.stdout.contains("page_out_min_free_disk_gb = 50"));
     assert!(result.stdout.contains("(repository)"));
     assert!(result.stdout.contains("defer_field_reads = true"));
     assert!(result.stdout.contains("(default)"));

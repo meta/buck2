@@ -49,7 +49,7 @@ async fn test_settings_reported_once_per_daemon(
     let settings: Value =
         serde_json::from_str(observed[0]["settings_json"].as_str().expect("settings"))?;
     assert_eq!(
-        settings["analysis"].get("record_requested_anon_targets"),
+        settings["hydration"].get("page_out_on_idle"),
         Some(&Value::Null)
     );
 
@@ -63,7 +63,7 @@ async fn test_settings_reported_once_per_daemon(
     let result = buck
         .audit_config(&[
             "--setting",
-            "analysis.record_requested_anon_targets=false",
+            "hydration.page_out_on_idle=false",
             "--unstable-write-invocation-record",
             &second.to_string_lossy(),
         ])
@@ -76,7 +76,7 @@ async fn test_settings_reported_once_per_daemon(
     assert_ne!(second_hash, first_hash);
     let settings: Value =
         serde_json::from_str(observed[0]["settings_json"].as_str().expect("settings"))?;
-    assert_eq!(settings["analysis"]["record_requested_anon_targets"], false);
+    assert_eq!(settings["hydration"]["page_out_on_idle"], false);
 
     // A changed invocation setting keeps the daemon, which still reports
     // the combination it has not served before.
@@ -84,7 +84,7 @@ async fn test_settings_reported_once_per_daemon(
     let result = buck
         .audit_config(&[
             "--setting",
-            "analysis.record_requested_anon_targets=false",
+            "hydration.page_out_on_idle=false",
             "--setting",
             "agent_materialization.enabled=true",
             "--unstable-write-invocation-record",

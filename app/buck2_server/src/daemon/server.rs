@@ -1508,6 +1508,7 @@ fn error_to_command_result(e: buck2_error::Error) -> CommandResult {
             buck2_data::ErrorReport::from(&e),
         )),
         event_log_size_bytes: None,
+        event_log_peak_queued_bytes: None,
     }
 }
 
@@ -1518,6 +1519,7 @@ fn result_to_command_result<R: Into<command_result::Result>>(
         Ok(result) => CommandResult {
             result: Some(result.into()),
             event_log_size_bytes: None,
+            event_log_peak_queued_bytes: None,
         },
         Err(e) => error_to_command_result(e),
     }
@@ -3822,6 +3824,7 @@ mod tests {
             CommandResult {
                 result: Some(command_result::Result::PingResponse(PingResponse::default())),
                 event_log_size_bytes: None,
+                event_log_peak_queued_bytes: None,
             }
         }
 

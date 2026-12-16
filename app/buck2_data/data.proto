@@ -4335,6 +4335,11 @@ message InvocationRecord {
   // content counts.
   optional uint64 peak_blob_store_entries = 783;
   optional uint64 peak_blob_store_logical_bytes = 784;
+  // The most bytes of events, as the event log encodes them, that waited at
+  // one time for the daemon to write them to the command's event log. The
+  // daemon holds what waits in memory, without a bound. Absent when the client
+  // writes the log.
+  optional uint64 event_log_peak_queued_bytes = 791;
 }
 
 enum InvocationOutcome {

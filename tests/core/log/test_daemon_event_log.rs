@@ -71,8 +71,13 @@ async fn test_daemon_writes_the_event_log(buck: &Buck) -> anyhow::Result<()> {
     let said = log.last().unwrap()["Result"]["event_log_size_bytes"].as_u64();
     let file_bytes = std::fs::metadata(path)?.len();
     assert!(said.is_some_and(|said| 0 < said && said <= file_bytes));
-    let recorded = &built.invocation_record()?["compressed_event_log_size_bytes"];
-    assert_eq!(recorded.as_u64(), said);
+    let record = built.invocation_record()?;
+    assert_eq!(record["compressed_event_log_size_bytes"].as_u64(), said);
+
+    // And the most that waited to be written to the log, which is at least an event.
+    let peak = log.last().unwrap()["Result"]["event_log_peak_queued_bytes"].as_u64();
+    assert!(peak.is_some_and(|peak| peak > 0));
+    assert_eq!(record["event_log_peak_queued_bytes"].as_u64(), peak);
     Ok(())
 }
 

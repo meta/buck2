@@ -298,6 +298,7 @@ mod tests {
         StreamValue::Result(Box::new(buck2_cli_proto::CommandResult {
             result: Some(r),
             event_log_size_bytes: None,
+            event_log_peak_queued_bytes: None,
         }))
     }
 

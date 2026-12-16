@@ -259,11 +259,13 @@ impl DaemonEventLogSender {
     }
 
     /// Queues a copy of `event`. The command's result is first told how much of the log is
-    /// in its file by now, which is how the client learns the size of a log it does not
-    /// write.
+    /// in its file by now and the most that has waited to be written to it, which is how
+    /// the client learns them of a log it does not write.
     fn send(&self, event: &mut Event) {
         if let Event::CommandResult(result) = event {
             result.event_log_size_bytes = Some(self.queue.written_bytes.load(Ordering::Relaxed));
+            result.event_log_peak_queued_bytes =
+                Some(self.queue.peak_queued_bytes.load(Ordering::Relaxed) as u64);
         }
         // The log ends at the command's result, and events can follow it.
         if self.events.is_closed() {
@@ -811,6 +813,30 @@ mod tests {
         };
         assert_eq!(size(client.try_receive()), Some(42));
         assert_eq!(size(queued_events(&mut events).await.pop()), Some(42));
+    }
+
+    /// The command's result says the most that waited at one time to be written, to the
+    /// client and in the log, though less than that waits when it is sent.
+    #[tokio::test]
+    async fn test_result_has_the_most_that_waited() {
+        let (sink, mut events, mut client) = sink(10);
+        sink.send(event("a"));
+        sink.send(event("b"));
+        assert_eq!(queued(&mut events).await, ["a", "b"]);
+        sink.send(event("c"));
+        sink.send(Event::CommandResult(Box::default()));
+
+        let peak = |event: Option<Event>| match event {
+            Some(Event::CommandResult(result)) => result.event_log_peak_queued_bytes,
+            event => panic!("Not a result: {event:?}"),
+        };
+        let two_events = 2 * queued_bytes(&event("a")) as u64;
+        let sent = std::iter::from_fn(|| client.try_receive()).last();
+        assert_eq!(peak(sent), Some(two_events));
+        assert_eq!(
+            peak(queued_events(&mut events).await.pop()),
+            Some(two_events)
+        );
     }
 
     /// A flush puts what is queued in the log's file, so that the size of the log that the

@@ -196,6 +196,7 @@ impl ProxyState {
         Ok(Response::new(CommandResult {
             result: Some(response.into()),
             event_log_size_bytes: None,
+            event_log_peak_queued_bytes: None,
         }))
     }
 
@@ -220,6 +221,7 @@ impl ProxyState {
         Ok(Response::new(CommandResult {
             result: Some(KillResponse {}.into()),
             event_log_size_bytes: None,
+            event_log_peak_queued_bytes: None,
         }))
     }
 

@@ -204,6 +204,9 @@ pub struct InvocationRecorder {
     /// How much of the event log the daemon had written when it sent the command's result,
     /// if the daemon writes the log.
     daemon_event_log_size_bytes: Option<u64>,
+    /// The most bytes of events that waited at one time for the daemon to write them to the
+    /// event log, if the daemon writes the log.
+    daemon_event_log_peak_queued_bytes: Option<u64>,
     bxl_ensure_artifacts_duration: Option<prost_types::Duration>,
     install_duration: Option<prost_types::Duration>,
     install_device_metadata: Vec<buck2_data::DeviceMetadata>,
@@ -388,6 +391,7 @@ impl InvocationRecorder {
             has_end_of_stream: false,
             compressed_event_log_size_bytes: None,
             daemon_event_log_size_bytes: None,
+            daemon_event_log_peak_queued_bytes: None,
             bxl_ensure_artifacts_duration: None,
             install_duration: None,
             install_device_metadata: Vec::new(),
@@ -1273,6 +1277,7 @@ impl InvocationRecorder {
             peak_normalized_system_load5: self.peak_normalized_system_load5.take(),
             peak_blob_store_entries: self.peak_blob_store_entries.take(),
             peak_blob_store_logical_bytes: self.peak_blob_store_logical_bytes.take(),
+            event_log_peak_queued_bytes: self.daemon_event_log_peak_queued_bytes,
             zdb_download_queries,
             zdb_download_bytes,
             zdb_upload_queries,
@@ -2429,6 +2434,7 @@ impl EventSubscriber for InvocationRecorder {
     ) -> buck2_error::Result<()> {
         self.has_command_result = true;
         self.daemon_event_log_size_bytes = result.event_log_size_bytes;
+        self.daemon_event_log_peak_queued_bytes = result.event_log_peak_queued_bytes;
         match &result.result {
             Some(command_result::Result::BuildResponse(res)) => {
                 // Append per-BuildTarget rule type names from the build

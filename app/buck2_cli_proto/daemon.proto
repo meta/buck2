@@ -841,6 +841,11 @@ message CommandResult {
   // not complete then: this result is not counted, and neither are the events
   // the daemon had yet to write if it was further behind than that.
   optional uint64 event_log_size_bytes = 102;
+
+  // The most bytes of events, as the event log encodes them, that waited at
+  // one time to be written to the command's event log, if the daemon writes
+  // the log. The daemon holds what waits in memory, without a bound.
+  optional uint64 event_log_peak_queued_bytes = 103;
 }
 
 message StdoutBytes {

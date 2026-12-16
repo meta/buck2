@@ -1861,6 +1861,7 @@ mod tests {
                     GenericResponse {},
                 )),
                 event_log_size_bytes: None,
+                event_log_peak_queued_bytes: None,
             })
             .await
             .unwrap();
